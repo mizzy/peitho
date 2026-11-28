@@ -3,6 +3,7 @@ import {
   installPreviewKeyboard,
   installPreviewReload,
   mountPreviewShell,
+  EDIT_COMMENT_PREFIX,
   PREVIEW_NOTES_HEIGHT,
   PREVIEW_STRIP_WIDTH,
   previewGridColumnCount,
@@ -409,6 +410,7 @@ async function mountInlineEditForTest(options: {
     range: Range;
     select(range: Range): void;
   } | null;
+  rangeClientRects?: (range: Range) => readonly DOMRectReadOnly[];
 } = {}): Promise<{
   root: HTMLElement;
   shell: PreviewShell;
@@ -435,6 +437,7 @@ async function mountInlineEditForTest(options: {
     window,
     storage: sessionStorage,
     selectionRangeProvider: options.selectionRangeProvider,
+    rangeClientRects: options.rangeClientRects,
     viewport: options.viewport ?? (() => ({ width: 1280, height: 720 }))
   });
   shells.push(shell);
@@ -509,14 +512,60 @@ function animationFrameDriver(win: Window): {
   };
 }
 
-function dispatchShadowClick(target: Element): MouseEvent {
+function dispatchShadowClick(target: Element, init: MouseEventInit = {}): MouseEvent {
   const event = new MouseEvent("click", {
     bubbles: true,
     composed: true,
-    cancelable: true
+    cancelable: true,
+    ...init
   });
   target.dispatchEvent(event);
   return event;
+}
+
+async function mountInlineSlotForTest(display = "inline") {
+  let slot: HTMLSpanElement;
+  const markers: Comment[] = [];
+  const rangeClientRects = vi.fn((range: Range) => {
+    expect(range.startContainer).toBe(slot);
+    expect(range.endContainer).toBe(slot);
+    const nodes = Array.from(slot.childNodes);
+    const marker = nodes[range.startOffset - 1];
+    const index = markers.indexOf(marker as Comment);
+    expect(index).toBeGreaterThanOrEqual(0);
+    expect(range.endOffset).toBe(
+      index + 1 < markers.length ? nodes.indexOf(markers[index + 1]) : nodes.length
+    );
+    return index === 0
+      ? [boundingRect(10, 10, 80, 20)]
+      : index === 2
+        ? [boundingRect(10, 40, 80, 20), boundingRect(10, 70, 80, 20)]
+        : [boundingRect(10, 100, 80, 20)];
+  });
+  const context = await mountInlineEditForTest({
+    rangeClientRects
+  });
+  const shadow = slideShadow(context.root, "intro");
+  slot = document.createElement("span");
+  slot.className = "slot-title";
+  slot.style.display = display;
+  const old = '`-- --> > "quote" & \\u002d` 日本\r\nsecond -';
+  const payload = { start: 600, end: 600 + new TextEncoder().encode(old).length, md: old };
+  for (const value of [{ start: 550, end: 565, md: "First *heading*" }, null, payload, null, null]) {
+    markers.push(document.createComment(
+      EDIT_COMMENT_PREFIX + JSON.stringify(value).replaceAll("-", "\\u002d").replaceAll(">", "\\u003e")
+    ));
+  }
+  const emphasis = document.createElement("em");
+  emphasis.textContent = "heading";
+  const link = document.createElement("a");
+  link.href = "https://example.com";
+  link.target = "_blank";
+  link.textContent = "link";
+  slot.append(markers[0], "First ", emphasis, markers[1], " ", markers[2], "Second ", link,
+    markers[3], " ", markers[4], "Ineligible heading");
+  shadow.querySelector("section")!.append(slot);
+  return { ...context, slot, markers, link, payload, rangeClientRects };
 }
 
 function injectedEditorRange(start: number | "end", end = start): {
@@ -4698,7 +4747,7 @@ it("renders_saving_as_prose_because_it_contains_no_key", async () => {
   ).toEqual([{ text: SAVING_HINT_TEXT, color: "" }]);
 
   fixture.resolveSlideEditPost(okJson({ saved: true }));
-  await vi.waitFor(() => expect(paragraph.hasAttribute("data-peitho-src")).toBe(false));
+  await vi.waitFor(() => expect(paragraph.hasAttribute("contenteditable")).toBe(false));
 });
 
 it("clears_hint_token_spans_when_the_single_slot_becomes_hidden", async () => {
@@ -4799,7 +4848,6 @@ it("locked_editor_shows_saving_instead_of_keys_it_swallows", async () => {
 
   fixture.resolveSlideEditPost(okJson({ saved: true }));
   await vi.waitFor(() => expect(paragraph.hasAttribute("contenteditable")).toBe(false));
-  expect(paragraph.hasAttribute("data-peitho-src")).toBe(false);
   expect(hint.hidden).toBe(false);
   expect(hint.textContent).toBe(EDIT_AFFORDANCE_TEXT);
 
@@ -5869,6 +5917,174 @@ it("inline_edit_display_contents_uses_an_inner_editor_and_restores_on_cancel_or_
   expect(heading.style.display).toBe("contents");
 });
 
+it.each(["inline", "contents"])(
+  "inline_slot_marker_commit_retires_only_saved_segment (%s)",
+  async (display) => {
+    const { slot, markers, link, payload, fixture } = await mountInlineSlotForTest(display);
+    const original = Array.from(slot.childNodes);
+    const markerData = markers.map((marker) => marker.data);
+    const click = dispatchShadowClick(link, { clientX: 20, clientY: 75 });
+    expect(click.defaultPrevented).toBe(true);
+    const editor = slot.querySelector<HTMLElement>("[contenteditable]")!;
+    expect(editor).not.toBeNull();
+    expect(editor.tagName).toBe("SPAN");
+    expect(editor.textContent).toBe(payload.md);
+    expect(slot.hasAttribute("contenteditable")).toBe(false);
+    expectSameNodes(slot.childNodes, [...original.slice(0, 6), editor, ...original.slice(8)]);
+
+    editor.textContent = "Changed **second**";
+    press(editor, "Enter");
+    editor.dispatchEvent(new FocusEvent("blur"));
+    await vi.waitFor(() => expect(fixture.slideEditPosts()).toHaveLength(1));
+    expect(JSON.parse(fixture.slideEditPosts()[0][1].body as string)).toEqual({
+      key: "intro", start: payload.start, end: payload.end, old: payload.md,
+      new: "Changed **second**"
+    });
+    fixture.resolveSlideEditPost(okJson({ saved: true }));
+    await vi.waitFor(() => expect(editor.hasAttribute("contenteditable")).toBe(false));
+    expect(editor.isConnected).toBe(true);
+    expect(editor.textContent).toBe("Changed **second**");
+    expectSameNodes(slot.childNodes, [...original.slice(0, 6), editor, ...original.slice(8)]);
+    expect(markers.map((marker) => marker.data)).toEqual(markerData);
+    dispatchShadowClick(editor, { clientX: 20, clientY: 20 });
+    expect(slot.querySelector("[contenteditable]")).toBeNull();
+    const other = slot.querySelector<HTMLElement>("em")!;
+    dispatchShadowClick(other, { clientX: 20, clientY: 75 });
+    const otherEditor = slot.querySelector<HTMLElement>("[contenteditable]");
+    expect(otherEditor).not.toBeNull();
+    expect(otherEditor!.textContent).toBe("First *heading*");
+    press(otherEditor!, "Escape");
+  }
+);
+
+it("inline_slot_marker_element_descendant_uses_dom_position_without_geometry", async () => {
+  const { slot, markers, link, payload, rangeClientRects } = await mountInlineSlotForTest();
+  const child = document.createElement("strong");
+  child.textContent = "link";
+  link.replaceChildren(child);
+  // These coordinates hit the first segment's mocked rect, but the link is in the second.
+  const click = dispatchShadowClick(child, { clientX: 20, clientY: 20 });
+  expect(click.defaultPrevented).toBe(true);
+  const editor = slot.querySelector<HTMLElement>("[contenteditable]")!;
+  expect(editor.textContent).toBe(payload.md);
+  expect(rangeClientRects).not.toHaveBeenCalled();
+  press(editor, "Escape");
+  for (const value of ["null", "{broken}"]) {
+    markers[2].data = EDIT_COMMENT_PREFIX + value;
+    dispatchShadowClick(child, { clientX: 20, clientY: 20 });
+    expect(slot.querySelector("[contenteditable]")).toBeNull();
+    expect(rangeClientRects).not.toHaveBeenCalled();
+  }
+});
+
+it("inline_slot_marker_first_segment_preserves_separator", async () => {
+  const { slot, fixture, rangeClientRects } = await mountInlineSlotForTest();
+  const separator = Array.from(slot.childNodes).find(
+    (node) => node instanceof Text && node.data === " "
+  )!;
+  dispatchShadowClick(slot, { clientX: 20, clientY: 20 });
+  expect(rangeClientRects).toHaveBeenCalled();
+  const editor = slot.querySelector<HTMLElement>("[contenteditable]")!;
+  expect(editor).not.toBeNull();
+  expect(separator.parentNode).toBe(slot);
+  editor.textContent = "New";
+  expect(slot.textContent).toBe("New Second link Ineligible heading");
+  press(editor, "Enter");
+  await vi.waitFor(() => expect(fixture.slideEditPosts()).toHaveLength(1));
+  fixture.resolveSlideEditPost(okJson({ saved: true }));
+  await vi.waitFor(() => expect(editor.hasAttribute("contenteditable")).toBe(false));
+  expect(separator.parentNode).toBe(slot);
+  expect(separator.textContent).toBe(" ");
+  expect(slot.textContent).toBe("New Second link Ineligible heading");
+});
+
+it("inline_slot_marker_literal_matches_rust_renderer", async () => {
+  let slot: HTMLSpanElement;
+  const { root, fixture } = await mountInlineEditForTest({
+    rangeClientRects(range) {
+      expect(range.startContainer).toBe(slot);
+      expect(range.endContainer).toBe(slot);
+      expect(range.startOffset).toBe(1);
+      expect(range.endOffset).toBe(2);
+      return [boundingRect(10, 10, 80, 20)];
+    }
+  });
+  slot = document.createElement("span");
+  slot.className = "slot-title";
+  // Shared literal with render.rs::edit_annotations_marker_literal.
+  const marker = String.raw`<!--peitho-edit {"start":20,"end":30,"md":"A \u002d \u003e \"é\""}-->`;
+  slot.innerHTML = marker + 'A - &gt; "é"';
+  slideShadow(root, "intro").querySelector("section")!.append(slot);
+  dispatchShadowClick(slot, { clientX: 20, clientY: 20 });
+  const editor = slot.querySelector<HTMLElement>("[contenteditable]")!;
+  expect(editor.textContent).toBe('A - > "é"');
+  editor.textContent = "Changed";
+  press(editor, "Enter");
+  await vi.waitFor(() => expect(fixture.slideEditPosts()).toHaveLength(1));
+  expect(JSON.parse(fixture.slideEditPosts()[0][1].body as string)).toEqual({
+    key: "intro", start: 20, end: 30, old: 'A - > "é"', new: "Changed"
+  });
+  fixture.resolveSlideEditPost(okJson({ saved: true }));
+});
+
+it.each(["Escape", "Enter", "blur", "destroy"])(
+  "inline_slot_marker_restores_exact_nodes_on_%s",
+  async (close) => {
+    const { slot, shell, fixture, bus } = await mountInlineSlotForTest();
+    const nodes = Array.from(slot.childNodes);
+    const html = slot.innerHTML;
+    dispatchShadowClick(slot, { clientX: 20, clientY: 45 });
+    const editor = slot.querySelector<HTMLElement>("[contenteditable]")!;
+    expect(editor).not.toBeNull();
+    if (close === "Escape" || close === "destroy") editor.textContent = "Discarded *draft*";
+    if (close === "destroy") shell.destroy();
+    else if (close === "blur") editor.dispatchEvent(new FocusEvent("blur"));
+    else press(editor, close);
+    expectSameNodes(slot.childNodes, nodes);
+    expect(slot.innerHTML).toBe(html);
+    expect(fixture.slideEditPosts()).toHaveLength(0);
+    if (close === "Escape") {
+      cleanups.push(installPreviewKeyboard(window, bus));
+      press(window, "u");
+      const restored = slot.querySelector<HTMLElement>("[contenteditable]")!;
+      expect(restored.textContent).toBe("Discarded *draft*");
+      expectSameNodes(slot.childNodes, [...nodes.slice(0, 6), restored, ...nodes.slice(8)]);
+      press(restored, "Escape");
+      expectSameNodes(slot.childNodes, nodes);
+      expect(slot.innerHTML).toBe(html);
+    }
+  }
+);
+
+it("inline_slot_marker_null_invalid_and_geometry_misses_do_not_edit", async () => {
+  const { slot, markers, fixture } = await mountInlineSlotForTest();
+  const nodes = Array.from(slot.childNodes);
+  for (const [x, y] of [[20, 65], [200, 45], [20, 105]]) {
+    dispatchShadowClick(slot, { clientX: x, clientY: y });
+    expect(slot.querySelector("[contenteditable]")).toBeNull();
+    expectSameNodes(slot.childNodes, nodes);
+  }
+  for (const payload of ["{broken}", "null", "{}", '{"start":-1,"end":5,"md":"bad"}',
+    '{"start":2,"end":1,"md":"bad"}', '{"start":0,"end":9007199254740992,"md":"bad"}',
+    '{"start":0,"end":5,"md":3}']) {
+    markers[2].data = EDIT_COMMENT_PREFIX + payload;
+    dispatchShadowClick(slot, { clientX: 20, clientY: 45 });
+    expect(slot.querySelector("[contenteditable]")).toBeNull();
+    expectSameNodes(slot.childNodes, nodes);
+  }
+  expect(fixture.slideEditPosts()).toHaveLength(0);
+});
+
+it.each(["metaKey", "ctrlKey", "altKey", "shiftKey"])(
+  "inline_slot_marker_modified_link_keeps_browser_behavior (%s)",
+  async (modifier) => {
+    const { slot, link } = await mountInlineSlotForTest();
+    const click = dispatchShadowClick(link, { clientX: 20, clientY: 45, [modifier]: true });
+    expect(click.defaultPrevented).toBe(false);
+    expect(slot.querySelector("[contenteditable]")).toBeNull();
+  }
+);
+
 it("inline_edit_tight_list_wraps_only_leading_inline_nodes", async () => {
   const { root } = await mountInlineEditForTest();
   const shadow = slideShadow(root, "intro");
@@ -6245,9 +6461,15 @@ it("inline_edit_enter_and_blur_post_the_exact_request_once", async () => {
   fixture.resolveSlideEditPost(okJson({ saved: true }));
   await vi.waitFor(() => expect(paragraph.hasAttribute("contenteditable")).toBe(false));
   expect(paragraph.textContent).toBe("Peitho is a **very fast** tool");
+  expect(paragraph.hasAttribute("data-peitho-src")).toBe(false);
+  expect(paragraph.hasAttribute("data-peitho-md")).toBe(false);
   expect(editFrame(root)).toBeNull();
   dispatchShadowClick(paragraph);
   expect(paragraph.hasAttribute("contenteditable")).toBe(false);
+  const heading = shadow.querySelector<HTMLElement>("#editable-heading")!;
+  dispatchShadowClick(heading);
+  expect(heading.getAttribute("contenteditable")).toBe("plaintext-only");
+  press(heading, "Escape");
 });
 
 it("inline_edit_keys_are_ignored_while_the_save_is_in_flight", async () => {
@@ -6300,7 +6522,6 @@ it("inline_edit_keys_are_ignored_while_the_save_is_in_flight", async () => {
   fixture.resolveSlideEditPost(okJson({ saved: true }));
   await vi.waitFor(() => expect(paragraph.hasAttribute("contenteditable")).toBe(false));
   expect(paragraph.textContent).toBe("pending source edit");
-  expect(paragraph.hasAttribute("data-peitho-src")).toBe(false);
   expect(fixture.slideEditPosts()).toHaveLength(1);
 });
 

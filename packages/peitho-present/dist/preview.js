@@ -852,6 +852,7 @@ function serverSyncChannelFactory(options = {}) {
 }
 
 // src/preview.ts
+var EDIT_COMMENT_PREFIX = "peitho-edit ";
 var PREVIEW_STATE_KEY = "peitho:preview-state";
 var DEFAULT_PREVIEW_MODE = "grid";
 var GRID_TILE_WIDTH = 320;
@@ -941,6 +942,19 @@ function parseEditableSourceRange(value) {
   const end = Number(match[2]);
   if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start >= end) return null;
   return { start, end };
+}
+function parseEditComment(marker) {
+  try {
+    const value = JSON.parse(marker.data.slice(EDIT_COMMENT_PREFIX.length));
+    if (typeof value !== "object" || value === null) return null;
+    const payload = value;
+    if (typeof payload.start !== "number" || !Number.isSafeInteger(payload.start) || payload.start < 0 || typeof payload.end !== "number" || !Number.isSafeInteger(payload.end) || payload.start >= payload.end || typeof payload.md !== "string") {
+      return null;
+    }
+    return { start: payload.start, end: payload.end, old: payload.md };
+  } catch {
+    return null;
+  }
 }
 function hasClickModifier(event) {
   return hasChordModifier(event) || event.shiftKey;
@@ -1229,6 +1243,8 @@ var PreviewShellController = class {
   syncUrl;
   viewport;
   selectionRangeProvider;
+  rangeClientRects;
+  retiredEditMarkers = /* @__PURE__ */ new WeakSet();
   restoredState;
   slides = [];
   notes = { version: 1, notes: {} };
@@ -1323,6 +1339,7 @@ var PreviewShellController = class {
     this.syncUrl = options.syncUrl ?? "/sync";
     this.viewport = options.viewport;
     this.selectionRangeProvider = options.selectionRangeProvider ?? defaultSelectionRangeProvider;
+    this.rangeClientRects = options.rangeClientRects ?? ((range) => Array.from(range.getClientRects()));
     this.restoredState = this.readState();
     this.root.classList.add("peitho-preview-root");
     const rootPosition = this.win.getComputedStyle(this.root).position;
@@ -1693,41 +1710,81 @@ var PreviewShellController = class {
     const boundary = path.indexOf(shadow);
     if (boundary <= 0) return null;
     let throughLink = false;
+    const slots = [];
     for (let index = 0; index < boundary; index += 1) {
       const candidate = path[index];
       if (!(candidate instanceof HTMLElement)) continue;
       if (candidate.hasAttribute("data-peitho-src") && candidate.hasAttribute("data-peitho-md")) {
         if (candidate.getRootNode() !== shadow) return null;
-        return { key: slide.key, target: candidate, throughLink };
+        const range = parseEditableSourceRange(candidate.getAttribute("data-peitho-src"));
+        if (range === null) return null;
+        return {
+          key: slide.key,
+          target: candidate,
+          throughLink,
+          ...range,
+          old: candidate.getAttribute("data-peitho-md")
+        };
+      }
+      if (candidate.tagName === "SPAN" && candidate.getRootNode() === shadow && Array.from(candidate.classList).some((name) => name.startsWith("slot-"))) {
+        slots.push({ target: candidate, throughLink });
       }
       if (candidate.tagName === "A") throughLink = true;
+    }
+    for (const { target, throughLink: throughLink2 } of slots) {
+      const segment = this.editableInlineSlotSegment(target, event);
+      if (segment !== null) return { key: slide.key, target, throughLink: throughLink2, ...segment };
+    }
+    return null;
+  }
+  editableInlineSlotSegment(target, event) {
+    const nodes = Array.from(target.childNodes);
+    const child = event.composedPath().find(
+      (candidate) => candidate instanceof Element && candidate.parentNode === target
+    );
+    const childIndex = child === void 0 ? -1 : nodes.indexOf(child);
+    const markers = nodes.flatMap(
+      (node, index) => node instanceof Comment && node.data.startsWith(EDIT_COMMENT_PREFIX) ? [{ marker: node, index }] : []
+    );
+    for (let i = 0; i < markers.length; i += 1) {
+      const { marker, index } = markers[i];
+      const end = markers[i + 1]?.index ?? nodes.length;
+      if (childIndex >= 0 && (childIndex <= index || childIndex >= end)) continue;
+      if (this.retiredEditMarkers.has(marker) || index + 1 === end) continue;
+      const source = parseEditComment(marker);
+      if (source === null) continue;
+      if (childIndex < 0) {
+        const range = this.doc.createRange();
+        range.setStart(target, index + 1);
+        range.setEnd(target, end);
+        const hit = this.rangeClientRects(range).some(
+          (rect) => rect.width > 0 && rect.height > 0 && event.clientX >= rect.left && event.clientX <= rect.right && event.clientY >= rect.top && event.clientY <= rect.bottom
+        );
+        if (!hit) continue;
+      }
+      return { ...source, segment: { marker, nodes: nodes.slice(index + 1, end) } };
     }
     return null;
   }
   tryStartSlideEdit(editable) {
     if (!this.canStartEdit()) return true;
     if (editable === null) return false;
-    const { key, target } = editable;
-    const encodedRange = target.getAttribute("data-peitho-src");
-    const old = target.getAttribute("data-peitho-md");
-    if (encodedRange === null || old === null) return false;
-    const sourceRange = parseEditableSourceRange(encodedRange);
-    if (sourceRange === null) return false;
-    return this.startSlideEdit(key, target, sourceRange.start, sourceRange.end, old, old);
+    const { key, target, start, end, old, segment } = editable;
+    return this.startSlideEdit(key, target, start, end, old, old, segment);
   }
-  startSlideEdit(key, target, start, end, old, text) {
+  startSlideEdit(key, target, start, end, old, text, segment) {
     const tile = this.slides[this.currentIndex]?.tile;
     if (tile === void 0) return false;
     const layoutHold = holdEditLayout(this.win, target);
     let editor = target;
     let originalNodes;
     const children = Array.from(target.childNodes);
-    const useInnerEditor = target.tagName === "LI" || this.win.getComputedStyle(target).display === "contents";
+    const useInnerEditor = segment !== void 0 || target.tagName === "LI" || this.win.getComputedStyle(target).display === "contents";
     if (useInnerEditor) {
       const nestedBlockIndex = target.tagName === "LI" ? children.findIndex(isNestedListItemBlock) : -1;
       const inlineEnd = nestedBlockIndex < 0 ? children.length : nestedBlockIndex;
-      originalNodes = children.slice(0, inlineEnd);
-      const insertionPoint = children[inlineEnd] ?? null;
+      originalNodes = segment?.nodes ?? children.slice(0, inlineEnd);
+      const insertionPoint = segment === void 0 ? children[inlineEnd] ?? null : originalNodes[originalNodes.length - 1].nextSibling;
       editor = this.doc.createElement("span");
       for (const node of originalNodes) target.removeChild(node);
       target.insertBefore(editor, insertionPoint);
@@ -1768,6 +1825,7 @@ var PreviewShellController = class {
       target,
       editor,
       originalNodes,
+      segment,
       originalContenteditable,
       originalStyle,
       tile,
@@ -1844,7 +1902,8 @@ var PreviewShellController = class {
       start: edit.start,
       end: edit.end,
       old: edit.old,
-      text
+      text,
+      segment: edit.segment
     };
     if (!this.closeSlideEdit(edit, discarded)) return;
     this.releaseDeferredReload();
@@ -1918,6 +1977,7 @@ var PreviewShellController = class {
     this.replaceActiveEdit(null);
     edit.editor.textContent = newText;
     this.restoreSlideEditorAttributes(edit);
+    if (edit.segment !== void 0) this.retiredEditMarkers.add(edit.segment.marker);
     edit.target.removeAttribute("data-peitho-src");
     edit.target.removeAttribute("data-peitho-md");
     this.setSlideEditStatus("");
@@ -2283,7 +2343,8 @@ var PreviewShellController = class {
         discarded.start,
         discarded.end,
         discarded.old,
-        discarded.text
+        discarded.text,
+        discarded.segment
       );
     }
     event.preventDefault();
@@ -2714,6 +2775,7 @@ var PreviewShellController = class {
   }
 };
 export {
+  EDIT_COMMENT_PREFIX,
   PREVIEW_NOTES_HEIGHT,
   PREVIEW_STRIP_WIDTH,
   installPreviewKeyboard,

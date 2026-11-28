@@ -3870,7 +3870,7 @@ fn reject_preview_edit_annotations_in_dir(
                 relative.display()
             )
         })?;
-        let attribute = peitho_core::find_edit_annotation_attribute(&html).map_err(|err| {
+        let annotation = peitho_core::find_edit_annotation(&html).map_err(|err| {
             let message = err.message;
             miette::miette!(
                 help = "run `peitho build` again",
@@ -3879,9 +3879,10 @@ fn reject_preview_edit_annotations_in_dir(
                 message
             )
         })?;
-        if let Some(attribute) = attribute {
+        if let Some(annotation) = annotation {
             return Err(publish_contamination_error(format!(
-                "distribution contains preview-only attribute {attribute}: {}",
+                "distribution contains preview-only {}: {}",
+                annotation.display_name(),
                 relative.display()
             )));
         }
@@ -5694,7 +5695,7 @@ fn layout_name(path: &Path) -> String {
 mod tests {
     use super::*;
     use chrono::TimeZone;
-    use lol_html::{element, rewrite_str, RewriteStrSettings};
+    use lol_html::{doc_comments, element, rewrite_str, RewriteStrSettings};
     use peitho_core::code_images::BUILTIN_EMBED_PARAMS;
     use std::cell::{Cell, RefCell};
 
@@ -6470,6 +6471,12 @@ contexts:
                     element.remove_attribute("data-peitho-md");
                     Ok(())
                 })],
+                document_content_handlers: vec![doc_comments!(|comment| {
+                    if comment.text().starts_with(peitho_core::EDIT_COMMENT_PREFIX) {
+                        comment.remove();
+                    }
+                    Ok(())
+                })],
                 ..RewriteStrSettings::new()
             },
         )
@@ -6497,7 +6504,14 @@ contexts:
     }
 
     #[test]
-    fn edit_annotations_on_minus_attributes_equals_off_for_examples() {
+    fn edit_annotations_on_minus_annotations_equals_off_for_examples() {
+        assert_eq!(
+            strip_example_edit_annotations(&format!(
+                "<!--{}null--><span></span><!-- ordinary -->",
+                peitho_core::EDIT_COMMENT_PREFIX
+            )),
+            "<span></span><!-- ordinary -->"
+        );
         let off = render_example_slides(BuildTarget::Present);
         let on = render_example_slides(BuildTarget::Preview);
 
@@ -7477,6 +7491,42 @@ contexts:
         assert!(message.contains("edit the slide in"));
         assert!(message.contains("shared.md"));
         assert_eq!(fs::read_to_string(&included).unwrap(), "# Included");
+    }
+
+    #[test]
+    fn write_preview_slide_edit_rewrites_second_heading_in_inline_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let deck = dir.path().join("deck.md");
+        fs::write(
+            dir.path().join("layout.html"),
+            r#"<section><slot name="title" accepts="inline" arity="1..*"></slot></section>"#,
+        )
+        .unwrap();
+        let initial = concat!(
+            "---\nlayouts: layout.html\n---\n",
+            "<!-- {\"key\":\"current\"} -->\n",
+            "::: {slot=title}\n\n# Same *heading*\n\n## Same *heading*\n\n:::\n",
+        );
+        fs::write(&deck, initial).unwrap();
+        let key = SlideKey::new("current").unwrap();
+        let first = preview_edit_coordinates(&deck, &key, "Same *heading*", 0);
+        let (start, end) = preview_edit_coordinates(&deck, &key, "Same *heading*", 1);
+        assert!(first.1 < start);
+
+        write_preview_slide_edit(
+            &deck,
+            &key,
+            start,
+            end,
+            "Same *heading*",
+            "Second **changed**",
+        )
+        .unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&deck).unwrap(),
+            initial.replacen("## Same *heading*", "## Second **changed**", 1)
+        );
     }
 
     #[test]

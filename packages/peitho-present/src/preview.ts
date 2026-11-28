@@ -1,3 +1,4 @@
+import type { EditCommentPayload } from "../../../bindings/EditCommentPayload";
 import type { Manifest } from "../../../bindings/Manifest";
 import type { ManifestSlide } from "../../../bindings/ManifestSlide";
 import type { Notes } from "../../../bindings/Notes";
@@ -84,6 +85,7 @@ export type PreviewShellOptions = {
   syncUrl?: string;
   viewport?: () => CanvasViewport;
   selectionRangeProvider?: PreviewSelectionRangeProvider;
+  rangeClientRects?: (range: Range) => readonly DOMRectReadOnly[];
 };
 
 type PreviewSlideView = {
@@ -131,6 +133,17 @@ type HintToken =
   | { readonly kind: "text"; readonly text: string };
 type HintTokens = readonly HintToken[];
 
+type InlineEditSegment = {
+  marker: Comment;
+  nodes: Node[];
+};
+
+type InlineEditSource = {
+  start: number;
+  end: number;
+  old: string;
+};
+
 type ActiveSlideEdit = {
   key: string;
   start: number;
@@ -139,6 +152,7 @@ type ActiveSlideEdit = {
   target: HTMLElement;
   editor: HTMLElement;
   originalNodes: Node[];
+  segment?: InlineEditSegment;
   originalContenteditable: string | null;
   originalStyle: string | null;
   tile: HTMLElement;
@@ -148,11 +162,12 @@ type ActiveSlideEdit = {
   dispose(): void;
 };
 
-type EditableClickTarget = {
+type EditableClickTarget = InlineEditSource & {
   key: string;
   target: HTMLElement;
   /** An `<a>` sits between the click origin and the editable block. */
   throughLink: boolean;
+  segment?: InlineEditSegment;
 };
 
 type ActiveEdit =
@@ -175,6 +190,7 @@ type DiscardedDraftData =
       end: number;
       old: string;
       text: string;
+      segment?: InlineEditSegment;
     }
   | {
       kind: "source";
@@ -184,6 +200,7 @@ type DiscardedDraftData =
       text: string;
     };
 
+export const EDIT_COMMENT_PREFIX = "peitho-edit ";
 const PREVIEW_STATE_KEY = "peitho:preview-state";
 const DEFAULT_PREVIEW_MODE: PreviewMode = "grid";
 const GRID_TILE_WIDTH = 320;
@@ -314,6 +331,28 @@ function parseEditableSourceRange(value: string): { start: number; end: number }
   const end = Number(match[2]);
   if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start >= end) return null;
   return { start, end };
+}
+
+function parseEditComment(marker: Comment): InlineEditSource | null {
+  try {
+    const value: unknown = JSON.parse(marker.data.slice(EDIT_COMMENT_PREFIX.length));
+    if (typeof value !== "object" || value === null) return null;
+    const payload = value as Partial<EditCommentPayload>;
+    if (
+      typeof payload.start !== "number" ||
+      !Number.isSafeInteger(payload.start) ||
+      payload.start < 0 ||
+      typeof payload.end !== "number" ||
+      !Number.isSafeInteger(payload.end) ||
+      payload.start >= payload.end ||
+      typeof payload.md !== "string"
+    ) {
+      return null;
+    }
+    return { start: payload.start, end: payload.end, old: payload.md };
+  } catch {
+    return null;
+  }
 }
 
 function hasClickModifier(event: MouseEvent): boolean {
@@ -670,6 +709,8 @@ class PreviewShellController implements PreviewShell {
   private readonly syncUrl: string;
   private readonly viewport?: () => CanvasViewport;
   private readonly selectionRangeProvider: PreviewSelectionRangeProvider;
+  private readonly rangeClientRects: (range: Range) => readonly DOMRectReadOnly[];
+  private readonly retiredEditMarkers = new WeakSet<Comment>();
   private readonly restoredState: RestoredPreviewState | null;
   private readonly slides: PreviewSlideView[] = [];
   private notes: Notes = { version: 1, notes: {} };
@@ -767,6 +808,8 @@ class PreviewShellController implements PreviewShell {
     this.viewport = options.viewport;
     this.selectionRangeProvider =
       options.selectionRangeProvider ?? defaultSelectionRangeProvider;
+    this.rangeClientRects =
+      options.rangeClientRects ?? ((range) => Array.from(range.getClientRects()));
     this.restoredState = this.readState();
     this.root.classList.add("peitho-preview-root");
     const rootPosition = this.win.getComputedStyle(this.root).position;
@@ -1197,6 +1240,7 @@ class PreviewShellController implements PreviewShell {
     if (boundary <= 0) return null;
 
     let throughLink = false;
+    const slots: Array<{ target: HTMLElement; throughLink: boolean }> = [];
     for (let index = 0; index < boundary; index += 1) {
       const candidate = path[index];
       if (!(candidate instanceof HTMLElement)) continue;
@@ -1205,9 +1249,65 @@ class PreviewShellController implements PreviewShell {
         candidate.hasAttribute("data-peitho-md")
       ) {
         if (candidate.getRootNode() !== shadow) return null;
-        return { key: slide.key, target: candidate, throughLink };
+        const range = parseEditableSourceRange(candidate.getAttribute("data-peitho-src")!);
+        if (range === null) return null;
+        return {
+          key: slide.key,
+          target: candidate,
+          throughLink,
+          ...range,
+          old: candidate.getAttribute("data-peitho-md")!
+        };
+      }
+      if (
+        candidate.tagName === "SPAN" &&
+        candidate.getRootNode() === shadow &&
+        Array.from(candidate.classList).some((name) => name.startsWith("slot-"))
+      ) {
+        slots.push({ target: candidate, throughLink });
       }
       if (candidate.tagName === "A") throughLink = true;
+    }
+    for (const { target, throughLink } of slots) {
+      const segment = this.editableInlineSlotSegment(target, event);
+      if (segment !== null) return { key: slide.key, target, throughLink, ...segment };
+    }
+    return null;
+  }
+
+  private editableInlineSlotSegment(
+    target: HTMLElement,
+    event: MouseEvent
+  ): (InlineEditSource & { segment: InlineEditSegment }) | null {
+    const nodes = Array.from(target.childNodes);
+    const child = event.composedPath().find((candidate): candidate is Element =>
+      candidate instanceof Element && candidate.parentNode === target
+    );
+    const childIndex = child === undefined ? -1 : nodes.indexOf(child);
+    const markers = nodes.flatMap((node, index) =>
+      node instanceof Comment && node.data.startsWith(EDIT_COMMENT_PREFIX)
+        ? [{ marker: node, index }]
+        : []
+    );
+    for (let i = 0; i < markers.length; i += 1) {
+      const { marker, index } = markers[i];
+      const end = markers[i + 1]?.index ?? nodes.length;
+      if (childIndex >= 0 && (childIndex <= index || childIndex >= end)) continue;
+      if (this.retiredEditMarkers.has(marker) || index + 1 === end) continue;
+      const source = parseEditComment(marker);
+      if (source === null) continue;
+      if (childIndex < 0) {
+        const range = this.doc.createRange();
+        range.setStart(target, index + 1);
+        range.setEnd(target, end);
+        const hit = this.rangeClientRects(range).some((rect) =>
+          rect.width > 0 && rect.height > 0 &&
+          event.clientX >= rect.left && event.clientX <= rect.right &&
+          event.clientY >= rect.top && event.clientY <= rect.bottom
+        );
+        if (!hit) continue;
+      }
+      return { ...source, segment: { marker, nodes: nodes.slice(index + 1, end) } };
     }
     return null;
   }
@@ -1215,15 +1315,8 @@ class PreviewShellController implements PreviewShell {
   private tryStartSlideEdit(editable: EditableClickTarget | null): boolean {
     if (!this.canStartEdit()) return true;
     if (editable === null) return false;
-    const { key, target } = editable;
-
-    const encodedRange = target.getAttribute("data-peitho-src");
-    const old = target.getAttribute("data-peitho-md");
-    if (encodedRange === null || old === null) return false;
-    const sourceRange = parseEditableSourceRange(encodedRange);
-    if (sourceRange === null) return false;
-
-    return this.startSlideEdit(key, target, sourceRange.start, sourceRange.end, old, old);
+    const { key, target, start, end, old, segment } = editable;
+    return this.startSlideEdit(key, target, start, end, old, old, segment);
   }
 
   private startSlideEdit(
@@ -1232,7 +1325,8 @@ class PreviewShellController implements PreviewShell {
     start: number,
     end: number,
     old: string,
-    text: string
+    text: string,
+    segment?: InlineEditSegment
   ): boolean {
     const tile = this.slides[this.currentIndex]?.tile;
     if (tile === undefined) return false;
@@ -1241,13 +1335,18 @@ class PreviewShellController implements PreviewShell {
     let originalNodes: Node[];
     const children = Array.from(target.childNodes);
     const useInnerEditor =
-      target.tagName === "LI" || this.win.getComputedStyle(target).display === "contents";
+      segment !== undefined ||
+      target.tagName === "LI" ||
+      this.win.getComputedStyle(target).display === "contents";
     if (useInnerEditor) {
       const nestedBlockIndex =
         target.tagName === "LI" ? children.findIndex(isNestedListItemBlock) : -1;
       const inlineEnd = nestedBlockIndex < 0 ? children.length : nestedBlockIndex;
-      originalNodes = children.slice(0, inlineEnd);
-      const insertionPoint = children[inlineEnd] ?? null;
+      originalNodes = segment?.nodes ?? children.slice(0, inlineEnd);
+      const insertionPoint =
+        segment === undefined
+          ? children[inlineEnd] ?? null
+          : originalNodes[originalNodes.length - 1].nextSibling;
       editor = this.doc.createElement("span");
       for (const node of originalNodes) target.removeChild(node);
       target.insertBefore(editor, insertionPoint);
@@ -1291,6 +1390,7 @@ class PreviewShellController implements PreviewShell {
       target,
       editor,
       originalNodes,
+      segment,
       originalContenteditable,
       originalStyle,
       tile,
@@ -1375,7 +1475,8 @@ class PreviewShellController implements PreviewShell {
             start: edit.start,
             end: edit.end,
             old: edit.old,
-            text
+            text,
+            segment: edit.segment
           };
     if (!this.closeSlideEdit(edit, discarded)) return;
     this.releaseDeferredReload();
@@ -1462,6 +1563,7 @@ class PreviewShellController implements PreviewShell {
     this.replaceActiveEdit(null);
     edit.editor.textContent = newText;
     this.restoreSlideEditorAttributes(edit);
+    if (edit.segment !== undefined) this.retiredEditMarkers.add(edit.segment.marker);
     edit.target.removeAttribute("data-peitho-src");
     edit.target.removeAttribute("data-peitho-md");
     this.setSlideEditStatus("");
@@ -1898,7 +2000,8 @@ class PreviewShellController implements PreviewShell {
         discarded.start,
         discarded.end,
         discarded.old,
-        discarded.text
+        discarded.text,
+        discarded.segment
       );
     }
     event.preventDefault();

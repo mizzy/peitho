@@ -93,14 +93,30 @@ theme CSS sees, so the attributes now sit on the slot's own `<span>` and an
 inline slot holding more than one fragment carries none. See
 `docs/plans/2026-09-27-inline-slot-edit-annotation.md`.)*
 
+*(Superseded 2026-11-28, [Issue #751](https://github.com/mizzy/peitho/issues/751):
+the [PR #679](https://github.com/mizzy/peitho/pull/679) rule for single-fragment
+slots remains; multi-fragment inline slots now carry one `peitho-edit` comment
+before every fragment. Reviewed 2026-11-29: null markers also isolate separator
+spaces so editing a heading preserves them, and the `EditCommentPayload` contract
+is generated from Rust into `bindings/EditCommentPayload.ts`. Its JSON payload
+is `{start,end,md}` for a parser-authorized heading or `null` for a noneditable boundary.
+The nearest preceding marker identifies a clicked direct element child,
+including a child reached through a nested element's composed path. Range client
+rectangles identify direct text clicked on the slot span. A successful inline
+save removes the edited target's attributes or retires only its marker until
+reload, preserving the other annotations. Neither selection path adds annotation
+elements or changes `Off` bytes. See the
+[implementation plan](../plans/2026-11-28-inline-slot-heading-markers.md).)*
+
 The renderer already iterates body Markdown with `into_offset_iter()` and
 tracks each fragment's range inside the joined run
 (`BodyMarkdownSource.range`), so the absolute offset of an event is
 `fragment_span.start + (event.start - source.range.start)`. The element
 annotation is emitted where the renderer already normalizes events.
 
-Shipping the source in an attribute means **no new file, no new fetch, and no
-new contract type**. The cost is larger preview HTML, which is local-only.
+Shipping the source in preview HTML means **no new data file or fetch**; the
+marker payload has a generated TypeScript contract. The cost is larger preview
+HTML, which is local-only.
 
 With `Off` the output is byte-identical to today (pinned by a test over the
 example decks). `dist/`, PDF, lint, and present never see the attributes by
