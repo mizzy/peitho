@@ -1,5 +1,6 @@
 import { expect, it } from "vitest";
 import {
+  indexAtProgress,
   initialSlideIndex,
   nextNonSkippedIndex,
   presentedBefore,
@@ -90,4 +91,37 @@ it("returns the goal when there is exactly one presented slide", () => {
   ]) {
     for (const index of [0, 1, 2]) expect(slideProgress(slides, index)).toBe(1);
   }
+});
+
+it("indexAtProgress inverts slideProgress for every non-skipped slide", () => {
+  const decks = [
+    [false],
+    [false, false],
+    [false, true, false, false],
+    [true, false, false, true, false, true],
+    [false, false, false, false, false, false, false, true]
+  ];
+  for (const flags of decks) {
+    const slides = flags.map((skip) => ({ skip }));
+    slides.forEach((slide, index) => {
+      if (slide.skip) return;
+      expect(indexAtProgress(slides, slideProgress(slides, index))).toBe(index);
+    });
+  }
+});
+
+it("indexAtProgress rounds to the nearest non-skipped slide and clamps", () => {
+  const slides = [{ skip: false }, { skip: true }, { skip: false }, { skip: false }];
+  expect(indexAtProgress(slides, 0)).toBe(0);
+  expect(indexAtProgress(slides, 0.24)).toBe(0);
+  expect(indexAtProgress(slides, 0.26)).toBe(2);
+  expect(indexAtProgress(slides, 0.8)).toBe(3);
+  expect(indexAtProgress(slides, -3)).toBe(0);
+  expect(indexAtProgress(slides, 7)).toBe(3);
+  expect(indexAtProgress(slides, Number.NaN)).toBe(0);
+});
+
+it("indexAtProgress has no target in an all-skipped or empty deck", () => {
+  expect(indexAtProgress([{ skip: true }, { skip: true }], 0.5)).toBeNull();
+  expect(indexAtProgress([], 0.5)).toBeNull();
 });

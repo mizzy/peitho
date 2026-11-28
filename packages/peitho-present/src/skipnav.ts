@@ -35,3 +35,23 @@ export function slideProgress(slides: ReadonlyArray<{ skip: boolean }>, index: n
   const position = presentedBefore(slides, index) - (slides[index]?.skip === true ? 1 : 0);
   return Math.min(1, Math.max(0, position / (count - 1)));
 }
+
+/**
+ * Inverse of `slideProgress`: the non-skipped slide whose progress is nearest
+ * to `ratio`. Returns null only when every slide is skipped.
+ */
+export function indexAtProgress(
+  slides: ReadonlyArray<{ skip: boolean }>,
+  ratio: number
+): number | null {
+  const count = presentedCount(slides);
+  if (count === 0) return null;
+  const clamped = Number.isFinite(ratio) ? Math.min(1, Math.max(0, ratio)) : 0;
+  let remaining = Math.round(clamped * (count - 1));
+  for (let i = 0; i < slides.length; i += 1) {
+    if (slides[i].skip) continue;
+    if (remaining === 0) return i;
+    remaining -= 1;
+  }
+  return null;
+}

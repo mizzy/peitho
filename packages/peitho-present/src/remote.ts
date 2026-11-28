@@ -8,7 +8,13 @@ import {
   type ShellOptions,
   type TimerControlDetail
 } from "./shell";
-import { initialSlideIndex, presentedBefore, presentedCount, slideProgress } from "./skipnav";
+import {
+  indexAtProgress,
+  initialSlideIndex,
+  presentedBefore,
+  presentedCount,
+  slideProgress
+} from "./skipnav";
 import { clampStep, resolveStepTarget, revealStepCount } from "./stepnav";
 import {
   isBuildErrorSyncMessage,
@@ -47,6 +53,12 @@ type TimerVisualState = "stopped" | "running" | "paused";
 export type PointerMode = "off" | "pointer";
 export type PointerModeChangeDetail = { mode: PointerMode };
 export type PointerMoveDetail = { x: number; y: number };
+/**
+ * Chase-bar scrub request from the remote controls. `ratio` is the finger's
+ * horizontal position on the bar in [0, 1]; only the controller turns it into
+ * a slide and only `commit` moves the deck.
+ */
+export type ScrubDetail = { phase: "move" | "commit"; ratio: number } | { phase: "cancel" };
 
 type RemoteViewState =
   | { kind: "loading" }
@@ -258,12 +270,49 @@ export function installRemoteControls(options: RemoteControlsOptions): () => voi
     }
   };
   const onReset = (): void => dispatchTimerControl(bus, "reset");
+  let scrubPointerId: number | null = null;
+  const scrubRatio = (event: PointerEvent): number => {
+    const rect = chase.getBoundingClientRect();
+    if (!(rect.width > 0)) return 0;
+    return clamp01((event.clientX - rect.left) / rect.width);
+  };
+  const onScrubDown = (event: PointerEvent): void => {
+    if (scrubPointerId !== null || hasChordModifier(event) || event.button !== 0) return;
+    scrubPointerId = event.pointerId;
+    if (typeof chase.setPointerCapture === "function") {
+      try {
+        chase.setPointerCapture(event.pointerId);
+      } catch {
+        // A pointer that is already gone cannot be captured; move/up still arrive.
+      }
+    }
+    event.preventDefault();
+    dispatchScrub(bus, { phase: "move", ratio: scrubRatio(event) });
+  };
+  const onScrubMove = (event: PointerEvent): void => {
+    if (scrubPointerId !== event.pointerId) return;
+    dispatchScrub(bus, { phase: "move", ratio: scrubRatio(event) });
+  };
+  const onScrubUp = (event: PointerEvent): void => {
+    if (scrubPointerId !== event.pointerId) return;
+    scrubPointerId = null;
+    dispatchScrub(bus, { phase: "commit", ratio: scrubRatio(event) });
+  };
+  const onScrubCancel = (event: PointerEvent): void => {
+    if (scrubPointerId !== event.pointerId) return;
+    scrubPointerId = null;
+    dispatchScrub(bus, { phase: "cancel" });
+  };
   prev.addEventListener("click", onPrev);
   next.addEventListener("click", onNext);
   pointerOff.addEventListener("click", onPointerOff);
   pointerOn.addEventListener("click", onPointerOn);
   timerButton.addEventListener("click", onTimer);
   resetButton.addEventListener("click", onReset);
+  chase.addEventListener("pointerdown", onScrubDown);
+  chase.addEventListener("pointermove", onScrubMove);
+  chase.addEventListener("pointerup", onScrubUp);
+  chase.addEventListener("pointercancel", onScrubCancel);
 
   /**
    * This is the remote's vertical composition contract. Adding a row here is a
@@ -289,6 +338,10 @@ export function installRemoteControls(options: RemoteControlsOptions): () => voi
     pointerOn.removeEventListener("click", onPointerOn);
     timerButton.removeEventListener("click", onTimer);
     resetButton.removeEventListener("click", onReset);
+    chase.removeEventListener("pointerdown", onScrubDown);
+    chase.removeEventListener("pointermove", onScrubMove);
+    chase.removeEventListener("pointerup", onScrubUp);
+    chase.removeEventListener("pointercancel", onScrubCancel);
     container.remove();
   };
 }
@@ -511,8 +564,12 @@ export function installRemoteSyncBridge(options: RemoteSyncBridgeOptions): () =>
   const onNavigate = (event: Event): void => {
     if (!synced) return;
     const to = (event as CustomEvent<{ to?: unknown }>).detail?.to;
-    if (to !== "next" && to !== "prev") return;
-    const target = resolveRemoteTarget(options.slides, options.getCurrentPosition(), to);
+    const target =
+      to === "next" || to === "prev"
+        ? resolveRemoteTarget(options.slides, options.getCurrentPosition(), to)
+        : isRemotePosition(to)
+          ? clampRemotePosition(to, options.slides)
+          : null;
     if (target === null) return;
     channel.postMessage(target);
     options.setCurrentPosition(target);
@@ -602,6 +659,8 @@ class RemoteController implements RemoteView {
   private renderedNotesValue: string | null = null;
   private slides: RemoteSlide[] = [];
   private currentPosition: RemotePosition | null = null;
+  /** Candidate shown only on this remote while a finger is on the chase bar. */
+  private scrubPosition: RemotePosition | null = null;
   private timerState: RemoteTimerAnchor | null = null;
   private controlsCleanup: (() => void) | null = null;
   private syncCleanup: (() => void) | null = null;
@@ -628,6 +687,44 @@ class RemoteController implements RemoteView {
     return this.currentPosition?.index ?? null;
   }
 
+  private get displayedPosition(): RemotePosition | null {
+    return this.scrubPosition ?? this.currentPosition;
+  }
+
+  private readonly onScrub = (event: Event): void => {
+    const detail = (event as CustomEvent<unknown>).detail;
+    if (!isScrubDetail(detail)) {
+      this.log.error("Invalid peitho:scrub event");
+      return;
+    }
+    if (detail.phase === "cancel" || !canInteract(this.state)) {
+      this.setScrubPosition(null);
+      return;
+    }
+    const index = indexAtProgress(this.slides, detail.ratio);
+    if (index === null) {
+      this.setScrubPosition(null);
+      return;
+    }
+    if (detail.phase === "move") {
+      this.setScrubPosition({ index, step: 0 });
+      return;
+    }
+    this.setScrubPosition(null);
+    // Releasing on the current slide keeps its reveal step.
+    if (index === this.currentPosition?.index) return;
+    this.bus.dispatchEvent(
+      new CustomEvent("peitho:navigate", { detail: { to: { index, step: 0 } } })
+    );
+  };
+
+  private setScrubPosition(position: RemotePosition | null): void {
+    const previous = this.scrubPosition;
+    if (previous?.index === position?.index && previous?.step === position?.step) return;
+    this.scrubPosition = position;
+    this.render();
+  }
+
   async load(): Promise<void> {
     try {
       const manifest = await this.fetchJson<Manifest>(this.manifestUrl);
@@ -645,6 +742,7 @@ class RemoteController implements RemoteView {
         document: this.doc,
         bus: this.bus
       });
+      this.bus.addEventListener("peitho:scrub", this.onScrub);
       const previewRoot = this.root.querySelector<HTMLElement>('[data-peitho-remote="preview"]');
       if (previewRoot != null) {
         this.previewShell = await this.mountPresentShell({
@@ -688,6 +786,7 @@ class RemoteController implements RemoteView {
   }
 
   destroy(): void {
+    this.bus.removeEventListener("peitho:scrub", this.onScrub);
     this.clearTimerInterval();
     this.pointerCleanup?.();
     this.pointerCleanup = null;
@@ -738,6 +837,7 @@ class RemoteController implements RemoteView {
 
   private setEnded(): void {
     this.state = { kind: "ended" };
+    this.scrubPosition = null;
     this.clearTimerInterval();
     this.render();
   }
@@ -748,21 +848,29 @@ class RemoteController implements RemoteView {
     const container = this.root.querySelector<HTMLElement>(".peitho-remote");
     if (container == null) return;
     container.dataset.peithoEnded = isReadOnly(this.state) ? "true" : "false";
+    container.dataset.peithoScrubbing = this.scrubPosition == null ? "false" : "true";
     const currentPosition = this.currentPosition;
     const currentIndex = currentPosition?.index ?? null;
     const slide = currentIndex == null ? null : manifest.slides[currentIndex];
+    const displayedPosition = this.displayedPosition;
+    const displayedIndex = displayedPosition?.index ?? null;
+    const displayedSlide = displayedIndex == null ? null : manifest.slides[displayedIndex];
     const total = this.slides.length;
 
-    setText(this.root, "title", slideTitle(slide?.text.title));
-    setText(this.root, "counter", currentIndex == null ? `– / ${total}` : `${currentIndex + 1} / ${total}`);
+    setText(this.root, "title", slideTitle(displayedSlide?.text.title));
+    setText(
+      this.root,
+      "counter",
+      displayedIndex == null ? `– / ${total}` : `${displayedIndex + 1} / ${total}`
+    );
 
-    this.renderChase(manifest, currentIndex);
+    this.renderChase(manifest, displayedIndex);
     this.renderPaceStatic(manifest);
     this.renderTimeDependentChrome(manifest, currentIndex);
     this.renderSection(manifest, currentIndex);
     this.renderNotes(slide?.key);
     this.renderButtons(currentPosition);
-    this.syncPreview(currentPosition);
+    this.syncPreview(displayedPosition);
     this.updateTimerInterval();
   }
 
@@ -833,7 +941,7 @@ class RemoteController implements RemoteView {
       delta.hidden = true;
       delta.textContent = "";
       delete delta.dataset.peithoPace;
-      setChaseFill(fill, slideFraction(manifest, currentIndex));
+      setChaseFill(fill, slideFraction(manifest, this.displayedPosition?.index ?? null));
       return;
     }
 
@@ -982,6 +1090,31 @@ function remoteButton(doc: Document, action: "prev" | "next", label: string): HT
     button.append(labelSpan, arrow);
   }
   return button;
+}
+
+function dispatchScrub(bus: EventTarget, detail: ScrubDetail): void {
+  bus.dispatchEvent(new CustomEvent<ScrubDetail>("peitho:scrub", { detail }));
+}
+
+function isScrubDetail(value: unknown): value is ScrubDetail {
+  if (typeof value !== "object" || value === null) return false;
+  const candidate = value as { phase?: unknown; ratio?: unknown };
+  if (candidate.phase === "cancel") return true;
+  return (
+    (candidate.phase === "move" || candidate.phase === "commit") &&
+    isUnitCoordinate(candidate.ratio)
+  );
+}
+
+function isRemotePosition(value: unknown): value is RemotePosition {
+  if (typeof value !== "object" || value === null) return false;
+  const candidate = value as Partial<RemotePosition>;
+  return (
+    Number.isInteger(candidate.index) &&
+    (candidate.index as number) >= 0 &&
+    Number.isInteger(candidate.step) &&
+    (candidate.step as number) >= 0
+  );
 }
 
 function dispatchNavigate(bus: EventTarget, to: "prev" | "next"): void {

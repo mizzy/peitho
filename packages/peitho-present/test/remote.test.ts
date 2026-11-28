@@ -1317,3 +1317,139 @@ it("remote manifest fetch failure is visible", async () => {
   expect(root.textContent).toContain("Failed to load manifest.json: 500");
   expect(root.className).toContain("peitho-remote-error");
 });
+
+function chaseRow(root: HTMLElement): HTMLElement {
+  const el = root.querySelector<HTMLElement>('[data-peitho-remote="chase"]');
+  if (el == null) throw new Error("missing chase row");
+  vi.spyOn(el, "getBoundingClientRect").mockReturnValue({
+    left: 100,
+    right: 300,
+    width: 200,
+    top: 0,
+    bottom: 34,
+    height: 34,
+    x: 100,
+    y: 0,
+    toJSON: () => ({})
+  } as DOMRect);
+  return el;
+}
+
+function scrubEvent(type: string, clientX: number, pointerId = 1): PointerEvent {
+  const event = new MouseEvent(type, {
+    bubbles: true,
+    cancelable: true,
+    button: 0,
+    clientX
+  }) as PointerEvent;
+  Object.defineProperty(event, "pointerId", { configurable: true, value: pointerId });
+  return event;
+}
+
+function text(root: HTMLElement, key: string): string | null | undefined {
+  return root.querySelector<HTMLElement>(`[data-peitho-remote="${key}"]`)?.textContent;
+}
+
+const scrubDeck = (): Manifest =>
+  manifestWithSlides([
+    { key: "a", title: "Alpha" },
+    { key: "b", title: "Bravo", skip: true },
+    { key: "c", title: "Charlie" },
+    { key: "d", title: "Delta" },
+    { key: "e", title: "Echo", revealSteps: 2 }
+  ]);
+
+it("remote chase scrub previews locally and posts only on release", async () => {
+  const previewNavigations: unknown[] = [];
+  const { root, channel } = await mountRemoteForTest(scrubDeck(), mockChannel(), {
+    mountPresentShell: mockMountPresentShell(previewNavigations)
+  });
+  const chase = chaseRow(root);
+
+  // 4 presented slides (a, c, d, e) across 200px: ratio 0.5 rounds to the third (d).
+  chase.dispatchEvent(scrubEvent("pointerdown", 200));
+  expect(text(root, "title")).toBe("Delta");
+  expect(text(root, "counter")).toBe("4 / 5");
+  expect(previewNavigations.at(-1)).toEqual({ to: { index: 3, step: 0 } });
+  expect(root.querySelector<HTMLElement>(".peitho-remote")?.dataset.peithoScrubbing).toBe("true");
+
+  chase.dispatchEvent(scrubEvent("pointermove", 300));
+  expect(text(root, "title")).toBe("Echo");
+  expect(channel.sent).toEqual([]);
+
+  chase.dispatchEvent(scrubEvent("pointerup", 300));
+  expect(channel.sent).toEqual([{ index: 4, step: 0 }]);
+  expect(text(root, "counter")).toBe("5 / 5");
+  expect(root.querySelector<HTMLElement>(".peitho-remote")?.dataset.peithoScrubbing).toBe("false");
+});
+
+it("remote chase scrub never lands on a skipped slide", async () => {
+  const { root, channel } = await mountRemoteForTest(scrubDeck());
+  const chase = chaseRow(root);
+
+  // ratio 0.3 → presented position 1 → slide c (index 2), never the skipped b.
+  chase.dispatchEvent(scrubEvent("pointerdown", 160));
+  chase.dispatchEvent(scrubEvent("pointerup", 160));
+
+  expect(channel.sent).toEqual([{ index: 2, step: 0 }]);
+});
+
+it("remote chase scrub cancel restores the current slide and posts nothing", async () => {
+  const previewNavigations: unknown[] = [];
+  const { root, channel } = await mountRemoteForTest(scrubDeck(), mockChannel(), {
+    mountPresentShell: mockMountPresentShell(previewNavigations)
+  });
+  const chase = chaseRow(root);
+
+  chase.dispatchEvent(scrubEvent("pointerdown", 300));
+  chase.dispatchEvent(scrubEvent("pointercancel", 300));
+
+  expect(channel.sent).toEqual([]);
+  expect(text(root, "title")).toBe("Alpha");
+  expect(previewNavigations.at(-1)).toEqual({ to: { index: 0, step: 0 } });
+});
+
+it("remote chase scrub released on the current slide keeps its reveal step", async () => {
+  const { root, channel } = await mountRemoteForTest(scrubDeck());
+  channel.deliver({ index: 4, step: 1 });
+  const chase = chaseRow(root);
+
+  chase.dispatchEvent(scrubEvent("pointerdown", 200));
+  chase.dispatchEvent(scrubEvent("pointermove", 299));
+  chase.dispatchEvent(scrubEvent("pointerup", 299));
+
+  expect(channel.sent).toEqual([]);
+  expect(text(root, "counter")).toBe("5 / 5");
+});
+
+it("remote chase scrub ignores other pointers while one finger drags", async () => {
+  const { root, channel } = await mountRemoteForTest(scrubDeck());
+  const chase = chaseRow(root);
+
+  chase.dispatchEvent(scrubEvent("pointerdown", 300, 1));
+  chase.dispatchEvent(scrubEvent("pointerdown", 100, 2));
+  chase.dispatchEvent(scrubEvent("pointerup", 100, 2));
+  expect(channel.sent).toEqual([]);
+  chase.dispatchEvent(scrubEvent("pointerup", 300, 1));
+
+  expect(channel.sent).toEqual([{ index: 4, step: 0 }]);
+});
+
+it("remote chase scrub is inert before sync and after the session ends", async () => {
+  const { root, channel } = await mountRemoteForTest(scrubDeck(), mockChannel(), {
+    autoSync: false
+  });
+  const chase = chaseRow(root);
+
+  chase.dispatchEvent(scrubEvent("pointerdown", 300));
+  expect(text(root, "title")).toBe("Alpha");
+  chase.dispatchEvent(scrubEvent("pointerup", 300));
+  expect(channel.sent).toEqual([]);
+
+  channel.deliver({ synced: true });
+  channel.deliver({ close: true });
+  chase.dispatchEvent(scrubEvent("pointerdown", 300));
+  chase.dispatchEvent(scrubEvent("pointerup", 300));
+  expect(channel.sent).toEqual([]);
+  expect(text(root, "title")).toBe("Alpha");
+});

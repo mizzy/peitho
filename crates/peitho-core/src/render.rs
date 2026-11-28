@@ -2615,7 +2615,8 @@ pub fn render_remote_index(aspect_ratio: AspectRatio) -> String {
     .peitho-remote-titlebar { display: flex; align-items: baseline; gap: 12px; }
     .peitho-remote-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 16px; font-weight: 700; line-height: 1.2; color: #f5f7fb; }
     .peitho-remote-counter { flex: 0 0 auto; margin-left: auto; font-size: 16px; font-weight: 700; line-height: 1.2; color: #aab3c2; font-variant-numeric: tabular-nums; }
-    .peitho-remote-chase { position: relative; height: 34px; overflow: visible; }
+    .peitho-remote-chase { position: relative; height: 34px; overflow: visible; touch-action: none; }
+    .peitho-remote-chase::before { content: ""; position: absolute; inset: -10px 0; }
     .peitho-remote-chase[data-peitho-chase="slide"] { height: 6px; }
     .peitho-remote-chase-track { position: absolute; left: 0; right: 0; bottom: 0; height: 6px; border-radius: 999px; background: #232935; overflow: hidden; }
     .peitho-remote-chase-fill { position: absolute; inset: 0 auto 0 0; width: 0%; border-radius: inherit; background: #38bdf8; }
@@ -2624,6 +2625,9 @@ pub fn render_remote_index(aspect_ratio: AspectRatio) -> String {
     .peitho-remote-chase.peitho-remote-chase-overrun .peitho-remote-chase-fill { background: rgba(239,68,68,0.6); }
     .peitho-remote-chase-marker { position: absolute; bottom: 8px; font-size: 17px; line-height: 1; filter: saturate(0.9); transition: left 120ms linear, transform 120ms linear; }
     .peitho-remote-chase-marker[hidden] { display: none; }
+    .peitho-remote[data-peitho-scrubbing="true"] .peitho-remote-chase-marker { transition: none; }
+    .peitho-remote[data-peitho-scrubbing="true"] [data-peitho-remote="marker-rabbit"] { font-size: 24px; }
+    .peitho-remote[data-peitho-scrubbing="true"] .peitho-remote-counter { color: #38bdf8; }
     .peitho-remote-pace { display: flex; align-items: center; gap: 10px; font-size: 14px; font-variant-numeric: tabular-nums; }
     .peitho-remote-timer-button { width: 44px; height: 44px; border-radius: 50%; border: 0; background: #232935; color: #fff; display: inline-grid; place-items: center; flex: 0 0 auto; touch-action: manipulation; }
     .peitho-remote-timer-button[data-peitho-running="true"] { background: rgba(56,189,248,0.18); color: #38bdf8; }
@@ -6609,6 +6613,13 @@ Paragraph after heading.
             ".peitho-remote-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 16px; font-weight: 700;"
         ));
         assert!(html.contains(".peitho-remote-chase { position: relative; height: 34px;"));
+        assert!(html.contains(".peitho-remote-chase { position: relative; height: 34px; overflow: visible; touch-action: none; }"));
+        assert!(html.contains(
+            ".peitho-remote-chase::before { content: \"\"; position: absolute; inset: -10px 0; }"
+        ));
+        assert!(html.contains(".peitho-remote[data-peitho-scrubbing=\"true\"] .peitho-remote-chase-marker { transition: none; }"));
+        assert!(html.contains(".peitho-remote[data-peitho-scrubbing=\"true\"] [data-peitho-remote=\"marker-rabbit\"] { font-size: 24px; }"));
+        assert!(html.contains(".peitho-remote[data-peitho-scrubbing=\"true\"] .peitho-remote-counter { color: #38bdf8; }"));
         assert!(html.contains(".peitho-remote-chase[data-peitho-chase=\"slide\"] { height: 6px;"));
         assert!(html.contains(".peitho-remote-chase-track { position: absolute; left: 0; right: 0; bottom: 0; height: 6px; border-radius: 999px; background: #232935;"));
         assert!(html.contains(".peitho-remote-chase-fill { position: absolute; inset: 0 auto 0 0; width: 0%; border-radius: inherit; background: #38bdf8;"));

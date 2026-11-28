@@ -56,6 +56,18 @@ function slideProgress(slides, index) {
   const position = presentedBefore(slides, index) - (slides[index]?.skip === true ? 1 : 0);
   return Math.min(1, Math.max(0, position / (count - 1)));
 }
+function indexAtProgress(slides, ratio) {
+  const count = presentedCount(slides);
+  if (count === 0) return null;
+  const clamped = Number.isFinite(ratio) ? Math.min(1, Math.max(0, ratio)) : 0;
+  let remaining = Math.round(clamped * (count - 1));
+  for (let i = 0; i < slides.length; i += 1) {
+    if (slides[i].skip) continue;
+    if (remaining === 0) return i;
+    remaining -= 1;
+  }
+  return null;
+}
 
 // src/timeTracker.ts
 var clamp01 = (ratio) => Math.min(Math.max(ratio, 0), 1);
@@ -1613,12 +1625,48 @@ function installRemoteControls(options) {
     }
   };
   const onReset = () => dispatchTimerControl(bus, "reset");
+  let scrubPointerId = null;
+  const scrubRatio = (event) => {
+    const rect = chase.getBoundingClientRect();
+    if (!(rect.width > 0)) return 0;
+    return clamp01((event.clientX - rect.left) / rect.width);
+  };
+  const onScrubDown = (event) => {
+    if (scrubPointerId !== null || hasChordModifier(event) || event.button !== 0) return;
+    scrubPointerId = event.pointerId;
+    if (typeof chase.setPointerCapture === "function") {
+      try {
+        chase.setPointerCapture(event.pointerId);
+      } catch {
+      }
+    }
+    event.preventDefault();
+    dispatchScrub(bus, { phase: "move", ratio: scrubRatio(event) });
+  };
+  const onScrubMove = (event) => {
+    if (scrubPointerId !== event.pointerId) return;
+    dispatchScrub(bus, { phase: "move", ratio: scrubRatio(event) });
+  };
+  const onScrubUp = (event) => {
+    if (scrubPointerId !== event.pointerId) return;
+    scrubPointerId = null;
+    dispatchScrub(bus, { phase: "commit", ratio: scrubRatio(event) });
+  };
+  const onScrubCancel = (event) => {
+    if (scrubPointerId !== event.pointerId) return;
+    scrubPointerId = null;
+    dispatchScrub(bus, { phase: "cancel" });
+  };
   prev.addEventListener("click", onPrev);
   next.addEventListener("click", onNext);
   pointerOff.addEventListener("click", onPointerOff);
   pointerOn.addEventListener("click", onPointerOn);
   timerButton.addEventListener("click", onTimer);
   resetButton.addEventListener("click", onReset);
+  chase.addEventListener("pointerdown", onScrubDown);
+  chase.addEventListener("pointermove", onScrubMove);
+  chase.addEventListener("pointerup", onScrubUp);
+  chase.addEventListener("pointercancel", onScrubCancel);
   const rows = [
     { kind: "dimmable", element: preview },
     { kind: "dimmable", element: titlebar },
@@ -1637,6 +1685,10 @@ function installRemoteControls(options) {
     pointerOn.removeEventListener("click", onPointerOn);
     timerButton.removeEventListener("click", onTimer);
     resetButton.removeEventListener("click", onReset);
+    chase.removeEventListener("pointerdown", onScrubDown);
+    chase.removeEventListener("pointermove", onScrubMove);
+    chase.removeEventListener("pointerup", onScrubUp);
+    chase.removeEventListener("pointercancel", onScrubCancel);
     container.remove();
   };
 }
@@ -1828,8 +1880,7 @@ function installRemoteSyncBridge(options) {
   const onNavigate = (event) => {
     if (!synced) return;
     const to = event.detail?.to;
-    if (to !== "next" && to !== "prev") return;
-    const target = resolveRemoteTarget(options.slides, options.getCurrentPosition(), to);
+    const target = to === "next" || to === "prev" ? resolveRemoteTarget(options.slides, options.getCurrentPosition(), to) : isRemotePosition(to) ? clampRemotePosition(to, options.slides) : null;
     if (target === null) return;
     channel.postMessage(target);
     options.setCurrentPosition(target);
@@ -1910,6 +1961,8 @@ var RemoteController = class {
   renderedNotesValue = null;
   slides = [];
   currentPosition = null;
+  /** Candidate shown only on this remote while a finger is on the chase bar. */
+  scrubPosition = null;
   timerState = null;
   controlsCleanup = null;
   syncCleanup = null;
@@ -1933,6 +1986,40 @@ var RemoteController = class {
   get currentIndex() {
     return this.currentPosition?.index ?? null;
   }
+  get displayedPosition() {
+    return this.scrubPosition ?? this.currentPosition;
+  }
+  onScrub = (event) => {
+    const detail = event.detail;
+    if (!isScrubDetail(detail)) {
+      this.log.error("Invalid peitho:scrub event");
+      return;
+    }
+    if (detail.phase === "cancel" || !canInteract(this.state)) {
+      this.setScrubPosition(null);
+      return;
+    }
+    const index = indexAtProgress(this.slides, detail.ratio);
+    if (index === null) {
+      this.setScrubPosition(null);
+      return;
+    }
+    if (detail.phase === "move") {
+      this.setScrubPosition({ index, step: 0 });
+      return;
+    }
+    this.setScrubPosition(null);
+    if (index === this.currentPosition?.index) return;
+    this.bus.dispatchEvent(
+      new CustomEvent("peitho:navigate", { detail: { to: { index, step: 0 } } })
+    );
+  };
+  setScrubPosition(position) {
+    const previous = this.scrubPosition;
+    if (previous?.index === position?.index && previous?.step === position?.step) return;
+    this.scrubPosition = position;
+    this.render();
+  }
   async load() {
     try {
       const manifest = await this.fetchJson(this.manifestUrl);
@@ -1950,6 +2037,7 @@ var RemoteController = class {
         document: this.doc,
         bus: this.bus
       });
+      this.bus.addEventListener("peitho:scrub", this.onScrub);
       const previewRoot = this.root.querySelector('[data-peitho-remote="preview"]');
       if (previewRoot != null) {
         this.previewShell = await this.mountPresentShell({
@@ -1992,6 +2080,7 @@ var RemoteController = class {
     }
   }
   destroy() {
+    this.bus.removeEventListener("peitho:scrub", this.onScrub);
     this.clearTimerInterval();
     this.pointerCleanup?.();
     this.pointerCleanup = null;
@@ -2036,6 +2125,7 @@ var RemoteController = class {
   }
   setEnded() {
     this.state = { kind: "ended" };
+    this.scrubPosition = null;
     this.clearTimerInterval();
     this.render();
   }
@@ -2045,19 +2135,27 @@ var RemoteController = class {
     const container = this.root.querySelector(".peitho-remote");
     if (container == null) return;
     container.dataset.peithoEnded = isReadOnly(this.state) ? "true" : "false";
+    container.dataset.peithoScrubbing = this.scrubPosition == null ? "false" : "true";
     const currentPosition = this.currentPosition;
     const currentIndex = currentPosition?.index ?? null;
     const slide = currentIndex == null ? null : manifest.slides[currentIndex];
+    const displayedPosition = this.displayedPosition;
+    const displayedIndex = displayedPosition?.index ?? null;
+    const displayedSlide = displayedIndex == null ? null : manifest.slides[displayedIndex];
     const total = this.slides.length;
-    setText(this.root, "title", slideTitle(slide?.text.title));
-    setText(this.root, "counter", currentIndex == null ? `\u2013 / ${total}` : `${currentIndex + 1} / ${total}`);
-    this.renderChase(manifest, currentIndex);
+    setText(this.root, "title", slideTitle(displayedSlide?.text.title));
+    setText(
+      this.root,
+      "counter",
+      displayedIndex == null ? `\u2013 / ${total}` : `${displayedIndex + 1} / ${total}`
+    );
+    this.renderChase(manifest, displayedIndex);
     this.renderPaceStatic(manifest);
     this.renderTimeDependentChrome(manifest, currentIndex);
     this.renderSection(manifest, currentIndex);
     this.renderNotes(slide?.key);
     this.renderButtons(currentPosition);
-    this.syncPreview(currentPosition);
+    this.syncPreview(displayedPosition);
     this.updateTimerInterval();
   }
   renderChase(manifest, currentIndex) {
@@ -2115,7 +2213,7 @@ var RemoteController = class {
       delta.hidden = true;
       delta.textContent = "";
       delete delta.dataset.peithoPace;
-      setChaseFill(fill, slideFraction(manifest, currentIndex));
+      setChaseFill(fill, slideFraction(manifest, this.displayedPosition?.index ?? null));
       return;
     }
     chase.dataset.peithoChase = "time";
@@ -2248,6 +2346,20 @@ function remoteButton(doc, action, label) {
     button.append(labelSpan, arrow);
   }
   return button;
+}
+function dispatchScrub(bus, detail) {
+  bus.dispatchEvent(new CustomEvent("peitho:scrub", { detail }));
+}
+function isScrubDetail(value) {
+  if (typeof value !== "object" || value === null) return false;
+  const candidate = value;
+  if (candidate.phase === "cancel") return true;
+  return (candidate.phase === "move" || candidate.phase === "commit") && isUnitCoordinate2(candidate.ratio);
+}
+function isRemotePosition(value) {
+  if (typeof value !== "object" || value === null) return false;
+  const candidate = value;
+  return Number.isInteger(candidate.index) && candidate.index >= 0 && Number.isInteger(candidate.step) && candidate.step >= 0;
 }
 function dispatchNavigate(bus, to) {
   bus.dispatchEvent(new CustomEvent("peitho:navigate", { detail: { to } }));
