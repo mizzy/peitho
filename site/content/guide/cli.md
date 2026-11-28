@@ -193,8 +193,13 @@ Headings sharing an `accepts="inline" arity="1..*"` slot can be clicked
 separately, keeping the spaces between them during editing. In preview, comment
 nodes mark the headings and separator spaces; layout scripts see these comments
 through `childNodes` or `firstChild`, while CSS selectors and element
-parent-child relationships stay the same. After an inline save, further inline
-edits on that slide wait for the next preview reload; other slides remain editable.
+parent-child relationships stay the same.
+
+After saving slide text, whole-slide source, or speaker notes, inline editing
+pauses across the deck until preview reloads the rebuilt generation. An attempted
+inline edit shows "Inline editing resumes after the deck rebuilds."
+A plain link click inside an annotated block stays on the page. Whole-slide
+editing with `e` remains available.
 
 Not editable, by design: code blocks, generated `code_images` output
 (diagrams, math, embeds), images, a footnote definition's `[^label]:` marker

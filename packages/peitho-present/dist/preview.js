@@ -1244,7 +1244,7 @@ var PreviewShellController = class {
   viewport;
   selectionRangeProvider;
   rangeClientRects;
-  savedInlineSlideKeys = /* @__PURE__ */ new Set();
+  deckWrittenSinceLoad = false;
   restoredState;
   slides = [];
   notes = { version: 1, notes: {} };
@@ -1491,6 +1491,7 @@ var PreviewShellController = class {
     try {
       const response = await postJson(this.fetcher, "/notes", { key, text }, keepalive);
       if (response.ok) {
+        this.deckWrittenSinceLoad = true;
         if (text === "") delete this.notes.notes[key];
         else this.notes.notes[key] = text;
         this.setNotesStatus("");
@@ -1676,6 +1677,7 @@ var PreviewShellController = class {
       return false;
     }
     if (result.status === "saved") {
+      this.deckWrittenSinceLoad = true;
       delete this.sources.sources[result.previousKey];
       this.sources.sources[result.key] = result.body;
       active.view.sourceKey = result.key;
@@ -1703,9 +1705,7 @@ var PreviewShellController = class {
     this.releaseDeferredReload();
   }
   editableClickTarget(slide, host, event) {
-    if (this.mode !== "single" || slide.index !== this.currentIndex || this.savedInlineSlideKeys.has(slide.key)) {
-      return null;
-    }
+    if (this.mode !== "single" || slide.index !== this.currentIndex) return null;
     const shadow = host.shadowRoot;
     if (shadow === null) return null;
     const path = event.composedPath();
@@ -1764,6 +1764,10 @@ var PreviewShellController = class {
   tryStartSlideEdit(editable) {
     if (!this.canStartEdit()) return true;
     if (editable === null) return false;
+    if (this.deckWrittenSinceLoad) {
+      this.setSlideEditStatus("Inline editing resumes after the deck rebuilds.");
+      return true;
+    }
     const { key, target, start, end, old, segment } = editable;
     return this.startSlideEdit(key, target, start, end, old, old, segment);
   }
@@ -1949,6 +1953,7 @@ var PreviewShellController = class {
     try {
       const response = await this.sendSlideEdit(edit, newText, false);
       if (response.ok) {
+        this.deckWrittenSinceLoad = true;
         if (this.activeEdit?.kind === "inline" && this.activeEdit.edit === edit) {
           this.finishSlideEdit(edit, newText);
         }
@@ -1972,7 +1977,6 @@ var PreviewShellController = class {
     this.replaceActiveEdit(null);
     edit.editor.textContent = newText;
     this.restoreSlideEditorAttributes(edit);
-    this.savedInlineSlideKeys.add(edit.key);
     this.setSlideEditStatus("");
   }
   sendSlideEdit(edit, newText, keepalive) {

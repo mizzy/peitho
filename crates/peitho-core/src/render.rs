@@ -44,9 +44,7 @@ pub const EDIT_COMMENT_PREFIX: &str = "peitho-edit ";
 )]
 #[derive(serde::Serialize)]
 struct EditCommentPayload<'a> {
-    #[cfg_attr(any(test, feature = "ts-bindings"), ts(type = "number"))]
     start: usize,
-    #[cfg_attr(any(test, feature = "ts-bindings"), ts(type = "number"))]
     end: usize,
     md: &'a str,
 }
@@ -7946,19 +7944,6 @@ Paragraph after heading.
     }
 
     #[test]
-    fn edit_comment_payload_exports_typescript_contract() {
-        use ts_rs::{Config, TS};
-
-        EditCommentPayload::export_all(&Config::from_env()).unwrap();
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../bindings/EditCommentPayload.ts");
-        let binding = std::fs::read_to_string(path).unwrap();
-        for field in ["start: number", "end: number", "md: string"] {
-            assert!(binding.contains(field), "{binding}");
-        }
-    }
-
-    #[test]
     fn edit_comment_prefix_matches_preview_shell() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../packages/peitho-present/src/preview.ts");
@@ -8354,6 +8339,18 @@ Paragraph after heading.
             html.contains("First<!--peitho-edit null--> <!--peitho-edit null-->Second"),
             "{html}"
         );
+    }
+
+    #[test]
+    fn edit_annotations_marker_literal() {
+        let markdown = "::: {slot=title}\n\n# A - > \"é\"\n\n## Other\n\n:::";
+        let (rendered, _) =
+            render_with_edit_annotations(markdown, multi_title_layout(), EditAnnotations::On);
+        let html = rendered.slides()[0].html();
+        let marker = &html[html.find("<!--").unwrap()..html.find("-->").unwrap() + 3];
+        // Shared literal with preview.test.ts::inline_slot_marker_literal_matches_rust_renderer.
+        let expected = r#"<!--peitho-edit {"start":20,"end":30,"md":"A \u002d \u003e \"é\""}-->"#;
+        assert_eq!(marker.as_bytes(), expected.as_bytes());
     }
 
     #[test]

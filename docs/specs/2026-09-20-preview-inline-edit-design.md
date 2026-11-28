@@ -100,8 +100,11 @@ before every fragment. Reviewed 2026-11-29: null markers also isolate separator
 spaces so editing a heading preserves them, and the `EditCommentPayload` contract
 is generated from Rust into `bindings/EditCommentPayload.ts`. Its JSON payload
 is `{start,end,md}` for a parser-authorized heading or `null` for a noneditable boundary.
-Successful inline saves disable all inline annotations on that slide until
-the generation reloads; other slides stay editable. Range client
+Any successful inline, whole-slide source, or note write pauses new inline edits
+throughout the deck until the generation reloads, because annotations use absolute
+combined-source offsets. A blocked click reports
+`Inline editing resumes after the deck rebuilds.` and a plain annotated-link
+click still cannot navigate; whole-slide `e` editing remains available. Range client
 rectangles identify the clicked segment, without adding annotation elements
 or changing `Off` bytes. See the
 [implementation plan](../plans/2026-11-28-inline-slot-heading-markers.md).)*

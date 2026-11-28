@@ -709,7 +709,7 @@ class PreviewShellController implements PreviewShell {
   private readonly viewport?: () => CanvasViewport;
   private readonly selectionRangeProvider: PreviewSelectionRangeProvider;
   private readonly rangeClientRects: (range: Range) => readonly DOMRectReadOnly[];
-  private readonly savedInlineSlideKeys = new Set<string>();
+  private deckWrittenSinceLoad = false;
   private readonly restoredState: RestoredPreviewState | null;
   private readonly slides: PreviewSlideView[] = [];
   private notes: Notes = { version: 1, notes: {} };
@@ -981,6 +981,7 @@ class PreviewShellController implements PreviewShell {
     try {
       const response = await postJson(this.fetcher, "/notes", { key, text }, keepalive);
       if (response.ok) {
+        this.deckWrittenSinceLoad = true;
         if (text === "") delete this.notes.notes[key];
         else this.notes.notes[key] = text;
         this.setNotesStatus("");
@@ -1195,6 +1196,7 @@ class PreviewShellController implements PreviewShell {
       return false;
     }
     if (result.status === "saved") {
+      this.deckWrittenSinceLoad = true;
       delete this.sources.sources[result.previousKey];
       this.sources.sources[result.key] = result.body;
       active.view.sourceKey = result.key;
@@ -1231,13 +1233,7 @@ class PreviewShellController implements PreviewShell {
     host: HTMLElement,
     event: MouseEvent
   ): EditableClickTarget | null {
-    if (
-      this.mode !== "single" ||
-      slide.index !== this.currentIndex ||
-      this.savedInlineSlideKeys.has(slide.key)
-    ) {
-      return null;
-    }
+    if (this.mode !== "single" || slide.index !== this.currentIndex) return null;
     const shadow = host.shadowRoot;
     if (shadow === null) return null;
     const path = event.composedPath();
@@ -1315,6 +1311,10 @@ class PreviewShellController implements PreviewShell {
   private tryStartSlideEdit(editable: EditableClickTarget | null): boolean {
     if (!this.canStartEdit()) return true;
     if (editable === null) return false;
+    if (this.deckWrittenSinceLoad) {
+      this.setSlideEditStatus("Inline editing resumes after the deck rebuilds.");
+      return true;
+    }
     const { key, target, start, end, old, segment } = editable;
     return this.startSlideEdit(key, target, start, end, old, old, segment);
   }
@@ -1538,6 +1538,7 @@ class PreviewShellController implements PreviewShell {
     try {
       const response = await this.sendSlideEdit(edit, newText, false);
       if (response.ok) {
+        this.deckWrittenSinceLoad = true;
         if (this.activeEdit?.kind === "inline" && this.activeEdit.edit === edit) {
           this.finishSlideEdit(edit, newText);
         }
@@ -1563,7 +1564,6 @@ class PreviewShellController implements PreviewShell {
     this.replaceActiveEdit(null);
     edit.editor.textContent = newText;
     this.restoreSlideEditorAttributes(edit);
-    this.savedInlineSlideKeys.add(edit.key);
     this.setSlideEditStatus("");
   }
 
