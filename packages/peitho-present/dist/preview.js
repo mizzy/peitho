@@ -1244,7 +1244,7 @@ var PreviewShellController = class {
   viewport;
   selectionRangeProvider;
   rangeClientRects;
-  retiredEditMarkers = /* @__PURE__ */ new WeakSet();
+  savedInlineSlideKeys = /* @__PURE__ */ new Set();
   restoredState;
   slides = [];
   notes = { version: 1, notes: {} };
@@ -1703,7 +1703,9 @@ var PreviewShellController = class {
     this.releaseDeferredReload();
   }
   editableClickTarget(slide, host, event) {
-    if (this.mode !== "single" || slide.index !== this.currentIndex) return null;
+    if (this.mode !== "single" || slide.index !== this.currentIndex || this.savedInlineSlideKeys.has(slide.key)) {
+      return null;
+    }
     const shadow = host.shadowRoot;
     if (shadow === null) return null;
     const path = event.composedPath();
@@ -1745,7 +1747,7 @@ var PreviewShellController = class {
     for (let i = 0; i < markers.length; i += 1) {
       const { marker, index } = markers[i];
       const end = markers[i + 1]?.index ?? nodes.length;
-      if (this.retiredEditMarkers.has(marker) || index + 1 === end) continue;
+      if (index + 1 === end) continue;
       const source = parseEditComment(marker);
       if (source === null) continue;
       const range = this.doc.createRange();
@@ -1754,7 +1756,7 @@ var PreviewShellController = class {
       if (this.rangeClientRects(range).some(
         (rect) => rect.width > 0 && rect.height > 0 && event.clientX >= rect.left && event.clientX <= rect.right && event.clientY >= rect.top && event.clientY <= rect.bottom
       )) {
-        return { ...source, segment: { marker, nodes: nodes.slice(index + 1, end) } };
+        return { ...source, segment: { nodes: nodes.slice(index + 1, end) } };
       }
     }
     return null;
@@ -1970,9 +1972,7 @@ var PreviewShellController = class {
     this.replaceActiveEdit(null);
     edit.editor.textContent = newText;
     this.restoreSlideEditorAttributes(edit);
-    if (edit.segment !== void 0) this.retiredEditMarkers.add(edit.segment.marker);
-    edit.target.removeAttribute("data-peitho-src");
-    edit.target.removeAttribute("data-peitho-md");
+    this.savedInlineSlideKeys.add(edit.key);
     this.setSlideEditStatus("");
   }
   sendSlideEdit(edit, newText, keepalive) {

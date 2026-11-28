@@ -96,8 +96,12 @@ inline slot holding more than one fragment carries none. See
 *(Superseded 2026-11-28, [Issue #751](https://github.com/mizzy/peitho/issues/751):
 the [PR #679](https://github.com/mizzy/peitho/pull/679) rule for single-fragment
 slots remains; multi-fragment inline slots now carry one `peitho-edit` comment
-before every fragment. Its JSON payload is `{start,end,md}` for a
-parser-authorized heading or `null` for a noneditable boundary. Range client
+before every fragment. Reviewed 2026-11-29: null markers also isolate separator
+spaces so editing a heading preserves them, and the `EditCommentPayload` contract
+is generated from Rust into `bindings/EditCommentPayload.ts`. Its JSON payload
+is `{start,end,md}` for a parser-authorized heading or `null` for a noneditable boundary.
+Successful inline saves disable all inline annotations on that slide until
+the generation reloads; other slides stay editable. Range client
 rectangles identify the clicked segment, without adding annotation elements
 or changing `Off` bytes. See the
 [implementation plan](../plans/2026-11-28-inline-slot-heading-markers.md).)*
@@ -108,8 +112,9 @@ tracks each fragment's range inside the joined run
 `fragment_span.start + (event.start - source.range.start)`. The element
 annotation is emitted where the renderer already normalizes events.
 
-Shipping the source in an attribute means **no new file, no new fetch, and no
-new contract type**. The cost is larger preview HTML, which is local-only.
+Shipping the source in preview HTML means **no new data file or fetch**; the
+marker payload has a generated TypeScript contract. The cost is larger preview
+HTML, which is local-only.
 
 With `Off` the output is byte-identical to today (pinned by a test over the
 example decks). `dist/`, PDF, lint, and present never see the attributes by

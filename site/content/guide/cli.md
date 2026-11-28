@@ -190,9 +190,11 @@ runs, and the preview reloads on the same slide.
   to the included file, not to the deck that includes it.
 
 Headings sharing an `accepts="inline" arity="1..*"` slot can be clicked
-separately. In preview, these slots contain comment nodes that layout scripts
-see through `childNodes` or `firstChild`; CSS selectors and element
-parent-child relationships stay the same.
+separately, keeping the spaces between them during editing. In preview, comment
+nodes mark the headings and separator spaces; layout scripts see these comments
+through `childNodes` or `firstChild`, while CSS selectors and element
+parent-child relationships stay the same. After an inline save, further inline
+edits on that slide wait for the next preview reload; other slides remain editable.
 
 Not editable, by design: code blocks, generated `code_images` output
 (diagrams, math, embeds), images, a footnote definition's `[^label]:` marker

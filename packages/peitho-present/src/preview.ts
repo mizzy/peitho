@@ -1,3 +1,4 @@
+import type { EditCommentPayload } from "../../../bindings/EditCommentPayload";
 import type { Manifest } from "../../../bindings/Manifest";
 import type { ManifestSlide } from "../../../bindings/ManifestSlide";
 import type { Notes } from "../../../bindings/Notes";
@@ -133,7 +134,6 @@ type HintToken =
 type HintTokens = readonly HintToken[];
 
 type InlineEditSegment = {
-  marker: Comment;
   nodes: Node[];
 };
 
@@ -336,7 +336,7 @@ function parseEditComment(marker: Comment): InlineEditSource | null {
   try {
     const value: unknown = JSON.parse(marker.data.slice(EDIT_COMMENT_PREFIX.length));
     if (typeof value !== "object" || value === null) return null;
-    const payload = value as { start?: unknown; end?: unknown; md?: unknown };
+    const payload = value as Partial<EditCommentPayload>;
     if (
       typeof payload.start !== "number" ||
       !Number.isSafeInteger(payload.start) ||
@@ -709,7 +709,7 @@ class PreviewShellController implements PreviewShell {
   private readonly viewport?: () => CanvasViewport;
   private readonly selectionRangeProvider: PreviewSelectionRangeProvider;
   private readonly rangeClientRects: (range: Range) => readonly DOMRectReadOnly[];
-  private readonly retiredEditMarkers = new WeakSet<Comment>();
+  private readonly savedInlineSlideKeys = new Set<string>();
   private readonly restoredState: RestoredPreviewState | null;
   private readonly slides: PreviewSlideView[] = [];
   private notes: Notes = { version: 1, notes: {} };
@@ -1231,7 +1231,13 @@ class PreviewShellController implements PreviewShell {
     host: HTMLElement,
     event: MouseEvent
   ): EditableClickTarget | null {
-    if (this.mode !== "single" || slide.index !== this.currentIndex) return null;
+    if (
+      this.mode !== "single" ||
+      slide.index !== this.currentIndex ||
+      this.savedInlineSlideKeys.has(slide.key)
+    ) {
+      return null;
+    }
     const shadow = host.shadowRoot;
     if (shadow === null) return null;
     const path = event.composedPath();
@@ -1287,7 +1293,7 @@ class PreviewShellController implements PreviewShell {
     for (let i = 0; i < markers.length; i += 1) {
       const { marker, index } = markers[i];
       const end = markers[i + 1]?.index ?? nodes.length;
-      if (this.retiredEditMarkers.has(marker) || index + 1 === end) continue;
+      if (index + 1 === end) continue;
       const source = parseEditComment(marker);
       if (source === null) continue;
       const range = this.doc.createRange();
@@ -1300,7 +1306,7 @@ class PreviewShellController implements PreviewShell {
           event.clientY >= rect.top && event.clientY <= rect.bottom
         )
       ) {
-        return { ...source, segment: { marker, nodes: nodes.slice(index + 1, end) } };
+        return { ...source, segment: { nodes: nodes.slice(index + 1, end) } };
       }
     }
     return null;
@@ -1557,9 +1563,7 @@ class PreviewShellController implements PreviewShell {
     this.replaceActiveEdit(null);
     edit.editor.textContent = newText;
     this.restoreSlideEditorAttributes(edit);
-    if (edit.segment !== undefined) this.retiredEditMarkers.add(edit.segment.marker);
-    edit.target.removeAttribute("data-peitho-src");
-    edit.target.removeAttribute("data-peitho-md");
+    this.savedInlineSlideKeys.add(edit.key);
     this.setSlideEditStatus("");
   }
 

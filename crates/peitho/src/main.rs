@@ -3870,7 +3870,7 @@ fn reject_preview_edit_annotations_in_dir(
                 relative.display()
             )
         })?;
-        let annotation = peitho_core::find_edit_annotation_attribute(&html).map_err(|err| {
+        let annotation = peitho_core::find_edit_annotation(&html).map_err(|err| {
             let message = err.message;
             miette::miette!(
                 help = "run `peitho build` again",
@@ -3880,14 +3880,9 @@ fn reject_preview_edit_annotations_in_dir(
             )
         })?;
         if let Some(annotation) = annotation {
-            let kind = if annotation == peitho_core::EDIT_COMMENT_PREFIX {
-                "comment"
-            } else {
-                "attribute"
-            };
             return Err(publish_contamination_error(format!(
-                "distribution contains preview-only {kind} {}: {}",
-                annotation.trim_end(),
+                "distribution contains preview-only {}: {}",
+                annotation.display_name(),
                 relative.display()
             )));
         }
