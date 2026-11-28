@@ -419,6 +419,14 @@ bar, in portrait or landscape, with iOS safe-area insets already accounted for:
 
 </div>
 
+### Jumping with the progress bar
+
+Drag a finger along the remote's progress bar (the rabbit marks the current
+slide) to jump to another slide. While you drag, only the remote moves: its
+preview, title, and counter follow your finger, and the slides window stays
+put. Lifting the finger jumps there at the slide's first reveal step. Skipped
+slides are never a target, and releasing on the current slide changes nothing.
+
 ### Laser pointer
 
 The remote's Off / Pointer toggle turns its slide preview into a laser pointer.
