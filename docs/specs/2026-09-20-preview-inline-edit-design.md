@@ -93,6 +93,15 @@ theme CSS sees, so the attributes now sit on the slot's own `<span>` and an
 inline slot holding more than one fragment carries none. See
 `docs/plans/2026-09-27-inline-slot-edit-annotation.md`.)*
 
+*(Superseded 2026-11-28, [Issue #751](https://github.com/mizzy/peitho/issues/751):
+the [PR #679](https://github.com/mizzy/peitho/pull/679) rule for single-fragment
+slots remains; multi-fragment inline slots now carry one `peitho-edit` comment
+before every fragment. Its JSON payload is `{start,end,md}` for a
+parser-authorized heading or `null` for a noneditable boundary. Range client
+rectangles identify the clicked segment, without adding annotation elements
+or changing `Off` bytes. See the
+[implementation plan](../plans/2026-11-28-inline-slot-heading-markers.md).)*
+
 The renderer already iterates body Markdown with `into_offset_iter()` and
 tracks each fragment's range inside the joined run
 (`BodyMarkdownSource.range`), so the absolute offset of an event is

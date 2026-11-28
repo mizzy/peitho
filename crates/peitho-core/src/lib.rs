@@ -70,7 +70,7 @@ pub use rehearsal::{
 pub use render::{
     find_edit_annotation_attribute, render_deck, render_distribution_index, render_lint_document,
     render_pdf_document, render_present_index, render_presenter_index, render_preview_error_index,
-    render_preview_index, render_remote_index, EditAnnotations,
+    render_preview_index, render_remote_index, EditAnnotations, EDIT_COMMENT_PREFIX,
 };
 pub use slide_source::{slide_sources_json, SlideSources};
 pub use theme::{build_theme_css, theme_fonts, CssFile, OverrideKeys, ThemeCss, ThemeFontAsset};

@@ -182,6 +182,21 @@ fn publish_rejects_preview_edit_markdown_attribute() {
     assert_publish_rejects_preview_edit_annotation("data-peitho-md", "raw");
 }
 
+#[test]
+fn publish_rejects_preview_edit_marker() {
+    let dir = tempdir().unwrap();
+    let dist = dir.path().join("dist");
+    let slide = "slides/000-arch-1.html";
+    write_valid_dist(&dist);
+    fs::write(
+        dist.join(slide),
+        r#"<section data-slide-key="arch-1"><span><!--peitho-edit null-->body</span></section>"#,
+    )
+    .unwrap();
+
+    assert_publish_rejects_annotation_at(&dist, "peitho-edit", slide);
+}
+
 fn assert_publish_rejects_preview_edit_annotation(attribute: &str, value: &str) {
     let dir = tempdir().unwrap();
     let dist = dir.path().join("dist");
@@ -306,6 +321,7 @@ fn publish_accepts_slide_text_mentioning_preview_edit_attribute_names() {
             "<p>Attributes data-peitho-src and data-peitho-md are preview-only.</p>",
             "<pre><code>&lt;p data-peitho-src=&quot;1-4&quot; ",
             "data-peitho-md=&quot;raw&quot;&gt;&lt;/p&gt;</code></pre>",
+            "<code>&lt;!--peitho-edit null--&gt;</code>",
             "</section>"
         ),
     )

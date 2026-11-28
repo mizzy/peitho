@@ -2,8 +2,8 @@ use std::{cell::Cell, collections::BTreeMap, error::Error, fmt::Write as _, ops:
 
 use html_escape::{encode_double_quoted_attribute, encode_text};
 use lol_html::{
-    element, errors::RewritingError, html_content::ContentType, rewrite_str, HtmlRewriter,
-    RewriteStrSettings, Settings,
+    doc_comments, element, errors::RewritingError, html_content::ContentType, rewrite_str,
+    HtmlRewriter, RewriteStrSettings, Settings,
 };
 use pulldown_cmark::{
     html, Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd,
@@ -34,6 +34,15 @@ const CODE_EMPHASIS_CSS: &str = include_str!("../assets/code-emphasis.css");
 const CODE_TITLE_CSS: &str = include_str!("../assets/code-title.css");
 const EDIT_SOURCE_SPAN_ATTRIBUTE: &str = "data-peitho-src";
 const EDIT_MARKDOWN_ATTRIBUTE: &str = "data-peitho-md";
+/// Prefix of preview-only edit marker comment contents (without HTML delimiters).
+pub const EDIT_COMMENT_PREFIX: &str = "peitho-edit ";
+
+#[derive(serde::Serialize)]
+struct EditCommentPayload<'a> {
+    start: usize,
+    end: usize,
+    md: &'a str,
+}
 
 pub(crate) fn code_emphasis_css() -> &'static str {
     CODE_EMPHASIS_CSS
@@ -413,11 +422,6 @@ fn render_slot(
                     render_heading_inline_fragment(fragment, footnote_numbers, edit_annotations)
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let body = rendered_fragments
-                .iter()
-                .map(|(html, _)| html.as_str())
-                .collect::<Vec<_>>()
-                .join(" ");
             let mut html = format!(r#"<span class="{class_name}""#);
             if let Some(span) = fragments.iter().find_map(SourceFragment::reveal_span) {
                 // check.rs rejects revealed fragments that share an inline
@@ -431,7 +435,15 @@ fn render_slot(
                 push_edit_annotation_attributes(&mut html, annotation);
             }
             html.push('>');
-            html.push_str(&body);
+            for (index, (body, annotation)) in rendered_fragments.iter().enumerate() {
+                if index > 0 {
+                    html.push(' ');
+                }
+                if edit_annotations == EditAnnotations::On && rendered_fragments.len() > 1 {
+                    push_edit_annotation_comment(&mut html, annotation.as_ref());
+                }
+                html.push_str(body);
+            }
             html.push_str("</span>");
             html
         }
@@ -1372,6 +1384,20 @@ fn push_edit_annotation_attributes(html: &mut String, annotation: &EditAnnotatio
     ));
 }
 
+fn push_edit_annotation_comment(html: &mut String, annotation: Option<&EditAnnotation>) {
+    let payload = annotation.map(|annotation| EditCommentPayload {
+        start: annotation.source_span.start,
+        end: annotation.source_span.end,
+        md: &annotation.markdown,
+    });
+    let json = serde_json::to_string(&payload)
+        .expect("edit marker numbers and strings serialize")
+        .replace('-', r"\u002d")
+        .replace('>', r"\u003e");
+    write!(html, "<!--{EDIT_COMMENT_PREFIX}{json}-->").unwrap();
+}
+
+/// Finds preview-only metadata on real HTML attributes or marker comments.
 pub fn find_edit_annotation_attribute(html: &str) -> Result<Option<&'static str>> {
     let found: Cell<Option<&'static str>> = Cell::new(None);
     let source_span_selector = format!("[{EDIT_SOURCE_SPAN_ATTRIBUTE}]");
@@ -1380,6 +1406,12 @@ pub fn find_edit_annotation_attribute(html: &str) -> Result<Option<&'static str>
     rewrite_str(
         html,
         RewriteStrSettings {
+            document_content_handlers: vec![doc_comments!(|comment| {
+                if found.get().is_none() && comment.text().starts_with(EDIT_COMMENT_PREFIX) {
+                    found.set(Some(EDIT_COMMENT_PREFIX));
+                }
+                Ok(())
+            })],
             element_content_handlers: vec![
                 element!(source_span_selector.as_str(), |_| {
                     if found.get().is_none() {
@@ -7836,7 +7868,7 @@ Paragraph after heading.
         )
     }
 
-    fn strip_edit_annotation_attributes(html: &str) -> String {
+    fn strip_edit_annotations(html: &str) -> String {
         let stripped = rewrite_str(
             html,
             RewriteStrSettings {
@@ -7849,6 +7881,12 @@ Paragraph after heading.
                     element.remove_attribute("data-peitho-md");
                     Ok(())
                 })],
+                document_content_handlers: vec![doc_comments!(|comment| {
+                    if comment.text().starts_with(EDIT_COMMENT_PREFIX) {
+                        comment.remove();
+                    }
+                    Ok(())
+                })],
                 ..RewriteStrSettings::new()
             },
         )
@@ -7856,6 +7894,35 @@ Paragraph after heading.
         assert!(!stripped.contains("data-peitho-src"), "{html}");
         assert!(!stripped.contains("data-peitho-md"), "{html}");
         stripped
+    }
+
+    fn edit_comment_payloads(html: &str) -> Vec<serde_json::Value> {
+        let mut payloads = Vec::new();
+        rewrite_str(
+            html,
+            RewriteStrSettings {
+                document_content_handlers: vec![lol_html::doc_comments!(|comment| {
+                    if let Some(payload) = comment.text().strip_prefix(EDIT_COMMENT_PREFIX) {
+                        assert!(!payload.contains(['-', '>']), "{payload}");
+                        payloads.push(serde_json::from_str(payload).unwrap());
+                    }
+                    Ok(())
+                })],
+                ..RewriteStrSettings::new()
+            },
+        )
+        .unwrap();
+        payloads
+    }
+
+    #[test]
+    fn strip_edit_annotations_preserves_elements_and_unrelated_comments() {
+        let html =
+            r#"<span><!-- ordinary --><!--peitho-edit null--><span><em>text</em></span></span>"#;
+        assert_eq!(
+            strip_edit_annotations(html),
+            r#"<span><!-- ordinary --><span><em>text</em></span></span>"#
+        );
     }
 
     #[test]
@@ -7876,10 +7943,27 @@ Paragraph after heading.
         let html = concat!(
             "<p>Attributes data-peitho-src and data-peitho-md are preview-only.</p>",
             "<pre><code>&lt;p data-peitho-src=&quot;1-4&quot; ",
-            "data-peitho-md=&quot;raw&quot;&gt;&lt;/p&gt;</code></pre>"
+            "data-peitho-md=&quot;raw&quot;&gt;&lt;/p&gt;</code></pre>",
+            "<code>&lt;!--peitho-edit null--&gt;</code>",
+            "<script>const example = '<!--peitho-edit null-->';</script>",
+            "<!-- Example: peitho-edit null -->"
         );
 
         assert_eq!(find_edit_annotation_attribute(html).unwrap(), None);
+    }
+
+    #[test]
+    fn find_edit_annotation_attribute_detects_marker_comments() {
+        for html in [
+            "<!--peitho-edit null--><section>body</section>",
+            "<section><span><!--peitho-edit {broken}-->body</span></section>",
+        ] {
+            assert_eq!(
+                find_edit_annotation_attribute(html).unwrap(),
+                Some(EDIT_COMMENT_PREFIX),
+                "{html}"
+            );
+        }
     }
 
     #[test]
@@ -7895,7 +7979,7 @@ Paragraph after heading.
     }
 
     #[test]
-    fn edit_annotations_on_minus_attributes_equals_off() {
+    fn edit_annotations_on_minus_annotations_equals_off() {
         type LayoutFactory = fn() -> Layout;
         let cases: &[(&str, &str, LayoutFactory)] = &[
             (
@@ -7960,6 +8044,11 @@ Paragraph after heading.
                 multi_title_layout,
             ),
             (
+                "inline slot mixed eligibility",
+                "::: {slot=title}\n\n# First\n\n## Second <!-- note -->\n\n:::",
+                multi_title_layout,
+            ),
+            (
                 "revealed paragraph",
                 "::: {reveal}\n\nrevealed paragraph\n\n:::",
                 body_only_layout,
@@ -7977,9 +8066,9 @@ Paragraph after heading.
             let (off, _) = render_with_edit_annotations(markdown, layout(), EditAnnotations::Off);
             let (on, _) = render_with_edit_annotations(markdown, layout(), EditAnnotations::On);
             let off_html = off.slides()[0].html();
-            let on_without_attributes = strip_edit_annotation_attributes(on.slides()[0].html());
+            let on_without_annotations = strip_edit_annotations(on.slides()[0].html());
 
-            assert_eq!(on_without_attributes, off_html, "{name}");
+            assert_eq!(on_without_annotations, off_html, "{name}");
         }
     }
 
@@ -8132,15 +8221,64 @@ Paragraph after heading.
     }
 
     #[test]
-    fn edit_annotations_on_omits_annotation_for_multiple_inline_fragments() {
+    fn edit_annotations_on_marks_each_multi_inline_fragment_with_comment() {
         let markdown = "::: {slot=title}\n\n# First *heading*\n\n## Second **heading**\n\n:::";
-        let (rendered, _) =
+        let (rendered, spans) =
             render_with_edit_annotations(markdown, multi_title_layout(), EditAnnotations::On);
         let html = rendered.slides()[0].html();
 
         assert!(html.contains(r#"<span class="slot-title">"#), "{html}");
         assert!(!html.contains("data-peitho-src"), "{html}");
         assert!(!html.contains("data-peitho-md"), "{html}");
+        let payloads = edit_comment_payloads(html);
+        assert_eq!(payloads.len(), 2, "{html}");
+        for (payload, span) in payloads.iter().zip(&spans) {
+            assert_eq!(
+                *payload,
+                serde_json::json!({
+                    "start": span.start,
+                    "end": span.end,
+                    "md": &markdown[span.start..span.end],
+                })
+            );
+        }
+        assert_eq!(html.matches("<span").count(), 1, "{html}");
+        let (off, _) =
+            render_with_edit_annotations(markdown, multi_title_layout(), EditAnnotations::Off);
+        assert!(off.slides()[0].html().contains(
+            r#"<span class="slot-title">First <em>heading</em> Second <strong>heading</strong></span>"#
+        ));
+    }
+
+    #[test]
+    fn edit_annotations_on_marks_ineligible_inline_fragment_boundary() {
+        let markdown = "::: {slot=title}\n\n# First\n\n## Second <!-- note -->\n\n:::";
+        let (rendered, spans) =
+            render_with_edit_annotations(markdown, multi_title_layout(), EditAnnotations::On);
+        assert_eq!(spans.len(), 1);
+        let html = rendered.slides()[0].html();
+        let payloads = edit_comment_payloads(html);
+        assert_eq!(payloads.len(), 2, "{html}");
+        assert!(payloads[0].is_object());
+        assert!(payloads[1].is_null());
+        assert!(html.contains("<!--peitho-edit null-->Second"), "{html}");
+    }
+
+    #[test]
+    fn edit_annotations_marker_json_is_comment_safe_and_round_trips_markdown() {
+        let markdown = concat!(
+            "::: {slot=title}\r\n\r\n",
+            "# `-- --> > - \"quote\" & \\u002d` 日本 -\r\n\r\n",
+            "Next\r\nline\r\n====\r\n\r\n:::",
+        );
+        let (rendered, spans) =
+            render_with_edit_annotations(markdown, multi_title_layout(), EditAnnotations::On);
+        let payloads = edit_comment_payloads(rendered.slides()[0].html());
+        assert_eq!(payloads.len(), 2);
+        for (payload, span) in payloads.iter().zip(&spans) {
+            assert_eq!(payload["md"], &markdown[span.start..span.end]);
+        }
+        assert!(payloads[1]["md"].as_str().unwrap().contains("\r\n"));
     }
 
     #[test]
