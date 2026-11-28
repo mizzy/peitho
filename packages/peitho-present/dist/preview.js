@@ -1244,7 +1244,7 @@ var PreviewShellController = class {
   viewport;
   selectionRangeProvider;
   rangeClientRects;
-  deckWrittenSinceLoad = false;
+  retiredEditMarkers = /* @__PURE__ */ new WeakSet();
   restoredState;
   slides = [];
   notes = { version: 1, notes: {} };
@@ -1491,7 +1491,6 @@ var PreviewShellController = class {
     try {
       const response = await postJson(this.fetcher, "/notes", { key, text }, keepalive);
       if (response.ok) {
-        this.deckWrittenSinceLoad = true;
         if (text === "") delete this.notes.notes[key];
         else this.notes.notes[key] = text;
         this.setNotesStatus("");
@@ -1677,7 +1676,6 @@ var PreviewShellController = class {
       return false;
     }
     if (result.status === "saved") {
-      this.deckWrittenSinceLoad = true;
       delete this.sources.sources[result.previousKey];
       this.sources.sources[result.key] = result.body;
       active.view.sourceKey = result.key;
@@ -1741,33 +1739,36 @@ var PreviewShellController = class {
   }
   editableInlineSlotSegment(target, event) {
     const nodes = Array.from(target.childNodes);
+    const child = event.composedPath().find(
+      (candidate) => candidate instanceof Element && candidate.parentNode === target
+    );
+    const childIndex = child === void 0 ? -1 : nodes.indexOf(child);
     const markers = nodes.flatMap(
       (node, index) => node instanceof Comment && node.data.startsWith(EDIT_COMMENT_PREFIX) ? [{ marker: node, index }] : []
     );
     for (let i = 0; i < markers.length; i += 1) {
       const { marker, index } = markers[i];
       const end = markers[i + 1]?.index ?? nodes.length;
-      if (index + 1 === end) continue;
+      if (childIndex >= 0 && (childIndex <= index || childIndex >= end)) continue;
+      if (this.retiredEditMarkers.has(marker) || index + 1 === end) continue;
       const source = parseEditComment(marker);
       if (source === null) continue;
-      const range = this.doc.createRange();
-      range.setStart(target, index + 1);
-      range.setEnd(target, end);
-      if (this.rangeClientRects(range).some(
-        (rect) => rect.width > 0 && rect.height > 0 && event.clientX >= rect.left && event.clientX <= rect.right && event.clientY >= rect.top && event.clientY <= rect.bottom
-      )) {
-        return { ...source, segment: { nodes: nodes.slice(index + 1, end) } };
+      if (childIndex < 0) {
+        const range = this.doc.createRange();
+        range.setStart(target, index + 1);
+        range.setEnd(target, end);
+        const hit = this.rangeClientRects(range).some(
+          (rect) => rect.width > 0 && rect.height > 0 && event.clientX >= rect.left && event.clientX <= rect.right && event.clientY >= rect.top && event.clientY <= rect.bottom
+        );
+        if (!hit) continue;
       }
+      return { ...source, segment: { marker, nodes: nodes.slice(index + 1, end) } };
     }
     return null;
   }
   tryStartSlideEdit(editable) {
     if (!this.canStartEdit()) return true;
     if (editable === null) return false;
-    if (this.deckWrittenSinceLoad) {
-      this.setSlideEditStatus("Inline editing resumes after the deck rebuilds.");
-      return true;
-    }
     const { key, target, start, end, old, segment } = editable;
     return this.startSlideEdit(key, target, start, end, old, old, segment);
   }
@@ -1953,7 +1954,6 @@ var PreviewShellController = class {
     try {
       const response = await this.sendSlideEdit(edit, newText, false);
       if (response.ok) {
-        this.deckWrittenSinceLoad = true;
         if (this.activeEdit?.kind === "inline" && this.activeEdit.edit === edit) {
           this.finishSlideEdit(edit, newText);
         }
@@ -1977,6 +1977,9 @@ var PreviewShellController = class {
     this.replaceActiveEdit(null);
     edit.editor.textContent = newText;
     this.restoreSlideEditorAttributes(edit);
+    if (edit.segment !== void 0) this.retiredEditMarkers.add(edit.segment.marker);
+    edit.target.removeAttribute("data-peitho-src");
+    edit.target.removeAttribute("data-peitho-md");
     this.setSlideEditStatus("");
   }
   sendSlideEdit(edit, newText, keepalive) {

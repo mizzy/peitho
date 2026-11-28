@@ -523,27 +523,27 @@ function dispatchShadowClick(target: Element, init: MouseEventInit = {}): MouseE
   return event;
 }
 
-async function mountInlineSlotForTest(display = "inline", fixture?: InlineEditFetchFixture) {
+async function mountInlineSlotForTest(display = "inline") {
   let slot: HTMLSpanElement;
   const markers: Comment[] = [];
+  const rangeClientRects = vi.fn((range: Range) => {
+    expect(range.startContainer).toBe(slot);
+    expect(range.endContainer).toBe(slot);
+    const nodes = Array.from(slot.childNodes);
+    const marker = nodes[range.startOffset - 1];
+    const index = markers.indexOf(marker as Comment);
+    expect(index).toBeGreaterThanOrEqual(0);
+    expect(range.endOffset).toBe(
+      index + 1 < markers.length ? nodes.indexOf(markers[index + 1]) : nodes.length
+    );
+    return index === 0
+      ? [boundingRect(10, 10, 80, 20)]
+      : index === 2
+        ? [boundingRect(10, 40, 80, 20), boundingRect(10, 70, 80, 20)]
+        : [boundingRect(10, 100, 80, 20)];
+  });
   const context = await mountInlineEditForTest({
-    fixture,
-    rangeClientRects(range) {
-      expect(range.startContainer).toBe(slot);
-      expect(range.endContainer).toBe(slot);
-      const nodes = Array.from(slot.childNodes);
-      const marker = nodes[range.startOffset - 1];
-      const index = markers.indexOf(marker as Comment);
-      expect(index).toBeGreaterThanOrEqual(0);
-      expect(range.endOffset).toBe(
-        index + 1 < markers.length ? nodes.indexOf(markers[index + 1]) : nodes.length
-      );
-      return index === 0
-        ? [boundingRect(10, 10, 80, 20)]
-        : index === 2
-          ? [boundingRect(10, 40, 80, 20), boundingRect(10, 70, 80, 20)]
-          : [boundingRect(10, 100, 80, 20)];
-    }
+    rangeClientRects
   });
   const shadow = slideShadow(context.root, "intro");
   slot = document.createElement("span");
@@ -565,7 +565,7 @@ async function mountInlineSlotForTest(display = "inline", fixture?: InlineEditFe
   slot.append(markers[0], "First ", emphasis, markers[1], " ", markers[2], "Second ", link,
     markers[3], " ", markers[4], "Ineligible heading");
   shadow.querySelector("section")!.append(slot);
-  return { ...context, slot, markers, link, payload };
+  return { ...context, slot, markers, link, payload, rangeClientRects };
 }
 
 function injectedEditorRange(start: number | "end", end = start): {
@@ -4372,7 +4372,7 @@ it("source_edit_request_obeys_single_mode_and_one_edit_union", async () => {
   const bus = new EventTarget();
   const fixture = sourceEditFetchFixture();
   let viewport = { width: 1280, height: 720 };
-  let { root, shell } = await mountInlineEditForTest({
+  const { root, shell } = await mountInlineEditForTest({
     mode: "grid",
     bus,
     fixture,
@@ -4395,18 +4395,6 @@ it("source_edit_request_obeys_single_mode_and_one_edit_union", async () => {
   expect(root.querySelector('[data-peitho-preview="source"]')).toBeNull();
   fixture.resolveNotesPost(okJson({ saved: true }));
   await vi.waitFor(() => expect(shell.currentIndex).toBe(1));
-
-  const reload = vi.fn();
-  shell.requestGenerationReload(shell.generation + 1, reload);
-  expect(reload).toHaveBeenCalledTimes(1);
-  shell.destroy();
-  shells.pop();
-  ({ root, shell } = await mountInlineEditForTest({
-    index: 1,
-    bus,
-    fixture,
-    viewport: () => viewport
-  }));
 
   bus.dispatchEvent(new CustomEvent("peitho:sourceeditrequest"));
   const textarea = root.querySelector<HTMLTextAreaElement>(
@@ -5930,7 +5918,7 @@ it("inline_edit_display_contents_uses_an_inner_editor_and_restores_on_cancel_or_
 });
 
 it.each(["inline", "contents"])(
-  "inline_slot_marker_click_saves_only_second_segment (%s)",
+  "inline_slot_marker_commit_retires_only_saved_segment (%s)",
   async (display) => {
     const { slot, markers, link, payload, fixture } = await mountInlineSlotForTest(display);
     const original = Array.from(slot.childNodes);
@@ -5958,17 +5946,44 @@ it.each(["inline", "contents"])(
     expect(editor.textContent).toBe("Changed **second**");
     expectSameNodes(slot.childNodes, [...original.slice(0, 6), editor, ...original.slice(8)]);
     expect(markers.map((marker) => marker.data)).toEqual(markerData);
-    dispatchShadowClick(editor, { clientX: 20, clientY: 45 });
+    dispatchShadowClick(editor, { clientX: 20, clientY: 20 });
     expect(slot.querySelector("[contenteditable]")).toBeNull();
+    const other = slot.querySelector<HTMLElement>("em")!;
+    dispatchShadowClick(other, { clientX: 20, clientY: 75 });
+    const otherEditor = slot.querySelector<HTMLElement>("[contenteditable]");
+    expect(otherEditor).not.toBeNull();
+    expect(otherEditor!.textContent).toBe("First *heading*");
+    press(otherEditor!, "Escape");
   }
 );
 
+it("inline_slot_marker_element_descendant_uses_dom_position_without_geometry", async () => {
+  const { slot, markers, link, payload, rangeClientRects } = await mountInlineSlotForTest();
+  const child = document.createElement("strong");
+  child.textContent = "link";
+  link.replaceChildren(child);
+  // These coordinates hit the first segment's mocked rect, but the link is in the second.
+  const click = dispatchShadowClick(child, { clientX: 20, clientY: 20 });
+  expect(click.defaultPrevented).toBe(true);
+  const editor = slot.querySelector<HTMLElement>("[contenteditable]")!;
+  expect(editor.textContent).toBe(payload.md);
+  expect(rangeClientRects).not.toHaveBeenCalled();
+  press(editor, "Escape");
+  for (const value of ["null", "{broken}"]) {
+    markers[2].data = EDIT_COMMENT_PREFIX + value;
+    dispatchShadowClick(child, { clientX: 20, clientY: 20 });
+    expect(slot.querySelector("[contenteditable]")).toBeNull();
+    expect(rangeClientRects).not.toHaveBeenCalled();
+  }
+});
+
 it("inline_slot_marker_first_segment_preserves_separator", async () => {
-  const { slot, fixture } = await mountInlineSlotForTest();
+  const { slot, fixture, rangeClientRects } = await mountInlineSlotForTest();
   const separator = Array.from(slot.childNodes).find(
     (node) => node instanceof Text && node.data === " "
   )!;
   dispatchShadowClick(slot, { clientX: 20, clientY: 20 });
+  expect(rangeClientRects).toHaveBeenCalled();
   const editor = slot.querySelector<HTMLElement>("[contenteditable]")!;
   expect(editor).not.toBeNull();
   expect(separator.parentNode).toBe(slot);
@@ -5982,72 +5997,6 @@ it("inline_slot_marker_first_segment_preserves_separator", async () => {
   expect(separator.textContent).toBe(" ");
   expect(slot.textContent).toBe("New Second link Ineligible heading");
 });
-
-it.each(["marker", "attribute", "source", "note"])(
-  "deck_write_blocks_inline_editing_until_reload (%s)",
-  async (origin) => {
-    const fixture = sourceEditFetchFixture();
-    const { root, slot, shell, link, bus } = await mountInlineSlotForTest("inline", fixture);
-    const shadow = slideShadow(root, "intro");
-    const paragraph = shadow.querySelector<HTMLElement>("#editable-paragraph")!;
-    const heading = shadow.querySelector<HTMLElement>("#editable-heading")!;
-    if (origin === "source") {
-      const editor = openSourceEditor(root, bus);
-      editor.value = "# Source with a different byte length";
-      press(editor, "Enter", { ctrlKey: true });
-      await vi.waitFor(() => expect(fixture.sourceEditPosts()).toHaveLength(1));
-      fixture.resolveSourceEditPost(okJson({ key: "intro", body: editor.value }));
-      await vi.waitFor(() => expect(editor.isConnected).toBe(false));
-    } else if (origin === "note") {
-      const note = root.querySelector<HTMLTextAreaElement>('[data-peitho-preview="note"]')!;
-      note.value = "A note changes absolute source offsets too";
-      note.dispatchEvent(new FocusEvent("blur"));
-      await vi.waitFor(() => expect(fixture.notesPosts()).toHaveLength(1));
-      fixture.resolveNotesPost(okJson({ saved: true }));
-      await vi.waitFor(() => expect(fixture.notes.notes.intro).toBe(note.value));
-    } else {
-      const target = origin === "marker" ? slot : paragraph;
-      dispatchShadowClick(target, { clientX: 20, clientY: 20 });
-      const editor = target.querySelector<HTMLElement>("[contenteditable]") ?? target;
-      expect(editor.getAttribute("contenteditable")).toBe("plaintext-only");
-      editor.textContent = "New text with a different byte length";
-      press(editor, "Enter");
-      await vi.waitFor(() => expect(fixture.slideEditPosts()).toHaveLength(1));
-      fixture.resolveSlideEditPost(okJson({ saved: true }));
-      await vi.waitFor(() => expect(editor.hasAttribute("contenteditable")).toBe(false));
-    }
-
-    const transition = vi.spyOn(Object.getPrototypeOf(shell), "commitTransition");
-    const status = root.querySelector<HTMLSpanElement>('[data-peitho-preview="status"]')!;
-    const blockedMessage = "Inline editing resumes after the deck rebuilds.";
-    for (const [element, clientY] of [[slot, 45], [paragraph, 0], [heading, 0]] as const) {
-      dispatchShadowClick(element, { clientX: 20, clientY });
-      expect(shadow.querySelector("[contenteditable]")).toBeNull();
-      expect(status.textContent).toBe(blockedMessage);
-    }
-    for (const anchor of [link, shadow.querySelector<HTMLAnchorElement>("#external-link")!]) {
-      const click = dispatchShadowClick(anchor, { clientX: 20, clientY: 45 });
-      expect(click.defaultPrevented).toBe(true);
-      expect(shadow.querySelector("[contenteditable]")).toBeNull();
-      expect(status.textContent).toBe(blockedMessage);
-    }
-    expect(transition).not.toHaveBeenCalled();
-    expect(shell.currentIndex).toBe(0);
-    expect(shell.mode).toBe("single");
-    shell.navigate({ index: 1, step: 0 });
-    await vi.waitFor(() => expect(shell.currentIndex).toBe(1));
-    transition.mockClear();
-    const other = slideShadow(root, "middle").querySelector<HTMLElement>("#middle-editable")!;
-    dispatchShadowClick(other);
-    expect(other.hasAttribute("contenteditable")).toBe(false);
-    expect(status.textContent).toBe(blockedMessage);
-    expect(transition).not.toHaveBeenCalled();
-    const source = openSourceEditor(root, bus);
-    expect(source.isConnected).toBe(true);
-    expect(source.readOnly).toBe(false);
-    press(source, "Escape");
-  }
-);
 
 it("inline_slot_marker_literal_matches_rust_renderer", async () => {
   let slot: HTMLSpanElement;
@@ -6512,9 +6461,15 @@ it("inline_edit_enter_and_blur_post_the_exact_request_once", async () => {
   fixture.resolveSlideEditPost(okJson({ saved: true }));
   await vi.waitFor(() => expect(paragraph.hasAttribute("contenteditable")).toBe(false));
   expect(paragraph.textContent).toBe("Peitho is a **very fast** tool");
+  expect(paragraph.hasAttribute("data-peitho-src")).toBe(false);
+  expect(paragraph.hasAttribute("data-peitho-md")).toBe(false);
   expect(editFrame(root)).toBeNull();
   dispatchShadowClick(paragraph);
   expect(paragraph.hasAttribute("contenteditable")).toBe(false);
+  const heading = shadow.querySelector<HTMLElement>("#editable-heading")!;
+  dispatchShadowClick(heading);
+  expect(heading.getAttribute("contenteditable")).toBe("plaintext-only");
+  press(heading, "Escape");
 });
 
 it("inline_edit_keys_are_ignored_while_the_save_is_in_flight", async () => {
@@ -6799,10 +6754,7 @@ it("inline_edit_cannot_start_while_a_transition_is_settling", async () => {
   await vi.waitFor(() => expect(shell.currentIndex).toBe(1));
   const middle = slideShadow(root, "middle").querySelector<HTMLElement>("#middle-editable")!;
   dispatchShadowClick(middle);
-  expect(middle.hasAttribute("contenteditable")).toBe(false);
-  expect(
-    root.querySelector<HTMLSpanElement>('[data-peitho-preview="status"]')!.textContent
-  ).toBe("Inline editing resumes after the deck rebuilds.");
+  expect(middle.getAttribute("contenteditable")).toBe("plaintext-only");
 });
 
 it("failed_slide_edit_blocks_slide_change_and_grid_entry", async () => {
@@ -6846,31 +6798,53 @@ it("failed_slide_edit_blocks_slide_change_and_grid_entry", async () => {
   expect(panel.hidden).toBe(false);
 });
 
-it.each([
-  ["PageDown", 0, 1],
-  ["PageUp", 1, 0]
-] as const)(
-  "pageup_pagedown_from_editor_wait_for_commit_before_navigation (%s)",
-  async (key, index, next) => {
-    const bus = new EventTarget();
-    cleanups.push(installPreviewKeyboard(window, bus));
-    const { root, shell, fixture } = await mountInlineEditForTest({ bus, index });
-    const shadow = slideShadow(root, index === 0 ? "intro" : "middle");
-    const target = shadow.querySelector<HTMLElement>(
-      index === 0 ? "#editable-paragraph" : "#middle-editable"
-    )!;
-    dispatchShadowClick(target);
-    target.textContent = "page key edit";
-    const pageKey = press(target, key);
-    press(target, key);
+it("pageup_pagedown_from_editor_wait_for_commit_before_navigation", async () => {
+  const bus = new EventTarget();
+  cleanups.push(installPreviewKeyboard(window, bus));
+  const { root, shell, fixture } = await mountInlineEditForTest({ bus });
+  const intro = slideShadow(root, "intro").querySelector<HTMLElement>("#editable-paragraph")!;
+  dispatchShadowClick(intro);
+  intro.textContent = "page down edit";
 
-    await vi.waitFor(() => expect(fixture.slideEditPosts()).toHaveLength(1));
-    expect(pageKey.defaultPrevented).toBe(true);
-    expect(shell.currentIndex).toBe(index);
-    fixture.resolveSlideEditPost(okJson({ saved: true }));
-    await vi.waitFor(() => expect(shell.currentIndex).toBe(next));
-  }
-);
+  const pageDown = new KeyboardEvent("keydown", {
+    key: "PageDown",
+    bubbles: true,
+    composed: true,
+    cancelable: true
+  });
+  intro.dispatchEvent(pageDown);
+  intro.dispatchEvent(
+    new KeyboardEvent("keydown", {
+      key: "PageDown",
+      bubbles: true,
+      composed: true,
+      cancelable: true
+    })
+  );
+
+  await vi.waitFor(() => expect(fixture.slideEditPosts()).toHaveLength(1));
+  expect(pageDown.defaultPrevented).toBe(true);
+  expect(shell.currentIndex).toBe(0);
+  fixture.resolveSlideEditPost(okJson({ saved: true }));
+  await vi.waitFor(() => expect(shell.currentIndex).toBe(1));
+
+  const middle = slideShadow(root, "middle").querySelector<HTMLElement>("#middle-editable")!;
+  dispatchShadowClick(middle);
+  middle.textContent = "page up edit";
+  middle.dispatchEvent(
+    new KeyboardEvent("keydown", {
+      key: "PageUp",
+      bubbles: true,
+      composed: true,
+      cancelable: true
+    })
+  );
+
+  await vi.waitFor(() => expect(fixture.slideEditPosts()).toHaveLength(2));
+  expect(shell.currentIndex).toBe(1);
+  fixture.resolveSlideEditPost(okJson({ saved: true }));
+  await vi.waitFor(() => expect(shell.currentIndex).toBe(0));
+});
 
 it("generation_reload_is_deferred_while_edit_is_open", async () => {
   const { root, shell } = await mountInlineEditForTest();
