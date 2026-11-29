@@ -103,6 +103,7 @@ To use a phone as a persistent remote, run `peitho present --host`. Peitho picks
 
 ```sh
 peitho export pdf -o deck.pdf                     # print-quality PDF
+peitho export html                                # every slide on one scrollable page, in html/
 peitho publish -- aws s3 sync dist/ s3://bucket/  # inspect dist/, then hand off to your deploy command
 ```
 

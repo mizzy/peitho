@@ -879,6 +879,13 @@ enum ExportCommand {
         #[arg(short, long, help = "Output path (default: <INPUT stem>.pdf)")]
         out: Option<PathBuf>,
     },
+    /// Export one scrollable HTML page with every slide.
+    Html {
+        #[arg(default_value = "deck.md")]
+        input: PathBuf,
+        #[arg(short, long, help = "Output directory (default: html, next to INPUT)")]
+        out: Option<PathBuf>,
+    },
 }
 
 /// Built-in defaults compiled from the repository's own layout and theme,
@@ -1033,6 +1040,7 @@ fn run() -> miette::Result<()> {
         }
         Command::Export { command } => match command {
             ExportCommand::Pdf { input, out } => export_pdf(input, out),
+            ExportCommand::Html { input, out } => export_html(input, out),
         },
         Command::Docs { topic, all } => {
             let output = core(docs::render(topic.as_deref(), all))?;
@@ -1075,6 +1083,23 @@ fn export_pdf(input: PathBuf, out: Option<PathBuf>) -> miette::Result<()> {
         "exported {} slide(s) to {}",
         artifacts.slide_count,
         out.display()
+    );
+    Ok(())
+}
+
+fn export_html(input: PathBuf, out: Option<PathBuf>) -> miette::Result<()> {
+    let artifacts = build_artifacts(&input)?;
+    let out = out.unwrap_or_else(|| input.with_file_name("html"));
+    write_shared_assets(&out, &artifacts)?;
+    fs::write(
+        out.join("index.html"),
+        peitho_core::render_scroll_document(&artifacts.rendered),
+    )
+    .into_diagnostic()?;
+    println!(
+        "exported {} slide(s) to {}",
+        artifacts.slide_count,
+        out.join("index.html").display()
     );
     Ok(())
 }
@@ -11008,6 +11033,9 @@ contexts:
                 assert_eq!(input, PathBuf::from("deck.md"));
                 assert_eq!(out, Some(PathBuf::from("out.pdf")));
             }
+            Command::Export {
+                command: ExportCommand::Html { .. },
+            } => panic!("expected export pdf command"),
             Command::Build { .. }
             | Command::Lint { .. }
             | Command::New { .. }
@@ -14157,6 +14185,31 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
     }
 
     #[test]
+    fn export_html_writes_every_slide_into_one_scrollable_page() {
+        let fixture = WatchFixture::new("# First\n\n---\n\n# Second\n\n<!-- private note -->\n");
+        let out = fixture._dir.path().join("html-out");
+
+        export_html(fixture.options.input.clone(), Some(out.clone())).unwrap();
+
+        let html = fs::read_to_string(out.join("index.html")).unwrap();
+        assert!(html.contains(r#"data-slide-key="first""#));
+        assert!(html.contains(r#"data-slide-key="second""#));
+        assert!(html.contains("peitho-scroll-wrap"));
+        assert!(!html.contains("private note"));
+        assert!(out.join("peitho.css").is_file());
+    }
+
+    #[test]
+    fn export_html_defaults_to_html_directory_next_to_the_deck() {
+        let fixture = WatchFixture::new("# First\n");
+
+        export_html(fixture.options.input.clone(), None).unwrap();
+
+        let dir = fixture.options.input.parent().unwrap().join("html");
+        assert!(dir.join("index.html").is_file());
+    }
+
+    #[test]
     fn export_pdf_command_defaults_input_to_deck_md() {
         let cli = Cli::parse_from(["peitho", "export", "pdf"]);
 
@@ -14166,6 +14219,9 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
             } => {
                 assert_eq!(input, PathBuf::from("deck.md"));
             }
+            Command::Export {
+                command: ExportCommand::Html { .. },
+            } => panic!("expected export pdf command"),
             Command::Build { .. }
             | Command::Lint { .. }
             | Command::New { .. }

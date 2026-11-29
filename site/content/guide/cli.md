@@ -627,6 +627,17 @@ Page size comes from the deck's [`resolution`](@/guide/frontmatter.md)
 frontmatter key when set. Export needs Chrome or Chromium, using the same
 discovery rules as `peitho lint` and `PEITHO_CHROME_PATH`.
 
+Export one scrollable HTML page with every slide:
+
+```sh
+peitho export html slides.md -o handout
+```
+
+`-o` / `--out` names an output directory; without it the directory is `html/`
+next to the deck, so `deck.md` writes `html/index.html`. Open that file. Each slide is scaled to the window
+width and shows its final state, with no reveal steps and no speaker notes.
+Unlike PDF export, it does not need Chrome.
+
 ## `peitho publish`
 
 Publish inspects the built output, then delegates deployment to a command you

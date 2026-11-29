@@ -2423,6 +2423,63 @@ pub fn render_pdf_document(deck: &Deck<Rendered>) -> String {
     )
 }
 
+/// One scrollable page holding every slide in order, each scaled to the
+/// window width. Slides show their final state (no reveal steps) and speaker
+/// notes are not part of `Rendered` slide HTML.
+pub fn render_scroll_document(deck: &Deck<Rendered>) -> String {
+    let settings = deck.settings();
+    let aspect_ratio = settings.aspect_ratio();
+    let backlog_script = shadow_mounted_backlog_script();
+    let announce_script = shadow_mounted_announce_script(deck.slides());
+    let mut slides = String::new();
+    for slide in deck.slides() {
+        slides.push_str(r#"  <div class="peitho-scroll-wrap"><div class="peitho-scroll-fit">"#);
+        slides.push_str(slide.html());
+        slides.push_str("</div></div>\n");
+    }
+
+    format!(
+        r#"<!doctype html>
+<html lang="{lang}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="stylesheet" href="peitho.css">
+  <title>Peitho Scroll Export</title>
+  <style>
+    :root {{ --peitho-canvas-width: {canvas_width}px; --peitho-canvas-height: {canvas_height}px; --peitho-canvas-aspect: {canvas_aspect}; }}
+    html, body {{ margin: 0; padding: 0; background: #e8e8e8; }}
+    body {{ max-width: 1200px; margin: 0 auto; padding: 16px; box-sizing: border-box; }}
+    .peitho-scroll-wrap {{ position: relative; overflow: hidden; margin: 0 0 16px; background: #fff; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.3); }}
+    .peitho-scroll-fit {{ width: {canvas_width}px; transform-origin: top left; }}
+  </style>
+{backlog_script}
+</head>
+<body>
+{slides}{announce_script}  <script>
+    (function () {{
+      var canvasWidth = {canvas_width};
+      var canvasHeight = {canvas_height};
+      function fit() {{
+        document.querySelectorAll(".peitho-scroll-wrap").forEach(function (wrap) {{
+          var scale = wrap.clientWidth / canvasWidth;
+          wrap.style.height = canvasHeight * scale + "px";
+          wrap.firstElementChild.style.transform = "scale(" + scale + ")";
+        }});
+      }}
+      window.addEventListener("resize", fit);
+      fit();
+    }})();
+  </script>
+</body>
+</html>"#,
+        canvas_width = aspect_ratio.width(),
+        canvas_height = aspect_ratio.height(),
+        canvas_aspect = aspect_ratio.css_aspect_value(),
+        lang = settings.lang().as_str(),
+    )
+}
+
 pub fn render_lint_document(deck: &Deck<Rendered>) -> String {
     let settings = deck.settings();
     let aspect_ratio = settings.aspect_ratio();
