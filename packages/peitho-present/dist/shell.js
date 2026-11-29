@@ -2604,6 +2604,9 @@ function isTimerReplaySyncMessage(value) {
 function isGenerationSyncMessage(value) {
   return isRecord2(value) && typeof value.generation === "number" && Number.isFinite(value.generation);
 }
+function isPreviewViewSyncMessage(value) {
+  return isGenerationSyncMessage(value) && "session" in value && typeof value.session === "string";
+}
 function isBuildErrorSyncMessage(value) {
   return isRecord2(value) && (typeof value.buildError === "string" || value.buildError === null);
 }
@@ -2694,8 +2697,10 @@ function serverSyncChannelFactory(options = {}) {
       if (!skipAbsoluteState && isSwappedSyncMessage(body)) {
         onmessage?.({ data: { swapped: body.swapped } });
       }
-      if (isGenerationSyncMessage(body)) {
-        onmessage?.({ data: { generation: body.generation } });
+      if (isPreviewViewSyncMessage(body)) {
+        onmessage?.({
+          data: { generation: body.generation, session: body.session }
+        });
       }
     };
     const delay = () => new Promise((resolve) => {
@@ -2953,7 +2958,7 @@ function installSyncBridge(win = window, channelFactory = defaultChannelFactory,
       navigate(route.counterpart);
       return;
     }
-    if (isGenerationSyncMessage(data)) {
+    if (isPreviewViewSyncMessage(data)) {
       return;
     }
     if (isBuildErrorSyncMessage(data)) {

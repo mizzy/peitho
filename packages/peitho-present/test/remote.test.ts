@@ -1092,7 +1092,7 @@ it("remote controller does not reload on ordinary sync messages", async () => {
 
   channel.deliver({ index: 1, step: 0 });
   channel.deliver({ swapped: true });
-  channel.deliver({ generation: 2 });
+  channel.deliver({ generation: 2, session: "preview-session" });
   channel.deliver({ buildError: "broken build" });
   channel.deliver({ buildError: null });
   channel.deliver({

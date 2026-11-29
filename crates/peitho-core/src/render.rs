@@ -2811,21 +2811,27 @@ pub fn render_preview_error_index(generation: u64, error: &str) -> String {
   <main>{}</main>
   <script>
     const baselineGeneration = {};
+    let baselineSession = null;
     let seq = null;
     async function poll() {{
       try {{
         const response = seq === null ? await fetch('/sync') : await fetch(`/sync?seq=${{seq}}`);
         if (response.status === 204) {{
+          seq = null;
           poll();
           return;
         }}
         const body = await response.json();
         seq = body.seq;
-        if (body.generation !== baselineGeneration) {{
+        if (baselineSession === null) {{
+          baselineSession = body.session;
+        }}
+        if (body.session !== baselineSession || body.generation !== baselineGeneration) {{
           location.reload();
           return;
         }}
       }} catch (_error) {{
+        seq = null;
         await new Promise((resolve) => setTimeout(resolve, 1000));
       }}
       poll();

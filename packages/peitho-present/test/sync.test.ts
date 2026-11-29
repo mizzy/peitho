@@ -12,6 +12,7 @@ import {
   isCloseSyncMessage,
   isGenerationSyncMessage,
   isIndexSyncMessage,
+  isPreviewViewSyncMessage,
   isSessionChangedSyncMessage,
   isSyncedSyncMessage,
   isSwappedSyncMessage,
@@ -139,6 +140,22 @@ it("exports strict sync message guards", () => {
 
   expect(isGenerationSyncMessage({ generation: 1 })).toBe(true);
   expect(isGenerationSyncMessage({ generation: Number.NaN })).toBe(false);
+});
+
+it("preview view sync messages require both session and generation", () => {
+  expect(isPreviewViewSyncMessage({ generation: 0, session: "session-a" })).toBe(true);
+  for (const value of [
+    null,
+    {},
+    { generation: 1 },
+    { generation: 1, session: null },
+    { generation: 1, session: 1 },
+    { generation: "1", session: "session-a" },
+    { generation: Number.NaN, session: "session-a" },
+    { generation: Number.POSITIVE_INFINITY, session: "session-a" }
+  ]) {
+    expect(isPreviewViewSyncMessage(value)).toBe(false);
+  }
 });
 
 it("server sync channel posts local messages to /sync", async () => {
@@ -380,13 +397,13 @@ it("server sync channel treats missing replay step as zero", async () => {
   channel.close();
 });
 
-it("server sync channel forwards generation replay values", async () => {
+it("server sync channel forwards generation replay values with their session", async () => {
   const fetcher = vi.fn((url: string) => {
     if (url === "/sync") {
-      return Promise.resolve(okJson({ seq: 4, message: null, generation: 8 }));
+      return Promise.resolve(okJson({ seq: 4, message: null, generation: 8, session: "session-a" }));
     }
     if (url === "/sync?seq=4") {
-      return Promise.resolve(okJson({ seq: 5, message: null, generation: 9 }));
+      return Promise.resolve(okJson({ seq: 5, message: null, generation: 9, session: "session-a" }));
     }
     if (url === "/sync?seq=5") return new Promise<Response>(() => undefined);
     throw new Error(`unexpected sync url: ${url}`);
@@ -396,10 +413,41 @@ it("server sync channel forwards generation replay values", async () => {
   channel.onmessage = (event) => received.push(event.data);
 
   await vi.waitFor(() =>
-    expect(received).toEqual([{ generation: 8 }, { synced: true }, { generation: 9 }])
+    expect(received).toEqual([
+      { generation: 8, session: "session-a" },
+      { synced: true },
+      { generation: 9, session: "session-a" }
+    ])
   );
 
   channel.close();
+});
+
+it("server sync channel never replays generation without a valid session", async () => {
+  const fetcher = vi.fn((url: string) => {
+    if (url === "/sync") {
+      return Promise.resolve(okJson({ seq: 4, message: null, generation: 8 }));
+    }
+    if (url === "/sync?seq=4") {
+      return Promise.resolve(okJson({ seq: 5, message: null, generation: 9, session: 123 }));
+    }
+    if (url === "/sync?seq=5") {
+      return Promise.resolve(okJson({ seq: 6, message: null, generation: 10, session: "session-a" }));
+    }
+    if (url === "/sync?seq=6") return new Promise<Response>(() => undefined);
+    throw new Error(`unexpected sync url: ${url}`);
+  }) as typeof fetch;
+  const channel = serverSyncChannelFactory({ fetcher })("peitho-sync");
+  const received: unknown[] = [];
+  channel.onmessage = (event) => received.push(event.data);
+
+  try {
+    await vi.waitFor(() =>
+      expect(received).toEqual([{ synced: true }, { generation: 10, session: "session-a" }])
+    );
+  } finally {
+    channel.close();
+  }
 });
 
 it("server sync channel forwards build error state before generation on every JSON GET", async () => {
@@ -448,11 +496,11 @@ it("server sync channel forwards build error state before generation on every JS
       expect(received).toEqual([
         { buildError: "broken build" },
         { swapped: false },
-        { generation: 8 },
+        { generation: 8, session: "session-a" },
         { synced: true },
         { buildError: null },
         { swapped: false },
-        { generation: 9 }
+        { generation: 9, session: "session-a" }
       ])
     );
   } finally {
@@ -468,8 +516,8 @@ it("server sync channel re-handshakes after a poll network error", async () => {
       return Promise.resolve(
         okJson(
           handshakes === 1
-            ? { seq: 9, message: null, generation: 1 }
-            : { seq: 0, message: null, generation: 2 }
+            ? { seq: 9, message: null, generation: 1, session: "session-a" }
+            : { seq: 0, message: null, generation: 2, session: "session-a" }
         )
       );
     }
@@ -488,7 +536,7 @@ it("server sync channel re-handshakes after a poll network error", async () => {
   channel.onmessage = (event) => received.push(event.data);
 
   await vi.waitFor(() => expect(received).toContainEqual({ synced: true }));
-  await vi.waitFor(() => expect(received).toContainEqual({ generation: 2 }));
+  await vi.waitFor(() => expect(received).toContainEqual({ generation: 2, session: "session-a" }));
 
   expect(fetcher).toHaveBeenCalledWith("/sync");
   expect(fetcher).toHaveBeenCalledWith("/sync?seq=9", expect.objectContaining({ signal: expect.any(AbortSignal) }));
@@ -537,7 +585,7 @@ it("server sync channel does not emit sessionChanged when re-handshake keeps the
   channel.close();
 });
 
-it("server sync channel emits sessionChanged when re-handshake sees a different session", async () => {
+it("server sync channel replays the new session when re-handshake keeps the same generation", async () => {
   let handshakes = 0;
   const fetcher = vi.fn((url: string) => {
     if (url === "/sync") {
@@ -547,7 +595,7 @@ it("server sync channel emits sessionChanged when re-handshake sees a different 
           seq: handshakes === 1 ? 9 : 0,
           message: null,
           session: handshakes === 1 ? "session-a" : "session-b",
-          generation: handshakes === 1 ? 1 : 2
+          generation: 1
         })
       );
     }
@@ -564,10 +612,11 @@ it("server sync channel emits sessionChanged when re-handshake sees a different 
   channel.onmessage = (event) => received.push(event.data);
 
   await vi.waitFor(() => expect(received).toContainEqual({ sessionChanged: true }));
-  await vi.waitFor(() => expect(received).toContainEqual({ generation: 2 }));
+  await vi.waitFor(() => expect(received).toContainEqual({ generation: 1, session: "session-b" }));
+  expect(received).toContainEqual({ generation: 1, session: "session-a" });
   const changedIndex = received.findIndex(isSessionChangedSyncMessage);
   const generationIndex = received.findIndex(
-    (message) => (message as { generation?: unknown }).generation === 2
+    (message) => (message as { session?: unknown }).session === "session-b"
   );
   expect(changedIndex).toBeGreaterThanOrEqual(0);
   expect(changedIndex).toBeLessThan(generationIndex);
@@ -1329,13 +1378,13 @@ it("ignores raw timer sync messages on the present sync bridge", () => {
   expect(error).not.toHaveBeenCalled();
 });
 
-it("ignores generation sync messages on the present sync bridge", () => {
+it("ignores preview view sync messages on the present sync bridge", () => {
   const channel = mockChannel();
   const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
   const cleanup = installSyncBridge(window, () => channel);
   cleanups.push(cleanup);
 
-  channel.onmessage?.({ data: { generation: 3 } });
+  channel.onmessage?.({ data: { generation: 3, session: "preview-session" } });
 
   expect(error).not.toHaveBeenCalled();
 });

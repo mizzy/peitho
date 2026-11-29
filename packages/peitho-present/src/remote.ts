@@ -19,8 +19,8 @@ import { clampStep, resolveStepTarget, revealStepCount } from "./stepnav";
 import {
   isBuildErrorSyncMessage,
   isCloseSyncMessage,
-  isGenerationSyncMessage,
   isIndexSyncMessage,
+  isPreviewViewSyncMessage,
   isSessionChangedSyncMessage,
   isSyncedSyncMessage,
   isSwappedSyncMessage,
@@ -620,7 +620,7 @@ export function installRemoteSyncBridge(options: RemoteSyncBridgeOptions): () =>
     }
     if (
       isSwappedSyncMessage(data) ||
-      isGenerationSyncMessage(data) ||
+      isPreviewViewSyncMessage(data) ||
       isBuildErrorSyncMessage(data) ||
       isTimerSyncMessage(data)
     ) {

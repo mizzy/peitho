@@ -203,7 +203,7 @@ function previewFetchFixture(
       );
     }
     if (url === "/sync") {
-      return okJson({ seq: 0, message: null, generation: 0, buildError: null });
+      return okJson({ seq: 0, message: null, generation: 0, session: "preview-session", buildError: null });
     }
     if (url === "manifest.json") return okJson(deck);
     if (url === "notes.json") return okJson(loadedNotes);
@@ -257,7 +257,9 @@ type InlineEditFetchFixture = PreviewFetchFixture & {
 
 function inlineEditFetchFixture(
   sourceSlideSources: SlideSources = slideSources,
-  sourceNotes: Notes = notes
+  sourceNotes: Notes = notes,
+  generation = 0,
+  session = "preview-session"
 ): InlineEditFetchFixture {
   const base = previewFetchFixture(manifest, cssText, sourceNotes, sourceSlideSources);
   const posts: Array<[string, RequestInit]> = [];
@@ -270,6 +272,9 @@ function inlineEditFetchFixture(
     if (url === "/slide-edit") {
       posts.push([url, init ?? {}]);
       return new Promise<Response>((resolve, reject) => settlers.push({ resolve, reject }));
+    }
+    if (url === "/sync") {
+      return okJson({ seq: 0, message: null, generation, session, buildError: null });
     }
     const slideHtml = inlineEditSlideHtml[url];
     if (slideHtml !== undefined) return okText(slideHtml);
@@ -2606,7 +2611,7 @@ it("ignores preview commands while content is still loading without clobbering s
 
   expect(sessionStorage.getItem("peitho:preview-state")).toBe(saved);
 
-  resolveSync(okJson({ seq: 0, message: null, generation: 0, buildError: null }));
+  resolveSync(okJson({ seq: 0, message: null, generation: 0, session: "preview-session", buildError: null }));
   const shell = await mounted;
   shells.push(shell);
 
@@ -2702,7 +2707,7 @@ it("handshakes sync generation before fetching preview content", async () => {
   const fetcher = vi.fn(async (url: string) => {
     calls.push(url);
     if (url === "/sync") {
-      return okJson({ seq: 7, message: null, generation: 4, buildError: null });
+      return okJson({ seq: 7, message: null, generation: 4, session: "preview-session", buildError: null });
     }
     if (url === "manifest.json") return okJson(manifest);
     if (url === "notes.json") return okJson(notes);
@@ -2770,7 +2775,7 @@ it("handshakes sync generation before fetching preview content", async () => {
     const failedRoot = document.createElement("main");
     const failedFetcher = vi.fn(async (url: string) => {
       if (url === "/sync") {
-        return okJson({ seq: 7, message: null, generation: 4, buildError: null });
+        return okJson({ seq: 7, message: null, generation: 4, session: "preview-session", buildError: null });
       }
       if (url === "manifest.json") return okJson(manifest);
       if (url === "notes.json") return okJson(notes);
@@ -2796,7 +2801,7 @@ it("shows a visible error when fontscope css fetch fails", async () => {
   const root = document.createElement("main");
   const fetcher = vi.fn(async (url: string) => {
     if (url === "/sync") {
-      return okJson({ seq: 7, message: null, generation: 4, buildError: null });
+      return okJson({ seq: 7, message: null, generation: 4, session: "preview-session", buildError: null });
     }
     if (url === "manifest.json") return okJson(manifest);
     if (url === "notes.json") return okJson(notes);
@@ -2832,7 +2837,7 @@ it("fetches preview slide fragments in parallel", async () => {
   const fetcher = vi.fn((url: string) => {
     if (url === "/sync") {
       return Promise.resolve(
-        okJson({ seq: 0, message: null, generation: 0, buildError: null })
+        okJson({ seq: 0, message: null, generation: 0, session: "preview-session", buildError: null })
       );
     }
     if (url === "manifest.json") return Promise.resolve(okJson(manifest));
@@ -2896,9 +2901,9 @@ it("generation reload saves and remounts the current step", async () => {
   cleanups.push(installPreviewReload(first, () => channel, reload));
 
   first.navigate("next");
-  channel.onmessage?.({ data: { generation: first.generation } });
+  channel.onmessage?.({ data: { generation: first.generation, session: "preview-session" } });
   expect(reload).not.toHaveBeenCalled();
-  channel.onmessage?.({ data: { generation: first.generation + 1 } });
+  channel.onmessage?.({ data: { generation: first.generation + 1, session: "preview-session" } });
 
   expect(JSON.parse(sessionStorage.getItem("peitho:preview-state")!)).toEqual({
     mode: "single",
@@ -2956,6 +2961,57 @@ it("generation reload saves a grid selection at its fully revealed step", async 
     step: 3
   });
   expect(reload).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  { session: "restarted-session", reloads: 1 },
+  { session: "preview-session", reloads: 0 }
+])("sync replay with $session and the loaded generation reloads $reloads times", async ({
+  session,
+  reloads
+}) => {
+  const root = document.createElement("main");
+  const shell = await mountForTest(root, new EventTarget());
+  const channel = mockChannel();
+  const statesAtReload: unknown[] = [];
+  const reload = vi.fn(() => {
+    statesAtReload.push(JSON.parse(sessionStorage.getItem("peitho:preview-state")!));
+  });
+  cleanups.push(installPreviewReload(shell, () => channel, reload));
+  shell.navigate({ index: 1 });
+
+  channel.onmessage?.({ data: { session, generation: shell.generation } });
+
+  expect(reload).toHaveBeenCalledTimes(reloads);
+  expect(shell.generation).toBe(0);
+  expect(statesAtReload).toEqual(
+    reloads === 0 ? [] : [{ mode: "grid", index: 1, step: 0 }]
+  );
+});
+
+it("reload_installer_only_requires_the_view_reload_method", () => {
+  const shell = { setBuildError: vi.fn(), requestViewReload: vi.fn() };
+  const channel = mockChannel();
+  const reload = vi.fn();
+  cleanups.push(installPreviewReload(shell, () => channel, reload));
+
+  channel.onmessage?.({ data: { generation: 4, session: "session-a" } });
+
+  expect(shell.requestViewReload).toHaveBeenCalledExactlyOnceWith("session-a", 4, reload);
+});
+
+it("reload_installer_ignores_view_replay_without_a_valid_session", async () => {
+  const root = document.createElement("main");
+  const shell = await mountForTest(root, new EventTarget());
+  const channel = mockChannel();
+  const reload = vi.fn();
+  cleanups.push(installPreviewReload(shell, () => channel, reload));
+
+  for (const session of [undefined, null, 123]) {
+    channel.onmessage?.({ data: { generation: shell.generation + 1, session } });
+  }
+
+  expect(reload).not.toHaveBeenCalled();
 });
 
 it("build_error_message_renders_in_fixed_preformatted_banner", async () => {
@@ -3029,7 +3085,7 @@ it("initial_sync_build_error_is_rendered_after_mount", async () => {
   const fetcherMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
     if (String(input) === "/sync") {
       return Promise.resolve(
-        okJson({ seq: 3, message: null, generation: 7, buildError: "initial failure" })
+        okJson({ seq: 3, message: null, generation: 7, session: "preview-session", buildError: "initial failure" })
       );
     }
     return fixture.fetcher(input, init);
@@ -3051,6 +3107,19 @@ it("initial_sync_build_error_is_rendered_after_mount", async () => {
   expect(banner.hidden).toBe(false);
   expect(banner.textContent).toBe("initial failure");
   expect(fetcherMock.mock.calls.filter(([input]) => String(input) === "/sync")).toHaveLength(1);
+});
+
+it("initial_sync_without_session_reports_invalid_sync_session", async () => {
+  const root = document.createElement("main");
+  const fetcher = vi.fn(async () =>
+    okJson({ seq: 0, message: null, generation: 0, buildError: null })
+  );
+  const shell = await mountPreviewShell({ root, fetcher, window });
+  shells.push(shell);
+
+  expect(root.textContent).toBe("Invalid peitho sync session");
+  expect(shell.manifest).toBeNull();
+  expect(fetcher).toHaveBeenCalledExactlyOnceWith("/sync");
 });
 
 it("renders_an_editable_notes_textarea_with_placeholder_and_status", async () => {
@@ -3570,7 +3639,7 @@ it("pagehide_before_load_keeps_the_stored_state", async () => {
   const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
     const url = String(input);
     if (url === "/sync") {
-      return okJson({ seq: 0, message: null, generation: 0, buildError: null });
+      return okJson({ seq: 0, message: null, generation: 0, session: "preview-session", buildError: null });
     }
     if (url === "manifest.json") throw new Error("manifest unavailable");
     return { ok: false, status: 404, text: async () => "not found" } as Response;
@@ -5175,7 +5244,11 @@ it("clean_escape_offers_no_restore_and_returns_to_the_affordance", async () => {
 
 it("dirty_inline_escape_offers_and_restores_the_exact_same_block", async () => {
   const bus = new EventTarget();
-  const { root, fixture } = await mountInlineEditForTest({ bus });
+  const { root, shell, fixture } = await mountInlineEditForTest({
+    bus,
+    fixture: inlineEditFetchFixture(slideSources, notes, 7, "loaded-session")
+  });
+  expect(shell.generation).toBe(7);
   cleanups.push(installPreviewKeyboard(window, bus));
   const hint = root.querySelector<HTMLSpanElement>('[data-peitho-preview="source-hint"]')!;
   const status = root.querySelector<HTMLSpanElement>('[data-peitho-preview="status"]')!;
@@ -5205,7 +5278,11 @@ it("dirty_inline_escape_offers_and_restores_the_exact_same_block", async () => {
 
   press(paragraph, "Enter");
   await vi.waitFor(() => expect(fixture.slideEditPosts()).toHaveLength(1));
-  expect(JSON.parse(fixture.slideEditPosts()[0][1].body as string).new).toBe(draft);
+  expect(JSON.parse(fixture.slideEditPosts()[0][1].body as string)).toMatchObject({
+    new: draft,
+    generation: 7,
+    session: "loaded-session"
+  });
   fixture.resolveSlideEditPost(okJson({ saved: true }));
   await vi.waitFor(() => expect(paragraph.hasAttribute("contenteditable")).toBe(false));
   const afterSave = press(window, "u");
@@ -5311,7 +5388,7 @@ it("generation_reload_drops_the_restore_offer", async () => {
   press(source, "Escape");
   expect(hint.textContent).toBe(RESTORE_OFFER_TEXT);
 
-  channel.onmessage?.({ data: { generation: shell.generation + 1 } });
+  channel.onmessage?.({ data: { generation: shell.generation + 1, session: "preview-session" } });
 
   expect(reload).toHaveBeenCalledTimes(1);
   expect(hint.hidden).toBe(false);
@@ -5559,7 +5636,7 @@ it.each([
   const draft = `# Draft blocked by ${row.trigger}`;
   editor.value = draft;
   note.value = "Notes must wait";
-  channel.onmessage?.({ data: { generation: shell.generation + 1 } });
+  channel.onmessage?.({ data: { generation: shell.generation + 1, session: "preview-session" } });
 
   row.run(root, bus);
 
@@ -5594,7 +5671,7 @@ it("source_edit_reload_releases_once", async () => {
   });
   cleanups.push(installPreviewReload(shell, () => channel, reload));
   const deferReload = (): void => {
-    channel.onmessage?.({ data: { generation: shell.generation + 1 } });
+    channel.onmessage?.({ data: { generation: shell.generation + 1, session: "preview-session" } });
   };
 
   const saved = openSourceEditor(root, bus);
@@ -5938,7 +6015,7 @@ it.each(["inline", "contents"])(
     await vi.waitFor(() => expect(fixture.slideEditPosts()).toHaveLength(1));
     expect(JSON.parse(fixture.slideEditPosts()[0][1].body as string)).toEqual({
       key: "intro", start: payload.start, end: payload.end, old: payload.md,
-      new: "Changed **second**"
+      new: "Changed **second**", generation: 0, session: "preview-session"
     });
     fixture.resolveSlideEditPost(okJson({ saved: true }));
     await vi.waitFor(() => expect(editor.hasAttribute("contenteditable")).toBe(false));
@@ -6022,7 +6099,8 @@ it("inline_slot_marker_literal_matches_rust_renderer", async () => {
   press(editor, "Enter");
   await vi.waitFor(() => expect(fixture.slideEditPosts()).toHaveLength(1));
   expect(JSON.parse(fixture.slideEditPosts()[0][1].body as string)).toEqual({
-    key: "intro", start: 20, end: 30, old: 'A - > "é"', new: "Changed"
+    key: "intro", start: 20, end: 30, old: 'A - > "é"', new: "Changed", generation: 0,
+    session: "preview-session"
   });
   fixture.resolveSlideEditPost(okJson({ saved: true }));
 });
@@ -6422,7 +6500,10 @@ it("inline_edit_shift_enter_without_an_editor_range_appends_one_newline", async 
 });
 
 it("inline_edit_enter_and_blur_post_the_exact_request_once", async () => {
-  const { root, fixture } = await mountInlineEditForTest();
+  const { root, shell, fixture } = await mountInlineEditForTest({
+    fixture: inlineEditFetchFixture(slideSources, notes, 7, "loaded-session")
+  });
+  expect(shell.generation).toBe(7);
   const shadow = slideShadow(root, "intro");
   const paragraph = shadow.querySelector<HTMLElement>("#editable-paragraph")!;
   dispatchShadowClick(shadow.querySelector<HTMLElement>("#paragraph-emphasis")!);
@@ -6455,7 +6536,9 @@ it("inline_edit_enter_and_blur_post_the_exact_request_once", async () => {
     start: 120,
     end: 143,
     old: "Peitho is a *fast* tool",
-    new: "Peitho is a **very fast** tool"
+    new: "Peitho is a **very fast** tool",
+    generation: 7,
+    session: "loaded-session"
   });
 
   fixture.resolveSlideEditPost(okJson({ saved: true }));
@@ -6577,7 +6660,9 @@ it("inline_edit_crlf_attribute_round_trips_exact_old_bytes", async () => {
     start: 300,
     end: 313,
     old: "first\r\nsecond",
-    new: "first\r\nupdated"
+    new: "first\r\nupdated",
+    generation: 0,
+    session: "preview-session"
   });
   fixture.resolveSlideEditPost(okJson({ saved: true }));
 });
@@ -6856,14 +6941,55 @@ it("generation_reload_is_deferred_while_edit_is_open", async () => {
   )!;
   dispatchShadowClick(paragraph);
 
-  channel.onmessage?.({ data: { generation: shell.generation + 1 } });
-  channel.onmessage?.({ data: { generation: shell.generation + 2 } });
+  channel.onmessage?.({ data: { generation: shell.generation + 1, session: "preview-session" } });
+  channel.onmessage?.({ data: { generation: shell.generation + 2, session: "preview-session" } });
 
   expect(reload).not.toHaveBeenCalled();
   expect(paragraph.getAttribute("contenteditable")).toBe("plaintext-only");
 });
 
-it("successful_commit_releases_deferred_reload", async () => {
+it("inline_commit_keeps_the_loaded_generation_and_session_after_a_deferred_reload", async () => {
+  const { root, shell, fixture } = await mountInlineEditForTest({
+    fixture: inlineEditFetchFixture(slideSources, notes, 7, "loaded-session")
+  });
+  expect(shell.generation).toBe(7);
+  const reload = vi.fn();
+  const paragraph = slideShadow(root, "intro").querySelector<HTMLElement>(
+    "#editable-paragraph"
+  )!;
+  dispatchShadowClick(paragraph);
+  paragraph.textContent = "saved before reload";
+
+  shell.requestGenerationReload(8, reload);
+
+  expect(reload).not.toHaveBeenCalled();
+  expect(paragraph.getAttribute("contenteditable")).toBe("plaintext-only");
+  press(paragraph, "Enter");
+
+  await vi.waitFor(() => expect(fixture.slideEditPosts()).toHaveLength(1));
+  expect(JSON.parse(fixture.slideEditPosts()[0][1].body as string)).toEqual({
+    key: "intro",
+    start: 120,
+    end: 143,
+    old: "Peitho is a *fast* tool",
+    new: "saved before reload",
+    generation: 7,
+    session: "loaded-session"
+  });
+  expect(shell.generation).toBe(7);
+  expect(reload).not.toHaveBeenCalled();
+
+  fixture.resolveSlideEditPost(okJson({ saved: true }));
+  await vi.waitFor(() => expect(reload).toHaveBeenCalledTimes(1));
+  expect(editFrame(root)).toBeNull();
+});
+
+const previewReloadChanges = [
+  { change: "generation", data: { generation: 1, session: "preview-session" } },
+  { change: "session", data: { generation: 0, session: "restarted-session" } }
+];
+
+it.each(previewReloadChanges)("$change: reload_is_released_after_successful_commit", async ({ data }) => {
   const { root, shell, fixture } = await mountInlineEditForTest();
   const channel = mockChannel();
   const statesAtReload: unknown[] = [];
@@ -6876,7 +7002,8 @@ it("successful_commit_releases_deferred_reload", async () => {
   )!;
   dispatchShadowClick(paragraph);
   paragraph.textContent = "saved before reload";
-  channel.onmessage?.({ data: { generation: shell.generation + 1 } });
+  channel.onmessage?.({ data });
+  channel.onmessage?.({ data });
 
   paragraph.dispatchEvent(
     new KeyboardEvent("keydown", {
@@ -6893,9 +7020,13 @@ it("successful_commit_releases_deferred_reload", async () => {
   await vi.waitFor(() => expect(reload).toHaveBeenCalledTimes(1));
   expect(editFrame(root)).toBeNull();
   expect(statesAtReload).toEqual([{ mode: "single", index: 0, step: 0 }]);
+  expect(JSON.parse(fixture.slideEditPosts()[0][1].body as string)).toMatchObject({
+    generation: 0,
+    session: "preview-session"
+  });
 });
 
-it("transition_commit_saves_destination_state_before_releasing_deferred_reload", async () => {
+it.each(previewReloadChanges)("$change: reload_saves_destination_state_after_transition_commit", async ({ data }) => {
   const { root, shell, fixture } = await mountInlineEditForTest();
   const channel = mockChannel();
   const statesAtReload: unknown[] = [];
@@ -6908,7 +7039,7 @@ it("transition_commit_saves_destination_state_before_releasing_deferred_reload",
   )!;
   dispatchShadowClick(paragraph);
   paragraph.textContent = "save on the destination slide";
-  channel.onmessage?.({ data: { generation: shell.generation + 1 } });
+  channel.onmessage?.({ data });
 
   paragraph.dispatchEvent(new FocusEvent("blur"));
   shell.navigate({ index: 1 });
@@ -6921,7 +7052,7 @@ it("transition_commit_saves_destination_state_before_releasing_deferred_reload",
   expect(statesAtReload).toEqual([{ mode: "single", index: 1, step: 0 }]);
 });
 
-it("generation_reload_during_settling_transition_waits_for_navigation", async () => {
+it.each(previewReloadChanges)("$change: reload_during_settling_transition_waits_for_navigation", async ({ data }) => {
   const { root, shell, fixture } = await mountInlineEditForTest();
   const channel = mockChannel();
   const statesAtReload: unknown[] = [];
@@ -6942,7 +7073,7 @@ it("generation_reload_during_settling_transition_waits_for_navigation", async ()
   fixture.resolveSlideEditPost(okJson({ saved: true }));
   await vi.waitFor(() => expect(fixture.notesPosts()).toHaveLength(1));
 
-  channel.onmessage?.({ data: { generation: shell.generation + 1 } });
+  channel.onmessage?.({ data });
   expect(reload).not.toHaveBeenCalled();
   expect(shell.currentIndex).toBe(0);
 
@@ -6952,7 +7083,7 @@ it("generation_reload_during_settling_transition_waits_for_navigation", async ()
   expect(statesAtReload).toEqual([{ mode: "single", index: 1, step: 0 }]);
 });
 
-it("generation_reload_deferred_by_settling_is_released_when_notes_flush_fails", async () => {
+it.each(previewReloadChanges)("$change: reload_deferred_by_settling_is_released_when_notes_flush_fails", async ({ data }) => {
   const { root, shell, fixture } = await mountInlineEditForTest();
   const channel = mockChannel();
   const statesAtReload: unknown[] = [];
@@ -6973,7 +7104,7 @@ it("generation_reload_deferred_by_settling_is_released_when_notes_flush_fails", 
   fixture.resolveSlideEditPost(okJson({ saved: true }));
   await vi.waitFor(() => expect(fixture.notesPosts()).toHaveLength(1));
 
-  channel.onmessage?.({ data: { generation: shell.generation + 1 } });
+  channel.onmessage?.({ data });
   expect(reload).not.toHaveBeenCalled();
 
   fixture.resolveNotesPost({
@@ -6993,17 +7124,23 @@ it("generation_reload_deferred_by_settling_is_released_when_notes_flush_fails", 
   ]);
 });
 
-it("escape_cancel_releases_deferred_reload", async () => {
+it.each(previewReloadChanges)("$change: reload_is_released_once_by_escape_cancel", async ({ data }) => {
   const { root, shell, fixture } = await mountInlineEditForTest();
   const channel = mockChannel();
-  const reload = vi.fn();
+  const statesAtReload: unknown[] = [];
+  const reload = vi.fn(() => {
+    statesAtReload.push(JSON.parse(sessionStorage.getItem("peitho:preview-state")!));
+  });
   cleanups.push(installPreviewReload(shell, () => channel, reload));
   const paragraph = slideShadow(root, "intro").querySelector<HTMLElement>(
     "#editable-paragraph"
   )!;
   dispatchShadowClick(paragraph);
   paragraph.textContent = "discarded edit";
-  channel.onmessage?.({ data: { generation: shell.generation + 1 } });
+  channel.onmessage?.({ data });
+  channel.onmessage?.({ data });
+  expect(reload).not.toHaveBeenCalled();
+  expect(paragraph.getAttribute("contenteditable")).toBe("plaintext-only");
 
   paragraph.dispatchEvent(
     new KeyboardEvent("keydown", {
@@ -7016,8 +7153,33 @@ it("escape_cancel_releases_deferred_reload", async () => {
 
   expect(fixture.slideEditPosts()).toHaveLength(0);
   expect(reload).toHaveBeenCalledTimes(1);
+  expect(statesAtReload).toEqual([{ mode: "single", index: 0, step: 0 }]);
   expect(paragraph.hasAttribute("contenteditable")).toBe(false);
   expect(editFrame(root)).toBeNull();
+  press(paragraph, "Escape");
+  expect(reload).toHaveBeenCalledTimes(1);
+});
+
+it.each(previewReloadChanges)("$change: reload_is_released_once_when_unchanged_edit_closes", async ({ data }) => {
+  const { root, shell, fixture } = await mountInlineEditForTest();
+  const channel = mockChannel();
+  const reload = vi.fn();
+  cleanups.push(installPreviewReload(shell, () => channel, reload));
+  const paragraph = slideShadow(root, "intro").querySelector<HTMLElement>(
+    "#editable-paragraph"
+  )!;
+  dispatchShadowClick(paragraph);
+  channel.onmessage?.({ data });
+  channel.onmessage?.({ data });
+  expect(reload).not.toHaveBeenCalled();
+
+  press(paragraph, "Enter");
+
+  expect(fixture.slideEditPosts()).toHaveLength(0);
+  await vi.waitFor(() => expect(reload).toHaveBeenCalledTimes(1));
+  expect(editFrame(root)).toBeNull();
+  press(paragraph, "Enter");
+  expect(reload).toHaveBeenCalledTimes(1);
 });
 
 it("drift_409_keeps_editor_open_until_escape_releases_reload", async () => {
@@ -7030,7 +7192,7 @@ it("drift_409_keeps_editor_open_until_escape_releases_reload", async () => {
   )!;
   dispatchShadowClick(paragraph);
   paragraph.textContent = "conflicting edit";
-  channel.onmessage?.({ data: { generation: shell.generation + 1 } });
+  channel.onmessage?.({ data: { generation: shell.generation + 1, session: "preview-session" } });
   paragraph.dispatchEvent(
     new KeyboardEvent("keydown", {
       key: "Enter",
@@ -7064,7 +7226,10 @@ it("drift_409_keeps_editor_open_until_escape_releases_reload", async () => {
 
 it("pagehide_posts_dirty_slide_edit_and_disposal_removes_the_frame", async () => {
   const animationFrames = animationFrameDriver(window);
-  const { root, shell, fixture } = await mountInlineEditForTest();
+  const { root, shell, fixture } = await mountInlineEditForTest({
+    fixture: inlineEditFetchFixture(slideSources, notes, 7, "loaded-session")
+  });
+  expect(shell.generation).toBe(7);
   const paragraph = slideShadow(root, "intro").querySelector<HTMLElement>(
     "#editable-paragraph"
   )!;
@@ -7084,7 +7249,9 @@ it("pagehide_posts_dirty_slide_edit_and_disposal_removes_the_frame", async () =>
     start: 120,
     end: 143,
     old: "Peitho is a *fast* tool",
-    new: "page exit edit"
+    new: "page exit edit",
+    generation: 7,
+    session: "loaded-session"
   });
   shell.destroy();
   shells.pop();
@@ -7094,7 +7261,10 @@ it("pagehide_posts_dirty_slide_edit_and_disposal_removes_the_frame", async () =>
 });
 
 it("pagehide_during_in_flight_commit_sends_a_keepalive_safety_post", async () => {
-  const { root, fixture } = await mountInlineEditForTest();
+  const { root, shell, fixture } = await mountInlineEditForTest({
+    fixture: inlineEditFetchFixture(slideSources, notes, 7, "loaded-session")
+  });
+  expect(shell.generation).toBe(7);
   const paragraph = slideShadow(root, "intro").querySelector<HTMLElement>(
     "#editable-paragraph"
   )!;
@@ -7114,6 +7284,10 @@ it("pagehide_during_in_flight_commit_sends_a_keepalive_safety_post", async () =>
 
   expect(fixture.slideEditPosts()).toHaveLength(2);
   expect(fixture.slideEditPosts().map(([, init]) => init.keepalive)).toEqual([false, true]);
+  expect(JSON.parse(fixture.slideEditPosts()[0][1].body as string)).toMatchObject({
+    generation: 7,
+    session: "loaded-session"
+  });
   expect(fixture.slideEditPosts()[1][1].body).toBe(fixture.slideEditPosts()[0][1].body);
   fixture.resolveSlideEditPost(okJson({ saved: true }));
   fixture.resolveSlideEditPost(okJson({ saved: true }));
@@ -7225,7 +7399,9 @@ it("pagehide_downgrades_an_oversized_inline_edit", async () => {
       start: 120,
       end: 143,
       old: "Peitho is a *fast* tool",
-      new: ""
+      new: "",
+      generation: 0,
+      session: "preview-session"
     })
   ).length;
   paragraph.textContent = "x".repeat(60_001 - emptyRequestSize);
@@ -7250,7 +7426,7 @@ it("slide_edits_are_never_written_to_session_storage", async () => {
   paragraph.textContent = "never persist this slide edit";
 
   shell.saveState();
-  channel.onmessage?.({ data: { generation: shell.generation + 1 } });
+  channel.onmessage?.({ data: { generation: shell.generation + 1, session: "preview-session" } });
   window.dispatchEvent(new Event("pagehide"));
 
   const stored = sessionStorage.getItem("peitho:preview-state")!;
@@ -7423,7 +7599,7 @@ it("destroy_discards_deferred_reload_and_pending_edit_completion", async () => {
   )!;
   dispatchShadowClick(paragraph);
   paragraph.textContent = "pending destroy edit";
-  channel.onmessage?.({ data: { generation: shell.generation + 1 } });
+  channel.onmessage?.({ data: { generation: shell.generation + 1, session: "preview-session" } });
   shell.navigate("next");
   await vi.waitFor(() => expect(fixture.slideEditPosts()).toHaveLength(1));
 

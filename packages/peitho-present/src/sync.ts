@@ -15,6 +15,7 @@ export type TimerSyncMessage = { timer: TimerSyncState };
 export type TimerReplaySyncMessage = { timer: TimerSyncSnapshot; nowMs: number };
 export type SyncedSyncMessage = { synced: true };
 export type SessionChangedSyncMessage = { sessionChanged: true };
+export type PreviewViewSyncMessage = Pick<SyncResponse, "generation" | "session">;
 type IndexSyncMessage = { index: number; step: number };
 
 export type SyncMessage =
@@ -109,6 +110,14 @@ export function isGenerationSyncMessage(value: unknown): value is { generation: 
     isRecord(value) &&
     typeof value.generation === "number" &&
     Number.isFinite(value.generation)
+  );
+}
+
+export function isPreviewViewSyncMessage(value: unknown): value is PreviewViewSyncMessage {
+  return (
+    isGenerationSyncMessage(value) &&
+    "session" in value &&
+    typeof value.session === "string"
   );
 }
 
@@ -218,8 +227,10 @@ export function serverSyncChannelFactory(options: ServerSyncOptions = {}): SyncC
       if (!skipAbsoluteState && isSwappedSyncMessage(body)) {
         onmessage?.({ data: { swapped: body.swapped } });
       }
-      if (isGenerationSyncMessage(body)) {
-        onmessage?.({ data: { generation: body.generation } });
+      if (isPreviewViewSyncMessage(body)) {
+        onmessage?.({
+          data: { generation: body.generation, session: body.session }
+        });
       }
     };
 
@@ -497,7 +508,7 @@ export function installSyncBridge(
       navigate(route.counterpart);
       return;
     }
-    if (isGenerationSyncMessage(data)) {
+    if (isPreviewViewSyncMessage(data)) {
       return;
     }
     if (isBuildErrorSyncMessage(data)) {

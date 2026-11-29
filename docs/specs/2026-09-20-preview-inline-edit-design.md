@@ -150,6 +150,9 @@ Flow for an edit:
    **fresh** parse and `combined[start..end] == old` → otherwise 409 "the deck
    changed on disk; reload and retry". This is the drift guard: ranges in the
    browser come from an older generation.
+   Updated by the [generation guard plan](../plans/2026-11-29-slide-edit-generation-guard.md):
+   requests now require `generation` and `session`; the session and source-prefix
+   guards run before this fresh-span check.
 4. `slide_edit::rewrite_block(combined, slide, span, new, highlighter)` (pure,
    in peitho-core, sibling of `notes_edit`): splice, then reparse and check the
    postcondition below → 422 with the specific reason on refusal.
