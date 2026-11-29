@@ -621,9 +621,6 @@ function isIndexSyncMessage(value) {
 function isSwappedSyncMessage(value) {
   return isRecord(value) && typeof value.swapped === "boolean";
 }
-function isSessionChangedSyncMessage(value) {
-  return isRecord(value) && value.sessionChanged === true;
-}
 function isNonNegativeFiniteNumber(value) {
   return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
@@ -635,6 +632,9 @@ function isTimerReplaySyncMessage(value) {
 }
 function isGenerationSyncMessage(value) {
   return isRecord(value) && typeof value.generation === "number" && Number.isFinite(value.generation);
+}
+function isPreviewViewSyncMessage(value) {
+  return isGenerationSyncMessage(value) && "session" in value && typeof value.session === "string";
 }
 function isBuildErrorSyncMessage(value) {
   return isRecord(value) && (typeof value.buildError === "string" || value.buildError === null);
@@ -697,8 +697,10 @@ function serverSyncChannelFactory(options = {}) {
       if (!skipAbsoluteState && isSwappedSyncMessage(body)) {
         onmessage?.({ data: { swapped: body.swapped } });
       }
-      if (isGenerationSyncMessage(body)) {
-        onmessage?.({ data: { generation: body.generation } });
+      if (isPreviewViewSyncMessage(body)) {
+        onmessage?.({
+          data: { generation: body.generation, session: body.session }
+        });
       }
     };
     const delay = () => new Promise((resolve) => {
@@ -1211,12 +1213,11 @@ async function mountPreviewShell(options) {
 function installPreviewReload(shell, channelFactory = serverSyncChannelFactory(), reload = () => window.location.reload()) {
   const channel = channelFactory("peitho-sync");
   channel.onmessage = (event) => {
-    if (isSessionChangedSyncMessage(event.data)) return;
     if (isBuildErrorSyncMessage(event.data)) {
       shell.setBuildError(event.data.buildError);
     }
-    if (isGenerationSyncMessage(event.data)) {
-      shell.requestGenerationReload(event.data.generation, reload);
+    if (isPreviewViewSyncMessage(event.data)) {
+      shell.requestViewReload(event.data.session, event.data.generation, reload);
     }
   };
   return () => {
@@ -1231,6 +1232,7 @@ var PreviewShellController = class {
   selectedIndex = -1;
   mode = DEFAULT_PREVIEW_MODE;
   generation = 0;
+  session = "";
   firstLayoutDone = false;
   destroyed = false;
   root;
@@ -1375,6 +1377,7 @@ var PreviewShellController = class {
     try {
       const initialSyncState = await this.fetchInitialSyncState();
       this.generation = initialSyncState.generation;
+      this.session = initialSyncState.session;
       this.setBuildError(initialSyncState.buildError);
       const manifest = await this.fetchJson("manifest.json");
       this.notes = await this.fetchJson("notes.json");
@@ -1462,7 +1465,10 @@ var PreviewShellController = class {
     this.buildErrorBanner.hidden = error === null;
   }
   requestGenerationReload(generation, reload) {
-    if (generation === this.generation) return;
+    this.requestViewReload(this.session, generation, reload);
+  }
+  requestViewReload(session, generation, reload) {
+    if (session === this.session && generation === this.generation) return;
     this.saveState();
     if (this.isEditOpen() || this.pendingTransitionSettlements > 0) {
       this.deferredReload = reload;
@@ -1584,7 +1590,10 @@ var PreviewShellController = class {
     if (!isBuildErrorSyncMessage(body)) {
       throw new Error("Invalid peitho sync build error");
     }
-    return { generation: body.generation, buildError: body.buildError };
+    if (!("session" in body) || typeof body.session !== "string") {
+      throw new Error("Invalid peitho sync session");
+    }
+    return { generation: body.generation, session: body.session, buildError: body.buildError };
   }
   createSlideView(slide, html, css) {
     const tile = this.doc.createElement("div");
@@ -1991,7 +2000,9 @@ var PreviewShellController = class {
         start: edit.start,
         end: edit.end,
         old: edit.old,
-        new: newText
+        new: newText,
+        generation: this.generation,
+        session: this.session
       },
       keepalive
     );

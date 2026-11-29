@@ -181,10 +181,18 @@ runs, and the preview reloads on the same slide.
   on screen underneath. The banner disappears with the next successful build.
 - **Your editor wins.** A rebuild that arrives while a block is open does not
   reload the page and throw the text away; the reload waits until the edit is
-  saved or cancelled. If the file really changed under the edit (your editor,
-  or a second preview tab), the save is refused with "the deck changed on
-  disk; reload and retry": press Escape and the preview reloads with the
-  current text.
+  saved or cancelled. If the source changes at or before the edited block (in
+  your editor or another preview tab), saving is refused with "the preview is
+  out of date (the deck changed after this view was built); reload and retry".
+  The editor keeps your draft and the message. Press Escape to discard the edit
+  and let the pending reload happen, then edit again. Until the rebuild lands,
+  an edit below an earlier change is refused this way, even if that change kept
+  the same byte length; an edit above it still saves. An inline save can still
+  receive "the deck changed on disk; reload and retry" only when a change after
+  the block changes its span or the slide's key, such as text appended to the
+  same block in another editor or a key-carrying settings comment below it.
+  Restarting preview also reloads the tab automatically, waiting for Escape if
+  an edit is open.
 - **What is written.** Only the bytes of that block. A CRLF file stays CRLF,
   a leading BOM is kept, and a block that comes from an `include` is written
   to the included file, not to the deck that includes it.

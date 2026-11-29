@@ -35,8 +35,10 @@ use asset_resolution::{resolve_assets, Provenance, ResolvedAssets};
 use diagnostics::{plain_diagnostic_text, render_diagnostic, DeckDiagnostic, LabelStyle};
 use peitho::{browser, cdp, server};
 use peitho_core::domain::SlideKey;
+use preview_generation::PreviewGenerationSources;
 
 struct BuildArtifacts {
+    combined_source: String,
     slide_count: usize,
     rendered: peitho_core::Deck<peitho_core::Rendered>,
     manifest_json: String,
@@ -1956,6 +1958,7 @@ where
     ))?;
 
     Ok(BuildArtifacts {
+        combined_source: loaded.source,
         slide_count,
         rendered,
         manifest_json,
@@ -2286,13 +2289,23 @@ fn write_preview_note(
 
 fn write_preview_slide_edit(
     input: &Path,
-    key: &SlideKey,
-    start: usize,
-    end: usize,
-    old: &str,
-    new: &str,
+    generation_sources: &PreviewGenerationSources,
+    edit: server::SlideEditWrite,
 ) -> Result<(), server::DeckWriteError> {
+    let server::SlideEditWrite {
+        key,
+        start,
+        end,
+        old,
+        new,
+        generation,
+    } = edit;
     let loaded = load_and_expand_deck_source(input).map_err(classify_preview_deck_report)?;
+    let requested = generation_sources
+        .checked_span(generation, &loaded.source, start, end)
+        .ok_or_else(|| {
+            server::DeckWriteError::Conflict(server::PREVIEW_OUT_OF_DATE_MESSAGE.to_owned())
+        })?;
     let (_, highlighter) = resolve_assets_and_highlighter(input, &loaded.frontmatter)
         .map_err(classify_preview_deck_report)?;
     let combined_source = loaded.source.as_str();
@@ -2306,15 +2319,13 @@ fn write_preview_slide_edit(
     let slide = parsed
         .parsed_slides()
         .iter()
-        .find(|slide| slide.key == *key)
+        .find(|slide| slide.key == key)
         .ok_or_else(preview_deck_drift_conflict)?;
-    let requested = peitho_core::domain::SourceSpan { start, end };
-    let span = slide
-        .editable_spans()
-        .into_iter()
-        .find(|span| span.source_span() == requested)
+    let span = requested
+        .editable_span(slide)
         .ok_or_else(preview_deck_drift_conflict)?;
-    if combined_source.get(start..end) != Some(old) {
+    let source_span = span.source_span();
+    if combined_source.get(source_span.start..source_span.end) != Some(old.as_str()) {
         return Err(preview_deck_drift_conflict());
     }
 
@@ -2323,7 +2334,7 @@ fn write_preview_slide_edit(
             combined_source,
             slide,
             span,
-            new,
+            &new,
             &highlighter,
         ))
         .map_err(preview_deck_unprocessable)?;
@@ -2387,8 +2398,95 @@ fn write_preview_slide_source(
     Ok((key, body))
 }
 
+mod preview_generation {
+    use std::{
+        collections::BTreeMap,
+        sync::{Arc, Mutex},
+    };
+
+    use peitho_core::{
+        domain::{EditableSpan, SourceSpan},
+        phase::ParsedSlide,
+    };
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) struct CheckedSlideEditSpan(SourceSpan);
+
+    impl CheckedSlideEditSpan {
+        pub(super) fn span(&self) -> SourceSpan {
+            self.0
+        }
+
+        pub(super) fn editable_span(self, slide: &ParsedSlide) -> Option<EditableSpan> {
+            slide
+                .editable_spans()
+                .into_iter()
+                .find(|span| span.source_span() == self.span())
+        }
+    }
+
+    #[derive(Clone, Default)]
+    pub(super) struct PreviewGenerationSources {
+        state: Arc<Mutex<PreviewGenerationSourceState>>,
+    }
+
+    #[derive(Default)]
+    struct PreviewGenerationSourceState {
+        latest: Option<(u64, String)>,
+        // ponytail: grows by one entry per rebuild for the life of the process (16 bytes
+        // of key/value data each), and record walks them all. Pruning generations no
+        // live page can hold is the upgrade path.
+        common_prefix: BTreeMap<u64, usize>,
+    }
+
+    impl PreviewGenerationSources {
+        pub(super) fn record(&self, generation: u64, source: String) {
+            let mut state = self.state.lock().unwrap();
+            if let Some((previous_generation, previous_source)) = state.latest.take() {
+                let common_prefix = previous_source
+                    .as_bytes()
+                    .iter()
+                    .zip(source.as_bytes())
+                    .take_while(|(previous, current)| previous == current)
+                    .count();
+                // A revert must never re-widen an older generation's accepted prefix.
+                for prefix in state.common_prefix.values_mut() {
+                    *prefix = (*prefix).min(common_prefix);
+                }
+                state
+                    .common_prefix
+                    .insert(previous_generation, common_prefix);
+            }
+            state.latest = Some((generation, source));
+        }
+
+        pub(super) fn checked_span(
+            &self,
+            generation: u64,
+            fresh_source: &str,
+            start: usize,
+            end: usize,
+        ) -> Option<CheckedSlideEditSpan> {
+            if start > end {
+                return None;
+            }
+            let fresh_prefix = fresh_source.get(..end)?;
+            let state = self.state.lock().unwrap();
+            let (latest_generation, latest_source) = state.latest.as_ref()?;
+            let known_prefix = generation == *latest_generation
+                || state
+                    .common_prefix
+                    .get(&generation)
+                    .is_some_and(|&prefix| end <= prefix);
+            (known_prefix && latest_source.get(..end) == Some(fresh_prefix))
+                .then_some(CheckedSlideEditSpan(SourceSpan { start, end }))
+        }
+    }
+}
+
 struct PreviewDeckWriter {
     input: PathBuf,
+    generation_sources: PreviewGenerationSources,
 }
 
 impl server::DeckWriter for PreviewDeckWriter {
@@ -2397,14 +2495,7 @@ impl server::DeckWriter for PreviewDeckWriter {
     }
 
     fn slide_edit(&mut self, edit: server::SlideEditWrite) -> Result<(), server::DeckWriteError> {
-        let server::SlideEditWrite {
-            key,
-            start,
-            end,
-            old,
-            new,
-        } = edit;
-        write_preview_slide_edit(&self.input, &key, start, end, &old, &new)
+        write_preview_slide_edit(&self.input, &self.generation_sources, edit)
     }
 
     fn slide_source(
@@ -5031,17 +5122,24 @@ fn default_route_ipv4() -> Option<IpAddr> {
 
 fn preview(options: PreviewOptions) -> miette::Result<()> {
     let cache = PathBuf::from(PREVIEW_CACHE);
+    let generation_sources = PreviewGenerationSources::default();
     let (watch, root) = run_initial_action_after_watch_snapshot(options.input.clone(), || {
-        emit_initial_preview_root(&options.input, &cache, &mut std::io::stderr())
+        emit_initial_preview_root(
+            &options.input,
+            &cache,
+            &generation_sources,
+            &mut std::io::stderr(),
+        )
     })?;
 
     let server = server::PresentServer::bind(root, options.port, "index.html")?.with_deck_writer(
         PreviewDeckWriter {
             input: options.input.clone(),
+            generation_sources: generation_sources.clone(),
         },
     );
     let url = server.preview_url();
-    let _watch = spawn_preview_watch(watch, cache, server.clone());
+    let _watch = spawn_preview_watch(watch, cache, server.clone(), generation_sources);
     println!("serving preview at {url}");
     std::io::stdout().flush().into_diagnostic()?;
     if !options.no_open {
@@ -5056,9 +5154,12 @@ fn spawn_preview_watch(
     watch: WatchState,
     cache: PathBuf,
     server: server::PresentServer,
+    generation_sources: PreviewGenerationSources,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
-        if let Err(err) = preview_watch_thread_result(|| watch_preview(watch, cache, server)) {
+        if let Err(err) =
+            preview_watch_thread_result(|| watch_preview(watch, cache, server, generation_sources))
+        {
             eprintln!("preview watch error: {err}");
             std::process::exit(1);
         }
@@ -5094,10 +5195,18 @@ fn watch_preview(
     watch: WatchState,
     cache: PathBuf,
     server: server::PresentServer,
+    generation_sources: PreviewGenerationSources,
 ) -> miette::Result<()> {
     let rebuild_input = watch.input.clone();
     watch_paths_loop(watch, move |stdout, stderr| {
-        rebuild_preview_once_for_watch(&rebuild_input, &cache, &server, stdout, stderr)
+        rebuild_preview_once_for_watch(
+            &rebuild_input,
+            &cache,
+            &server,
+            &generation_sources,
+            stdout,
+            stderr,
+        )
     })
 }
 
@@ -5129,12 +5238,14 @@ impl PreviewReloadTarget for server::PresentServer {
 fn emit_initial_preview_root(
     input: &Path,
     cache: &Path,
+    generation_sources: &PreviewGenerationSources,
     stderr: &mut dyn Write,
 ) -> miette::Result<PathBuf> {
     match build_preview_artifacts(input) {
         Ok(artifacts) => {
             let root = emit_preview_cache_generation(cache, 0, &artifacts)?;
             prune_preview_cache_generations(cache, 0)?;
+            generation_sources.record(0, artifacts.combined_source);
             Ok(root)
         }
         Err(err) => {
@@ -5151,6 +5262,7 @@ fn rebuild_preview_once_for_watch(
     input: &Path,
     cache: &Path,
     server: &impl PreviewReloadTarget,
+    generation_sources: &PreviewGenerationSources,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> miette::Result<()> {
@@ -5158,6 +5270,7 @@ fn rebuild_preview_once_for_watch(
         let generation = server.generation() + 1;
         let slide_count = artifacts.slide_count;
         let root = emit_preview_cache_generation(cache, generation, &artifacts)?;
+        generation_sources.record(generation, artifacts.combined_source);
         server.swap_root(root);
         server.broadcast_reload();
         prune_preview_cache_generations(cache, generation)?;
@@ -7493,6 +7606,296 @@ contexts:
         assert_eq!(fs::read_to_string(&included).unwrap(), "# Included");
     }
 
+    fn write_current_preview_slide_edit(
+        input: &Path,
+        key: &SlideKey,
+        start: usize,
+        end: usize,
+        old: &str,
+        new: &str,
+    ) -> Result<(), server::DeckWriteError> {
+        let sources = PreviewGenerationSources::default();
+        sources.record(0, load_and_expand_deck_source(input).unwrap().source);
+        write_preview_slide_edit(
+            input,
+            &sources,
+            preview_generation_edit(key, (start, end), old, new),
+        )
+    }
+
+    fn preview_generation_writer(deck: &Path) -> PreviewDeckWriter {
+        let artifacts = build_preview_artifacts(deck).unwrap();
+        let generation_sources = PreviewGenerationSources::default();
+        generation_sources.record(0, artifacts.combined_source);
+        PreviewDeckWriter {
+            input: deck.to_path_buf(),
+            generation_sources,
+        }
+    }
+
+    fn preview_generation_edit(
+        key: &SlideKey,
+        (start, end): (usize, usize),
+        old: &str,
+        new: &str,
+    ) -> server::SlideEditWrite {
+        server::SlideEditWrite {
+            key: key.clone(),
+            start,
+            end,
+            old: old.to_owned(),
+            new: new.to_owned(),
+            generation: 0,
+        }
+    }
+
+    fn assert_preview_generation_conflict(result: Result<(), server::DeckWriteError>) {
+        assert_eq!(
+            result,
+            Err(server::DeckWriteError::Conflict(
+                "the preview is out of date (the deck changed after this view was built); reload and retry".to_owned(),
+            )),
+        );
+    }
+
+    #[test]
+    fn preview_generation_sources_return_only_checked_spans() {
+        let sources = PreviewGenerationSources::default();
+        let source = "Before\nCafé\n";
+        let start = "Before\n".len();
+        let end = start + "Café".len();
+        sources.record(0, source.to_owned());
+
+        assert_eq!(
+            sources
+                .checked_span(0, source, start, end)
+                .map(|span| span.span()),
+            Some(peitho_core::domain::SourceSpan { start, end }),
+        );
+        assert_eq!(
+            sources
+                .checked_span(0, source, end, end)
+                .map(|span| span.span()),
+            Some(peitho_core::domain::SourceSpan { start: end, end }),
+        );
+        for (start, end) in [(end, start), (start, source.len() + 1), (start, end - 1)] {
+            assert_eq!(sources.checked_span(0, source, start, end), None);
+        }
+        assert_eq!(sources.checked_span(1, source, start, end), None);
+        assert_eq!(
+            sources.checked_span(0, &source.replace("Before", "BEFORE"), start, end),
+            None
+        );
+    }
+
+    #[test]
+    fn preview_generation_sources_keep_older_prefixes_checkable_across_rebuilds() {
+        let sources = PreviewGenerationSources::default();
+        let unchanged = "Café\nBefore every change\n";
+        let versions = [
+            format!("{unchanged}é first body\nAfter the change\n"),
+            format!("{unchanged}ê second body\nAfter the change\n"),
+            format!("{unchanged}ë third body\nAfter the change\n"),
+            format!("{unchanged}ì fourth body\nAfter the change\n"),
+        ];
+        for (generation, source) in versions.iter().enumerate() {
+            sources.record(generation as u64, source.clone());
+        }
+        let fresh = versions.last().unwrap();
+
+        for generation in 0..3 {
+            assert!(sources
+                .checked_span(generation, fresh, 0, unchanged.len())
+                .is_some());
+            assert!(sources
+                .checked_span(generation, fresh, 0, unchanged.len() + 1)
+                .is_none());
+            assert!(sources
+                .checked_span(generation, fresh, 0, unchanged.len() + 2)
+                .is_none());
+            assert!(sources
+                .checked_span(generation, fresh, 0, fresh.len())
+                .is_none());
+        }
+        assert!(sources.checked_span(3, fresh, 0, fresh.len()).is_some());
+        assert!(sources
+            .checked_span(0, &fresh.replace("Café", "CAFE"), 0, unchanged.len())
+            .is_none());
+    }
+
+    #[test]
+    fn preview_generation_sources_never_widen_older_prefixes_after_later_changes_or_reverts() {
+        let sources = PreviewGenerationSources::default();
+        let original = "Before\nOriginal body\nOriginal tail\n";
+        let body_changed = original.replace("Original body", "Changed body");
+        let tail_changed = body_changed.replace("Original tail", "Changed tail");
+        let unchanged_end = "Before\n".len();
+        sources.record(0, original.to_owned());
+        sources.record(1, body_changed);
+        sources.record(2, tail_changed);
+        sources.record(3, original.to_owned());
+
+        for generation in 0..3 {
+            assert!(sources
+                .checked_span(generation, original, 0, unchanged_end)
+                .is_some());
+            assert!(sources
+                .checked_span(generation, original, 0, unchanged_end + 1)
+                .is_none());
+        }
+        assert!(sources
+            .checked_span(3, original, 0, original.len())
+            .is_some());
+    }
+
+    #[test]
+    fn preview_generation_sources_reject_unknown_generations_even_for_empty_prefixes() {
+        let sources = PreviewGenerationSources::default();
+        assert!(sources.checked_span(0, "", 0, 0).is_none());
+        sources.record(0, "Body".to_owned());
+        sources.record(2, "Body".to_owned());
+        sources.record(3, "Body".to_owned());
+
+        assert!(sources.checked_span(1, "Body", 0, "Body".len()).is_none());
+        assert!(sources.checked_span(99, "", 0, 0).is_none());
+    }
+
+    #[test]
+    fn preview_slide_edit_generation_rejects_shifted_offsets_but_accepts_earlier_blocks() {
+        let fixture = WatchFixture::new(
+            "# Current\n\nBefore the change\n\nEarly paragraph to shorten\n\nLater paragraph\n",
+        );
+        let deck = &fixture.options.input;
+        let key = SlideKey::new("current").unwrap();
+        let before = preview_edit_coordinates(deck, &key, "Before the change", 0);
+        let early = preview_edit_coordinates(deck, &key, "Early paragraph to shorten", 0);
+        let later = preview_edit_coordinates(deck, &key, "Later paragraph", 0);
+        let mut writer = preview_generation_writer(deck);
+
+        server::DeckWriter::slide_edit(
+            &mut writer,
+            preview_generation_edit(&key, early, "Early paragraph to shorten", "Short"),
+        )
+        .unwrap();
+        let saved = fs::read_to_string(deck).unwrap();
+
+        assert_preview_generation_conflict(server::DeckWriter::slide_edit(
+            &mut writer,
+            preview_generation_edit(&key, later, "Later paragraph", "Must not be saved"),
+        ));
+        assert_eq!(fs::read_to_string(deck).unwrap(), saved);
+
+        server::DeckWriter::slide_edit(
+            &mut writer,
+            preview_generation_edit(&key, before, "Before the change", "Still editable"),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(deck).unwrap(),
+            saved.replace("Before the change", "Still editable"),
+        );
+    }
+
+    #[test]
+    fn preview_slide_edit_generation_rejects_a_stale_range_on_an_identical_wrong_span() {
+        let fixture = WatchFixture::new("# Current\n\nlong prefix\n\nsame old\n\nsame old\n");
+        let deck = &fixture.options.input;
+        let key = SlideKey::new("current").unwrap();
+        let preceding = preview_edit_coordinates(deck, &key, "long prefix", 0);
+        let later = preview_edit_coordinates(deck, &key, "same old", 0);
+        let mut writer = preview_generation_writer(deck);
+
+        server::DeckWriter::slide_edit(
+            &mut writer,
+            preview_generation_edit(&key, preceding, "long prefix", "x"),
+        )
+        .unwrap();
+        let saved = fs::read_to_string(deck).unwrap();
+        assert_eq!(preview_edit_coordinates(deck, &key, "same old", 1), later);
+
+        assert_preview_generation_conflict(server::DeckWriter::slide_edit(
+            &mut writer,
+            preview_generation_edit(&key, later, "same old", "Must not rewrite the wrong block"),
+        ));
+        assert_eq!(fs::read_to_string(deck).unwrap(), saved);
+    }
+
+    #[test]
+    fn preview_slide_edit_generation_rejects_an_external_change_before_the_span() {
+        let source = "# Current\n\nBefore\n\nLater paragraph\n";
+        let fixture = WatchFixture::new(source);
+        let deck = &fixture.options.input;
+        let key = SlideKey::new("current").unwrap();
+        let later = preview_edit_coordinates(deck, &key, "Later paragraph", 0);
+        let mut writer = preview_generation_writer(deck);
+        let externally_saved = source.replace("Before", "BEFORE");
+        fs::write(deck, &externally_saved).unwrap();
+
+        assert_preview_generation_conflict(server::DeckWriter::slide_edit(
+            &mut writer,
+            preview_generation_edit(&key, later, "Later paragraph", "Must not be saved"),
+        ));
+        assert_eq!(fs::read_to_string(deck).unwrap(), externally_saved);
+    }
+
+    #[test]
+    fn preview_slide_edit_generation_rejects_an_unknown_generation() {
+        let source = "# Current\n\nBody\n";
+        let fixture = WatchFixture::new(source);
+        let deck = &fixture.options.input;
+        let key = SlideKey::new("current").unwrap();
+        let range = preview_edit_coordinates(deck, &key, "Body", 0);
+        let mut writer = preview_generation_writer(deck);
+        let mut edit = preview_generation_edit(&key, range, "Body", "Must not be saved");
+        edit.generation = 99;
+
+        assert_preview_generation_conflict(server::DeckWriter::slide_edit(&mut writer, edit));
+        assert_eq!(fs::read_to_string(deck).unwrap(), source);
+    }
+
+    #[test]
+    fn preview_slide_edit_generation_rejects_reversed_ranges() {
+        let source = "# Current\n\nBody\n";
+        let fixture = WatchFixture::new(source);
+        let deck = &fixture.options.input;
+        let key = SlideKey::new("current").unwrap();
+        let (start, end) = preview_edit_coordinates(deck, &key, "Body", 0);
+        let mut writer = preview_generation_writer(deck);
+
+        assert_preview_generation_conflict(server::DeckWriter::slide_edit(
+            &mut writer,
+            preview_generation_edit(&key, (end, start), "Body", "Must not be saved"),
+        ));
+        assert_eq!(fs::read_to_string(deck).unwrap(), source);
+    }
+
+    #[test]
+    fn preview_slide_edit_generation_rejects_out_of_range_and_non_character_boundary_ends() {
+        let source = "# Current\n\nCafé\n";
+        let fixture = WatchFixture::new(source);
+        let deck = &fixture.options.input;
+        let key = SlideKey::new("current").unwrap();
+        let (start, _) = preview_edit_coordinates(deck, &key, "Café", 0);
+        let mut writer = preview_generation_writer(deck);
+
+        for end in [source.len() + 1, usize::MAX, source.find('é').unwrap() + 1] {
+            assert_preview_generation_conflict(server::DeckWriter::slide_edit(
+                &mut writer,
+                preview_generation_edit(&key, (start, end), "Café", "Must not be saved"),
+            ));
+            assert_eq!(fs::read_to_string(deck).unwrap(), source);
+        }
+        let appended = format!("{source}\nNew block\n");
+        fs::write(deck, &appended).unwrap();
+        let range = preview_edit_coordinates(deck, &key, "New block", 0);
+
+        assert_preview_generation_conflict(server::DeckWriter::slide_edit(
+            &mut writer,
+            preview_generation_edit(&key, range, "New block", "Must not be saved"),
+        ));
+        assert_eq!(fs::read_to_string(deck).unwrap(), appended);
+    }
+
     #[test]
     fn write_preview_slide_edit_rewrites_second_heading_in_inline_slot() {
         let dir = tempfile::tempdir().unwrap();
@@ -7513,7 +7916,7 @@ contexts:
         let (start, end) = preview_edit_coordinates(&deck, &key, "Same *heading*", 1);
         assert!(first.1 < start);
 
-        write_preview_slide_edit(
+        write_current_preview_slide_edit(
             &deck,
             &key,
             start,
@@ -7545,7 +7948,7 @@ contexts:
         let current = initial.replace("Other old", "Other new");
         fs::write(&deck, &current).unwrap();
 
-        write_preview_slide_edit(
+        write_current_preview_slide_edit(
             &deck,
             &key,
             start,
@@ -7569,7 +7972,8 @@ contexts:
         fs::write(&deck, "<!-- {\"key\":\"current\"} -->\n# Title\n\nBody\n").unwrap();
         let (start, end) = preview_edit_coordinates(&deck, &key, "Title", 0);
 
-        write_preview_slide_edit(&deck, &key, start, end, "Title", "Title\nline two").unwrap();
+        write_current_preview_slide_edit(&deck, &key, start, end, "Title", "Title\nline two")
+            .unwrap();
 
         assert_eq!(
             fs::read_to_string(&deck).unwrap(),
@@ -7584,7 +7988,7 @@ contexts:
         let key = SlideKey::new("included").unwrap();
         let (start, end) = preview_edit_coordinates(&deck, &key, "Included", 0);
 
-        write_preview_slide_edit(&deck, &key, start, end, "Included", "Included\nline two")
+        write_current_preview_slide_edit(&deck, &key, start, end, "Included", "Included\nline two")
             .unwrap();
 
         assert_eq!(
@@ -7606,7 +8010,7 @@ contexts:
         .unwrap();
         let (start, end) = preview_edit_coordinates(&deck, &key, "Original text", 0);
 
-        assert_preview_deck_drift(write_preview_slide_edit(
+        assert_preview_deck_drift(write_current_preview_slide_edit(
             &deck,
             &SlideKey::new("missing").unwrap(),
             start,
@@ -7614,7 +8018,7 @@ contexts:
             "Original text",
             "Replacement",
         ));
-        assert_preview_deck_drift(write_preview_slide_edit(
+        assert_preview_deck_drift(write_current_preview_slide_edit(
             &deck,
             &key,
             start + 1,
@@ -7622,7 +8026,7 @@ contexts:
             "Original text",
             "Replacement",
         ));
-        assert_preview_deck_drift(write_preview_slide_edit(
+        assert_preview_deck_drift(write_current_preview_slide_edit(
             &deck,
             &key,
             start,
@@ -7644,7 +8048,8 @@ contexts:
         fs::write(&deck, "# Repeat\n\nsame old\n\nsame old\n").unwrap();
         let (start, end) = preview_edit_coordinates(&deck, &key, "same old", 1);
 
-        write_preview_slide_edit(&deck, &key, start, end, "same old", "second changed").unwrap();
+        write_current_preview_slide_edit(&deck, &key, start, end, "same old", "second changed")
+            .unwrap();
 
         assert_eq!(
             fs::read_to_string(&deck).unwrap(),
@@ -7660,8 +8065,9 @@ contexts:
         fs::write(&deck, "# Structural\n\nplain text\n").unwrap();
         let (start, end) = preview_edit_coordinates(&deck, &key, "plain text", 0);
 
-        let err = write_preview_slide_edit(&deck, &key, start, end, "plain text", "- list item")
-            .unwrap_err();
+        let err =
+            write_current_preview_slide_edit(&deck, &key, start, end, "plain text", "- list item")
+                .unwrap_err();
 
         let server::DeckWriteError::Unprocessable(message) = err else {
             panic!("structural refusal must be unprocessable: {err:?}");
@@ -7691,7 +8097,7 @@ contexts:
         let key = SlideKey::new("shared").unwrap();
         let (start, end) = preview_edit_coordinates(&deck, &key, "共有 **本文**", 0);
 
-        write_preview_slide_edit(&deck, &key, start, end, "共有 **本文**", "共有 **更新**")
+        write_current_preview_slide_edit(&deck, &key, start, end, "共有 **本文**", "共有 **更新**")
             .unwrap();
 
         assert_eq!(fs::read_to_string(&deck).unwrap(), top_source);
@@ -7769,7 +8175,7 @@ contexts:
         .unwrap();
         let (start, end) = preview_edit_coordinates(&deck, &key, "before", 0);
 
-        write_preview_slide_edit(&deck, &key, start, end, "before", "after").unwrap();
+        write_current_preview_slide_edit(&deck, &key, start, end, "before", "after").unwrap();
 
         assert_eq!(
             fs::read(&deck).unwrap(),
@@ -7789,7 +8195,7 @@ contexts:
         .unwrap();
         let (start, end) = preview_edit_coordinates(&deck, &key, "before", 0);
 
-        write_preview_slide_edit(&deck, &key, start, end, "before", "after").unwrap();
+        write_current_preview_slide_edit(&deck, &key, start, end, "before", "after").unwrap();
 
         let bytes = fs::read(&deck).unwrap();
         assert_eq!(
@@ -7813,12 +8219,13 @@ contexts:
         let (start, end) = preview_edit_coordinates(&deck, &key, old, 0);
         fs::create_dir(dir.path().join("deck.md.tmp")).unwrap();
 
-        write_preview_slide_edit(&deck, &key, start, end, old, "first\nsecond").unwrap();
+        write_current_preview_slide_edit(&deck, &key, start, end, old, "first\nsecond").unwrap();
 
         assert_eq!(fs::read(&deck).unwrap(), original);
         fs::remove_dir(dir.path().join("deck.md.tmp")).unwrap();
 
-        write_preview_slide_edit(&deck, &key, start, end, old, "first changed\nsecond").unwrap();
+        write_current_preview_slide_edit(&deck, &key, start, end, old, "first changed\nsecond")
+            .unwrap();
 
         let bytes = fs::read(&deck).unwrap();
         assert_eq!(
@@ -7847,8 +8254,15 @@ contexts:
         let key = SlideKey::new("diagram").unwrap();
         let (start, end) = preview_edit_coordinates(&deck, &key, "Safe paragraph", 0);
 
-        write_preview_slide_edit(&deck, &key, start, end, "Safe paragraph", "Edited safely")
-            .unwrap();
+        write_current_preview_slide_edit(
+            &deck,
+            &key,
+            start,
+            end,
+            "Safe paragraph",
+            "Edited safely",
+        )
+        .unwrap();
 
         assert!(fs::read_to_string(&deck).unwrap().contains("Edited safely"));
         assert!(!sentinel.exists());
@@ -7872,7 +8286,7 @@ contexts:
         let (start, end) = preview_edit_coordinates(&deck, &key, "before", 0);
 
         write_preview_note(&deck, &key, "new note").unwrap();
-        write_preview_slide_edit(&deck, &key, start, end, "before", "after").unwrap();
+        write_current_preview_slide_edit(&deck, &key, start, end, "before", "after").unwrap();
         let (result_key, result_body) = write_preview_slide_source(
             &deck,
             &key,
@@ -7928,9 +8342,7 @@ contexts:
         )
         .unwrap();
         let (start, end) = preview_edit_coordinates(&deck, &key, "before", 0);
-        let mut writer = PreviewDeckWriter {
-            input: deck.clone(),
-        };
+        let mut writer = preview_generation_writer(&deck);
 
         server::DeckWriter::note(&mut writer, key.clone(), "new note".to_owned()).unwrap();
         server::DeckWriter::slide_edit(
@@ -7941,6 +8353,7 @@ contexts:
                 end,
                 old: "before".to_owned(),
                 new: "after".to_owned(),
+                generation: 0,
             },
         )
         .unwrap();
@@ -7955,6 +8368,108 @@ contexts:
             )
         );
         assert_eq!(fs::read_to_string(&deck).unwrap(), top_source);
+    }
+
+    #[test]
+    fn preview_deck_writer_serves_generation_guarded_slide_edits_end_to_end() {
+        use std::net::{Shutdown, TcpStream};
+
+        fn request(
+            server: &server::PresentServer,
+            method: &str,
+            path: &str,
+            body: &str,
+        ) -> (u16, String) {
+            let addr = server.addr();
+            let server_for_request = server.clone();
+            let handle = thread::spawn(move || server_for_request.handle_one());
+            let mut stream = TcpStream::connect(addr).unwrap();
+            let request = format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}",
+                body.len(),
+            );
+            stream.write_all(request.as_bytes()).unwrap();
+            stream.shutdown(Shutdown::Write).unwrap();
+
+            let mut raw = String::new();
+            stream.read_to_string(&mut raw).unwrap();
+            handle.join().unwrap();
+            let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+            let status = head
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            (status, body.to_owned())
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let deck = dir.path().join("deck.md");
+        let key = SlideKey::new("editable").unwrap();
+        let source =
+            "<!-- {\"key\":\"editable\"} -->\n# Current\n\nlong prefix\n\nsame old\n\nsame old\n";
+        fs::write(&deck, source).unwrap();
+        let early = preview_edit_coordinates(&deck, &key, "long prefix", 0);
+        let later = preview_edit_coordinates(&deck, &key, "same old", 0);
+        let server = server::PresentServer::bind(PathBuf::new(), 0, "present.html")
+            .unwrap()
+            .with_deck_writer(preview_generation_writer(&deck));
+        let handshake = request(&server, "GET", "/sync", "");
+        assert_eq!(handshake.0, 200);
+        let sync: serde_json::Value = serde_json::from_str(&handshake.1).unwrap();
+        assert_eq!(sync["generation"], 0);
+        let session = sync["session"].as_str().unwrap();
+
+        let saved = request(
+            &server,
+            "POST",
+            "/slide-edit",
+            &serde_json::json!({
+                "key": key.as_str(),
+                "start": early.0,
+                "end": early.1,
+                "old": "long prefix",
+                "new": "x",
+                "generation": 0,
+                "session": session,
+            })
+            .to_string(),
+        );
+        assert_eq!(saved.0, 200);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&saved.1).unwrap(),
+            serde_json::json!({"saved": true}),
+        );
+        let rewritten = source.replace("long prefix", "x");
+        assert_eq!(fs::read_to_string(&deck).unwrap(), rewritten);
+        // The stale offsets now identify a different block with identical text.
+        assert_eq!(preview_edit_coordinates(&deck, &key, "same old", 1), later);
+
+        let stale = request(
+            &server,
+            "POST",
+            "/slide-edit",
+            &serde_json::json!({
+                "key": key.as_str(),
+                "start": later.0,
+                "end": later.1,
+                "old": "same old",
+                "new": "Must not rewrite the wrong block",
+                "generation": 0,
+                "session": session,
+            })
+            .to_string(),
+        );
+        assert_eq!(stale.0, 409);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&stale.1).unwrap(),
+            serde_json::json!({"error": server::PREVIEW_OUT_OF_DATE_MESSAGE}),
+        );
+        assert_eq!(fs::read_to_string(&deck).unwrap(), rewritten);
     }
 
     #[test]
@@ -8006,6 +8521,7 @@ contexts:
             .unwrap()
             .with_deck_writer(PreviewDeckWriter {
                 input: deck.clone(),
+                generation_sources: PreviewGenerationSources::default(),
             });
 
         let saved = post(
@@ -8073,6 +8589,7 @@ contexts:
         .unwrap();
         let mut writer = PreviewDeckWriter {
             input: deck.clone(),
+            generation_sources: PreviewGenerationSources::default(),
         };
         let current_source = concat!(
             "<!-- {\"key\":\"one\"} -->\r\n",
@@ -8130,6 +8647,7 @@ contexts:
         .unwrap();
         let mut writer = PreviewDeckWriter {
             input: deck.clone(),
+            generation_sources: PreviewGenerationSources::default(),
         };
 
         dispatch_preview_note(
@@ -8177,6 +8695,7 @@ contexts:
         .unwrap();
         let mut writer = PreviewDeckWriter {
             input: deck.clone(),
+            generation_sources: PreviewGenerationSources::default(),
         };
 
         dispatch_preview_note(
@@ -8209,6 +8728,7 @@ contexts:
         .unwrap();
         let mut writer = PreviewDeckWriter {
             input: deck.clone(),
+            generation_sources: PreviewGenerationSources::default(),
         };
 
         dispatch_preview_note(
@@ -8249,6 +8769,7 @@ contexts:
         .unwrap();
         let mut writer = PreviewDeckWriter {
             input: deck.clone(),
+            generation_sources: PreviewGenerationSources::default(),
         };
 
         dispatch_preview_note(
@@ -8290,7 +8811,10 @@ contexts:
         let broken_dir = tempfile::tempdir().unwrap();
         let broken_deck = broken_dir.path().join("deck.md");
         fs::write(&broken_deck, "---\ntime: [\n---\n# Broken\n").unwrap();
-        let mut broken_writer = PreviewDeckWriter { input: broken_deck };
+        let mut broken_writer = PreviewDeckWriter {
+            input: broken_deck,
+            generation_sources: PreviewGenerationSources::default(),
+        };
         assert!(matches!(
             dispatch_preview_note(
                 &mut broken_writer,
@@ -8309,6 +8833,7 @@ contexts:
         .unwrap();
         let mut vanished_writer = PreviewDeckWriter {
             input: vanished_deck.clone(),
+            generation_sources: PreviewGenerationSources::default(),
         };
         fs::write(
             &vanished_deck,
@@ -8336,6 +8861,7 @@ contexts:
         .unwrap();
         let mut invalid_writer = PreviewDeckWriter {
             input: invalid_deck,
+            generation_sources: PreviewGenerationSources::default(),
         };
         assert!(matches!(
             dispatch_preview_note(
@@ -8359,6 +8885,7 @@ contexts:
         fs::write(&deleted_deck, "# Deleted\n").unwrap();
         let mut deleted_writer = PreviewDeckWriter {
             input: deleted_deck.clone(),
+            generation_sources: PreviewGenerationSources::default(),
         };
         fs::remove_file(&deleted_deck).unwrap();
         assert!(matches!(
@@ -8380,6 +8907,7 @@ contexts:
         fs::create_dir(unwritable_dir.path().join("deck.md.tmp")).unwrap();
         let mut unwritable_writer = PreviewDeckWriter {
             input: unwritable_deck,
+            generation_sources: PreviewGenerationSources::default(),
         };
         let write_error = dispatch_preview_note(
             &mut unwritable_writer,
@@ -8404,6 +8932,7 @@ contexts:
         .unwrap();
         let mut writer = PreviewDeckWriter {
             input: deck.clone(),
+            generation_sources: PreviewGenerationSources::default(),
         };
 
         dispatch_preview_note(
@@ -8423,6 +8952,7 @@ contexts:
         fs::write(&mixed_deck, mixed_source).unwrap();
         let mut mixed_writer = PreviewDeckWriter {
             input: mixed_deck.clone(),
+            generation_sources: PreviewGenerationSources::default(),
         };
 
         dispatch_preview_note(
@@ -8445,6 +8975,7 @@ contexts:
         .unwrap();
         let mut unterminated_writer = PreviewDeckWriter {
             input: unterminated_deck.clone(),
+            generation_sources: PreviewGenerationSources::default(),
         };
 
         dispatch_preview_note(
@@ -9373,7 +9904,12 @@ contexts:
         let mut initial_stderr = Vec::new();
 
         let (mut state, root) = run_initial_action_after_watch_snapshot(deck.clone(), || {
-            let root = emit_initial_preview_root(&deck, &cache, &mut initial_stderr)?;
+            let root = emit_initial_preview_root(
+                &deck,
+                &cache,
+                &PreviewGenerationSources::default(),
+                &mut initial_stderr,
+            )?;
             fs::write(&deck, "# Saved during initial preview build\n").into_diagnostic()?;
             Ok(root)
         })
@@ -12908,7 +13444,13 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
         let cache = fixture._dir.path().join(".peitho/preview-cache");
         let mut stderr = Vec::new();
 
-        let root = emit_initial_preview_root(&fixture.options.input, &cache, &mut stderr).unwrap();
+        let root = emit_initial_preview_root(
+            &fixture.options.input,
+            &cache,
+            &PreviewGenerationSources::default(),
+            &mut stderr,
+        )
+        .unwrap();
 
         assert_eq!(root, cache.join("build-0"));
         assert!(stderr.is_empty());
@@ -12955,6 +13497,171 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
     }
 
     #[test]
+    fn initial_preview_records_the_combined_generation_zero_source() {
+        let (dir, deck, _included, top_source) =
+            include_deck_fixture(TOP_SOURCE, "# Included\n\nBody\n");
+        let cache = dir.path().join("preview-cache");
+        let combined = load_and_expand_deck_source(&deck).unwrap().source;
+        assert_ne!(combined, top_source);
+        let sources = PreviewGenerationSources::default();
+
+        let root = emit_initial_preview_root(&deck, &cache, &sources, &mut Vec::new()).unwrap();
+        fs::write(&deck, "# Changed after the build\n").unwrap();
+
+        assert!(root.join("manifest.json").is_file());
+        assert!(sources
+            .checked_span(0, &combined, 0, combined.len())
+            .is_some());
+        assert!(sources.checked_span(1, &combined, 0, 0).is_none());
+    }
+
+    #[test]
+    fn preview_watch_rebuild_records_generation_sources_before_swap_and_keeps_older_prefixes() {
+        let initial = "# Intro\n\nBefore the changes\n\nInitial body\n\nLater paragraph\n";
+        let fixture = WatchFixture::new(initial);
+        let deck = &fixture.options.input;
+        let key = SlideKey::new("intro").unwrap();
+        let before = preview_edit_coordinates(deck, &key, "Before the changes", 0);
+        let later = preview_edit_coordinates(deck, &key, "Later paragraph", 0);
+        let cache = fixture._dir.path().join(".peitho/preview-cache");
+        let sources = PreviewGenerationSources::default();
+        emit_initial_preview_root(deck, &cache, &sources, &mut Vec::new()).unwrap();
+        let mut server = RecordingPreviewReloadTarget::new(0);
+        server.generation_sources = Some(sources.clone());
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+
+        let previous = initial.replace("Initial body", "Previous body, with different offsets");
+        fs::write(deck, &previous).unwrap();
+        rebuild_preview_once_for_watch(deck, &cache, &server, &sources, &mut stdout, &mut stderr)
+            .unwrap();
+        assert_eq!(server.generation(), 1);
+        assert!(sources.checked_span(0, &previous, 0, before.1).is_some());
+        assert!(sources.checked_span(0, &previous, 0, later.1).is_none());
+        assert!(sources
+            .checked_span(1, &previous, 0, previous.len())
+            .is_some());
+        let common_prefix = initial.find("Initial body").unwrap();
+        assert!(sources
+            .checked_span(0, &previous, 0, common_prefix)
+            .is_some());
+        assert!(sources
+            .checked_span(0, &previous, 0, common_prefix + 1)
+            .is_none());
+
+        let current = initial.replace("Initial body", "Current body");
+        fs::write(deck, &current).unwrap();
+        rebuild_preview_once_for_watch(deck, &cache, &server, &sources, &mut stdout, &mut stderr)
+            .unwrap();
+        assert_eq!(server.generation(), 2);
+        for generation in 0..2 {
+            assert!(sources
+                .checked_span(generation, &current, 0, before.1)
+                .is_some());
+            assert!(sources
+                .checked_span(generation, &current, 0, later.1)
+                .is_none());
+        }
+        assert!(sources
+            .checked_span(2, &current, 0, current.len())
+            .is_some());
+        assert!(!cache.join("build-0").exists());
+        for generation in 0..2 {
+            assert!(sources
+                .checked_span(generation, &current, 0, common_prefix)
+                .is_some());
+            assert!(sources
+                .checked_span(generation, &current, 0, common_prefix + 1)
+                .is_none());
+        }
+
+        let mut writer = PreviewDeckWriter {
+            input: deck.clone(),
+            generation_sources: sources,
+        };
+        let range = preview_edit_coordinates(deck, &key, "Current body", 0);
+        let mut edit = preview_generation_edit(&key, range, "Current body", "Saved current body");
+        assert_preview_generation_conflict(server::DeckWriter::slide_edit(
+            &mut writer,
+            edit.clone(),
+        ));
+        assert_eq!(fs::read_to_string(deck).unwrap(), current);
+        edit.generation = 2;
+        server::DeckWriter::slide_edit(&mut writer, edit).unwrap();
+        assert_eq!(
+            fs::read_to_string(deck).unwrap(),
+            current.replace("Current body", "Saved current body")
+        );
+        let saved = fs::read_to_string(deck).unwrap();
+        assert_preview_generation_conflict(server::DeckWriter::slide_edit(
+            &mut writer,
+            preview_generation_edit(&key, later, "Later paragraph", "Must not be saved"),
+        ));
+        assert_eq!(fs::read_to_string(deck).unwrap(), saved);
+        server::DeckWriter::slide_edit(
+            &mut writer,
+            preview_generation_edit(&key, before, "Before the changes", "Still editable"),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(deck).unwrap(),
+            saved.replace("Before the changes", "Still editable")
+        );
+        assert!(stderr.is_empty());
+    }
+
+    #[test]
+    fn preview_watch_failed_rebuild_does_not_record_or_prune_generation_sources() {
+        let fixture = WatchFixture::new("# Intro\n\nInitial body\n");
+        let deck = &fixture.options.input;
+        let cache = fixture._dir.path().join(".peitho/preview-cache");
+        let sources = PreviewGenerationSources::default();
+        emit_initial_preview_root(deck, &cache, &sources, &mut Vec::new()).unwrap();
+        let server = RecordingPreviewReloadTarget::new(0);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        fs::write(deck, "# Intro\n\nPrevious body\n").unwrap();
+        rebuild_preview_once_for_watch(deck, &cache, &server, &sources, &mut stdout, &mut stderr)
+            .unwrap();
+        let before_failure = fs::read_to_string(deck).unwrap();
+        fs::write(
+            deck,
+            "# Intro\n\n```rust\nfn a() {}\n```\n\n```rust\nfn b() {}\n```\n",
+        )
+        .unwrap();
+
+        rebuild_preview_once_for_watch(deck, &cache, &server, &sources, &mut stdout, &mut stderr)
+            .unwrap();
+
+        assert_eq!(server.generation(), 1);
+        assert!(sources
+            .checked_span(0, &before_failure, 0, "# Intro\n\n".len())
+            .is_some());
+        assert!(sources
+            .checked_span(1, &before_failure, 0, before_failure.len())
+            .is_some());
+        assert!(sources.checked_span(2, &before_failure, 0, 0).is_none());
+        assert!(!cache.join("build-2").exists());
+        assert!(String::from_utf8(stderr).unwrap().contains("build failed:"));
+    }
+
+    #[test]
+    fn initial_preview_build_failure_does_not_record_a_generation_source() {
+        let fixture =
+            WatchFixture::new("# Intro\n\n```rust\nfn a() {}\n```\n\n```rust\nfn b() {}\n```\n");
+        let cache = fixture._dir.path().join(".peitho/preview-cache");
+        let sources = PreviewGenerationSources::default();
+
+        let root =
+            emit_initial_preview_root(&fixture.options.input, &cache, &sources, &mut Vec::new())
+                .unwrap();
+
+        assert!(root.join("index.html").is_file());
+        assert!(!root.join("manifest.json").exists());
+        assert!(sources.checked_span(0, "", 0, 0).is_none());
+    }
+
+    #[test]
     fn preview_watch_rebuild_success_swaps_broadcasts_and_prunes() {
         let fixture = WatchFixture::new("# Intro\n\nEditable **body**.\n");
         let cache = fixture._dir.path().join(".peitho/preview-cache");
@@ -12970,6 +13677,7 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
             &fixture.options.input,
             &cache,
             &server,
+            &PreviewGenerationSources::default(),
             &mut stdout,
             &mut stderr,
         )
@@ -13022,6 +13730,7 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
             &fixture.options.input,
             &cache,
             &server,
+            &PreviewGenerationSources::default(),
             &mut stdout,
             &mut stderr,
         )
@@ -13065,6 +13774,7 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
             &fixture.options.input,
             &cache,
             &server,
+            &PreviewGenerationSources::default(),
             &mut stdout,
             &mut stderr,
         )
@@ -13123,7 +13833,13 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
         let cache = fixture._dir.path().join(".peitho/preview-cache");
         let mut stderr = Vec::new();
 
-        emit_initial_preview_root(&fixture.options.input, &cache, &mut stderr).unwrap();
+        emit_initial_preview_root(
+            &fixture.options.input,
+            &cache,
+            &PreviewGenerationSources::default(),
+            &mut stderr,
+        )
+        .unwrap();
 
         // The terminal sink renders the full diagnostic, but the HTML sink must
         // receive the flat message so escape codes never reach the browser.
@@ -13144,7 +13860,14 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
         assert!(html.contains(r#"let seq = null;"#));
         assert!(html.contains("fetch('/sync')"));
         assert!(html.contains("fetch(`/sync?seq=${seq}`)"));
-        assert!(html.contains("body.generation !== baselineGeneration"));
+        assert!(html.contains("let baselineSession = null;"));
+        assert!(html.contains("if (baselineSession === null)"));
+        assert!(html.contains("baselineSession = body.session;"));
+        assert!(html.contains(
+            "body.session !== baselineSession || body.generation !== baselineGeneration"
+        ));
+        assert!(html.contains("if (response.status === 204) {\n          seq = null;"));
+        assert!(html.contains("catch (_error) {\n        seq = null;"));
         assert!(!html.contains("seq=now"));
         assert!(!generation_dir.join("manifest.json").exists());
     }
@@ -13156,7 +13879,13 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
         let cache = fixture._dir.path().join(".peitho/preview-cache");
         let mut stderr = Vec::new();
 
-        let root = emit_initial_preview_root(&fixture.options.input, &cache, &mut stderr).unwrap();
+        let root = emit_initial_preview_root(
+            &fixture.options.input,
+            &cache,
+            &PreviewGenerationSources::default(),
+            &mut stderr,
+        )
+        .unwrap();
 
         assert_eq!(root, cache.join("build-0"));
         let html = fs::read_to_string(root.join("index.html")).unwrap();
@@ -13522,6 +14251,7 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
         build_error: RefCell<Option<String>>,
         active_root: RefCell<Option<PathBuf>>,
         events: RefCell<Vec<PreviewReloadEvent>>,
+        generation_sources: Option<PreviewGenerationSources>,
     }
 
     impl RecordingPreviewReloadTarget {
@@ -13531,6 +14261,7 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
                 build_error: RefCell::new(None),
                 active_root: RefCell::new(None),
                 events: RefCell::new(Vec::new()),
+                generation_sources: None,
             }
         }
 
@@ -13540,6 +14271,7 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
                 build_error: RefCell::new(Some(error.to_owned())),
                 active_root: RefCell::new(None),
                 events: RefCell::new(Vec::new()),
+                generation_sources: None,
             }
         }
     }
@@ -13550,6 +14282,14 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
         }
 
         fn swap_root(&self, root: PathBuf) {
+            if let Some(sources) = &self.generation_sources {
+                assert!(
+                    sources
+                        .checked_span(self.generation.get() + 1, "", 0, 0)
+                        .is_some(),
+                    "the source must be recorded before swapping the root"
+                );
+            }
             *self.active_root.borrow_mut() = Some(root.clone());
             self.events
                 .borrow_mut()

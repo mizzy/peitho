@@ -591,7 +591,11 @@ pub struct SlideEditWrite {
     pub end: usize,
     pub old: String,
     pub new: String,
+    pub generation: u64,
 }
+
+pub const PREVIEW_OUT_OF_DATE_MESSAGE: &str =
+    "the preview is out of date (the deck changed after this view was built); reload and retry";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SlideSourceSaved {
@@ -1368,6 +1372,7 @@ impl PresentServer {
         }
 
         let writer = Arc::clone(writer);
+        let session = self.sync.snapshot().session;
         thread::spawn(move || {
             let mut request = request;
             let mut body = String::new();
@@ -1375,7 +1380,7 @@ impl PresentServer {
                 .as_reader()
                 .read_to_string(&mut body)
                 .ok()
-                .and_then(|_| route.parse_request(&body));
+                .and_then(|_| route.parse_request(&body, &session));
             let Some(action) = action else {
                 send_response(
                     request,
@@ -1534,6 +1539,8 @@ struct SlideEditRequest {
     end: usize,
     old: String,
     new: String,
+    generation: u64,
+    session: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1575,7 +1582,7 @@ impl DeckWriteRoute {
         }
     }
 
-    fn parse_request(self, body: &str) -> Option<DeckWriteAction> {
+    fn parse_request(self, body: &str, session: &str) -> Option<DeckWriteAction> {
         match self {
             Self::Note => {
                 let request = serde_json::from_str::<NotesRequest>(body).ok()?;
@@ -1587,7 +1594,13 @@ impl DeckWriteRoute {
             }
             Self::SlideEdit => {
                 let request = serde_json::from_str::<SlideEditRequest>(body).ok()?;
+                let session = session.to_owned();
                 Some(Box::new(move |writer| {
+                    if request.session != session {
+                        return Err(DeckWriteError::Conflict(
+                            PREVIEW_OUT_OF_DATE_MESSAGE.to_owned(),
+                        ));
+                    }
                     writer
                         .slide_edit(SlideEditWrite {
                             key: request.key,
@@ -1595,6 +1608,7 @@ impl DeckWriteRoute {
                             end: request.end,
                             old: request.old,
                             new: request.new,
+                            generation: request.generation,
                         })
                         .map(saved_deck_write_response_body)
                 }))
@@ -5038,7 +5052,10 @@ warning: rejected rehearsal snapshot: rehearsal timeline position 1001 exceeds e
         let writer = RecordingDeckWriter::default();
         let calls = writer.calls();
         let server = deck_write_server(writer);
-        let valid = r#"{"key":"intro","start":120,"end":143,"old":"before","new":"after"}"#;
+        let session = server.sync.snapshot().session;
+        let valid = &format!(
+            r#"{{"key":"intro","start":120,"end":143,"old":"before","new":"after","generation":0,"session":"{session}"}}"#
+        );
 
         let wrong_content_type = http_request_with_content_type(
             &server,
@@ -5053,43 +5070,57 @@ warning: rejected rehearsal snapshot: rehearsal timeline position 1001 exceeds e
             &server,
             "POST",
             "/slide-edit",
-            r#"{"key":"intro","start":120,"end":143,"old":"before"}"#,
+            &format!(
+                r#"{{"key":"intro","start":120,"end":143,"old":"before","generation":0,"session":"{session}"}}"#
+            ),
         );
         let unknown_field = json_http_request(
             &server,
             "POST",
             "/slide-edit",
-            r#"{"key":"intro","start":120,"end":143,"old":"before","new":"after","extra":true}"#,
+            &format!(
+                r#"{{"key":"intro","start":120,"end":143,"old":"before","new":"after","extra":true,"generation":0,"session":"{session}"}}"#
+            ),
         );
         let invalid_key = json_http_request(
             &server,
             "POST",
             "/slide-edit",
-            r#"{"key":"Bad Key","start":120,"end":143,"old":"before","new":"after"}"#,
+            &format!(
+                r#"{{"key":"Bad Key","start":120,"end":143,"old":"before","new":"after","generation":0,"session":"{session}"}}"#
+            ),
         );
         let invalid_start = json_http_request(
             &server,
             "POST",
             "/slide-edit",
-            r#"{"key":"intro","start":-1,"end":143,"old":"before","new":"after"}"#,
+            &format!(
+                r#"{{"key":"intro","start":-1,"end":143,"old":"before","new":"after","generation":0,"session":"{session}"}}"#
+            ),
         );
         let float_start = json_http_request(
             &server,
             "POST",
             "/slide-edit",
-            r#"{"key":"intro","start":1.5,"end":143,"old":"before","new":"after"}"#,
+            &format!(
+                r#"{{"key":"intro","start":1.5,"end":143,"old":"before","new":"after","generation":0,"session":"{session}"}}"#
+            ),
         );
         let above_u64_start = json_http_request(
             &server,
             "POST",
             "/slide-edit",
-            r#"{"key":"intro","start":18446744073709551616,"end":143,"old":"before","new":"after"}"#,
+            &format!(
+                r#"{{"key":"intro","start":18446744073709551616,"end":143,"old":"before","new":"after","generation":0,"session":"{session}"}}"#
+            ),
         );
         let invalid_end = json_http_request(
             &server,
             "POST",
             "/slide-edit",
-            r#"{"key":"intro","start":120,"end":"143","old":"before","new":"after"}"#,
+            &format!(
+                r#"{{"key":"intro","start":120,"end":"143","old":"before","new":"after","generation":0,"session":"{session}"}}"#
+            ),
         );
 
         assert_eq!(wrong_content_type.status, 400);
@@ -5116,7 +5147,7 @@ warning: rejected rehearsal snapshot: rehearsal timeline position 1001 exceeds e
     }
 
     #[test]
-    fn slide_edit_route_passes_exact_request_to_deck_writer() {
+    fn slide_edit_route_requires_session() {
         let writer = RecordingDeckWriter::default();
         let calls = writer.calls();
         let server = deck_write_server(writer);
@@ -5125,7 +5156,96 @@ warning: rejected rehearsal snapshot: rehearsal timeline position 1001 exceeds e
             &server,
             "POST",
             "/slide-edit",
-            r#"{"key":"intro","start":120,"end":143,"old":"Peitho is a *fast* tool","new":"Peitho is a **very fast** tool"}"#,
+            r#"{"key":"intro","start":120,"end":143,"old":"before","new":"after","generation":0}"#,
+        );
+
+        assert_eq!(response.status, 400);
+        assert_eq!(response.body, "invalid slide edit body\n");
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn slide_edit_route_rejects_another_process_session_before_calling_the_writer() {
+        let previous_server = deck_write_server(RecordingDeckWriter::default());
+        let writer = RecordingDeckWriter::default();
+        let calls = writer.calls();
+        let server = deck_write_server(writer);
+        assert_eq!(previous_server.generation(), server.generation());
+        assert_ne!(
+            previous_server.sync.snapshot().session,
+            server.sync.snapshot().session
+        );
+        let body = serde_json::json!({
+            "key": "intro", "start": 120, "end": 143,
+            "old": "before", "new": "after",
+            "generation": previous_server.generation(),
+            "session": previous_server.sync.snapshot().session,
+        });
+
+        let response = json_http_request(&server, "POST", "/slide-edit", &body.to_string());
+
+        assert_eq!(response.status, 409);
+        assert_eq!(
+            response.body,
+            r#"{"error":"the preview is out of date (the deck changed after this view was built); reload and retry"}"#,
+        );
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn slide_edit_route_requires_generation() {
+        let writer = RecordingDeckWriter::default();
+        let calls = writer.calls();
+        let server = deck_write_server(writer);
+        let session = server.sync.snapshot().session;
+
+        let response = json_http_request(
+            &server,
+            "POST",
+            "/slide-edit",
+            &format!(
+                r#"{{"key":"intro","start":120,"end":143,"old":"before","new":"after","session":"{session}"}}"#
+            ),
+        );
+
+        assert_eq!(response.status, 400);
+        assert_eq!(response.body, "invalid slide edit body\n");
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn slide_edit_route_rejects_invalid_generation_values() {
+        let writer = RecordingDeckWriter::default();
+        let calls = writer.calls();
+        let server = deck_write_server(writer);
+        let session = server.sync.snapshot().session;
+
+        for generation in ["-1", "1.5", "18446744073709551616", "null", "\"7\"", "true"] {
+            let body = format!(
+                r#"{{"key":"intro","start":120,"end":143,"old":"before","new":"after","generation":{generation},"session":"{session}"}}"#,
+            );
+            let response = json_http_request(&server, "POST", "/slide-edit", &body);
+
+            assert_eq!(response.status, 400, "generation: {generation}");
+            assert_eq!(response.body, "invalid slide edit body\n");
+        }
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn slide_edit_route_passes_exact_request_to_deck_writer() {
+        let writer = RecordingDeckWriter::default();
+        let calls = writer.calls();
+        let server = deck_write_server(writer);
+        let session = server.sync.snapshot().session;
+
+        let response = json_http_request(
+            &server,
+            "POST",
+            "/slide-edit",
+            &format!(
+                r#"{{"key":"intro","start":120,"end":143,"old":"Peitho is a *fast* tool","new":"Peitho is a **very fast** tool","generation":7,"session":"{session}"}}"#
+            ),
         );
 
         assert_eq!(response.status, 200);
@@ -5138,6 +5258,7 @@ warning: rejected rehearsal snapshot: rehearsal timeline position 1001 exceeds e
                 end: 143,
                 old: "Peitho is a *fast* tool".to_owned(),
                 new: "Peitho is a **very fast** tool".to_owned(),
+                generation: 7,
             })]
         );
     }
@@ -5145,22 +5266,25 @@ warning: rejected rehearsal snapshot: rehearsal timeline position 1001 exceeds e
     #[test]
     fn slide_edit_route_maps_conflict_to_409() {
         let writer = RecordingDeckWriter::default().with_slide_edit_result(Err(
-            DeckWriteError::Conflict("the deck changed on disk; reload and retry".to_owned()),
+            DeckWriteError::Conflict(PREVIEW_OUT_OF_DATE_MESSAGE.to_owned()),
         ));
         let calls = writer.calls();
         let server = deck_write_server(writer);
+        let session = server.sync.snapshot().session;
 
         let response = json_http_request(
             &server,
             "POST",
             "/slide-edit",
-            r#"{"key":"intro","start":120,"end":143,"old":"before","new":"after"}"#,
+            &format!(
+                r#"{{"key":"intro","start":120,"end":143,"old":"before","new":"after","generation":0,"session":"{session}"}}"#
+            ),
         );
 
         assert_eq!(response.status, 409);
         assert_eq!(
             response.body,
-            r#"{"error":"the deck changed on disk; reload and retry"}"#
+            r#"{"error":"the preview is out of date (the deck changed after this view was built); reload and retry"}"#
         );
         assert_eq!(
             calls.lock().unwrap().as_slice(),
@@ -5170,6 +5294,7 @@ warning: rejected rehearsal snapshot: rehearsal timeline position 1001 exceeds e
                 end: 143,
                 old: "before".to_owned(),
                 new: "after".to_owned(),
+                generation: 0,
             })]
         );
     }
@@ -5181,12 +5306,15 @@ warning: rejected rehearsal snapshot: rehearsal timeline position 1001 exceeds e
         ));
         let calls = writer.calls();
         let server = deck_write_server(writer);
+        let session = server.sync.snapshot().session;
 
         let response = json_http_request(
             &server,
             "POST",
             "/slide-edit",
-            r#"{"key":"intro","start":120,"end":143,"old":"before","new":"after"}"#,
+            &format!(
+                r#"{{"key":"intro","start":120,"end":143,"old":"before","new":"after","generation":0,"session":"{session}"}}"#
+            ),
         );
 
         assert_eq!(response.status, 422);
@@ -5202,6 +5330,7 @@ warning: rejected rehearsal snapshot: rehearsal timeline position 1001 exceeds e
                 end: 143,
                 old: "before".to_owned(),
                 new: "after".to_owned(),
+                generation: 0,
             })]
         );
     }
@@ -5213,12 +5342,15 @@ warning: rejected rehearsal snapshot: rehearsal timeline position 1001 exceeds e
         ));
         let calls = writer.calls();
         let server = deck_write_server(writer);
+        let session = server.sync.snapshot().session;
 
         let response = json_http_request(
             &server,
             "POST",
             "/slide-edit",
-            r#"{"key":"intro","start":120,"end":143,"old":"before","new":"after"}"#,
+            &format!(
+                r#"{{"key":"intro","start":120,"end":143,"old":"before","new":"after","generation":0,"session":"{session}"}}"#
+            ),
         );
 
         assert_eq!(response.status, 500);
@@ -5231,6 +5363,7 @@ warning: rejected rehearsal snapshot: rehearsal timeline position 1001 exceeds e
                 end: 143,
                 old: "before".to_owned(),
                 new: "after".to_owned(),
+                generation: 0,
             })]
         );
     }
@@ -5429,6 +5562,7 @@ warning: rejected rehearsal snapshot: rehearsal timeline position 1001 exceeds e
             .map(|index| {
                 let server = server.clone();
                 thread::spawn(move || {
+                    let session = server.sync.snapshot().session;
                     match index % 3 {
                         0 => json_http_request(
                             &server,
@@ -5441,7 +5575,7 @@ warning: rejected rehearsal snapshot: rehearsal timeline position 1001 exceeds e
                             "POST",
                             "/slide-edit",
                             &format!(
-                                r#"{{"key":"slide-{index}","start":120,"end":143,"old":"before","new":"after"}}"#
+                                r#"{{"key":"slide-{index}","start":120,"end":143,"old":"before","new":"after","generation":0,"session":"{session}"}}"#
                             ),
                         ),
                         _ => json_http_request(
@@ -5487,6 +5621,7 @@ warning: rejected rehearsal snapshot: rehearsal timeline position 1001 exceeds e
                         end: 143,
                         old,
                         new,
+                        generation: 0,
                     }) if !key.as_str().is_empty() && old == "before" && new == "after"
                 ))
                 .count(),

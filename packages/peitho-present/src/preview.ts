@@ -40,7 +40,7 @@ import { applyStepState, createStepStateStyle } from "./stepState";
 import {
   isBuildErrorSyncMessage,
   isGenerationSyncMessage,
-  isSessionChangedSyncMessage,
+  isPreviewViewSyncMessage,
   serverSyncChannelFactory,
   type SyncChannelFactory
 } from "./sync";
@@ -61,6 +61,7 @@ export type PreviewShell = {
   navigate(to: PreviewNavigateTarget): void;
   setBuildError(error: string | null): void;
   requestGenerationReload(generation: number, reload: () => void): void;
+  requestViewReload(session: string, generation: number, reload: () => void): void;
   saveState(): void;
   destroy(): void;
 };
@@ -106,6 +107,7 @@ type CanvasDimensions = {
 
 type InitialSyncState = {
   generation: number;
+  session: string;
   buildError: string | null;
 };
 
@@ -670,18 +672,17 @@ export async function mountPreviewShell(options: PreviewShellOptions): Promise<P
 }
 
 export function installPreviewReload(
-  shell: Pick<PreviewShell, "setBuildError" | "requestGenerationReload">,
+  shell: Pick<PreviewShell, "setBuildError" | "requestViewReload">,
   channelFactory: SyncChannelFactory = serverSyncChannelFactory(),
   reload: () => void = () => window.location.reload()
 ): () => void {
   const channel = channelFactory("peitho-sync");
   channel.onmessage = (event: { data: unknown }): void => {
-    if (isSessionChangedSyncMessage(event.data)) return;
     if (isBuildErrorSyncMessage(event.data)) {
       shell.setBuildError(event.data.buildError);
     }
-    if (isGenerationSyncMessage(event.data)) {
-      shell.requestGenerationReload(event.data.generation, reload);
+    if (isPreviewViewSyncMessage(event.data)) {
+      shell.requestViewReload(event.data.session, event.data.generation, reload);
     }
   };
   return () => {
@@ -697,6 +698,7 @@ class PreviewShellController implements PreviewShell {
   selectedIndex = -1;
   mode: PreviewMode = DEFAULT_PREVIEW_MODE;
   generation = 0;
+  private session = "";
   private firstLayoutDone = false;
   private destroyed = false;
   private readonly root: HTMLElement;
@@ -846,6 +848,7 @@ class PreviewShellController implements PreviewShell {
     try {
       const initialSyncState = await this.fetchInitialSyncState();
       this.generation = initialSyncState.generation;
+      this.session = initialSyncState.session;
       this.setBuildError(initialSyncState.buildError);
       const manifest = await this.fetchJson<Manifest>("manifest.json");
       this.notes = await this.fetchJson<Notes>("notes.json");
@@ -947,7 +950,11 @@ class PreviewShellController implements PreviewShell {
   }
 
   requestGenerationReload(generation: number, reload: () => void): void {
-    if (generation === this.generation) return;
+    this.requestViewReload(this.session, generation, reload);
+  }
+
+  requestViewReload(session: string, generation: number, reload: () => void): void {
+    if (session === this.session && generation === this.generation) return;
     this.saveState();
     if (this.isEditOpen() || this.pendingTransitionSettlements > 0) {
       this.deferredReload = reload;
@@ -1083,7 +1090,10 @@ class PreviewShellController implements PreviewShell {
     if (!isBuildErrorSyncMessage(body)) {
       throw new Error("Invalid peitho sync build error");
     }
-    return { generation: body.generation, buildError: body.buildError };
+    if (!("session" in body) || typeof body.session !== "string") {
+      throw new Error("Invalid peitho sync session");
+    }
+    return { generation: body.generation, session: body.session, buildError: body.buildError };
   }
 
   private createSlideView(slide: ManifestSlide, html: string, css: string): PreviewSlideView {
@@ -1582,7 +1592,9 @@ class PreviewShellController implements PreviewShell {
         start: edit.start,
         end: edit.end,
         old: edit.old,
-        new: newText
+        new: newText,
+        generation: this.generation,
+        session: this.session
       },
       keepalive
     );
