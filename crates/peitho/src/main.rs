@@ -4680,6 +4680,7 @@ fn present(options: PresentOptions) -> miette::Result<()> {
     };
     let mut server =
         bind_present_server(cache.clone(), resolved_port, "present.html", &resolved_host)?;
+    keep_mac_awake();
     if let Some(sink) = rehearsal_sink {
         server = server.with_rehearsal_sink(sink);
     }
@@ -4746,6 +4747,27 @@ fn present(options: PresentOptions) -> miette::Result<()> {
         browser::quit_profile_instances();
     }
     result
+}
+
+fn keep_awake_args(pid: u32) -> [String; 4] {
+    ["-d".into(), "-i".into(), "-w".into(), pid.to_string()]
+}
+
+fn keep_mac_awake() {
+    if cfg!(target_os = "macos") {
+        if let Err(err) = std::process::Command::new("/usr/bin/caffeinate")
+            .args(keep_awake_args(std::process::id()))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+        {
+            eprintln!(
+                "{}could not start caffeinate; the Mac may sleep during the talk: {err}",
+                LabelStyle::for_stderr().warning()
+            );
+        }
+    }
 }
 
 fn rehearsal_startup_line(audio: bool) -> String {
@@ -10320,6 +10342,11 @@ contexts:
         .unwrap_err();
 
         assert_eq!(err, "preview watch panicked: boom");
+    }
+
+    #[test]
+    fn keep_awake_args_prevent_display_and_idle_sleep_until_pid_exits() {
+        assert_eq!(keep_awake_args(12345), ["-d", "-i", "-w", "12345"]);
     }
 
     #[test]

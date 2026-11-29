@@ -351,6 +351,9 @@ only by the slide and a slot-free clipper whose own box leaves the slide.
 Present generates a volatile cache, starts a local server, launches the browser,
 and places full-screen slides plus the presenter view across displays.
 
+On macOS, `caffeinate` holds off display and idle sleep until present exits;
+closing the lid or choosing Sleep still sleeps the Mac.
+
 ```sh
 peitho present
 ```
