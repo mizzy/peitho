@@ -879,6 +879,33 @@ enum ExportCommand {
         #[arg(short, long, help = "Output path (default: <INPUT stem>.pdf)")]
         out: Option<PathBuf>,
     },
+    /// Export one scrollable HTML page with every slide.
+    Html {
+        #[arg(default_value = "deck.md")]
+        input: PathBuf,
+        #[arg(short, long, help = "Output directory (default: html, next to INPUT)")]
+        out: Option<PathBuf>,
+        #[arg(
+            long,
+            value_name = "TEXT",
+            help = "Page title (default: Peitho Scroll Export)"
+        )]
+        title: Option<String>,
+        #[arg(
+            long,
+            value_name = "N",
+            requires = "base_url",
+            help = "Use slide N (1-based) as the Open Graph preview image; needs Chrome"
+        )]
+        og_slide: Option<usize>,
+        #[arg(
+            long,
+            value_name = "URL",
+            requires = "og_slide",
+            help = "Absolute URL the export directory will be served from"
+        )]
+        base_url: Option<String>,
+    },
 }
 
 /// Built-in defaults compiled from the repository's own layout and theme,
@@ -1033,6 +1060,13 @@ fn run() -> miette::Result<()> {
         }
         Command::Export { command } => match command {
             ExportCommand::Pdf { input, out } => export_pdf(input, out),
+            ExportCommand::Html {
+                input,
+                out,
+                title,
+                og_slide,
+                base_url,
+            } => export_html(input, out, title, og_slide.zip(base_url)),
         },
         Command::Docs { topic, all } => {
             let output = core(docs::render(topic.as_deref(), all))?;
@@ -1077,6 +1111,100 @@ fn export_pdf(input: PathBuf, out: Option<PathBuf>) -> miette::Result<()> {
         out.display()
     );
     Ok(())
+}
+
+fn export_html(
+    input: PathBuf,
+    out: Option<PathBuf>,
+    title: Option<String>,
+    og: Option<(usize, String)>,
+) -> miette::Result<()> {
+    let artifacts = build_artifacts(&input)?;
+    let out = out.unwrap_or_else(|| input.with_file_name("html"));
+    write_shared_assets(&out, &artifacts)?;
+    let og_settings = match og {
+        Some((slide, base_url)) => Some(export_og_image(&artifacts, &out, slide, &base_url)?),
+        None => None,
+    };
+    fs::write(
+        out.join("index.html"),
+        peitho_core::render_scroll_document(
+            &artifacts.rendered,
+            title.as_deref(),
+            og_settings.as_ref(),
+        ),
+    )
+    .into_diagnostic()?;
+    println!(
+        "exported {} slide(s) to {}",
+        artifacts.slide_count,
+        out.join("index.html").display()
+    );
+    Ok(())
+}
+
+/// Renders slide `slide` to `og.png` inside `out` and returns the page's
+/// Open Graph settings. Needs Chrome, like PDF export.
+fn export_og_image(
+    artifacts: &BuildArtifacts,
+    out: &Path,
+    slide: usize,
+    base_url: &str,
+) -> miette::Result<peitho_core::ScrollOg> {
+    if !(base_url.starts_with("https://") || base_url.starts_with("http://")) {
+        return Err(miette::miette!(
+            help = "pass the full address, e.g. https://example.com/slides/talk/",
+            "--base-url must be an absolute http(s) URL, got {base_url}"
+        ));
+    }
+    let capture_html = peitho_core::render_slide_capture_document(&artifacts.rendered, slide)
+        .ok_or_else(|| {
+            miette::miette!(
+                help = "slide numbers are 1-based and count only published slides",
+                "--og-slide {slide} is out of range: the deck has {} slide(s)",
+                artifacts.slide_count
+            )
+        })?;
+    let resolution = artifacts.rendered.settings().resolution();
+    let chrome = locate_chrome()?;
+    let capture_path = out.join("og-capture.html");
+    fs::write(&capture_path, capture_html).into_diagnostic()?;
+    let profile = tempfile::tempdir().into_diagnostic()?;
+    let png_path = out.join("og.png");
+    let args = vec![
+        OsString::from("--headless=new"),
+        OsString::from("--disable-gpu"),
+        OsString::from("--no-sandbox"),
+        OsString::from("--hide-scrollbars"),
+        OsString::from(format!("--user-data-dir={}", profile.path().display())),
+        OsString::from(format!(
+            "--window-size={},{}",
+            resolution.width(),
+            resolution.height()
+        )),
+        OsString::from("--force-device-scale-factor=1"),
+        OsString::from(format!("--screenshot={}", png_path.display())),
+        OsString::from(file_url(&capture_path)?),
+    ];
+    let result = run_one_shot_chrome(
+        &chrome,
+        &args,
+        ChromeCompletion::PngWritten,
+        CHROME_ONE_SHOT_TIMEOUT,
+    );
+    let _ = fs::remove_file(&capture_path);
+    result?;
+    let page_url = if base_url.ends_with('/') {
+        base_url.to_owned()
+    } else {
+        format!("{base_url}/")
+    };
+    Ok(peitho_core::ScrollOg {
+        image_url: format!("{page_url}og.png"),
+        page_url,
+        image_width: resolution.width(),
+        image_height: resolution.height(),
+    })
 }
 
 fn cmd_layouts(input: PathBuf, explain: Option<String>, json: bool) -> miette::Result<()> {
@@ -11008,6 +11136,9 @@ contexts:
                 assert_eq!(input, PathBuf::from("deck.md"));
                 assert_eq!(out, Some(PathBuf::from("out.pdf")));
             }
+            Command::Export {
+                command: ExportCommand::Html { .. },
+            } => panic!("expected export pdf command"),
             Command::Build { .. }
             | Command::Lint { .. }
             | Command::New { .. }
@@ -14157,6 +14288,94 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
     }
 
     #[test]
+    fn export_html_writes_every_slide_into_one_scrollable_page() {
+        let fixture = WatchFixture::new("# First\n\n---\n\n# Second\n\n<!-- private note -->\n");
+        let out = fixture._dir.path().join("html-out");
+
+        export_html(fixture.options.input.clone(), Some(out.clone()), None, None).unwrap();
+
+        let html = fs::read_to_string(out.join("index.html")).unwrap();
+        assert!(html.contains(r#"data-slide-key="first""#));
+        assert!(html.contains(r#"data-slide-key="second""#));
+        assert!(html.contains("peitho-scroll-wrap"));
+        assert!(html.contains(r#"event.key === "ArrowRight""#));
+        assert!(html.contains(r#"event.key === "p""#));
+        assert!(!html.contains("private note"));
+        assert!(out.join("peitho.css").is_file());
+    }
+
+    #[test]
+    fn export_html_title_sets_the_page_title_and_escapes_it() {
+        let fixture = WatchFixture::new("# First\n");
+        let out = fixture._dir.path().join("html-out");
+
+        export_html(
+            fixture.options.input.clone(),
+            Some(out.clone()),
+            Some(r#"A "talk" <one>"#.to_owned()),
+            None,
+        )
+        .unwrap();
+
+        let html = fs::read_to_string(out.join("index.html")).unwrap();
+        assert!(html.contains("<title>A &quot;talk&quot; &lt;one&gt;</title>"));
+        assert!(!html.contains("Peitho Scroll Export"));
+    }
+
+    #[test]
+    fn export_html_defaults_to_html_directory_next_to_the_deck() {
+        let fixture = WatchFixture::new("# First\n");
+
+        export_html(fixture.options.input.clone(), None, None, None).unwrap();
+
+        let dir = fixture.options.input.parent().unwrap().join("html");
+        assert!(dir.join("index.html").is_file());
+    }
+
+    #[test]
+    fn export_html_og_flags_require_each_other() {
+        assert!(Cli::try_parse_from(["peitho", "export", "html", "--og-slide", "2"]).is_err());
+        assert!(
+            Cli::try_parse_from(["peitho", "export", "html", "--base-url", "https://a.b/"])
+                .is_err()
+        );
+        assert!(Cli::try_parse_from([
+            "peitho",
+            "export",
+            "html",
+            "--og-slide",
+            "2",
+            "--base-url",
+            "https://a.b/"
+        ])
+        .is_ok());
+    }
+
+    #[test]
+    fn export_html_og_rejects_relative_base_url_and_bad_slide_before_chrome() {
+        let fixture = WatchFixture::new("# First\n");
+        let out = fixture._dir.path().join("html-out");
+
+        let err = export_html(
+            fixture.options.input.clone(),
+            Some(out.clone()),
+            None,
+            Some((1, "/slides/".to_owned())),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("absolute http(s) URL"), "{err}");
+
+        let err = export_html(
+            fixture.options.input.clone(),
+            Some(out),
+            None,
+            Some((9, "https://example.com/talk/".to_owned())),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("out of range"), "{err}");
+    }
+
+    #[test]
     fn export_pdf_command_defaults_input_to_deck_md() {
         let cli = Cli::parse_from(["peitho", "export", "pdf"]);
 
@@ -14166,6 +14385,9 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
             } => {
                 assert_eq!(input, PathBuf::from("deck.md"));
             }
+            Command::Export {
+                command: ExportCommand::Html { .. },
+            } => panic!("expected export pdf command"),
             Command::Build { .. }
             | Command::Lint { .. }
             | Command::New { .. }

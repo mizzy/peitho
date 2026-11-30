@@ -2423,6 +2423,196 @@ pub fn render_pdf_document(deck: &Deck<Rendered>) -> String {
     )
 }
 
+/// Open Graph settings for the scroll export: where the page and its preview
+/// image will be served, as absolute URLs, and the image's pixel size.
+pub struct ScrollOg {
+    pub page_url: String,
+    pub image_url: String,
+    pub image_width: u32,
+    pub image_height: u32,
+}
+
+impl ScrollOg {
+    fn meta_tags(&self, title: Option<&str>) -> String {
+        let title_tags = title.map_or_else(String::new, |title| {
+            let title = escape_attr(title);
+            format!(
+                r#"  <meta property="og:title" content="{title}">
+  <meta name="twitter:title" content="{title}">
+"#
+            )
+        });
+        let page = escape_attr(&self.page_url);
+        let image = escape_attr(&self.image_url);
+        format!(
+            r#"  <meta property="og:type" content="website">
+  <meta property="og:url" content="{page}">
+  <meta property="og:image" content="{image}">
+  <meta property="og:image:width" content="{width}">
+  <meta property="og:image:height" content="{height}">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:image" content="{image}">
+{title_tags}"#,
+            width = self.image_width,
+            height = self.image_height,
+        )
+    }
+}
+
+fn escape_attr(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// A page showing only slide `number` (1-based) at the deck's export
+/// resolution, for capturing as a preview image. `None` when out of range.
+pub fn render_slide_capture_document(deck: &Deck<Rendered>, number: usize) -> Option<String> {
+    let slide = deck.slides().get(number.checked_sub(1)?)?;
+    let settings = deck.settings();
+    let aspect_ratio = settings.aspect_ratio();
+    let resolution = settings.resolution();
+    let scale = format_pdf_scale(resolution.width(), aspect_ratio.width());
+    Some(format!(
+        r#"<!doctype html>
+<html lang="{lang}">
+<head>
+  <meta charset="utf-8">
+  <link rel="stylesheet" href="peitho.css">
+  <title>Peitho Slide Capture</title>
+  <style>
+    :root {{ --peitho-canvas-width: {canvas_width}px; --peitho-canvas-height: {canvas_height}px; --peitho-canvas-aspect: {canvas_aspect}; }}
+    html, body {{ margin: 0; padding: 0; background: #000; overflow: hidden; }}
+    .peitho-capture {{ width: {page_width}px; height: {page_height}px; overflow: hidden; }}
+    .peitho-slide {{ transform: scale({scale}); transform-origin: top left; }}
+  </style>
+</head>
+<body>
+  <div class="peitho-capture">{slide_html}</div>
+</body>
+</html>"#,
+        lang = settings.lang().as_str(),
+        canvas_width = aspect_ratio.width(),
+        canvas_height = aspect_ratio.height(),
+        canvas_aspect = aspect_ratio.css_aspect_value(),
+        page_width = resolution.width(),
+        page_height = resolution.height(),
+        slide_html = slide.html(),
+    ))
+}
+
+/// One scrollable page holding every slide in order, each scaled to fit the
+/// window. Slides show their final state (no reveal steps) and speaker
+/// notes are not part of `Rendered` slide HTML.
+pub fn render_scroll_document(
+    deck: &Deck<Rendered>,
+    title: Option<&str>,
+    og: Option<&ScrollOg>,
+) -> String {
+    let settings = deck.settings();
+    let og_meta = og.map(|og| og.meta_tags(title)).unwrap_or_default();
+    let title_text = escape_attr(title.unwrap_or("Peitho Scroll Export"));
+    let aspect_ratio = settings.aspect_ratio();
+    let backlog_script = shadow_mounted_backlog_script();
+    let announce_script = shadow_mounted_announce_script(deck.slides());
+    let mut slides = String::new();
+    for slide in deck.slides() {
+        slides.push_str(
+            r#"  <div class="peitho-scroll-wrap"><div class="peitho-scroll-stage"><div class="peitho-scroll-fit">"#,
+        );
+        slides.push_str(slide.html());
+        slides.push_str("</div></div></div>\n");
+    }
+
+    format!(
+        r#"<!doctype html>
+<html lang="{lang}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="stylesheet" href="peitho.css">
+  <title>{title_text}</title>
+{og_meta}  <style>
+    :root {{ --peitho-canvas-width: {canvas_width}px; --peitho-canvas-height: {canvas_height}px; --peitho-canvas-aspect: {canvas_aspect}; }}
+    html, body {{ margin: 0; padding: 0; background: #000; }}
+    .peitho-scroll-wrap {{ display: flex; align-items: center; justify-content: center; overflow: hidden; cursor: pointer; }}
+    .peitho-scroll-stage {{ position: relative; flex: none; overflow: hidden; }}
+    .peitho-scroll-fit {{ width: {canvas_width}px; transform-origin: top left; }}
+  </style>
+{backlog_script}
+</head>
+<body>
+{slides}{announce_script}  <script>
+    (function () {{
+      var canvasWidth = {canvas_width};
+      var canvasHeight = {canvas_height};
+      function fit() {{
+        var width = document.documentElement.clientWidth;
+        var height = window.innerHeight;
+        var scale = Math.min(width / canvasWidth, height / canvasHeight);
+        document.querySelectorAll(".peitho-scroll-wrap").forEach(function (wrap) {{
+          var stage = wrap.firstElementChild;
+          wrap.style.height = height + "px";
+          stage.style.width = canvasWidth * scale + "px";
+          stage.style.height = canvasHeight * scale + "px";
+          stage.firstElementChild.style.transform = "scale(" + scale + ")";
+        }});
+      }}
+      window.addEventListener("resize", fit);
+      fit();
+
+      var wraps = Array.prototype.slice.call(document.querySelectorAll(".peitho-scroll-wrap"));
+      var interactive = "a[href], button, input, textarea, select, summary, label, [contenteditable]";
+      function current() {{
+        var index = 0;
+        wraps.forEach(function (wrap, i) {{
+          if (wrap.getBoundingClientRect().top <= 8) {{ index = i; }}
+        }});
+        return index;
+      }}
+      function go(index) {{
+        if (index < 0 || index >= wraps.length) {{ return; }}
+        wraps[index].scrollIntoView({{ behavior: "smooth", block: "start" }});
+      }}
+      function next() {{ go(current() + 1); }}
+      function previous() {{
+        var index = current();
+        var scrolledPast = wraps[index].getBoundingClientRect().top < -8;
+        go(scrolledPast ? index : index - 1);
+      }}
+      document.addEventListener("click", function (event) {{
+        if (event.button !== 0 || event.defaultPrevented) {{ return; }}
+        if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {{ return; }}
+        if (event.target.closest && event.target.closest(interactive)) {{ return; }}
+        var selection = window.getSelection && window.getSelection();
+        if (selection && selection.toString() !== "") {{ return; }}
+        if (!event.target.closest || !event.target.closest(".peitho-scroll-wrap")) {{ return; }}
+        next();
+      }});
+      document.addEventListener("keydown", function (event) {{
+        if (event.metaKey || event.ctrlKey || event.altKey || event.defaultPrevented) {{ return; }}
+        if (event.target.closest && event.target.closest(interactive)) {{ return; }}
+        if (event.key === " " || event.key === "Enter" || event.key === "ArrowRight") {{
+          event.preventDefault();
+          next();
+        }} else if (event.key === "ArrowLeft" || event.key === "p") {{
+          event.preventDefault();
+          previous();
+        }}
+      }});
+    }})();
+  </script>
+</body>
+</html>"#,
+        canvas_width = aspect_ratio.width(),
+        canvas_height = aspect_ratio.height(),
+        canvas_aspect = aspect_ratio.css_aspect_value(),
+        lang = settings.lang().as_str(),
+    )
+}
+
 pub fn render_lint_document(deck: &Deck<Rendered>) -> String {
     let settings = deck.settings();
     let aspect_ratio = settings.aspect_ratio();
