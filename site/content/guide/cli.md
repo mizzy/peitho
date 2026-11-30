@@ -639,6 +639,11 @@ width and shows its final state, with no reveal steps and no speaker notes.
 Unlike PDF export, it does not need Chrome, except when you ask for a preview
 image.
 
+Clicking a slide, or pressing Space, Enter, or the right arrow key, scrolls to
+the next slide. The left arrow key and `p` go back. Links, buttons, form
+fields, and selected text keep their own behavior, so the click does not move
+on.
+
 To make link previews on social sites show a slide, pass a slide number and the
 address the directory will be served from:
 

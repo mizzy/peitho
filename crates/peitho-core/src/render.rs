@@ -2523,7 +2523,7 @@ pub fn render_scroll_document(deck: &Deck<Rendered>, og: Option<&ScrollOg>) -> S
     :root {{ --peitho-canvas-width: {canvas_width}px; --peitho-canvas-height: {canvas_height}px; --peitho-canvas-aspect: {canvas_aspect}; }}
     html, body {{ margin: 0; padding: 0; background: #e8e8e8; }}
     body {{ max-width: 1200px; margin: 0 auto; padding: 16px; box-sizing: border-box; }}
-    .peitho-scroll-wrap {{ position: relative; overflow: hidden; margin: 0 0 16px; background: #fff; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.3); }}
+    .peitho-scroll-wrap {{ position: relative; overflow: hidden; cursor: pointer; margin: 0 0 16px; background: #fff; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.3); }}
     .peitho-scroll-fit {{ width: {canvas_width}px; transform-origin: top left; }}
   </style>
 {backlog_script}
@@ -2542,6 +2542,46 @@ pub fn render_scroll_document(deck: &Deck<Rendered>, og: Option<&ScrollOg>) -> S
       }}
       window.addEventListener("resize", fit);
       fit();
+
+      var wraps = Array.prototype.slice.call(document.querySelectorAll(".peitho-scroll-wrap"));
+      var interactive = "a[href], button, input, textarea, select, summary, label, [contenteditable]";
+      function current() {{
+        var index = 0;
+        wraps.forEach(function (wrap, i) {{
+          if (wrap.getBoundingClientRect().top <= 8) {{ index = i; }}
+        }});
+        return index;
+      }}
+      function go(index) {{
+        if (index < 0 || index >= wraps.length) {{ return; }}
+        wraps[index].scrollIntoView({{ behavior: "smooth", block: "start" }});
+      }}
+      function next() {{ go(current() + 1); }}
+      function previous() {{
+        var index = current();
+        var scrolledPast = wraps[index].getBoundingClientRect().top < -8;
+        go(scrolledPast ? index : index - 1);
+      }}
+      document.addEventListener("click", function (event) {{
+        if (event.button !== 0 || event.defaultPrevented) {{ return; }}
+        if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {{ return; }}
+        if (event.target.closest && event.target.closest(interactive)) {{ return; }}
+        var selection = window.getSelection && window.getSelection();
+        if (selection && selection.toString() !== "") {{ return; }}
+        if (!event.target.closest || !event.target.closest(".peitho-scroll-wrap")) {{ return; }}
+        next();
+      }});
+      document.addEventListener("keydown", function (event) {{
+        if (event.metaKey || event.ctrlKey || event.altKey || event.defaultPrevented) {{ return; }}
+        if (event.target.closest && event.target.closest(interactive)) {{ return; }}
+        if (event.key === " " || event.key === "Enter" || event.key === "ArrowRight") {{
+          event.preventDefault();
+          next();
+        }} else if (event.key === "ArrowLeft" || event.key === "p") {{
+          event.preventDefault();
+          previous();
+        }}
+      }});
     }})();
   </script>
 </body>

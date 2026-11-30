@@ -14286,6 +14286,8 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
         assert!(html.contains(r#"data-slide-key="first""#));
         assert!(html.contains(r#"data-slide-key="second""#));
         assert!(html.contains("peitho-scroll-wrap"));
+        assert!(html.contains(r#"event.key === "ArrowRight""#));
+        assert!(html.contains(r#"event.key === "p""#));
         assert!(!html.contains("private note"));
         assert!(out.join("peitho.css").is_file());
     }
