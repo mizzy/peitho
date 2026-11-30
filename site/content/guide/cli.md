@@ -634,10 +634,10 @@ peitho export html slides.md -o handout
 ```
 
 `-o` / `--out` names an output directory; without it the directory is `html/`
-next to the deck, so `deck.md` writes `html/index.html`. Open that file. Each slide is scaled to the window
-width and shows its final state, with no reveal steps and no speaker notes.
-Unlike PDF export, it does not need Chrome, except when you ask for a preview
-image.
+next to the deck, so `deck.md` writes `html/index.html`. Open that file. Each
+slide fills one window, scaled to fit both its width and its height, and shows
+its final state, with no reveal steps and no speaker notes. Unlike PDF export,
+it does not need Chrome, except when you ask for a preview image.
 
 Clicking a slide, or pressing Space, Enter, or the right arrow key, scrolls to
 the next slide. The left arrow key and `p` go back. Links, buttons, form

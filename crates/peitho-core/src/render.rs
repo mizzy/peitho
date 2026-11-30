@@ -2495,8 +2495,8 @@ pub fn render_slide_capture_document(deck: &Deck<Rendered>, number: usize) -> Op
     ))
 }
 
-/// One scrollable page holding every slide in order, each scaled to the
-/// window width. Slides show their final state (no reveal steps) and speaker
+/// One scrollable page holding every slide in order, each scaled to fit the
+/// window. Slides show their final state (no reveal steps) and speaker
 /// notes are not part of `Rendered` slide HTML.
 pub fn render_scroll_document(deck: &Deck<Rendered>, og: Option<&ScrollOg>) -> String {
     let settings = deck.settings();
@@ -2506,9 +2506,11 @@ pub fn render_scroll_document(deck: &Deck<Rendered>, og: Option<&ScrollOg>) -> S
     let announce_script = shadow_mounted_announce_script(deck.slides());
     let mut slides = String::new();
     for slide in deck.slides() {
-        slides.push_str(r#"  <div class="peitho-scroll-wrap"><div class="peitho-scroll-fit">"#);
+        slides.push_str(
+            r#"  <div class="peitho-scroll-wrap"><div class="peitho-scroll-stage"><div class="peitho-scroll-fit">"#,
+        );
         slides.push_str(slide.html());
-        slides.push_str("</div></div>\n");
+        slides.push_str("</div></div></div>\n");
     }
 
     format!(
@@ -2521,9 +2523,9 @@ pub fn render_scroll_document(deck: &Deck<Rendered>, og: Option<&ScrollOg>) -> S
   <title>Peitho Scroll Export</title>
 {og_meta}  <style>
     :root {{ --peitho-canvas-width: {canvas_width}px; --peitho-canvas-height: {canvas_height}px; --peitho-canvas-aspect: {canvas_aspect}; }}
-    html, body {{ margin: 0; padding: 0; background: #e8e8e8; }}
-    body {{ max-width: 1200px; margin: 0 auto; padding: 16px; box-sizing: border-box; }}
-    .peitho-scroll-wrap {{ position: relative; overflow: hidden; cursor: pointer; margin: 0 0 16px; background: #fff; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.3); }}
+    html, body {{ margin: 0; padding: 0; background: #000; }}
+    .peitho-scroll-wrap {{ display: flex; align-items: center; justify-content: center; overflow: hidden; cursor: pointer; }}
+    .peitho-scroll-stage {{ position: relative; flex: none; overflow: hidden; }}
     .peitho-scroll-fit {{ width: {canvas_width}px; transform-origin: top left; }}
   </style>
 {backlog_script}
@@ -2534,10 +2536,15 @@ pub fn render_scroll_document(deck: &Deck<Rendered>, og: Option<&ScrollOg>) -> S
       var canvasWidth = {canvas_width};
       var canvasHeight = {canvas_height};
       function fit() {{
+        var width = document.documentElement.clientWidth;
+        var height = window.innerHeight;
+        var scale = Math.min(width / canvasWidth, height / canvasHeight);
         document.querySelectorAll(".peitho-scroll-wrap").forEach(function (wrap) {{
-          var scale = wrap.clientWidth / canvasWidth;
-          wrap.style.height = canvasHeight * scale + "px";
-          wrap.firstElementChild.style.transform = "scale(" + scale + ")";
+          var stage = wrap.firstElementChild;
+          wrap.style.height = height + "px";
+          stage.style.width = canvasWidth * scale + "px";
+          stage.style.height = canvasHeight * scale + "px";
+          stage.firstElementChild.style.transform = "scale(" + scale + ")";
         }});
       }}
       window.addEventListener("resize", fit);
