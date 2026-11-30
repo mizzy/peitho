@@ -2433,7 +2433,15 @@ pub struct ScrollOg {
 }
 
 impl ScrollOg {
-    fn meta_tags(&self) -> String {
+    fn meta_tags(&self, title: Option<&str>) -> String {
+        let title_tags = title.map_or_else(String::new, |title| {
+            let title = escape_attr(title);
+            format!(
+                r#"  <meta property="og:title" content="{title}">
+  <meta name="twitter:title" content="{title}">
+"#
+            )
+        });
         let page = escape_attr(&self.page_url);
         let image = escape_attr(&self.image_url);
         format!(
@@ -2444,7 +2452,7 @@ impl ScrollOg {
   <meta property="og:image:height" content="{height}">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:image" content="{image}">
-"#,
+{title_tags}"#,
             width = self.image_width,
             height = self.image_height,
         )
@@ -2498,9 +2506,14 @@ pub fn render_slide_capture_document(deck: &Deck<Rendered>, number: usize) -> Op
 /// One scrollable page holding every slide in order, each scaled to fit the
 /// window. Slides show their final state (no reveal steps) and speaker
 /// notes are not part of `Rendered` slide HTML.
-pub fn render_scroll_document(deck: &Deck<Rendered>, og: Option<&ScrollOg>) -> String {
+pub fn render_scroll_document(
+    deck: &Deck<Rendered>,
+    title: Option<&str>,
+    og: Option<&ScrollOg>,
+) -> String {
     let settings = deck.settings();
-    let og_meta = og.map(ScrollOg::meta_tags).unwrap_or_default();
+    let og_meta = og.map(|og| og.meta_tags(title)).unwrap_or_default();
+    let title_text = escape_attr(title.unwrap_or("Peitho Scroll Export"));
     let aspect_ratio = settings.aspect_ratio();
     let backlog_script = shadow_mounted_backlog_script();
     let announce_script = shadow_mounted_announce_script(deck.slides());
@@ -2520,7 +2533,7 @@ pub fn render_scroll_document(deck: &Deck<Rendered>, og: Option<&ScrollOg>) -> S
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <link rel="stylesheet" href="peitho.css">
-  <title>Peitho Scroll Export</title>
+  <title>{title_text}</title>
 {og_meta}  <style>
     :root {{ --peitho-canvas-width: {canvas_width}px; --peitho-canvas-height: {canvas_height}px; --peitho-canvas-aspect: {canvas_aspect}; }}
     html, body {{ margin: 0; padding: 0; background: #000; }}

@@ -887,6 +887,12 @@ enum ExportCommand {
         out: Option<PathBuf>,
         #[arg(
             long,
+            value_name = "TEXT",
+            help = "Page title (default: Peitho Scroll Export)"
+        )]
+        title: Option<String>,
+        #[arg(
+            long,
             value_name = "N",
             requires = "base_url",
             help = "Use slide N (1-based) as the Open Graph preview image; needs Chrome"
@@ -1057,9 +1063,10 @@ fn run() -> miette::Result<()> {
             ExportCommand::Html {
                 input,
                 out,
+                title,
                 og_slide,
                 base_url,
-            } => export_html(input, out, og_slide.zip(base_url)),
+            } => export_html(input, out, title, og_slide.zip(base_url)),
         },
         Command::Docs { topic, all } => {
             let output = core(docs::render(topic.as_deref(), all))?;
@@ -1109,6 +1116,7 @@ fn export_pdf(input: PathBuf, out: Option<PathBuf>) -> miette::Result<()> {
 fn export_html(
     input: PathBuf,
     out: Option<PathBuf>,
+    title: Option<String>,
     og: Option<(usize, String)>,
 ) -> miette::Result<()> {
     let artifacts = build_artifacts(&input)?;
@@ -1120,7 +1128,11 @@ fn export_html(
     };
     fs::write(
         out.join("index.html"),
-        peitho_core::render_scroll_document(&artifacts.rendered, og_settings.as_ref()),
+        peitho_core::render_scroll_document(
+            &artifacts.rendered,
+            title.as_deref(),
+            og_settings.as_ref(),
+        ),
     )
     .into_diagnostic()?;
     println!(
@@ -14280,7 +14292,7 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
         let fixture = WatchFixture::new("# First\n\n---\n\n# Second\n\n<!-- private note -->\n");
         let out = fixture._dir.path().join("html-out");
 
-        export_html(fixture.options.input.clone(), Some(out.clone()), None).unwrap();
+        export_html(fixture.options.input.clone(), Some(out.clone()), None, None).unwrap();
 
         let html = fs::read_to_string(out.join("index.html")).unwrap();
         assert!(html.contains(r#"data-slide-key="first""#));
@@ -14293,10 +14305,28 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
     }
 
     #[test]
+    fn export_html_title_sets_the_page_title_and_escapes_it() {
+        let fixture = WatchFixture::new("# First\n");
+        let out = fixture._dir.path().join("html-out");
+
+        export_html(
+            fixture.options.input.clone(),
+            Some(out.clone()),
+            Some(r#"A "talk" <one>"#.to_owned()),
+            None,
+        )
+        .unwrap();
+
+        let html = fs::read_to_string(out.join("index.html")).unwrap();
+        assert!(html.contains("<title>A &quot;talk&quot; &lt;one&gt;</title>"));
+        assert!(!html.contains("Peitho Scroll Export"));
+    }
+
+    #[test]
     fn export_html_defaults_to_html_directory_next_to_the_deck() {
         let fixture = WatchFixture::new("# First\n");
 
-        export_html(fixture.options.input.clone(), None, None).unwrap();
+        export_html(fixture.options.input.clone(), None, None, None).unwrap();
 
         let dir = fixture.options.input.parent().unwrap().join("html");
         assert!(dir.join("index.html").is_file());
@@ -14329,6 +14359,7 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
         let err = export_html(
             fixture.options.input.clone(),
             Some(out.clone()),
+            None,
             Some((1, "/slides/".to_owned())),
         )
         .unwrap_err();
@@ -14337,6 +14368,7 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
         let err = export_html(
             fixture.options.input.clone(),
             Some(out),
+            None,
             Some((9, "https://example.com/talk/".to_owned())),
         )
         .unwrap_err();

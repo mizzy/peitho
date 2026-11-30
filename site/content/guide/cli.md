@@ -644,6 +644,8 @@ the next slide. The left arrow key and `p` go back. Links, buttons, form
 fields, and selected text keep their own behavior, so the click does not move
 on.
 
+`--title` sets the page title; without it the title is "Peitho Scroll Export".
+
 To make link previews on social sites show a slide, pass a slide number and the
 address the directory will be served from:
 
@@ -653,7 +655,7 @@ peitho export html --og-slide 2 --base-url https://example.com/slides/talk/
 
 `--og-slide` takes a 1-based slide number that counts only published slides. It
 renders that slide to `og.png` in the output directory and adds the Open Graph
-and Twitter card tags to `index.html`. `--base-url` must be an absolute
+and Twitter card tags to `index.html`, including the title when `--title` is set. `--base-url` must be an absolute
 `http(s)` URL, because crawlers ignore relative image addresses. The two flags
 go together, and this one needs Chrome like PDF export.
 
