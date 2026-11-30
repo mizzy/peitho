@@ -34,7 +34,7 @@ mod output_root;
 
 use asset_resolution::{resolve_assets, Provenance, ResolvedAssets};
 use diagnostics::{plain_diagnostic_text, render_diagnostic, DeckDiagnostic, LabelStyle};
-use output_root::OutputRoot;
+use output_root::{BuildInput, OutputFile, OutputRoot};
 use peitho::{browser, cdp, server};
 use peitho_core::domain::SlideKey;
 use preview_generation::PreviewGenerationSources;
@@ -47,7 +47,7 @@ struct BuildArtifacts {
     slide_sources_json: String,
     image_assets: Vec<peitho_core::ResolvedImageAsset>,
     fonts_source: Option<PathBuf>,
-    input_paths: Vec<PathBuf>,
+    input_paths: Vec<BuildInput>,
 }
 
 pub(crate) struct LoadedDeckSource {
@@ -1127,6 +1127,7 @@ fn build(options: &BuildOptions) -> miette::Result<()> {
 fn export_pdf(input: PathBuf, out: Option<PathBuf>) -> miette::Result<()> {
     let artifacts = build_artifacts(&input)?;
     let out = out.unwrap_or_else(|| input.with_extension("pdf"));
+    let out = OutputFile::new(&out, &artifacts.input_paths)?;
     let tmp = tempfile::tempdir().into_diagnostic()?;
     let workspace = OutputRoot::new(tmp.path(), &artifacts.input_paths)?;
     emit_pdf_workspace(&workspace, &artifacts)?;
@@ -1137,7 +1138,7 @@ fn export_pdf(input: PathBuf, out: Option<PathBuf>) -> miette::Result<()> {
     println!(
         "exported {} slide(s) to {}",
         artifacts.slide_count,
-        out.display()
+        out.path().display()
     );
     Ok(())
 }
@@ -2063,35 +2064,50 @@ fn build_artifacts_with_inputs<S, E, F>(
     embed_renderer: &E,
     oembed_fetcher: &F,
     target: BuildTarget,
-    input_paths: &mut Vec<PathBuf>,
+    source_inputs: &mut Vec<BuildInput>,
 ) -> miette::Result<BuildArtifacts>
 where
     S: peitho_core::code_images::SvgRunner,
     E: peitho_core::code_images::EmbedRenderer,
     F: peitho_core::code_images::OEmbedFetcher,
 {
-    input_paths.push(input.to_path_buf());
+    source_inputs.push(BuildInput::File(input.to_path_buf()));
     let loaded = load_and_expand_deck_source(input)?;
-    // Keep lexical aliases too: two includes can resolve to the same canonical file.
-    input_paths.extend(
+    // Retain only deck/include files for an initial preview error page. Asset
+    // paths discovered later may be invalid and are not error-page inputs.
+    source_inputs.extend(
         loaded
             .line_map
             .origins()
             .iter()
-            .map(|origin| origin.file.clone()),
+            .map(|origin| BuildInput::File(origin.file.clone())),
     );
+    let mut input_paths = source_inputs.clone();
     let assets = resolve_assets(input, &loaded.frontmatter)?;
-    input_paths.extend(
-        [
-            assets.layouts.path(),
-            assets.css.path(),
-            assets.syntaxes.path(),
-            assets.fonts.path(),
-        ]
-        .into_iter()
-        .flatten()
-        .map(Path::to_path_buf),
-    );
+    for (path, extension) in [
+        (assets.layouts.path(), "html"),
+        (assets.css.path(), "css"),
+        (assets.syntaxes.path(), "sublime-syntax"),
+    ] {
+        let Some(path) = path else { continue };
+        if path.is_dir() {
+            input_paths.push(BuildInput::Directory(path.to_path_buf()));
+            input_paths.extend(
+                collect_asset_files(path, extension)?
+                    .into_iter()
+                    .map(BuildInput::File),
+            );
+        } else {
+            input_paths.push(BuildInput::File(path.to_path_buf()));
+        }
+    }
+    if let Some(path) = assets.fonts.path() {
+        input_paths.push(if path.is_dir() {
+            BuildInput::RecursiveDirectory(path.to_path_buf())
+        } else {
+            BuildInput::File(path.to_path_buf())
+        });
+    }
     let highlighter = load_highlighter(assets.syntaxes.path())?;
     let layouts = load_layouts(assets.layouts.path())?;
     let css_files = load_css(assets.css.path())?;
@@ -2123,16 +2139,19 @@ where
         &layouts.root_classes(),
     ))?;
     let mut asset_resolver = AssetResolver::new(input);
-    let resolved = loaded.translate(peitho_core::resolve_image_paths(checked, |request| {
-        asset_resolver.resolve(request)
-    }));
-    input_paths.append(&mut asset_resolver.source_paths);
-    let (resolved, mut image_assets) = resolved?;
+    let (resolved, mut image_assets) = loaded
+        .translate(peitho_core::resolve_image_paths(checked, |request| {
+            asset_resolver.resolve(request)
+        }))?;
     // Resolved after Markdown images so a file referenced from both dedupes onto
     // the copy the Markdown path already registered.
-    let layout_assets = resolve_layout_assets(&layouts, &mut asset_resolver, &mut image_assets);
-    input_paths.append(&mut asset_resolver.source_paths);
-    let layout_assets = layout_assets?;
+    let layout_assets = resolve_layout_assets(&layouts, &mut asset_resolver, &mut image_assets)?;
+    input_paths.extend(
+        asset_resolver
+            .source_paths
+            .into_iter()
+            .map(BuildInput::File),
+    );
     let manifest = peitho_core::build_manifest(&resolved, &image_assets);
     let manifest_json = core(peitho_core::manifest_json(&manifest))?;
     let rendered = loaded.translate(peitho_core::render_deck(
@@ -2143,12 +2162,16 @@ where
         &layout_assets,
     ))?;
 
-    input_paths.extend(image_assets.iter().map(|asset| asset.source_abs.clone()));
+    input_paths.extend(
+        image_assets
+            .iter()
+            .map(|asset| BuildInput::File(asset.source_abs.clone())),
+    );
     input_paths.sort();
     input_paths.dedup();
 
     Ok(BuildArtifacts {
-        input_paths: input_paths.clone(),
+        input_paths,
         combined_source: loaded.source,
         slide_count,
         rendered,
@@ -3773,17 +3796,17 @@ fn chrome_export_args(profile: &Path) -> Vec<OsString> {
     ]
 }
 
-fn run_chrome_print(chrome: &Path, workspace: &Path, out: &Path) -> miette::Result<()> {
+fn run_chrome_print(chrome: &Path, workspace: &Path, out: &OutputFile) -> miette::Result<()> {
     run_chrome_print_with_timeout(chrome, workspace, out, CHROME_ONE_SHOT_TIMEOUT)
 }
 
 fn run_chrome_print_with_timeout(
     chrome: &Path,
     workspace: &Path,
-    out: &Path,
+    out: &OutputFile,
     timeout: Duration,
 ) -> miette::Result<()> {
-    let abs_out = absolute_path_for_output(out)?;
+    let abs_out = absolute_path_for_output(out.path())?;
     let profile = workspace.join("chrome-profile");
     let url = file_url(&workspace.join("pdf.html"))?;
     run_chrome_cdp_with_timeout(
@@ -3811,7 +3834,7 @@ fn run_chrome_print_with_timeout(
                     "Chrome Page.printToPDF returned an empty PDF"
                 ));
             }
-            fs::write(&abs_out, pdf).map_err(|err| {
+            out.write(pdf).map_err(|err| {
                 miette::miette!(
                     "failed to write Chrome PDF output at {}: {err}",
                     abs_out.display()
@@ -4916,7 +4939,9 @@ fn present(options: PresentOptions) -> miette::Result<()> {
 
     let cache = PathBuf::from(PRESENT_CACHE);
     let mut artifacts = build_present_artifacts(&options.input)?;
-    artifacts.input_paths.extend(options.shell.iter().cloned());
+    artifacts
+        .input_paths
+        .extend(options.shell.iter().cloned().map(BuildInput::File));
     if options.rehearsal {
         validate_rehearsal_sections(&artifacts)?;
     }
@@ -5530,24 +5555,25 @@ fn emit_initial_preview_root(
     generation_sources: &PreviewGenerationSources,
     stderr: &mut dyn Write,
 ) -> miette::Result<PathBuf> {
-    let mut input_paths = Vec::new();
+    let mut source_inputs = Vec::new();
     let result = build_artifacts_with_inputs(
         input,
         &CliSvgRunner::for_deck(input),
         &CliEmbedRenderer,
         &CliOEmbedFetcher,
         BuildTarget::Preview,
-        &mut input_paths,
+        &mut source_inputs,
     );
-    let output = OutputRoot::new(cache, &input_paths)?;
     match result {
         Ok(artifacts) => {
+            let output = OutputRoot::new(cache, &artifacts.input_paths)?;
             let root = emit_preview_cache_generation(&output, 0, &artifacts)?;
             prune_preview_cache_generations(cache, 0)?;
             generation_sources.record(0, artifacts.combined_source);
             Ok(root)
         }
         Err(err) => {
+            let output = OutputRoot::new(cache, &source_inputs)?;
             writeln!(stderr, "build failed:\n{}", render_diagnostic(&err)).into_diagnostic()?;
             stderr.flush().into_diagnostic()?;
             let root = emit_preview_error_page(&output, 0, &plain_diagnostic_text(&err))?;
@@ -12514,7 +12540,7 @@ exec sleep 30
         let err = run_chrome_print_with_timeout(
             &fake_chrome,
             &workspace,
-            &dir.path().join("out.pdf"),
+            &OutputFile::new(&dir.path().join("out.pdf"), &[]).unwrap(),
             Duration::from_secs(2),
         )
         .unwrap_err();
@@ -12576,7 +12602,7 @@ exec sleep 30
         let err = run_chrome_print_with_timeout(
             &fake_chrome,
             &workspace,
-            &dir.path().join("out.pdf"),
+            &OutputFile::new(&dir.path().join("out.pdf"), &[]).unwrap(),
             Duration::from_secs(10),
         )
         .unwrap_err();
@@ -14372,6 +14398,81 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
             b"keep previous output"
         );
         assert_eq!(fs::read(&fixture.options.input).unwrap(), source);
+    }
+
+    #[test]
+    fn initial_preview_error_root_preserves_included_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let deck = dir.path().join("deck.md");
+        let cache = dir.path().join(".peitho/preview-cache");
+        fs::create_dir_all(cache.join("build-0")).unwrap();
+        let included = cache.join("build-0/source.md");
+        let source = b"# Intro\n\n```rust\nfn a() {}\n```\n\n```rust\nfn b() {}\n```\n";
+        fs::write(&included, source).unwrap();
+        fs::write(
+            &deck,
+            "<!-- {\"include\":\".peitho/preview-cache/build-0/source.md\"} -->\n",
+        )
+        .unwrap();
+        fs::write(cache.join("build-0/index.html"), b"previous generation").unwrap();
+        let result = emit_initial_preview_root(
+            &deck,
+            &cache,
+            &PreviewGenerationSources::default(),
+            &mut Vec::new(),
+        );
+        let err = result.expect_err("included source must be protected on the error path");
+        assert!(err.to_string().contains("source.md"));
+        assert_eq!(fs::read(&included).unwrap(), source);
+        assert_eq!(
+            fs::read(cache.join("build-0/index.html")).unwrap(),
+            b"previous generation"
+        );
+    }
+
+    fn assert_initial_preview_asset_error_page(raw: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let deck = dir.path().join("deck.md");
+        fs::write(&deck, "# Source\n").unwrap();
+        fs::create_dir(dir.path().join("layouts")).unwrap();
+        fs::create_dir(dir.path().join("css")).unwrap();
+        fs::write(dir.path().join("layouts/main.html"), format!(r#"<section><slot name="title" accepts="inline" arity="1"></slot><script src="{raw}"></script></section>"#)).unwrap();
+        fs::write(
+            dir.path().join("css/theme.css"),
+            ".peitho-slide { color: black; }",
+        )
+        .unwrap();
+        fs::write(dir.path().join("a.png"), b"file").unwrap();
+        let cache = dir.path().join(".peitho/preview-cache");
+        let mut stderr = Vec::new();
+        let root = emit_initial_preview_root(
+            &deck,
+            &cache,
+            &PreviewGenerationSources::default(),
+            &mut stderr,
+        )
+        .expect("invalid assets must still produce the preview error page");
+        let html = fs::read_to_string(root.join("index.html")).unwrap();
+        let diagnostic = String::from_utf8(stderr).unwrap();
+        assert!(html.contains("referenced by"), "{html}");
+        assert!(html.contains(raw), "{html}");
+        assert!(diagnostic.contains("referenced by"), "{diagnostic}");
+        assert!(!root.join("peitho.css").exists());
+    }
+
+    #[test]
+    fn initial_preview_directory_asset_failure_serves_error_page() {
+        assert_initial_preview_asset_error_page("./");
+    }
+
+    #[test]
+    fn initial_preview_file_as_parent_asset_failure_serves_error_page() {
+        assert_initial_preview_asset_error_page("a.png/b.png");
+    }
+
+    #[test]
+    fn initial_preview_missing_asset_inside_cache_serves_error_page() {
+        assert_initial_preview_asset_error_page(".peitho/preview-cache/missing.js");
     }
 
     #[test]

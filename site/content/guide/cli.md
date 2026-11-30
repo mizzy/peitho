@@ -623,6 +623,10 @@ peitho export pdf
 peitho export pdf slides.md -o handout.pdf
 ```
 
+The PDF destination cannot overwrite a build input, such as the deck or a CSS
+file, or lie inside the recursively copied fonts directory. Paths and symlink
+destinations are checked before Chrome starts.
+
 Page size comes from the deck's [`resolution`](@/guide/frontmatter.md)
 frontmatter key when set. Export needs Chrome or Chromium, using the same
 discovery rules as `peitho lint` and `PEITHO_CHROME_PATH`.
@@ -655,12 +659,13 @@ Keyboard ownership follows the distribution viewer: text entry keeps its keys
 except unshifted PageUp/PageDown, buttons keep Space, and range controls keep
 their arrows, Home/End, and PageUp/PageDown.
 
-`-o <DIR>` must be outside the deck's sources. An output directory cannot
-contain the deck, included Markdown, referenced assets, or configured asset
-sources, and cannot be inside a source directory such as `fonts/`. Peitho checks
-paths and symlink destinations before writing or clearing output, and names
-the conflicting input on failure. `-o .` beside the deck is therefore an error;
-use the default `html/` or another directory outside the sources.
+An output directory cannot contain the deck, included Markdown, referenced
+assets, or configured asset sources. It also cannot be inside the fonts
+directory, which is copied recursively. Layouts, CSS, and syntaxes read only
+direct-child files, so settings such as `css: .` and `layouts: ..` allow the
+default `html/` output. Peitho checks paths and symlink destinations before
+writing or clearing output and names the conflicting input on failure.
+`-o .` beside the deck is an error; choose another output directory.
 
 `--title` sets the page title; without it the title is "Peitho Scroll Export".
 
@@ -755,10 +760,11 @@ peitho build --watch
 
 `--watch` rebuilds on every change to the deck, its referenced images, or its
 assets. `--out <DIR>` writes somewhere other than `dist`. The output directory
-must neither contain any build input nor sit inside a source directory, such as
-`fonts/`; symlink aliases are checked too. Overlap is refused before output is
-written or cleared, including during watch rebuilds. `--out .` beside the deck
-is an error; use the default or a directory outside the deck's sources.
+cannot contain any build input or lie inside the recursively copied fonts
+directory. Layouts/CSS/syntaxes read only direct-child files: `css: .` and
+`layouts: ..` allow the default `dist/` output. Symlink aliases are checked,
+and overlap is refused before output is written or cleared, including during
+watch rebuilds. `--out .` beside the deck is an error.
 
 ## `peitho layouts`
 

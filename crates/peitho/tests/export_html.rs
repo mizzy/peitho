@@ -90,6 +90,39 @@ fn overlapping_output_is_refused_before_any_mutation() {
     }
 }
 
+fn assert_shallow_css_output(action: &[&str], entry: &str) {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("deck.md"), "---\ncss: .\n---\n# Source\n").unwrap();
+    let css = b".peitho-slide { color: black; }";
+    fs::write(dir.path().join("theme.css"), css).unwrap();
+    Command::cargo_bin("peitho")
+        .unwrap()
+        .current_dir(dir.path())
+        .args(action)
+        .assert()
+        .success();
+    assert!(dir.path().join(entry).is_file());
+    assert_eq!(fs::read(dir.path().join("theme.css")).unwrap(), css);
+}
+
+#[test]
+fn shallow_css_root_allows_default_build_output() {
+    assert_shallow_css_output(&["build", "deck.md"], "dist/index.html");
+}
+
+#[test]
+fn shallow_css_root_allows_default_html_output() {
+    assert_shallow_css_output(&["export", "html", "deck.md"], "html/index.html");
+}
+
+#[test]
+fn shallow_css_root_allows_present_cache() {
+    assert_shallow_css_output(
+        &["present", "deck.md", "--no-serve"],
+        ".peitho/present-cache/present.html",
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn lexical_symlink_input_inside_output_is_refused_without_mutation() {

@@ -6,33 +6,35 @@ use std::{
 
 use miette::IntoDiagnostic;
 
-/// An output directory proven disjoint from the build's sources before any writes.
+/// Source directories differ by how the build reads them. Only fonts recurse.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum BuildInput {
+    File(PathBuf),
+    Directory(PathBuf),
+    RecursiveDirectory(PathBuf),
+}
+
+impl BuildInput {
+    fn path(&self) -> &Path {
+        match self {
+            Self::File(path) | Self::Directory(path) | Self::RecursiveDirectory(path) => path,
+        }
+    }
+
+    fn is_recursive(&self) -> bool {
+        matches!(self, Self::RecursiveDirectory(_))
+    }
+}
+
+/// An output directory checked against build inputs before any writes.
 pub(super) struct OutputRoot {
     directory: PathBuf,
-    input_paths: Arc<[PathBuf]>,
+    input_paths: Arc<[BuildInput]>,
 }
 
 impl OutputRoot {
-    pub(super) fn new(directory: &Path, input_paths: &[PathBuf]) -> miette::Result<Self> {
-        let output_forms = path_forms(directory).into_diagnostic()?;
-        for input in input_paths {
-            let input_forms = path_forms(input).into_diagnostic()?;
-            let is_directory = input.is_dir();
-            let overlaps = output_forms.iter().any(|output| {
-                input_forms.iter().any(|source| {
-                    source.starts_with(output) || (is_directory && output.starts_with(source))
-                })
-            });
-            if overlaps {
-                return Err(miette::miette!(
-                    help =
-                        "choose an output directory outside the deck's sources, e.g. the default",
-                    "output directory {} overlaps build input {}",
-                    directory.display(),
-                    input.display()
-                ));
-            }
-        }
+    pub(super) fn new(directory: &Path, input_paths: &[BuildInput]) -> miette::Result<Self> {
+        ensure_output_disjoint(directory, input_paths, OutputKind::Directory)?;
         Ok(Self {
             directory: directory.to_path_buf(),
             input_paths: input_paths.into(),
@@ -73,6 +75,76 @@ impl OutputRoot {
     }
 }
 
+/// A final PDF destination checked before emitting its workspace or starting Chrome.
+pub(super) struct OutputFile {
+    file: PathBuf,
+}
+
+impl OutputFile {
+    pub(super) fn new(file: &Path, input_paths: &[BuildInput]) -> miette::Result<Self> {
+        ensure_output_disjoint(file, input_paths, OutputKind::File)?;
+        Ok(Self {
+            file: file.to_path_buf(),
+        })
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.file
+    }
+
+    pub(super) fn write(&self, contents: impl AsRef<[u8]>) -> io::Result<()> {
+        fs::write(&self.file, contents)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum OutputKind {
+    Directory,
+    File,
+}
+
+impl OutputKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Directory => "directory",
+            Self::File => "file",
+        }
+    }
+}
+
+fn ensure_output_disjoint(
+    path: &Path,
+    input_paths: &[BuildInput],
+    kind: OutputKind,
+) -> miette::Result<()> {
+    let output_forms = path_forms(path).into_diagnostic()?;
+    for input in input_paths {
+        let input_forms = path_forms(input.path()).into_diagnostic()?;
+        let overlaps = output_forms.iter().any(|output| {
+            input_forms.iter().any(|source| {
+                let contains_input = match kind {
+                    OutputKind::Directory => source.starts_with(output),
+                    OutputKind::File => source == output,
+                };
+                contains_input || (input.is_recursive() && output.starts_with(source))
+            })
+        });
+        if overlaps {
+            return Err(miette::miette!(
+                help = format!(
+                    "choose an output {} outside the deck's sources, e.g. the default",
+                    kind.name()
+                ),
+                "output {} {} overlaps build input {}",
+                kind.name(),
+                path.display(),
+                input.path().display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Keep lexical and canonical identities, including symlink locations after a
 /// parent alias resolves (e.g. macOS's /var -> /private/var).
 fn path_forms(path: &Path) -> io::Result<Vec<PathBuf>> {
@@ -88,7 +160,11 @@ fn path_forms(path: &Path) -> io::Result<Vec<PathBuf>> {
                 forms.push(normalize_absolute(&fs::canonicalize(prefix)?.join(suffix)));
             }
             Ok(_) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) => {}
             Err(err) => return Err(err),
         }
     }
@@ -139,7 +215,12 @@ fn canonicalize_with_missing(path: &Path) -> io::Result<PathBuf> {
                     Ok(normalized)
                 };
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
                 let component = ancestor.components().next_back().ok_or(err)?;
                 missing_parent |= component == Component::ParentDir;
                 missing.push(component.as_os_str().to_os_string());
@@ -155,6 +236,87 @@ fn canonicalize_with_missing(path: &Path) -> io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shallow_asset_roots_allow_nested_workspaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let slides = dir.path().join("slides");
+        fs::create_dir(&slides).unwrap();
+        fs::write(
+            dir.path().join("main.html"),
+            r#"<section><slot name="title" accepts="inline" arity="1"></slot></section>"#,
+        )
+        .unwrap();
+        fs::write(slides.join("theme.css"), ".peitho-slide { color: black; }").unwrap();
+        fs::write(slides.join("local.sublime-syntax"), "%YAML 1.2\n---\nname: Local\nfile_extensions: [local]\nscope: source.local\ncontexts:\n  main: []\n").unwrap();
+        let deck = slides.join("deck.md");
+        fs::write(
+            &deck,
+            "---\nlayouts: ..\ncss: .\nsyntaxes: .\n---\n# Source\n",
+        )
+        .unwrap();
+        let artifacts = crate::build_artifacts(&deck).unwrap();
+        for name in [
+            "dist",
+            "html",
+            ".peitho/present-cache",
+            ".peitho/preview-cache",
+            "pdf-workspace",
+            "lint-workspace",
+        ] {
+            let out = slides.join(name);
+            assert!(
+                OutputRoot::new(&out, &artifacts.input_paths).is_ok(),
+                "shallow roots must permit {}",
+                out.display()
+            );
+            assert!(!out.exists());
+        }
+    }
+
+    #[test]
+    fn nonexistent_path_beneath_a_file_does_not_break_output_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.png");
+        fs::write(&file, b"file").unwrap();
+        let impossible_input = file.join("missing/b.png");
+        let out = dir.path().join("out");
+        assert!(OutputRoot::new(&out, &[BuildInput::File(impossible_input)]).is_ok());
+        assert!(!out.exists());
+    }
+
+    #[test]
+    fn output_file_writes_normal_pdf_destination_inside_shallow_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let deck = dir.path().join("deck.md");
+        let source = "---\ncss: .\n---\n# Source\n";
+        fs::write(&deck, source).unwrap();
+        let css = b".peitho-slide { color: black; }";
+        fs::write(dir.path().join("theme.css"), css).unwrap();
+        let artifacts = crate::build_artifacts(&deck).unwrap();
+        let path = dir.path().join("handout.pdf");
+        let output = OutputFile::new(&path, &artifacts.input_paths).unwrap();
+        let pdf = b"%PDF-1.7\nexample bytes";
+        output.write(pdf).unwrap();
+        assert_eq!(fs::read(output.path()).unwrap(), pdf);
+        assert_eq!(fs::read_to_string(&deck).unwrap(), source);
+        assert_eq!(fs::read(dir.path().join("theme.css")).unwrap(), css);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_file_refuses_canonical_alias_of_input() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let deck = dir.path().join("deck.md");
+        fs::write(&deck, "# Source\n").unwrap();
+        let alias = dir.path().join("handout.pdf");
+        symlink("deck.md", &alias).unwrap();
+        let artifacts = crate::build_artifacts(&deck).unwrap();
+        assert!(OutputFile::new(&alias, &artifacts.input_paths).is_err());
+        assert_eq!(fs::read_to_string(&deck).unwrap(), "# Source\n");
+        assert_eq!(fs::read_link(&alias).unwrap(), Path::new("deck.md"));
+    }
 
     #[test]
     fn output_inside_directory_input_is_refused_before_creation() {
@@ -225,7 +387,7 @@ mod tests {
         symlink("../original.gif", &input).unwrap();
         let alias = dir.path().join("alias");
         symlink("out", &alias).unwrap();
-        assert!(OutputRoot::new(&alias, &[input]).is_err());
+        assert!(OutputRoot::new(&alias, &[BuildInput::File(input)]).is_err());
         assert_eq!(
             fs::read(dir.path().join("original.gif")).unwrap(),
             b"GIF89a"
