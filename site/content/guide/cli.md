@@ -655,6 +655,11 @@ Keyboard ownership follows the distribution viewer: text entry keeps its keys
 except unshifted PageUp/PageDown, buttons keep Space, and range controls keep
 their arrows, Home/End, and PageUp/PageDown.
 
+`-o .` is supported when generated paths do not contain build inputs. If cleanup
+would remove a source font, image, layout asset, deck, or included Markdown,
+peitho names the conflicting input and asks for a different output directory.
+The same protection applies to `peitho build --out .`.
+
 `--title` sets the page title; without it the title is "Peitho Scroll Export".
 
 To make link previews on social sites show a slide, pass a slide number and the

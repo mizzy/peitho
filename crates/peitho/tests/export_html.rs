@@ -8,7 +8,7 @@ mod util;
 use util::test_chrome_path;
 
 #[test]
-fn export_html_explicit_current_directory_preserves_source_and_gif_bytes() {
+fn export_html_current_directory_with_disjoint_inputs_preserves_source_and_gif_bytes() {
     use base64::Engine as _;
     let dir = tempdir().unwrap();
     let deck = "# Animated\n\n![Animation](animation.gif)\n";
@@ -47,6 +47,193 @@ fn export_html_explicit_current_directory_preserves_source_and_gif_bytes() {
     assert_eq!(assets.len(), 1);
     assert_eq!(fs::read(&assets[0]).unwrap(), gif);
     assert!(dir.path().join("index.html").is_file());
+}
+
+#[test]
+fn output_cleanup_preserves_deck_adjacent_fonts() {
+    for action in [vec!["export", "html"], vec!["build"]] {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("deck.md"), "# Fonts\n").unwrap();
+        fs::create_dir(dir.path().join("fonts")).unwrap();
+        let source = dir.path().join("fonts/custom.woff2");
+        fs::write(&source, b"irreplaceable font").unwrap();
+        let result = Command::cargo_bin("peitho")
+            .unwrap()
+            .current_dir(dir.path())
+            .args(action)
+            .args(["deck.md", "--out", "."])
+            .assert()
+            .failure();
+        assert_eq!(fs::read(&source).unwrap(), b"irreplaceable font");
+        result
+            .stderr(predicate::str::contains("fonts"))
+            .stderr(predicate::str::contains("build input"))
+            .stderr(predicate::str::contains("different output directory"));
+    }
+}
+
+#[test]
+fn output_cleanup_preserves_layout_assets_inside_assets_directory() {
+    for action in [vec!["export", "html"], vec!["build"]] {
+        let dir = tempdir().unwrap();
+        for name in ["layouts", "css", "assets"] {
+            fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        fs::write(dir.path().join("deck.md"), "# Media\n").unwrap();
+        fs::write(
+            dir.path().join("css/style.css"),
+            ".peitho-slide { color: black; }",
+        )
+        .unwrap();
+        fs::write(dir.path().join("layouts/main.html"), r#"<section><slot name="title" accepts="inline" arity="1"></slot><video src="assets/movie.mp4"></video></section>"#).unwrap();
+        let source = dir.path().join("assets/movie.mp4");
+        fs::write(&source, b"irreplaceable movie").unwrap();
+        let result = Command::cargo_bin("peitho")
+            .unwrap()
+            .current_dir(dir.path())
+            .args(action)
+            .args(["deck.md", "--out", "."])
+            .assert()
+            .failure();
+        assert_eq!(fs::read(&source).unwrap(), b"irreplaceable movie");
+        result
+            .stderr(predicate::str::contains("assets"))
+            .stderr(predicate::str::contains("movie.mp4"))
+            .stderr(predicate::str::contains("different output directory"));
+    }
+}
+
+#[test]
+fn export_html_cleanup_preserves_og_png_used_by_layout() {
+    let dir = tempdir().unwrap();
+    for name in ["layouts", "css"] {
+        fs::create_dir(dir.path().join(name)).unwrap();
+    }
+    fs::write(dir.path().join("deck.md"), "# Image\n").unwrap();
+    fs::write(
+        dir.path().join("css/style.css"),
+        ".peitho-slide { color: black; }",
+    )
+    .unwrap();
+    fs::write(dir.path().join("layouts/main.html"), r#"<section><slot name="title" accepts="inline" arity="1"></slot><img src="og.png"></section>"#).unwrap();
+    let source = dir.path().join("og.png");
+    fs::write(&source, b"irreplaceable image").unwrap();
+    Command::cargo_bin("peitho")
+        .unwrap()
+        .current_dir(dir.path())
+        .args(["export", "html", "deck.md", "--out", "."])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("og.png"))
+        .stderr(predicate::str::contains("different output directory"));
+    assert_eq!(fs::read(&source).unwrap(), b"irreplaceable image");
+}
+
+#[test]
+fn output_cleanup_preserves_deck_file_inside_generated_directories() {
+    for generated in ["assets", "fonts", "theme-fonts", "katex-fonts", "slides"] {
+        for action in [vec!["export", "html"], vec!["build"]] {
+            if generated == "slides" && action[0] == "export" {
+                continue;
+            }
+            let dir = tempdir().unwrap();
+            fs::create_dir(dir.path().join(generated)).unwrap();
+            let relative = format!("{generated}/deck.md");
+            let source = dir.path().join(&relative);
+            fs::write(&source, "# Source\n").unwrap();
+            Command::cargo_bin("peitho")
+                .unwrap()
+                .current_dir(dir.path())
+                .args(action)
+                .args([relative.as_str(), "--out", "."])
+                .assert()
+                .failure()
+                .stderr(predicate::str::contains("deck.md"))
+                .stderr(predicate::str::contains("different output directory"));
+            assert_eq!(fs::read_to_string(&source).unwrap(), "# Source\n");
+        }
+    }
+}
+
+#[test]
+fn output_cleanup_preserves_included_deck_sources() {
+    for action in [vec!["export", "html"], vec!["build"]] {
+        let dir = tempdir().unwrap();
+        fs::create_dir(dir.path().join("assets")).unwrap();
+        let source = dir.path().join("assets/included.md");
+        fs::write(&source, "# Included\n").unwrap();
+        fs::write(
+            dir.path().join("deck.md"),
+            "<!-- {\"include\":\"assets/included.md\"} -->\n",
+        )
+        .unwrap();
+        Command::cargo_bin("peitho")
+            .unwrap()
+            .current_dir(dir.path())
+            .args(action)
+            .args(["deck.md", "--out", "."])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("included.md"))
+            .stderr(predicate::str::contains("different output directory"));
+        assert_eq!(fs::read_to_string(&source).unwrap(), "# Included\n");
+    }
+}
+
+#[test]
+fn output_cleanup_preserves_markdown_images_inside_assets_directory() {
+    for action in [vec!["export", "html"], vec!["build"]] {
+        let dir = tempdir().unwrap();
+        for name in ["layouts", "css", "assets"] {
+            fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        fs::write(
+            dir.path().join("deck.md"),
+            "# Image\n\n![Keep](assets/image.gif)\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("css/style.css"),
+            ".peitho-slide { color: black; }",
+        )
+        .unwrap();
+        fs::write(dir.path().join("layouts/main.html"), r#"<section><slot name="title" accepts="inline" arity="1"></slot><slot name="image" accepts="image" arity="1"></slot></section>"#).unwrap();
+        let source = dir.path().join("assets/image.gif");
+        fs::write(&source, b"GIF89a original bytes").unwrap();
+        let result = Command::cargo_bin("peitho")
+            .unwrap()
+            .current_dir(dir.path())
+            .args(action)
+            .args(["deck.md", "--out", "."])
+            .assert()
+            .failure();
+        assert_eq!(fs::read(&source).unwrap(), b"GIF89a original bytes");
+        result
+            .stderr(predicate::str::contains("image.gif"))
+            .stderr(predicate::str::contains("different output directory"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn output_cleanup_checks_canonical_paths_through_symlinks() {
+    use std::os::unix::fs::symlink;
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("deck.md"), "# Fonts\n").unwrap();
+    fs::create_dir(dir.path().join("fonts")).unwrap();
+    let source = dir.path().join("fonts/custom.woff2");
+    fs::write(&source, b"irreplaceable font").unwrap();
+    symlink(dir.path(), dir.path().join("linked-output")).unwrap();
+    let result = Command::cargo_bin("peitho")
+        .unwrap()
+        .current_dir(dir.path())
+        .args(["export", "html", "deck.md", "--out", "linked-output"])
+        .assert()
+        .failure();
+    assert_eq!(fs::read(&source).unwrap(), b"irreplaceable font");
+    result
+        .stderr(predicate::str::contains("build input"))
+        .stderr(predicate::str::contains("different output directory"));
 }
 
 #[test]

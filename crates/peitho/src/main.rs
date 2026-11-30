@@ -30,9 +30,11 @@ mod docs;
 mod doctor;
 mod lint;
 mod new_cmd;
+mod output_root;
 
 use asset_resolution::{resolve_assets, Provenance, ResolvedAssets};
 use diagnostics::{plain_diagnostic_text, render_diagnostic, DeckDiagnostic, LabelStyle};
+use output_root::OutputRoot;
 use peitho::{browser, cdp, server};
 use peitho_core::domain::SlideKey;
 use preview_generation::PreviewGenerationSources;
@@ -45,6 +47,7 @@ struct BuildArtifacts {
     slide_sources_json: String,
     image_assets: Vec<peitho_core::ResolvedImageAsset>,
     fonts_source: Option<PathBuf>,
+    input_paths: Vec<PathBuf>,
 }
 
 pub(crate) struct LoadedDeckSource {
@@ -914,7 +917,9 @@ struct ScrollBaseUrl(url::Url);
 
 impl ScrollBaseUrl {
     fn parse(value: &str) -> Result<Self, String> {
-        let invalid = || format!("--base-url must be an absolute http(s) URL, got {value}");
+        let invalid = || {
+            format!("--base-url must be an absolute http(s) URL, got {value} (e.g. https://example.com/slides/talk/)")
+        };
         let mut url = url::Url::parse(value).map_err(|_| invalid())?;
         if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
             return Err(invalid());
@@ -1109,7 +1114,8 @@ fn run() -> miette::Result<()> {
 
 fn build(options: &BuildOptions) -> miette::Result<()> {
     let artifacts = build_artifacts(&options.input)?;
-    emit_distribution(&options.out, &artifacts)?;
+    let output = OutputRoot::new(&options.out, &artifacts)?;
+    emit_distribution(&output, &artifacts)?;
     println!(
         "built {} slide(s) into {}",
         artifacts.slide_count,
@@ -1122,7 +1128,8 @@ fn export_pdf(input: PathBuf, out: Option<PathBuf>) -> miette::Result<()> {
     let artifacts = build_artifacts(&input)?;
     let out = out.unwrap_or_else(|| input.with_extension("pdf"));
     let tmp = tempfile::tempdir().into_diagnostic()?;
-    emit_pdf_workspace(tmp.path(), &artifacts)?;
+    let workspace = OutputRoot::new(tmp.path(), &artifacts)?;
+    emit_pdf_workspace(&workspace, &artifacts)?;
     let chrome = locate_chrome()?;
     if let Err(err) = run_chrome_print(&chrome, tmp.path(), &out) {
         return Err(keep_workspace_for_error(tmp, err));
@@ -1143,15 +1150,12 @@ fn export_html(
 ) -> miette::Result<()> {
     let artifacts = build_artifacts(&input)?;
     let out = out.unwrap_or_else(|| input.with_file_name("html"));
+    let out = OutputRoot::new(&out, &artifacts)?;
     write_shared_assets(&out, &artifacts)?;
     let og_settings = match og {
         Some((slide, base_url)) => Some(export_og_image(&artifacts, &out, slide, &base_url)?),
         None => {
-            match fs::remove_file(out.join("og.png")) {
-                Ok(()) => {}
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                Err(err) => return Err(err).into_diagnostic(),
-            }
+            out.remove_file("og.png")?;
             None
         }
     };
@@ -1176,7 +1180,7 @@ fn export_html(
 /// Open Graph settings. Needs Chrome, like PDF export.
 fn export_og_image(
     artifacts: &BuildArtifacts,
-    out: &Path,
+    out: &OutputRoot,
     slide: usize,
     base_url: &ScrollBaseUrl,
 ) -> miette::Result<peitho_core::ScrollOg> {
@@ -1626,7 +1630,9 @@ fn rebuild_once_for_watch(
     stderr: &mut dyn Write,
 ) -> miette::Result<()> {
     match build_artifacts(&options.input) {
-        Ok(artifacts) => match emit_distribution(&options.out, &artifacts) {
+        Ok(artifacts) => match OutputRoot::new(&options.out, &artifacts)
+            .and_then(|out| emit_distribution(&out, &artifacts))
+        {
             Ok(()) => {
                 writeln!(
                     stdout,
@@ -2090,7 +2096,23 @@ where
         &layout_assets,
     ))?;
 
+    let mut input_paths = loaded.included_files();
+    input_paths.push(loaded.deck_path.clone());
+    input_paths.extend(
+        [
+            assets.layouts.path(),
+            assets.css.path(),
+            assets.syntaxes.path(),
+            assets.fonts.path(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(Path::to_path_buf),
+    );
+    input_paths.extend(image_assets.iter().map(|asset| asset.source_abs.clone()));
+
     Ok(BuildArtifacts {
+        input_paths,
         combined_source: loaded.source,
         slide_count,
         rendered,
@@ -2660,7 +2682,7 @@ fn embeds_cache_dir(input: &Path) -> PathBuf {
     asset_resolution::deck_parent(input).join(peitho_core::EMBEDS_CACHE_DIR)
 }
 
-fn emit_distribution(out: &Path, artifacts: &BuildArtifacts) -> miette::Result<()> {
+fn emit_distribution(out: &OutputRoot, artifacts: &BuildArtifacts) -> miette::Result<()> {
     write_shared_assets(out, artifacts)?;
     write_slide_fragments(out, &artifacts.rendered)?;
     fs::write(out.join("manifest.json"), &artifacts.manifest_json).into_diagnostic()?;
@@ -2676,15 +2698,15 @@ fn emit_distribution(out: &Path, artifacts: &BuildArtifacts) -> miette::Result<(
     Ok(())
 }
 
-fn emit_pdf_workspace(workspace: &Path, artifacts: &BuildArtifacts) -> miette::Result<()> {
+fn emit_pdf_workspace(workspace: &OutputRoot, artifacts: &BuildArtifacts) -> miette::Result<()> {
     write_shared_assets(workspace, artifacts)?;
     let pdf_html = peitho_core::render_pdf_document(&artifacts.rendered);
     fs::write(workspace.join("pdf.html"), pdf_html).into_diagnostic()?;
     Ok(())
 }
 
-fn write_shared_assets(dir: &Path, artifacts: &BuildArtifacts) -> miette::Result<()> {
-    fs::create_dir_all(dir).into_diagnostic()?;
+fn write_shared_assets(dir: &OutputRoot, artifacts: &BuildArtifacts) -> miette::Result<()> {
+    fs::create_dir_all(dir.path()).into_diagnostic()?;
     fs::write(dir.join("peitho.css"), artifacts.rendered.css()).into_diagnostic()?;
     write_image_assets(dir, &artifacts.image_assets)?;
     write_fonts_assets(dir, artifacts.fonts_source.as_deref())?;
@@ -2692,11 +2714,9 @@ fn write_shared_assets(dir: &Path, artifacts: &BuildArtifacts) -> miette::Result
     write_katex_fonts_assets(dir, artifacts.rendered.math_assets())
 }
 
-fn write_fonts_assets(out: &Path, fonts_source: Option<&Path>) -> miette::Result<()> {
+fn write_fonts_assets(out: &OutputRoot, fonts_source: Option<&Path>) -> miette::Result<()> {
     let fonts_dir = out.join("fonts");
-    if fonts_dir.exists() {
-        fs::remove_dir_all(&fonts_dir).into_diagnostic()?;
-    }
+    out.clear_dir("fonts")?;
     let Some(fonts_source) = fonts_source else {
         return Ok(());
     };
@@ -2766,13 +2786,11 @@ fn copy_dir_contents(source: &Path, destination: &Path) -> miette::Result<()> {
 }
 
 fn write_katex_fonts_assets(
-    out: &Path,
+    out: &OutputRoot,
     math_assets: Option<peitho_core::MathAssets>,
 ) -> miette::Result<()> {
     let fonts_dir = out.join("katex-fonts");
-    if fonts_dir.exists() {
-        fs::remove_dir_all(&fonts_dir).into_diagnostic()?;
-    }
+    out.clear_dir("katex-fonts")?;
     let Some(math_assets) = math_assets else {
         return Ok(());
     };
@@ -2784,11 +2802,9 @@ fn write_katex_fonts_assets(
     Ok(())
 }
 
-fn write_theme_fonts_assets(out: &Path) -> miette::Result<()> {
+fn write_theme_fonts_assets(out: &OutputRoot) -> miette::Result<()> {
     let fonts_dir = out.join("theme-fonts");
-    if fonts_dir.exists() {
-        fs::remove_dir_all(&fonts_dir).into_diagnostic()?;
-    }
+    out.clear_dir("theme-fonts")?;
 
     fs::create_dir_all(&fonts_dir).into_diagnostic()?;
     for font in peitho_core::theme_fonts() {
@@ -4873,8 +4889,9 @@ fn present(options: PresentOptions) -> miette::Result<()> {
     if options.rehearsal {
         validate_rehearsal_sections(&artifacts)?;
     }
+    let output = OutputRoot::new(&cache, &artifacts)?;
     if options.no_serve {
-        emit_present_cache(&cache, &artifacts, options.shell.as_deref(), false, false)?;
+        emit_present_cache(&output, &artifacts, options.shell.as_deref(), false, false)?;
         println!("generated present cache at {}", cache.display());
         return Ok(());
     }
@@ -4917,7 +4934,7 @@ fn present(options: PresentOptions) -> miette::Result<()> {
         .as_ref()
         .is_some_and(|plan| plan.opens_presenter);
     emit_present_cache(
-        &cache,
+        &output,
         &artifacts,
         options.shell.as_deref(),
         presenter_open,
@@ -5480,7 +5497,8 @@ fn emit_initial_preview_root(
 ) -> miette::Result<PathBuf> {
     match build_preview_artifacts(input) {
         Ok(artifacts) => {
-            let root = emit_preview_cache_generation(cache, 0, &artifacts)?;
+            let output = OutputRoot::new(cache, &artifacts)?;
+            let root = emit_preview_cache_generation(&output, 0, &artifacts)?;
             prune_preview_cache_generations(cache, 0)?;
             generation_sources.record(0, artifacts.combined_source);
             Ok(root)
@@ -5506,7 +5524,8 @@ fn rebuild_preview_once_for_watch(
     match build_preview_artifacts(input).and_then(|artifacts| {
         let generation = server.generation() + 1;
         let slide_count = artifacts.slide_count;
-        let root = emit_preview_cache_generation(cache, generation, &artifacts)?;
+        let output = OutputRoot::new(cache, &artifacts)?;
+        let root = emit_preview_cache_generation(&output, generation, &artifacts)?;
         generation_sources.record(generation, artifacts.combined_source);
         server.swap_root(root);
         server.broadcast_reload();
@@ -5578,7 +5597,7 @@ where
 }
 
 fn emit_present_cache(
-    cache: &Path,
+    cache: &OutputRoot,
     artifacts: &BuildArtifacts,
     shell: Option<&Path>,
     presenter_open: bool,
@@ -5632,7 +5651,7 @@ fn emit_present_cache(
     Ok(())
 }
 
-fn write_notes_json(dir: &Path, artifacts: &BuildArtifacts) -> miette::Result<()> {
+fn write_notes_json(dir: &OutputRoot, artifacts: &BuildArtifacts) -> miette::Result<()> {
     fs::write(
         dir.join("notes.json"),
         core(peitho_core::notes_json(&peitho_core::Notes::from_slides(
@@ -5642,7 +5661,7 @@ fn write_notes_json(dir: &Path, artifacts: &BuildArtifacts) -> miette::Result<()
     .into_diagnostic()
 }
 
-fn write_font_scope_css(dir: &Path, artifacts: &BuildArtifacts) -> miette::Result<()> {
+fn write_font_scope_css(dir: &OutputRoot, artifacts: &BuildArtifacts) -> miette::Result<()> {
     fs::write(
         dir.join("fontscope.css"),
         artifacts.rendered.font_scope_css(),
@@ -5651,19 +5670,21 @@ fn write_font_scope_css(dir: &Path, artifacts: &BuildArtifacts) -> miette::Resul
 }
 
 fn emit_preview_cache_generation(
-    cache: &Path,
+    cache: &OutputRoot,
     generation: u64,
     artifacts: &BuildArtifacts,
 ) -> miette::Result<PathBuf> {
-    fs::create_dir_all(cache).into_diagnostic()?;
-    let generation_dir = preview_generation_dir(cache, generation);
+    fs::create_dir_all(cache.path()).into_diagnostic()?;
+    let generation_root = cache.child(preview_generation_dir(Path::new(""), generation));
+    let generation_dir = generation_root.path().to_path_buf();
+    // Whole generation directories are peitho-private cache roots, not author output roots.
     if generation_dir.exists() {
         fs::remove_dir_all(&generation_dir).into_diagnostic()?;
     }
     fs::create_dir_all(&generation_dir).into_diagnostic()?;
-    write_shared_assets(&generation_dir, artifacts)?;
-    write_font_scope_css(&generation_dir, artifacts)?;
-    write_slide_fragments(&generation_dir, &artifacts.rendered)?;
+    write_shared_assets(&generation_root, artifacts)?;
+    write_font_scope_css(&generation_root, artifacts)?;
+    write_slide_fragments(&generation_root, &artifacts.rendered)?;
     fs::write(
         generation_dir.join("manifest.json"),
         &artifacts.manifest_json,
@@ -5674,7 +5695,7 @@ fn emit_preview_cache_generation(
         &artifacts.slide_sources_json,
     )
     .into_diagnostic()?;
-    write_notes_json(&generation_dir, artifacts)?;
+    write_notes_json(&generation_root, artifacts)?;
     fs::write(
         generation_dir.join("index.html"),
         peitho_core::render_preview_index(
@@ -5746,13 +5767,11 @@ fn ensure_shell_bundle(shell: &Path) -> miette::Result<()> {
 }
 
 fn write_slide_fragments(
-    out: &Path,
+    out: &OutputRoot,
     rendered: &peitho_core::Deck<peitho_core::Rendered>,
 ) -> miette::Result<()> {
     let slides_dir = out.join("slides");
-    if slides_dir.exists() {
-        fs::remove_dir_all(&slides_dir).into_diagnostic()?;
-    }
+    out.clear_dir("slides")?;
     fs::create_dir_all(&slides_dir).into_diagnostic()?;
     for slide in rendered.slides() {
         fs::write(out.join(slide.src()), slide.html()).into_diagnostic()?;
@@ -5761,13 +5780,11 @@ fn write_slide_fragments(
 }
 
 fn write_image_assets(
-    out: &Path,
+    out: &OutputRoot,
     image_assets: &[peitho_core::ResolvedImageAsset],
 ) -> miette::Result<()> {
     let assets_dir = out.join("assets");
-    if assets_dir.exists() {
-        fs::remove_dir_all(&assets_dir).into_diagnostic()?;
-    }
+    out.clear_dir("assets")?;
     fs::create_dir_all(&assets_dir).into_diagnostic()?;
     for asset in image_assets {
         fs::copy(&asset.source_abs, out.join(asset.dist_rel.as_str())).into_diagnostic()?;
@@ -6048,6 +6065,10 @@ mod tests {
     use lol_html::{doc_comments, element, rewrite_str, RewriteStrSettings};
     use peitho_core::code_images::BUILTIN_EMBED_PARAMS;
     use std::cell::{Cell, RefCell};
+
+    fn test_output_root(directory: &Path, artifacts: &BuildArtifacts) -> OutputRoot {
+        OutputRoot::new(directory, artifacts).unwrap()
+    }
 
     const CARINA_SUBLIME_SYNTAX: &str = r#"%YAML 1.2
 ---
@@ -6962,7 +6983,11 @@ contexts:
         let fixture =
             WatchFixture::new("# Code\n\n```rust {2}\nlet first = 1;\nlet second = 2;\n```\n");
         let artifacts = build_artifacts(&fixture.options.input).unwrap();
-        write_shared_assets(&fixture.options.out, &artifacts).unwrap();
+        write_shared_assets(
+            &test_output_root(&fixture.options.out, &artifacts),
+            &artifacts,
+        )
+        .unwrap();
         let css = fs::read_to_string(fixture.options.out.join("peitho.css")).unwrap();
 
         assert!(artifacts.rendered.slides()[0]
@@ -6996,7 +7021,11 @@ contexts:
         let fixture =
             WatchFixture::new("# Code\n\n```rust {1|2}\nlet first = 1;\nlet second = 2;\n```\n");
         let artifacts = build_artifacts(&fixture.options.input).unwrap();
-        write_shared_assets(&fixture.options.out, &artifacts).unwrap();
+        write_shared_assets(
+            &test_output_root(&fixture.options.out, &artifacts),
+            &artifacts,
+        )
+        .unwrap();
         let css = fs::read_to_string(fixture.options.out.join("peitho.css")).unwrap();
 
         assert!(artifacts.rendered.slides()[0]
@@ -9295,7 +9324,7 @@ contexts:
         .unwrap();
 
         let artifacts = build_artifacts(&deck).unwrap();
-        write_shared_assets(&out, &artifacts).unwrap();
+        write_shared_assets(&test_output_root(&out, &artifacts), &artifacts).unwrap();
 
         assert_eq!(
             fs::read(out.join("fonts/deck-font.woff2")).unwrap(),
@@ -9317,7 +9346,7 @@ contexts:
         fs::write(&font, b"single font bytes").unwrap();
 
         let artifacts = build_artifacts(&deck).unwrap();
-        write_shared_assets(&out, &artifacts).unwrap();
+        write_shared_assets(&test_output_root(&out, &artifacts), &artifacts).unwrap();
 
         assert_eq!(
             fs::read(out.join("fonts/deck-font.woff2")).unwrap(),
@@ -9340,7 +9369,7 @@ contexts:
         .unwrap();
         let artifacts = build_artifacts(&deck).unwrap();
 
-        write_shared_assets(&out, &artifacts).unwrap();
+        write_shared_assets(&test_output_root(&out, &artifacts), &artifacts).unwrap();
 
         assert_eq!(
             fs::read(out.join("fonts/deck-font.woff2")).unwrap(),
@@ -9360,7 +9389,7 @@ contexts:
         fs::create_dir_all(out.join("katex-fonts")).unwrap();
         fs::write(out.join("katex-fonts/stale.woff2"), b"stale").unwrap();
 
-        write_shared_assets(&out, &artifacts).unwrap();
+        write_shared_assets(&test_output_root(&out, &artifacts), &artifacts).unwrap();
 
         assert!(!out.join("katex-fonts").exists());
     }
@@ -9371,7 +9400,7 @@ contexts:
         let artifacts = build_artifacts(&fixture.options.input).unwrap();
         let out = fixture._dir.path().join("dist");
 
-        write_shared_assets(&out, &artifacts).unwrap();
+        write_shared_assets(&test_output_root(&out, &artifacts), &artifacts).unwrap();
 
         assert!(fs::read_to_string(out.join("peitho.css"))
             .unwrap()
@@ -9387,7 +9416,10 @@ contexts:
         fs::create_dir_all(&existing_fonts).unwrap();
         fs::write(existing_fonts.join("stale.woff2"), b"stale font").unwrap();
 
-        write_fonts_assets(&out, None).unwrap();
+        let deck = dir.path().join("deck.md");
+        fs::write(&deck, "# Intro\n").unwrap();
+        let artifacts = build_artifacts(&deck).unwrap();
+        write_fonts_assets(&test_output_root(&out, &artifacts), None).unwrap();
 
         assert!(!existing_fonts.join("stale.woff2").exists());
         assert!(!existing_fonts.exists());
@@ -9406,7 +9438,11 @@ contexts:
         fs::write(&target, b"font bytes").unwrap();
         symlink(&target, source.join("linked.woff2")).unwrap();
 
-        let err = write_fonts_assets(&out, Some(&source)).unwrap_err();
+        let deck = dir.path().join("deck.md");
+        fs::write(&deck, "# Intro\n").unwrap();
+        let artifacts = build_artifacts(&deck).unwrap();
+        let err =
+            write_fonts_assets(&test_output_root(&out, &artifacts), Some(&source)).unwrap_err();
         let message = err.to_string();
 
         assert!(
@@ -9433,7 +9469,11 @@ contexts:
         fs::write(&target, b"font bytes").unwrap();
         symlink(&target, &linked).unwrap();
 
-        let err = write_fonts_assets(&out, Some(&linked)).unwrap_err();
+        let deck = dir.path().join("deck.md");
+        fs::write(&deck, "---\nfonts: ./linked.woff2\n---\n# Intro\n").unwrap();
+        let artifacts = build_artifacts(&deck).unwrap();
+        let err =
+            write_fonts_assets(&test_output_root(&out, &artifacts), Some(&linked)).unwrap_err();
         let message = err.to_string();
 
         assert!(
@@ -9466,7 +9506,7 @@ contexts:
         symlink(&real_fonts, &linked).unwrap();
 
         let artifacts = build_artifacts(&deck).unwrap();
-        let err = write_shared_assets(&out, &artifacts).unwrap_err();
+        let err = write_shared_assets(&test_output_root(&out, &artifacts), &artifacts).unwrap_err();
         let message = err.to_string();
 
         assert!(
@@ -11386,7 +11426,7 @@ contexts:
         let artifacts = build_artifacts(&fixture.options.input).unwrap();
         let workspace = fixture._dir.path().join("pdf-workspace");
 
-        emit_pdf_workspace(&workspace, &artifacts).unwrap();
+        emit_pdf_workspace(&test_output_root(&workspace, &artifacts), &artifacts).unwrap();
 
         let html = fs::read_to_string(workspace.join("pdf.html")).unwrap();
         assert!(html.contains("@page { size: 1920px 1080px; margin: 0; }"));
@@ -11404,7 +11444,7 @@ contexts:
         let artifacts = build_artifacts(&fixture.options.input).unwrap();
         let workspace = fixture._dir.path().join("pdf-workspace");
 
-        emit_pdf_workspace(&workspace, &artifacts).unwrap();
+        emit_pdf_workspace(&test_output_root(&workspace, &artifacts), &artifacts).unwrap();
 
         assert!(!workspace.join("sources.json").exists());
     }
@@ -11418,11 +11458,22 @@ contexts:
         let distribution = fixture._dir.path().join("dist");
         let pdf_workspace = fixture._dir.path().join("pdf-workspace");
 
-        emit_present_cache(&present_cache, &artifacts, None, false, false).unwrap();
-        let preview_generation =
-            emit_preview_cache_generation(&preview_cache, 0, &artifacts).unwrap();
-        emit_distribution(&distribution, &artifacts).unwrap();
-        emit_pdf_workspace(&pdf_workspace, &artifacts).unwrap();
+        emit_present_cache(
+            &test_output_root(&present_cache, &artifacts),
+            &artifacts,
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+        let preview_generation = emit_preview_cache_generation(
+            &test_output_root(&preview_cache, &artifacts),
+            0,
+            &artifacts,
+        )
+        .unwrap();
+        emit_distribution(&test_output_root(&distribution, &artifacts), &artifacts).unwrap();
+        emit_pdf_workspace(&test_output_root(&pdf_workspace, &artifacts), &artifacts).unwrap();
 
         assert_eq!(
             fs::read_to_string(present_cache.join("fontscope.css")).unwrap(),
@@ -11444,9 +11495,20 @@ contexts:
         let preview_cache = fixture._dir.path().join("preview-cache");
 
         assert_eq!(artifacts.rendered.font_scope_css(), "");
-        emit_present_cache(&present_cache, &artifacts, None, false, false).unwrap();
-        let preview_generation =
-            emit_preview_cache_generation(&preview_cache, 0, &artifacts).unwrap();
+        emit_present_cache(
+            &test_output_root(&present_cache, &artifacts),
+            &artifacts,
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+        let preview_generation = emit_preview_cache_generation(
+            &test_output_root(&preview_cache, &artifacts),
+            0,
+            &artifacts,
+        )
+        .unwrap();
 
         assert_eq!(
             fs::read_to_string(present_cache.join("fontscope.css")).unwrap(),
@@ -11465,8 +11527,15 @@ contexts:
         let present_cache = fixture._dir.path().join("present-cache");
         let pdf_workspace = fixture._dir.path().join("pdf-workspace");
 
-        emit_present_cache(&present_cache, &artifacts, None, false, false).unwrap();
-        emit_pdf_workspace(&pdf_workspace, &artifacts).unwrap();
+        emit_present_cache(
+            &test_output_root(&present_cache, &artifacts),
+            &artifacts,
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+        emit_pdf_workspace(&test_output_root(&pdf_workspace, &artifacts), &artifacts).unwrap();
 
         let documents = [
             (
@@ -11498,7 +11567,7 @@ contexts:
         let artifacts = build_artifacts(&fixture.options.input).unwrap();
         let workspace = fixture._dir.path().join("pdf-workspace");
 
-        emit_pdf_workspace(&workspace, &artifacts).unwrap();
+        emit_pdf_workspace(&test_output_root(&workspace, &artifacts), &artifacts).unwrap();
 
         assert_eq!(
             fs::read(workspace.join("katex-fonts/KaTeX_Main-Regular.woff2")).unwrap(),
@@ -11515,7 +11584,7 @@ contexts:
         let artifacts = build_artifacts(&fixture.options.input).unwrap();
         let workspace = fixture._dir.path().join("pdf-workspace");
 
-        emit_pdf_workspace(&workspace, &artifacts).unwrap();
+        emit_pdf_workspace(&test_output_root(&workspace, &artifacts), &artifacts).unwrap();
 
         assert!(workspace.join("pdf.html").is_file());
     }
@@ -12523,7 +12592,14 @@ exec sleep 30
         let artifacts = build_artifacts(&fixture.options.input).unwrap();
 
         fs::create_dir_all(&fixture.options.out).unwrap();
-        emit_present_cache(&fixture.options.out, &artifacts, None, true, true).unwrap();
+        emit_present_cache(
+            &test_output_root(&fixture.options.out, &artifacts),
+            &artifacts,
+            None,
+            true,
+            true,
+        )
+        .unwrap();
 
         let json = fs::read_to_string(fixture.options.out.join("present.json")).unwrap();
         assert!(json.contains(r#""presenterOpen": true"#));
@@ -12539,7 +12615,7 @@ exec sleep 30
         for presenter_open in [false, true] {
             fs::create_dir_all(&fixture.options.out).unwrap();
             emit_present_cache(
-                &fixture.options.out,
+                &test_output_root(&fixture.options.out, &artifacts),
                 &artifacts,
                 None,
                 presenter_open,
@@ -12557,7 +12633,14 @@ exec sleep 30
         let artifacts = build_artifacts(&fixture.options.input).unwrap();
 
         fs::create_dir_all(&fixture.options.out).unwrap();
-        emit_present_cache(&fixture.options.out, &artifacts, None, false, false).unwrap();
+        emit_present_cache(
+            &test_output_root(&fixture.options.out, &artifacts),
+            &artifacts,
+            None,
+            false,
+            false,
+        )
+        .unwrap();
 
         assert!(!fixture.options.out.join("rehearsal.json").exists());
     }
@@ -12567,7 +12650,14 @@ exec sleep 30
         let fixture = WatchFixture::new("# Intro\n");
         let artifacts = build_artifacts(&fixture.options.input).unwrap();
 
-        emit_present_cache(&fixture.options.out, &artifacts, None, false, false).unwrap();
+        emit_present_cache(
+            &test_output_root(&fixture.options.out, &artifacts),
+            &artifacts,
+            None,
+            false,
+            false,
+        )
+        .unwrap();
 
         assert!(!fixture.options.out.join("sources.json").exists());
     }
@@ -12578,7 +12668,7 @@ exec sleep 30
         let artifacts = build_artifacts(&fixture.options.input).unwrap();
         let out = fixture.options.out.clone();
 
-        emit_distribution(&out, &artifacts).unwrap();
+        emit_distribution(&test_output_root(&out, &artifacts), &artifacts).unwrap();
 
         assert!(!out.join(".peitho").exists());
         assert!(!out.join("present.json").exists());
@@ -13502,7 +13592,14 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
 
         let artifacts = build_artifacts(&deck).unwrap();
         fs::create_dir_all(&cache).unwrap();
-        emit_present_cache(&cache, &artifacts, None, false, false).unwrap();
+        emit_present_cache(
+            &test_output_root(&cache, &artifacts),
+            &artifacts,
+            None,
+            false,
+            false,
+        )
+        .unwrap();
 
         let mut assets = fs::read_dir(cache.join("assets"))
             .unwrap()
@@ -13529,7 +13626,14 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
 
         let artifacts = build_artifacts(&deck).unwrap();
         fs::create_dir_all(&cache).unwrap();
-        emit_present_cache(&cache, &artifacts, None, false, false).unwrap();
+        emit_present_cache(
+            &test_output_root(&cache, &artifacts),
+            &artifacts,
+            None,
+            false,
+            false,
+        )
+        .unwrap();
 
         assert_eq!(
             fs::read(cache.join("fonts/deck-font.woff2")).unwrap(),
@@ -13544,7 +13648,14 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
         let cache = fixture._dir.path().join("present-cache");
 
         fs::create_dir_all(&cache).unwrap();
-        emit_present_cache(&cache, &artifacts, None, false, false).unwrap();
+        emit_present_cache(
+            &test_output_root(&cache, &artifacts),
+            &artifacts,
+            None,
+            false,
+            false,
+        )
+        .unwrap();
 
         assert_eq!(
             fs::read(cache.join("katex-fonts/KaTeX_Main-Regular.woff2")).unwrap(),
@@ -13563,7 +13674,9 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
         let artifacts = build_artifacts(&fixture.options.input).unwrap();
         let cache = fixture._dir.path().join(".peitho/preview-cache");
 
-        let generation_dir = emit_preview_cache_generation(&cache, 0, &artifacts).unwrap();
+        let generation_dir =
+            emit_preview_cache_generation(&test_output_root(&cache, &artifacts), 0, &artifacts)
+                .unwrap();
 
         assert_eq!(generation_dir, cache.join("build-0"));
         assert!(generation_dir.join("index.html").is_file());
@@ -13603,8 +13716,12 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
             .path()
             .join(".peitho/preview-cache");
 
-        let unavailable_generation =
-            emit_preview_cache_generation(&unavailable_cache, 0, &unavailable_artifacts).unwrap();
+        let unavailable_generation = emit_preview_cache_generation(
+            &test_output_root(&unavailable_cache, &unavailable_artifacts),
+            0,
+            &unavailable_artifacts,
+        )
+        .unwrap();
 
         let unavailable: serde_json::Value = serde_json::from_str(
             &fs::read_to_string(unavailable_generation.join("sources.json")).unwrap(),
@@ -13632,7 +13749,9 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
         let artifacts = build_artifacts(&fixture.options.input).unwrap();
         let cache = fixture._dir.path().join(".peitho/preview-cache");
 
-        let generation_dir = emit_preview_cache_generation(&cache, 0, &artifacts).unwrap();
+        let generation_dir =
+            emit_preview_cache_generation(&test_output_root(&cache, &artifacts), 0, &artifacts)
+                .unwrap();
         let notes = fs::read_to_string(generation_dir.join("notes.json")).unwrap();
 
         assert!(!notes.contains("-->"), "{notes}");
@@ -13759,7 +13878,9 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
         let artifacts = build_artifacts(&fixture.options.input).unwrap();
         let cache = fixture._dir.path().join(".peitho/preview-cache");
 
-        let generation_dir = emit_preview_cache_generation(&cache, 0, &artifacts).unwrap();
+        let generation_dir =
+            emit_preview_cache_generation(&test_output_root(&cache, &artifacts), 0, &artifacts)
+                .unwrap();
 
         assert_eq!(
             fs::read(generation_dir.join("katex-fonts/KaTeX_Main-Regular.woff2")).unwrap(),
@@ -13776,9 +13897,12 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
         let artifacts = build_artifacts(&fixture.options.input).unwrap();
         let cache = fixture._dir.path().join(".peitho/preview-cache");
 
-        emit_preview_cache_generation(&cache, 0, &artifacts).unwrap();
-        emit_preview_cache_generation(&cache, 1, &artifacts).unwrap();
-        emit_preview_cache_generation(&cache, 2, &artifacts).unwrap();
+        emit_preview_cache_generation(&test_output_root(&cache, &artifacts), 0, &artifacts)
+            .unwrap();
+        emit_preview_cache_generation(&test_output_root(&cache, &artifacts), 1, &artifacts)
+            .unwrap();
+        emit_preview_cache_generation(&test_output_root(&cache, &artifacts), 2, &artifacts)
+            .unwrap();
         prune_preview_cache_generations(&cache, 2).unwrap();
 
         assert!(!cache.join("build-0").exists());
@@ -14632,6 +14756,11 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
             ])
             .unwrap_err();
             assert!(err.to_string().contains("absolute http(s) URL"), "{err}");
+            assert!(
+                err.to_string()
+                    .contains("e.g. https://example.com/slides/talk/"),
+                "{err}"
+            );
         }
     }
 
@@ -14931,7 +15060,11 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
     fn stable_public_outputs(markdown: &str) -> StablePublicOutputs {
         let fixture = WatchFixture::new(markdown);
         let artifacts = build_artifacts(&fixture.options.input).unwrap();
-        emit_distribution(&fixture.options.out, &artifacts).unwrap();
+        emit_distribution(
+            &test_output_root(&fixture.options.out, &artifacts),
+            &artifacts,
+        )
+        .unwrap();
 
         let manifest = fs::read(fixture.options.out.join("manifest.json")).unwrap();
         let slides = fs::read_dir(fixture.options.out.join("slides"))

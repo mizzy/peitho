@@ -364,6 +364,35 @@ ${text}
     }
   }
 
+  // src/clickNavigationGuard.ts
+  var DEFAULT_MOVE_THRESHOLD_PX = 5;
+  function createClickNavigationGuard(options) {
+    const win = options.window ?? window;
+    const moveThresholdPx = options.moveThresholdPx ?? DEFAULT_MOVE_THRESHOLD_PX;
+    let clickStart = null;
+    const onMouseDown = (event) => {
+      clickStart = { x: event.clientX, y: event.clientY };
+    };
+    options.target.addEventListener("mousedown", onMouseDown);
+    return {
+      shouldIgnoreClick(event) {
+        const start = clickStart;
+        clickStart = null;
+        if (pointerBelongsToTarget(event)) return true;
+        if (hasNonCollapsedSelection(win)) return true;
+        if (start === null) return false;
+        return Math.hypot(event.clientX - start.x, event.clientY - start.y) > moveThresholdPx;
+      },
+      destroy() {
+        options.target.removeEventListener("mousedown", onMouseDown);
+      }
+    };
+  }
+  function hasNonCollapsedSelection(win) {
+    const selection = win.getSelection();
+    return selection !== null && !selection.isCollapsed;
+  }
+
   // src/keyboard.ts
   var navigationKeyMap = /* @__PURE__ */ new Map([
     ["ArrowRight", "next"],
@@ -382,21 +411,37 @@ ${text}
   }
 
   // src/scrollPage.ts
-  function mountSlide(entry, container, layout, doc, win) {
+  function readSlides(input) {
+    return "slides" in input ? input.slides : JSON.parse(input.slideData.textContent ?? "");
+  }
+  function mountSlide(entry, container, doc, win) {
     shadowMountedBacklog(win);
     container.innerHTML = entry.html;
     const sections = Array.from(container.querySelectorAll(".peitho-slide"));
     executeInlineScripts(container, doc);
-    layout();
+    return { entry, sections };
+  }
+  function announceSlide({ entry, sections }, win) {
     for (const section of sections) {
       if (!section.isConnected) continue;
       announceShadowMounted(section, { root: section, key: entry.key, index: entry.index }, win);
     }
   }
   function installScrollPage(options) {
-    const { root, slides, canvasWidth, canvasHeight, document: doc, window: win } = options;
+    try {
+      return mountScrollPage(options, readSlides(options));
+    } catch (error) {
+      options.root.textContent = error instanceof Error ? error.message : String(error);
+      options.root.classList.add("peitho-scroll-error");
+      return { destroy: () => {
+      } };
+    }
+  }
+  function mountScrollPage(options, slides) {
+    const { root, canvasWidth, canvasHeight, document: doc, window: win } = options;
     shadowMountedBacklog(win);
     const wraps = [];
+    const mounted = [];
     const fit = () => {
       const width = doc.documentElement.clientWidth;
       const height = win.innerHeight;
@@ -421,8 +466,11 @@ ${text}
       wrap.append(stage);
       root.append(wrap);
       wraps.push(wrap);
-      mountSlide(entry, fitted, fit, doc, win);
+      mounted.push(mountSlide(entry, fitted, doc, win));
     }
+    fit();
+    for (const slide of mounted) announceSlide(slide, win);
+    const clickGuard = createClickNavigationGuard({ target: root, window: win });
     let pendingTarget = null;
     let scrollIdleTimer;
     const currentFromGeometry = () => {
@@ -464,10 +512,9 @@ ${text}
     const onClick = (event) => {
       if (event.button !== 0 || event.defaultPrevented) return;
       if (hasChordModifier(event) || event.shiftKey) return;
-      if (pointerBelongsToTarget(event)) return;
-      if (win.getSelection()?.toString()) return;
       const path = event.composedPath();
       if (!wraps.some((wrap) => path.includes(wrap))) return;
+      if (clickGuard.shouldIgnoreClick(event)) return;
       navigate("next");
     };
     const onScroll = () => {
@@ -482,6 +529,7 @@ ${text}
     doc.addEventListener("scroll", onScroll, { passive: true });
     win.addEventListener("resize", fit);
     return { destroy: () => {
+      clickGuard.destroy();
       doc.removeEventListener("keydown", onKeyDown);
       doc.removeEventListener("click", onClick);
       doc.removeEventListener("scroll", onScroll);
@@ -525,7 +573,7 @@ ${text}
     })));
   }
   async function initializeSlideCapture(options) {
-    const { root, slides, canvasWidth, width, document: doc, window: win } = options;
+    const { root, canvasWidth, width, document: doc, window: win } = options;
     const cleanups = [];
     let failInitialization;
     const failure = new Promise((_, reject) => {
@@ -547,13 +595,14 @@ ${text}
     try {
       await Promise.race([
         Promise.resolve().then(async () => {
+          const slides = readSlides(options);
           if (slides.length !== 1) throw new Error("Slide capture requires exactly one slide record");
-          mountSlide(slides[0], root, () => {
-            for (const section of root.querySelectorAll(".peitho-slide")) {
-              section.style.transform = `scale(${width / canvasWidth})`;
-              section.style.transformOrigin = "top left";
-            }
-          }, doc, win);
+          const mounted = mountSlide(slides[0], root, doc, win);
+          for (const section of mounted.sections) {
+            section.style.transform = `scale(${width / canvasWidth})`;
+            section.style.transformOrigin = "top left";
+          }
+          announceSlide(mounted, win);
           if (doc.readyState !== "complete") {
             await new Promise((resolve) => {
               const loaded = () => {
@@ -571,7 +620,9 @@ ${text}
         failure
       ]);
     } catch (error) {
-      doc.documentElement.setAttribute("data-peitho-og-error", error instanceof Error ? error.message : String(error));
+      const message = error instanceof Error ? error.message : String(error);
+      root.textContent = message;
+      doc.documentElement.setAttribute("data-peitho-og-error", message);
     } finally {
       win.removeEventListener("error", onError, true);
       win.removeEventListener("unhandledrejection", onRejection);

@@ -33,8 +33,8 @@ Run each new regression red before implementing its task, then its focused Rust/
 
 - **Red:** `render.rs::tests::scroll_and_capture_embed_script_safe_slide_records` (in `crates/peitho-core/src/render.rs`) parses both documents: no parser-inserted slide sections/scripts; JSON round-trips ordered `{key,index,html}`, including hostile `</script>`/`<` content; capture has only the selected slide and preserves its original index. New `packages/peitho-present/test/scrollPage.test.ts` checks rehydration, backlog-before-script ordering, fitted-layout-before-announcement, and one announcement per connected section.
 - **Files:** the renderer/test files above; new `packages/peitho-present/src/scrollPage.ts`; `packages/peitho-present/src/viewer.ts`.
-- **Shape:** serialize records into an `application/json` data island with every `<` replaced by literal `\u003c`, following `shadow_mounted_announce_script_from_entries`. Render empty mount containers, CSS, and one `embedded_distribution_viewer_script` bootstrap that reads the island and calls the module; no duplicated head backlog bootstrap.
-- Implement a shared `mountSlide(entry, container, …)` for scroll and capture: initialize/validate the shared backlog, assign `innerHTML`, snapshot its `.peitho-slide` sections, call `scripts.ts`'s `executeInlineScripts`, apply the surface's final layout, then `announceShadowMounted(section, {root: section, key, index}, window)` for connected sections. Match distribution `showPosition` ordering/semantics; reuse script scope/namespace/attribute/external-script handling unchanged.
+- **Shape:** serialize records into an `application/json` data island with every `<` replaced by literal `\u003c`, following `shadow_mounted_announce_script_from_entries`. Render empty mount containers, CSS, and one `embedded_distribution_viewer_script` bootstrap that passes the island to the module; JSON parsing and mounting share a catch path that replaces the root with escaped error text and a readable error style; no duplicated head backlog bootstrap.
+- Implement shared mounting and announcement pieces for scroll and capture: `mountSlide` validates the backlog, assigns `innerHTML`, snapshots its sections, rehydrates through `scripts.ts`, and returns the mounted record/sections. Mount every scroll slide first, fit the complete surface once, then announce connected sections in record order through the separate shared `announceSlide` step. Capture uses the same pieces around its one selected slide. Match distribution `showPosition` ordering/semantics; reuse script scope/namespace/attribute/external-script handling unchanged.
 - Mount each slide once at load. Resize/navigation never remount or reannounce. Remove scroll's parsed-slide announcement path; capture uses the same mount function. Keep key/index authority in Rust records. Test script wrapping/data-island preservation structurally in vitest; actual script execution belongs to the browser checks below.
 
 ### 4. Move fitting and guarded navigation into TypeScript
@@ -43,7 +43,7 @@ Run each new regression red before implementing its task, then its focused Rust/
 - **Files:** `packages/peitho-present/src/scrollPage.ts`, its test, `crates/peitho-core/src/render.rs`, `site/content/guide/cli.md`.
 - **Shape:** expose a scroll-page installer with `destroy()`. Its transition function owns `go(index)` and uses `pendingTarget ?? currentFromGeometry()` as the navigation origin. Set pending before smooth scrolling, unless the target is already within the 8px alignment tolerance; aligned targets clear any previous pending state and do not scroll. A single debounced document `scroll` listener clears pending after 150ms of inactivity, including after a user's own scroll. Intermediate events reset the deadline without clearing pending immediately. Reconcile from geometry after that idle interval, including previous-to-current-top behavior mid-slide. Dispose the timer with the listeners. Do not depend on `scrollend` or add wheel/touch interruption detection.
 - Key handling checks chord modifiers, shared target ownership, IME (`isComposing` and keyCode 229), and `defaultPrevented`, then resolves the exported map and prevents browser scrolling only for handled keys. No local selector/map copy; text entry keeps unshifted PageUp/PageDown navigation, while ranges/radios/buttons retain their shared keys.
-- Click handling uses `pointerBelongsToTarget`/composed origin plus existing primary-button, modifier, selection, and wrapper guards. Links/controls keep their own actions without advancing the handout. Test nested/shadow targets, prevented events, selected text, and disposal.
+- Click handling reuses `createClickNavigationGuard` for movement-threshold, noncollapsed-selection, and shared pointer ownership checks. Keep primary-button, modifier, and wrapper checks local and destroy the shared guard with the page. Links/controls keep their own actions without advancing the handout. Test nested/shadow targets, prevented events, selected text, and disposal.
 - Move viewport fitting/resize listeners out of Rust's inline JS: preserve wrapper viewport height, aspect-preserving minimum scale, stage dimensions, and transform origin. Guide: document the canonical keys, Home/End, removed aliases, and interactive ownership.
 
 ### 5. Give the capture page an explicit readiness/error contract
@@ -51,7 +51,7 @@ Run each new regression red before implementing its task, then its focused Rust/
 - **Red:** `packages/peitho-present/test/scrollPage.test.ts::capture_waits_for_fonts_and_images`: deferred fonts plus cached/pending images keep readiness absent until settled; cover image load/error, font/mount rejection, script initialization errors, and terminal error signaling.
 - **Files:** `packages/peitho-present/src/scrollPage.ts`, its test, `packages/peitho-present/src/viewer.ts`, `crates/peitho-core/src/render.rs`.
 - **Shape:** capture entry observes initialization errors before mounting its selected slide using Task 3, waits for page load so external layout scripts finish, forces layout to start font loads, then awaits `document.fonts.ready` and mounted images that request a resource using `complete` plus load/error listeners with race-safe cleanup. Never call `image.decode()`. Capture failure records a useful message in `data-peitho-og-error`; a terminal `data-peitho-og-ready` marker is set on success and catch paths so Rust can report failure without waiting for timeout.
-- Define image-error settlement explicitly in tests: it must release the wait; a failed requested image reports the asset failure through the error attribute. Skip images with no `src` attribute and empty `currentSrc`; a nonempty `currentSrc` still requires settlement even without `src`. Keep readiness logic in the module, including the catch path, rather than adding another Rust-authored runtime.
+- Define image-error settlement explicitly in tests: it must release the wait; a failed requested image reports the asset failure through the error attribute. Skip images with no `src` attribute and empty `currentSrc`; a nonempty `currentSrc` still requires settlement even without `src`. Keep readiness logic in the module, including the catch path, rather than adding another Rust-authored runtime. Pass the data island into capture too; parsing errors become terminal readiness errors. Its dimension options contain only the used `canvasWidth` and `width`; physical height remains in Rust CSS/CDP metrics.
 
 ### 6. Order OG screenshots through CDP
 
@@ -66,7 +66,7 @@ Run each new regression red before implementing its task, then its focused Rust/
 
 - **Red:** `crates/peitho/src/main.rs::tests::export_html_without_og_removes_stale_png_only` pre-seeds `og.png` plus an unrelated sentinel, exports without OG, and expects only the PNG removed. Extend the existing `export_html_writes_every_slide_into_one_scrollable_page` with present-only/notes fixtures and structural JSON/HTML assertions.
 - **Files:** `crates/peitho/src/main.rs`, `crates/peitho/tests/export_html.rs`.
-- **Shape:** in the no-OG branch remove `out/og.png`; ignore only NotFound and surface other I/O errors. No output-directory wipe or new cleanup policy; `write_image_assets` already clears `assets/`. Preserve explicit `-o .`, default output placement, and byte-identical copied GIF assets.
+- **Shape:** in the no-OG branch remove `out/og.png`; ignore only NotFound and surface other I/O errors. No output-directory wipe. Preserve explicit `-o .` when inputs and generated paths are disjoint. An `OutputRoot` owns the output directory and canonical build inputs. Every generated-directory cleanup and stale-OG removal goes through its `clear_dir`/`remove_file` methods, whose private guard refuses overlap with a path/input diagnostic and help to choose another output directory. Output writers accept this type and never receive a separate input-path list. `BuildArtifacts` retains the deck/includes, configured asset sources, and every resolved image/layout asset source. Apply the same seam to build, export, present/preview assets, and generated theme/KaTeX font and slide directories. Preserve default output placement and byte-identical copied GIF assets.
 - Replace export-HTML JS substring assertions in `main.rs` with `lol_html`/`serde_json` checks of title/meta, mount containers, ordered embedded slide records, CSS/assets, public slide count, and absent notes/edit annotations. Runtime key/script behavior is covered by vitest and real Chrome. Retain invalid 0/out-of-range OG-slide errors before Chrome.
 
 ## Documentation and completion gates
@@ -93,14 +93,18 @@ Run each new regression red before implementing its task, then its focused Rust/
 | `crates/peitho-core/src/render.rs` | `scroll_metadata_round_trips_escaped_values`; `scroll_and_capture_embed_script_safe_slide_records` |
 | `crates/peitho/src/main.rs` | `export_html_base_url_is_typed_and_normalized`; `export_html_base_url_rejects_credentials_before_build`; `og_cdp_early_exit_and_timeout_report_stderr_and_reap_chrome`; `export_html_without_og_removes_stale_png_only`; `export_html_without_og_surfaces_png_cleanup_errors` |
 | `crates/peitho/src/cdp.rs` | `og_readiness_retries_null_and_transient_contexts_and_names_attribute_on_timeout` |
-| `crates/peitho/tests/export_html.rs` | `export_html_explicit_current_directory_preserves_source_and_gif_bytes`; `export_html_og_waits_for_delayed_assets_and_layout_mount_at_exact_resolution` (ignored); `export_html_og_initialization_failure_never_writes_a_fresh_png` (ignored) |
+| `crates/peitho/tests/export_html.rs` | `export_html_current_directory_with_disjoint_inputs_preserves_source_and_gif_bytes`; `export_html_og_waits_for_delayed_assets_and_layout_mount_at_exact_resolution` (ignored); `export_html_og_initialization_failure_never_writes_a_fresh_png` (ignored) |
 | `packages/peitho-present/test/keyboard.test.ts` | `exports_canonical_navigation_key_map` |
 
-`packages/peitho-present/test/scrollPage.test.ts` adds 50 cases under these names (parameterized names retain their placeholders):
+`packages/peitho-present/test/scrollPage.test.ts` adds 54 cases under these names (parameterized names retain their placeholders):
 
 - `mounts_scoped_scripts_after_backlog_and_announces_after_layout`
 - `announces_only_sections_connected_after_layout`
-- `mounts_each_slide_once_and_rejects_an_invalid_backlog`
+- `mounts_each_slide_once_and_reports_an_invalid_backlog`
+- `renders_json_load_failures_as_visible_text`
+- `mounts_all_slides_then_fits_once_before_ordered_announcements`
+- `drag_gestures_do_not_advance_the_scroll_page`
+- `noncollapsed_selections_with_empty_text_do_not_advance`
 - `rapid_next_uses_pending_target`
 - `reverses_pending_navigation_and_respects_boundaries`
 - `scroll_idle_reconciles_geometry_and_previous_returns_to_current_top`
@@ -152,6 +156,37 @@ The managed Cargo wrapper also cannot open its protected target lock in this san
 
 ## Changed files
 
-- Rust: `crates/peitho-core/src/render.rs`, `crates/peitho/src/main.rs`, `crates/peitho/src/cdp.rs`, `crates/peitho/tests/export_html.rs`, `Cargo.toml`, `crates/peitho/Cargo.toml`, `Cargo.lock`.
+- Rust: `crates/peitho-core/src/render.rs`, `crates/peitho/src/main.rs`, `crates/peitho/src/output_root.rs`, `crates/peitho/src/lint.rs`, `crates/peitho/src/cdp.rs`, `crates/peitho/tests/export_html.rs`, `Cargo.toml`, `crates/peitho/Cargo.toml`, `Cargo.lock`.
 - TypeScript/runtime: `packages/peitho-present/src/scrollPage.ts`, `packages/peitho-present/src/keyboard.ts`, `packages/peitho-present/src/viewer.ts`, `packages/peitho-present/test/scrollPage.test.ts`, `packages/peitho-present/test/keyboard.test.ts`, `packages/peitho-present/test/viewer.test.ts`, `packages/peitho-present/dist/viewer.js`.
 - Documentation: `CLAUDE.md`, `site/content/guide/cli.md`, `docs/plans/2026-11-30-scroll-export-followups.md`.
+
+## Review round 1 and maintainer verification
+
+- Data-loss regressions cover fonts, Markdown images, layout media, the deck and included Markdown inside generated paths, canonical aliases through symlinks, and an `og.png` input. Both in-place export and `build --out .` are covered; the disjoint-input in-place GIF export remains successful.
+- Added cleanup tests: `output_cleanup_preserves_deck_adjacent_fonts`, `output_cleanup_preserves_layout_assets_inside_assets_directory`, `output_cleanup_preserves_markdown_images_inside_assets_directory`, `export_html_cleanup_preserves_og_png_used_by_layout`, `output_cleanup_preserves_deck_file_inside_generated_directories`, `output_cleanup_preserves_included_deck_sources`, and `output_cleanup_checks_canonical_paths_through_symlinks`.
+- The module owns JSON parsing, visible load failures, batched fitting/announcement, and the shared click guard. The viewer bundle still imports no shell runtime. Invalid base URLs again include the example `https://example.com/slides/talk/`.
+- The maintainer reported running on macOS with Chrome: both ignored Chrome tests passed. HTTP-served manual checks passed for PageDown/Space/ArrowLeft/Home/End, rapid repeated presses, manual scrolling followed by ArrowRight, and link clicks without advancing.
+- The maintainer also verified independent per-slide counters in the layout-scripts example and changing animated GIF frames. An OG export of a Hiragino Mincho webfont deck rendered with that webfont at 1920×1080.
+- `file://` loading is exercised by OG capture opening `og-capture.html` through a file URL. The reported handout checks were HTTP-served; this record does not claim a separate manual `file://` handout session.
+
+### Agent validation for review round 1
+
+- Red regressions reproduced temporary-source deletion, invisible bootstrap failures, per-slide fitting/early announcements, drag-click navigation, noncollapsed empty-text selections, and the missing URL example before the fixes.
+- `cargo test -p peitho`: 155 passed; 45 existing server tests failed because this sandbox cannot bind listening sockets.
+- Focused checks passed: 8 non-ignored export/input-protection tests, 51 shared asset/write tests, 2 URL tests, and 3 render-filter tests. The two Chrome tests remained ignored in the agent environment.
+- `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all --check`, binding drift, and whitespace checks passed.
+- `npm run build && npm test && npm run typecheck` passed: 811 tests across 38 files. The rebuilt viewer includes the shared click guard and no shell/presenter/preview runtime modules.
+- The same removal guard also protects generated theme/KaTeX font and slide directories; the extended regression first reproduced deletion of `theme-fonts/deck.md`. No changes were staged or committed.
+
+## OutputRoot refactor
+
+- `crates/peitho/src/output_root.rs` owns the output directory and canonical input set behind private fields. Construction canonicalizes inputs once; derived preview-generation roots share that immutable set. Its removal guard is private, and `clear_dir`/`remove_file` always apply it.
+- Distribution, HTML/PDF export, shared assets, image/font/theme/KaTeX assets, slide fragments, present/preview cache output, and the lint workspace receive an `OutputRoot`. Existing tests construct the same type; writers no longer thread input lists or call an optional guard.
+- Direct production removals left in place: whole `.peitho/present-cache` replacement; whole preview-generation replacement, error-page generation, and stale-generation pruning; and temporary `og-capture.html` cleanup. These are peitho-owned cache/temporary lifecycle operations rather than subpath cleanup in an author-chosen output directory. Preview error pages have no successful `BuildArtifacts` and write no slide assets.
+- This refactor preserves behavior and the existing regression tests; it does not add a new cleanup policy or change the prior browser verification record.
+
+### OutputRoot validation
+
+- Existing focused Rust regressions passed unchanged in behavior: 8 export/input-protection tests (2 Chrome tests ignored), 51 write tests, 13 cache tests, and 13 emitter tests. The groups overlap; their counts are not a combined total.
+- Workspace Clippy with all targets and `-D warnings`, formatting, binding drift, and whitespace checks passed.
+- Production direct-removal calls outside `OutputRoot` were inspected and are limited to the private cache/generation and temporary-capture exceptions listed above. No changes were staged or committed.

@@ -2495,15 +2495,13 @@ pub fn render_slide_capture_document(deck: &Deck<Rendered>, number: usize) -> Op
     let bootstrap = embedded_distribution_viewer_script(&format!(
         r#"    PeithoViewer.initializeSlideCapture({{
       root: document.getElementById("peitho-capture"),
-      slides: JSON.parse(document.getElementById("peitho-slide-data").textContent),
-      canvasWidth: {canvas_width}, canvasHeight: {canvas_height},
-      width: {page_width}, height: {page_height}, document, window
+      slideData: document.getElementById("peitho-slide-data"),
+      canvasWidth: {canvas_width},
+      width: {page_width}, document, window
     }});
 "#,
         canvas_width = aspect_ratio.width(),
-        canvas_height = aspect_ratio.height(),
         page_width = resolution.width(),
-        page_height = resolution.height(),
     ));
     Some(format!(
         r#"<!doctype html>
@@ -2547,7 +2545,7 @@ pub fn render_scroll_document(
     let bootstrap = embedded_distribution_viewer_script(&format!(
         r#"    PeithoViewer.installScrollPage({{
       root: document.getElementById("peitho-scroll"),
-      slides: JSON.parse(document.getElementById("peitho-slide-data").textContent),
+      slideData: document.getElementById("peitho-slide-data"),
       canvasWidth: {canvas_width}, canvasHeight: {canvas_height}, document, window
     }});
 "#,
@@ -2569,6 +2567,7 @@ pub fn render_scroll_document(
     .peitho-scroll-wrap {{ display: flex; align-items: center; justify-content: center; overflow: hidden; cursor: pointer; }}
     .peitho-scroll-stage {{ position: relative; flex: none; overflow: hidden; }}
     .peitho-scroll-fit {{ width: {canvas_width}px; transform-origin: top left; }}
+    .peitho-scroll-error {{ color: #fff; padding: 1rem; white-space: pre-wrap; }}
   </style>
 </head>
 <body>

@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { initializeSlideCapture, installScrollPage, mountSlide } from "../src/scrollPage";
+import { initializeSlideCapture, installScrollPage, mountSlide, announceSlide } from "../src/scrollPage";
 import { keyMap } from "../src/keyboard";
 import { shadowMountedBacklog, type ShadowMountedDetail } from "../src/scripts";
 
@@ -30,10 +30,13 @@ it("mounts_scoped_scripts_after_backlog_and_announces_after_layout", () => {
     expect(shadowMountedBacklog(window)).toEqual([]);
     replace.apply(this, nodes);
   });
-  mountSlide({
+  const mounted = mountSlide({
     key: "author-key", index: 7,
     html: '<section class="peitho-slide" data-slide-key="ignored"><script nonce="secret">const value = 1;</script><script type="application/json">{"value":"<data>"}</script></section>'
-  }, container, () => { container.style.width = "123px"; }, document, window);
+  }, container, document, window);
+  expect(details).toEqual([]);
+  container.style.width = "123px";
+  announceSlide(mounted, window);
   const section = container.querySelector("section")!;
   expect(section.querySelector("script")!.textContent).toBe("(function () {\nconst value = 1;\n})();");
   expect(section.querySelector("script")!.nonce).toBe("secret");
@@ -45,12 +48,14 @@ it("mounts_scoped_scripts_after_backlog_and_announces_after_layout", () => {
 it("announces_only_sections_connected_after_layout", () => {
   const container = document.createElement("div");
   document.body.append(container);
-  mountSlide({ key: "removed", index: 3, html: '<section class="peitho-slide"></section>' },
-    container, () => container.remove(), document, window);
+  const mounted = mountSlide({ key: "removed", index: 3, html: '<section class="peitho-slide"></section>' },
+    container, document, window);
+  container.remove();
+  announceSlide(mounted, window);
   expect(shadowMountedBacklog(window)).toEqual([]);
 });
 
-it("mounts_each_slide_once_and_rejects_an_invalid_backlog", () => {
+it("mounts_each_slide_once_and_reports_an_invalid_backlog", () => {
   const root = document.createElement("main");
   document.body.append(root);
   const slides = [0, 1].map((index) => ({ key: `key-${index}`, index,
@@ -64,8 +69,50 @@ it("mounts_each_slide_once_and_rejects_an_invalid_backlog", () => {
   expect(Array.from(root.querySelectorAll("section"))).toEqual(sections);
   expect(shadowMountedBacklog(window)).toHaveLength(2);
   (window as Window & { __peithoShadowRoots?: unknown }).__peithoShadowRoots = "invalid";
-  expect(() => installScrollPage({ root, slides, canvasWidth: 1600, canvasHeight: 900, document, window }))
-    .toThrow("window.__peithoShadowRoots must be an array");
+  const failed = installScrollPage({ root, slides, canvasWidth: 1600, canvasHeight: 900, document, window });
+  cleanups.push(() => failed.destroy());
+  expect(root.textContent).toBe("window.__peithoShadowRoots must be an array");
+});
+
+it("renders_json_load_failures_as_visible_text", () => {
+  const root = document.createElement("main");
+  const slideData = document.createElement("script");
+  slideData.type = "application/json";
+  slideData.textContent = "invalid JSON";
+  document.body.append(root, slideData);
+  const page = installScrollPage({ root, slideData, canvasWidth: 1600, canvasHeight: 900, document, window });
+  cleanups.push(() => page.destroy());
+  expect(root.textContent).toMatch(/JSON/);
+  expect(root.classList.contains("peitho-scroll-error")).toBe(true);
+  expect(root.childElementCount).toBe(0);
+});
+
+it("mounts_all_slides_then_fits_once_before_ordered_announcements", () => {
+  const root = document.createElement("main");
+  document.body.append(root);
+  const measuredScripts: string[][] = [];
+  vi.spyOn(document.documentElement, "clientWidth", "get").mockImplementation(() => {
+    measuredScripts.push(Array.from(root.querySelectorAll("script"), (script) => script.textContent!));
+    return 1600;
+  });
+  vi.spyOn(window, "innerHeight", "get").mockReturnValue(900);
+  const snapshots: Array<{ key: string; count: number; widths: string[] }> = [];
+  const listener = (event: Event): void => {
+    snapshots.push({ key: (event as CustomEvent<ShadowMountedDetail>).detail.key,
+      count: root.querySelectorAll("section").length,
+      widths: Array.from(root.querySelectorAll<HTMLElement>(".peitho-scroll-stage"), (stage) => stage.style.width) });
+  };
+  document.addEventListener("peitho:shadow-mounted", listener);
+  cleanups.push(() => document.removeEventListener("peitho:shadow-mounted", listener));
+  const slides = [0, 1].map((index) => ({ key: `key-${index}`, index,
+    html: `<section class="peitho-slide"><script>const repeated = ${index};</script></section>` }));
+  const page = installScrollPage({ root, slides, canvasWidth: 1600, canvasHeight: 900, document, window });
+  cleanups.push(() => page.destroy());
+  expect(measuredScripts).toEqual([["(function () {\nconst repeated = 0;\n})();", "(function () {\nconst repeated = 1;\n})();"]]);
+  expect(snapshots).toEqual([
+    { key: "key-0", count: 2, widths: ["1600px", "1600px"] },
+    { key: "key-1", count: 2, widths: ["1600px", "1600px"] }
+  ]);
 });
 
 function scrollPage(content = ""): {
@@ -245,12 +292,29 @@ it("guards_clicks_using_composed_origin_selection_and_wrapper", () => {
   section.addEventListener("click", prevented);
   click(section);
   section.removeEventListener("click", prevented);
-  vi.spyOn(window, "getSelection").mockReturnValue({ toString: () => "selected" } as Selection);
+  vi.spyOn(window, "getSelection").mockReturnValue({ isCollapsed: false, toString: () => "selected" } as Selection);
   click(section);
   expect(scrolls[1]).toHaveBeenCalledTimes(1);
   vi.mocked(window.getSelection).mockReturnValue(null);
   click(shadow.host);
   expect(scrolls[1]).toHaveBeenCalledTimes(2);
+});
+
+it("drag_gestures_do_not_advance_the_scroll_page", () => {
+  const { root, scrolls } = scrollPage();
+  const section = root.querySelector("section")!;
+  section.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, clientX: 10, clientY: 10 }));
+  section.dispatchEvent(new MouseEvent("click", { bubbles: true, clientX: 16, clientY: 10 }));
+  expect(scrolls[1]).not.toHaveBeenCalled();
+  section.dispatchEvent(new MouseEvent("click", { bubbles: true, clientX: 16, clientY: 10 }));
+  expect(scrolls[1]).toHaveBeenCalledTimes(1);
+});
+
+it("noncollapsed_selections_with_empty_text_do_not_advance", () => {
+  const { root, scrolls } = scrollPage();
+  vi.spyOn(window, "getSelection").mockReturnValue({ isCollapsed: false, toString: () => "" } as Selection);
+  root.querySelector("section")!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  expect(scrolls[1]).not.toHaveBeenCalled();
 });
 
 it("fits_wide_and_tall_viewports_without_remounting_and_disposes_listeners", () => {
@@ -304,7 +368,7 @@ function captureOptions(content = ""): Parameters<typeof initializeSlideCapture>
   document.body.append(root);
   return { root, slides: [{ key: "selected", index: 7,
     html: `<section class="peitho-slide" data-slide-key="selected">${content}</section>` }],
-    canvasWidth: 1600, canvasHeight: 900, width: 1280, height: 720, document, window };
+    canvasWidth: 1600, width: 1280, document, window };
 }
 
 it("capture_waits_for_fonts_and_images", async () => {

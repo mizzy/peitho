@@ -1,30 +1,38 @@
 import { announceShadowMounted, executeInlineScripts, shadowMountedBacklog } from "./scripts";
-import { keyBelongsToTarget, pointerBelongsToTarget } from "./interactiveTarget";
+import { keyBelongsToTarget } from "./interactiveTarget";
+import { createClickNavigationGuard } from "./clickNavigationGuard";
 import { hasChordModifier, isComposingKey, keyMap } from "./keyboard";
 
 export type SlideRecord = { key: string; index: number; html: string };
-type PageOptions = {
+type SurfaceOptions = {
   root: HTMLElement;
-  slides: ReadonlyArray<SlideRecord>;
   canvasWidth: number;
-  canvasHeight: number;
   document: Document;
   window: Window;
 };
-type CaptureOptions = PageOptions & { width: number; height: number };
+type SlideInput = { slides: ReadonlyArray<SlideRecord> } | { slideData: HTMLElement };
+type PageOptions = SurfaceOptions & SlideInput & { canvasHeight: number };
+type CaptureOptions = SurfaceOptions & SlideInput & { width: number };
+type MountedSlide = { entry: SlideRecord; sections: HTMLElement[] };
+
+function readSlides(input: SlideInput): ReadonlyArray<SlideRecord> {
+  return "slides" in input ? input.slides : JSON.parse(input.slideData.textContent ?? "");
+}
 
 export function mountSlide(
   entry: SlideRecord,
   container: HTMLElement,
-  layout: () => void,
   doc: Document,
   win: Window
-): void {
+): MountedSlide {
   shadowMountedBacklog(win);
   container.innerHTML = entry.html;
   const sections = Array.from(container.querySelectorAll<HTMLElement>(".peitho-slide"));
   executeInlineScripts(container, doc);
-  layout();
+  return { entry, sections };
+}
+
+export function announceSlide({ entry, sections }: MountedSlide, win: Window): void {
   for (const section of sections) {
     if (!section.isConnected) continue;
     announceShadowMounted(section, { root: section, key: entry.key, index: entry.index }, win);
@@ -32,9 +40,20 @@ export function mountSlide(
 }
 
 export function installScrollPage(options: PageOptions): { destroy(): void } {
-  const { root, slides, canvasWidth, canvasHeight, document: doc, window: win } = options;
+  try {
+    return mountScrollPage(options, readSlides(options));
+  } catch (error) {
+    options.root.textContent = error instanceof Error ? error.message : String(error);
+    options.root.classList.add("peitho-scroll-error");
+    return { destroy: () => {} };
+  }
+}
+
+function mountScrollPage(options: PageOptions, slides: ReadonlyArray<SlideRecord>): { destroy(): void } {
+  const { root, canvasWidth, canvasHeight, document: doc, window: win } = options;
   shadowMountedBacklog(win);
   const wraps: HTMLElement[] = [];
+  const mounted: MountedSlide[] = [];
   const fit = (): void => {
     const width = doc.documentElement.clientWidth;
     const height = win.innerHeight;
@@ -59,8 +78,11 @@ export function installScrollPage(options: PageOptions): { destroy(): void } {
     wrap.append(stage);
     root.append(wrap);
     wraps.push(wrap);
-    mountSlide(entry, fitted, fit, doc, win);
+    mounted.push(mountSlide(entry, fitted, doc, win));
   }
+  fit();
+  for (const slide of mounted) announceSlide(slide, win);
+  const clickGuard = createClickNavigationGuard({ target: root, window: win });
   let pendingTarget: number | null = null;
   let scrollIdleTimer: number | undefined;
   const currentFromGeometry = (): number => {
@@ -102,10 +124,9 @@ export function installScrollPage(options: PageOptions): { destroy(): void } {
   const onClick = (event: MouseEvent): void => {
     if (event.button !== 0 || event.defaultPrevented) return;
     if (hasChordModifier(event) || event.shiftKey) return;
-    if (pointerBelongsToTarget(event)) return;
-    if (win.getSelection()?.toString()) return;
     const path = event.composedPath();
     if (!wraps.some((wrap) => path.includes(wrap))) return;
+    if (clickGuard.shouldIgnoreClick(event)) return;
     navigate("next");
   };
   const onScroll = (): void => {
@@ -120,6 +141,7 @@ export function installScrollPage(options: PageOptions): { destroy(): void } {
   doc.addEventListener("scroll", onScroll, { passive: true });
   win.addEventListener("resize", fit);
   return { destroy: () => {
+    clickGuard.destroy();
     doc.removeEventListener("keydown", onKeyDown);
     doc.removeEventListener("click", onClick);
     doc.removeEventListener("scroll", onScroll);
@@ -162,7 +184,7 @@ function waitForImages(root: HTMLElement, cleanups: Array<() => void>): Promise<
 }
 
 export async function initializeSlideCapture(options: CaptureOptions): Promise<void> {
-  const { root, slides, canvasWidth, width, document: doc, window: win } = options;
+  const { root, canvasWidth, width, document: doc, window: win } = options;
   const cleanups: Array<() => void> = [];
   let failInitialization!: (reason: unknown) => void;
   const failure = new Promise<never>((_, reject) => { failInitialization = reject; });
@@ -182,13 +204,14 @@ export async function initializeSlideCapture(options: CaptureOptions): Promise<v
   try {
     await Promise.race([
       Promise.resolve().then(async () => {
+        const slides = readSlides(options);
         if (slides.length !== 1) throw new Error("Slide capture requires exactly one slide record");
-        mountSlide(slides[0]!, root, () => {
-          for (const section of root.querySelectorAll<HTMLElement>(".peitho-slide")) {
-            section.style.transform = `scale(${width / canvasWidth})`;
-            section.style.transformOrigin = "top left";
-          }
-        }, doc, win);
+        const mounted = mountSlide(slides[0]!, root, doc, win);
+        for (const section of mounted.sections) {
+          section.style.transform = `scale(${width / canvasWidth})`;
+          section.style.transformOrigin = "top left";
+        }
+        announceSlide(mounted, win);
         if (doc.readyState !== "complete") {
           await new Promise<void>((resolve) => {
             const loaded = (): void => { win.removeEventListener("load", loaded); resolve(); };
@@ -204,7 +227,9 @@ export async function initializeSlideCapture(options: CaptureOptions): Promise<v
       failure
     ]);
   } catch (error) {
-    doc.documentElement.setAttribute("data-peitho-og-error", error instanceof Error ? error.message : String(error));
+    const message = error instanceof Error ? error.message : String(error);
+    root.textContent = message;
+    doc.documentElement.setAttribute("data-peitho-og-error", message);
   } finally {
     win.removeEventListener("error", onError, true);
     win.removeEventListener("unhandledrejection", onRejection);
