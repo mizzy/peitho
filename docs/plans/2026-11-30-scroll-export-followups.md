@@ -6,7 +6,7 @@ Resolve [Issue #762](https://github.com/mizzy/peitho/issues/762) before release.
 
 ## Fixed scope
 
-- Keep `peitho export html`, `-o`/`--out`, `--title`, paired `--og-slide`/`--base-url`, and default deck-adjacent `html/`. Keep `BuildTarget::Public`; do not extend `publish` inspection.
+- Keep `peitho export html`, `-o`/`--out`, `--title`, paired `--og-slide`/`--base-url`, and default deck-adjacent `html/`. Refuse output directories overlapping build inputs at construction, including `-o .` beside the deck (author decision, review round 2). Keep `BuildTarget::Public`; do not extend `publish` inspection.
 - Preserve a serverless read-through handout: `file://`, local assets, animated GIFs, every public slide fully revealed, no notes/edit annotations, no per-slide URLs. JavaScript is required; no manifest/fragment fetches.
 - Share navigation ownership and script execution through the existing TS modules and sole `packages/peitho-present/dist/viewer.js`; one embedded bootstrap per export page, no new bundle/global. PDF/lint retain their accepted parsed-script behavior.
 - Use the canonical keyboard map; drop scroll-only `p` and Enter aliases and update the guide. Limit cleanup to stale `og.png` when OG is omitted; existing asset and capture-temporary-file cleanup remains.
@@ -65,8 +65,8 @@ Run each new regression red before implementing its task, then its focused Rust/
 ### 7. Pin output hygiene and public structure
 
 - **Red:** `crates/peitho/src/main.rs::tests::export_html_without_og_removes_stale_png_only` pre-seeds `og.png` plus an unrelated sentinel, exports without OG, and expects only the PNG removed. Extend the existing `export_html_writes_every_slide_into_one_scrollable_page` with present-only/notes fixtures and structural JSON/HTML assertions.
-- **Files:** `crates/peitho/src/main.rs`, `crates/peitho/tests/export_html.rs`.
-- **Shape:** in the no-OG branch remove `out/og.png`; ignore only NotFound and surface other I/O errors. No output-directory wipe. Preserve explicit `-o .` when inputs and generated paths are disjoint. An `OutputRoot` owns the output directory and canonical build inputs. Every generated-directory cleanup and stale-OG removal goes through its `clear_dir`/`remove_file` methods, whose private guard refuses overlap with a path/input diagnostic and help to choose another output directory. Output writers accept this type and never receive a separate input-path list. `BuildArtifacts` retains the deck/includes, configured asset sources, and every resolved image/layout asset source. Apply the same seam to build, export, present/preview assets, and generated theme/KaTeX font and slide directories. Preserve default output placement and byte-identical copied GIF assets.
+- **Files:** `crates/peitho/src/output_root.rs`, `crates/peitho/src/main.rs`, `crates/peitho/src/lint.rs`, `crates/peitho/tests/export_html.rs`.
+- **Shape:** in the no-OG branch remove `out/og.png`; ignore only NotFound and surface other I/O errors. No output-directory wipe. `OutputRoot::new` alone refuses overlap before any output mutation: output may neither contain an input nor lie inside a directory input. Compare absolute lexical paths with `.`/`..` normalized independently of canonical paths; resolve a nonexistent output through its nearest existing ancestor. Name the output/input and help: "choose an output directory outside the deck's sources, e.g. the default". All writers accept the checked root, including OG temporary HTML and PNG output. Removal methods perform no further guard. `BuildArtifacts` retains deck/includes, layouts/css/syntaxes/fonts roots, and every original and canonical image/layout source, including aliases deduplicated by content. Build/watch, HTML/PDF export, lint, and present/preview caches construct roots before emission/cleanup; preview error pages retain attempted input paths even without successful artifacts. Preview child roots pass through the same constructor before generation replacement. Default output placement and byte-identical copied GIF assets remain.
 - Replace export-HTML JS substring assertions in `main.rs` with `lol_html`/`serde_json` checks of title/meta, mount containers, ordered embedded slide records, CSS/assets, public slide count, and absent notes/edit annotations. Runtime key/script behavior is covered by vitest and real Chrome. Retain invalid 0/out-of-range OG-slide errors before Chrome.
 
 ## Documentation and completion gates
@@ -91,9 +91,10 @@ Run each new regression red before implementing its task, then its focused Rust/
 | File | Added tests |
 | --- | --- |
 | `crates/peitho-core/src/render.rs` | `scroll_metadata_round_trips_escaped_values`; `scroll_and_capture_embed_script_safe_slide_records` |
-| `crates/peitho/src/main.rs` | `export_html_base_url_is_typed_and_normalized`; `export_html_base_url_rejects_credentials_before_build`; `og_cdp_early_exit_and_timeout_report_stderr_and_reap_chrome`; `export_html_without_og_removes_stale_png_only`; `export_html_without_og_surfaces_png_cleanup_errors` |
+| `crates/peitho/src/main.rs` | `export_html_base_url_is_typed_and_normalized`; `export_html_base_url_rejects_credentials_before_build`; `og_cdp_early_exit_and_timeout_report_stderr_and_reap_chrome`; `export_html_without_og_removes_stale_png_only`; `export_html_without_og_surfaces_png_cleanup_errors`; `initial_preview_error_root_refuses_overlap_before_cleanup` |
+| `crates/peitho/src/output_root.rs` | `output_inside_directory_input_is_refused_before_creation`; `canonical_output_inside_symlinked_directory_input_is_refused`; `missing_parent_segments_do_not_hide_canonical_directory_overlap`; `symlinked_output_is_compared_with_lexical_input_location`; `canonical_output_contains_symlinked_deck_is_refused` |
 | `crates/peitho/src/cdp.rs` | `og_readiness_retries_null_and_transient_contexts_and_names_attribute_on_timeout` |
-| `crates/peitho/tests/export_html.rs` | `export_html_current_directory_with_disjoint_inputs_preserves_source_and_gif_bytes`; `export_html_og_waits_for_delayed_assets_and_layout_mount_at_exact_resolution` (ignored); `export_html_og_initialization_failure_never_writes_a_fresh_png` (ignored) |
+| `crates/peitho/tests/export_html.rs` | `export_html_separate_directory_preserves_animated_gif_bytes`; `overlapping_output_is_refused_before_any_mutation`; `lexical_symlink_input_inside_output_is_refused_without_mutation`; `nonexisting_output_under_symlinked_parent_works`; `present_cache_overlap_is_refused_before_cache_cleanup`; `present_cache_overlap_with_shell_override_is_refused_before_cleanup`; `export_html_og_waits_for_delayed_assets_and_layout_mount_at_exact_resolution` (ignored); `export_html_og_initialization_failure_never_writes_a_fresh_png` (ignored) |
 | `packages/peitho-present/test/keyboard.test.ts` | `exports_canonical_navigation_key_map` |
 
 `packages/peitho-present/test/scrollPage.test.ts` adds 54 cases under these names (parameterized names retain their placeholders):
@@ -162,7 +163,7 @@ The managed Cargo wrapper also cannot open its protected target lock in this san
 
 ## Review round 1 and maintainer verification
 
-- Data-loss regressions cover fonts, Markdown images, layout media, the deck and included Markdown inside generated paths, canonical aliases through symlinks, and an `og.png` input. Both in-place export and `build --out .` are covered; the disjoint-input in-place GIF export remains successful.
+- Data-loss regressions cover fonts, Markdown images, layout media, the deck and included Markdown inside generated paths, canonical aliases through symlinks, and an `og.png` input. At round 1, both in-place export and `build --out .` were covered, and disjoint-input in-place GIF export was allowed. Review round 2 supersedes that policy: any overlap now fails at construction.
 - Added cleanup tests: `output_cleanup_preserves_deck_adjacent_fonts`, `output_cleanup_preserves_layout_assets_inside_assets_directory`, `output_cleanup_preserves_markdown_images_inside_assets_directory`, `export_html_cleanup_preserves_og_png_used_by_layout`, `output_cleanup_preserves_deck_file_inside_generated_directories`, `output_cleanup_preserves_included_deck_sources`, and `output_cleanup_checks_canonical_paths_through_symlinks`.
 - The module owns JSON parsing, visible load failures, batched fitting/announcement, and the shared click guard. The viewer bundle still imports no shell runtime. Invalid base URLs again include the example `https://example.com/slides/talk/`.
 - The maintainer reported running on macOS with Chrome: both ignored Chrome tests passed. HTTP-served manual checks passed for PageDown/Space/ArrowLeft/Home/End, rapid repeated presses, manual scrolling followed by ArrowRight, and link clicks without advancing.
@@ -178,7 +179,9 @@ The managed Cargo wrapper also cannot open its protected target lock in this san
 - `npm run build && npm test && npm run typecheck` passed: 811 tests across 38 files. The rebuilt viewer includes the shared click guard and no shell/presenter/preview runtime modules.
 - The same removal guard also protects generated theme/KaTeX font and slide directories; the extended regression first reproduced deletion of `theme-fonts/deck.md`. No changes were staged or committed.
 
-## OutputRoot refactor
+## OutputRoot refactor (superseded validation policy)
+
+This records the first refactor in `a8f977b`; review round 2 below replaces its per-removal policy.
 
 - `crates/peitho/src/output_root.rs` owns the output directory and canonical input set behind private fields. Construction canonicalizes inputs once; derived preview-generation roots share that immutable set. Its removal guard is private, and `clear_dir`/`remove_file` always apply it.
 - Distribution, HTML/PDF export, shared assets, image/font/theme/KaTeX assets, slide fragments, present/preview cache output, and the lint workspace receive an `OutputRoot`. Existing tests construct the same type; writers no longer thread input lists or call an optional guard.
@@ -190,3 +193,22 @@ The managed Cargo wrapper also cannot open its protected target lock in this san
 - Existing focused Rust regressions passed unchanged in behavior: 8 export/input-protection tests (2 Chrome tests ignored), 51 write tests, 13 cache tests, and 13 emitter tests. The groups overlap; their counts are not a combined total.
 - Workspace Clippy with all targets and `-D warnings`, formatting, binding drift, and whitespace checks passed.
 - Production direct-removal calls outside `OutputRoot` were inspected and are limited to the private cache/generation and temporary-capture exceptions listed above. No changes were staged or committed.
+
+## Review round 2: refuse overlapping output roots
+
+- Author decision: an output directory overlapping any build input is refused up front. This replaces support for in-place `-o .` and the lazy per-removal guard. Neither existing sibling files/directories nor generated files may be changed by a refused emission.
+- `OutputRoot::new` compares both lexical absolute and canonical identities against both forms of each input, in both containment directions for directory inputs. It also retains symlink entry locations when a parent alias resolves (including macOS `/var` → `/private/var`), so canonicalization cannot hide an input symlink inside output. Nonexistent output tails are appended to the canonical nearest existing ancestor; collapsing missing `a/..` segments re-resolves any symlinks exposed by that normalization. Child preview roots also call this constructor; `clear_dir`/`remove_file` only remove under a validated root. OG capture HTML creation/cleanup and final PNG writes use that root.
+- Input tracking preserves every lexical asset reference before canonicalization/content deduplication and all include origins before canonical deduplication. Initial preview failures retain attempted inputs so their error-page workspace is checked too. Present builds/checks its root before replacing its entire private cache, including any CLI `--shell` source among its inputs. PDF and lint workspaces use the same constructor.
+- Red regressions reproduced in-place overwrites/deletions, loss of lexical symlink protection, cache deletion before reading a present deck, directory-input containment, canonical/output aliases, missing `..` path segments hiding a symlink, shell overrides inside the present cache, and preview error-page cleanup before refusal. The separate-directory animated GIF regression and nonexistent output under a symlinked parent remain successful.
+- Command behavior beyond build/HTML export: watch rebuilds report overlap without emitting; present and preview refuse overlapping caches before cleanup, including preview's initial error page. PDF export and lint validate their temporary workspaces with the same policy.
+- Whole private present-cache replacement, preview-generation replacement, and stale-generation pruning remain direct lifecycle removals after root validation. Temporary `og-capture.html` cleanup is no longer an exception.
+- Documentation updates cover build/export output placement and the short `CLAUDE.md` constructor invariant. The maintainer's browser verification above remains the runtime record; this Rust-only change requires no manual browser checks or TS rebuild.
+
+
+### Agent validation for review round 2
+
+- `cargo test -p peitho --bin peitho output_root::tests`: 5 passed, after the constructor/alias regressions were confirmed red.
+- `cargo test -p peitho --test export_html`: 6 passed; 2 Chrome tests ignored. Tree snapshots verify refusal preserves the deck, CSS, existing HTML/OG PNG, unrelated sibling assets, and present-cache inputs; the layout-asset alias case also exercises content deduplication.
+- `cargo test -p peitho --bin peitho`: 397 passed; 2 existing end-to-end preview server tests failed because the sandbox denies binding `127.0.0.1:0`. All constructor, write/emitter, cache, watch, lint-workspace, and export unit tests passed.
+- `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all --check`, binding drift, and whitespace checks passed. Cargo used the local toolchain with `CARGO_TARGET_DIR=/private/tmp/peitho-762-target` because the managed wrapper's protected target lock is inaccessible here.
+- No TS changes, so npm tests/build were unnecessary for this round. No ignored Chrome or manual browser checks were run; the maintainer's verification above remains the browser record. No changes were staged or committed.

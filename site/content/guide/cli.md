@@ -655,10 +655,12 @@ Keyboard ownership follows the distribution viewer: text entry keeps its keys
 except unshifted PageUp/PageDown, buttons keep Space, and range controls keep
 their arrows, Home/End, and PageUp/PageDown.
 
-`-o .` is supported when generated paths do not contain build inputs. If cleanup
-would remove a source font, image, layout asset, deck, or included Markdown,
-peitho names the conflicting input and asks for a different output directory.
-The same protection applies to `peitho build --out .`.
+`-o <DIR>` must be outside the deck's sources. An output directory cannot
+contain the deck, included Markdown, referenced assets, or configured asset
+sources, and cannot be inside a source directory such as `fonts/`. Peitho checks
+paths and symlink destinations before writing or clearing output, and names
+the conflicting input on failure. `-o .` beside the deck is therefore an error;
+use the default `html/` or another directory outside the sources.
 
 `--title` sets the page title; without it the title is "Peitho Scroll Export".
 
@@ -752,7 +754,11 @@ peitho build --watch
 ```
 
 `--watch` rebuilds on every change to the deck, its referenced images, or its
-assets. `--out <DIR>` writes somewhere other than `dist`.
+assets. `--out <DIR>` writes somewhere other than `dist`. The output directory
+must neither contain any build input nor sit inside a source directory, such as
+`fonts/`; symlink aliases are checked too. Overlap is refused before output is
+written or cleared, including during watch rebuilds. `--out .` beside the deck
+is an error; use the default or a directory outside the deck's sources.
 
 ## `peitho layouts`
 

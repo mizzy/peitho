@@ -169,7 +169,7 @@ pub(crate) fn run(
 ) -> miette::Result<i32> {
     let artifacts = build_lint_artifacts(&input)?;
     let tmp = tempfile::tempdir().into_diagnostic()?;
-    let workspace = crate::OutputRoot::new(tmp.path(), &artifacts)?;
+    let workspace = crate::OutputRoot::new(tmp.path(), &artifacts.input_paths)?;
     emit_lint_workspace(&workspace, &artifacts)?;
     let chrome = crate::locate_chrome()?;
     let chrome_log = match run_chrome_lint(&chrome, tmp.path()) {
@@ -928,7 +928,7 @@ mod tests {
         let artifacts = build_lint_artifacts(&deck).unwrap();
 
         emit_lint_workspace(
-            &crate::OutputRoot::new(&workspace, &artifacts).unwrap(),
+            &crate::OutputRoot::new(&workspace, &artifacts.input_paths).unwrap(),
             &artifacts,
         )
         .unwrap();
@@ -951,7 +951,7 @@ mod tests {
         let artifacts = build_lint_artifacts(&deck).unwrap();
 
         emit_lint_workspace(
-            &crate::OutputRoot::new(&workspace, &artifacts).unwrap(),
+            &crate::OutputRoot::new(&workspace, &artifacts.input_paths).unwrap(),
             &artifacts,
         )
         .unwrap();
