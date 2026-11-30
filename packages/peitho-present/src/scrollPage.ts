@@ -62,6 +62,7 @@ export function installScrollPage(options: PageOptions): { destroy(): void } {
     mountSlide(entry, fitted, fit, doc, win);
   }
   let pendingTarget: number | null = null;
+  let scrollIdleTimer: number | undefined;
   const currentFromGeometry = (): number => {
     let current = 0;
     wraps.forEach((wrap, index) => {
@@ -71,8 +72,13 @@ export function installScrollPage(options: PageOptions): { destroy(): void } {
   };
   const go = (index: number): void => {
     if (index < 0 || index >= wraps.length) return;
+    const wrap = wraps[index]!;
+    if (Math.abs(wrap.getBoundingClientRect().top) <= 8) {
+      pendingTarget = null;
+      return;
+    }
     pendingTarget = index;
-    wraps[index]!.scrollIntoView({ behavior: "smooth", block: "start" });
+    wrap.scrollIntoView({ behavior: "smooth", block: "start" });
   };
   const navigate = (to: unknown): void => {
     if (wraps.length === 0) return;
@@ -102,21 +108,32 @@ export function installScrollPage(options: PageOptions): { destroy(): void } {
     if (!wraps.some((wrap) => path.includes(wrap))) return;
     navigate("next");
   };
-  const onScrollEnd = (): void => { pendingTarget = null; };
+  const onScroll = (): void => {
+    win.clearTimeout(scrollIdleTimer);
+    scrollIdleTimer = win.setTimeout(() => {
+      pendingTarget = null;
+      scrollIdleTimer = undefined;
+    }, 150);
+  };
   doc.addEventListener("keydown", onKeyDown);
   doc.addEventListener("click", onClick);
-  doc.addEventListener("scrollend", onScrollEnd);
+  doc.addEventListener("scroll", onScroll, { passive: true });
   win.addEventListener("resize", fit);
   return { destroy: () => {
     doc.removeEventListener("keydown", onKeyDown);
     doc.removeEventListener("click", onClick);
-    doc.removeEventListener("scrollend", onScrollEnd);
+    doc.removeEventListener("scroll", onScroll);
+    win.clearTimeout(scrollIdleTimer);
     win.removeEventListener("resize", fit);
   } };
 }
 
 function waitForImages(root: HTMLElement, cleanups: Array<() => void>): Promise<void[]> {
   return Promise.all(Array.from(root.querySelectorAll("img"), (image) => new Promise<void>((resolve, reject) => {
+    if (!image.hasAttribute("src") && !image.currentSrc) {
+      resolve();
+      return;
+    }
     let settled = false;
     const cleanup = (): void => {
       image.removeEventListener("load", loaded);
@@ -152,7 +169,7 @@ export async function initializeSlideCapture(options: CaptureOptions): Promise<v
   const onError = (event: ErrorEvent): void => {
     if (event.target instanceof Element && event.target.localName === "script") {
       const script = event.target;
-      const source = script.getAttribute("src") || script.getAttribute("href") || script.getAttribute("xlink:href");
+      const source = script.getAttribute("src");
       failInitialization(new Error(`Unable to load capture script: ${source}`));
       return;
     }

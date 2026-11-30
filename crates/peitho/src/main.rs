@@ -919,16 +919,14 @@ impl ScrollBaseUrl {
         if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
             return Err(invalid());
         }
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err("--base-url must not contain credentials: a username or password would be published in og:url".to_owned());
+        }
+        url.set_fragment(None);
         if !url.path().ends_with('/') {
             url.set_path(&format!("{}/", url.path()));
         }
         Ok(Self(url))
-    }
-}
-
-impl std::fmt::Display for ScrollBaseUrl {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(formatter)
     }
 }
 
@@ -14588,7 +14586,11 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
             ("HTTP://example.com/a/b/", "http://example.com/a/b/"),
             (
                 "https://example.com/a/b?x=1&y=2#part",
-                "https://example.com/a/b/?x=1&y=2#part",
+                "https://example.com/a/b/?x=1&y=2",
+            ),
+            (
+                "https://example.com/talk/#slide=2",
+                "https://example.com/talk/",
             ),
         ] {
             let cli = Cli::try_parse_from([
@@ -14608,7 +14610,7 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
             else {
                 panic!("expected export html");
             };
-            assert_eq!(base_url.unwrap().to_string(), expected);
+            assert_eq!(base_url.unwrap().0.as_str(), expected);
         }
         for raw in [
             "/slides/",
@@ -14630,6 +14632,31 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
             ])
             .unwrap_err();
             assert!(err.to_string().contains("absolute http(s) URL"), "{err}");
+        }
+    }
+
+    #[test]
+    fn export_html_base_url_rejects_credentials_before_build() {
+        for raw in [
+            "http://speaker@example.com/talk",
+            "https://speaker:secret@example.com/talk",
+            "https://:secret@example.com/talk",
+            "https://user%40name:p%40ss@example.com/talk",
+        ] {
+            let err = Cli::try_parse_from([
+                "peitho",
+                "export",
+                "html",
+                "missing.md",
+                "--og-slide",
+                "1",
+                "--base-url",
+                raw,
+            ])
+            .unwrap_err();
+            let message = err.to_string();
+            assert!(message.contains("credentials"), "{message}");
+            assert!(message.contains("published in og:url"), "{message}");
         }
     }
 

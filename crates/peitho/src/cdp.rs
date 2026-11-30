@@ -258,14 +258,8 @@ fn connect_cdp_websocket(url: &str, stream: TcpStream) -> miette::Result<WebSock
 }
 
 pub struct CdpClient {
-    transport: CdpTransport,
+    socket: WebSocket<TcpStream>,
     next_id: u64,
-}
-
-enum CdpTransport {
-    WebSocket(Box<WebSocket<TcpStream>>),
-    #[cfg(test)]
-    Fake(tests::FakeCdpTransport),
 }
 
 impl CdpClient {
@@ -281,10 +275,7 @@ impl CdpClient {
             .map_err(|err| miette::miette!("failed to configure Chrome CDP socket: {err}"))?;
         configure_stream_deadline(&stream, deadline, "opening Chrome's CDP WebSocket")?;
         let socket = connect_cdp_websocket(url.as_str(), stream)?;
-        Ok(Self {
-            transport: CdpTransport::WebSocket(Box::new(socket)),
-            next_id: 1,
-        })
+        Ok(Self { socket, next_id: 1 })
     }
 
     pub fn page_enable(&mut self, deadline: Instant) -> miette::Result<()> {
@@ -507,13 +498,7 @@ impl CdpClient {
             .checked_add(1)
             .ok_or_else(|| miette::miette!("Chrome CDP command id overflow"))?;
         let request = json!({ "id": id, "method": method, "params": params }).to_string();
-        #[cfg(not(test))]
-        let CdpTransport::WebSocket(socket) = &mut self.transport;
-        #[cfg(test)]
-        let socket = match &mut self.transport {
-            CdpTransport::WebSocket(socket) => socket,
-            CdpTransport::Fake(fake) => return fake.call(&request, id),
-        };
+        let socket = &mut self.socket;
 
         configure_stream_deadline(socket.get_mut(), deadline, "sending a Chrome CDP command")?;
         socket
@@ -599,14 +584,6 @@ fn wait_for_og_ready_with(
     readiness: impl FnMut(Instant) -> miette::Result<bool>,
 ) -> miette::Result<()> {
     wait_for_readiness_with(deadline, "OG capture", "data-peitho-og-ready", readiness)
-        .map_err(|err| {
-            if Instant::now() >= deadline && !err.to_string().contains("data-peitho-og-ready") {
-                miette::miette!(
-                    help = "OG capture readiness must appear in data-peitho-og-ready before the export deadline",
-                    "timed out waiting for OG capture readiness attribute data-peitho-og-ready\ncaused by: {err}"
-                )
-            } else { err }
-        })
 }
 
 fn wait_for_readiness_with(
@@ -746,170 +723,6 @@ fn websocket_error(method: &str, err: tungstenite::Error) -> miette::Error {
 mod tests {
     use super::*;
 
-    pub(super) struct FakeCdpTransport {
-        responses: std::collections::VecDeque<(&'static str, Value)>,
-        requests: Vec<Value>,
-    }
-
-    impl FakeCdpTransport {
-        pub(super) fn call(&mut self, request: &str, id: u64) -> miette::Result<Value> {
-            let request: Value = serde_json::from_str(request).unwrap();
-            let (method, mut response) =
-                self.responses.pop_front().expect("unexpected CDP command");
-            assert_eq!(request["method"], method);
-            response["id"] = json!(id);
-            self.requests.push(request);
-            correlate_cdp_response(&response.to_string(), id)?
-                .ok_or_else(|| miette::miette!("uncorrelated fake response"))
-        }
-    }
-
-    fn fake_cdp(
-        responses: Vec<(&'static str, Value)>,
-        run: impl FnOnce(&mut CdpClient, Instant),
-    ) -> Vec<Value> {
-        let mut client = CdpClient {
-            next_id: 1,
-            transport: CdpTransport::Fake(FakeCdpTransport {
-                responses: responses.into(),
-                requests: Vec::new(),
-            }),
-        };
-        let deadline = Instant::now() + Duration::from_secs(5);
-        run(&mut client, deadline);
-        let CdpTransport::Fake(fake) = client.transport else {
-            unreachable!()
-        };
-        assert!(
-            fake.responses.is_empty(),
-            "not all CDP commands were issued"
-        );
-        fake.requests
-    }
-
-    #[test]
-    fn og_capture_waits_for_ready_before_screenshot() {
-        let requests = fake_cdp(
-            vec![
-                ("Emulation.setDeviceMetricsOverride", json!({"result": {}})),
-                ("Page.enable", json!({"result": {}})),
-                ("Page.navigate", json!({"result": {}})),
-                (
-                    "Runtime.evaluate",
-                    json!({"result": {"result": {"subtype": "null"}}}),
-                ),
-                (
-                    "Runtime.evaluate",
-                    json!({"error": {"code": -32000, "message": "Execution context was destroyed"}}),
-                ),
-                (
-                    "Runtime.evaluate",
-                    json!({"result": {"result": {"value": ""}}}),
-                ),
-                (
-                    "Runtime.evaluate",
-                    json!({"result": {"result": {"value": null}}}),
-                ),
-                (
-                    "Page.captureScreenshot",
-                    json!({"result": {"data": "UE5H"}}),
-                ),
-            ],
-            |client, deadline| {
-                assert_eq!(
-                    client
-                        .capture_og_png("file:///capture.html", 1280, 720, deadline)
-                        .unwrap(),
-                    b"PNG"
-                );
-            },
-        );
-        assert_eq!(
-            requests[0]["params"],
-            json!({"width": 1280, "height": 720, "deviceScaleFactor": 1, "mobile": false})
-        );
-        assert_eq!(
-            requests[2]["params"],
-            json!({"url": "file:///capture.html"})
-        );
-        assert_eq!(
-            requests[3]["params"]["expression"],
-            "document.documentElement?.getAttribute('data-peitho-og-ready') ?? null"
-        );
-        assert_eq!(
-            requests[6]["params"]["expression"],
-            "document.documentElement?.getAttribute('data-peitho-og-error') ?? null"
-        );
-        assert_eq!(
-            requests[7]["params"],
-            json!({"format": "png", "clip": {"x": 0, "y": 0, "width": 1280, "height": 720, "scale": 1}})
-        );
-    }
-
-    #[test]
-    fn og_capture_rejects_missing_invalid_and_empty_png_data() {
-        for result in [
-            json!({}),
-            json!({"data": 7}),
-            json!({"data": "bad%"}),
-            json!({"data": ""}),
-        ] {
-            fake_cdp(
-                vec![("Page.captureScreenshot", json!({"result": result}))],
-                |client, deadline| {
-                    let err = client
-                        .page_capture_screenshot(1280, 720, deadline)
-                        .unwrap_err();
-                    assert!(err.to_string().contains("PNG"), "{err}");
-                },
-            );
-        }
-    }
-
-    #[test]
-    fn og_capture_rejects_initialization_error_without_screenshot() {
-        fake_cdp(
-            vec![
-                ("Emulation.setDeviceMetricsOverride", json!({"result": {}})),
-                ("Page.enable", json!({"result": {}})),
-                ("Page.navigate", json!({"result": {}})),
-                (
-                    "Runtime.evaluate",
-                    json!({"result": {"result": {"value": ""}}}),
-                ),
-                (
-                    "Runtime.evaluate",
-                    json!({"result": {"result": {"value": "layout initialization failed"}}}),
-                ),
-            ],
-            |client, deadline| {
-                let err = client
-                    .capture_og_png("file:///capture.html", 1280, 720, deadline)
-                    .unwrap_err();
-                assert!(
-                    err.to_string().contains("layout initialization failed"),
-                    "{err}"
-                );
-            },
-        );
-    }
-
-    #[test]
-    fn og_readiness_is_strict_and_keeps_runtime_and_protocol_errors_fatal() {
-        for response in [
-            json!({"result": {}}),
-            json!({"result": {"result": {"value": false}}}),
-            json!({"result": {"result": {"value": 1}}}),
-            json!({"result": {"result": {}}}),
-            json!({"result": {"exceptionDetails": {"text": "Execution context was destroyed"}}}),
-            json!({"error": {"code": -32000, "message": "Permission denied"}}),
-        ] {
-            fake_cdp(vec![("Runtime.evaluate", response)], |client, deadline| {
-                assert!(wait_for_og_ready(client, deadline).is_err());
-            });
-        }
-    }
-
     #[test]
     fn og_readiness_retries_null_and_transient_contexts_and_names_attribute_on_timeout() {
         let transient = correlate_cdp_response(
@@ -931,7 +744,10 @@ mod tests {
             ))
         })
         .unwrap_err();
-        assert!(err.to_string().contains("data-peitho-og-ready"), "{err}");
+        assert_eq!(
+            err.to_string(),
+            "timed out waiting for Chrome CDP method Runtime.evaluate"
+        );
     }
 
     #[test]

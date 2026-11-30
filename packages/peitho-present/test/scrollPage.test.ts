@@ -7,6 +7,7 @@ const cleanups: Array<() => void> = [];
 afterEach(() => {
   while (cleanups.length) cleanups.pop()!();
   vi.restoreAllMocks();
+  vi.useRealTimers();
   document.body.replaceChildren();
   document.documentElement.removeAttribute("data-peitho-og-ready");
   document.documentElement.removeAttribute("data-peitho-og-error");
@@ -74,6 +75,7 @@ function scrollPage(content = ""): {
   tops: number[];
   destroy(): void;
 } {
+  vi.useFakeTimers();
   vi.spyOn(document.documentElement, "clientWidth", "get").mockReturnValue(1600);
   vi.spyOn(window, "innerHeight", "get").mockReturnValue(900);
   const root = document.createElement("main");
@@ -103,6 +105,7 @@ it("rapid_next_uses_pending_target", () => {
   const { scrolls } = scrollPage();
   key("PageDown");
   document.dispatchEvent(new Event("scroll"));
+  vi.advanceTimersByTime(149);
   key("PageDown");
   expect(scrolls.map((scroll) => scroll.mock.calls)).toEqual([
     [], [[{ behavior: "smooth", block: "start" }]], [[{ behavior: "smooth", block: "start" }]]
@@ -110,10 +113,11 @@ it("rapid_next_uses_pending_target", () => {
 });
 
 it("reverses_pending_navigation_and_respects_boundaries", () => {
-  const { scrolls } = scrollPage();
+  const { scrolls, tops } = scrollPage();
   key("ArrowLeft");
   expect(scrolls.every((scroll) => scroll.mock.calls.length === 0)).toBe(true);
   key("ArrowRight");
+  tops.splice(0, 3, -100, 800, 1700);
   key("ArrowLeft");
   expect(scrolls[0]).toHaveBeenCalledTimes(1);
   key("End");
@@ -123,18 +127,57 @@ it("reverses_pending_navigation_and_respects_boundaries", () => {
   expect(scrolls[0]).toHaveBeenCalledTimes(2);
 });
 
-it("scrollend_reconciles_geometry_and_previous_returns_to_current_top", () => {
+it("scroll_idle_reconciles_geometry_and_previous_returns_to_current_top", () => {
   const { scrolls, tops } = scrollPage();
   key("End");
   tops.splice(0, 3, -1000, -100, 800);
-  document.dispatchEvent(new Event("scrollend"));
+  document.dispatchEvent(new Event("scroll"));
+  vi.advanceTimersByTime(150);
   key("PageUp");
   expect(scrolls[1]).toHaveBeenCalledTimes(1);
   tops.splice(0, 3, -900, 0, 900);
-  document.dispatchEvent(new Event("scrollend"));
+  document.dispatchEvent(new Event("scroll"));
+  vi.advanceTimersByTime(150);
   key("PageUp");
   expect(scrolls[0]).toHaveBeenCalledTimes(1);
   expect(shadowMountedBacklog(window)).toHaveLength(3);
+});
+
+it("debounces_scroll_idle_without_scrollend", () => {
+  const { scrolls, tops } = scrollPage();
+  key("End");
+  tops.splice(0, 3, -100, 800, 1700);
+  document.dispatchEvent(new Event("scroll"));
+  vi.advanceTimersByTime(100);
+  document.dispatchEvent(new Event("scroll"));
+  vi.advanceTimersByTime(100);
+  key("PageDown");
+  expect(scrolls[1]).not.toHaveBeenCalled();
+  vi.advanceTimersByTime(50);
+  key("PageDown");
+  expect(scrolls[1]).toHaveBeenCalledTimes(1);
+});
+
+it.each([-8, 0, 8])("aligned_target_does_not_leave_pending_navigation (top=%s)", (top) => {
+  const { scrolls, tops } = scrollPage();
+  key("End");
+  tops[0] = top;
+  key("Home");
+  expect(scrolls[0]).not.toHaveBeenCalled();
+  tops.splice(0, 3, -900, 0, 900);
+  key("ArrowRight");
+  expect(scrolls[2]).toHaveBeenCalledTimes(2);
+});
+
+it("destroy_clears_scroll_idle_timer_and_listener", () => {
+  const { destroy } = scrollPage();
+  key("End");
+  document.dispatchEvent(new Event("scroll"));
+  expect(vi.getTimerCount()).toBe(1);
+  destroy();
+  expect(vi.getTimerCount()).toBe(0);
+  document.dispatchEvent(new Event("scroll"));
+  expect(vi.getTimerCount()).toBe(0);
 });
 
 it.each(Array.from(keyMap))("handles canonical key %s as %s", (value, target) => {
@@ -290,6 +333,26 @@ it("capture_waits_for_fonts_and_images", async () => {
   expect(document.documentElement.hasAttribute("data-peitho-og-ready")).toBe(true);
   expect(document.documentElement.hasAttribute("data-peitho-og-error")).toBe(false);
   expect(shadowMountedBacklog(window)).toHaveLength(1);
+});
+
+it("capture_ignores_images_without_a_requested_resource", async () => {
+  fonts(Promise.resolve());
+  await initializeSlideCapture(captureOptions('<img><img alt="placeholder">'));
+  expect(document.documentElement.hasAttribute("data-peitho-og-ready")).toBe(true);
+  expect(document.documentElement.hasAttribute("data-peitho-og-error")).toBe(false);
+});
+
+it("capture_checks_current_src_without_a_src_attribute", async () => {
+  fonts(Promise.resolve());
+  vi.spyOn(HTMLImageElement.prototype, "complete", "get").mockReturnValue(false);
+  vi.spyOn(HTMLImageElement.prototype, "currentSrc", "get").mockReturnValue("https://assets.test/requested.png");
+  const options = captureOptions('<img srcset="requested.png 1x">');
+  const ready = initializeSlideCapture(options);
+  await Promise.resolve();
+  expect(document.documentElement.hasAttribute("data-peitho-og-ready")).toBe(false);
+  options.root.querySelector("img")!.dispatchEvent(new Event("error"));
+  await ready;
+  expect(document.documentElement.getAttribute("data-peitho-og-error")).toContain("requested.png");
 });
 
 it.each([true, false])("capture_reports_image_failure_and_releases_wait (cached=%s)", async (cached) => {

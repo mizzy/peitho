@@ -668,14 +668,16 @@ peitho export html --og-slide 2 --base-url https://example.com/slides/talk/
 renders that slide to `og.png` in the output directory and adds the Open Graph
 and Twitter card tags to `index.html`, including the title when `--title` is
 set. `--base-url` must be an absolute `http(s)` URL; invalid values fail during
-argument parsing. HTTP/HTTPS scheme casing is accepted and the directory path
-is normalized to end in `/` before any query or fragment. The image URL resolves
-`og.png` against that directory, without the page's query or fragment.
+argument parsing. URLs containing a username or password are rejected because
+those credentials would be published in `og:url`. HTTP/HTTPS scheme casing is
+accepted, fragments are removed, and the directory path is normalized to end
+in `/` before any query. The image URL resolves `og.png` against that directory,
+without the page's query.
 
 The two flags go together and need Chrome, like PDF export. Capture uses CDP
 and waits for the page to report that layout scripts, fonts, and images are
-ready before taking the PNG. Initialization or image failures fail the export.
-Exporting again without the OG flags removes a stale `og.png` and preserves
+ready before taking the PNG. Initialization or requested-image failures fail
+the export. Exporting again without the OG flags removes a stale `og.png` and preserves
 unrelated output files.
 
 ## `peitho publish`

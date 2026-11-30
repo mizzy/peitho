@@ -424,6 +424,7 @@ ${text}
       mountSlide(entry, fitted, fit, doc, win);
     }
     let pendingTarget = null;
+    let scrollIdleTimer;
     const currentFromGeometry = () => {
       let current = 0;
       wraps.forEach((wrap, index) => {
@@ -433,8 +434,13 @@ ${text}
     };
     const go = (index) => {
       if (index < 0 || index >= wraps.length) return;
+      const wrap = wraps[index];
+      if (Math.abs(wrap.getBoundingClientRect().top) <= 8) {
+        pendingTarget = null;
+        return;
+      }
       pendingTarget = index;
-      wraps[index].scrollIntoView({ behavior: "smooth", block: "start" });
+      wrap.scrollIntoView({ behavior: "smooth", block: "start" });
     };
     const navigate = (to) => {
       if (wraps.length === 0) return;
@@ -464,22 +470,31 @@ ${text}
       if (!wraps.some((wrap) => path.includes(wrap))) return;
       navigate("next");
     };
-    const onScrollEnd = () => {
-      pendingTarget = null;
+    const onScroll = () => {
+      win.clearTimeout(scrollIdleTimer);
+      scrollIdleTimer = win.setTimeout(() => {
+        pendingTarget = null;
+        scrollIdleTimer = void 0;
+      }, 150);
     };
     doc.addEventListener("keydown", onKeyDown);
     doc.addEventListener("click", onClick);
-    doc.addEventListener("scrollend", onScrollEnd);
+    doc.addEventListener("scroll", onScroll, { passive: true });
     win.addEventListener("resize", fit);
     return { destroy: () => {
       doc.removeEventListener("keydown", onKeyDown);
       doc.removeEventListener("click", onClick);
-      doc.removeEventListener("scrollend", onScrollEnd);
+      doc.removeEventListener("scroll", onScroll);
+      win.clearTimeout(scrollIdleTimer);
       win.removeEventListener("resize", fit);
     } };
   }
   function waitForImages(root, cleanups) {
     return Promise.all(Array.from(root.querySelectorAll("img"), (image) => new Promise((resolve, reject) => {
+      if (!image.hasAttribute("src") && !image.currentSrc) {
+        resolve();
+        return;
+      }
       let settled = false;
       const cleanup = () => {
         image.removeEventListener("load", loaded);
@@ -519,7 +534,7 @@ ${text}
     const onError = (event) => {
       if (event.target instanceof Element && event.target.localName === "script") {
         const script = event.target;
-        const source = script.getAttribute("src") || script.getAttribute("href") || script.getAttribute("xlink:href");
+        const source = script.getAttribute("src");
         failInitialization(new Error(`Unable to load capture script: ${source}`));
         return;
       }
