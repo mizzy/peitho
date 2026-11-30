@@ -636,7 +636,21 @@ peitho export html slides.md -o handout
 `-o` / `--out` names an output directory; without it the directory is `html/`
 next to the deck, so `deck.md` writes `html/index.html`. Open that file. Each slide is scaled to the window
 width and shows its final state, with no reveal steps and no speaker notes.
-Unlike PDF export, it does not need Chrome.
+Unlike PDF export, it does not need Chrome, except when you ask for a preview
+image.
+
+To make link previews on social sites show a slide, pass a slide number and the
+address the directory will be served from:
+
+```sh
+peitho export html --og-slide 2 --base-url https://example.com/slides/talk/
+```
+
+`--og-slide` takes a 1-based slide number that counts only published slides. It
+renders that slide to `og.png` in the output directory and adds the Open Graph
+and Twitter card tags to `index.html`. `--base-url` must be an absolute
+`http(s)` URL, because crawlers ignore relative image addresses. The two flags
+go together, and this one needs Chrome like PDF export.
 
 ## `peitho publish`
 

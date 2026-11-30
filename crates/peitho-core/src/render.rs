@@ -2423,11 +2423,84 @@ pub fn render_pdf_document(deck: &Deck<Rendered>) -> String {
     )
 }
 
+/// Open Graph settings for the scroll export: where the page and its preview
+/// image will be served, as absolute URLs, and the image's pixel size.
+pub struct ScrollOg {
+    pub page_url: String,
+    pub image_url: String,
+    pub image_width: u32,
+    pub image_height: u32,
+}
+
+impl ScrollOg {
+    fn meta_tags(&self) -> String {
+        let page = escape_attr(&self.page_url);
+        let image = escape_attr(&self.image_url);
+        format!(
+            r#"  <meta property="og:type" content="website">
+  <meta property="og:url" content="{page}">
+  <meta property="og:image" content="{image}">
+  <meta property="og:image:width" content="{width}">
+  <meta property="og:image:height" content="{height}">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:image" content="{image}">
+"#,
+            width = self.image_width,
+            height = self.image_height,
+        )
+    }
+}
+
+fn escape_attr(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// A page showing only slide `number` (1-based) at the deck's export
+/// resolution, for capturing as a preview image. `None` when out of range.
+pub fn render_slide_capture_document(deck: &Deck<Rendered>, number: usize) -> Option<String> {
+    let slide = deck.slides().get(number.checked_sub(1)?)?;
+    let settings = deck.settings();
+    let aspect_ratio = settings.aspect_ratio();
+    let resolution = settings.resolution();
+    let scale = format_pdf_scale(resolution.width(), aspect_ratio.width());
+    Some(format!(
+        r#"<!doctype html>
+<html lang="{lang}">
+<head>
+  <meta charset="utf-8">
+  <link rel="stylesheet" href="peitho.css">
+  <title>Peitho Slide Capture</title>
+  <style>
+    :root {{ --peitho-canvas-width: {canvas_width}px; --peitho-canvas-height: {canvas_height}px; --peitho-canvas-aspect: {canvas_aspect}; }}
+    html, body {{ margin: 0; padding: 0; background: #000; overflow: hidden; }}
+    .peitho-capture {{ width: {page_width}px; height: {page_height}px; overflow: hidden; }}
+    .peitho-slide {{ transform: scale({scale}); transform-origin: top left; }}
+  </style>
+</head>
+<body>
+  <div class="peitho-capture">{slide_html}</div>
+</body>
+</html>"#,
+        lang = settings.lang().as_str(),
+        canvas_width = aspect_ratio.width(),
+        canvas_height = aspect_ratio.height(),
+        canvas_aspect = aspect_ratio.css_aspect_value(),
+        page_width = resolution.width(),
+        page_height = resolution.height(),
+        slide_html = slide.html(),
+    ))
+}
+
 /// One scrollable page holding every slide in order, each scaled to the
 /// window width. Slides show their final state (no reveal steps) and speaker
 /// notes are not part of `Rendered` slide HTML.
-pub fn render_scroll_document(deck: &Deck<Rendered>) -> String {
+pub fn render_scroll_document(deck: &Deck<Rendered>, og: Option<&ScrollOg>) -> String {
     let settings = deck.settings();
+    let og_meta = og.map(ScrollOg::meta_tags).unwrap_or_default();
     let aspect_ratio = settings.aspect_ratio();
     let backlog_script = shadow_mounted_backlog_script();
     let announce_script = shadow_mounted_announce_script(deck.slides());
@@ -2446,7 +2519,7 @@ pub fn render_scroll_document(deck: &Deck<Rendered>) -> String {
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <link rel="stylesheet" href="peitho.css">
   <title>Peitho Scroll Export</title>
-  <style>
+{og_meta}  <style>
     :root {{ --peitho-canvas-width: {canvas_width}px; --peitho-canvas-height: {canvas_height}px; --peitho-canvas-aspect: {canvas_aspect}; }}
     html, body {{ margin: 0; padding: 0; background: #e8e8e8; }}
     body {{ max-width: 1200px; margin: 0 auto; padding: 16px; box-sizing: border-box; }}
