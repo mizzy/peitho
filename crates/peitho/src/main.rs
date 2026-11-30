@@ -34,7 +34,7 @@ mod output_root;
 
 use asset_resolution::{resolve_assets, Provenance, ResolvedAssets};
 use diagnostics::{plain_diagnostic_text, render_diagnostic, DeckDiagnostic, LabelStyle};
-use output_root::{BuildInput, OutputFile, OutputRoot};
+use output_root::{BuildInput, CacheRoot, OutputFile, OutputRoot};
 use peitho::{browser, cdp, server};
 use peitho_core::domain::SlideKey;
 use preview_generation::PreviewGenerationSources;
@@ -4950,10 +4950,16 @@ fn present(options: PresentOptions) -> miette::Result<()> {
     if options.rehearsal {
         validate_rehearsal_sections(&artifacts)?;
     }
-    let output = OutputRoot::new(&cache, &artifacts.input_paths)?;
+    let output = CacheRoot::present(&artifacts.input_paths)?;
     output.reset()?;
     if options.no_serve {
-        emit_present_cache(&output, &artifacts, options.shell.as_deref(), false, false)?;
+        emit_present_cache(
+            output.as_output(),
+            &artifacts,
+            options.shell.as_deref(),
+            false,
+            false,
+        )?;
         println!("generated present cache at {}", cache.display());
         return Ok(());
     }
@@ -4996,7 +5002,7 @@ fn present(options: PresentOptions) -> miette::Result<()> {
         .as_ref()
         .is_some_and(|plan| plan.opens_presenter);
     emit_present_cache(
-        &output,
+        output.as_output(),
         &artifacts,
         options.shell.as_deref(),
         presenter_open,
@@ -5746,12 +5752,13 @@ fn emit_preview_cache_generation(
     generation: u64,
     artifacts: &BuildArtifacts,
 ) -> miette::Result<PathBuf> {
-    let generation_root = cache.child(preview_generation_name(generation))?;
+    let generation_cache = CacheRoot::preview_generation(cache, generation)?;
+    generation_cache.reset()?;
+    let generation_root = generation_cache.as_output();
     let generation_dir = generation_root.path().to_path_buf();
-    generation_root.reset()?;
-    write_shared_assets(&generation_root, artifacts)?;
-    write_font_scope_css(&generation_root, artifacts)?;
-    write_slide_fragments(&generation_root, &artifacts.rendered)?;
+    write_shared_assets(generation_root, artifacts)?;
+    write_font_scope_css(generation_root, artifacts)?;
+    write_slide_fragments(generation_root, &artifacts.rendered)?;
     fs::write(
         generation_dir.join("manifest.json"),
         &artifacts.manifest_json,
@@ -5762,7 +5769,7 @@ fn emit_preview_cache_generation(
         &artifacts.slide_sources_json,
     )
     .into_diagnostic()?;
-    write_notes_json(&generation_root, artifacts)?;
+    write_notes_json(generation_root, artifacts)?;
     fs::write(
         generation_dir.join("index.html"),
         peitho_core::render_preview_index(
@@ -5780,9 +5787,10 @@ fn emit_preview_error_page(
     generation: u64,
     error: &str,
 ) -> miette::Result<PathBuf> {
-    let generation_root = cache.child(preview_generation_name(generation))?;
+    let generation_cache = CacheRoot::preview_generation(cache, generation)?;
+    generation_cache.reset()?;
+    let generation_root = generation_cache.as_output();
     let generation_dir = generation_root.path().to_path_buf();
-    generation_root.reset()?;
     generation_root
         .write_file(
             "index.html",
@@ -10252,7 +10260,7 @@ contexts:
     fn preview_snapshot_precedes_the_initial_preview_build_action() {
         let dir = tempfile::tempdir().unwrap();
         let deck = dir.path().join("deck.md");
-        let cache = dir.path().join("preview-cache");
+        let cache = dir.path().join(PREVIEW_CACHE);
         fs::write(&deck, "# Initial\n").unwrap();
         let mut initial_stderr = Vec::new();
 
@@ -11530,7 +11538,7 @@ contexts:
         let fixture = WatchFixture::new("# Math\n\n```math\nx^2\n```\n");
         let artifacts = build_artifacts(&fixture.options.input).unwrap();
         let present_cache = fixture._dir.path().join("present-cache");
-        let preview_cache = fixture._dir.path().join("preview-cache");
+        let preview_cache = fixture._dir.path().join(PREVIEW_CACHE);
         let distribution = fixture._dir.path().join("dist");
         let pdf_workspace = fixture._dir.path().join("pdf-workspace");
 
@@ -11568,7 +11576,7 @@ contexts:
         let fixture = WatchFixture::new("# Intro\n\nBody\n");
         let artifacts = build_artifacts(&fixture.options.input).unwrap();
         let present_cache = fixture._dir.path().join("present-cache");
-        let preview_cache = fixture._dir.path().join("preview-cache");
+        let preview_cache = fixture._dir.path().join(PREVIEW_CACHE);
 
         assert_eq!(artifacts.rendered.font_scope_css(), "");
         emit_present_cache(
@@ -14016,7 +14024,7 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
     fn initial_preview_records_the_combined_generation_zero_source() {
         let (dir, deck, _included, top_source) =
             include_deck_fixture(TOP_SOURCE, "# Included\n\nBody\n");
-        let cache = dir.path().join("preview-cache");
+        let cache = dir.path().join(PREVIEW_CACHE);
         let combined = load_and_expand_deck_source(&deck).unwrap().source;
         assert_ne!(combined, top_source);
         let sources = PreviewGenerationSources::default();

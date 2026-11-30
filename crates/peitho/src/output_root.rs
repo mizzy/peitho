@@ -49,7 +49,7 @@ impl OutputRoot {
         self.directory.join(path)
     }
 
-    pub(super) fn child(&self, name: impl AsRef<Path>) -> miette::Result<Self> {
+    fn child(&self, name: impl AsRef<Path>) -> miette::Result<Self> {
         Self::new(&self.join(name), &self.input_paths)
     }
 
@@ -57,17 +57,10 @@ impl OutputRoot {
         fs::write(self.join(name), contents)
     }
 
-    pub(super) fn reset(&self) -> miette::Result<()> {
-        match fs::remove_dir_all(&self.directory) {
-            Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err).into_diagnostic(),
-        }
-        fs::create_dir_all(&self.directory).into_diagnostic()
-    }
-
     /// Remove a generated directory if it exists; callers create it only when needed.
     pub(super) fn clear_dir(&self, name: impl AsRef<Path>) -> miette::Result<()> {
+        let name = name.as_ref();
+        validate_cleanup_name(name)?;
         let path = self.join(name);
         if path.exists() {
             fs::remove_dir_all(path).into_diagnostic()?;
@@ -76,11 +69,68 @@ impl OutputRoot {
     }
 
     pub(super) fn remove_file(&self, name: &str) -> miette::Result<()> {
+        let name = Path::new(name);
+        validate_cleanup_name(name)?;
         match fs::remove_file(self.join(name)) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(err) => Err(err).into_diagnostic(),
         }
+    }
+}
+
+fn validate_cleanup_name(name: &Path) -> miette::Result<()> {
+    let mut components = name.components();
+    let single_normal = matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(component)), None) if component == name.as_os_str()
+    );
+    let bytes = name.as_os_str().as_encoded_bytes();
+    if !single_normal || bytes.contains(&b'/') || bytes.contains(&b'\\') {
+        return Err(miette::miette!(
+            "output cleanup name must be a single normal file-name component: {}",
+            name.display()
+        ));
+    }
+    Ok(())
+}
+
+// Peitho owns whole cache roots and may replace them. Author-chosen output
+// roots may contain unrelated user files, so OutputRoot cannot reset itself.
+pub(super) struct CacheRoot {
+    output: OutputRoot,
+}
+
+impl CacheRoot {
+    pub(super) fn present(input_paths: &[BuildInput]) -> miette::Result<Self> {
+        Ok(Self {
+            output: OutputRoot::new(Path::new(super::PRESENT_CACHE), input_paths)?,
+        })
+    }
+
+    pub(super) fn preview_generation(cache: &OutputRoot, generation: u64) -> miette::Result<Self> {
+        if !cache.path().ends_with(super::PREVIEW_CACHE) {
+            return Err(miette::miette!(
+                "preview generations must be inside the peitho-private {} cache",
+                super::PREVIEW_CACHE
+            ));
+        }
+        Ok(Self {
+            output: cache.child(super::preview_generation_name(generation))?,
+        })
+    }
+
+    pub(super) fn as_output(&self) -> &OutputRoot {
+        &self.output
+    }
+
+    pub(super) fn reset(&self) -> miette::Result<()> {
+        match fs::remove_dir_all(self.output.path()) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err).into_diagnostic(),
+        }
+        fs::create_dir_all(self.output.path()).into_diagnostic()
     }
 }
 
@@ -246,27 +296,107 @@ fn canonicalize_with_missing(path: &Path) -> io::Result<PathBuf> {
 mod tests {
     use super::*;
 
+    fn assert_invalid_cleanup_names_are_refused(clear_directory: bool) {
+        for invalid in [
+            "../sibling",
+            "..",
+            ".",
+            "",
+            "nested/child",
+            "nested/",
+            "nested/.",
+            "./nested",
+            "nested//child",
+            r"nested\child",
+            "absolute",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root_path = dir.path().join("output");
+            fs::create_dir_all(root_path.join("nested/child")).unwrap();
+            fs::write(root_path.join("nested/child/file.bin"), b"keep child").unwrap();
+            fs::write(dir.path().join("source.md"), b"keep source").unwrap();
+            let sibling = dir.path().join("sibling");
+            if clear_directory {
+                fs::create_dir(&sibling).unwrap();
+                fs::write(sibling.join("file.bin"), b"keep sibling").unwrap();
+            } else {
+                fs::write(&sibling, b"keep sibling").unwrap();
+            }
+            let root = OutputRoot::new(&root_path, &[]).unwrap();
+            let name = if invalid == "absolute" {
+                sibling.to_str().unwrap()
+            } else {
+                invalid
+            };
+            let result = if clear_directory {
+                root.clear_dir(name)
+            } else {
+                root.remove_file(name)
+            };
+            let err = result.expect_err("cleanup must refuse a non-filename path");
+            assert!(
+                err.to_string()
+                    .contains("single normal file-name component"),
+                "{name}: {err}"
+            );
+            assert_eq!(
+                fs::read(dir.path().join("source.md")).unwrap(),
+                b"keep source"
+            );
+            assert_eq!(
+                fs::read(root_path.join("nested/child/file.bin")).unwrap(),
+                b"keep child"
+            );
+            let sibling_file = if clear_directory {
+                sibling.join("file.bin")
+            } else {
+                sibling
+            };
+            assert_eq!(fs::read(sibling_file).unwrap(), b"keep sibling");
+        }
+    }
+
     #[test]
-    fn reset_creates_and_replaces_only_checked_output_root() {
+    fn clear_dir_rejects_non_filename_paths_without_mutation() {
+        assert_invalid_cleanup_names_are_refused(true);
+    }
+
+    #[test]
+    fn remove_file_rejects_non_filename_paths_without_mutation() {
+        assert_invalid_cleanup_names_are_refused(false);
+    }
+
+    #[test]
+    fn cache_reset_creates_and_replaces_only_private_generation() {
         let dir = tempfile::tempdir().unwrap();
         let deck = dir.path().join("deck.md");
         fs::write(&deck, b"source deck").unwrap();
-        let root = OutputRoot::new(
-            &dir.path().join("nested/output"),
+        let preview = OutputRoot::new(
+            &dir.path().join(super::super::PREVIEW_CACHE),
             &[BuildInput::File(deck.clone())],
         )
         .unwrap();
-        root.reset().unwrap();
+        let cache = CacheRoot::preview_generation(&preview, 0).unwrap();
+        cache.reset().unwrap();
+        let root = cache.as_output();
         assert!(root.path().is_dir());
         fs::create_dir(root.join("stale")).unwrap();
         fs::write(root.join("stale/file.bin"), b"stale output").unwrap();
-        let sibling = dir.path().join("nested/sibling.bin");
+        let sibling = preview.join("sibling.bin");
         fs::write(&sibling, b"keep sibling").unwrap();
-        root.reset().unwrap();
+        cache.reset().unwrap();
         assert!(root.path().is_dir());
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
         assert_eq!(fs::read(&deck).unwrap(), b"source deck");
         assert_eq!(fs::read(&sibling).unwrap(), b"keep sibling");
+    }
+
+    #[test]
+    fn cache_root_refuses_author_chosen_output_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = OutputRoot::new(&dir.path().join("handout"), &[]).unwrap();
+        assert!(CacheRoot::preview_generation(&output, 0).is_err());
+        assert!(!output.path().exists());
     }
 
     #[test]
