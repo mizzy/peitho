@@ -57,8 +57,17 @@ impl OutputRoot {
         fs::write(self.join(name), contents)
     }
 
+    pub(super) fn reset(&self) -> miette::Result<()> {
+        match fs::remove_dir_all(&self.directory) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err).into_diagnostic(),
+        }
+        fs::create_dir_all(&self.directory).into_diagnostic()
+    }
+
     /// Remove a generated directory if it exists; callers create it only when needed.
-    pub(super) fn clear_dir(&self, name: &str) -> miette::Result<()> {
+    pub(super) fn clear_dir(&self, name: impl AsRef<Path>) -> miette::Result<()> {
         let path = self.join(name);
         if path.exists() {
             fs::remove_dir_all(path).into_diagnostic()?;
@@ -236,6 +245,29 @@ fn canonicalize_with_missing(path: &Path) -> io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_creates_and_replaces_only_checked_output_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let deck = dir.path().join("deck.md");
+        fs::write(&deck, b"source deck").unwrap();
+        let root = OutputRoot::new(
+            &dir.path().join("nested/output"),
+            &[BuildInput::File(deck.clone())],
+        )
+        .unwrap();
+        root.reset().unwrap();
+        assert!(root.path().is_dir());
+        fs::create_dir(root.join("stale")).unwrap();
+        fs::write(root.join("stale/file.bin"), b"stale output").unwrap();
+        let sibling = dir.path().join("nested/sibling.bin");
+        fs::write(&sibling, b"keep sibling").unwrap();
+        root.reset().unwrap();
+        assert!(root.path().is_dir());
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+        assert_eq!(fs::read(&deck).unwrap(), b"source deck");
+        assert_eq!(fs::read(&sibling).unwrap(), b"keep sibling");
+    }
 
     #[test]
     fn shallow_asset_roots_allow_nested_workspaces() {

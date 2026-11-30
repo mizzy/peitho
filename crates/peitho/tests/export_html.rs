@@ -246,6 +246,49 @@ fn present_cache_overlap_with_shell_override_is_refused_before_cleanup() {
         .stderr(predicate::str::contains(OVERLAP_HELP));
 }
 
+#[cfg(unix)]
+#[test]
+fn export_html_reports_capture_cleanup_failure_as_warning() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("deck.md"), "# Source\n").unwrap();
+    let fake = dir.path().join("fake-chrome");
+    fs::write(
+        &fake,
+        r#"#!/bin/sh
+rm -- "$PEITHO_TEST_CAPTURE"
+mkdir -- "$PEITHO_TEST_CAPTURE"
+exit 23
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    let capture = dir.path().join("html/og-capture.html");
+    Command::cargo_bin("peitho")
+        .unwrap()
+        .current_dir(dir.path())
+        .env("PEITHO_CHROME_PATH", &fake)
+        .env("PEITHO_TEST_CAPTURE", &capture)
+        .env("NO_COLOR", "1")
+        .args([
+            "export",
+            "html",
+            "deck.md",
+            "--og-slide",
+            "1",
+            "--base-url",
+            "https://example.com/talk/",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "warning: failed to remove temporary OG capture",
+        ))
+        .stderr(predicate::str::contains("Chrome OG PNG export failed"));
+    assert!(capture.is_dir());
+    assert!(!dir.path().join("html/og.png").exists());
+}
+
 #[test]
 fn export_html_separate_directory_preserves_animated_gif_bytes() {
     use base64::Engine as _;

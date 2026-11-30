@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { initializeSlideCapture, installScrollPage, mountSlide, announceSlide } from "../src/scrollPage";
+import { initializeSlideCapture, installScrollPage, mountSlide, announceSlide, type SlideRecord } from "../src/scrollPage";
 import { keyMap } from "../src/keyboard";
 import { shadowMountedBacklog, type ShadowMountedDetail } from "../src/scripts";
 
@@ -13,6 +13,14 @@ afterEach(() => {
   document.documentElement.removeAttribute("data-peitho-og-error");
   delete (window as Window & { __peithoShadowRoots?: unknown }).__peithoShadowRoots;
 });
+
+function slideData(slides: ReadonlyArray<SlideRecord>): HTMLScriptElement {
+  const data = document.createElement("script");
+  data.type = "application/json";
+  data.textContent = JSON.stringify(slides);
+  document.body.append(data);
+  return data;
+}
 
 it("mounts_scoped_scripts_after_backlog_and_announces_after_layout", () => {
   const container = document.createElement("div");
@@ -60,7 +68,7 @@ it("mounts_each_slide_once_and_reports_an_invalid_backlog", () => {
   document.body.append(root);
   const slides = [0, 1].map((index) => ({ key: `key-${index}`, index,
     html: `<section class="peitho-slide" data-slide-key="key-${index}"><script>const repeated = 1;</script></section>` }));
-  const page = installScrollPage({ root, slides, canvasWidth: 1600, canvasHeight: 900, document, window });
+  const page = installScrollPage({ root, slideData: slideData(slides), canvasWidth: 1600, canvasHeight: 900, document, window });
   cleanups.push(() => page.destroy());
   expect(root.querySelectorAll(".peitho-scroll-wrap")).toHaveLength(2);
   expect(shadowMountedBacklog(window)).toHaveLength(2);
@@ -69,7 +77,7 @@ it("mounts_each_slide_once_and_reports_an_invalid_backlog", () => {
   expect(Array.from(root.querySelectorAll("section"))).toEqual(sections);
   expect(shadowMountedBacklog(window)).toHaveLength(2);
   (window as Window & { __peithoShadowRoots?: unknown }).__peithoShadowRoots = "invalid";
-  const failed = installScrollPage({ root, slides, canvasWidth: 1600, canvasHeight: 900, document, window });
+  const failed = installScrollPage({ root, slideData: slideData(slides), canvasWidth: 1600, canvasHeight: 900, document, window });
   cleanups.push(() => failed.destroy());
   expect(root.textContent).toBe("window.__peithoShadowRoots must be an array");
 });
@@ -106,7 +114,7 @@ it("mounts_all_slides_then_fits_once_before_ordered_announcements", () => {
   cleanups.push(() => document.removeEventListener("peitho:shadow-mounted", listener));
   const slides = [0, 1].map((index) => ({ key: `key-${index}`, index,
     html: `<section class="peitho-slide"><script>const repeated = ${index};</script></section>` }));
-  const page = installScrollPage({ root, slides, canvasWidth: 1600, canvasHeight: 900, document, window });
+  const page = installScrollPage({ root, slideData: slideData(slides), canvasWidth: 1600, canvasHeight: 900, document, window });
   cleanups.push(() => page.destroy());
   expect(measuredScripts).toEqual([["(function () {\nconst repeated = 0;\n})();", "(function () {\nconst repeated = 1;\n})();"]]);
   expect(snapshots).toEqual([
@@ -128,8 +136,8 @@ function scrollPage(content = ""): {
   const root = document.createElement("main");
   document.body.append(root);
   const page = installScrollPage({ root, canvasWidth: 1600, canvasHeight: 900, document, window,
-    slides: [0, 1, 2].map((index) => ({ key: `key-${index}`, index,
-      html: `<section class="peitho-slide" data-slide-key="key-${index}">${content}</section>` })) });
+    slideData: slideData([0, 1, 2].map((index) => ({ key: `key-${index}`, index,
+      html: `<section class="peitho-slide" data-slide-key="key-${index}">${content}</section>` }))) });
   cleanups.push(() => page.destroy());
   const wraps = Array.from(root.querySelectorAll<HTMLElement>(".peitho-scroll-wrap"));
   const tops = [0, 900, 1800];
@@ -205,15 +213,26 @@ it("debounces_scroll_idle_without_scrollend", () => {
   expect(scrolls[1]).toHaveBeenCalledTimes(1);
 });
 
-it.each([-8, 0, 8])("aligned_target_does_not_leave_pending_navigation (top=%s)", (top) => {
+it.each([-8, 0, 8])("aligned_idle_target_does_not_leave_pending_navigation (top=%s)", (top) => {
   const { scrolls, tops } = scrollPage();
-  key("End");
   tops[0] = top;
   key("Home");
   expect(scrolls[0]).not.toHaveBeenCalled();
   tops.splice(0, 3, -900, 0, 900);
   key("ArrowRight");
-  expect(scrolls[2]).toHaveBeenCalledTimes(2);
+  expect(scrolls[2]).toHaveBeenCalledTimes(1);
+});
+
+it.each([-8, 0, 8])("aligned_pending_target_cancels_inflight_scroll (top=%s)", (top) => {
+  const { scrolls, tops } = scrollPage();
+  key("ArrowRight");
+  tops[0] = top;
+  key("ArrowLeft");
+  expect(scrolls[0]).toHaveBeenCalledExactlyOnceWith({ behavior: "smooth", block: "start" });
+  tops.splice(0, 3, -900, 0, 900);
+  key("ArrowRight");
+  expect(scrolls[1]).toHaveBeenCalledTimes(2);
+  expect(scrolls[2]).not.toHaveBeenCalled();
 });
 
 it("destroy_clears_scroll_idle_timer_and_listener", () => {
@@ -366,8 +385,8 @@ function fonts(ready: Promise<unknown>): void {
 function captureOptions(content = ""): Parameters<typeof initializeSlideCapture>[0] {
   const root = document.createElement("div");
   document.body.append(root);
-  return { root, slides: [{ key: "selected", index: 7,
-    html: `<section class="peitho-slide" data-slide-key="selected">${content}</section>` }],
+  return { root, slideData: slideData([{ key: "selected", index: 7,
+    html: `<section class="peitho-slide" data-slide-key="selected">${content}</section>` }]),
     canvasWidth: 1600, width: 1280, document, window };
 }
 

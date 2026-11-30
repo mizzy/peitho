@@ -652,7 +652,7 @@ scoped to that script, and receive `peitho:shadow-mounted` after fitting.
 Clicking a slide, or pressing Space, PageDown, or ArrowRight, scrolls to the
 next slide. PageUp and ArrowLeft go back; if the current slide is partway
 scrolled, they first return to its top. Home and End go to the first and last
-slides. Enter and `p` are no longer navigation shortcuts.
+slides.
 
 Links, buttons, form fields, and selected text keep their click behavior.
 Keyboard ownership follows the distribution viewer: text entry keeps its keys

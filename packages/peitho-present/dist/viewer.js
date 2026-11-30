@@ -412,7 +412,7 @@ ${text}
 
   // src/scrollPage.ts
   function readSlides(input) {
-    return "slides" in input ? input.slides : JSON.parse(input.slideData.textContent ?? "");
+    return JSON.parse(input.slideData.textContent ?? "");
   }
   function mountSlide(entry, container, doc, win) {
     shadowMountedBacklog(win);
@@ -483,10 +483,7 @@ ${text}
     const go = (index) => {
       if (index < 0 || index >= wraps.length) return;
       const wrap = wraps[index];
-      if (Math.abs(wrap.getBoundingClientRect().top) <= 8) {
-        pendingTarget = null;
-        return;
-      }
+      if (pendingTarget === null && Math.abs(wrap.getBoundingClientRect().top) <= 8) return;
       pendingTarget = index;
       wrap.scrollIntoView({ behavior: "smooth", block: "start" });
     };

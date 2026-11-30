@@ -1206,7 +1206,13 @@ fn export_og_image(
         resolution.height(),
         CHROME_ONE_SHOT_TIMEOUT,
     );
-    let _ = out.remove_file("og-capture.html");
+    if let Err(err) = out.remove_file("og-capture.html") {
+        eprintln!(
+            "{}failed to remove temporary OG capture {}: {err}",
+            LabelStyle::for_stderr().warning(),
+            out.join("og-capture.html").display()
+        );
+    }
     result?;
     let page_url = base_url.0.clone();
     Ok(peitho_core::ScrollOg {
@@ -3894,10 +3900,10 @@ impl CdpExportKind {
         }
     }
 
-    fn page(self) -> &'static str {
+    fn help(self) -> &'static str {
         match self {
-            Self::Pdf => "pdf.html",
-            Self::Og => "og-capture.html",
+            Self::Pdf => "if an export workspace was kept, inspect its pdf.html and the Chrome stderr above",
+            Self::Og => "inspect the Chrome stderr above; check the selected slide for layout script errors and fonts or images that failed to load",
         }
     }
 }
@@ -4110,10 +4116,7 @@ fn cdp_export_error(
         })
         .unwrap_or_default();
     miette::miette!(
-        help = format!(
-            "if an export workspace was kept, inspect its {} and the Chrome stderr above",
-            kind.page()
-        ),
+        help = kind.help(),
         "Chrome {} export failed\ncaused by: {err}\nstderr: {stderr}{cleanup}",
         kind.label()
     )
@@ -4128,7 +4131,9 @@ fn absolute_path_for_output(out: &Path) -> miette::Result<PathBuf> {
 
 fn file_url(path: &Path) -> miette::Result<String> {
     let abs = absolute_path_for_output(path)?;
-    Ok(format!("file://{}", abs.display()))
+    url::Url::from_file_path(&abs)
+        .map(|url| url.to_string())
+        .map_err(|()| miette::miette!("failed to construct a file URL for {}", abs.display()))
 }
 
 struct PublishDistribution {
@@ -4946,10 +4951,7 @@ fn present(options: PresentOptions) -> miette::Result<()> {
         validate_rehearsal_sections(&artifacts)?;
     }
     let output = OutputRoot::new(&cache, &artifacts.input_paths)?;
-    if cache.exists() {
-        fs::remove_dir_all(&cache).into_diagnostic()?;
-    }
-    fs::create_dir_all(&cache).into_diagnostic()?;
+    output.reset()?;
     if options.no_serve {
         emit_present_cache(&output, &artifacts, options.shell.as_deref(), false, false)?;
         println!("generated present cache at {}", cache.display());
@@ -5568,7 +5570,7 @@ fn emit_initial_preview_root(
         Ok(artifacts) => {
             let output = OutputRoot::new(cache, &artifacts.input_paths)?;
             let root = emit_preview_cache_generation(&output, 0, &artifacts)?;
-            prune_preview_cache_generations(cache, 0)?;
+            prune_preview_cache_generations(&output, 0)?;
             generation_sources.record(0, artifacts.combined_source);
             Ok(root)
         }
@@ -5577,7 +5579,7 @@ fn emit_initial_preview_root(
             writeln!(stderr, "build failed:\n{}", render_diagnostic(&err)).into_diagnostic()?;
             stderr.flush().into_diagnostic()?;
             let root = emit_preview_error_page(&output, 0, &plain_diagnostic_text(&err))?;
-            prune_preview_cache_generations(cache, 0)?;
+            prune_preview_cache_generations(&output, 0)?;
             Ok(root)
         }
     }
@@ -5599,7 +5601,7 @@ fn rebuild_preview_once_for_watch(
         generation_sources.record(generation, artifacts.combined_source);
         server.swap_root(root);
         server.broadcast_reload();
-        prune_preview_cache_generations(cache, generation)?;
+        prune_preview_cache_generations(&output, generation)?;
         Ok(slide_count)
     }) {
         Ok(slide_count) => {
@@ -5744,14 +5746,9 @@ fn emit_preview_cache_generation(
     generation: u64,
     artifacts: &BuildArtifacts,
 ) -> miette::Result<PathBuf> {
-    let generation_root = cache.child(preview_generation_dir(Path::new(""), generation))?;
+    let generation_root = cache.child(preview_generation_name(generation))?;
     let generation_dir = generation_root.path().to_path_buf();
-    fs::create_dir_all(cache.path()).into_diagnostic()?;
-    // Whole generation directories are peitho-private cache roots, not author output roots.
-    if generation_dir.exists() {
-        fs::remove_dir_all(&generation_dir).into_diagnostic()?;
-    }
-    fs::create_dir_all(&generation_dir).into_diagnostic()?;
+    generation_root.reset()?;
     write_shared_assets(&generation_root, artifacts)?;
     write_font_scope_css(&generation_root, artifacts)?;
     write_slide_fragments(&generation_root, &artifacts.rendered)?;
@@ -5783,13 +5780,9 @@ fn emit_preview_error_page(
     generation: u64,
     error: &str,
 ) -> miette::Result<PathBuf> {
-    let generation_root = cache.child(preview_generation_dir(Path::new(""), generation))?;
+    let generation_root = cache.child(preview_generation_name(generation))?;
     let generation_dir = generation_root.path().to_path_buf();
-    fs::create_dir_all(cache.path()).into_diagnostic()?;
-    if generation_dir.exists() {
-        fs::remove_dir_all(&generation_dir).into_diagnostic()?;
-    }
-    fs::create_dir_all(&generation_dir).into_diagnostic()?;
+    generation_root.reset()?;
     generation_root
         .write_file(
             "index.html",
@@ -5799,12 +5792,15 @@ fn emit_preview_error_page(
     Ok(generation_dir)
 }
 
-fn preview_generation_dir(cache: &Path, generation: u64) -> PathBuf {
-    cache.join(format!("build-{generation}"))
+fn preview_generation_name(generation: u64) -> String {
+    format!("build-{generation}")
 }
 
-fn prune_preview_cache_generations(cache: &Path, current_generation: u64) -> miette::Result<()> {
-    let Ok(entries) = fs::read_dir(cache) else {
+fn prune_preview_cache_generations(
+    cache: &OutputRoot,
+    current_generation: u64,
+) -> miette::Result<()> {
+    let Ok(entries) = fs::read_dir(cache.path()) else {
         return Ok(());
     };
     let keep_previous = current_generation.saturating_sub(1);
@@ -5818,7 +5814,7 @@ fn prune_preview_cache_generations(cache: &Path, current_generation: u64) -> mie
             continue;
         };
         if generation != current_generation && generation != keep_previous {
-            fs::remove_dir_all(path).into_diagnostic()?;
+            cache.clear_dir(entry.file_name())?;
         }
     }
     Ok(())
@@ -12468,6 +12464,24 @@ exec sleep 30
         assert!(!help.contains("export command"), "actual help: {help}");
     }
 
+    #[test]
+    fn file_url_encodes_reserved_path_characters_for_every_export_surface() {
+        for page in ["og-capture.html", "pdf.html", "lint.html"] {
+            let path = Path::new("talk #1/50% done").join(page);
+            let encoded = file_url(&path).unwrap();
+            let url = url::Url::parse(&encoded).unwrap();
+            assert!(url.fragment().is_none(), "{encoded}");
+            assert!(url.query().is_none(), "{encoded}");
+            for escape in ["%23", "%25", "%20"] {
+                assert!(encoded.contains(escape), "{encoded}");
+            }
+            assert_eq!(
+                url.to_file_path().unwrap(),
+                absolute_path_for_output(&path).unwrap()
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn og_cdp_early_exit_and_timeout_report_stderr_and_reap_chrome() {
@@ -12504,7 +12518,11 @@ exec sleep 30
                 message.contains("stderr: OG diagnostic sentinel"),
                 "{message}"
             );
-            assert!(err.help().unwrap().to_string().contains("og-capture.html"));
+            let help = err.help().unwrap().to_string();
+            assert!(!help.contains("og-capture.html"), "{help}");
+            for detail in ["selected slide", "layout script", "fonts", "images"] {
+                assert!(help.contains(detail), "{help}");
+            }
             assert!(!png.exists());
             let pid = fs::read_to_string(pid_file).unwrap();
             let status = std::process::Command::new("/bin/kill")
@@ -13987,7 +14005,7 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
             .unwrap();
         emit_preview_cache_generation(&test_output_root(&cache, &artifacts), 2, &artifacts)
             .unwrap();
-        prune_preview_cache_generations(&cache, 2).unwrap();
+        prune_preview_cache_generations(&test_output_root(&cache, &artifacts), 2).unwrap();
 
         assert!(!cache.join("build-0").exists());
         assert!(cache.join("build-1").is_dir());
@@ -14342,7 +14360,7 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
         // The terminal sink renders the full diagnostic, but the HTML sink must
         // receive the flat message so escape codes never reach the browser.
         let html =
-            fs::read_to_string(preview_generation_dir(&cache, 0).join("index.html")).unwrap();
+            fs::read_to_string(cache.join(preview_generation_name(0)).join("index.html")).unwrap();
         assert!(!html.contains('\u{1b}'), "actual html: {html}");
     }
 

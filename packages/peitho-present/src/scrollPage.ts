@@ -10,13 +10,13 @@ type SurfaceOptions = {
   document: Document;
   window: Window;
 };
-type SlideInput = { slides: ReadonlyArray<SlideRecord> } | { slideData: HTMLElement };
+type SlideInput = { slideData: HTMLElement };
 type PageOptions = SurfaceOptions & SlideInput & { canvasHeight: number };
 type CaptureOptions = SurfaceOptions & SlideInput & { width: number };
 type MountedSlide = { entry: SlideRecord; sections: HTMLElement[] };
 
 function readSlides(input: SlideInput): ReadonlyArray<SlideRecord> {
-  return "slides" in input ? input.slides : JSON.parse(input.slideData.textContent ?? "");
+  return JSON.parse(input.slideData.textContent ?? "");
 }
 
 export function mountSlide(
@@ -95,10 +95,7 @@ function mountScrollPage(options: PageOptions, slides: ReadonlyArray<SlideRecord
   const go = (index: number): void => {
     if (index < 0 || index >= wraps.length) return;
     const wrap = wraps[index]!;
-    if (Math.abs(wrap.getBoundingClientRect().top) <= 8) {
-      pendingTarget = null;
-      return;
-    }
+    if (pendingTarget === null && Math.abs(wrap.getBoundingClientRect().top) <= 8) return;
     pendingTarget = index;
     wrap.scrollIntoView({ behavior: "smooth", block: "start" });
   };

@@ -172,17 +172,18 @@ Markdown.
 | presenter panes, remote preview | yes | mirrors: their slides are inert, so a click never operates a copy the audience does not see |
 | `peitho preview` | stage only | filmstrip thumbnails never run scripts, so whatever a script draws is missing from them |
 | `peitho build` (`dist/`) | yes | again on every visit to the slide |
+| `peitho export html` | yes | once per slide at load; root is its light-DOM `.peitho-slide` section |
 | `peitho export pdf`, `peitho lint` | yes | the page is parsed once; nothing re-runs |
 
 ### Finding your own slide
 
-Each slide lives in its own shadow root, so `document.querySelector` inside a
-layout script does not see the slide the script belongs to, and
+Present and preview mount each slide in its own shadow root, so
+`document.querySelector` inside a layout script does not see its slide, and
 `document.currentScript` is `null` there. Instead, peitho announces every
 slide it mounts with a `peitho:shadow-mounted` event whose `detail` is
 `{ root, key, index }`. `root` is the slide's shadow root, or the slide's
 `<section class="peitho-slide">` element where there is no shadow root (the
-distribution viewer, PDF, lint). The same objects are also kept in the
+distribution viewer, HTML export, PDF, lint). The same objects are also kept in the
 `window.__peithoShadowRoots` array, which exists before any layout script
 runs, so a script that loads later can still find every slide.
 
@@ -230,8 +231,8 @@ but it must not dispatch `peitho:navigate` or any other request.
 
 - Write every inline script so its declarations live inside a block, as the
   example does with its install guard. In `peitho present`, `peitho preview`,
-  and `dist/`, peitho wraps each classic inline script in its own function
-  scope, so a stray top-level `let` or `const` would not collide there — but
+  `dist/`, and `peitho export html`, peitho wraps each classic inline script
+  in its own function scope, so a stray top-level `let` or `const` would not collide there — but
   `peitho export pdf` and `peitho lint` render the page as-is, where two slides
   sharing a layout run the same script twice at top level and the second
   declaration throws "already declared". Publish anything shared as
