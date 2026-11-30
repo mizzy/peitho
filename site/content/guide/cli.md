@@ -639,10 +639,21 @@ slide fills one window, scaled to fit both its width and its height, and shows
 its final state, with no reveal steps and no speaker notes. Unlike PDF export,
 it does not need Chrome, except when you ask for a preview image.
 
-Clicking a slide, or pressing Space, Enter, or the right arrow key, scrolls to
-the next slide. The left arrow key and `p` go back. Links, buttons, form
-fields, and selected text keep their own behavior, so the click does not move
-on.
+Open `html/index.html` directly through `file://`; no server is needed. Share
+the output directory together with its assets and fonts. JavaScript is required,
+but the page fetches no manifest or slide fragments. Animated GIFs keep playing.
+Layout scripts run once per slide at load, with classic inline declarations
+scoped to that script, and receive `peitho:shadow-mounted` after fitting.
+
+Clicking a slide, or pressing Space, PageDown, or ArrowRight, scrolls to the
+next slide. PageUp and ArrowLeft go back; if the current slide is partway
+scrolled, they first return to its top. Home and End go to the first and last
+slides. Enter and `p` are no longer navigation shortcuts.
+
+Links, buttons, form fields, and selected text keep their click behavior.
+Keyboard ownership follows the distribution viewer: text entry keeps its keys
+except unshifted PageUp/PageDown, buttons keep Space, and range controls keep
+their arrows, Home/End, and PageUp/PageDown.
 
 `--title` sets the page title; without it the title is "Peitho Scroll Export".
 
@@ -655,9 +666,17 @@ peitho export html --og-slide 2 --base-url https://example.com/slides/talk/
 
 `--og-slide` takes a 1-based slide number that counts only published slides. It
 renders that slide to `og.png` in the output directory and adds the Open Graph
-and Twitter card tags to `index.html`, including the title when `--title` is set. `--base-url` must be an absolute
-`http(s)` URL, because crawlers ignore relative image addresses. The two flags
-go together, and this one needs Chrome like PDF export.
+and Twitter card tags to `index.html`, including the title when `--title` is
+set. `--base-url` must be an absolute `http(s)` URL; invalid values fail during
+argument parsing. HTTP/HTTPS scheme casing is accepted and the directory path
+is normalized to end in `/` before any query or fragment. The image URL resolves
+`og.png` against that directory, without the page's query or fragment.
+
+The two flags go together and need Chrome, like PDF export. Capture uses CDP
+and waits for the page to report that layout scripts, fonts, and images are
+ready before taking the PNG. Initialization or image failures fail the export.
+Exporting again without the OG flags removes a stale `og.png` and preserves
+unrelated output files.
 
 ## `peitho publish`
 

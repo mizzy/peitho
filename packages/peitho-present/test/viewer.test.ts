@@ -16,6 +16,8 @@ it("exports exactly the distribution viewer runtime surface", () => {
     "dropDisconnectedShadowMounted",
     "executeInlineScripts",
     "expandRevealStepPages",
+    "initializeSlideCapture",
+    "installScrollPage",
     "keyBelongsToTarget",
     "pointerBelongsToTarget",
     "readViewerPosition",

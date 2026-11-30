@@ -902,10 +902,34 @@ enum ExportCommand {
             long,
             value_name = "URL",
             requires = "og_slide",
+            value_parser = ScrollBaseUrl::parse,
             help = "Absolute URL the export directory will be served from"
         )]
-        base_url: Option<String>,
+        base_url: Option<ScrollBaseUrl>,
     },
+}
+
+#[derive(Debug, Clone)]
+struct ScrollBaseUrl(url::Url);
+
+impl ScrollBaseUrl {
+    fn parse(value: &str) -> Result<Self, String> {
+        let invalid = || format!("--base-url must be an absolute http(s) URL, got {value}");
+        let mut url = url::Url::parse(value).map_err(|_| invalid())?;
+        if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+            return Err(invalid());
+        }
+        if !url.path().ends_with('/') {
+            url.set_path(&format!("{}/", url.path()));
+        }
+        Ok(Self(url))
+    }
+}
+
+impl std::fmt::Display for ScrollBaseUrl {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(formatter)
+    }
 }
 
 /// Built-in defaults compiled from the repository's own layout and theme,
@@ -1117,14 +1141,21 @@ fn export_html(
     input: PathBuf,
     out: Option<PathBuf>,
     title: Option<String>,
-    og: Option<(usize, String)>,
+    og: Option<(usize, ScrollBaseUrl)>,
 ) -> miette::Result<()> {
     let artifacts = build_artifacts(&input)?;
     let out = out.unwrap_or_else(|| input.with_file_name("html"));
     write_shared_assets(&out, &artifacts)?;
     let og_settings = match og {
         Some((slide, base_url)) => Some(export_og_image(&artifacts, &out, slide, &base_url)?),
-        None => None,
+        None => {
+            match fs::remove_file(out.join("og.png")) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err).into_diagnostic(),
+            }
+            None
+        }
     };
     fs::write(
         out.join("index.html"),
@@ -1149,14 +1180,8 @@ fn export_og_image(
     artifacts: &BuildArtifacts,
     out: &Path,
     slide: usize,
-    base_url: &str,
+    base_url: &ScrollBaseUrl,
 ) -> miette::Result<peitho_core::ScrollOg> {
-    if !(base_url.starts_with("https://") || base_url.starts_with("http://")) {
-        return Err(miette::miette!(
-            help = "pass the full address, e.g. https://example.com/slides/talk/",
-            "--base-url must be an absolute http(s) URL, got {base_url}"
-        ));
-    }
     let capture_html = peitho_core::render_slide_capture_document(&artifacts.rendered, slide)
         .ok_or_else(|| {
             miette::miette!(
@@ -1169,38 +1194,20 @@ fn export_og_image(
     let chrome = locate_chrome()?;
     let capture_path = out.join("og-capture.html");
     fs::write(&capture_path, capture_html).into_diagnostic()?;
-    let profile = tempfile::tempdir().into_diagnostic()?;
     let png_path = out.join("og.png");
-    let args = vec![
-        OsString::from("--headless=new"),
-        OsString::from("--disable-gpu"),
-        OsString::from("--no-sandbox"),
-        OsString::from("--hide-scrollbars"),
-        OsString::from(format!("--user-data-dir={}", profile.path().display())),
-        OsString::from(format!(
-            "--window-size={},{}",
-            resolution.width(),
-            resolution.height()
-        )),
-        OsString::from("--force-device-scale-factor=1"),
-        OsString::from(format!("--screenshot={}", png_path.display())),
-        OsString::from(file_url(&capture_path)?),
-    ];
-    let result = run_one_shot_chrome(
+    let result = run_chrome_capture_with_timeout(
         &chrome,
-        &args,
-        ChromeCompletion::PngWritten,
+        &capture_path,
+        &png_path,
+        resolution.width(),
+        resolution.height(),
         CHROME_ONE_SHOT_TIMEOUT,
     );
     let _ = fs::remove_file(&capture_path);
     result?;
-    let page_url = if base_url.ends_with('/') {
-        base_url.to_owned()
-    } else {
-        format!("{base_url}/")
-    };
+    let page_url = base_url.0.clone();
     Ok(peitho_core::ScrollOg {
-        image_url: format!("{page_url}og.png"),
+        image_url: page_url.join("og.png").expect("validated HTTP(S) base URL"),
         page_url,
         image_width: resolution.width(),
         image_height: resolution.height(),
@@ -3728,46 +3735,119 @@ fn run_chrome_print_with_timeout(
 ) -> miette::Result<()> {
     let abs_out = absolute_path_for_output(out)?;
     let profile = workspace.join("chrome-profile");
-    fs::create_dir_all(&profile).into_diagnostic()?;
-    let pdf_html = workspace.join("pdf.html");
-    let url = file_url(&pdf_html)?;
-    let args = chrome_export_args(&profile);
-    let deadline = Instant::now() + timeout;
-    let mut process = CdpChromeProcess::spawn(chrome, &args)?;
+    let url = file_url(&workspace.join("pdf.html"))?;
+    run_chrome_cdp_with_timeout(
+        chrome,
+        &profile,
+        timeout,
+        CdpExportKind::Pdf,
+        |client, deadline| {
+            client.page_enable(deadline)?;
+            client.page_navigate(&url, deadline)?;
+            cdp::wait_for_pdf_flattening(client, deadline)?;
+            client.ensure_status_succeeded(
+                cdp::SHADOW_MOUNTED_ERROR_EXPRESSION,
+                "PDF slide initialization",
+                deadline,
+            )?;
+            client.ensure_status_succeeded(
+                cdp::PDF_STEP_PAGES_ERROR_EXPRESSION,
+                "PDF reveal-step page expansion",
+                deadline,
+            )?;
+            let pdf = client.page_print_to_pdf(deadline)?;
+            if pdf.is_empty() {
+                return Err(miette::miette!(
+                    "Chrome Page.printToPDF returned an empty PDF"
+                ));
+            }
+            fs::write(&abs_out, pdf).map_err(|err| {
+                miette::miette!(
+                    "failed to write Chrome PDF output at {}: {err}",
+                    abs_out.display()
+                )
+            })?;
+            Ok(())
+        },
+    )
+}
 
+fn run_chrome_capture_with_timeout(
+    chrome: &Path,
+    capture: &Path,
+    out: &Path,
+    width: u32,
+    height: u32,
+    timeout: Duration,
+) -> miette::Result<()> {
+    let abs_out = absolute_path_for_output(out)?;
+    let profile = tempfile::tempdir().into_diagnostic()?;
+    let url = file_url(capture)?;
+    run_chrome_cdp_with_timeout(
+        chrome,
+        profile.path(),
+        timeout,
+        CdpExportKind::Og,
+        |client, deadline| {
+            let png = client.capture_og_png(&url, width, height, deadline)?;
+            fs::write(&abs_out, png).map_err(|err| {
+                miette::miette!(
+                    "failed to write Chrome PNG output at {}: {err}",
+                    abs_out.display()
+                )
+            })?;
+            Ok(())
+        },
+    )
+}
+
+#[derive(Clone, Copy)]
+enum CdpExportKind {
+    Pdf,
+    Og,
+}
+
+impl CdpExportKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Pdf => "PDF",
+            Self::Og => "OG PNG",
+        }
+    }
+
+    fn operation(self) -> &'static str {
+        match self {
+            Self::Pdf => "ordered PDF printing",
+            Self::Og => "ordered OG PNG capture",
+        }
+    }
+
+    fn page(self) -> &'static str {
+        match self {
+            Self::Pdf => "pdf.html",
+            Self::Og => "og-capture.html",
+        }
+    }
+}
+
+fn run_chrome_cdp_with_timeout(
+    chrome: &Path,
+    profile: &Path,
+    timeout: Duration,
+    kind: CdpExportKind,
+    export: impl FnOnce(&mut cdp::CdpClient, Instant) -> miette::Result<()>,
+) -> miette::Result<()> {
+    fs::create_dir_all(profile).into_diagnostic()?;
+    let args = chrome_export_args(profile);
+    let deadline = Instant::now() + timeout;
+    let mut process = CdpChromeProcess::spawn(chrome, &args, kind)?;
     let result = (|| {
-        let port = cdp::wait_for_devtools_port(&profile, deadline, || {
+        let port = cdp::wait_for_devtools_port(profile, deadline, || {
             process.ensure_running_before_devtools_port()
         })?;
         let discovered_url = cdp::fetch_page_websocket_url(port, deadline)?;
         let mut client = cdp::CdpClient::connect(port, &discovered_url, deadline)?;
-        client.page_enable(deadline)?;
-        client.page_navigate(&url, deadline)?;
-        cdp::wait_for_pdf_flattening(&mut client, deadline)?;
-        client.ensure_pdf_status_succeeded(
-            cdp::SHADOW_MOUNTED_ERROR_EXPRESSION,
-            "PDF slide initialization",
-            deadline,
-        )?;
-        client.ensure_pdf_status_succeeded(
-            cdp::PDF_STEP_PAGES_ERROR_EXPRESSION,
-            "PDF reveal-step page expansion",
-            deadline,
-        )?;
-
-        let pdf = client.page_print_to_pdf(deadline)?;
-        if pdf.is_empty() {
-            return Err(miette::miette!(
-                "Chrome Page.printToPDF returned an empty PDF"
-            ));
-        }
-        fs::write(&abs_out, pdf).map_err(|err| {
-            miette::miette!(
-                "failed to write Chrome PDF output at {}: {err}",
-                abs_out.display()
-            )
-        })?;
-
+        export(&mut client, deadline)?;
         best_effort_cdp_shutdown(
             &mut process,
             POST_PRINT_SHUTDOWN_GRACE,
@@ -3775,10 +3855,9 @@ fn run_chrome_print_with_timeout(
         );
         Ok(())
     })();
-
     match result {
         Ok(()) => Ok(()),
-        Err(err) => Err(cdp_export_error(&mut process, err)),
+        Err(err) => Err(cdp_export_error(&mut process, err, kind)),
     }
 }
 
@@ -3802,7 +3881,7 @@ struct CdpChromeProcess {
 }
 
 impl CdpChromeProcess {
-    fn spawn(chrome: &Path, args: &[OsString]) -> miette::Result<Self> {
+    fn spawn(chrome: &Path, args: &[OsString], kind: CdpExportKind) -> miette::Result<Self> {
         let mut child = std::process::Command::new(chrome)
             .args(args)
             .stdin(Stdio::null())
@@ -3812,14 +3891,16 @@ impl CdpChromeProcess {
             .map_err(|err| {
                 miette::miette!(
                     help = "install Google Chrome or set PEITHO_CHROME_PATH=<absolute-path>",
-                    "failed to run Chrome at {} for ordered PDF printing\ncaused by: {err}",
-                    chrome.display()
+                    "failed to run Chrome at {} for {}\ncaused by: {err}",
+                    chrome.display(),
+                    kind.operation()
                 )
             })?;
         let Some(stderr_pipe) = child.stderr.take() else {
             let _ = kill_and_reap_process_child(&mut child);
             return Err(miette::miette!(
-                "failed to capture Chrome stderr for ordered PDF printing"
+                "failed to capture Chrome stderr for {}",
+                kind.operation()
             ));
         };
         let (stderr_tx, stderr_rx) = mpsc::channel();
@@ -3936,7 +4017,11 @@ impl Drop for CdpChromeProcess {
     }
 }
 
-fn cdp_export_error(process: &mut CdpChromeProcess, err: miette::Error) -> miette::Error {
+fn cdp_export_error(
+    process: &mut CdpChromeProcess,
+    err: miette::Error,
+    kind: CdpExportKind,
+) -> miette::Error {
     let cleanup_error = process.kill_and_reap().err();
     if cleanup_error.is_none() {
         process.join_stderr_reader();
@@ -3953,8 +4038,12 @@ fn cdp_export_error(process: &mut CdpChromeProcess, err: miette::Error) -> miett
         })
         .unwrap_or_default();
     miette::miette!(
-        help = "if an export workspace was kept, inspect its pdf.html and the Chrome stderr above",
-        "Chrome PDF export failed\ncaused by: {err}\nstderr: {stderr}{cleanup}"
+        help = format!(
+            "if an export workspace was kept, inspect its {} and the Chrome stderr above",
+            kind.page()
+        ),
+        "Chrome {} export failed\ncaused by: {err}\nstderr: {stderr}{cleanup}",
+        kind.label()
     )
 }
 
@@ -12234,6 +12323,50 @@ exec sleep 30
 
     #[cfg(unix)]
     #[test]
+    fn og_cdp_early_exit_and_timeout_report_stderr_and_reap_chrome() {
+        use std::os::unix::fs::PermissionsExt;
+        for (body, expected) in [
+            ("exit 23", "before publishing DevToolsActivePort"),
+            ("exec sleep 30", "timed out"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let fake = dir.path().join("fake-chrome");
+            let pid_file = dir.path().join("pid");
+            write_script(&fake, &format!("#!/bin/sh\nprintf '%s' \"$$\" > '{}'\nprintf 'OG diagnostic sentinel\\n' >&2\n{body}\n", pid_file.display()));
+            fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+            let capture = dir.path().join("og-capture.html");
+            let png = dir.path().join("og.png");
+            fs::write(&capture, "<!doctype html>").unwrap();
+            let err = run_chrome_capture_with_timeout(
+                &fake,
+                &capture,
+                &png,
+                1280,
+                720,
+                Duration::from_millis(500),
+            )
+            .unwrap_err();
+            let message = err.to_string();
+            assert!(message.contains("Chrome OG PNG export failed"), "{message}");
+            assert!(message.contains(expected), "{message}");
+            assert!(
+                message.contains("stderr: OG diagnostic sentinel"),
+                "{message}"
+            );
+            assert!(err.help().unwrap().to_string().contains("og-capture.html"));
+            assert!(!png.exists());
+            let pid = fs::read_to_string(pid_file).unwrap();
+            let status = std::process::Command::new("/bin/kill")
+                .args(["-0", pid.trim()])
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(!status.success(), "fake Chrome was not reaped");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn cdp_export_port_timeout_reports_stderr_and_reaps_chrome() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -12354,7 +12487,8 @@ exec sleep 30
     #[test]
     fn cdp_post_print_shutdown_grace_reaps_lingering_chrome_without_failing() {
         let args = [OsString::from("-c"), OsString::from("exec sleep 30")];
-        let mut process = CdpChromeProcess::spawn(Path::new("/bin/sh"), &args).unwrap();
+        let mut process =
+            CdpChromeProcess::spawn(Path::new("/bin/sh"), &args, CdpExportKind::Pdf).unwrap();
         let pid = process.child.id();
 
         let started = Instant::now();
@@ -14288,38 +14422,153 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
     }
 
     #[test]
-    fn export_html_writes_every_slide_into_one_scrollable_page() {
-        let fixture = WatchFixture::new("# First\n\n---\n\n# Second\n\n<!-- private note -->\n");
+    fn export_html_without_og_removes_stale_png_only() {
+        let fixture = WatchFixture::new("# First\n");
         let out = fixture._dir.path().join("html-out");
-
+        fs::create_dir(&out).unwrap();
+        fs::write(out.join("og.png"), b"stale PNG").unwrap();
+        fs::write(out.join("sentinel.txt"), b"keep this").unwrap();
         export_html(fixture.options.input.clone(), Some(out.clone()), None, None).unwrap();
+        assert!(!out.join("og.png").exists());
+        assert_eq!(fs::read(out.join("sentinel.txt")).unwrap(), b"keep this");
+    }
 
+    #[test]
+    fn export_html_without_og_surfaces_png_cleanup_errors() {
+        let fixture = WatchFixture::new("# First\n");
+        let out = fixture._dir.path().join("html-out");
+        fs::create_dir_all(out.join("og.png")).unwrap();
+        assert!(export_html(fixture.options.input.clone(), Some(out), None, None).is_err());
+    }
+
+    fn scroll_output_records(html: &str) -> Vec<serde_json::Value> {
+        let mut data = String::new();
+        let mut mounts = 0;
+        let mut parsed_slides = 0;
+        let mut scripts = 0;
+        let mut stylesheets = Vec::new();
+        lol_html::rewrite_str(
+            html,
+            lol_html::RewriteStrSettings {
+                element_content_handlers: vec![
+                    lol_html::text!("#peitho-slide-data", |text| {
+                        data.push_str(text.as_str());
+                        Ok(())
+                    }),
+                    lol_html::element!("main#peitho-scroll", |_| {
+                        mounts += 1;
+                        Ok(())
+                    }),
+                    lol_html::element!(".peitho-slide", |_| {
+                        parsed_slides += 1;
+                        Ok(())
+                    }),
+                    lol_html::element!("script:not([type='application/json'])", |_| {
+                        scripts += 1;
+                        Ok(())
+                    }),
+                    lol_html::element!("link[rel='stylesheet']", |el| {
+                        stylesheets.push(el.get_attribute("href").unwrap());
+                        Ok(())
+                    }),
+                ],
+                ..lol_html::RewriteStrSettings::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(mounts, 1);
+        assert_eq!(parsed_slides, 0);
+        assert_eq!(scripts, 1);
+        assert_eq!(stylesheets, ["peitho.css"]);
+        serde_json::from_str(&data).unwrap()
+    }
+
+    #[test]
+    fn export_html_writes_every_slide_into_one_scrollable_page() {
+        let fixture = WatchFixture::new("---\npublic_reveal: steps\n---\n# First\n\n<!-- private first note -->\n\n::: {reveal}\n\n- Revealed item\n\n:::\n\n---\n\n<!-- {\"present_only\":true} -->\n# Live secret\n\n---\n\n# Second\n\n<!-- private second note -->\n");
+        let out = fixture._dir.path().join("html-out");
+        export_html(fixture.options.input.clone(), Some(out.clone()), None, None).unwrap();
         let html = fs::read_to_string(out.join("index.html")).unwrap();
-        assert!(html.contains(r#"data-slide-key="first""#));
-        assert!(html.contains(r#"data-slide-key="second""#));
-        assert!(html.contains("peitho-scroll-wrap"));
-        assert!(html.contains(r#"event.key === "ArrowRight""#));
-        assert!(html.contains(r#"event.key === "p""#));
-        assert!(!html.contains("private note"));
+        let records = scroll_output_records(&html);
+        assert_eq!(
+            records
+                .iter()
+                .map(|entry| entry["key"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+        assert_eq!(
+            records
+                .iter()
+                .map(|entry| entry["index"].as_u64().unwrap())
+                .collect::<Vec<_>>(),
+            [0, 1]
+        );
+        for entry in &records {
+            let slide = entry["html"].as_str().unwrap();
+            assert_eq!(peitho_core::find_edit_annotation(slide).unwrap(), None);
+            assert!(!slide.contains("private"));
+            assert!(!slide.contains("Live secret"));
+            let mut sections = 0;
+            let mut hidden = 0;
+            lol_html::rewrite_str(
+                slide,
+                lol_html::RewriteStrSettings {
+                    element_content_handlers: vec![
+                        lol_html::element!("section.peitho-slide", |el| {
+                            assert_eq!(
+                                el.get_attribute("data-slide-key").as_deref(),
+                                entry["key"].as_str()
+                            );
+                            sections += 1;
+                            Ok(())
+                        }),
+                        lol_html::element!("[data-reveal-hidden]", |_| {
+                            hidden += 1;
+                            Ok(())
+                        }),
+                    ],
+                    ..lol_html::RewriteStrSettings::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(sections, 1);
+            assert_eq!(hidden, 0);
+        }
         assert!(out.join("peitho.css").is_file());
+        assert!(!out.join("notes.json").exists());
+        assert!(!out.join("sources.json").exists());
+        assert!(!out.join("manifest.json").exists());
+        assert!(!out.join("slides").exists());
     }
 
     #[test]
     fn export_html_title_sets_the_page_title_and_escapes_it() {
         let fixture = WatchFixture::new("# First\n");
         let out = fixture._dir.path().join("html-out");
-
+        let title = r#"A & "talk" <one>"#;
         export_html(
             fixture.options.input.clone(),
             Some(out.clone()),
-            Some(r#"A "talk" <one>"#.to_owned()),
+            Some(title.to_owned()),
             None,
         )
         .unwrap();
-
         let html = fs::read_to_string(out.join("index.html")).unwrap();
-        assert!(html.contains("<title>A &quot;talk&quot; &lt;one&gt;</title>"));
-        assert!(!html.contains("Peitho Scroll Export"));
+        scroll_output_records(&html);
+        let mut text = String::new();
+        lol_html::rewrite_str(
+            &html,
+            lol_html::RewriteStrSettings {
+                element_content_handlers: vec![lol_html::text!("title", |chunk| {
+                    text.push_str(chunk.as_str());
+                    Ok(())
+                })],
+                ..lol_html::RewriteStrSettings::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(html_escape::decode_html_entities(&text), title);
     }
 
     #[test]
@@ -14330,6 +14579,58 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
 
         let dir = fixture.options.input.parent().unwrap().join("html");
         assert!(dir.join("index.html").is_file());
+    }
+
+    #[test]
+    fn export_html_base_url_is_typed_and_normalized() {
+        for (raw, expected) in [
+            ("HTTPS://Example.COM/talk", "https://example.com/talk/"),
+            ("HTTP://example.com/a/b/", "http://example.com/a/b/"),
+            (
+                "https://example.com/a/b?x=1&y=2#part",
+                "https://example.com/a/b/?x=1&y=2#part",
+            ),
+        ] {
+            let cli = Cli::try_parse_from([
+                "peitho",
+                "export",
+                "html",
+                "missing.md",
+                "--og-slide",
+                "1",
+                "--base-url",
+                raw,
+            ])
+            .unwrap();
+            let Command::Export {
+                command: ExportCommand::Html { base_url, .. },
+            } = cli.command
+            else {
+                panic!("expected export html");
+            };
+            assert_eq!(base_url.unwrap().to_string(), expected);
+        }
+        for raw in [
+            "/slides/",
+            "relative",
+            "https://",
+            "https://[bad",
+            "ftp://example.com/",
+            "data:text/html,hello",
+        ] {
+            let err = Cli::try_parse_from([
+                "peitho",
+                "export",
+                "html",
+                "missing.md",
+                "--og-slide",
+                "1",
+                "--base-url",
+                raw,
+            ])
+            .unwrap_err();
+            assert!(err.to_string().contains("absolute http(s) URL"), "{err}");
+        }
     }
 
     #[test]
@@ -14352,27 +14653,23 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
     }
 
     #[test]
-    fn export_html_og_rejects_relative_base_url_and_bad_slide_before_chrome() {
+    fn export_html_og_rejects_bad_slide_before_chrome() {
         let fixture = WatchFixture::new("# First\n");
         let out = fixture._dir.path().join("html-out");
 
-        let err = export_html(
-            fixture.options.input.clone(),
-            Some(out.clone()),
-            None,
-            Some((1, "/slides/".to_owned())),
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("absolute http(s) URL"), "{err}");
-
-        let err = export_html(
-            fixture.options.input.clone(),
-            Some(out),
-            None,
-            Some((9, "https://example.com/talk/".to_owned())),
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("out of range"), "{err}");
+        for slide in [0, 9] {
+            let err = export_html(
+                fixture.options.input.clone(),
+                Some(out.clone()),
+                None,
+                Some((
+                    slide,
+                    ScrollBaseUrl::parse("https://example.com/talk/").unwrap(),
+                )),
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("out of range"), "{err}");
+        }
     }
 
     #[test]

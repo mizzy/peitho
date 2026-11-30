@@ -10,7 +10,7 @@ const navigationKeyMap = new Map<string, NavigateTarget>([
   ["End", "last"]
 ]);
 
-const keyMap = new Map<string, NavigateTarget>([...navigationKeyMap, [" ", "next"]]);
+export const keyMap: ReadonlyMap<string, NavigateTarget> = new Map([...navigationKeyMap, [" ", "next"]]);
 
 export type ChordModifierEvent = Pick<KeyboardEvent, "metaKey" | "ctrlKey" | "altKey">;
 

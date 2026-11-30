@@ -29,6 +29,8 @@ var PeithoViewer = (() => {
     dropDisconnectedShadowMounted: () => dropDisconnectedShadowMounted,
     executeInlineScripts: () => executeInlineScripts,
     expandRevealStepPages: () => expandRevealStepPages,
+    initializeSlideCapture: () => initializeSlideCapture,
+    installScrollPage: () => installScrollPage,
     keyBelongsToTarget: () => keyBelongsToTarget,
     pointerBelongsToTarget: () => pointerBelongsToTarget,
     readViewerPosition: () => readViewerPosition,
@@ -359,6 +361,207 @@ ${text}
         wrap.before(copy);
       }
       applyStepState(wrap, stepCount);
+    }
+  }
+
+  // src/keyboard.ts
+  var navigationKeyMap = /* @__PURE__ */ new Map([
+    ["ArrowRight", "next"],
+    ["PageDown", "next"],
+    ["ArrowLeft", "prev"],
+    ["PageUp", "prev"],
+    ["Home", "first"],
+    ["End", "last"]
+  ]);
+  var keyMap = new Map([...navigationKeyMap, [" ", "next"]]);
+  function hasChordModifier(event) {
+    return event.metaKey || event.ctrlKey || event.altKey;
+  }
+  function isComposingKey(event) {
+    return event.isComposing || event.keyCode === 229;
+  }
+
+  // src/scrollPage.ts
+  function mountSlide(entry, container, layout, doc, win) {
+    shadowMountedBacklog(win);
+    container.innerHTML = entry.html;
+    const sections = Array.from(container.querySelectorAll(".peitho-slide"));
+    executeInlineScripts(container, doc);
+    layout();
+    for (const section of sections) {
+      if (!section.isConnected) continue;
+      announceShadowMounted(section, { root: section, key: entry.key, index: entry.index }, win);
+    }
+  }
+  function installScrollPage(options) {
+    const { root, slides, canvasWidth, canvasHeight, document: doc, window: win } = options;
+    shadowMountedBacklog(win);
+    const wraps = [];
+    const fit = () => {
+      const width = doc.documentElement.clientWidth;
+      const height = win.innerHeight;
+      const scale = Math.min(width / canvasWidth, height / canvasHeight);
+      for (const wrap of wraps) {
+        const stage = wrap.firstElementChild;
+        const fitted = stage.firstElementChild;
+        wrap.style.height = `${height}px`;
+        stage.style.width = `${canvasWidth * scale}px`;
+        stage.style.height = `${canvasHeight * scale}px`;
+        fitted.style.transform = `scale(${scale})`;
+      }
+    };
+    for (const entry of slides) {
+      const wrap = doc.createElement("div");
+      wrap.className = "peitho-scroll-wrap";
+      const stage = doc.createElement("div");
+      stage.className = "peitho-scroll-stage";
+      const fitted = doc.createElement("div");
+      fitted.className = "peitho-scroll-fit";
+      stage.append(fitted);
+      wrap.append(stage);
+      root.append(wrap);
+      wraps.push(wrap);
+      mountSlide(entry, fitted, fit, doc, win);
+    }
+    let pendingTarget = null;
+    const currentFromGeometry = () => {
+      let current = 0;
+      wraps.forEach((wrap, index) => {
+        if (wrap.getBoundingClientRect().top <= 8) current = index;
+      });
+      return current;
+    };
+    const go = (index) => {
+      if (index < 0 || index >= wraps.length) return;
+      pendingTarget = index;
+      wraps[index].scrollIntoView({ behavior: "smooth", block: "start" });
+    };
+    const navigate = (to) => {
+      if (wraps.length === 0) return;
+      const current = pendingTarget ?? currentFromGeometry();
+      if (to === "next") go(current + 1);
+      else if (to === "prev") {
+        const pastTop = pendingTarget === null && wraps[current].getBoundingClientRect().top < -8;
+        go(pastTop ? current : current - 1);
+      } else if (to === "first") go(0);
+      else if (to === "last") go(wraps.length - 1);
+    };
+    const onKeyDown = (event) => {
+      if (hasChordModifier(event)) return;
+      if (keyBelongsToTarget(event)) return;
+      if (isComposingKey(event) || event.defaultPrevented) return;
+      const to = keyMap.get(event.key);
+      if (to === void 0) return;
+      event.preventDefault();
+      navigate(to);
+    };
+    const onClick = (event) => {
+      if (event.button !== 0 || event.defaultPrevented) return;
+      if (hasChordModifier(event) || event.shiftKey) return;
+      if (pointerBelongsToTarget(event)) return;
+      if (win.getSelection()?.toString()) return;
+      const path = event.composedPath();
+      if (!wraps.some((wrap) => path.includes(wrap))) return;
+      navigate("next");
+    };
+    const onScrollEnd = () => {
+      pendingTarget = null;
+    };
+    doc.addEventListener("keydown", onKeyDown);
+    doc.addEventListener("click", onClick);
+    doc.addEventListener("scrollend", onScrollEnd);
+    win.addEventListener("resize", fit);
+    return { destroy: () => {
+      doc.removeEventListener("keydown", onKeyDown);
+      doc.removeEventListener("click", onClick);
+      doc.removeEventListener("scrollend", onScrollEnd);
+      win.removeEventListener("resize", fit);
+    } };
+  }
+  function waitForImages(root, cleanups) {
+    return Promise.all(Array.from(root.querySelectorAll("img"), (image) => new Promise((resolve, reject) => {
+      let settled = false;
+      const cleanup = () => {
+        image.removeEventListener("load", loaded);
+        image.removeEventListener("error", failed);
+      };
+      const finish = (error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (error) reject(error);
+        else resolve();
+      };
+      const loaded = () => finish();
+      const failed = () => finish(new Error(`Unable to load capture image: ${image.currentSrc || image.src}`));
+      const checkComplete = () => {
+        if (!image.complete) return;
+        if (image.naturalWidth > 0) loaded();
+        else failed();
+      };
+      if (image.complete) {
+        checkComplete();
+        return;
+      }
+      image.addEventListener("load", loaded);
+      image.addEventListener("error", failed);
+      cleanups.push(cleanup);
+      checkComplete();
+    })));
+  }
+  async function initializeSlideCapture(options) {
+    const { root, slides, canvasWidth, width, document: doc, window: win } = options;
+    const cleanups = [];
+    let failInitialization;
+    const failure = new Promise((_, reject) => {
+      failInitialization = reject;
+    });
+    const onError = (event) => {
+      if (event.target instanceof Element && event.target.localName === "script") {
+        const script = event.target;
+        const source = script.getAttribute("src") || script.getAttribute("href") || script.getAttribute("xlink:href");
+        failInitialization(new Error(`Unable to load capture script: ${source}`));
+        return;
+      }
+      if (!(event instanceof ErrorEvent)) return;
+      failInitialization(event.error ?? new Error(event.message || "Slide initialization failed"));
+    };
+    const onRejection = (event) => failInitialization(event.reason);
+    win.addEventListener("error", onError, true);
+    win.addEventListener("unhandledrejection", onRejection);
+    try {
+      await Promise.race([
+        Promise.resolve().then(async () => {
+          if (slides.length !== 1) throw new Error("Slide capture requires exactly one slide record");
+          mountSlide(slides[0], root, () => {
+            for (const section of root.querySelectorAll(".peitho-slide")) {
+              section.style.transform = `scale(${width / canvasWidth})`;
+              section.style.transformOrigin = "top left";
+            }
+          }, doc, win);
+          if (doc.readyState !== "complete") {
+            await new Promise((resolve) => {
+              const loaded = () => {
+                win.removeEventListener("load", loaded);
+                resolve();
+              };
+              win.addEventListener("load", loaded, { once: true });
+              cleanups.push(() => win.removeEventListener("load", loaded));
+              if (doc.readyState === "complete") loaded();
+            });
+          }
+          root.getBoundingClientRect();
+          await Promise.all([doc.fonts.ready, waitForImages(root, cleanups)]);
+        }),
+        failure
+      ]);
+    } catch (error) {
+      doc.documentElement.setAttribute("data-peitho-og-error", error instanceof Error ? error.message : String(error));
+    } finally {
+      win.removeEventListener("error", onError, true);
+      win.removeEventListener("unhandledrejection", onRejection);
+      for (const cleanup of cleanups) cleanup();
+      doc.documentElement.setAttribute("data-peitho-og-ready", "");
     }
   }
 

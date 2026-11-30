@@ -98,3 +98,4 @@ export {
 export { keyBelongsToTarget, pointerBelongsToTarget } from "./interactiveTarget";
 export { expandRevealStepPages } from "./pdfStepPages";
 export { applyStepState, createStepStateStyle } from "./stepState";
+export { initializeSlideCapture, installScrollPage } from "./scrollPage";
