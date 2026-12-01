@@ -2426,8 +2426,8 @@ pub fn render_pdf_document(deck: &Deck<Rendered>) -> String {
 /// Open Graph settings for the scroll export: where the page and its preview
 /// image will be served, as absolute URLs, and the image's pixel size.
 pub struct ScrollOg {
-    pub page_url: String,
-    pub image_url: String,
+    pub page_url: url::Url,
+    pub image_url: url::Url,
     pub image_width: u32,
     pub image_height: u32,
 }
@@ -2435,15 +2435,15 @@ pub struct ScrollOg {
 impl ScrollOg {
     fn meta_tags(&self, title: Option<&str>) -> String {
         let title_tags = title.map_or_else(String::new, |title| {
-            let title = escape_attr(title);
+            let title = encode_double_quoted_attribute(title);
             format!(
                 r#"  <meta property="og:title" content="{title}">
   <meta name="twitter:title" content="{title}">
 "#
             )
         });
-        let page = escape_attr(&self.page_url);
-        let image = escape_attr(&self.image_url);
+        let page = encode_double_quoted_attribute(self.page_url.as_str());
+        let image = encode_double_quoted_attribute(self.image_url.as_str());
         format!(
             r#"  <meta property="og:type" content="website">
   <meta property="og:url" content="{page}">
@@ -2459,12 +2459,29 @@ impl ScrollOg {
     }
 }
 
-fn escape_attr(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('"', "&quot;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
+#[derive(serde::Serialize)]
+struct EmbeddedSlide<'a> {
+    key: &'a str,
+    index: usize,
+    html: &'a str,
+}
+
+fn embedded_slide_records(slides: &[RenderedSlide]) -> String {
+    let entries = slides
+        .iter()
+        .map(|slide| EmbeddedSlide {
+            key: slide.key().as_str(),
+            index: slide.index(),
+            html: slide.html(),
+        })
+        .collect::<Vec<_>>();
+    let json = serde_json::to_string(&entries)
+        .expect("rendered slide records serialize as JSON")
+        .replace('<', "\\u003c");
+    format!(
+        r#"  <script id="peitho-slide-data" type="application/json">{json}</script>
+"#
+    )
 }
 
 /// A page showing only slide `number` (1-based) at the deck's export
@@ -2474,7 +2491,18 @@ pub fn render_slide_capture_document(deck: &Deck<Rendered>, number: usize) -> Op
     let settings = deck.settings();
     let aspect_ratio = settings.aspect_ratio();
     let resolution = settings.resolution();
-    let scale = format_pdf_scale(resolution.width(), aspect_ratio.width());
+    let records = embedded_slide_records(std::slice::from_ref(slide));
+    let bootstrap = embedded_distribution_viewer_script(&format!(
+        r#"    PeithoViewer.initializeSlideCapture({{
+      root: document.getElementById("peitho-capture"),
+      slideData: document.getElementById("peitho-slide-data"),
+      canvasWidth: {canvas_width},
+      width: {page_width}, document, window
+    }});
+"#,
+        canvas_width = aspect_ratio.width(),
+        page_width = resolution.width(),
+    ));
     Some(format!(
         r#"<!doctype html>
 <html lang="{lang}">
@@ -2486,12 +2514,11 @@ pub fn render_slide_capture_document(deck: &Deck<Rendered>, number: usize) -> Op
     :root {{ --peitho-canvas-width: {canvas_width}px; --peitho-canvas-height: {canvas_height}px; --peitho-canvas-aspect: {canvas_aspect}; }}
     html, body {{ margin: 0; padding: 0; background: #000; overflow: hidden; }}
     .peitho-capture {{ width: {page_width}px; height: {page_height}px; overflow: hidden; }}
-    .peitho-slide {{ transform: scale({scale}); transform-origin: top left; }}
   </style>
 </head>
 <body>
-  <div class="peitho-capture">{slide_html}</div>
-</body>
+  <div id="peitho-capture" class="peitho-capture"></div>
+{records}{bootstrap}</body>
 </html>"#,
         lang = settings.lang().as_str(),
         canvas_width = aspect_ratio.width(),
@@ -2499,7 +2526,6 @@ pub fn render_slide_capture_document(deck: &Deck<Rendered>, number: usize) -> Op
         canvas_aspect = aspect_ratio.css_aspect_value(),
         page_width = resolution.width(),
         page_height = resolution.height(),
-        slide_html = slide.html(),
     ))
 }
 
@@ -2513,18 +2539,19 @@ pub fn render_scroll_document(
 ) -> String {
     let settings = deck.settings();
     let og_meta = og.map(|og| og.meta_tags(title)).unwrap_or_default();
-    let title_text = escape_attr(title.unwrap_or("Peitho Scroll Export"));
+    let title_text = encode_text(title.unwrap_or("Peitho Scroll Export"));
     let aspect_ratio = settings.aspect_ratio();
-    let backlog_script = shadow_mounted_backlog_script();
-    let announce_script = shadow_mounted_announce_script(deck.slides());
-    let mut slides = String::new();
-    for slide in deck.slides() {
-        slides.push_str(
-            r#"  <div class="peitho-scroll-wrap"><div class="peitho-scroll-stage"><div class="peitho-scroll-fit">"#,
-        );
-        slides.push_str(slide.html());
-        slides.push_str("</div></div></div>\n");
-    }
+    let records = embedded_slide_records(deck.slides());
+    let bootstrap = embedded_distribution_viewer_script(&format!(
+        r#"    PeithoViewer.installScrollPage({{
+      root: document.getElementById("peitho-scroll"),
+      slideData: document.getElementById("peitho-slide-data"),
+      canvasWidth: {canvas_width}, canvasHeight: {canvas_height}, document, window
+    }});
+"#,
+        canvas_width = aspect_ratio.width(),
+        canvas_height = aspect_ratio.height(),
+    ));
 
     format!(
         r#"<!doctype html>
@@ -2540,71 +2567,12 @@ pub fn render_scroll_document(
     .peitho-scroll-wrap {{ display: flex; align-items: center; justify-content: center; overflow: hidden; cursor: pointer; }}
     .peitho-scroll-stage {{ position: relative; flex: none; overflow: hidden; }}
     .peitho-scroll-fit {{ width: {canvas_width}px; transform-origin: top left; }}
+    .peitho-scroll-error {{ color: #fff; padding: 1rem; white-space: pre-wrap; }}
   </style>
-{backlog_script}
 </head>
 <body>
-{slides}{announce_script}  <script>
-    (function () {{
-      var canvasWidth = {canvas_width};
-      var canvasHeight = {canvas_height};
-      function fit() {{
-        var width = document.documentElement.clientWidth;
-        var height = window.innerHeight;
-        var scale = Math.min(width / canvasWidth, height / canvasHeight);
-        document.querySelectorAll(".peitho-scroll-wrap").forEach(function (wrap) {{
-          var stage = wrap.firstElementChild;
-          wrap.style.height = height + "px";
-          stage.style.width = canvasWidth * scale + "px";
-          stage.style.height = canvasHeight * scale + "px";
-          stage.firstElementChild.style.transform = "scale(" + scale + ")";
-        }});
-      }}
-      window.addEventListener("resize", fit);
-      fit();
-
-      var wraps = Array.prototype.slice.call(document.querySelectorAll(".peitho-scroll-wrap"));
-      var interactive = "a[href], button, input, textarea, select, summary, label, [contenteditable]";
-      function current() {{
-        var index = 0;
-        wraps.forEach(function (wrap, i) {{
-          if (wrap.getBoundingClientRect().top <= 8) {{ index = i; }}
-        }});
-        return index;
-      }}
-      function go(index) {{
-        if (index < 0 || index >= wraps.length) {{ return; }}
-        wraps[index].scrollIntoView({{ behavior: "smooth", block: "start" }});
-      }}
-      function next() {{ go(current() + 1); }}
-      function previous() {{
-        var index = current();
-        var scrolledPast = wraps[index].getBoundingClientRect().top < -8;
-        go(scrolledPast ? index : index - 1);
-      }}
-      document.addEventListener("click", function (event) {{
-        if (event.button !== 0 || event.defaultPrevented) {{ return; }}
-        if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {{ return; }}
-        if (event.target.closest && event.target.closest(interactive)) {{ return; }}
-        var selection = window.getSelection && window.getSelection();
-        if (selection && selection.toString() !== "") {{ return; }}
-        if (!event.target.closest || !event.target.closest(".peitho-scroll-wrap")) {{ return; }}
-        next();
-      }});
-      document.addEventListener("keydown", function (event) {{
-        if (event.metaKey || event.ctrlKey || event.altKey || event.defaultPrevented) {{ return; }}
-        if (event.target.closest && event.target.closest(interactive)) {{ return; }}
-        if (event.key === " " || event.key === "Enter" || event.key === "ArrowRight") {{
-          event.preventDefault();
-          next();
-        }} else if (event.key === "ArrowLeft" || event.key === "p") {{
-          event.preventDefault();
-          previous();
-        }}
-      }});
-    }})();
-  </script>
-</body>
+  <main id="peitho-scroll"></main>
+{records}{bootstrap}</body>
 </html>"#,
         canvas_width = aspect_ratio.width(),
         canvas_height = aspect_ratio.height(),
@@ -7969,6 +7937,122 @@ Paragraph after heading.
         )
         .unwrap();
         render_checked_deck_with_layout(markdown, layout)
+    }
+
+    #[test]
+    fn scroll_and_capture_embed_script_safe_slide_records() {
+        let layout = parse_layout("scripted", r#"<section><slot name="title" accepts="inline" arity="1"></slot><script>const value = "<hostile>";</script><script type="application/json">{"value":"<data>"}</script></section>"#).unwrap();
+        let deck = render_checked_deck_with_layout(
+            "# First\n\n---\n\n# &lt;/script&gt;&lt;hostile&gt;\n",
+            layout,
+        );
+        for (html, expected, container) in [
+            (
+                render_scroll_document(&deck, None, None),
+                deck.slides().iter().collect::<Vec<_>>(),
+                "#peitho-scroll",
+            ),
+            (
+                render_slide_capture_document(&deck, 2).unwrap(),
+                vec![&deck.slides()[1]],
+                "#peitho-capture",
+            ),
+        ] {
+            let mut slide_count = 0;
+            let mut script_count = 0;
+            let mut container_count = 0;
+            let mut data = String::new();
+            rewrite_str(
+                &html,
+                RewriteStrSettings {
+                    element_content_handlers: vec![
+                        element!(".peitho-slide", |_| {
+                            slide_count += 1;
+                            Ok(())
+                        }),
+                        element!("script:not([type='application/json'])", |_| {
+                            script_count += 1;
+                            Ok(())
+                        }),
+                        element!(container, |_| {
+                            container_count += 1;
+                            Ok(())
+                        }),
+                        lol_html::text!("#peitho-slide-data", |text| {
+                            data.push_str(text.as_str());
+                            Ok(())
+                        }),
+                    ],
+                    ..RewriteStrSettings::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(slide_count, 0, "slides must be mounted from inert JSON");
+            assert_eq!(container_count, 1);
+            assert_eq!(script_count, 1, "one viewer bootstrap only");
+            assert!(!data.contains('<'));
+            let records: serde_json::Value = serde_json::from_str(&data).unwrap();
+            let expected = expected
+                .into_iter()
+                .map(|slide| {
+                    serde_json::json!({
+                        "key": slide.key().as_str(), "index": slide.index(), "html": slide.html()
+                    })
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(records, serde_json::json!(expected));
+        }
+        assert!(render_slide_capture_document(&deck, 0).is_none());
+        assert!(render_slide_capture_document(&deck, 3).is_none());
+    }
+
+    #[test]
+    fn scroll_metadata_round_trips_escaped_values() {
+        let deck = render_checked_deck("# First\n");
+        let title = "A &<>\" title";
+        let page_url = url::Url::parse("https://example.com/a/b/?a=1&b=\"<>#part").unwrap();
+        let image_url = page_url.join("og.png").unwrap();
+        assert_eq!(image_url.as_str(), "https://example.com/a/b/og.png");
+        let og = ScrollOg {
+            page_url,
+            image_url,
+            image_width: 1280,
+            image_height: 720,
+        };
+        let html = render_scroll_document(&deck, Some(title), Some(&og));
+        let mut metadata = BTreeMap::new();
+        let mut title_text = String::new();
+        rewrite_str(
+            &html,
+            RewriteStrSettings {
+                element_content_handlers: vec![
+                    element!("meta[content]", |el| {
+                        let name = el
+                            .get_attribute("property")
+                            .or_else(|| el.get_attribute("name"))
+                            .unwrap();
+                        let value = el.get_attribute("content").unwrap();
+                        metadata
+                            .insert(name, html_escape::decode_html_entities(&value).into_owned());
+                        Ok(())
+                    }),
+                    lol_html::text!("title", |text| {
+                        title_text.push_str(text.as_str());
+                        Ok(())
+                    }),
+                ],
+                ..RewriteStrSettings::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(html_escape::decode_html_entities(&title_text), title);
+        assert_eq!(metadata["og:title"], title);
+        assert_eq!(metadata["twitter:title"], title);
+        assert_eq!(metadata["og:url"], og.page_url.as_str());
+        assert_eq!(metadata["og:image"], og.image_url.as_str());
+        assert_eq!(metadata["twitter:image"], og.image_url.as_str());
+        assert_eq!(metadata["og:image:width"], "1280");
+        assert_eq!(metadata["og:image:height"], "720");
     }
 
     fn render_checked_deck_with_layout(markdown: &str, layout: Layout) -> Deck<Rendered> {

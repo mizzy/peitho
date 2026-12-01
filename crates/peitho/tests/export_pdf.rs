@@ -7,6 +7,94 @@ use tempfile::tempdir;
 mod util;
 use util::test_chrome_path;
 
+#[cfg(unix)]
+fn assert_pdf_output_refused_before_chrome(output: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir().unwrap();
+    let deck = b"# Source\n";
+    let css = b".peitho-slide { color: black; }";
+    fs::write(dir.path().join("deck.md"), deck).unwrap();
+    fs::create_dir(dir.path().join("css")).unwrap();
+    fs::write(dir.path().join("css/theme.css"), css).unwrap();
+    fs::create_dir(dir.path().join("fonts")).unwrap();
+    fs::write(dir.path().join("fonts/source.woff2"), b"font").unwrap();
+    let fake = dir.path().join("fake-chrome");
+    fs::write(
+        &fake,
+        "#!/bin/sh\nprintf called > chrome-started\nexit 23\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    Command::cargo_bin("peitho")
+        .unwrap()
+        .current_dir(dir.path())
+        .env("PEITHO_CHROME_PATH", &fake)
+        .args(["export", "pdf", "deck.md", "-o", output])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("output file"))
+        .stderr(predicate::str::contains("overlaps build input"));
+    assert!(!dir.path().join("chrome-started").exists());
+    assert_eq!(fs::read(dir.path().join("deck.md")).unwrap(), deck);
+    assert_eq!(fs::read(dir.path().join("css/theme.css")).unwrap(), css);
+    assert_eq!(
+        fs::read(dir.path().join("fonts/source.woff2")).unwrap(),
+        b"font"
+    );
+    assert!(!dir.path().join("fonts/out.pdf").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn export_pdf_normal_destination_reaches_chrome() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir().unwrap();
+    let source = b"---\ncss: .\n---\n# Source\n";
+    fs::write(dir.path().join("deck.md"), source).unwrap();
+    let css = b".peitho-slide { color: black; }";
+    fs::write(dir.path().join("theme.css"), css).unwrap();
+    let fake = dir.path().join("fake-chrome");
+    fs::write(
+        &fake,
+        "#!/bin/sh\nprintf called > chrome-started\nexit 23\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    Command::cargo_bin("peitho")
+        .unwrap()
+        .current_dir(dir.path())
+        .env("PEITHO_CHROME_PATH", &fake)
+        .args(["export", "pdf", "deck.md", "-o", "handout.pdf"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Chrome PDF export failed"))
+        .stderr(predicate::str::contains(
+            "before publishing DevToolsActivePort",
+        ));
+    assert!(dir.path().join("chrome-started").is_file());
+    assert_eq!(fs::read(dir.path().join("deck.md")).unwrap(), source);
+    assert_eq!(fs::read(dir.path().join("theme.css")).unwrap(), css);
+    assert!(!dir.path().join("handout.pdf").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn export_pdf_refuses_deck_file_before_chrome() {
+    assert_pdf_output_refused_before_chrome("deck.md");
+}
+
+#[cfg(unix)]
+#[test]
+fn export_pdf_refuses_css_file_before_chrome() {
+    assert_pdf_output_refused_before_chrome("css/theme.css");
+}
+
+#[cfg(unix)]
+#[test]
+fn export_pdf_refuses_file_inside_fonts_before_chrome() {
+    assert_pdf_output_refused_before_chrome("fonts/out.pdf");
+}
+
 #[test]
 #[ignore]
 // Chromeを実行するE2Eテスト。cargo test -- --ignored で明示的に実行。

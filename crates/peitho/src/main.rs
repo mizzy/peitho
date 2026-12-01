@@ -30,9 +30,11 @@ mod docs;
 mod doctor;
 mod lint;
 mod new_cmd;
+mod output_root;
 
 use asset_resolution::{resolve_assets, Provenance, ResolvedAssets};
 use diagnostics::{plain_diagnostic_text, render_diagnostic, DeckDiagnostic, LabelStyle};
+use output_root::{BuildInput, CacheRoot, OutputFile, OutputRoot};
 use peitho::{browser, cdp, server};
 use peitho_core::domain::SlideKey;
 use preview_generation::PreviewGenerationSources;
@@ -45,6 +47,7 @@ struct BuildArtifacts {
     slide_sources_json: String,
     image_assets: Vec<peitho_core::ResolvedImageAsset>,
     fonts_source: Option<PathBuf>,
+    input_paths: Vec<BuildInput>,
 }
 
 pub(crate) struct LoadedDeckSource {
@@ -902,10 +905,34 @@ enum ExportCommand {
             long,
             value_name = "URL",
             requires = "og_slide",
+            value_parser = ScrollBaseUrl::parse,
             help = "Absolute URL the export directory will be served from"
         )]
-        base_url: Option<String>,
+        base_url: Option<ScrollBaseUrl>,
     },
+}
+
+#[derive(Debug, Clone)]
+struct ScrollBaseUrl(url::Url);
+
+impl ScrollBaseUrl {
+    fn parse(value: &str) -> Result<Self, String> {
+        let invalid = || {
+            format!("--base-url must be an absolute http(s) URL, got {value} (e.g. https://example.com/slides/talk/)")
+        };
+        let mut url = url::Url::parse(value).map_err(|_| invalid())?;
+        if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+            return Err(invalid());
+        }
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err("--base-url must not contain credentials: a username or password would be published in og:url".to_owned());
+        }
+        url.set_fragment(None);
+        if !url.path().ends_with('/') {
+            url.set_path(&format!("{}/", url.path()));
+        }
+        Ok(Self(url))
+    }
 }
 
 /// Built-in defaults compiled from the repository's own layout and theme,
@@ -1087,7 +1114,8 @@ fn run() -> miette::Result<()> {
 
 fn build(options: &BuildOptions) -> miette::Result<()> {
     let artifacts = build_artifacts(&options.input)?;
-    emit_distribution(&options.out, &artifacts)?;
+    let output = OutputRoot::new(&options.out, &artifacts.input_paths)?;
+    emit_distribution(&output, &artifacts)?;
     println!(
         "built {} slide(s) into {}",
         artifacts.slide_count,
@@ -1099,8 +1127,10 @@ fn build(options: &BuildOptions) -> miette::Result<()> {
 fn export_pdf(input: PathBuf, out: Option<PathBuf>) -> miette::Result<()> {
     let artifacts = build_artifacts(&input)?;
     let out = out.unwrap_or_else(|| input.with_extension("pdf"));
+    let out = OutputFile::new(&out, &artifacts.input_paths)?;
     let tmp = tempfile::tempdir().into_diagnostic()?;
-    emit_pdf_workspace(tmp.path(), &artifacts)?;
+    let workspace = OutputRoot::new(tmp.path(), &artifacts.input_paths)?;
+    emit_pdf_workspace(&workspace, &artifacts)?;
     let chrome = locate_chrome()?;
     if let Err(err) = run_chrome_print(&chrome, tmp.path(), &out) {
         return Err(keep_workspace_for_error(tmp, err));
@@ -1108,7 +1138,7 @@ fn export_pdf(input: PathBuf, out: Option<PathBuf>) -> miette::Result<()> {
     println!(
         "exported {} slide(s) to {}",
         artifacts.slide_count,
-        out.display()
+        out.path().display()
     );
     Ok(())
 }
@@ -1117,14 +1147,18 @@ fn export_html(
     input: PathBuf,
     out: Option<PathBuf>,
     title: Option<String>,
-    og: Option<(usize, String)>,
+    og: Option<(usize, ScrollBaseUrl)>,
 ) -> miette::Result<()> {
     let artifacts = build_artifacts(&input)?;
     let out = out.unwrap_or_else(|| input.with_file_name("html"));
+    let out = OutputRoot::new(&out, &artifacts.input_paths)?;
     write_shared_assets(&out, &artifacts)?;
     let og_settings = match og {
         Some((slide, base_url)) => Some(export_og_image(&artifacts, &out, slide, &base_url)?),
-        None => None,
+        None => {
+            out.remove_file("og.png")?;
+            None
+        }
     };
     fs::write(
         out.join("index.html"),
@@ -1147,16 +1181,10 @@ fn export_html(
 /// Open Graph settings. Needs Chrome, like PDF export.
 fn export_og_image(
     artifacts: &BuildArtifacts,
-    out: &Path,
+    out: &OutputRoot,
     slide: usize,
-    base_url: &str,
+    base_url: &ScrollBaseUrl,
 ) -> miette::Result<peitho_core::ScrollOg> {
-    if !(base_url.starts_with("https://") || base_url.starts_with("http://")) {
-        return Err(miette::miette!(
-            help = "pass the full address, e.g. https://example.com/slides/talk/",
-            "--base-url must be an absolute http(s) URL, got {base_url}"
-        ));
-    }
     let capture_html = peitho_core::render_slide_capture_document(&artifacts.rendered, slide)
         .ok_or_else(|| {
             miette::miette!(
@@ -1168,39 +1196,27 @@ fn export_og_image(
     let resolution = artifacts.rendered.settings().resolution();
     let chrome = locate_chrome()?;
     let capture_path = out.join("og-capture.html");
-    fs::write(&capture_path, capture_html).into_diagnostic()?;
-    let profile = tempfile::tempdir().into_diagnostic()?;
-    let png_path = out.join("og.png");
-    let args = vec![
-        OsString::from("--headless=new"),
-        OsString::from("--disable-gpu"),
-        OsString::from("--no-sandbox"),
-        OsString::from("--hide-scrollbars"),
-        OsString::from(format!("--user-data-dir={}", profile.path().display())),
-        OsString::from(format!(
-            "--window-size={},{}",
-            resolution.width(),
-            resolution.height()
-        )),
-        OsString::from("--force-device-scale-factor=1"),
-        OsString::from(format!("--screenshot={}", png_path.display())),
-        OsString::from(file_url(&capture_path)?),
-    ];
-    let result = run_one_shot_chrome(
+    out.write_file("og-capture.html", capture_html)
+        .into_diagnostic()?;
+    let result = run_chrome_capture_with_timeout(
         &chrome,
-        &args,
-        ChromeCompletion::PngWritten,
+        &capture_path,
+        out,
+        resolution.width(),
+        resolution.height(),
         CHROME_ONE_SHOT_TIMEOUT,
     );
-    let _ = fs::remove_file(&capture_path);
+    if let Err(err) = out.remove_file("og-capture.html") {
+        eprintln!(
+            "{}failed to remove temporary OG capture {}: {err}",
+            LabelStyle::for_stderr().warning(),
+            out.join("og-capture.html").display()
+        );
+    }
     result?;
-    let page_url = if base_url.ends_with('/') {
-        base_url.to_owned()
-    } else {
-        format!("{base_url}/")
-    };
+    let page_url = base_url.0.clone();
     Ok(peitho_core::ScrollOg {
-        image_url: format!("{page_url}og.png"),
+        image_url: page_url.join("og.png").expect("validated HTTP(S) base URL"),
         page_url,
         image_width: resolution.width(),
         image_height: resolution.height(),
@@ -1621,7 +1637,9 @@ fn rebuild_once_for_watch(
     stderr: &mut dyn Write,
 ) -> miette::Result<()> {
     match build_artifacts(&options.input) {
-        Ok(artifacts) => match emit_distribution(&options.out, &artifacts) {
+        Ok(artifacts) => match OutputRoot::new(&options.out, &artifacts.input_paths)
+            .and_then(|out| emit_distribution(&out, &artifacts))
+        {
             Ok(()) => {
                 writeln!(
                     stdout,
@@ -2036,8 +2054,67 @@ where
     E: peitho_core::code_images::EmbedRenderer,
     F: peitho_core::code_images::OEmbedFetcher,
 {
+    build_artifacts_with_inputs(
+        input,
+        svg_runner,
+        embed_renderer,
+        oembed_fetcher,
+        target,
+        &mut Vec::new(),
+    )
+}
+
+fn build_artifacts_with_inputs<S, E, F>(
+    input: &Path,
+    svg_runner: &S,
+    embed_renderer: &E,
+    oembed_fetcher: &F,
+    target: BuildTarget,
+    source_inputs: &mut Vec<BuildInput>,
+) -> miette::Result<BuildArtifacts>
+where
+    S: peitho_core::code_images::SvgRunner,
+    E: peitho_core::code_images::EmbedRenderer,
+    F: peitho_core::code_images::OEmbedFetcher,
+{
+    source_inputs.push(BuildInput::File(input.to_path_buf()));
     let loaded = load_and_expand_deck_source(input)?;
-    let (assets, highlighter) = resolve_assets_and_highlighter(input, &loaded.frontmatter)?;
+    // Retain only deck/include files for an initial preview error page. Asset
+    // paths discovered later may be invalid and are not error-page inputs.
+    source_inputs.extend(
+        loaded
+            .line_map
+            .origins()
+            .iter()
+            .map(|origin| BuildInput::File(origin.file.clone())),
+    );
+    let mut input_paths = source_inputs.clone();
+    let assets = resolve_assets(input, &loaded.frontmatter)?;
+    for (path, extension) in [
+        (assets.layouts.path(), "html"),
+        (assets.css.path(), "css"),
+        (assets.syntaxes.path(), "sublime-syntax"),
+    ] {
+        let Some(path) = path else { continue };
+        if path.is_dir() {
+            input_paths.push(BuildInput::Directory(path.to_path_buf()));
+            input_paths.extend(
+                collect_asset_files(path, extension)?
+                    .into_iter()
+                    .map(BuildInput::File),
+            );
+        } else {
+            input_paths.push(BuildInput::File(path.to_path_buf()));
+        }
+    }
+    if let Some(path) = assets.fonts.path() {
+        input_paths.push(if path.is_dir() {
+            BuildInput::RecursiveDirectory(path.to_path_buf())
+        } else {
+            BuildInput::File(path.to_path_buf())
+        });
+    }
+    let highlighter = load_highlighter(assets.syntaxes.path())?;
     let layouts = load_layouts(assets.layouts.path())?;
     let css_files = load_css(assets.css.path())?;
     let parsed = loaded.translate(peitho_core::code_images::parse_deck_and_transform(
@@ -2075,6 +2152,12 @@ where
     // Resolved after Markdown images so a file referenced from both dedupes onto
     // the copy the Markdown path already registered.
     let layout_assets = resolve_layout_assets(&layouts, &mut asset_resolver, &mut image_assets)?;
+    input_paths.extend(
+        asset_resolver
+            .source_paths
+            .into_iter()
+            .map(BuildInput::File),
+    );
     let manifest = peitho_core::build_manifest(&resolved, &image_assets);
     let manifest_json = core(peitho_core::manifest_json(&manifest))?;
     let rendered = loaded.translate(peitho_core::render_deck(
@@ -2085,7 +2168,16 @@ where
         &layout_assets,
     ))?;
 
+    input_paths.extend(
+        image_assets
+            .iter()
+            .map(|asset| BuildInput::File(asset.source_abs.clone())),
+    );
+    input_paths.sort();
+    input_paths.dedup();
+
     Ok(BuildArtifacts {
+        input_paths,
         combined_source: loaded.source,
         slide_count,
         rendered,
@@ -2655,7 +2747,7 @@ fn embeds_cache_dir(input: &Path) -> PathBuf {
     asset_resolution::deck_parent(input).join(peitho_core::EMBEDS_CACHE_DIR)
 }
 
-fn emit_distribution(out: &Path, artifacts: &BuildArtifacts) -> miette::Result<()> {
+fn emit_distribution(out: &OutputRoot, artifacts: &BuildArtifacts) -> miette::Result<()> {
     write_shared_assets(out, artifacts)?;
     write_slide_fragments(out, &artifacts.rendered)?;
     fs::write(out.join("manifest.json"), &artifacts.manifest_json).into_diagnostic()?;
@@ -2671,15 +2763,15 @@ fn emit_distribution(out: &Path, artifacts: &BuildArtifacts) -> miette::Result<(
     Ok(())
 }
 
-fn emit_pdf_workspace(workspace: &Path, artifacts: &BuildArtifacts) -> miette::Result<()> {
+fn emit_pdf_workspace(workspace: &OutputRoot, artifacts: &BuildArtifacts) -> miette::Result<()> {
     write_shared_assets(workspace, artifacts)?;
     let pdf_html = peitho_core::render_pdf_document(&artifacts.rendered);
     fs::write(workspace.join("pdf.html"), pdf_html).into_diagnostic()?;
     Ok(())
 }
 
-fn write_shared_assets(dir: &Path, artifacts: &BuildArtifacts) -> miette::Result<()> {
-    fs::create_dir_all(dir).into_diagnostic()?;
+fn write_shared_assets(dir: &OutputRoot, artifacts: &BuildArtifacts) -> miette::Result<()> {
+    fs::create_dir_all(dir.path()).into_diagnostic()?;
     fs::write(dir.join("peitho.css"), artifacts.rendered.css()).into_diagnostic()?;
     write_image_assets(dir, &artifacts.image_assets)?;
     write_fonts_assets(dir, artifacts.fonts_source.as_deref())?;
@@ -2687,11 +2779,9 @@ fn write_shared_assets(dir: &Path, artifacts: &BuildArtifacts) -> miette::Result
     write_katex_fonts_assets(dir, artifacts.rendered.math_assets())
 }
 
-fn write_fonts_assets(out: &Path, fonts_source: Option<&Path>) -> miette::Result<()> {
+fn write_fonts_assets(out: &OutputRoot, fonts_source: Option<&Path>) -> miette::Result<()> {
     let fonts_dir = out.join("fonts");
-    if fonts_dir.exists() {
-        fs::remove_dir_all(&fonts_dir).into_diagnostic()?;
-    }
+    out.clear_dir("fonts")?;
     let Some(fonts_source) = fonts_source else {
         return Ok(());
     };
@@ -2761,13 +2851,11 @@ fn copy_dir_contents(source: &Path, destination: &Path) -> miette::Result<()> {
 }
 
 fn write_katex_fonts_assets(
-    out: &Path,
+    out: &OutputRoot,
     math_assets: Option<peitho_core::MathAssets>,
 ) -> miette::Result<()> {
     let fonts_dir = out.join("katex-fonts");
-    if fonts_dir.exists() {
-        fs::remove_dir_all(&fonts_dir).into_diagnostic()?;
-    }
+    out.clear_dir("katex-fonts")?;
     let Some(math_assets) = math_assets else {
         return Ok(());
     };
@@ -2779,11 +2867,9 @@ fn write_katex_fonts_assets(
     Ok(())
 }
 
-fn write_theme_fonts_assets(out: &Path) -> miette::Result<()> {
+fn write_theme_fonts_assets(out: &OutputRoot) -> miette::Result<()> {
     let fonts_dir = out.join("theme-fonts");
-    if fonts_dir.exists() {
-        fs::remove_dir_all(&fonts_dir).into_diagnostic()?;
-    }
+    out.clear_dir("theme-fonts")?;
 
     fs::create_dir_all(&fonts_dir).into_diagnostic()?;
     for font in peitho_core::theme_fonts() {
@@ -3716,58 +3802,130 @@ fn chrome_export_args(profile: &Path) -> Vec<OsString> {
     ]
 }
 
-fn run_chrome_print(chrome: &Path, workspace: &Path, out: &Path) -> miette::Result<()> {
+fn run_chrome_print(chrome: &Path, workspace: &Path, out: &OutputFile) -> miette::Result<()> {
     run_chrome_print_with_timeout(chrome, workspace, out, CHROME_ONE_SHOT_TIMEOUT)
 }
 
 fn run_chrome_print_with_timeout(
     chrome: &Path,
     workspace: &Path,
-    out: &Path,
+    out: &OutputFile,
     timeout: Duration,
 ) -> miette::Result<()> {
-    let abs_out = absolute_path_for_output(out)?;
+    let abs_out = absolute_path_for_output(out.path())?;
     let profile = workspace.join("chrome-profile");
-    fs::create_dir_all(&profile).into_diagnostic()?;
-    let pdf_html = workspace.join("pdf.html");
-    let url = file_url(&pdf_html)?;
-    let args = chrome_export_args(&profile);
-    let deadline = Instant::now() + timeout;
-    let mut process = CdpChromeProcess::spawn(chrome, &args)?;
+    let url = file_url(&workspace.join("pdf.html"))?;
+    run_chrome_cdp_with_timeout(
+        chrome,
+        &profile,
+        timeout,
+        CdpExportKind::Pdf,
+        |client, deadline| {
+            client.page_enable(deadline)?;
+            client.page_navigate(&url, deadline)?;
+            cdp::wait_for_pdf_flattening(client, deadline)?;
+            client.ensure_status_succeeded(
+                cdp::SHADOW_MOUNTED_ERROR_EXPRESSION,
+                "PDF slide initialization",
+                deadline,
+            )?;
+            client.ensure_status_succeeded(
+                cdp::PDF_STEP_PAGES_ERROR_EXPRESSION,
+                "PDF reveal-step page expansion",
+                deadline,
+            )?;
+            let pdf = client.page_print_to_pdf(deadline)?;
+            if pdf.is_empty() {
+                return Err(miette::miette!(
+                    "Chrome Page.printToPDF returned an empty PDF"
+                ));
+            }
+            out.write(pdf).map_err(|err| {
+                miette::miette!(
+                    "failed to write Chrome PDF output at {}: {err}",
+                    abs_out.display()
+                )
+            })?;
+            Ok(())
+        },
+    )
+}
 
+fn run_chrome_capture_with_timeout(
+    chrome: &Path,
+    capture: &Path,
+    out: &OutputRoot,
+    width: u32,
+    height: u32,
+    timeout: Duration,
+) -> miette::Result<()> {
+    let profile = tempfile::tempdir().into_diagnostic()?;
+    let url = file_url(capture)?;
+    run_chrome_cdp_with_timeout(
+        chrome,
+        profile.path(),
+        timeout,
+        CdpExportKind::Og,
+        |client, deadline| {
+            let png = client.capture_og_png(&url, width, height, deadline)?;
+            out.write_file("og.png", png).map_err(|err| {
+                miette::miette!(
+                    "failed to write Chrome PNG output at {}: {err}",
+                    out.join("og.png").display()
+                )
+            })?;
+            Ok(())
+        },
+    )
+}
+
+#[derive(Clone, Copy)]
+enum CdpExportKind {
+    Pdf,
+    Og,
+}
+
+impl CdpExportKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Pdf => "PDF",
+            Self::Og => "OG PNG",
+        }
+    }
+
+    fn operation(self) -> &'static str {
+        match self {
+            Self::Pdf => "ordered PDF printing",
+            Self::Og => "ordered OG PNG capture",
+        }
+    }
+
+    fn help(self) -> &'static str {
+        match self {
+            Self::Pdf => "if an export workspace was kept, inspect its pdf.html and the Chrome stderr above",
+            Self::Og => "inspect the Chrome stderr above; check the selected slide for layout script errors and fonts or images that failed to load",
+        }
+    }
+}
+
+fn run_chrome_cdp_with_timeout(
+    chrome: &Path,
+    profile: &Path,
+    timeout: Duration,
+    kind: CdpExportKind,
+    export: impl FnOnce(&mut cdp::CdpClient, Instant) -> miette::Result<()>,
+) -> miette::Result<()> {
+    fs::create_dir_all(profile).into_diagnostic()?;
+    let args = chrome_export_args(profile);
+    let deadline = Instant::now() + timeout;
+    let mut process = CdpChromeProcess::spawn(chrome, &args, kind)?;
     let result = (|| {
-        let port = cdp::wait_for_devtools_port(&profile, deadline, || {
+        let port = cdp::wait_for_devtools_port(profile, deadline, || {
             process.ensure_running_before_devtools_port()
         })?;
         let discovered_url = cdp::fetch_page_websocket_url(port, deadline)?;
         let mut client = cdp::CdpClient::connect(port, &discovered_url, deadline)?;
-        client.page_enable(deadline)?;
-        client.page_navigate(&url, deadline)?;
-        cdp::wait_for_pdf_flattening(&mut client, deadline)?;
-        client.ensure_pdf_status_succeeded(
-            cdp::SHADOW_MOUNTED_ERROR_EXPRESSION,
-            "PDF slide initialization",
-            deadline,
-        )?;
-        client.ensure_pdf_status_succeeded(
-            cdp::PDF_STEP_PAGES_ERROR_EXPRESSION,
-            "PDF reveal-step page expansion",
-            deadline,
-        )?;
-
-        let pdf = client.page_print_to_pdf(deadline)?;
-        if pdf.is_empty() {
-            return Err(miette::miette!(
-                "Chrome Page.printToPDF returned an empty PDF"
-            ));
-        }
-        fs::write(&abs_out, pdf).map_err(|err| {
-            miette::miette!(
-                "failed to write Chrome PDF output at {}: {err}",
-                abs_out.display()
-            )
-        })?;
-
+        export(&mut client, deadline)?;
         best_effort_cdp_shutdown(
             &mut process,
             POST_PRINT_SHUTDOWN_GRACE,
@@ -3775,10 +3933,9 @@ fn run_chrome_print_with_timeout(
         );
         Ok(())
     })();
-
     match result {
         Ok(()) => Ok(()),
-        Err(err) => Err(cdp_export_error(&mut process, err)),
+        Err(err) => Err(cdp_export_error(&mut process, err, kind)),
     }
 }
 
@@ -3802,7 +3959,7 @@ struct CdpChromeProcess {
 }
 
 impl CdpChromeProcess {
-    fn spawn(chrome: &Path, args: &[OsString]) -> miette::Result<Self> {
+    fn spawn(chrome: &Path, args: &[OsString], kind: CdpExportKind) -> miette::Result<Self> {
         let mut child = std::process::Command::new(chrome)
             .args(args)
             .stdin(Stdio::null())
@@ -3812,14 +3969,16 @@ impl CdpChromeProcess {
             .map_err(|err| {
                 miette::miette!(
                     help = "install Google Chrome or set PEITHO_CHROME_PATH=<absolute-path>",
-                    "failed to run Chrome at {} for ordered PDF printing\ncaused by: {err}",
-                    chrome.display()
+                    "failed to run Chrome at {} for {}\ncaused by: {err}",
+                    chrome.display(),
+                    kind.operation()
                 )
             })?;
         let Some(stderr_pipe) = child.stderr.take() else {
             let _ = kill_and_reap_process_child(&mut child);
             return Err(miette::miette!(
-                "failed to capture Chrome stderr for ordered PDF printing"
+                "failed to capture Chrome stderr for {}",
+                kind.operation()
             ));
         };
         let (stderr_tx, stderr_rx) = mpsc::channel();
@@ -3936,7 +4095,11 @@ impl Drop for CdpChromeProcess {
     }
 }
 
-fn cdp_export_error(process: &mut CdpChromeProcess, err: miette::Error) -> miette::Error {
+fn cdp_export_error(
+    process: &mut CdpChromeProcess,
+    err: miette::Error,
+    kind: CdpExportKind,
+) -> miette::Error {
     let cleanup_error = process.kill_and_reap().err();
     if cleanup_error.is_none() {
         process.join_stderr_reader();
@@ -3953,8 +4116,9 @@ fn cdp_export_error(process: &mut CdpChromeProcess, err: miette::Error) -> miett
         })
         .unwrap_or_default();
     miette::miette!(
-        help = "if an export workspace was kept, inspect its pdf.html and the Chrome stderr above",
-        "Chrome PDF export failed\ncaused by: {err}\nstderr: {stderr}{cleanup}"
+        help = kind.help(),
+        "Chrome {} export failed\ncaused by: {err}\nstderr: {stderr}{cleanup}",
+        kind.label()
     )
 }
 
@@ -3967,7 +4131,9 @@ fn absolute_path_for_output(out: &Path) -> miette::Result<PathBuf> {
 
 fn file_url(path: &Path) -> miette::Result<String> {
     let abs = absolute_path_for_output(path)?;
-    Ok(format!("file://{}", abs.display()))
+    url::Url::from_file_path(&abs)
+        .map(|url| url.to_string())
+        .map_err(|()| miette::miette!("failed to construct a file URL for {}", abs.display()))
 }
 
 struct PublishDistribution {
@@ -4777,17 +4943,23 @@ fn present(options: PresentOptions) -> miette::Result<()> {
     let resolved_port = resolve_present_port(options.port, &resolved_host, options.audio);
 
     let cache = PathBuf::from(PRESENT_CACHE);
-    if cache.exists() {
-        fs::remove_dir_all(&cache).into_diagnostic()?;
-    }
-    fs::create_dir_all(&cache).into_diagnostic()?;
-
-    let artifacts = build_present_artifacts(&options.input)?;
+    let mut artifacts = build_present_artifacts(&options.input)?;
+    artifacts
+        .input_paths
+        .extend(options.shell.iter().cloned().map(BuildInput::File));
     if options.rehearsal {
         validate_rehearsal_sections(&artifacts)?;
     }
+    let output = CacheRoot::present(&artifacts.input_paths)?;
+    output.reset()?;
     if options.no_serve {
-        emit_present_cache(&cache, &artifacts, options.shell.as_deref(), false, false)?;
+        emit_present_cache(
+            output.as_output(),
+            &artifacts,
+            options.shell.as_deref(),
+            false,
+            false,
+        )?;
         println!("generated present cache at {}", cache.display());
         return Ok(());
     }
@@ -4830,7 +5002,7 @@ fn present(options: PresentOptions) -> miette::Result<()> {
         .as_ref()
         .is_some_and(|plan| plan.opens_presenter);
     emit_present_cache(
-        &cache,
+        output.as_output(),
         &artifacts,
         options.shell.as_deref(),
         presenter_open,
@@ -5391,18 +5563,29 @@ fn emit_initial_preview_root(
     generation_sources: &PreviewGenerationSources,
     stderr: &mut dyn Write,
 ) -> miette::Result<PathBuf> {
-    match build_preview_artifacts(input) {
+    let mut source_inputs = Vec::new();
+    let result = build_artifacts_with_inputs(
+        input,
+        &CliSvgRunner::for_deck(input),
+        &CliEmbedRenderer,
+        &CliOEmbedFetcher,
+        BuildTarget::Preview,
+        &mut source_inputs,
+    );
+    match result {
         Ok(artifacts) => {
-            let root = emit_preview_cache_generation(cache, 0, &artifacts)?;
-            prune_preview_cache_generations(cache, 0)?;
+            let output = OutputRoot::new(cache, &artifacts.input_paths)?;
+            let root = emit_preview_cache_generation(&output, 0, &artifacts)?;
+            prune_preview_cache_generations(&output, 0)?;
             generation_sources.record(0, artifacts.combined_source);
             Ok(root)
         }
         Err(err) => {
+            let output = OutputRoot::new(cache, &source_inputs)?;
             writeln!(stderr, "build failed:\n{}", render_diagnostic(&err)).into_diagnostic()?;
             stderr.flush().into_diagnostic()?;
-            let root = emit_preview_error_page(cache, 0, &plain_diagnostic_text(&err))?;
-            prune_preview_cache_generations(cache, 0)?;
+            let root = emit_preview_error_page(&output, 0, &plain_diagnostic_text(&err))?;
+            prune_preview_cache_generations(&output, 0)?;
             Ok(root)
         }
     }
@@ -5419,11 +5602,12 @@ fn rebuild_preview_once_for_watch(
     match build_preview_artifacts(input).and_then(|artifacts| {
         let generation = server.generation() + 1;
         let slide_count = artifacts.slide_count;
-        let root = emit_preview_cache_generation(cache, generation, &artifacts)?;
+        let output = OutputRoot::new(cache, &artifacts.input_paths)?;
+        let root = emit_preview_cache_generation(&output, generation, &artifacts)?;
         generation_sources.record(generation, artifacts.combined_source);
         server.swap_root(root);
         server.broadcast_reload();
-        prune_preview_cache_generations(cache, generation)?;
+        prune_preview_cache_generations(&output, generation)?;
         Ok(slide_count)
     }) {
         Ok(slide_count) => {
@@ -5491,7 +5675,7 @@ where
 }
 
 fn emit_present_cache(
-    cache: &Path,
+    cache: &OutputRoot,
     artifacts: &BuildArtifacts,
     shell: Option<&Path>,
     presenter_open: bool,
@@ -5545,7 +5729,7 @@ fn emit_present_cache(
     Ok(())
 }
 
-fn write_notes_json(dir: &Path, artifacts: &BuildArtifacts) -> miette::Result<()> {
+fn write_notes_json(dir: &OutputRoot, artifacts: &BuildArtifacts) -> miette::Result<()> {
     fs::write(
         dir.join("notes.json"),
         core(peitho_core::notes_json(&peitho_core::Notes::from_slides(
@@ -5555,7 +5739,7 @@ fn write_notes_json(dir: &Path, artifacts: &BuildArtifacts) -> miette::Result<()
     .into_diagnostic()
 }
 
-fn write_font_scope_css(dir: &Path, artifacts: &BuildArtifacts) -> miette::Result<()> {
+fn write_font_scope_css(dir: &OutputRoot, artifacts: &BuildArtifacts) -> miette::Result<()> {
     fs::write(
         dir.join("fontscope.css"),
         artifacts.rendered.font_scope_css(),
@@ -5564,19 +5748,17 @@ fn write_font_scope_css(dir: &Path, artifacts: &BuildArtifacts) -> miette::Resul
 }
 
 fn emit_preview_cache_generation(
-    cache: &Path,
+    cache: &OutputRoot,
     generation: u64,
     artifacts: &BuildArtifacts,
 ) -> miette::Result<PathBuf> {
-    fs::create_dir_all(cache).into_diagnostic()?;
-    let generation_dir = preview_generation_dir(cache, generation);
-    if generation_dir.exists() {
-        fs::remove_dir_all(&generation_dir).into_diagnostic()?;
-    }
-    fs::create_dir_all(&generation_dir).into_diagnostic()?;
-    write_shared_assets(&generation_dir, artifacts)?;
-    write_font_scope_css(&generation_dir, artifacts)?;
-    write_slide_fragments(&generation_dir, &artifacts.rendered)?;
+    let generation_cache = CacheRoot::preview_generation(cache, generation)?;
+    generation_cache.reset()?;
+    let generation_root = generation_cache.as_output();
+    let generation_dir = generation_root.path().to_path_buf();
+    write_shared_assets(generation_root, artifacts)?;
+    write_font_scope_css(generation_root, artifacts)?;
+    write_slide_fragments(generation_root, &artifacts.rendered)?;
     fs::write(
         generation_dir.join("manifest.json"),
         &artifacts.manifest_json,
@@ -5587,7 +5769,7 @@ fn emit_preview_cache_generation(
         &artifacts.slide_sources_json,
     )
     .into_diagnostic()?;
-    write_notes_json(&generation_dir, artifacts)?;
+    write_notes_json(generation_root, artifacts)?;
     fs::write(
         generation_dir.join("index.html"),
         peitho_core::render_preview_index(
@@ -5600,27 +5782,33 @@ fn emit_preview_cache_generation(
     Ok(generation_dir)
 }
 
-fn emit_preview_error_page(cache: &Path, generation: u64, error: &str) -> miette::Result<PathBuf> {
-    fs::create_dir_all(cache).into_diagnostic()?;
-    let generation_dir = preview_generation_dir(cache, generation);
-    if generation_dir.exists() {
-        fs::remove_dir_all(&generation_dir).into_diagnostic()?;
-    }
-    fs::create_dir_all(&generation_dir).into_diagnostic()?;
-    fs::write(
-        generation_dir.join("index.html"),
-        peitho_core::render_preview_error_index(generation, error),
-    )
-    .into_diagnostic()?;
+fn emit_preview_error_page(
+    cache: &OutputRoot,
+    generation: u64,
+    error: &str,
+) -> miette::Result<PathBuf> {
+    let generation_cache = CacheRoot::preview_generation(cache, generation)?;
+    generation_cache.reset()?;
+    let generation_root = generation_cache.as_output();
+    let generation_dir = generation_root.path().to_path_buf();
+    generation_root
+        .write_file(
+            "index.html",
+            peitho_core::render_preview_error_index(generation, error),
+        )
+        .into_diagnostic()?;
     Ok(generation_dir)
 }
 
-fn preview_generation_dir(cache: &Path, generation: u64) -> PathBuf {
-    cache.join(format!("build-{generation}"))
+fn preview_generation_name(generation: u64) -> String {
+    format!("build-{generation}")
 }
 
-fn prune_preview_cache_generations(cache: &Path, current_generation: u64) -> miette::Result<()> {
-    let Ok(entries) = fs::read_dir(cache) else {
+fn prune_preview_cache_generations(
+    cache: &OutputRoot,
+    current_generation: u64,
+) -> miette::Result<()> {
+    let Ok(entries) = fs::read_dir(cache.path()) else {
         return Ok(());
     };
     let keep_previous = current_generation.saturating_sub(1);
@@ -5634,7 +5822,7 @@ fn prune_preview_cache_generations(cache: &Path, current_generation: u64) -> mie
             continue;
         };
         if generation != current_generation && generation != keep_previous {
-            fs::remove_dir_all(path).into_diagnostic()?;
+            cache.clear_dir(entry.file_name())?;
         }
     }
     Ok(())
@@ -5659,13 +5847,11 @@ fn ensure_shell_bundle(shell: &Path) -> miette::Result<()> {
 }
 
 fn write_slide_fragments(
-    out: &Path,
+    out: &OutputRoot,
     rendered: &peitho_core::Deck<peitho_core::Rendered>,
 ) -> miette::Result<()> {
     let slides_dir = out.join("slides");
-    if slides_dir.exists() {
-        fs::remove_dir_all(&slides_dir).into_diagnostic()?;
-    }
+    out.clear_dir("slides")?;
     fs::create_dir_all(&slides_dir).into_diagnostic()?;
     for slide in rendered.slides() {
         fs::write(out.join(slide.src()), slide.html()).into_diagnostic()?;
@@ -5674,13 +5860,11 @@ fn write_slide_fragments(
 }
 
 fn write_image_assets(
-    out: &Path,
+    out: &OutputRoot,
     image_assets: &[peitho_core::ResolvedImageAsset],
 ) -> miette::Result<()> {
     let assets_dir = out.join("assets");
-    if assets_dir.exists() {
-        fs::remove_dir_all(&assets_dir).into_diagnostic()?;
-    }
+    out.clear_dir("assets")?;
     fs::create_dir_all(&assets_dir).into_diagnostic()?;
     for asset in image_assets {
         fs::copy(&asset.source_abs, out.join(asset.dist_rel.as_str())).into_diagnostic()?;
@@ -5750,6 +5934,7 @@ fn layout_asset_error(
 /// copy and one dist path.
 struct AssetResolver {
     deck_dir: PathBuf,
+    source_paths: Vec<PathBuf>,
     by_hash: BTreeMap<String, peitho_core::ResolvedImageAsset>,
 }
 
@@ -5758,6 +5943,7 @@ impl AssetResolver {
         let deck_dir = asset_resolution::deck_parent(input).to_path_buf();
         Self {
             deck_dir,
+            source_paths: Vec::new(),
             by_hash: BTreeMap::new(),
         }
     }
@@ -5781,6 +5967,8 @@ impl AssetResolver {
         display_path: &str,
     ) -> peitho_core::Result<peitho_core::ResolvedImageAsset> {
         let source = self.deck_dir.join(display_path);
+        // Preserve every lexical reference before canonicalization and content dedupe.
+        self.source_paths.push(source.clone());
         let deck_abs = fs::canonicalize(&self.deck_dir).map_err(|err| {
             peitho_core::BuildError::new(
                 peitho_core::error::ErrorKind::Asset,
@@ -5961,6 +6149,10 @@ mod tests {
     use lol_html::{doc_comments, element, rewrite_str, RewriteStrSettings};
     use peitho_core::code_images::BUILTIN_EMBED_PARAMS;
     use std::cell::{Cell, RefCell};
+
+    fn test_output_root(directory: &Path, artifacts: &BuildArtifacts) -> OutputRoot {
+        OutputRoot::new(directory, &artifacts.input_paths).unwrap()
+    }
 
     const CARINA_SUBLIME_SYNTAX: &str = r#"%YAML 1.2
 ---
@@ -6875,7 +7067,11 @@ contexts:
         let fixture =
             WatchFixture::new("# Code\n\n```rust {2}\nlet first = 1;\nlet second = 2;\n```\n");
         let artifacts = build_artifacts(&fixture.options.input).unwrap();
-        write_shared_assets(&fixture.options.out, &artifacts).unwrap();
+        write_shared_assets(
+            &test_output_root(&fixture.options.out, &artifacts),
+            &artifacts,
+        )
+        .unwrap();
         let css = fs::read_to_string(fixture.options.out.join("peitho.css")).unwrap();
 
         assert!(artifacts.rendered.slides()[0]
@@ -6909,7 +7105,11 @@ contexts:
         let fixture =
             WatchFixture::new("# Code\n\n```rust {1|2}\nlet first = 1;\nlet second = 2;\n```\n");
         let artifacts = build_artifacts(&fixture.options.input).unwrap();
-        write_shared_assets(&fixture.options.out, &artifacts).unwrap();
+        write_shared_assets(
+            &test_output_root(&fixture.options.out, &artifacts),
+            &artifacts,
+        )
+        .unwrap();
         let css = fs::read_to_string(fixture.options.out.join("peitho.css")).unwrap();
 
         assert!(artifacts.rendered.slides()[0]
@@ -9208,7 +9408,7 @@ contexts:
         .unwrap();
 
         let artifacts = build_artifacts(&deck).unwrap();
-        write_shared_assets(&out, &artifacts).unwrap();
+        write_shared_assets(&test_output_root(&out, &artifacts), &artifacts).unwrap();
 
         assert_eq!(
             fs::read(out.join("fonts/deck-font.woff2")).unwrap(),
@@ -9230,7 +9430,7 @@ contexts:
         fs::write(&font, b"single font bytes").unwrap();
 
         let artifacts = build_artifacts(&deck).unwrap();
-        write_shared_assets(&out, &artifacts).unwrap();
+        write_shared_assets(&test_output_root(&out, &artifacts), &artifacts).unwrap();
 
         assert_eq!(
             fs::read(out.join("fonts/deck-font.woff2")).unwrap(),
@@ -9253,7 +9453,7 @@ contexts:
         .unwrap();
         let artifacts = build_artifacts(&deck).unwrap();
 
-        write_shared_assets(&out, &artifacts).unwrap();
+        write_shared_assets(&test_output_root(&out, &artifacts), &artifacts).unwrap();
 
         assert_eq!(
             fs::read(out.join("fonts/deck-font.woff2")).unwrap(),
@@ -9273,7 +9473,7 @@ contexts:
         fs::create_dir_all(out.join("katex-fonts")).unwrap();
         fs::write(out.join("katex-fonts/stale.woff2"), b"stale").unwrap();
 
-        write_shared_assets(&out, &artifacts).unwrap();
+        write_shared_assets(&test_output_root(&out, &artifacts), &artifacts).unwrap();
 
         assert!(!out.join("katex-fonts").exists());
     }
@@ -9284,7 +9484,7 @@ contexts:
         let artifacts = build_artifacts(&fixture.options.input).unwrap();
         let out = fixture._dir.path().join("dist");
 
-        write_shared_assets(&out, &artifacts).unwrap();
+        write_shared_assets(&test_output_root(&out, &artifacts), &artifacts).unwrap();
 
         assert!(fs::read_to_string(out.join("peitho.css"))
             .unwrap()
@@ -9300,7 +9500,10 @@ contexts:
         fs::create_dir_all(&existing_fonts).unwrap();
         fs::write(existing_fonts.join("stale.woff2"), b"stale font").unwrap();
 
-        write_fonts_assets(&out, None).unwrap();
+        let deck = dir.path().join("deck.md");
+        fs::write(&deck, "# Intro\n").unwrap();
+        let artifacts = build_artifacts(&deck).unwrap();
+        write_fonts_assets(&test_output_root(&out, &artifacts), None).unwrap();
 
         assert!(!existing_fonts.join("stale.woff2").exists());
         assert!(!existing_fonts.exists());
@@ -9319,7 +9522,11 @@ contexts:
         fs::write(&target, b"font bytes").unwrap();
         symlink(&target, source.join("linked.woff2")).unwrap();
 
-        let err = write_fonts_assets(&out, Some(&source)).unwrap_err();
+        let deck = dir.path().join("deck.md");
+        fs::write(&deck, "# Intro\n").unwrap();
+        let artifacts = build_artifacts(&deck).unwrap();
+        let err =
+            write_fonts_assets(&test_output_root(&out, &artifacts), Some(&source)).unwrap_err();
         let message = err.to_string();
 
         assert!(
@@ -9346,7 +9553,11 @@ contexts:
         fs::write(&target, b"font bytes").unwrap();
         symlink(&target, &linked).unwrap();
 
-        let err = write_fonts_assets(&out, Some(&linked)).unwrap_err();
+        let deck = dir.path().join("deck.md");
+        fs::write(&deck, "---\nfonts: ./linked.woff2\n---\n# Intro\n").unwrap();
+        let artifacts = build_artifacts(&deck).unwrap();
+        let err =
+            write_fonts_assets(&test_output_root(&out, &artifacts), Some(&linked)).unwrap_err();
         let message = err.to_string();
 
         assert!(
@@ -9379,7 +9590,7 @@ contexts:
         symlink(&real_fonts, &linked).unwrap();
 
         let artifacts = build_artifacts(&deck).unwrap();
-        let err = write_shared_assets(&out, &artifacts).unwrap_err();
+        let err = write_shared_assets(&test_output_root(&out, &artifacts), &artifacts).unwrap_err();
         let message = err.to_string();
 
         assert!(
@@ -10049,7 +10260,7 @@ contexts:
     fn preview_snapshot_precedes_the_initial_preview_build_action() {
         let dir = tempfile::tempdir().unwrap();
         let deck = dir.path().join("deck.md");
-        let cache = dir.path().join("preview-cache");
+        let cache = dir.path().join(PREVIEW_CACHE);
         fs::write(&deck, "# Initial\n").unwrap();
         let mut initial_stderr = Vec::new();
 
@@ -11299,7 +11510,7 @@ contexts:
         let artifacts = build_artifacts(&fixture.options.input).unwrap();
         let workspace = fixture._dir.path().join("pdf-workspace");
 
-        emit_pdf_workspace(&workspace, &artifacts).unwrap();
+        emit_pdf_workspace(&test_output_root(&workspace, &artifacts), &artifacts).unwrap();
 
         let html = fs::read_to_string(workspace.join("pdf.html")).unwrap();
         assert!(html.contains("@page { size: 1920px 1080px; margin: 0; }"));
@@ -11317,7 +11528,7 @@ contexts:
         let artifacts = build_artifacts(&fixture.options.input).unwrap();
         let workspace = fixture._dir.path().join("pdf-workspace");
 
-        emit_pdf_workspace(&workspace, &artifacts).unwrap();
+        emit_pdf_workspace(&test_output_root(&workspace, &artifacts), &artifacts).unwrap();
 
         assert!(!workspace.join("sources.json").exists());
     }
@@ -11327,15 +11538,26 @@ contexts:
         let fixture = WatchFixture::new("# Math\n\n```math\nx^2\n```\n");
         let artifacts = build_artifacts(&fixture.options.input).unwrap();
         let present_cache = fixture._dir.path().join("present-cache");
-        let preview_cache = fixture._dir.path().join("preview-cache");
+        let preview_cache = fixture._dir.path().join(PREVIEW_CACHE);
         let distribution = fixture._dir.path().join("dist");
         let pdf_workspace = fixture._dir.path().join("pdf-workspace");
 
-        emit_present_cache(&present_cache, &artifacts, None, false, false).unwrap();
-        let preview_generation =
-            emit_preview_cache_generation(&preview_cache, 0, &artifacts).unwrap();
-        emit_distribution(&distribution, &artifacts).unwrap();
-        emit_pdf_workspace(&pdf_workspace, &artifacts).unwrap();
+        emit_present_cache(
+            &test_output_root(&present_cache, &artifacts),
+            &artifacts,
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+        let preview_generation = emit_preview_cache_generation(
+            &test_output_root(&preview_cache, &artifacts),
+            0,
+            &artifacts,
+        )
+        .unwrap();
+        emit_distribution(&test_output_root(&distribution, &artifacts), &artifacts).unwrap();
+        emit_pdf_workspace(&test_output_root(&pdf_workspace, &artifacts), &artifacts).unwrap();
 
         assert_eq!(
             fs::read_to_string(present_cache.join("fontscope.css")).unwrap(),
@@ -11354,12 +11576,23 @@ contexts:
         let fixture = WatchFixture::new("# Intro\n\nBody\n");
         let artifacts = build_artifacts(&fixture.options.input).unwrap();
         let present_cache = fixture._dir.path().join("present-cache");
-        let preview_cache = fixture._dir.path().join("preview-cache");
+        let preview_cache = fixture._dir.path().join(PREVIEW_CACHE);
 
         assert_eq!(artifacts.rendered.font_scope_css(), "");
-        emit_present_cache(&present_cache, &artifacts, None, false, false).unwrap();
-        let preview_generation =
-            emit_preview_cache_generation(&preview_cache, 0, &artifacts).unwrap();
+        emit_present_cache(
+            &test_output_root(&present_cache, &artifacts),
+            &artifacts,
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+        let preview_generation = emit_preview_cache_generation(
+            &test_output_root(&preview_cache, &artifacts),
+            0,
+            &artifacts,
+        )
+        .unwrap();
 
         assert_eq!(
             fs::read_to_string(present_cache.join("fontscope.css")).unwrap(),
@@ -11378,8 +11611,15 @@ contexts:
         let present_cache = fixture._dir.path().join("present-cache");
         let pdf_workspace = fixture._dir.path().join("pdf-workspace");
 
-        emit_present_cache(&present_cache, &artifacts, None, false, false).unwrap();
-        emit_pdf_workspace(&pdf_workspace, &artifacts).unwrap();
+        emit_present_cache(
+            &test_output_root(&present_cache, &artifacts),
+            &artifacts,
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+        emit_pdf_workspace(&test_output_root(&pdf_workspace, &artifacts), &artifacts).unwrap();
 
         let documents = [
             (
@@ -11411,7 +11651,7 @@ contexts:
         let artifacts = build_artifacts(&fixture.options.input).unwrap();
         let workspace = fixture._dir.path().join("pdf-workspace");
 
-        emit_pdf_workspace(&workspace, &artifacts).unwrap();
+        emit_pdf_workspace(&test_output_root(&workspace, &artifacts), &artifacts).unwrap();
 
         assert_eq!(
             fs::read(workspace.join("katex-fonts/KaTeX_Main-Regular.woff2")).unwrap(),
@@ -11428,7 +11668,7 @@ contexts:
         let artifacts = build_artifacts(&fixture.options.input).unwrap();
         let workspace = fixture._dir.path().join("pdf-workspace");
 
-        emit_pdf_workspace(&workspace, &artifacts).unwrap();
+        emit_pdf_workspace(&test_output_root(&workspace, &artifacts), &artifacts).unwrap();
 
         assert!(workspace.join("pdf.html").is_file());
     }
@@ -12232,6 +12472,76 @@ exec sleep 30
         assert!(!help.contains("export command"), "actual help: {help}");
     }
 
+    #[test]
+    fn file_url_encodes_reserved_path_characters_for_every_export_surface() {
+        for page in ["og-capture.html", "pdf.html", "lint.html"] {
+            let path = Path::new("talk #1/50% done").join(page);
+            let encoded = file_url(&path).unwrap();
+            let url = url::Url::parse(&encoded).unwrap();
+            assert!(url.fragment().is_none(), "{encoded}");
+            assert!(url.query().is_none(), "{encoded}");
+            for escape in ["%23", "%25", "%20"] {
+                assert!(encoded.contains(escape), "{encoded}");
+            }
+            assert_eq!(
+                url.to_file_path().unwrap(),
+                absolute_path_for_output(&path).unwrap()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn og_cdp_early_exit_and_timeout_report_stderr_and_reap_chrome() {
+        use std::os::unix::fs::PermissionsExt;
+        for (body, expected, timeout) in [
+            (
+                "exit 23",
+                "before publishing DevToolsActivePort",
+                Duration::from_secs(10),
+            ),
+            ("exec sleep 30", "timed out", Duration::from_secs(2)),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let fake = dir.path().join("fake-chrome");
+            let pid_file = dir.path().join("pid");
+            write_script(&fake, &format!("#!/bin/sh\nprintf '%s' \"$$\" > '{}'\nprintf 'OG diagnostic sentinel\\n' >&2\n{body}\n", pid_file.display()));
+            fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+            let capture = dir.path().join("og-capture.html");
+            let png = dir.path().join("og.png");
+            fs::write(&capture, "<!doctype html>").unwrap();
+            let err = run_chrome_capture_with_timeout(
+                &fake,
+                &capture,
+                &OutputRoot::new(dir.path(), &[]).unwrap(),
+                1280,
+                720,
+                timeout,
+            )
+            .unwrap_err();
+            let message = err.to_string();
+            assert!(message.contains("Chrome OG PNG export failed"), "{message}");
+            assert!(message.contains(expected), "{message}");
+            assert!(
+                message.contains("stderr: OG diagnostic sentinel"),
+                "{message}"
+            );
+            let help = err.help().unwrap().to_string();
+            assert!(!help.contains("og-capture.html"), "{help}");
+            for detail in ["selected slide", "layout script", "fonts", "images"] {
+                assert!(help.contains(detail), "{help}");
+            }
+            assert!(!png.exists());
+            let pid = fs::read_to_string(pid_file).unwrap();
+            let status = std::process::Command::new("/bin/kill")
+                .args(["-0", pid.trim()])
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(!status.success(), "fake Chrome was not reaped");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn cdp_export_port_timeout_reports_stderr_and_reaps_chrome() {
@@ -12256,7 +12566,7 @@ exec sleep 30
         let err = run_chrome_print_with_timeout(
             &fake_chrome,
             &workspace,
-            &dir.path().join("out.pdf"),
+            &OutputFile::new(&dir.path().join("out.pdf"), &[]).unwrap(),
             Duration::from_secs(2),
         )
         .unwrap_err();
@@ -12318,7 +12628,7 @@ exec sleep 30
         let err = run_chrome_print_with_timeout(
             &fake_chrome,
             &workspace,
-            &dir.path().join("out.pdf"),
+            &OutputFile::new(&dir.path().join("out.pdf"), &[]).unwrap(),
             Duration::from_secs(10),
         )
         .unwrap_err();
@@ -12354,7 +12664,8 @@ exec sleep 30
     #[test]
     fn cdp_post_print_shutdown_grace_reaps_lingering_chrome_without_failing() {
         let args = [OsString::from("-c"), OsString::from("exec sleep 30")];
-        let mut process = CdpChromeProcess::spawn(Path::new("/bin/sh"), &args).unwrap();
+        let mut process =
+            CdpChromeProcess::spawn(Path::new("/bin/sh"), &args, CdpExportKind::Pdf).unwrap();
         let pid = process.child.id();
 
         let started = Instant::now();
@@ -12391,7 +12702,14 @@ exec sleep 30
         let artifacts = build_artifacts(&fixture.options.input).unwrap();
 
         fs::create_dir_all(&fixture.options.out).unwrap();
-        emit_present_cache(&fixture.options.out, &artifacts, None, true, true).unwrap();
+        emit_present_cache(
+            &test_output_root(&fixture.options.out, &artifacts),
+            &artifacts,
+            None,
+            true,
+            true,
+        )
+        .unwrap();
 
         let json = fs::read_to_string(fixture.options.out.join("present.json")).unwrap();
         assert!(json.contains(r#""presenterOpen": true"#));
@@ -12407,7 +12725,7 @@ exec sleep 30
         for presenter_open in [false, true] {
             fs::create_dir_all(&fixture.options.out).unwrap();
             emit_present_cache(
-                &fixture.options.out,
+                &test_output_root(&fixture.options.out, &artifacts),
                 &artifacts,
                 None,
                 presenter_open,
@@ -12425,7 +12743,14 @@ exec sleep 30
         let artifacts = build_artifacts(&fixture.options.input).unwrap();
 
         fs::create_dir_all(&fixture.options.out).unwrap();
-        emit_present_cache(&fixture.options.out, &artifacts, None, false, false).unwrap();
+        emit_present_cache(
+            &test_output_root(&fixture.options.out, &artifacts),
+            &artifacts,
+            None,
+            false,
+            false,
+        )
+        .unwrap();
 
         assert!(!fixture.options.out.join("rehearsal.json").exists());
     }
@@ -12435,7 +12760,14 @@ exec sleep 30
         let fixture = WatchFixture::new("# Intro\n");
         let artifacts = build_artifacts(&fixture.options.input).unwrap();
 
-        emit_present_cache(&fixture.options.out, &artifacts, None, false, false).unwrap();
+        emit_present_cache(
+            &test_output_root(&fixture.options.out, &artifacts),
+            &artifacts,
+            None,
+            false,
+            false,
+        )
+        .unwrap();
 
         assert!(!fixture.options.out.join("sources.json").exists());
     }
@@ -12446,7 +12778,7 @@ exec sleep 30
         let artifacts = build_artifacts(&fixture.options.input).unwrap();
         let out = fixture.options.out.clone();
 
-        emit_distribution(&out, &artifacts).unwrap();
+        emit_distribution(&test_output_root(&out, &artifacts), &artifacts).unwrap();
 
         assert!(!out.join(".peitho").exists());
         assert!(!out.join("present.json").exists());
@@ -13370,7 +13702,14 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
 
         let artifacts = build_artifacts(&deck).unwrap();
         fs::create_dir_all(&cache).unwrap();
-        emit_present_cache(&cache, &artifacts, None, false, false).unwrap();
+        emit_present_cache(
+            &test_output_root(&cache, &artifacts),
+            &artifacts,
+            None,
+            false,
+            false,
+        )
+        .unwrap();
 
         let mut assets = fs::read_dir(cache.join("assets"))
             .unwrap()
@@ -13397,7 +13736,14 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
 
         let artifacts = build_artifacts(&deck).unwrap();
         fs::create_dir_all(&cache).unwrap();
-        emit_present_cache(&cache, &artifacts, None, false, false).unwrap();
+        emit_present_cache(
+            &test_output_root(&cache, &artifacts),
+            &artifacts,
+            None,
+            false,
+            false,
+        )
+        .unwrap();
 
         assert_eq!(
             fs::read(cache.join("fonts/deck-font.woff2")).unwrap(),
@@ -13412,7 +13758,14 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
         let cache = fixture._dir.path().join("present-cache");
 
         fs::create_dir_all(&cache).unwrap();
-        emit_present_cache(&cache, &artifacts, None, false, false).unwrap();
+        emit_present_cache(
+            &test_output_root(&cache, &artifacts),
+            &artifacts,
+            None,
+            false,
+            false,
+        )
+        .unwrap();
 
         assert_eq!(
             fs::read(cache.join("katex-fonts/KaTeX_Main-Regular.woff2")).unwrap(),
@@ -13431,7 +13784,9 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
         let artifacts = build_artifacts(&fixture.options.input).unwrap();
         let cache = fixture._dir.path().join(".peitho/preview-cache");
 
-        let generation_dir = emit_preview_cache_generation(&cache, 0, &artifacts).unwrap();
+        let generation_dir =
+            emit_preview_cache_generation(&test_output_root(&cache, &artifacts), 0, &artifacts)
+                .unwrap();
 
         assert_eq!(generation_dir, cache.join("build-0"));
         assert!(generation_dir.join("index.html").is_file());
@@ -13471,8 +13826,12 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
             .path()
             .join(".peitho/preview-cache");
 
-        let unavailable_generation =
-            emit_preview_cache_generation(&unavailable_cache, 0, &unavailable_artifacts).unwrap();
+        let unavailable_generation = emit_preview_cache_generation(
+            &test_output_root(&unavailable_cache, &unavailable_artifacts),
+            0,
+            &unavailable_artifacts,
+        )
+        .unwrap();
 
         let unavailable: serde_json::Value = serde_json::from_str(
             &fs::read_to_string(unavailable_generation.join("sources.json")).unwrap(),
@@ -13500,7 +13859,9 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
         let artifacts = build_artifacts(&fixture.options.input).unwrap();
         let cache = fixture._dir.path().join(".peitho/preview-cache");
 
-        let generation_dir = emit_preview_cache_generation(&cache, 0, &artifacts).unwrap();
+        let generation_dir =
+            emit_preview_cache_generation(&test_output_root(&cache, &artifacts), 0, &artifacts)
+                .unwrap();
         let notes = fs::read_to_string(generation_dir.join("notes.json")).unwrap();
 
         assert!(!notes.contains("-->"), "{notes}");
@@ -13627,7 +13988,9 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
         let artifacts = build_artifacts(&fixture.options.input).unwrap();
         let cache = fixture._dir.path().join(".peitho/preview-cache");
 
-        let generation_dir = emit_preview_cache_generation(&cache, 0, &artifacts).unwrap();
+        let generation_dir =
+            emit_preview_cache_generation(&test_output_root(&cache, &artifacts), 0, &artifacts)
+                .unwrap();
 
         assert_eq!(
             fs::read(generation_dir.join("katex-fonts/KaTeX_Main-Regular.woff2")).unwrap(),
@@ -13644,10 +14007,13 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
         let artifacts = build_artifacts(&fixture.options.input).unwrap();
         let cache = fixture._dir.path().join(".peitho/preview-cache");
 
-        emit_preview_cache_generation(&cache, 0, &artifacts).unwrap();
-        emit_preview_cache_generation(&cache, 1, &artifacts).unwrap();
-        emit_preview_cache_generation(&cache, 2, &artifacts).unwrap();
-        prune_preview_cache_generations(&cache, 2).unwrap();
+        emit_preview_cache_generation(&test_output_root(&cache, &artifacts), 0, &artifacts)
+            .unwrap();
+        emit_preview_cache_generation(&test_output_root(&cache, &artifacts), 1, &artifacts)
+            .unwrap();
+        emit_preview_cache_generation(&test_output_root(&cache, &artifacts), 2, &artifacts)
+            .unwrap();
+        prune_preview_cache_generations(&test_output_root(&cache, &artifacts), 2).unwrap();
 
         assert!(!cache.join("build-0").exists());
         assert!(cache.join("build-1").is_dir());
@@ -13658,7 +14024,7 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
     fn initial_preview_records_the_combined_generation_zero_source() {
         let (dir, deck, _included, top_source) =
             include_deck_fixture(TOP_SOURCE, "# Included\n\nBody\n");
-        let cache = dir.path().join("preview-cache");
+        let cache = dir.path().join(PREVIEW_CACHE);
         let combined = load_and_expand_deck_source(&deck).unwrap().source;
         assert_ne!(combined, top_source);
         let sources = PreviewGenerationSources::default();
@@ -14002,7 +14368,7 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
         // The terminal sink renders the full diagnostic, but the HTML sink must
         // receive the flat message so escape codes never reach the browser.
         let html =
-            fs::read_to_string(preview_generation_dir(&cache, 0).join("index.html")).unwrap();
+            fs::read_to_string(cache.join(preview_generation_name(0)).join("index.html")).unwrap();
         assert!(!html.contains('\u{1b}'), "actual html: {html}");
     }
 
@@ -14011,7 +14377,12 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
         let dir = tempfile::tempdir().unwrap();
         let cache = dir.path().join(".peitho/preview-cache");
 
-        let generation_dir = emit_preview_error_page(&cache, 0, "bad <deck> & broken").unwrap();
+        let generation_dir = emit_preview_error_page(
+            &OutputRoot::new(&cache, &[]).unwrap(),
+            0,
+            "bad <deck> & broken",
+        )
+        .unwrap();
 
         let html = fs::read_to_string(generation_dir.join("index.html")).unwrap();
         assert!(html.contains("bad &lt;deck&gt; &amp; broken"));
@@ -14028,6 +14399,106 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
         assert!(html.contains("catch (_error) {\n        seq = null;"));
         assert!(!html.contains("seq=now"));
         assert!(!generation_dir.join("manifest.json").exists());
+    }
+
+    #[test]
+    fn initial_preview_error_root_refuses_overlap_before_cleanup() {
+        let fixture =
+            WatchFixture::new("# Intro\n\n```rust\nfn a() {}\n```\n\n```rust\nfn b() {}\n```\n");
+        let cache = fixture._dir.path();
+        fs::create_dir(cache.join("build-0")).unwrap();
+        fs::write(cache.join("build-0/index.html"), b"keep previous output").unwrap();
+        let source = fs::read(&fixture.options.input).unwrap();
+        let result = emit_initial_preview_root(
+            &fixture.options.input,
+            cache,
+            &PreviewGenerationSources::default(),
+            &mut Vec::new(),
+        );
+        assert!(
+            result.is_err(),
+            "even an error-page workspace must be disjoint"
+        );
+        assert_eq!(
+            fs::read(cache.join("build-0/index.html")).unwrap(),
+            b"keep previous output"
+        );
+        assert_eq!(fs::read(&fixture.options.input).unwrap(), source);
+    }
+
+    #[test]
+    fn initial_preview_error_root_preserves_included_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let deck = dir.path().join("deck.md");
+        let cache = dir.path().join(".peitho/preview-cache");
+        fs::create_dir_all(cache.join("build-0")).unwrap();
+        let included = cache.join("build-0/source.md");
+        let source = b"# Intro\n\n```rust\nfn a() {}\n```\n\n```rust\nfn b() {}\n```\n";
+        fs::write(&included, source).unwrap();
+        fs::write(
+            &deck,
+            "<!-- {\"include\":\".peitho/preview-cache/build-0/source.md\"} -->\n",
+        )
+        .unwrap();
+        fs::write(cache.join("build-0/index.html"), b"previous generation").unwrap();
+        let result = emit_initial_preview_root(
+            &deck,
+            &cache,
+            &PreviewGenerationSources::default(),
+            &mut Vec::new(),
+        );
+        let err = result.expect_err("included source must be protected on the error path");
+        assert!(err.to_string().contains("source.md"));
+        assert_eq!(fs::read(&included).unwrap(), source);
+        assert_eq!(
+            fs::read(cache.join("build-0/index.html")).unwrap(),
+            b"previous generation"
+        );
+    }
+
+    fn assert_initial_preview_asset_error_page(raw: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let deck = dir.path().join("deck.md");
+        fs::write(&deck, "# Source\n").unwrap();
+        fs::create_dir(dir.path().join("layouts")).unwrap();
+        fs::create_dir(dir.path().join("css")).unwrap();
+        fs::write(dir.path().join("layouts/main.html"), format!(r#"<section><slot name="title" accepts="inline" arity="1"></slot><script src="{raw}"></script></section>"#)).unwrap();
+        fs::write(
+            dir.path().join("css/theme.css"),
+            ".peitho-slide { color: black; }",
+        )
+        .unwrap();
+        fs::write(dir.path().join("a.png"), b"file").unwrap();
+        let cache = dir.path().join(".peitho/preview-cache");
+        let mut stderr = Vec::new();
+        let root = emit_initial_preview_root(
+            &deck,
+            &cache,
+            &PreviewGenerationSources::default(),
+            &mut stderr,
+        )
+        .expect("invalid assets must still produce the preview error page");
+        let html = fs::read_to_string(root.join("index.html")).unwrap();
+        let diagnostic = String::from_utf8(stderr).unwrap();
+        assert!(html.contains("referenced by"), "{html}");
+        assert!(html.contains(raw), "{html}");
+        assert!(diagnostic.contains("referenced by"), "{diagnostic}");
+        assert!(!root.join("peitho.css").exists());
+    }
+
+    #[test]
+    fn initial_preview_directory_asset_failure_serves_error_page() {
+        assert_initial_preview_asset_error_page("./");
+    }
+
+    #[test]
+    fn initial_preview_file_as_parent_asset_failure_serves_error_page() {
+        assert_initial_preview_asset_error_page("a.png/b.png");
+    }
+
+    #[test]
+    fn initial_preview_missing_asset_inside_cache_serves_error_page() {
+        assert_initial_preview_asset_error_page(".peitho/preview-cache/missing.js");
     }
 
     #[test]
@@ -14288,38 +14759,153 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
     }
 
     #[test]
-    fn export_html_writes_every_slide_into_one_scrollable_page() {
-        let fixture = WatchFixture::new("# First\n\n---\n\n# Second\n\n<!-- private note -->\n");
+    fn export_html_without_og_removes_stale_png_only() {
+        let fixture = WatchFixture::new("# First\n");
         let out = fixture._dir.path().join("html-out");
-
+        fs::create_dir(&out).unwrap();
+        fs::write(out.join("og.png"), b"stale PNG").unwrap();
+        fs::write(out.join("sentinel.txt"), b"keep this").unwrap();
         export_html(fixture.options.input.clone(), Some(out.clone()), None, None).unwrap();
+        assert!(!out.join("og.png").exists());
+        assert_eq!(fs::read(out.join("sentinel.txt")).unwrap(), b"keep this");
+    }
 
+    #[test]
+    fn export_html_without_og_surfaces_png_cleanup_errors() {
+        let fixture = WatchFixture::new("# First\n");
+        let out = fixture._dir.path().join("html-out");
+        fs::create_dir_all(out.join("og.png")).unwrap();
+        assert!(export_html(fixture.options.input.clone(), Some(out), None, None).is_err());
+    }
+
+    fn scroll_output_records(html: &str) -> Vec<serde_json::Value> {
+        let mut data = String::new();
+        let mut mounts = 0;
+        let mut parsed_slides = 0;
+        let mut scripts = 0;
+        let mut stylesheets = Vec::new();
+        lol_html::rewrite_str(
+            html,
+            lol_html::RewriteStrSettings {
+                element_content_handlers: vec![
+                    lol_html::text!("#peitho-slide-data", |text| {
+                        data.push_str(text.as_str());
+                        Ok(())
+                    }),
+                    lol_html::element!("main#peitho-scroll", |_| {
+                        mounts += 1;
+                        Ok(())
+                    }),
+                    lol_html::element!(".peitho-slide", |_| {
+                        parsed_slides += 1;
+                        Ok(())
+                    }),
+                    lol_html::element!("script:not([type='application/json'])", |_| {
+                        scripts += 1;
+                        Ok(())
+                    }),
+                    lol_html::element!("link[rel='stylesheet']", |el| {
+                        stylesheets.push(el.get_attribute("href").unwrap());
+                        Ok(())
+                    }),
+                ],
+                ..lol_html::RewriteStrSettings::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(mounts, 1);
+        assert_eq!(parsed_slides, 0);
+        assert_eq!(scripts, 1);
+        assert_eq!(stylesheets, ["peitho.css"]);
+        serde_json::from_str(&data).unwrap()
+    }
+
+    #[test]
+    fn export_html_writes_every_slide_into_one_scrollable_page() {
+        let fixture = WatchFixture::new("---\npublic_reveal: steps\n---\n# First\n\n<!-- private first note -->\n\n::: {reveal}\n\n- Revealed item\n\n:::\n\n---\n\n<!-- {\"present_only\":true} -->\n# Live secret\n\n---\n\n# Second\n\n<!-- private second note -->\n");
+        let out = fixture._dir.path().join("html-out");
+        export_html(fixture.options.input.clone(), Some(out.clone()), None, None).unwrap();
         let html = fs::read_to_string(out.join("index.html")).unwrap();
-        assert!(html.contains(r#"data-slide-key="first""#));
-        assert!(html.contains(r#"data-slide-key="second""#));
-        assert!(html.contains("peitho-scroll-wrap"));
-        assert!(html.contains(r#"event.key === "ArrowRight""#));
-        assert!(html.contains(r#"event.key === "p""#));
-        assert!(!html.contains("private note"));
+        let records = scroll_output_records(&html);
+        assert_eq!(
+            records
+                .iter()
+                .map(|entry| entry["key"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+        assert_eq!(
+            records
+                .iter()
+                .map(|entry| entry["index"].as_u64().unwrap())
+                .collect::<Vec<_>>(),
+            [0, 1]
+        );
+        for entry in &records {
+            let slide = entry["html"].as_str().unwrap();
+            assert_eq!(peitho_core::find_edit_annotation(slide).unwrap(), None);
+            assert!(!slide.contains("private"));
+            assert!(!slide.contains("Live secret"));
+            let mut sections = 0;
+            let mut hidden = 0;
+            lol_html::rewrite_str(
+                slide,
+                lol_html::RewriteStrSettings {
+                    element_content_handlers: vec![
+                        lol_html::element!("section.peitho-slide", |el| {
+                            assert_eq!(
+                                el.get_attribute("data-slide-key").as_deref(),
+                                entry["key"].as_str()
+                            );
+                            sections += 1;
+                            Ok(())
+                        }),
+                        lol_html::element!("[data-reveal-hidden]", |_| {
+                            hidden += 1;
+                            Ok(())
+                        }),
+                    ],
+                    ..lol_html::RewriteStrSettings::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(sections, 1);
+            assert_eq!(hidden, 0);
+        }
         assert!(out.join("peitho.css").is_file());
+        assert!(!out.join("notes.json").exists());
+        assert!(!out.join("sources.json").exists());
+        assert!(!out.join("manifest.json").exists());
+        assert!(!out.join("slides").exists());
     }
 
     #[test]
     fn export_html_title_sets_the_page_title_and_escapes_it() {
         let fixture = WatchFixture::new("# First\n");
         let out = fixture._dir.path().join("html-out");
-
+        let title = r#"A & "talk" <one>"#;
         export_html(
             fixture.options.input.clone(),
             Some(out.clone()),
-            Some(r#"A "talk" <one>"#.to_owned()),
+            Some(title.to_owned()),
             None,
         )
         .unwrap();
-
         let html = fs::read_to_string(out.join("index.html")).unwrap();
-        assert!(html.contains("<title>A &quot;talk&quot; &lt;one&gt;</title>"));
-        assert!(!html.contains("Peitho Scroll Export"));
+        scroll_output_records(&html);
+        let mut text = String::new();
+        lol_html::rewrite_str(
+            &html,
+            lol_html::RewriteStrSettings {
+                element_content_handlers: vec![lol_html::text!("title", |chunk| {
+                    text.push_str(chunk.as_str());
+                    Ok(())
+                })],
+                ..lol_html::RewriteStrSettings::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(html_escape::decode_html_entities(&text), title);
     }
 
     #[test]
@@ -14330,6 +14916,92 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
 
         let dir = fixture.options.input.parent().unwrap().join("html");
         assert!(dir.join("index.html").is_file());
+    }
+
+    #[test]
+    fn export_html_base_url_is_typed_and_normalized() {
+        for (raw, expected) in [
+            ("HTTPS://Example.COM/talk", "https://example.com/talk/"),
+            ("HTTP://example.com/a/b/", "http://example.com/a/b/"),
+            (
+                "https://example.com/a/b?x=1&y=2#part",
+                "https://example.com/a/b/?x=1&y=2",
+            ),
+            (
+                "https://example.com/talk/#slide=2",
+                "https://example.com/talk/",
+            ),
+        ] {
+            let cli = Cli::try_parse_from([
+                "peitho",
+                "export",
+                "html",
+                "missing.md",
+                "--og-slide",
+                "1",
+                "--base-url",
+                raw,
+            ])
+            .unwrap();
+            let Command::Export {
+                command: ExportCommand::Html { base_url, .. },
+            } = cli.command
+            else {
+                panic!("expected export html");
+            };
+            assert_eq!(base_url.unwrap().0.as_str(), expected);
+        }
+        for raw in [
+            "/slides/",
+            "relative",
+            "https://",
+            "https://[bad",
+            "ftp://example.com/",
+            "data:text/html,hello",
+        ] {
+            let err = Cli::try_parse_from([
+                "peitho",
+                "export",
+                "html",
+                "missing.md",
+                "--og-slide",
+                "1",
+                "--base-url",
+                raw,
+            ])
+            .unwrap_err();
+            assert!(err.to_string().contains("absolute http(s) URL"), "{err}");
+            assert!(
+                err.to_string()
+                    .contains("e.g. https://example.com/slides/talk/"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn export_html_base_url_rejects_credentials_before_build() {
+        for raw in [
+            "http://speaker@example.com/talk",
+            "https://speaker:secret@example.com/talk",
+            "https://:secret@example.com/talk",
+            "https://user%40name:p%40ss@example.com/talk",
+        ] {
+            let err = Cli::try_parse_from([
+                "peitho",
+                "export",
+                "html",
+                "missing.md",
+                "--og-slide",
+                "1",
+                "--base-url",
+                raw,
+            ])
+            .unwrap_err();
+            let message = err.to_string();
+            assert!(message.contains("credentials"), "{message}");
+            assert!(message.contains("published in og:url"), "{message}");
+        }
     }
 
     #[test]
@@ -14352,27 +15024,23 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
     }
 
     #[test]
-    fn export_html_og_rejects_relative_base_url_and_bad_slide_before_chrome() {
+    fn export_html_og_rejects_bad_slide_before_chrome() {
         let fixture = WatchFixture::new("# First\n");
         let out = fixture._dir.path().join("html-out");
 
-        let err = export_html(
-            fixture.options.input.clone(),
-            Some(out.clone()),
-            None,
-            Some((1, "/slides/".to_owned())),
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("absolute http(s) URL"), "{err}");
-
-        let err = export_html(
-            fixture.options.input.clone(),
-            Some(out),
-            None,
-            Some((9, "https://example.com/talk/".to_owned())),
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("out of range"), "{err}");
+        for slide in [0, 9] {
+            let err = export_html(
+                fixture.options.input.clone(),
+                Some(out.clone()),
+                None,
+                Some((
+                    slide,
+                    ScrollBaseUrl::parse("https://example.com/talk/").unwrap(),
+                )),
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("out of range"), "{err}");
+        }
     }
 
     #[test]
@@ -14607,7 +15275,11 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
     fn stable_public_outputs(markdown: &str) -> StablePublicOutputs {
         let fixture = WatchFixture::new(markdown);
         let artifacts = build_artifacts(&fixture.options.input).unwrap();
-        emit_distribution(&fixture.options.out, &artifacts).unwrap();
+        emit_distribution(
+            &test_output_root(&fixture.options.out, &artifacts),
+            &artifacts,
+        )
+        .unwrap();
 
         let manifest = fs::read(fixture.options.out.join("manifest.json")).unwrap();
         let slides = fs::read_dir(fixture.options.out.join("slides"))

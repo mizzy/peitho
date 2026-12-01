@@ -169,7 +169,8 @@ pub(crate) fn run(
 ) -> miette::Result<i32> {
     let artifacts = build_lint_artifacts(&input)?;
     let tmp = tempfile::tempdir().into_diagnostic()?;
-    emit_lint_workspace(tmp.path(), &artifacts)?;
+    let workspace = crate::OutputRoot::new(tmp.path(), &artifacts.input_paths)?;
+    emit_lint_workspace(&workspace, &artifacts)?;
     let chrome = crate::locate_chrome()?;
     let chrome_log = match run_chrome_lint(&chrome, tmp.path()) {
         Ok(stderr) => stderr,
@@ -248,7 +249,10 @@ fn append_chrome_stderr_log_write_failure(
     }
 }
 
-fn emit_lint_workspace(workspace: &Path, artifacts: &crate::BuildArtifacts) -> miette::Result<()> {
+fn emit_lint_workspace(
+    workspace: &crate::OutputRoot,
+    artifacts: &crate::BuildArtifacts,
+) -> miette::Result<()> {
     crate::write_shared_assets(workspace, artifacts)?;
     let lint_html = peitho_core::render_lint_document(&artifacts.rendered);
     fs::write(workspace.join("lint.html"), lint_html).into_diagnostic()?;
@@ -923,7 +927,11 @@ mod tests {
         fs::write(&deck, "# Intro\n").unwrap();
         let artifacts = build_lint_artifacts(&deck).unwrap();
 
-        emit_lint_workspace(&workspace, &artifacts).unwrap();
+        emit_lint_workspace(
+            &crate::OutputRoot::new(&workspace, &artifacts.input_paths).unwrap(),
+            &artifacts,
+        )
+        .unwrap();
 
         assert!(workspace.join("lint.html").is_file());
         for font in peitho_core::theme_fonts() {
@@ -942,7 +950,11 @@ mod tests {
         fs::write(&deck, "# Intro\n").unwrap();
         let artifacts = build_lint_artifacts(&deck).unwrap();
 
-        emit_lint_workspace(&workspace, &artifacts).unwrap();
+        emit_lint_workspace(
+            &crate::OutputRoot::new(&workspace, &artifacts.input_paths).unwrap(),
+            &artifacts,
+        )
+        .unwrap();
 
         assert!(!workspace.join("sources.json").exists());
     }

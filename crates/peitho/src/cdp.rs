@@ -28,6 +28,10 @@ pub const SHADOW_MOUNTED_ERROR_EXPRESSION: &str =
     "document.documentElement?.getAttribute('data-peitho-shadow-mounted-error') ?? null";
 pub const PDF_STEP_PAGES_ERROR_EXPRESSION: &str =
     "document.documentElement?.getAttribute('data-peitho-pdf-step-pages-error') ?? null";
+const OG_READY_EXPRESSION: &str =
+    "document.documentElement?.getAttribute('data-peitho-og-ready') ?? null";
+const OG_ERROR_EXPRESSION: &str =
+    "document.documentElement?.getAttribute('data-peitho-og-error') ?? null";
 
 pub fn wait_for_devtools_port(
     profile: &Path,
@@ -279,11 +283,15 @@ impl CdpClient {
     }
 
     pub fn page_navigate(&mut self, url: &str, deadline: Instant) -> miette::Result<()> {
+        self.navigate_to(url, "PDF workspace", deadline)
+    }
+
+    fn navigate_to(&mut self, url: &str, label: &str, deadline: Instant) -> miette::Result<()> {
         let result = self.call("Page.navigate", json!({ "url": url }), deadline)?;
         if let Some(error_text) = result.get("errorText").and_then(Value::as_str) {
             if !error_text.is_empty() {
                 return Err(miette::miette!(
-                    "Chrome failed to navigate to PDF workspace: {error_text}"
+                    "Chrome failed to navigate to {label}: {error_text}"
                 ));
             }
         }
@@ -291,17 +299,26 @@ impl CdpClient {
     }
 
     pub fn pdf_flattening_ready(&mut self, deadline: Instant) -> miette::Result<bool> {
+        self.attribute_ready(PDF_FLATTENED_EXPRESSION, "PDF flattening", deadline)
+    }
+
+    fn attribute_ready(
+        &mut self,
+        expression: &str,
+        label: &str,
+        deadline: Instant,
+    ) -> miette::Result<bool> {
         let result = self.call(
             "Runtime.evaluate",
             json!({
-                "expression": PDF_FLATTENED_EXPRESSION,
+                "expression": expression,
                 "returnByValue": true
             }),
             deadline,
         )?;
         if let Some(exception) = result.get("exceptionDetails") {
             return Err(miette::miette!(
-                "Chrome failed to evaluate PDF flattening readiness: {exception}"
+                "Chrome failed to evaluate {label} readiness: {exception}"
             ));
         }
         let remote_object = result.get("result").ok_or_else(|| {
@@ -311,18 +328,18 @@ impl CdpClient {
             Some(Value::String(_)) => Ok(true),
             Some(Value::Null) => Ok(false),
             Some(value) => Err(miette::miette!(
-                "Chrome returned unexpected PDF flattening readiness value: {value}"
+                "Chrome returned unexpected {label} readiness value: {value}"
             )),
             None if remote_object.get("subtype").and_then(Value::as_str) == Some("null") => {
                 Ok(false)
             }
             None => Err(miette::miette!(
-                "Chrome Runtime.evaluate response omitted the PDF flattening readiness value"
+                "Chrome Runtime.evaluate response omitted the {label} readiness value"
             )),
         }
     }
 
-    pub fn ensure_pdf_status_succeeded(
+    pub fn ensure_status_succeeded(
         &mut self,
         expression: &str,
         label: &str,
@@ -336,7 +353,7 @@ impl CdpClient {
             }),
             deadline,
         )?;
-        validate_pdf_status_evaluation(&result, label)
+        validate_status_evaluation(&result, label)
     }
 
     pub fn page_print_to_pdf(&mut self, deadline: Instant) -> miette::Result<Vec<u8>> {
@@ -355,6 +372,50 @@ impl CdpClient {
         base64::engine::general_purpose::STANDARD
             .decode(encoded)
             .map_err(|err| miette::miette!("Chrome returned invalid base64 PDF data: {err}"))
+    }
+
+    pub fn capture_og_png(
+        &mut self,
+        url: &str,
+        width: u32,
+        height: u32,
+        deadline: Instant,
+    ) -> miette::Result<Vec<u8>> {
+        self.call(
+            "Emulation.setDeviceMetricsOverride",
+            json!({
+                "width": width, "height": height, "deviceScaleFactor": 1, "mobile": false
+            }),
+            deadline,
+        )?;
+        self.page_enable(deadline)?;
+        self.navigate_to(url, "OG capture page", deadline)?;
+        wait_for_og_ready(self, deadline)?;
+        self.ensure_status_succeeded(OG_ERROR_EXPRESSION, "OG slide initialization", deadline)?;
+        self.page_capture_screenshot(width, height, deadline)
+    }
+
+    pub fn page_capture_screenshot(
+        &mut self,
+        width: u32,
+        height: u32,
+        deadline: Instant,
+    ) -> miette::Result<Vec<u8>> {
+        let result = self.call("Page.captureScreenshot", json!({
+            "format": "png", "clip": {"x": 0, "y": 0, "width": width, "height": height, "scale": 1}
+        }), deadline)?;
+        let encoded = result.get("data").and_then(Value::as_str).ok_or_else(|| {
+            miette::miette!("Chrome Page.captureScreenshot response omitted base64 PNG data")
+        })?;
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .map_err(|err| miette::miette!("Chrome returned invalid base64 PNG data: {err}"))?;
+        if png.is_empty() {
+            return Err(miette::miette!(
+                "Chrome Page.captureScreenshot returned an empty PNG"
+            ));
+        }
+        Ok(png)
     }
 
     /// Fullscreen the window holding this page target, first moving it to
@@ -437,27 +498,20 @@ impl CdpClient {
             .checked_add(1)
             .ok_or_else(|| miette::miette!("Chrome CDP command id overflow"))?;
         let request = json!({ "id": id, "method": method, "params": params }).to_string();
+        let socket = &mut self.socket;
 
-        configure_stream_deadline(
-            self.socket.get_mut(),
-            deadline,
-            "sending a Chrome CDP command",
-        )?;
-        self.socket
+        configure_stream_deadline(socket.get_mut(), deadline, "sending a Chrome CDP command")?;
+        socket
             .send(Message::Text(request.into()))
             .map_err(|err| websocket_error(method, err))?;
 
         loop {
             configure_stream_deadline(
-                self.socket.get_mut(),
+                socket.get_mut(),
                 deadline,
                 "waiting for a Chrome CDP response",
             )?;
-            match self
-                .socket
-                .read()
-                .map_err(|err| websocket_error(method, err))?
-            {
+            match socket.read().map_err(|err| websocket_error(method, err))? {
                 Message::Text(text) => {
                     if let Some(result) = correlate_cdp_response(text.as_str(), id)? {
                         return Ok(result);
@@ -479,7 +533,7 @@ impl CdpClient {
     }
 }
 
-fn validate_pdf_status_evaluation(result: &Value, label: &str) -> miette::Result<()> {
+fn validate_status_evaluation(result: &Value, label: &str) -> miette::Result<()> {
     if let Some(exception) = result.get("exceptionDetails") {
         return Err(miette::miette!(
             "Chrome failed to read {label} status: {exception}"
@@ -509,6 +563,33 @@ pub fn wait_for_pdf_flattening(client: &mut CdpClient, deadline: Instant) -> mie
 
 fn wait_for_pdf_flattening_with(
     deadline: Instant,
+    readiness: impl FnMut(Instant) -> miette::Result<bool>,
+) -> miette::Result<()> {
+    wait_for_readiness_with(
+        deadline,
+        "PDF flattening",
+        "data-peitho-pdf-flattened",
+        readiness,
+    )
+}
+
+fn wait_for_og_ready(client: &mut CdpClient, deadline: Instant) -> miette::Result<()> {
+    wait_for_og_ready_with(deadline, |attempt_deadline| {
+        client.attribute_ready(OG_READY_EXPRESSION, "OG capture", attempt_deadline)
+    })
+}
+
+fn wait_for_og_ready_with(
+    deadline: Instant,
+    readiness: impl FnMut(Instant) -> miette::Result<bool>,
+) -> miette::Result<()> {
+    wait_for_readiness_with(deadline, "OG capture", "data-peitho-og-ready", readiness)
+}
+
+fn wait_for_readiness_with(
+    deadline: Instant,
+    label: &str,
+    attribute: &str,
     mut readiness: impl FnMut(Instant) -> miette::Result<bool>,
 ) -> miette::Result<()> {
     loop {
@@ -518,21 +599,19 @@ fn wait_for_pdf_flattening_with(
             Err(err) if is_transient_navigation_context_error(&err) => {}
             Err(err) => return Err(err),
         }
-        sleep_for_pdf_flattening_poll(deadline)?;
-    }
-}
-
-fn sleep_for_pdf_flattening_poll(deadline: Instant) -> miette::Result<()> {
-    sleep_for_poll(
-        deadline,
-        "waiting for PDF flattening readiness attribute data-peitho-pdf-flattened",
-    )
-    .map_err(|_| {
-        miette::miette!(
-            help = "PDF flattening readiness must appear in data-peitho-pdf-flattened before the export deadline",
-            "timed out waiting for PDF flattening readiness attribute data-peitho-pdf-flattened"
+        sleep_for_poll(
+            deadline,
+            &format!("waiting for {label} readiness attribute {attribute}"),
         )
-    })
+        .map_err(|_| {
+            miette::miette!(
+                help = format!(
+                    "{label} readiness must appear in {attribute} before the export deadline"
+                ),
+                "timed out waiting for {label} readiness attribute {attribute}"
+            )
+        })?;
+    }
 }
 
 #[derive(Debug)]
@@ -643,6 +722,33 @@ fn websocket_error(method: &str, err: tungstenite::Error) -> miette::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn og_readiness_retries_null_and_transient_contexts_and_names_attribute_on_timeout() {
+        let transient = correlate_cdp_response(
+            r#"{"id":7,"error":{"code":-32000,"message":"Cannot find default execution context"}}"#,
+            7,
+        )
+        .unwrap_err();
+        let mut responses = std::collections::VecDeque::from([Ok(false), Err(transient), Ok(true)]);
+        wait_for_og_ready_with(Instant::now() + Duration::from_secs(1), |_| {
+            responses.pop_front().unwrap()
+        })
+        .unwrap();
+        assert!(responses.is_empty());
+        let err = wait_for_og_ready_with(Instant::now(), |_| Ok(false)).unwrap_err();
+        assert!(err.to_string().contains("data-peitho-og-ready"), "{err}");
+        let err = wait_for_og_ready_with(Instant::now(), |_| {
+            Err(miette::miette!(
+                "timed out waiting for Chrome CDP method Runtime.evaluate"
+            ))
+        })
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "timed out waiting for Chrome CDP method Runtime.evaluate"
+        );
+    }
 
     #[test]
     fn devtools_active_port_uses_first_line() {
@@ -853,7 +959,7 @@ mod tests {
             SHADOW_MOUNTED_ERROR_EXPRESSION,
             "document.documentElement?.getAttribute('data-peitho-shadow-mounted-error') ?? null"
         );
-        validate_pdf_status_evaluation(
+        validate_status_evaluation(
             &json!({
                 "result": { "type": "object", "subtype": "null", "value": null }
             }),
@@ -861,7 +967,7 @@ mod tests {
         )
         .unwrap();
 
-        let err = validate_pdf_status_evaluation(
+        let err = validate_status_evaluation(
             &json!({
                 "result": {
                     "type": "string",
@@ -883,7 +989,7 @@ mod tests {
             PDF_STEP_PAGES_ERROR_EXPRESSION,
             "document.documentElement?.getAttribute('data-peitho-pdf-step-pages-error') ?? null"
         );
-        validate_pdf_status_evaluation(
+        validate_status_evaluation(
             &json!({
                 "result": { "type": "object", "subtype": "null", "value": null }
             }),
@@ -891,7 +997,7 @@ mod tests {
         )
         .unwrap();
 
-        let err = validate_pdf_status_evaluation(
+        let err = validate_status_evaluation(
             &json!({
                 "result": {
                     "type": "string",
