@@ -7,7 +7,7 @@ use std::{
     path::{Component, Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Condvar, Mutex, OnceLock, RwLock,
+        mpsc, Arc, Condvar, Mutex, OnceLock, RwLock,
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -25,6 +25,37 @@ use serde_json::Value;
 use tiny_http::{Header, Method, Response, Server, StatusCode};
 
 use crate::labels::LabelStyle;
+use bodyless_get::BodylessGet;
+
+mod bodyless_get {
+    pub(super) struct BodylessGet(tiny_http::Request);
+
+    impl BodylessGet {
+        #[allow(
+            clippy::result_large_err,
+            reason = "Classification transfers the owned request on either path without allocating"
+        )]
+        pub(super) fn classify(request: tiny_http::Request) -> Result<Self, tiny_http::Request> {
+            if super::is_bodyless_get(&request) {
+                Ok(Self(request))
+            } else {
+                Err(request)
+            }
+        }
+
+        pub(super) fn into_request(self) -> tiny_http::Request {
+            self.0
+        }
+
+        pub(super) fn url(&self) -> &str {
+            self.0.url()
+        }
+
+        pub(super) fn headers(&self) -> &[tiny_http::Header] {
+            self.0.headers()
+        }
+    }
+}
 
 static SERVER_CLOCK_START: OnceLock<Instant> = OnceLock::new();
 static SYNC_SESSION_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1104,19 +1135,33 @@ impl PresentServer {
             .expect("present server listeners mutex")
             .clone();
         let mut handles = Vec::new();
-        for listener in listeners.iter().skip(1).cloned() {
+        let mut control_workers = Vec::new();
+        for listener in listeners {
+            let (controls, control_worker) = self.start_control_worker();
+            control_workers.push(control_worker);
             let server = self.clone();
-            handles.push(thread::spawn(move || server.serve_listener(listener)));
+            handles.push(thread::spawn(move || {
+                server.serve_listener(listener, controls)
+            }));
         }
-        self.serve_listener(self.server.clone());
         let mut listener_panicked = false;
         for handle in handles {
             if handle.join().is_err() {
                 listener_panicked = true;
             }
         }
+        let mut control_worker_panicked = false;
+        // Each listener has dropped its sender; drain every worker before returning.
+        for worker in control_workers {
+            if worker.join().is_err() {
+                control_worker_panicked = true;
+            }
+        }
         if listener_panicked {
             return Err(miette::miette!("present server listener panicked"));
+        }
+        if control_worker_panicked {
+            return Err(miette::miette!("present server control worker panicked"));
         }
         let _ = writeln!(std::io::stdout(), "presentation ended");
         Ok(())
@@ -1124,7 +1169,14 @@ impl PresentServer {
 
     pub fn handle_one(&self) {
         if let Some(request) = self.server.incoming_requests().next() {
-            self.respond(request, None);
+            match BodylessGet::classify(request) {
+                Ok(request) => self.respond_get_response(request),
+                Err(request) => {
+                    // The single-request test seam must not stop listeners on Close.
+                    let shutdown = ShutdownHandle::new(Arc::default(), self.shutdown_grace());
+                    self.respond_control(request, shutdown);
+                }
+            }
         }
     }
 
@@ -1132,31 +1184,69 @@ impl PresentServer {
         shutdown_grace(self.rehearsal_sink.is_some())
     }
 
-    fn serve_listener(&self, server: Arc<Server>) {
+    fn start_control_worker(&self) -> (mpsc::Sender<ControlRequest>, thread::JoinHandle<()>) {
+        let (sender, receiver) = mpsc::channel::<ControlRequest>();
+        let server = self.clone();
+        let worker = thread::spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                for (request, shutdown) in &receiver {
+                    server.respond_control(request, shutdown);
+                }
+            }));
+            if let Err(panic) = result {
+                let listeners = server
+                    .listeners
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                for listener in listeners {
+                    listener.unblock();
+                }
+                // Keep the receiver alive until all listener senders close, so a
+                // failed send cannot drop a body-bearing request on a listener.
+                for pending in receiver {
+                    drop(pending);
+                }
+                std::panic::resume_unwind(panic);
+            }
+        });
+        (sender, worker)
+    }
+
+    fn serve_listener(&self, server: Arc<Server>, controls: mpsc::Sender<ControlRequest>) {
         for request in server.incoming_requests() {
-            self.respond(
-                request,
-                Some(ShutdownHandle::new(
-                    self.listeners.clone(),
-                    self.shutdown_grace(),
-                )),
-            );
+            // Classify only: even a bodyless response can wait on a pipelined writer.
+            match BodylessGet::classify(request) {
+                Ok(request) => {
+                    // ponytail: GET workers are unbounded, and non-Range static responses
+                    // read whole files. Use a small pool/semaphore if LAN clients make it matter.
+                    let handler = self.clone();
+                    thread::spawn(move || handler.respond_get_response(request));
+                }
+                Err(request) => {
+                    let shutdown =
+                        ShutdownHandle::new(self.listeners.clone(), self.shutdown_grace());
+                    if controls.send((request, shutdown)).is_err() {
+                        return;
+                    }
+                }
+            }
         }
     }
 
-    fn respond(&self, request: tiny_http::Request, shutdown: Option<ShutdownHandle>) {
+    fn respond_control(&self, request: tiny_http::Request, shutdown: ShutdownHandle) {
+        if request.method() == &Method::Get {
+            send_response(
+                request,
+                Response::from_string("GET requests must be bodyless\n")
+                    .with_status_code(StatusCode(400)),
+            );
+            return;
+        }
         let path = request.url().split('?').next().unwrap_or(request.url());
         match (request.method(), path) {
-            (&Method::Get, "/sync") => {
-                self.respond_sync_get(request);
-                return;
-            }
             (&Method::Post, "/sync") => {
                 self.respond_sync_post(request, shutdown);
-                return;
-            }
-            (&Method::Get, "/pointer") => {
-                self.respond_pointer_get(request);
                 return;
             }
             (&Method::Post, "/pointer") => {
@@ -1186,9 +1276,21 @@ impl PresentServer {
             _ => {}
         }
 
-        if request.method() != &Method::Get {
-            send_response(request, Response::empty(StatusCode(405)));
-            return;
+        send_response(request, Response::empty(StatusCode(405)));
+    }
+
+    fn respond_get_response(&self, request: BodylessGet) {
+        let path = request.url().split('?').next().unwrap_or(request.url());
+        match path {
+            "/sync" => {
+                self.respond_sync_get(request);
+                return;
+            }
+            "/pointer" => {
+                self.respond_pointer_get(request);
+                return;
+            }
+            _ => {}
         }
         if self.serve_remote_assets {
             match path {
@@ -1206,33 +1308,33 @@ impl PresentServer {
         self.respond_static(request);
     }
 
-    fn respond_sync_get(&self, request: tiny_http::Request) {
+    fn respond_sync_get(&self, request: BodylessGet) {
         let Some(sync_get) = sync_get(request.url()) else {
             send_response(
-                request,
+                request.into_request(),
                 Response::from_string("invalid sync seq\n").with_status_code(StatusCode(400)),
             );
             return;
         };
         let SyncGet::Poll(seq) = sync_get else {
-            send_json_response(request, sync_response_body(self.sync.snapshot(), None));
+            send_json_response(
+                request.into_request(),
+                sync_response_body(self.sync.snapshot(), None),
+            );
             return;
         };
-        let sync = self.sync.clone();
-        thread::spawn(
-            move || match sync.wait_after(seq, Duration::from_secs(30)) {
-                Some(event) => {
-                    send_json_response(
-                        request,
-                        sync_response_body(event.snapshot, event.message.as_deref()),
-                    );
-                }
-                None => send_response(request, Response::empty(StatusCode(204))),
-            },
-        );
+        match self.sync.wait_after(seq, Duration::from_secs(30)) {
+            Some(event) => {
+                send_json_response(
+                    request.into_request(),
+                    sync_response_body(event.snapshot, event.message.as_deref()),
+                );
+            }
+            None => send_response(request.into_request(), Response::empty(StatusCode(204))),
+        }
     }
 
-    fn respond_sync_post(&self, mut request: tiny_http::Request, shutdown: Option<ShutdownHandle>) {
+    fn respond_sync_post(&self, mut request: tiny_http::Request, shutdown: ShutdownHandle) {
         let mut body = String::new();
         if request.as_reader().read_to_string(&mut body).is_err() {
             send_response(
@@ -1258,16 +1360,14 @@ impl PresentServer {
         let seq = self.sync.broadcast_sync_message(&message);
         send_json_response(request, sync_post_response_body(seq));
         if matches!(message, SyncMessage::Close(_)) {
-            if let Some(shutdown) = shutdown {
-                shutdown.start();
-            }
+            shutdown.start();
         }
     }
 
-    fn respond_pointer_get(&self, request: tiny_http::Request) {
+    fn respond_pointer_get(&self, request: BodylessGet) {
         let Some(pointer_get) = pointer_get(request.url()) else {
             send_response(
-                request,
+                request.into_request(),
                 Response::from_string("invalid pointer seq\n").with_status_code(StatusCode(400)),
             );
             return;
@@ -1275,18 +1375,17 @@ impl PresentServer {
         self.pointer.reset_session(self.sync.snapshot().session);
         let PointerGet::Poll(seq) = pointer_get else {
             send_json_response(
-                request,
+                request.into_request(),
                 pointer_handshake_response_body(self.pointer.snapshot()),
             );
             return;
         };
-        let pointer = self.pointer.clone();
-        thread::spawn(
-            move || match pointer.wait_after(seq, Duration::from_secs(5)) {
-                Some(snapshot) => send_json_response(request, pointer_poll_response_body(snapshot)),
-                None => send_response(request, Response::empty(StatusCode(204))),
-            },
-        );
+        match self.pointer.wait_after(seq, Duration::from_secs(5)) {
+            Some(snapshot) => {
+                send_json_response(request.into_request(), pointer_poll_response_body(snapshot))
+            }
+            None => send_response(request.into_request(), Response::empty(StatusCode(204))),
+        }
     }
 
     fn respond_pointer_post(&self, mut request: tiny_http::Request) {
@@ -1354,7 +1453,7 @@ impl PresentServer {
         send_rehearsal_outcome(request, outcome);
     }
 
-    fn respond_deck_write_post(&self, request: tiny_http::Request, route: DeckWriteRoute) {
+    fn respond_deck_write_post(&self, mut request: tiny_http::Request, route: DeckWriteRoute) {
         let Some(writer) = self.deck_writer.as_ref() else {
             send_response(
                 request,
@@ -1371,35 +1470,31 @@ impl PresentServer {
             return;
         }
 
-        let writer = Arc::clone(writer);
         let session = self.sync.snapshot().session;
-        thread::spawn(move || {
-            let mut request = request;
-            let mut body = String::new();
-            let action = request
-                .as_reader()
-                .read_to_string(&mut body)
-                .ok()
-                .and_then(|_| route.parse_request(&body, &session));
-            let Some(action) = action else {
-                send_response(
-                    request,
-                    Response::from_string(route.invalid_body()).with_status_code(StatusCode(400)),
-                );
-                return;
-            };
+        let mut body = String::new();
+        let action = request
+            .as_reader()
+            .read_to_string(&mut body)
+            .ok()
+            .and_then(|_| route.parse_request(&body, &session));
+        let Some(action) = action else {
+            send_response(
+                request,
+                Response::from_string(route.invalid_body()).with_status_code(StatusCode(400)),
+            );
+            return;
+        };
 
-            let result = {
-                let mut writer = writer
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                action(writer.as_mut())
-            };
-            respond_deck_write_result(request, result);
-        });
+        let result = {
+            let mut writer = writer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            action(writer.as_mut())
+        };
+        respond_deck_write_result(request, result);
     }
 
-    fn respond_static(&self, request: tiny_http::Request) {
+    fn respond_static(&self, request: BodylessGet) {
         let root = self
             .root
             .read()
@@ -1407,7 +1502,7 @@ impl PresentServer {
             .clone();
         let Some(path) = resolve_request_path(&root, request.url(), &self.default_document) else {
             send_response(
-                request,
+                request.into_request(),
                 Response::from_string("404\n").with_status_code(StatusCode(404)),
             );
             return;
@@ -1445,15 +1540,43 @@ impl PresentServer {
                         Err(_) => eprintln!("warning: failed to build Cache-Control header"),
                     }
                 }
-                send_response(request, response);
+                send_response(request.into_request(), response);
             }
             Err(_) => {
                 send_response(
-                    request,
+                    request.into_request(),
                     Response::from_string("404\n").with_status_code(StatusCode(404)),
                 );
             }
         }
+    }
+}
+
+fn is_bodyless_get(request: &tiny_http::Request) -> bool {
+    // Classify without reading a body. None can also mean Transfer-Encoding, so
+    // check framing headers instead of treating every unknown length as empty.
+    if request.method() != &Method::Get {
+        return false;
+    }
+    if request.headers().iter().any(|header| {
+        header.field.equiv("Transfer-Encoding")
+            || header.field.equiv("Expect")
+            || (header.field.equiv("Connection")
+                && header
+                    .value
+                    .as_str()
+                    .to_ascii_lowercase()
+                    .contains("upgrade"))
+    }) {
+        return false;
+    }
+    match request.body_length() {
+        Some(0) => true,
+        None => !request
+            .headers()
+            .iter()
+            .any(|header| header.field.equiv("Content-Length")),
+        Some(_) => false,
     }
 }
 
@@ -1489,6 +1612,8 @@ fn shutdown_grace(has_rehearsal_sink: bool) -> Duration {
     };
     Duration::from_millis(millis)
 }
+
+type ControlRequest = (tiny_http::Request, ShutdownHandle);
 
 struct ShutdownHandle {
     listeners: Arc<Mutex<Vec<Arc<Server>>>>,
@@ -2458,17 +2583,17 @@ fn send_rehearsal_outcome(request: tiny_http::Request, outcome: RehearsalPostOut
     }
 }
 
-fn send_remote_webmanifest_response(request: tiny_http::Request) {
+fn send_remote_webmanifest_response(request: BodylessGet) {
     send_bytes_response(
-        request,
+        request.into_request(),
         200,
         "application/manifest+json",
         REMOTE_WEBMANIFEST.as_bytes(),
     );
 }
 
-fn send_remote_icon_response(request: tiny_http::Request) {
-    send_bytes_response(request, 200, "image/png", REMOTE_ICON_PNG);
+fn send_remote_icon_response(request: BodylessGet) {
+    send_bytes_response(request.into_request(), 200, "image/png", REMOTE_ICON_PNG);
 }
 
 fn send_bytes_response(request: tiny_http::Request, status: u16, content_type: &str, body: &[u8]) {
@@ -2835,6 +2960,466 @@ mod tests {
         fs::write(dir.path().join("hero.mp4"), bytes).unwrap();
         let server = PresentServer::bind(dir.path().to_path_buf(), 0, "present.html").unwrap();
         (dir, server)
+    }
+
+    #[test]
+    fn bodyless_get_classifier_accepts_content_length_zero() {
+        let request = tiny_http::TestRequest::new()
+            .with_header(Header::from_bytes("Connection", "keep-alive").unwrap())
+            .with_header(Header::from_bytes("Content-Length", "0").unwrap())
+            .into();
+
+        assert!(BodylessGet::classify(request).is_ok());
+    }
+
+    #[test]
+    fn bodyless_get_classifier_rejects_non_get_methods() {
+        for method in [
+            Method::Post,
+            Method::Put,
+            Method::Head,
+            Method::Delete,
+            Method::Options,
+        ] {
+            let request = tiny_http::TestRequest::new()
+                .with_method(method.clone())
+                .into();
+
+            assert!(
+                BodylessGet::classify(request).is_err(),
+                "{method} must use the worker"
+            );
+        }
+    }
+
+    #[test]
+    fn bodyless_get_classifier_rejects_body_framing_and_upgrades() {
+        for (name, test_request) in [
+            (
+                "buffered body",
+                tiny_http::TestRequest::new().with_body("body"),
+            ),
+            (
+                "lazy body",
+                tiny_http::TestRequest::new()
+                    .with_header(Header::from_bytes("Content-Length", "4096").unwrap()),
+            ),
+            (
+                "unknown length",
+                tiny_http::TestRequest::new()
+                    .with_header(Header::from_bytes("Content-Length", "invalid").unwrap()),
+            ),
+            (
+                "chunked body overrides zero length",
+                tiny_http::TestRequest::new()
+                    .with_header(Header::from_bytes("Transfer-Encoding", "chunked").unwrap())
+                    .with_header(Header::from_bytes("Content-Length", "0").unwrap()),
+            ),
+            (
+                "Expect with an empty body",
+                tiny_http::TestRequest::new()
+                    .with_header(Header::from_bytes("Expect", "100-continue").unwrap()),
+            ),
+            (
+                "Expect with a small lazy body",
+                tiny_http::TestRequest::new()
+                    .with_header(Header::from_bytes("Expect", "100-continue").unwrap())
+                    .with_header(Header::from_bytes("Content-Length", "20").unwrap()),
+            ),
+            (
+                "upgraded reader",
+                tiny_http::TestRequest::new()
+                    .with_header(Header::from_bytes("Connection", "keep-alive, Upgrade").unwrap()),
+            ),
+        ] {
+            assert!(
+                BodylessGet::classify(test_request.into()).is_err(),
+                "{name} must use the worker"
+            );
+        }
+    }
+
+    #[test]
+    fn slow_static_download_does_not_block_other_clients() {
+        let response = request_during_slow_static_download(
+            b"GET /manifest.json HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            false,
+        );
+
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, r#"{"version":1}"#);
+    }
+
+    #[test]
+    fn slow_static_download_does_not_block_sync_post() {
+        let body = r#"{"index":2,"step":1}"#;
+        let request = format!(
+            "POST /sync HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let response = request_during_slow_static_download(request.as_bytes(), false);
+
+        assert_eq!(response.status, 200);
+        assert_eq!(
+            serde_json::from_str::<Value>(&response.body).unwrap()["seq"],
+            1
+        );
+    }
+
+    #[test]
+    fn pipelined_sync_behind_slow_download_does_not_block_other_clients() {
+        let response = request_during_slow_static_download(
+            b"GET /manifest.json HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            true,
+        );
+
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, r#"{"version":1}"#);
+    }
+
+    #[test]
+    fn slow_post_body_does_not_block_sync_handshake_or_static_get() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = r#"{"version":1}"#;
+        fs::write(dir.path().join("manifest.json"), manifest).unwrap();
+        let server = PresentServer::bind(dir.path().to_path_buf(), 0, "present.html").unwrap();
+        let serving = server.clone();
+        let handle = thread::spawn(move || serving.serve_forever());
+
+        let result = (|| -> io::Result<_> {
+            let mut responses = Vec::new();
+            for expect_continue in [false, true] {
+                let mut slow = TcpStream::connect_timeout(&server.addr(), Duration::from_secs(2))?;
+                slow.set_read_timeout(Some(Duration::from_secs(2)))?;
+                let expect = if expect_continue {
+                    "Expect: 100-continue\r\n"
+                } else {
+                    ""
+                };
+                let length = if expect_continue { 20 } else { 2048 };
+                write!(slow, "POST /sync HTTP/1.1\r\nHost: localhost\r\nContent-Length: {length}\r\n{expect}Connection: close\r\n\r\n")?;
+                // Without Expect no response precedes body completion, so there
+                // is no cheap wire barrier; 2048 bytes forces the lazy reader.
+                if expect_continue {
+                    // tiny_http buffers small bodies unless Expect is set. Continue
+                    // proves that the handler is reading the body, which stays absent.
+                    wait_for_continue(&mut slow)?;
+                }
+                for path in ["/sync", "/manifest.json"] {
+                    let started = Instant::now();
+                    let mut quick =
+                        TcpStream::connect_timeout(&server.addr(), Duration::from_secs(2))?;
+                    quick.set_read_timeout(Some(Duration::from_secs(2)))?;
+                    write!(
+                        quick,
+                        "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+                    )?;
+                    let mut raw = String::new();
+                    quick.read_to_string(&mut raw)?;
+                    responses.push((path, raw, started.elapsed()));
+                }
+            }
+            Ok(responses)
+        })();
+
+        server.server.unblock();
+        handle.join().unwrap().unwrap();
+        for (path, raw, elapsed) in result.expect("GET blocked by an unfinished POST body") {
+            let response = parse_http_response(&raw);
+            assert_eq!(response.status, 200);
+            if path == "/sync" {
+                assert_eq!(
+                    serde_json::from_str::<Value>(&response.body).unwrap()["seq"],
+                    0
+                );
+            } else {
+                assert_eq!(response.body, manifest);
+            }
+            assert!(elapsed < Duration::from_secs(2), "{path} took {elapsed:?}");
+        }
+    }
+
+    #[test]
+    fn unread_put_body_does_not_block_static_get() {
+        static_get_during_unread_body("PUT", "/x", 405);
+    }
+
+    #[test]
+    fn unread_sync_get_body_does_not_block_static_get() {
+        static_get_during_unread_body("GET", "/sync", 400);
+    }
+
+    #[test]
+    fn body_framed_sync_poll_is_rejected_without_delaying_posts() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = PresentServer::bind(dir.path().to_path_buf(), 0, "present.html").unwrap();
+        let serving = server.clone();
+        let handle = thread::spawn(move || serving.serve_forever());
+
+        let result = (|| -> io::Result<_> {
+            let started = Instant::now();
+            let mut invalid = TcpStream::connect_timeout(&server.addr(), Duration::from_secs(2))?;
+            invalid.set_read_timeout(Some(Duration::from_secs(2)))?;
+            invalid.write_all(b"GET /sync?seq=999999 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx")?;
+            let mut rejected = String::new();
+            invalid.read_to_string(&mut rejected)?;
+            let rejection_elapsed = started.elapsed();
+
+            let started = Instant::now();
+            let mut post = TcpStream::connect_timeout(&server.addr(), Duration::from_secs(2))?;
+            post.set_read_timeout(Some(Duration::from_secs(2)))?;
+            let body = r#"{"index":2,"step":0}"#;
+            write!(post, "POST /sync HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())?;
+            let mut acknowledged = String::new();
+            post.read_to_string(&mut acknowledged)?;
+            Ok((rejected, rejection_elapsed, acknowledged, started.elapsed()))
+        })();
+
+        server.server.unblock();
+        handle.join().unwrap().unwrap();
+        let (rejected, rejection_elapsed, acknowledged, post_elapsed) =
+            result.expect("body-framed GET delayed control requests");
+        assert_eq!(parse_http_response(&rejected).status, 400);
+        let response = parse_http_response(&acknowledged);
+        assert_eq!(response.status, 200);
+        assert_eq!(
+            serde_json::from_str::<Value>(&response.body).unwrap()["seq"],
+            1
+        );
+        assert!(rejection_elapsed < Duration::from_secs(2));
+        assert!(post_elapsed < Duration::from_secs(2));
+        assert_eq!(server.sync.snapshot().index, Some(2));
+    }
+
+    #[test]
+    fn stalled_extra_listener_body_does_not_block_loopback_posts_or_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let host: IpAddr = "::1".parse().unwrap();
+        let server = PresentServer::bind_with_remote_assets(
+            dir.path().to_path_buf(),
+            0,
+            "present.html",
+            Some(host),
+            false,
+        )
+        .unwrap();
+        let extra = SocketAddr::new(host, server.addr().port());
+        let serving = server.clone();
+        let handle = thread::spawn(move || serving.serve_forever());
+
+        let result = (|| -> io::Result<_> {
+            let mut slow = TcpStream::connect_timeout(&extra, Duration::from_secs(2))?;
+            slow.set_read_timeout(Some(Duration::from_secs(2)))?;
+            slow.write_all(b"POST /sync HTTP/1.1\r\nHost: localhost\r\nContent-Length: 20\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n")?;
+            wait_for_continue(&mut slow)?;
+
+            let mut responses = Vec::new();
+            for body in [r#"{"index":1,"step":0}"#, r#"{"close":true}"#] {
+                let started = Instant::now();
+                let mut post = TcpStream::connect_timeout(&server.addr(), Duration::from_secs(2))?;
+                post.set_read_timeout(Some(Duration::from_secs(2)))?;
+                write!(post, "POST /sync HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())?;
+                let mut raw = String::new();
+                post.read_to_string(&mut raw)?;
+                responses.push((raw, started.elapsed()));
+            }
+            Ok(responses)
+        })();
+
+        for listener in server.listeners.lock().unwrap().clone() {
+            listener.unblock();
+        }
+        handle.join().unwrap().unwrap();
+        for (index, (raw, elapsed)) in result
+            .expect("extra listener stalled loopback POSTs")
+            .into_iter()
+            .enumerate()
+        {
+            let response = parse_http_response(&raw);
+            assert_eq!(response.status, 200);
+            assert_eq!(
+                serde_json::from_str::<Value>(&response.body).unwrap()["seq"],
+                index + 1
+            );
+            assert!(elapsed < Duration::from_secs(2));
+        }
+        assert_eq!(server.sync.snapshot().index, Some(1));
+    }
+
+    fn static_get_during_unread_body(method: &str, path: &str, expected_status: u16) {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = r#"{"version":1}"#;
+        fs::write(dir.path().join("manifest.json"), manifest).unwrap();
+        let server = PresentServer::bind(dir.path().to_path_buf(), 0, "present.html").unwrap();
+        let serving = server.clone();
+        let handle = thread::spawn(move || serving.serve_forever());
+
+        let result = (|| -> io::Result<_> {
+            let mut slow = TcpStream::connect_timeout(&server.addr(), Duration::from_secs(2))?;
+            slow.set_read_timeout(Some(Duration::from_secs(2)))?;
+            write!(slow, "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n")?;
+            // The response proves dispatch happened. Keep the body absent so
+            // dropping this request blocks until the client connection closes.
+            let mut prefix = [0; 12];
+            slow.read_exact(&mut prefix)?;
+
+            let started = Instant::now();
+            let mut quick = TcpStream::connect_timeout(&server.addr(), Duration::from_secs(2))?;
+            quick.set_read_timeout(Some(Duration::from_secs(2)))?;
+            quick.write_all(
+                b"GET /manifest.json HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )?;
+            let mut raw = String::new();
+            quick.read_to_string(&mut raw)?;
+            Ok((prefix, raw, started.elapsed()))
+        })();
+
+        server.server.unblock();
+        handle.join().unwrap().unwrap();
+        let (prefix, raw, elapsed) = result.expect("static GET blocked by request body draining");
+        assert_eq!(
+            prefix.as_slice(),
+            format!("HTTP/1.1 {expected_status}").as_bytes()
+        );
+        let response = parse_http_response(&raw);
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, manifest);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "static GET took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn listener_control_worker_preserves_post_order_and_drains_queued_posts() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = PresentServer::bind(dir.path().to_path_buf(), 0, "present.html").unwrap();
+        let (controls, worker) = server.start_control_worker();
+
+        let result = (|| -> io::Result<_> {
+            let mut first = TcpStream::connect_timeout(&server.addr(), Duration::from_secs(2))?;
+            first.set_read_timeout(Some(Duration::from_secs(2)))?;
+            let first_body = r#"{"index":1,"step":0}"#;
+            write!(first, "POST /sync HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n", first_body.len())?;
+            // Dequeue headers explicitly so ordering does not depend on TCP scheduling.
+            let request = server
+                .server
+                .recv_timeout(Duration::from_secs(2))?
+                .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "first POST headers"))?;
+            controls
+                .send((
+                    request,
+                    ShutdownHandle::new(server.listeners.clone(), server.shutdown_grace()),
+                ))
+                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "control worker stopped"))?;
+            wait_for_continue(&mut first)?;
+
+            let mut second = TcpStream::connect_timeout(&server.addr(), Duration::from_secs(2))?;
+            second.set_read_timeout(Some(Duration::from_secs(2)))?;
+            let second_body = r#"{"index":2,"step":0}"#;
+            write!(second, "POST /sync HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{second_body}", second_body.len())?;
+            let request = server
+                .server
+                .recv_timeout(Duration::from_secs(2))?
+                .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "second POST headers"))?;
+            controls
+                .send((
+                    request,
+                    ShutdownHandle::new(server.listeners.clone(), server.shutdown_grace()),
+                ))
+                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "control worker stopped"))?;
+            // Disconnect while the first body is pending and the second POST is queued.
+            drop(controls);
+            first.write_all(first_body.as_bytes())?;
+            let mut first_raw = String::new();
+            first.read_to_string(&mut first_raw)?;
+            let mut second_raw = String::new();
+            second.read_to_string(&mut second_raw)?;
+            Ok((first_raw, second_raw))
+        })();
+
+        worker.join().unwrap();
+        let (first_raw, second_raw) = result.expect("ordered POST processing failed");
+        for (raw, seq) in [(first_raw, 1), (second_raw, 2)] {
+            let response = parse_http_response(&raw);
+            assert_eq!(response.status, 200);
+            assert_eq!(
+                serde_json::from_str::<Value>(&response.body).unwrap()["seq"],
+                seq
+            );
+        }
+        assert_eq!(server.sync.snapshot().index, Some(2));
+    }
+
+    fn wait_for_continue(stream: &mut TcpStream) -> io::Result<()> {
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            stream.read_exact(&mut byte)?;
+            head.push(byte[0]);
+        }
+        if !head.starts_with(b"HTTP/1.1 100 ") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected 100 Continue",
+            ));
+        }
+        Ok(())
+    }
+
+    fn request_during_slow_static_download(
+        request: &[u8],
+        pipeline_sync: bool,
+    ) -> TestHttpResponse {
+        let dir = tempfile::tempdir().unwrap();
+        // Exceed loopback socket buffers without allocating a large fixture on disk.
+        fs::File::create(dir.path().join("large.bin"))
+            .unwrap()
+            .set_len(64 * 1024 * 1024)
+            .unwrap();
+        let manifest = r#"{"version":1}"#;
+        fs::write(dir.path().join("manifest.json"), manifest).unwrap();
+        let server = PresentServer::bind(dir.path().to_path_buf(), 0, "present.html").unwrap();
+        let serving = server.clone();
+        let handle = thread::spawn(move || serving.serve_forever());
+
+        // Keep all fallible client work inside the closure so both connections close
+        // before unblocking and joining the listener, including on a read timeout.
+        let result = (|| -> io::Result<_> {
+            let mut slow = TcpStream::connect_timeout(&server.addr(), Duration::from_secs(2))?;
+            slow.set_read_timeout(Some(Duration::from_secs(5)))?;
+            if pipeline_sync {
+                slow.write_all(
+                    b"GET /large.bin HTTP/1.1\r\nHost: localhost\r\n\r\nGET /sync HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                )?;
+            } else {
+                slow.write_all(
+                    b"GET /large.bin HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                )?;
+            }
+            // Prove the slow static handler started before probing another client.
+            // Read only the first response bytes and leave the large body unread.
+            let mut prefix = [0; 12];
+            slow.read_exact(&mut prefix)?;
+
+            let started = std::time::Instant::now();
+            let mut quick = TcpStream::connect_timeout(&server.addr(), Duration::from_secs(2))?;
+            quick.set_read_timeout(Some(Duration::from_secs(2)))?;
+            quick.write_all(request)?;
+            let mut raw = String::new();
+            quick.read_to_string(&mut raw)?;
+            Ok((prefix, raw, started.elapsed()))
+        })();
+
+        server.server.unblock();
+        handle.join().unwrap().unwrap();
+        let (prefix, raw, elapsed) = result.expect("request blocked by a slow download");
+        assert_eq!(&prefix, b"HTTP/1.1 200");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "response took {elapsed:?}"
+        );
+        parse_http_response(&raw)
     }
 
     #[test]
