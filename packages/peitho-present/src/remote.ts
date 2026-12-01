@@ -666,6 +666,7 @@ class RemoteController implements RemoteView {
   private syncCleanup: (() => void) | null = null;
   private pointerCleanup: (() => void) | null = null;
   private previewShell: PresentShell | null = null;
+  private destroyed = false;
   private timerInterval: number | null = null;
 
   constructor(options: RemoteViewOptions) {
@@ -745,17 +746,6 @@ class RemoteController implements RemoteView {
       this.bus.addEventListener("peitho:scrub", this.onScrub);
       const previewRoot = this.root.querySelector<HTMLElement>('[data-peitho-remote="preview"]');
       if (previewRoot != null) {
-        this.previewShell = await this.mountPresentShell({
-          root: previewRoot,
-          fetcher: this.fetcher,
-          window: this.win,
-          document: this.doc,
-          bus: this.previewBus,
-          manifest,
-          now: this.now,
-          inertSlides: true,
-          viewport: paneViewport(previewRoot)
-        });
         this.pointerCleanup = installRemotePointerBridge({
           bus: this.bus,
           previewRoot,
@@ -780,12 +770,14 @@ class RemoteController implements RemoteView {
         onSessionChange: () => this.reload(),
         console: this.log
       });
+      if (previewRoot != null) void this.mountPreview(previewRoot, manifest);
     } catch (error) {
       this.showError(error instanceof Error ? error.message : String(error));
     }
   }
 
   destroy(): void {
+    this.destroyed = true;
     this.bus.removeEventListener("peitho:scrub", this.onScrub);
     this.clearTimerInterval();
     this.pointerCleanup?.();
@@ -796,6 +788,32 @@ class RemoteController implements RemoteView {
     this.previewShell = null;
     this.controlsCleanup?.();
     this.controlsCleanup = null;
+  }
+
+  private async mountPreview(previewRoot: HTMLElement, manifest: Manifest): Promise<void> {
+    try {
+      const shell = await this.mountPresentShell({
+        root: previewRoot,
+        fetcher: this.fetcher,
+        window: this.win,
+        document: this.doc,
+        bus: this.previewBus,
+        manifest,
+        now: this.now,
+        inertSlides: true,
+        viewport: paneViewport(previewRoot)
+      });
+      if (this.destroyed) {
+        shell.destroy();
+        return;
+      }
+      this.previewShell = shell;
+      // Replay the latest position after the mirror finishes loading.
+      this.syncPreview(this.displayedPosition);
+    } catch (error) {
+      const message = `Failed to load preview: ${error instanceof Error ? error.message : String(error)}`;
+      this.log.error(message);
+    }
   }
 
   private async fetchJson<T>(url: string): Promise<T> {
@@ -1032,7 +1050,7 @@ class RemoteController implements RemoteView {
   }
 
   private syncPreview(position: RemotePosition | null): void {
-    if (position == null) return;
+    if (this.previewShell?.manifest == null || position == null) return;
     this.previewBus.dispatchEvent(
       new CustomEvent("peitho:navigate", {
         detail: { to: { index: position.index, step: position.step } }

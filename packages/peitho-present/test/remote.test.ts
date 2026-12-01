@@ -97,7 +97,7 @@ function button(root: HTMLElement, action: "prev" | "next"): HTMLButtonElement {
   return el;
 }
 
-async function mountRemoteForTest(
+function startRemoteForTest(
   manifest: Manifest,
   channel = mockChannel(),
   options: {
@@ -106,10 +106,10 @@ async function mountRemoteForTest(
     autoSync?: boolean;
     reload?: () => void;
   } = {}
-): Promise<{ root: HTMLElement; channel: MockChannel; view: RemoteView }> {
+): { root: HTMLElement; channel: MockChannel; loaded: Promise<RemoteView> } {
   const root = document.createElement("main");
   document.body.appendChild(root);
-  const view = await mountRemoteView({
+  const loaded = mountRemoteView({
     root,
     manifestUrl: "manifest.json",
     notesUrl: "notes.json",
@@ -121,12 +121,48 @@ async function mountRemoteForTest(
     document,
     bus: window,
     reload: options.reload
+  }).then((view) => {
+    views.push(view);
+    if (options.autoSync !== false) channel.deliver({ synced: true });
+    return view;
   });
-  views.push(view);
-  if (options.autoSync !== false) {
-    channel.deliver({ synced: true });
-  }
+  return { root, channel, loaded };
+}
+
+async function mountRemoteForTest(
+  ...args: Parameters<typeof startRemoteForTest>
+): Promise<{ root: HTMLElement; channel: MockChannel; view: RemoteView }> {
+  const { root, channel, loaded } = startRemoteForTest(...args);
+  const view = await loaded;
   return { root, channel, view };
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise;
+    reject = rejectPromise;
+  });
+  return { promise, resolve, reject };
+}
+
+function delayedPreview() {
+  const pending = deferred<PresentShell>();
+  const mount = vi.fn((_options: ShellOptions) => pending.promise);
+  let shell: Promise<PresentShell> | undefined;
+  return {
+    mount,
+    reject: pending.reject,
+    async finish(navigations: unknown[] = []): Promise<PresentShell | undefined> {
+      const options = mount.mock.calls[0]?.[0];
+      if (options == null) return;
+      shell ??= mockMountPresentShell(navigations)(options);
+      const mounted = await shell;
+      pending.resolve(mounted);
+      return mounted;
+    }
+  };
 }
 
 function mockMountPresentShell(navigations: unknown[] = []): (options: ShellOptions) => Promise<PresentShell> {
@@ -134,11 +170,12 @@ function mockMountPresentShell(navigations: unknown[] = []): (options: ShellOpti
     const marker = document.createElement("div");
     marker.dataset.previewShell = "mounted";
     options.root.append(marker);
-    options.bus?.addEventListener("peitho:navigate", (event) => {
+    const onNavigate = (event: Event): void => {
       navigations.push((event as CustomEvent).detail);
-    });
+    };
+    options.bus?.addEventListener("peitho:navigate", onNavigate);
     return {
-      manifest: null,
+      manifest: options.manifest ?? null,
       currentIndex: 0,
       currentStep: 0,
       navigate: vi.fn(),
@@ -146,10 +183,142 @@ function mockMountPresentShell(navigations: unknown[] = []): (options: ShellOpti
       isPaused: () => false,
       startedAt: () => null,
       adoptTimerState: vi.fn(),
-      destroy: vi.fn()
+      destroy: vi.fn(() => {
+        options.bus?.removeEventListener("peitho:navigate", onNavigate);
+        marker.remove();
+      })
     };
   });
 }
+
+it("delayed preview cleanup is safe before mounting", async () => {
+  const preview = delayedPreview();
+
+  await expect(preview.finish()).resolves.toBeUndefined();
+  expect(preview.mount).not.toHaveBeenCalled();
+});
+
+it("enables synced remote controls while the preview mount is pending", async () => {
+  const preview = delayedPreview();
+  const { root, channel, loaded } = startRemoteForTest(
+    manifestWithSlides([{ key: "intro" }, { key: "end" }]),
+    mockChannel(),
+    { mountPresentShell: preview.mount, autoSync: false }
+  );
+
+  try {
+    await vi.waitFor(() => expect(preview.mount).toHaveBeenCalledOnce());
+    expect(button(root, "next").disabled).toBe(true);
+    channel.deliver({ synced: true });
+    expect(button(root, "next").disabled).toBe(false);
+    button(root, "next").click();
+    expect(channel.sent).toEqual([{ index: 1, step: 0 }]);
+    expect((await loaded).currentIndex).toBe(1);
+  } finally {
+    await preview.finish();
+    await loaded;
+  }
+});
+
+it("replays the current position when the preview mount finishes", async () => {
+  const preview = delayedPreview();
+  const { root, channel, loaded } = startRemoteForTest(
+    manifestWithSlides([{ key: "intro" }, { key: "end", revealSteps: 3 }]),
+    mockChannel(),
+    { mountPresentShell: preview.mount, autoSync: false }
+  );
+  const navigations: unknown[] = [];
+
+  try {
+    await vi.waitFor(() => expect(preview.mount).toHaveBeenCalledOnce());
+    channel.deliver({ synced: true });
+    channel.deliver({ index: 1, step: 2 });
+    button(root, "next").click();
+    expect(channel.sent).toEqual([{ index: 1, step: 3 }]);
+
+    await preview.finish(navigations);
+    await vi.waitFor(() => expect(navigations.at(-1)).toEqual({ to: { index: 1, step: 3 } }));
+  } finally {
+    await preview.finish();
+    await loaded;
+  }
+});
+
+it("replays the scrubbed position when the preview mount finishes", async () => {
+  const preview = delayedPreview();
+  const { root, channel, loaded } = startRemoteForTest(scrubDeck(), mockChannel(), {
+    mountPresentShell: preview.mount,
+    autoSync: false
+  });
+  const navigations: unknown[] = [];
+
+  try {
+    await vi.waitFor(() => expect(preview.mount).toHaveBeenCalledOnce());
+    channel.deliver({ synced: true });
+    chaseRow(root).dispatchEvent(scrubEvent("pointerdown", 200));
+    expect(text(root, "title")).toBe("Delta");
+
+    await preview.finish(navigations);
+    await vi.waitFor(() => expect(navigations.at(-1)).toEqual({ to: { index: 3, step: 0 } }));
+    expect(channel.sent).toEqual([]);
+  } finally {
+    await preview.finish();
+    await loaded;
+  }
+});
+
+it("destroys a preview shell that mounts after the remote is destroyed", async () => {
+  const preview = delayedPreview();
+  const { loaded } = startRemoteForTest(
+    manifestWithSlides([{ key: "intro" }, { key: "end" }]),
+    mockChannel(),
+    { mountPresentShell: preview.mount }
+  );
+  let view: RemoteView | undefined;
+  void loaded.then((loadedView) => {
+    view = loadedView;
+  });
+
+  try {
+    await vi.waitFor(() => expect(view).toBeDefined());
+    view!.destroy();
+    const shell = await preview.finish();
+    await vi.waitFor(() => expect(shell?.destroy).toHaveBeenCalledOnce());
+    view!.destroy();
+    expect(shell?.destroy).toHaveBeenCalledOnce();
+  } finally {
+    await preview.finish();
+    await loaded;
+  }
+});
+
+it("keeps synced controls working and logs a preview mount rejection without replacing its content", async () => {
+  const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  const preview = delayedPreview();
+  const { root, channel, loaded } = startRemoteForTest(
+    manifestWithSlides([{ key: "intro" }, { key: "end" }]),
+    mockChannel(),
+    { mountPresentShell: preview.mount, autoSync: false }
+  );
+
+  await vi.waitFor(() => expect(preview.mount).toHaveBeenCalledOnce());
+  const previewRoot = root.querySelector<HTMLElement>('[data-peitho-remote="preview"]')!;
+  const content = document.createElement("p");
+  content.textContent = "Shell-owned preview content";
+  previewRoot.appendChild(content);
+  channel.deliver({ synced: true });
+  preview.reject(new Error("mirror unavailable"));
+  await loaded;
+  await vi.waitFor(() => {
+    expect(error).toHaveBeenCalledWith(expect.stringContaining("mirror unavailable"));
+  });
+
+  expect(Array.from(previewRoot.childNodes)).toEqual([content]);
+  expect(root.classList).not.toContain("peitho-remote-error");
+  expect(button(root, "next").disabled).toBe(false);
+  button(root, "next").click();
+  expect(channel.sent).toEqual([{ index: 1, step: 0 }]);
+});
 
 it("remote buttons dispatch navigate request events only", () => {
   const root = document.createElement("main");
@@ -769,6 +938,110 @@ it("remote chase renders on-pace behind and overrun states", async () => {
   );
 });
 
+it("real preview waits for slide loading before receiving navigation and replays the current position", async () => {
+  const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  const manifest = manifestWithSlides([{ key: "intro" }, { key: "end", revealSteps: 2 }]);
+  const slides = new Map<string, ReturnType<typeof deferred<Response>>>();
+  const fetcher = vi.fn(async (url: string) => {
+    if (url === "manifest.json") return okJson(manifest);
+    if (url === "notes.json") return okJson({ version: 1, notes: {} });
+    if (url === "peitho.css" || url === "fontscope.css") {
+      return { ok: true, status: 200, text: async () => "" } as Response;
+    }
+    if (manifest.slides.some((slide) => slide.src === url)) {
+      const pending = deferred<Response>();
+      slides.set(url, pending);
+      return pending.promise;
+    }
+    return fail(404);
+  }) as typeof fetch;
+  const root = document.createElement("main");
+  document.body.appendChild(root);
+  const channel = mockChannel();
+  const view = await mountRemoteView({
+    root,
+    fetcher,
+    channelFactory: () => channel,
+    window,
+    document,
+    bus: window
+  });
+  views.push(view);
+
+  const resolveSlides = (): void => {
+    for (const pending of slides.values()) {
+      pending.resolve({
+        ok: true,
+        status: 200,
+        text: async () => '<section><p data-reveal-step="1">One</p><p data-reveal-step="2">Two</p></section>'
+      } as Response);
+    }
+  };
+  try {
+    await vi.waitFor(() => expect(slides.size).toBe(manifest.slides.length));
+    expect(root.querySelectorAll(".peitho-slide")).toHaveLength(0);
+    channel.deliver({ synced: true });
+    channel.deliver({ index: 1, step: 0 });
+    button(root, "next").click();
+    expect(channel.sent).toEqual([{ index: 1, step: 1 }]);
+    expect(error).not.toHaveBeenCalled();
+    resolveSlides();
+    await vi.waitFor(() => {
+      const visible = root.querySelector<HTMLElement>(".peitho-slide:not([hidden])");
+      expect(visible?.dataset.slideKey).toBe("end");
+      expect(visible?.shadowRoot?.querySelector('[data-reveal-step="1"]')?.hasAttribute(
+        "data-reveal-hidden"
+      )).toBe(false);
+      expect(visible?.shadowRoot?.querySelector('[data-reveal-step="2"]')?.hasAttribute(
+        "data-reveal-hidden"
+      )).toBe(true);
+    });
+    expect(error).not.toHaveBeenCalled();
+  } finally {
+    resolveSlides();
+    view.destroy();
+  }
+});
+
+it("failed real preview slide loading keeps controls working without replaying navigation", async () => {
+  const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  const manifest = manifestWithSlides([{ key: "intro" }, { key: "end" }]);
+  const fetcher = vi.fn(async (url: string) => {
+    if (url === "manifest.json") return okJson(manifest);
+    if (url === "notes.json") return okJson({ version: 1, notes: {} });
+    if (url === "peitho.css" || url === "fontscope.css" || url === manifest.slides[1]!.src) {
+      return { ok: true, status: 200, text: async () => "" } as Response;
+    }
+    return fail(404);
+  }) as typeof fetch;
+  const root = document.createElement("main");
+  document.body.appendChild(root);
+  const channel = mockChannel();
+  const view = await mountRemoteView({
+    root,
+    fetcher,
+    channelFactory: () => channel,
+    window,
+    document,
+    bus: window
+  });
+  views.push(view);
+
+  await vi.waitFor(() => {
+    expect(root.querySelector('[data-peitho-remote="preview"]')?.textContent).toContain(
+      `Failed to load ${manifest.slides[0]!.src}: 404`
+    );
+  });
+  channel.deliver({ synced: true });
+  expect(button(root, "next").disabled).toBe(false);
+  button(root, "next").click();
+  button(root, "prev").click();
+
+  expect(channel.sent).toEqual([{ index: 1, step: 0 }, { index: 0, step: 0 }]);
+  expect(root.querySelectorAll(".peitho-slide")).toHaveLength(0);
+  expect(error).not.toHaveBeenCalledWith(expect.stringContaining("Unknown slide index"));
+});
+
 it("remote preview shell reuses the already loaded manifest", async () => {
   const manifest = manifestWithSlides([{ key: "intro", title: "Intro" }, { key: "end" }]);
   let manifestFetches = 0;
@@ -803,11 +1076,13 @@ it("remote preview shell reuses the already loaded manifest", async () => {
 
   expect(root.className).not.toContain("peitho-remote-error");
   expect(manifestFetches).toBe(1);
-  const slideHost = root.querySelector<HTMLElement>(
-    '[data-peitho-remote="preview"] .peitho-slide'
-  );
-  expect(slideHost).not.toBeNull();
-  expect(slideHost?.hasAttribute("inert")).toBe(true);
+  await vi.waitFor(() => {
+    const slideHost = root.querySelector<HTMLElement>(
+      '[data-peitho-remote="preview"] .peitho-slide'
+    );
+    expect(slideHost).not.toBeNull();
+    expect(slideHost?.hasAttribute("inert")).toBe(true);
+  });
 });
 
 it("remote timer interval updates turtle fill and delta in place without touching rabbit or notes", async () => {

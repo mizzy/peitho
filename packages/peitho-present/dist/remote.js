@@ -833,10 +833,9 @@ var PresentShellController = class {
         this.fetchText("fontscope.css")
       ]);
       this.fontScopeCleanup = installDocumentFontScope(this.doc, fontCss);
-      const sources = [];
-      for (const slide of manifest.slides) {
-        sources.push({ slide, html: await this.fetchText(slide.src) });
-      }
+      const sources = await Promise.all(
+        manifest.slides.map(async (slide) => ({ slide, html: await this.fetchText(slide.src) }))
+      );
       await waitForFontsReady(this.doc, this.win, {
         log: this.log,
         text: deckText(sources.map((source) => source.html))
@@ -1973,6 +1972,7 @@ var RemoteController = class {
   syncCleanup = null;
   pointerCleanup = null;
   previewShell = null;
+  destroyed = false;
   timerInterval = null;
   constructor(options) {
     this.root = options.root;
@@ -2045,17 +2045,6 @@ var RemoteController = class {
       this.bus.addEventListener("peitho:scrub", this.onScrub);
       const previewRoot = this.root.querySelector('[data-peitho-remote="preview"]');
       if (previewRoot != null) {
-        this.previewShell = await this.mountPresentShell({
-          root: previewRoot,
-          fetcher: this.fetcher,
-          window: this.win,
-          document: this.doc,
-          bus: this.previewBus,
-          manifest,
-          now: this.now,
-          inertSlides: true,
-          viewport: paneViewport(previewRoot)
-        });
         this.pointerCleanup = installRemotePointerBridge({
           bus: this.bus,
           previewRoot,
@@ -2080,11 +2069,13 @@ var RemoteController = class {
         onSessionChange: () => this.reload(),
         console: this.log
       });
+      if (previewRoot != null) void this.mountPreview(previewRoot, manifest);
     } catch (error) {
       this.showError(error instanceof Error ? error.message : String(error));
     }
   }
   destroy() {
+    this.destroyed = true;
     this.bus.removeEventListener("peitho:scrub", this.onScrub);
     this.clearTimerInterval();
     this.pointerCleanup?.();
@@ -2095,6 +2086,30 @@ var RemoteController = class {
     this.previewShell = null;
     this.controlsCleanup?.();
     this.controlsCleanup = null;
+  }
+  async mountPreview(previewRoot, manifest) {
+    try {
+      const shell = await this.mountPresentShell({
+        root: previewRoot,
+        fetcher: this.fetcher,
+        window: this.win,
+        document: this.doc,
+        bus: this.previewBus,
+        manifest,
+        now: this.now,
+        inertSlides: true,
+        viewport: paneViewport(previewRoot)
+      });
+      if (this.destroyed) {
+        shell.destroy();
+        return;
+      }
+      this.previewShell = shell;
+      this.syncPreview(this.displayedPosition);
+    } catch (error) {
+      const message = `Failed to load preview: ${error instanceof Error ? error.message : String(error)}`;
+      this.log.error(message);
+    }
   }
   async fetchJson(url) {
     const response = await this.fetcher(url);
@@ -2298,7 +2313,7 @@ var RemoteController = class {
     next.disabled = !canInteract(this.state) || resolveRemoteTarget(this.slides, currentPosition, "next") === null;
   }
   syncPreview(position) {
-    if (position == null) return;
+    if (this.previewShell?.manifest == null || position == null) return;
     this.previewBus.dispatchEvent(
       new CustomEvent("peitho:navigate", {
         detail: { to: { index: position.index, step: position.step } }

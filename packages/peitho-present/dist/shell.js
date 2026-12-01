@@ -1076,10 +1076,9 @@ var PresentShellController = class {
         this.fetchText("fontscope.css")
       ]);
       this.fontScopeCleanup = installDocumentFontScope(this.doc, fontCss);
-      const sources = [];
-      for (const slide of manifest.slides) {
-        sources.push({ slide, html: await this.fetchText(slide.src) });
-      }
+      const sources = await Promise.all(
+        manifest.slides.map(async (slide) => ({ slide, html: await this.fetchText(slide.src) }))
+      );
       await waitForFontsReady(this.doc, this.win, {
         log: this.log,
         text: deckText(sources.map((source) => source.html))

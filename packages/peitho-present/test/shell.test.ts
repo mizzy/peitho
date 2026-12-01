@@ -78,6 +78,48 @@ async function mountForTest(
   mountedShells.push(shell);
 }
 
+it("starts all slide fetches before earlier ones resolve and mounts in manifest order", async () => {
+  const slides = ["intro", "middle", "end"].map((key, index) => ({
+    ...manifest.slides[0]!,
+    index,
+    key,
+    src: `slides/${key}.html`
+  }));
+  const pending = new Map<string, (response: Response) => void>();
+  const fetcher = vi.fn(async (url: string) => {
+    if (url === "manifest.json") return okJson({ ...manifest, slideCount: 3, slides });
+    if (url === "peitho.css") return okText(deckCss);
+    if (url === "fontscope.css") return okText("");
+    return new Promise<Response>((resolve) => {
+      pending.set(url, resolve);
+    });
+  }) as unknown as typeof fetch;
+  const root = document.createElement("main");
+  const mounting = mountPresentShell({ root, fetcher, window, document }).then((shell) => {
+    mountedShells.push(shell);
+    return shell;
+  });
+
+  try {
+    await vi.waitFor(() => expect([...pending.keys()]).toEqual(slides.map((slide) => slide.src)));
+    for (const slide of [...slides].reverse()) {
+      pending.get(slide.src)!(okText(`<section>${slide.key}</section>`));
+    }
+    await mounting;
+    expect(Array.from(
+      root.querySelectorAll<HTMLElement>("[data-slide-key]"),
+      (host) => host.dataset.slideKey
+    )).toEqual(["intro", "middle", "end"]);
+  } finally {
+    // Also release serial fetches when this regression fails against the old loader.
+    for (const slide of slides) {
+      await vi.waitFor(() => expect(pending.has(slide.src)).toBe(true));
+      pending.get(slide.src)!(okText(`<section>${slide.key}</section>`));
+    }
+    await mounting;
+  }
+});
+
 it("layout_script_is_re_created_so_it_can_execute", async () => {
   const root = document.createElement("main");
   await mountForTest(root, "<section><script>let n = 0</script></section>");

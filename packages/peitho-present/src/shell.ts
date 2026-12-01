@@ -622,10 +622,9 @@ class PresentShellController implements PresentShell {
       this.fontScopeCleanup = installDocumentFontScope(this.doc, fontCss);
       // Fetch the slide HTML before waiting on fonts: the deck's own text is what selects
       // which `unicode-range` subsets are worth fetching (see waitForFontsReady).
-      const sources: { slide: (typeof manifest.slides)[number]; html: string }[] = [];
-      for (const slide of manifest.slides) {
-        sources.push({ slide, html: await this.fetchText(slide.src) });
-      }
+      const sources = await Promise.all(
+        manifest.slides.map(async (slide) => ({ slide, html: await this.fetchText(slide.src) }))
+      );
       await waitForFontsReady(this.doc, this.win, {
         log: this.log,
         text: deckText(sources.map((source) => source.html))
