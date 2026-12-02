@@ -204,7 +204,12 @@ Contract decisions fixed here because `bindings/` freezes them (design review
   soft-wrap opportunity; measured in Chrome 158 on 21 shapes with zero error and no layout change (blank
   final lines, trailing `<br>`s, pre terminal newlines, an over-long unbreakable token, mixed fonts, resized
   inline code, a middle-aligned cell beside a taller one, a flex-centered fixed-height title, a
-  `position: relative` superscript). The script fails loudly if a probe is not rendered, would sit directly
+  `position: relative` superscript). The container is always the element that directly holds the paragraph's inline content (a block `code`
+  inside `pre` is descended into; measured: probing the `pre` leaks the child's padding into the pitch). A
+  start probe that follows a break opportunity can stay at the end of the previous line (measured with two
+  fragments in one inline slot), so the start pairs an inline probe (its line's top) with a block probe (its
+  line's bottom) and takes the bottom when the content's first glyph lies below it. An inline-slot fragment
+  that starts mid-line and wraps cannot be represented and is a named error. The script fails loudly if a probe is not rendered, would sit directly
   in a flex, grid, or multi-column container, or changes layout, and it removes the probes afterwards.
   `linePitchPx` is the extent divided by the line count. Earlier drafts failed in real Chrome and must not
   come back: glyph rects as line boxes (lines merge at tight line-height, rects are pixel-snapped, resized

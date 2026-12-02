@@ -11,9 +11,10 @@ export type MeasuredFragment = { id: string,
  * requires Table, Picture or Raster content.
  * Element roots use the union of their border boxes. Range fragments keep
  * glyph bounds horizontally and exact line-box extents vertically, measured
- * by temporary out-of-flow probes (absolute inline start, absolute block
- * end, using their static positions at direct-child segment edges inside
- * the Range boundary comments). Nested boundary comments are rejected.
+ * by temporary out-of-flow START/END probes at direct-child segment edges
+ * inside the Range boundary comments. START selects its probe line's top
+ * or the next line's top by glyph membership, as defined on spaceBeforePx.
+ * Nested boundary comments and mid-line Ranges that wrap are rejected.
  * A Range with no content text keeps its empty geometry.
  */
 rect: Rect, box: BoxStyle, content: MeasuredContent, 

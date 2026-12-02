@@ -41,14 +41,20 @@ marginLeftPx: number,
  * so a border remains in this offset. For later paragraphs, distance from
  * the previous paragraph's line-box end to this paragraph's first line-box
  * top. Non-empty paragraphs use exact line-box extents measured by temporary
- * zero-size absolute probes: an inline start probe's static top and a block
- * end probe's static top. These add no wrap opportunities. Probes are the
- * first/last children of the paragraph container, or at direct-child segment
- * edges around anonymous content / inside Range boundary comments. They
- * never enter inline descendants or modify text nodes, and measure blank
- * final lines too. Nested Range markers, unrendered probes, direct flex/grid
- * text, multi-column containers, inverted extents and any change to
- * root/content Range rects or slide scrollHeight are measurement errors.
+ * zero-size absolute probes. At START, an inline probe reads its line's top
+ * T and a block probe reads its line's bottom B. For the first content glyph
+ * midpoint m, start = T if m < B, otherwise B (content wrapped after the
+ * probes). Glyphs choose line membership, never positions. A block END
+ * probe reads the last line's
+ * bottom. Probes add no wrap opportunities and sit at direct-child segment
+ * edges in the container directly holding inline content; block children
+ * are descended into uniformly, even under pre, headings or cells. They
+ * never modify text nodes and measure blank final lines too. Nested Range
+ * markers, mid-line Ranges that wrap (first glyph left exceeds the minimum
+ * glyph left across lines by more than 0.5px), unrendered probes, direct
+ * flex/grid text, columns on the container/ancestors below the slide root,
+ * inverted extents and any change to root/content Range rects or slide
+ * scrollHeight are measurement errors.
  * Empty element paragraphs use their content-box start/end, except the
  * zero-height list parent described above. Only when subtracting a cell's
  * padding-inset origin, offsets in (-1/32, 0) px are reported as zero:
@@ -65,7 +71,8 @@ spaceBeforePx: number,
  * span; when no ordinary glyphs exist, these rects alone supply the count.
  * Paragraphs with no content text use computed/probed line height while
  * occupying their content height, except a zero-height list parent. Glyph
- * rects supply only line count, never paragraph positions or font metrics.
+ * rects supply line count and START membership, never positions or font
+ * metrics.
  */
 linePitchPx: number, 
 /**
