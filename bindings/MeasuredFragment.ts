@@ -10,8 +10,10 @@ export type MeasuredFragment = { id: string,
  * positive if any expected IR paragraph/cell is text-bearing or the IR
  * requires Table, Picture or Raster content.
  * Element roots use the union of their border boxes. Range fragments keep
- * glyph bounds horizontally and exact line-box extents measured by probes
- * vertically. A Range with no content text keeps its empty geometry.
+ * glyph bounds horizontally and exact line-box extents vertically, measured
+ * by temporary out-of-flow probes (absolute inline start, absolute block
+ * end, using their static positions). A Range with no content text keeps
+ * its empty geometry.
  */
 rect: Rect, box: BoxStyle, content: MeasuredContent, 
 /**

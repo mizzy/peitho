@@ -69,12 +69,196 @@ var PeithoPptxMeasure = (() => {
     })));
   }
 
+  // src/pptxLineBoxes.ts
+  function outerLineBoxAncestor(element, source, context, includeAlignment = false) {
+    const block = context.blockContainer(element);
+    const boundary = source.range || !source.element.contains(block) ? source.element : block;
+    let outside;
+    for (let parent = element; parent && parent !== boundary; parent = parent.parentElement) {
+      const style = context.style(parent);
+      if (style.position !== "static" || style.display !== "inline" || [style.transform, style.translate, style.rotate, style.scale].some((value) => value && value !== "none") || includeAlignment && style.verticalAlign !== "baseline") outside = parent;
+    }
+    return outside;
+  }
+  function lineCount(rects) {
+    const lines = [];
+    for (const rect of rects.filter((rect2) => rect2.height > 0).sort((a, b) => a.top - b.top)) {
+      const previous = lines.at(-1);
+      const midpoint = rect.top + rect.height / 2;
+      if (!previous || midpoint < previous.top || midpoint >= previous.bottom) lines.push(rect);
+    }
+    return lines.length;
+  }
+  var LineBoxes = class {
+    constructor(context) {
+      this.context = context;
+    }
+    context;
+    cleanups = [];
+    atInlineEnd(node, source) {
+      const { doc, blockContainer, style, isBlock } = this.context;
+      const walker = doc.createTreeWalker(blockContainer(source.element), NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+        acceptNode: (child) => child.nodeType === Node.ELEMENT_NODE && (child.closest("[data-reveal-hidden]") || style(child).display === "none") ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT
+      });
+      let after = false;
+      for (let next = walker.nextNode(); next; next = walker.nextNode()) {
+        if (next === node) {
+          after = true;
+          continue;
+        }
+        if (!after) continue;
+        if (next.nodeType === Node.ELEMENT_NODE) {
+          if (isBlock(next)) return true;
+          if (next.matches("br,img,svg,canvas,video")) return false;
+        } else if (next.nodeValue && (source.code || style(next.parentElement).whiteSpaceCollapse !== "collapse" || /\S/.test(next.nodeValue))) return false;
+      }
+      return true;
+    }
+    escape(point, source, end) {
+      const outside = outerLineBoxAncestor(point.node.parentElement, source, this.context);
+      return outside ? { node: outside, after: end } : point;
+    }
+    contentPoints({ source, texts, brs }) {
+      const bounds = texts.map((node) => {
+        const collapse = this.context.style(node.parentElement).whiteSpaceCollapse;
+        const preserveSpaces = source.code || ["preserve", "break-spaces", "preserve-spaces"].includes(collapse);
+        const preserveBreaks = source.code || ["preserve", "break-spaces", "preserve-breaks"].includes(collapse);
+        return {
+          node,
+          start: 0,
+          end: node.length,
+          preserveBreaks,
+          whitespace: preserveSpaces ? /$^/ : preserveBreaks ? /[\t\f ]/ : /[\t\n\r\f ]/
+        };
+      });
+      while (bounds.length) {
+        const first2 = bounds[0];
+        while (first2.start < first2.end && first2.whitespace.test(first2.node.data[first2.start])) first2.start += 1;
+        if (first2.start < first2.end) break;
+        bounds.shift();
+      }
+      const trimEnd = () => {
+        while (bounds.length) {
+          const last2 = bounds.at(-1);
+          while (last2.end > last2.start && last2.whitespace.test(last2.node.data[last2.end - 1])) last2.end -= 1;
+          if (last2.end > last2.start) break;
+          bounds.pop();
+        }
+      };
+      trimEnd();
+      const terminal = bounds.at(-1);
+      let terminalEnd;
+      if (terminal?.preserveBreaks && this.atInlineEnd(terminal.node, source)) {
+        const newline = terminal.node.data.slice(0, terminal.end).match(/\r\n$|[\r\n]$/)?.[0];
+        if (newline) {
+          terminal.end -= newline.length;
+          terminalEnd = { node: terminal.node, offset: terminal.end };
+          trimEnd();
+        }
+      }
+      if (!bounds.length) return void 0;
+      const first = bounds[0];
+      const last = bounds.at(-1);
+      const leading = brs.find((br) => !!(br.compareDocumentPosition(first.node) & Node.DOCUMENT_POSITION_FOLLOWING));
+      const trailing = brs.filter((br) => !!(last.node.compareDocumentPosition(br) & Node.DOCUMENT_POSITION_FOLLOWING));
+      const start = leading ? { node: leading, after: false } : { node: first.node, offset: first.start };
+      const end = !terminalEnd && trailing.length > 1 ? { node: trailing.at(-1), after: false } : terminalEnd ?? { node: last.node, offset: last.end };
+      return { start: this.escape(start, source, false), end: this.escape(end, source, true) };
+    }
+    insert(point, probe) {
+      const { node } = point;
+      let next = node;
+      if ("after" in point) next = point.after ? node.nextSibling : node;
+      else if (point.offset === point.node.length) next = node.nextSibling;
+      else if (point.offset > 0) {
+        const text = point.node;
+        const original = text.data;
+        const tail = text.splitText(point.offset);
+        this.cleanups.push(() => {
+          text.data = original;
+          tail.remove();
+        });
+        next = tail;
+      }
+      node.parentNode.insertBefore(probe, next);
+      const display = this.context.style(probe.parentElement).display;
+      if (["flex", "inline-flex", "grid", "inline-grid"].includes(display)) {
+        throw new Error("text directly inside a flex or grid container is not supported by pptx export; wrap it in an element");
+      }
+    }
+    probe(display) {
+      const element = this.context.doc.createElement("span");
+      element.style.setProperty("all", "initial", "important");
+      for (const [property, value] of Object.entries({
+        position: "absolute",
+        display,
+        width: "0px",
+        height: "0px",
+        margin: "0px",
+        padding: "0px",
+        border: "0px",
+        visibility: "hidden",
+        overflow: "hidden"
+      })) element.style.setProperty(property, value, "important");
+      this.cleanups.push(() => element.remove());
+      return element;
+    }
+    contentRange({ source }) {
+      if (source.range) return source.range.cloneRange();
+      const range = this.context.doc.createRange();
+      range.setStartBefore(source.nodes[0]);
+      range.setEndAfter(source.nodes.at(-1));
+      return range;
+    }
+    measure(pending, guards) {
+      const values = (rect) => [rect.left, rect.top, rect.width, rect.height];
+      const points = pending.map((entry) => this.contentPoints(entry));
+      const empty = pending.map(({ source, noLine }, index) => points[index] ? void 0 : this.context.emptyBox(source, noLine));
+      const ranges = pending.map((entry, index) => points[index] ? this.contentRange(entry) : void 0);
+      const rangeRects = ranges.map((range) => range && values(range.getBoundingClientRect()));
+      const rootRects = guards.map((element) => values(element.getBoundingClientRect()));
+      const scrollHeight = this.context.slide.scrollHeight;
+      try {
+        const pairs = points.map((boundary) => {
+          if (!boundary) return void 0;
+          const top = this.probe("inline");
+          const bottom = this.probe("block");
+          this.insert(boundary.end, bottom);
+          this.insert(boundary.start, top);
+          return { top, bottom };
+        });
+        if (guards.some((element, index) => values(element.getBoundingClientRect()).some((value, side) => value !== rootRects[index][side])) || ranges.some((range, index) => range && values(range.getBoundingClientRect()).some((value, side) => value !== rangeRects[index][side])) || this.context.slide.scrollHeight !== scrollHeight) {
+          throw new Error("PPTX measurement probe changed layout");
+        }
+        return pending.map(({ rects }, index) => {
+          const pair = pairs[index];
+          if (!pair) return empty[index];
+          if (!pair.top.getClientRects().length || !pair.bottom.getClientRects().length) {
+            throw new Error("PPTX measurement probe is not rendered");
+          }
+          const top = pair.top.getBoundingClientRect().top - this.context.originTop;
+          const bottom = pair.bottom.getBoundingClientRect().top - this.context.originTop;
+          if (bottom < top) throw new Error("PPTX measurement probe end precedes start");
+          const count = lineCount(rects);
+          if (!count) throw new Error("PPTX measurement probe found no glyph lines");
+          return { top, bottom, linePitchPx: (bottom - top) / count };
+        });
+      } finally {
+        for (const cleanup of this.cleanups.reverse()) cleanup();
+      }
+    }
+  };
+  function measureLineBoxes(pending, guards, context) {
+    return new LineBoxes(context).measure(pending, guards);
+  }
+
   // src/pptxMeasure.ts
   var MEASURED = "data-peitho-pptx-measured";
   var ERROR = "data-peitho-pptx-measure-error";
   var REVEAL_HIDDEN = "[data-reveal-hidden]";
   var PARAGRAPH = "p,h1,h2,h3,h4,h5,h6,pre,figcaption,td,th";
   var BLOCK = `${PARAGRAPH},ul,ol,li,blockquote,table,thead,tbody,tfoot,tr,div,figure`;
+  var CELL_PADDING_ROUNDING_PX = 1 / 32;
   var SIDES = ["Left", "Top", "Right", "Bottom"];
   var MeasurementError = class extends Error {
   };
@@ -164,15 +348,6 @@ var PeithoPptxMeasure = (() => {
       h: Math.max(...rects.map((rect) => rect.y + rect.h)) - y
     };
   }
-  function textLines(rects) {
-    const lines = [];
-    for (const rect of rects.filter((rect2) => rect2.height > 0).sort((a, b) => a.top - b.top)) {
-      const previous = lines.at(-1);
-      const midpoint = rect.top + rect.height / 2;
-      if (!previous || midpoint < previous.top || midpoint >= previous.bottom) lines.push(rect);
-    }
-    return lines;
-  }
   var Measurement = class {
     constructor(doc, win) {
       this.doc = doc;
@@ -245,7 +420,7 @@ var PeithoPptxMeasure = (() => {
       return this.within(`page ${record.key} step ${record.step}`, () => {
         const matches = Array.from(this.doc.querySelectorAll("section.peitho-slide")).filter((section) => this.matchesPage(section, record));
         if (matches.length !== 1) {
-          throw new Error(`PPTX page ${JSON.stringify(record.key)} step ${record.step}: expected one slide section, found ${matches.length}`);
+          throw new Error(`expected one slide section, found ${matches.length}`);
         }
         this.slide = matches[0];
         this.origin = this.slide.getBoundingClientRect();
@@ -278,10 +453,10 @@ var PeithoPptxMeasure = (() => {
       return this.within(`slot ${name}`, () => {
         const accepts = roots[0].getAttribute("data-peitho-accepts");
         if (!accepts || roots.some((root) => root.getAttribute("data-peitho-accepts") !== accepts)) {
-          throw new Error(`PPTX slot ${JSON.stringify(name)}: missing or inconsistent data-peitho-accepts`);
+          throw new Error("missing or inconsistent data-peitho-accepts");
         }
         if (!["inline", "blocks", "text", "list", "code", "image"].includes(accepts)) {
-          throw new Error(`PPTX slot ${JSON.stringify(name)}: unsupported data-peitho-accepts ${JSON.stringify(accepts)}`);
+          throw new Error(`unsupported data-peitho-accepts ${JSON.stringify(accepts)}`);
         }
         const sources = /* @__PURE__ */ new Map();
         const source = (id) => {
@@ -374,7 +549,7 @@ var PeithoPptxMeasure = (() => {
           const element2 = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
           return element2.closest("[data-peitho-slot]");
         })));
-        const walker = new TextMeasurement(this, source.id, guards);
+        const walker = new TextMeasurement(this, guards);
         const first = source.roots[0] ?? source.ranges[0]?.startContainer;
         const element = first.nodeType === Node.ELEMENT_NODE ? first : first.parentElement;
         const raster = source.roots.some((root) => root.hasAttribute("data-peitho-pptx-raster"));
@@ -385,10 +560,10 @@ var PeithoPptxMeasure = (() => {
         } else if (source.roots.length && source.roots.every((root) => root.matches("img") || root.querySelector("img"))) {
           const images = source.roots.flatMap((root) => root.matches("img") ? [root] : Array.from(root.querySelectorAll("img")));
           if (images.length !== 1) {
-            throw new Error(`PPTX fragment ${source.id}: expected exactly one picture img, found ${images.length}`);
+            throw new Error(`expected exactly one picture img, found ${images.length}`);
           }
           const src = images[0].getAttribute("src");
-          if (src === null) throw new Error(`PPTX fragment ${source.id}: picture img is missing src`);
+          if (src === null) throw new Error("picture img is missing src");
           content = { kind: "picture", src };
         } else {
           content = { kind: "text", paragraphs: walker.read(source) };
@@ -664,151 +839,22 @@ var PeithoPptxMeasure = (() => {
       }
       throw new Error("PPTX paragraph has no block container");
     }
-    atInlineEnd(node, source) {
-      const walker = this.doc.createTreeWalker(this.blockContainer(source.element), NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
-        acceptNode: (child) => child.nodeType === Node.ELEMENT_NODE && (child.closest(REVEAL_HIDDEN) || this.style(child).display === "none") ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT
+    measureLines(pending, guards) {
+      return measureLineBoxes(pending.map((entry, index) => ({
+        ...entry,
+        noLine: !entry.paragraph.runs.length && entry.paragraph.list !== null && !entry.paragraph.list.continuation && pending[index + 1]?.paragraph.level > entry.paragraph.level
+      })), guards, {
+        doc: this.doc,
+        slide: this.slide,
+        originTop: this.origin.top,
+        style: (element) => this.style(element),
+        isBlock: (element) => this.isBlock(element),
+        blockContainer: (element) => this.blockContainer(element),
+        emptyBox: (source, noLine) => {
+          const content = this.contentBox(source.element);
+          return { top: content.y, bottom: content.y + (noLine ? 0 : content.h), linePitchPx: this.lineHeight(source.element) };
+        }
       });
-      let after = false;
-      for (let next = walker.nextNode(); next; next = walker.nextNode()) {
-        if (next === node) {
-          after = true;
-          continue;
-        }
-        if (!after) continue;
-        if (next.nodeType === Node.ELEMENT_NODE) {
-          if (this.isBlock(next)) return true;
-          if (next.matches("br,img,svg,canvas,video")) return false;
-        } else if (next.nodeValue && (source.code || this.style(next.parentElement).whiteSpaceCollapse !== "collapse" || /\S/.test(next.nodeValue))) return false;
-      }
-      return true;
-    }
-    probePoint(point, source) {
-      const boundary = source.range ? source.element : this.blockContainer(source.element);
-      let outside;
-      for (let parent = point.node.parentElement; parent && parent !== boundary; parent = parent.parentElement) {
-        const style = this.style(parent);
-        if (style.display === "contents") continue;
-        if (!style.display.startsWith("inline")) break;
-        if (style.verticalAlign !== "baseline") outside = parent;
-      }
-      return outside ? { ...point, outside } : point;
-    }
-    contentPoints({ source, texts, brs }) {
-      const bounds = texts.map((node) => {
-        const collapse = this.style(node.parentElement).whiteSpaceCollapse;
-        const preserveSpaces = source.code || ["preserve", "break-spaces", "preserve-spaces"].includes(collapse);
-        const preserveBreaks = source.code || ["preserve", "break-spaces", "preserve-breaks"].includes(collapse);
-        return {
-          node,
-          start: 0,
-          end: node.length,
-          preserveBreaks,
-          whitespace: preserveSpaces ? /$^/ : preserveBreaks ? /[\t\f ]/ : /[\t\n\r\f ]/
-        };
-      });
-      while (bounds.length) {
-        const first = bounds[0];
-        while (first.start < first.end && first.whitespace.test(first.node.data[first.start])) first.start += 1;
-        if (first.start < first.end) break;
-        bounds.shift();
-      }
-      const trimEnd = () => {
-        while (bounds.length) {
-          const last2 = bounds.at(-1);
-          while (last2.end > last2.start && last2.whitespace.test(last2.node.data[last2.end - 1])) last2.end -= 1;
-          if (last2.end > last2.start) break;
-          bounds.pop();
-        }
-      };
-      trimEnd();
-      const terminal = bounds.at(-1);
-      let terminalEnd;
-      if (terminal?.preserveBreaks && this.atInlineEnd(terminal.node, source)) {
-        const newline = terminal.node.data.slice(0, terminal.end).match(/\r\n$|[\r\n]$/)?.[0];
-        if (newline) {
-          terminal.end -= newline.length;
-          terminalEnd = { node: terminal.node, offset: terminal.end };
-          trimEnd();
-        }
-      }
-      if (!bounds.length) return void 0;
-      const last = bounds.at(-1);
-      const trailing = brs.filter((br) => !!(last.node.compareDocumentPosition(br) & Node.DOCUMENT_POSITION_FOLLOWING));
-      return {
-        start: this.probePoint({ node: bounds[0].node, offset: bounds[0].start }, source),
-        end: this.probePoint(terminalEnd ?? { node: last.node, offset: last.end }, source),
-        // Earlier trailing brs render blank lines; stop before the final inert one.
-        before: !terminalEnd && trailing.length > 1 ? trailing.at(-1) : void 0
-      };
-    }
-    measureLines(pending, guards, fragmentId) {
-      const rectValues = (element) => {
-        const rect = element.getBoundingClientRect();
-        return [rect.left, rect.top, rect.width, rect.height];
-      };
-      const points = pending.map((entry) => this.contentPoints(entry));
-      const empty = pending.map(({ source, paragraph }, index) => {
-        if (points[index]) return void 0;
-        const content = this.contentBox(source.element);
-        const noLine = !paragraph.runs.length && paragraph.list && !paragraph.list.continuation && pending[index + 1]?.paragraph.level > paragraph.level;
-        return { top: content.y, bottom: content.y + (noLine ? 0 : content.h), linePitchPx: this.lineHeight(source.element) };
-      });
-      const before = guards.map(rectValues);
-      const scrollHeight = this.slide.scrollHeight;
-      const cleanups = [];
-      const insert = ({ node, offset, outside }, probe2, side) => {
-        if (outside) {
-          outside.parentNode.insertBefore(probe2, side === "start" ? outside : outside.nextSibling);
-          return;
-        }
-        let next = node;
-        if (offset === node.length) next = node.nextSibling;
-        else if (offset > 0) {
-          const original = node.data;
-          const tail = node.splitText(offset);
-          cleanups.push(() => {
-            node.data = original;
-            tail.remove();
-          });
-          next = tail;
-        }
-        node.parentNode.insertBefore(probe2, next);
-      };
-      const probe = (align) => {
-        const element = this.doc.createElement("span");
-        element.style.setProperty("all", "initial", "important");
-        for (const [property, value] of Object.entries({ display: "inline-block", width: "0px", height: "0px", margin: "0px", padding: "0px", border: "0px", "vertical-align": align, visibility: "hidden", overflow: "hidden" })) {
-          element.style.setProperty(property, value, "important");
-        }
-        cleanups.push(() => element.remove());
-        return element;
-      };
-      try {
-        const pairs = points.map((boundary) => {
-          if (!boundary) return void 0;
-          const top = probe("top");
-          const bottom = probe("bottom");
-          if (boundary.before) boundary.before.parentNode.insertBefore(bottom, boundary.before);
-          else insert(boundary.end, bottom, "end");
-          insert(boundary.start, top, "start");
-          return { top, bottom };
-        });
-        if (guards.some((element, index) => rectValues(element).some((value, side) => value !== before[index][side])) || this.slide.scrollHeight !== scrollHeight) {
-          throw new Error(`PPTX measurement probe changed layout in fragment ${fragmentId}`);
-        }
-        return pending.map(({ rects }, index) => {
-          const pair = pairs[index];
-          if (!pair) return empty[index];
-          const top = this.relative(pair.top.getBoundingClientRect()).y;
-          const end = this.relative(pair.bottom.getBoundingClientRect());
-          const bottom = end.y + end.h;
-          const count = textLines(rects).length;
-          if (!count) throw new Error(`PPTX measurement probe found no glyph lines in fragment ${fragmentId}`);
-          return { top, bottom, linePitchPx: (bottom - top) / count };
-        });
-      } finally {
-        for (const cleanup of cleanups.reverse()) cleanup();
-      }
     }
     paragraph(source, runs, rects) {
       const style = this.style(source.element);
@@ -924,13 +970,11 @@ var PeithoPptxMeasure = (() => {
     }
   };
   var TextMeasurement = class {
-    constructor(measurement, fragmentId, guards) {
+    constructor(measurement, guards) {
       this.measurement = measurement;
-      this.fragmentId = fragmentId;
       this.guards = guards;
     }
     measurement;
-    fragmentId;
     guards;
     unpainted = false;
     rangeGeometry = /* @__PURE__ */ new Map();
@@ -965,13 +1009,14 @@ var PeithoPptxMeasure = (() => {
       return [this.paragraphs.at(-1)];
     }
     finish() {
-      const boxes = this.measurement.measureLines(this.pending, this.guards, this.fragmentId);
+      const boxes = this.measurement.measureLines(this.pending, this.guards);
       let previous;
       for (const [index, entry] of this.pending.entries()) {
         const { paragraph, origin, source } = entry;
         const { top, bottom, linePitchPx } = boxes[index];
         paragraph.linePitchPx = linePitchPx;
-        paragraph.spaceBeforePx = top - (origin?.y ?? previous ?? 0);
+        const gap = top - (origin?.y ?? previous ?? 0);
+        paragraph.spaceBeforePx = origin && gap < 0 && gap > -CELL_PADDING_ROUNDING_PX ? 0 : gap;
         if (origin) paragraph.marginLeftPx -= origin.x;
         previous = origin ? void 0 : bottom;
         if (source.range) Object.assign(this.rangeGeometry.get(source.range), { top, bottom });
@@ -1015,7 +1060,8 @@ var PeithoPptxMeasure = (() => {
     readRuns(source) {
       const builder = new RunBuilder();
       const rects = [];
-      const shifted = [];
+      const excluded = [];
+      const breakRects = [];
       const texts = [];
       const brs = [];
       let revealSkipped = false;
@@ -1034,7 +1080,7 @@ var PeithoPptxMeasure = (() => {
             builder.lineBreak("br");
             const range = element.ownerDocument.createRange();
             range.selectNode(element);
-            rects.push(...Array.from(range.getClientRects()));
+            breakRects.push(...Array.from(range.getClientRects()));
           }
           for (const child of element.childNodes) visit(child);
         } else if (node.nodeType === Node.TEXT_NODE) {
@@ -1046,7 +1092,8 @@ var PeithoPptxMeasure = (() => {
           const range = node.ownerDocument.createRange();
           range.selectNodeContents(node);
           const runStyle = style(element);
-          (runStyle.baselineShift === "none" ? rects : shifted).push(...Array.from(range.getClientRects()));
+          const target = outerLineBoxAncestor(element, source, this.measurement, true) ? excluded : rects;
+          target.push(...Array.from(range.getClientRects()));
           builder.text(
             node.nodeValue ?? "",
             runStyle,
@@ -1057,12 +1104,13 @@ var PeithoPptxMeasure = (() => {
         }
       };
       source.nodes.forEach(visit);
-      if (!rects.length) rects.push(...shifted);
+      if (!rects.some((rect) => rect.width > 0 && rect.height > 0)) rects.push(...excluded);
+      rects.push(...breakRects);
       return { runs: builder.finish(() => style(source.element), source.code), rects, texts, brs, revealSkipped };
     }
     add(source, listOwnership = true) {
       if (this.measurement.style(source.element).direction === "rtl") {
-        throw new Error(`right-to-left text is not supported by pptx export yet: ${this.fragmentId}`);
+        throw new Error("right-to-left text is not supported by pptx export yet");
       }
       const { runs, rects, texts, brs, revealSkipped } = this.readRuns(source);
       const paragraph = this.measurement.paragraph(source, runs, rects);

@@ -40,19 +40,30 @@ marginLeftPx: number,
  * first line-box top. Cells use the rect inset only by reported padding,
  * so a border remains in this offset. For later paragraphs, distance from
  * the previous paragraph's line-box end to this paragraph's first line-box
- * top. Non-empty paragraphs use exact line-box extents measured by
- * temporary top/bottom probes, including aligned or stretched containers.
+ * top. Non-empty paragraphs use exact line-box extents measured by temporary
+ * zero-size absolute probes: an inline start probe's static top and a block
+ * end probe's static top. These add no wrap opportunities. Start includes
+ * leading brs; end excludes the final inert br/pre newline. Probes escape
+ * positioned, transformed and non-inline ancestors below the paragraph's
+ * block container / Range context; vertical alignment alone needs no escape.
+ * Unrendered probes, direct flex/grid text, inverted extents and any change
+ * to root/content Range rects or slide scrollHeight are measurement errors.
  * Empty element paragraphs use their content-box start/end, except the
- * zero-height list parent described above. Gaps pass through unchanged;
- * negative wire values fail validation.
+ * zero-height list parent described above. Only when subtracting a cell's
+ * padding-inset origin, offsets in (-1/32, 0) px are reported as zero:
+ * Chrome 158 rounds computed padding to 8.8px for layout using 8.796875px.
+ * All other gaps pass through unchanged; negative wire values fail validation.
  */
 spaceBeforePx: number, 
 /**
  * Finite and strictly positive for every paragraph. Exact line-box extent
- * measured with probes, divided by glyph-rect line count. Paragraphs with
- * no content text use computed/probed line height while occupying their
- * content height, except a zero-height list parent. Glyph rects supply only
- * line count, never vertical positions or font-metric approximations.
+ * measured by out-of-flow probes, divided by glyph-rect line count.
+ * Positioned, transformed, non-inline or non-baseline inline descendants
+ * do not add glyph lines to ordinary text. When all text is in such
+ * descendants, their own glyph lines supply the count. Paragraphs with no
+ * content text use computed/probed line height while occupying their content
+ * height, except a zero-height list parent. Glyph rects supply only line
+ * count, never vertical positions or font-metric approximations.
  */
 linePitchPx: number, 
 /**

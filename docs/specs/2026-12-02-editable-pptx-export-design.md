@@ -176,7 +176,7 @@ Contract notes (settled in Task 5): the page never reports `fonts` — `FontReso
 value built from CDP font probes and attached with `ValidatedMeasurement::with_fonts`, which yields the
 `FontResolvedMeasurement` that `pptx::build` takes. `MeasuredColor` on the wire is `{r,g,b,a}` (sRGB 8-bit channels,
 alpha 0..=1) normalized by the page script. `align` is `left | center | right | justify`; the page script
-resolves CSS `start`/`end` through the computed direction. A final-mode page reports `step` equal to the
+resolves CSS `start`/`end` for left-to-right text (right-to-left paragraphs are a named error in v1). A final-mode page reports `step` equal to the
 slide's reveal step count.
 
 Contract decisions fixed here because `bindings/` freezes them (design review
@@ -196,16 +196,22 @@ Contract decisions fixed here because `bindings/` freezes them (design review
   items; footnotes and lists inside a blockquote already carry the padding in `marginLeftPx`). The first
   paragraph's `spaceBeforePx` is the distance from the fragment rect's top (a cell: inset by its padding) to
   the paragraph's start; later paragraphs report the gap after the previous paragraph's end. Vertical positions
-  are exact line-box extents, read by temporarily inserting two zero-size inline-block probes
-  (`vertical-align: top` before a paragraph's first content, `bottom` after its last) and removing them
-  (measured in Chrome 158: exact for mixed-font lines, a line holding only resized inline code, a middle-aligned
-  cell beside a taller one, a flex-centered fixed-height title, and anonymous text before a nested list, with
-  no layout change; a probe after a trailing `<br>` does add a line, so probes sit next to the last content and
-  the script fails loudly if any probe changes layout). `linePitchPx` is that extent divided by the line
-  count. Deriving line boxes from glyph rects or from content boxes was tried first and failed in real Chrome
-  (lines merging at tight line-height, pixel-snapped rects, resized inline code, stretched boxes). A paragraph
-  with no text is not probed: it uses its element box, and a zero-run list paragraph directly followed by a
-  deeper level occupies no line. CSS `text-indent` is
+  are exact line-box extents, read from the static positions of two temporary out-of-flow probes: an
+  absolutely positioned inline span before a paragraph's first inline content reports the first line box's
+  top, and an absolutely positioned block span after its last content reports the last line box's bottom.
+  Out-of-flow boxes add no soft-wrap opportunity (measured in Chrome 158 on 15 shapes with no layout change:
+  an over-long unbreakable first token, mixed-font lines, a line holding only resized inline code, a
+  middle-aligned cell beside a taller one, a flex-centered fixed-height title, a trailing `<br>`). The probes
+  climb out of positioned, transformed, or non-`inline` ancestors (a `position: relative` superscript and an
+  inline-block code line displace them), the script fails loudly if a probe is not rendered, sits directly in
+  a flex or grid container, or changes layout, and the DOM is restored exactly. `linePitchPx` is the extent
+  divided by the line count. Earlier drafts failed in real Chrome and must not come back: glyph rects as line
+  boxes (lines merge at tight line-height, rects are pixel-snapped, resized inline code shifts them), content
+  boxes (stretched or centered boxes), and in-flow inline-block probes (they add a wrap opportunity next to
+  an unbreakable token). A paragraph with no text is not probed: it uses its element box, and a zero-run list
+  paragraph directly followed by a deeper level occupies no line. A cell's origin subtracts its computed
+  padding, whose string is rounded while layout snaps to 1/64 px, so only there an offset in (−1/32 px, 0)
+  is reported as 0. CSS `text-indent` is
   not represented, and right-to-left paragraphs are a named export error in v1.
 - **Line spacing uses an absolute distance.** `linePitchPx` is the measured
   distance between consecutive line boxes; Task 12's checked conversion rounds
