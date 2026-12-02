@@ -1062,18 +1062,27 @@ fn pptx_svg_picture_is_rejected_and_empty_table_cells_are_valid() {
 }
 
 #[test]
-fn pptx_rejects_empty_href_and_unknown_alignment() {
-    let deck = render(BASELINE);
-    let mut value = serde_json::to_value(baseline()).unwrap();
-    value["pages"][0]["slots"][0]["fragments"][0]["content"]["paragraphs"][0]["runs"][0]["href"] =
-        json!("");
-    let m = serde_json::from_value(value.clone()).unwrap();
-    reject(
-        &deck,
-        &m,
-        at_fragment("intro", 0, "title", "title:0", Some(1)),
-        "href must not be empty",
+fn pptx_accepts_empty_href() {
+    let deck = render("# Link\n\n[text]()\n");
+    let mut p = paragraph("text");
+    p["runs"][0]["href"] = json!("");
+    let measured = measurement(vec![page(
+        "link",
+        0,
+        vec![fragment("body:0", json!({"kind":"text","paragraphs":[p]}))],
+        vec![],
+    )]);
+    validate_measurement(&deck, &measured).unwrap();
+    assert_eq!(
+        serde_json::to_value(measured).unwrap()["pages"][0]["slots"][1]["fragments"][0]["content"]
+            ["paragraphs"][0]["runs"][0]["href"],
+        json!("")
     );
+}
+
+#[test]
+fn pptx_rejects_unknown_alignment() {
+    let mut value = serde_json::to_value(baseline()).unwrap();
     value["pages"][0]["slots"][0]["fragments"][0]["content"]["paragraphs"][0]["align"] =
         json!("arbitrary");
     reject_wire(value.clone(), "unknown variant `arbitrary`");

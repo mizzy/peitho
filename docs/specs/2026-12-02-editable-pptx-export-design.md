@@ -195,10 +195,17 @@ Contract decisions fixed here because `bindings/` freezes them (design review
   by the largest positive `hangingPx − marginLeftPx` among its paragraphs (a list whose roots are its own
   items; footnotes and lists inside a blockquote already carry the padding in `marginLeftPx`). The first
   paragraph's `spaceBeforePx` is the distance from the fragment rect's top (a cell: inset by its padding) to
-  its first line box; later paragraphs report the gap after the previous paragraph's last line box. Positions
-  are line-box tops (glyph top minus half-leading); an inline-slot fragment's rect spans its line boxes
-  vertically. Chrome returns pixel-snapped glyph rects (measured, Chrome 158), so derived positions carry sub-pixel error: a
-  gap or offset strictly between −1 px and 0 is reported as 0, and −1 px or less is a real overlap that Rust rejects. CSS `text-indent` is
+  the paragraph's start; later paragraphs report the gap after the previous paragraph's end. Vertical positions
+  are exact line-box extents, read by temporarily inserting two zero-size inline-block probes
+  (`vertical-align: top` before a paragraph's first content, `bottom` after its last) and removing them
+  (measured in Chrome 158: exact for mixed-font lines, a line holding only resized inline code, a middle-aligned
+  cell beside a taller one, a flex-centered fixed-height title, and anonymous text before a nested list, with
+  no layout change; a probe after a trailing `<br>` does add a line, so probes sit next to the last content and
+  the script fails loudly if any probe changes layout). `linePitchPx` is that extent divided by the line
+  count. Deriving line boxes from glyph rects or from content boxes was tried first and failed in real Chrome
+  (lines merging at tight line-height, pixel-snapped rects, resized inline code, stretched boxes). A paragraph
+  with no text is not probed: it uses its element box, and a zero-run list paragraph directly followed by a
+  deeper level occupies no line. CSS `text-indent` is
   not represented, and right-to-left paragraphs are a named export error in v1.
 - **Line spacing uses an absolute distance.** `linePitchPx` is the measured
   distance between consecutive line boxes; Task 12's checked conversion rounds

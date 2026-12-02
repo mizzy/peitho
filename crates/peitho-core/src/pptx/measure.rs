@@ -84,6 +84,7 @@ pub struct MeasuredPage {
 pub struct MeasuredSlot {
     pub name: String,
     /// Finite geometry with nonnegative extents; any slot may have a zero-sized frame.
+    /// A zero-size frame carries no position and is reported as {x:0,y:0,w:0,h:0}.
     pub frame: Rect,
     /// Exactly the visible IR fragments in IR order, with stable `<slot>:<n>` ids.
     pub fragments: Vec<MeasuredFragment>,
@@ -102,8 +103,8 @@ pub struct MeasuredFragment {
     /// positive if any expected IR paragraph/cell is text-bearing or the IR
     /// requires Table, Picture or Raster content.
     /// Element roots use the union of their border boxes. Range fragments keep
-    /// glyph bounds horizontally and span the first line-box top through the
-    /// last line-box bottom vertically, including half-leading.
+    /// glyph bounds horizontally and exact line-box extents measured by probes
+    /// vertically. A Range with no content text keeps its empty geometry.
     pub rect: Rect,
     pub r#box: BoxStyle,
     pub content: MeasuredContent,
@@ -239,6 +240,9 @@ pub enum MeasuredContent {
 )]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+/// A zero-run, non-continuation list paragraph immediately followed by a
+/// deeper-level paragraph occupies no line; later gaps are measured from the
+/// end of the previous paragraph's box, which for such a paragraph is its start.
 pub struct MeasuredParagraph {
     pub align: TextAlign,
     /// Zero for non-list paragraphs; otherwise zero-based list nesting depth,
@@ -255,27 +259,28 @@ pub struct MeasuredParagraph {
     /// left edge (for a cell, rect.x + padding.l) to the paragraph's text start
     /// edge: the line box's content left edge for LTR, excluding any list marker.
     /// A cell's origin is its rect inset only by reported padding, so its border
-    /// appears in marginLeftPx/spaceBeforePx. Derived positions carry sub-pixel
-    /// snapping error: the measurer reports negative offsets above -1px as 0.
-    /// All other values are preserved; negative wire values fail validation.
+    /// appears in marginLeftPx/spaceBeforePx. Positions pass through unchanged;
+    /// negative wire values fail validation.
     /// Lists carry their text indentation here; the list marker carries its
     /// separate hanging offset.
     /// CSS text-indent is not represented.
     pub margin_left_px: f64,
     /// Finite and nonnegative, in CSS pixels. For the first paragraph, distance
-    /// from the fragment rect's top (for a cell, rect.y + padding.t) to its first
-    /// line-box top. Cells use the rect inset only by reported padding, so a
-    /// border remains in this offset. For later paragraphs, distance from
-    /// the previous last line-box top plus its line pitch to this first line-box
-    /// top. Derived positions carry sub-pixel snapping error: the measurer
-    /// reports negative offsets/gaps above -1px as 0. All other values are
-    /// preserved; negative wire values fail validation. Range fragments use
-    /// line-box vertical bounds, so their first paragraph's offset is
-    /// nonnegative by construction.
+    /// from the fragment rect's top (for a cell, rect.y + padding.t) to its
+    /// first line-box top. Cells use the rect inset only by reported padding,
+    /// so a border remains in this offset. For later paragraphs, distance from
+    /// the previous paragraph's line-box end to this paragraph's first line-box
+    /// top. Non-empty paragraphs use exact line-box extents measured by
+    /// temporary top/bottom probes, including aligned or stretched containers.
+    /// Empty element paragraphs use their content-box start/end, except the
+    /// zero-height list parent described above. Gaps pass through unchanged;
+    /// negative wire values fail validation.
     pub space_before_px: f64,
-    /// Finite and strictly positive for every paragraph. Consecutive-line-box
-    /// distance in CSS pixels; single-line paragraphs and paragraphs with zero
-    /// runs (such as empty list items) report the computed line box height.
+    /// Finite and strictly positive for every paragraph. Exact line-box extent
+    /// measured with probes, divided by glyph-rect line count. Paragraphs with
+    /// no content text use computed/probed line height while occupying their
+    /// content height, except a zero-height list parent. Glyph rects supply only
+    /// line count, never vertical positions or font-metric approximations.
     pub line_pitch_px: f64,
     /// If this paragraph's visible IR contains non-whitespace text/code or a
     /// rendered footnote reference, report at least one run with non-empty text.
@@ -311,7 +316,8 @@ pub enum TextAlign {
 pub struct MeasuredRun {
     pub text: String,
     pub style: MeasuredRunStyle,
-    /// Explicit null or a non-empty href, including relative and fragment links.
+    /// Explicit null or the href attribute verbatim, including an empty string,
+    /// relative references and fragment links.
     #[serde(deserialize_with = "required_option")]
     pub href: Option<String>,
     /// A count, so consecutive explicit breaks survive measurement.
@@ -1935,9 +1941,6 @@ fn validate_paragraphs(
         }
         for run in &paragraph.runs {
             validate_style(&run.style, location)?;
-            if let Some(href) = &run.href {
-                nonempty(href, "run href", location)?;
-            }
         }
     }
     Ok(())
