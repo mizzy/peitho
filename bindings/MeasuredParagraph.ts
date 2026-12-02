@@ -21,6 +21,10 @@ list: ListMarker | null,
  * Finite and nonnegative, in CSS pixels. Distance from the fragment rect's
  * left edge (for a cell, rect.x + padding.l) to the paragraph's text start
  * edge: the line box's content left edge for LTR, excluding any list marker.
+ * A cell's origin is its rect inset only by reported padding, so its border
+ * appears in marginLeftPx/spaceBeforePx. Derived positions carry sub-pixel
+ * snapping error: the measurer reports negative offsets above -1px as 0.
+ * All other values are preserved; negative wire values fail validation.
  * Lists carry their text indentation here; the list marker carries its
  * separate hanging offset.
  * CSS text-indent is not represented.
@@ -29,10 +33,14 @@ marginLeftPx: number,
 /**
  * Finite and nonnegative, in CSS pixels. For the first paragraph, distance
  * from the fragment rect's top (for a cell, rect.y + padding.t) to its first
- * line-box top, clamped at zero only after subtracting that origin, even
- * when the line box starts above it. For later paragraphs, distance from
+ * line-box top. Cells use the rect inset only by reported padding, so a
+ * border remains in this offset. For later paragraphs, distance from
  * the previous last line-box top plus its line pitch to this first line-box
- * top, without clamping.
+ * top. Derived positions carry sub-pixel snapping error: the measurer
+ * reports negative offsets/gaps above -1px as 0. All other values are
+ * preserved; negative wire values fail validation. Range fragments use
+ * line-box vertical bounds, so their first paragraph's offset is
+ * nonnegative by construction.
  */
 spaceBeforePx: number, 
 /**

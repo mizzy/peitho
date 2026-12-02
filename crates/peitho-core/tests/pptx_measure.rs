@@ -249,6 +249,31 @@ fn pptx_paragraph_origins_are_on_the_wire() {
 }
 
 #[test]
+fn pptx_paragraph_offsets_reject_even_subpixel_negatives() {
+    let deck = render(BASELINE);
+    for (margin, space, reason) in [
+        (-0.0125, 0.0, "paragraph margin left"),
+        (0.0, -0.003125, "paragraph space before"),
+        (-1.0, 0.0, "paragraph margin left"),
+        (0.0, -1.0, "paragraph space before"),
+    ] {
+        let mut bad = baseline();
+        let MeasuredContent::Text { paragraphs } = &mut bad.pages[0].slots[1].fragments[0].content
+        else {
+            unreachable!("fixture contains text");
+        };
+        paragraphs[0].margin_left_px = margin;
+        paragraphs[0].space_before_px = space;
+        reject(
+            &deck,
+            &bad,
+            at_fragment("intro", 0, "body", "body:0", Some(3)),
+            reason,
+        );
+    }
+}
+
+#[test]
 fn pptx_list_hanging_offsets_are_required_on_the_wire() {
     let deck = render("# List\n\n- Item\n");
     for hanging in [0.0, 24.5] {

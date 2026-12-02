@@ -101,6 +101,9 @@ pub struct MeasuredFragment {
     /// Finite geometry with nonnegative width and height. Both must be strictly
     /// positive if any expected IR paragraph/cell is text-bearing or the IR
     /// requires Table, Picture or Raster content.
+    /// Element roots use the union of their border boxes. Range fragments keep
+    /// glyph bounds horizontally and span the first line-box top through the
+    /// last line-box bottom vertically, including half-leading.
     pub rect: Rect,
     pub r#box: BoxStyle,
     pub content: MeasuredContent,
@@ -251,16 +254,24 @@ pub struct MeasuredParagraph {
     /// Finite and nonnegative, in CSS pixels. Distance from the fragment rect's
     /// left edge (for a cell, rect.x + padding.l) to the paragraph's text start
     /// edge: the line box's content left edge for LTR, excluding any list marker.
+    /// A cell's origin is its rect inset only by reported padding, so its border
+    /// appears in marginLeftPx/spaceBeforePx. Derived positions carry sub-pixel
+    /// snapping error: the measurer reports negative offsets above -1px as 0.
+    /// All other values are preserved; negative wire values fail validation.
     /// Lists carry their text indentation here; the list marker carries its
     /// separate hanging offset.
     /// CSS text-indent is not represented.
     pub margin_left_px: f64,
     /// Finite and nonnegative, in CSS pixels. For the first paragraph, distance
     /// from the fragment rect's top (for a cell, rect.y + padding.t) to its first
-    /// line-box top, clamped at zero only after subtracting that origin, even
-    /// when the line box starts above it. For later paragraphs, distance from
+    /// line-box top. Cells use the rect inset only by reported padding, so a
+    /// border remains in this offset. For later paragraphs, distance from
     /// the previous last line-box top plus its line pitch to this first line-box
-    /// top, without clamping.
+    /// top. Derived positions carry sub-pixel snapping error: the measurer
+    /// reports negative offsets/gaps above -1px as 0. All other values are
+    /// preserved; negative wire values fail validation. Range fragments use
+    /// line-box vertical bounds, so their first paragraph's offset is
+    /// nonnegative by construction.
     pub space_before_px: f64,
     /// Finite and strictly positive for every paragraph. Consecutive-line-box
     /// distance in CSS pixels; single-line paragraphs and paragraphs with zero
@@ -281,8 +292,8 @@ pub struct MeasuredParagraph {
 )]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-/// Physical alignment only. The TS measurer resolves CSS start/end through
-/// computed direction before reporting left/right; direction is not on the wire.
+/// Physical alignment only. The TS measurer resolves CSS start/end to left/right
+/// and rejects right-to-left paragraphs; direction is not on the wire.
 pub enum TextAlign {
     Left,
     Center,
@@ -375,10 +386,11 @@ pub struct ListMarker {
     /// Finite and nonnegative, in CSS pixels. Used inline-start padding of the
     /// item's own ul/ol container; continuations repeat their owning item's
     /// value, and footnote entries use their list container.
-    /// The builder places the marker hangingPx to the left of the paragraph's
-    /// text start (`marL` = text start, `indent` = -hangingPx). Because a list
-    /// fragment's rect starts at its top-level items' text edge, the builder
-    /// extends the shape to the left by the level-0 hangingPx.
+    /// This is not a measured marker position: margin-based list indents and
+    /// list-style-position: inside are approximated. Relative to the fragment
+    /// rect's left edge, the marker sits at marginLeftPx - hangingPx. The builder
+    /// extends a shape left of its rect by max(0, max over its list paragraphs
+    /// of hangingPx - marginLeftPx).
     pub hanging_px: f64,
 }
 

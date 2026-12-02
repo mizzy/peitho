@@ -66,10 +66,14 @@ const REVEAL_HIDDEN = "[data-reveal-hidden]";
 const PARAGRAPH = "p,h1,h2,h3,h4,h5,h6,pre,figcaption,td,th";
 const BLOCK = `${PARAGRAPH},ul,ol,li,blockquote,table,thead,tbody,tfoot,tr,div,figure`;
 const SIDES = ["Left", "Top", "Right", "Bottom"] as const;
+// Measured in Chrome 158: Range.getClientRects() returns pixel-snapped glyph
+// boxes, so derived positions can be just under 1px too low.
+const GLYPH_RECT_SNAPPING_ERROR_PX = 1;
 type PageRecord = Pick<MeasuredPage, "key" | "step">;
 type FragmentSource = { id: string; roots: Element[]; ranges: Range[] };
-type ParagraphSource = { element: Element; nodes: Node[]; range?: Range; code: boolean };
+type ParagraphSource = { element: Element; nodes: Node[]; range?: Range; code: boolean; synthetic?: boolean };
 type ParagraphFlow = { lastLineTop: number; linePitchPx: number };
+type RangeGeometry = { rects: DOMRect[]; firstLineTop: number; lastLineBottom: number };
 
 export type MeasurePptxOptions = { timeoutMs?: number };
 
@@ -162,6 +166,10 @@ function px(raw: string, property: string): number {
   const value = Number.parseFloat(raw);
   if (!Number.isFinite(value)) throw new Error(`Non-finite ${property}: ${raw}`);
   return value;
+}
+
+function finalizeTextOffset(value: number): number {
+  return value < 0 && value > -GLYPH_RECT_SNAPPING_ERROR_PX ? 0 : value;
 }
 
 function union(rects: readonly Rect[]): Rect {
@@ -361,7 +369,7 @@ class Measurement {
   }
 
   private fragment(source: FragmentSource): MeasuredFragment {
-    const walker = new TextMeasurement(this);
+    const walker = new TextMeasurement(this, source.id);
     const first = source.roots[0] ?? source.ranges[0]?.startContainer as Element;
     const element = first.nodeType === Node.ELEMENT_NODE ? first as Element : first.parentElement!;
     const raster = source.roots.some((root) => root.hasAttribute("data-peitho-pptx-raster"));
@@ -383,8 +391,12 @@ class Measurement {
     }
     const rects = source.roots.map((root) => this.rect(root));
     for (const range of source.ranges) {
-      const boxes = walker.rangeRects.get(range) ?? Array.from(range.getClientRects());
-      rects.push(...boxes.map((rect) => this.relative(rect)));
+      const geometry = walker.rangeGeometry.get(range);
+      const boxes = geometry?.rects ?? Array.from(range.getClientRects());
+      const bounds = union(boxes.map((rect) => this.relative(rect)));
+      rects.push(geometry && boxes.some((rect) => rect.height > 0)
+        ? { ...bounds, y: geometry.firstLineTop, h: geometry.lastLineBottom - geometry.firstLineTop }
+        : bounds);
     }
     const rect = union(rects);
     if (content.kind === "text") walker.place(rect);
@@ -624,34 +636,40 @@ class Measurement {
     }
   }
 
-  paragraph(source: ParagraphSource, runs: MeasuredRun[], rects: DOMRect[]): {
+  paragraph(source: ParagraphSource, runs: MeasuredRun[], rects: DOMRect[], directRects: ReadonlySet<DOMRect>): {
     paragraph: MeasuredParagraph; firstLineTop: number; lastLineTop: number;
   } {
     const style = this.style(source.element);
-    const align = style.textAlign === "start" ? (style.direction === "rtl" ? "right" : "left")
-      : style.textAlign === "end" ? (style.direction === "rtl" ? "left" : "right") : style.textAlign;
+    const align = style.textAlign === "start" ? "left" : style.textAlign === "end" ? "right" : style.textAlign;
     if (!["left", "right", "center", "justify"].includes(align)) {
       throw new Error(`Unsupported computed PPTX text-align: ${JSON.stringify(style.textAlign)}`);
     }
-    const lines: DOMRect[] = [];
+    const lines: Array<{ first: DOMRect; anchor: DOMRect; direct: boolean }> = [];
     for (const rect of rects.filter((rect) => rect.height > 0).sort((a, b) => a.top - b.top)) {
       const previous = lines.at(-1);
       const midpoint = rect.top + rect.height / 2;
       // Anchor each group to its first rect: overlapping font content areas can
       // be taller than the pitch, so expanding the group would chain-merge lines.
-      if (!previous || midpoint < previous.top || midpoint >= previous.bottom) lines.push(rect);
+      if (!previous || midpoint < previous.first.top || midpoint >= previous.first.bottom) {
+        lines.push({ first: rect, anchor: rect, direct: directRects.has(rect) });
+      } else if (!previous.direct && directRects.has(rect)) {
+        // Prefer the paragraph's own font metrics over differently styled spans.
+        previous.anchor = rect;
+        previous.direct = true;
+      }
     }
-    const linePitchPx = lines.length > 1 ? lines[1].top - lines[0].top : this.lineHeight(source.element);
+    const anchors = lines.map((line) => line.anchor);
+    const linePitchPx = anchors.length > 1 ? anchors[1].top - anchors[0].top : this.lineHeight(source.element);
     const content = this.contentBox(source.element);
     const lineBoxTop = (rect: DOMRect): number => rect.top - this.origin.top - (linePitchPx - rect.height) / 2;
     // Empty paragraphs have no glyph rect; their content-box top is already a
     // line-box top, so it needs no half-leading correction.
-    const firstLineTop = lines.length ? lineBoxTop(lines[0]) : content.y;
+    const firstLineTop = anchors.length ? lineBoxTop(anchors[0]) : content.y;
     const left = source.range && rects.length
       ? Math.min(...rects.map((rect) => rect.left)) - this.origin.left : content.x;
     return {
       firstLineTop,
-      lastLineTop: lines.length ? lineBoxTop(lines.at(-1)!) : firstLineTop,
+      lastLineTop: anchors.length ? lineBoxTop(anchors.at(-1)!) : firstLineTop,
       // Origins remain slide-relative until the fragment's full union is known.
       paragraph: { align: align as MeasuredParagraph["align"], level: 0, list: null,
         marginLeftPx: left, spaceBeforePx: 0, linePitchPx, runs }
@@ -720,13 +738,13 @@ function quotedContent(content: string): string | null {
 /** Structural traversal assigns paragraphs; each text node is read exactly once. */
 class TextMeasurement {
   unpainted = false;
-  readonly rangeRects = new Map<Range, DOMRect[]>();
+  readonly rangeGeometry = new Map<Range, RangeGeometry>();
   private readonly paragraphs: MeasuredParagraph[] = [];
   private readonly itemCounts = new Map<Element, number>();
   private readonly startedLists = new Set<Element>();
   private flow?: ParagraphFlow;
   private root!: Element;
-  constructor(private readonly measurement: Measurement) {}
+  constructor(private readonly measurement: Measurement, private readonly fragmentId: string) {}
 
   read(source: FragmentSource): MeasuredParagraph[] {
     for (const root of source.roots) {
@@ -758,12 +776,11 @@ class TextMeasurement {
 
   /** Apply the final fragment union, or the cell's separately reported padding. */
   place(origin: Pick<Rect, "x" | "y">, paragraphs = this.paragraphs): void {
-    for (const paragraph of paragraphs) {
-      paragraph.marginLeftPx = Math.max(0, paragraph.marginLeftPx - origin.x);
+    for (const [index, paragraph] of paragraphs.entries()) {
+      paragraph.marginLeftPx = finalizeTextOffset(paragraph.marginLeftPx - origin.x);
+      paragraph.spaceBeforePx = finalizeTextOffset(index === 0
+        ? paragraph.spaceBeforePx - origin.y : paragraph.spaceBeforePx);
     }
-    // Inline fragments can begin inside a glyph's content area. Clamp only the
-    // first paragraph's top offset after subtracting the complete origin.
-    if (paragraphs.length) paragraphs[0].spaceBeforePx = Math.max(0, paragraphs[0].spaceBeforePx - origin.y);
   }
 
   private block(element: Element): void {
@@ -786,7 +803,7 @@ class TextMeasurement {
       if (node.nodeType === Node.ELEMENT_NODE && (node as Element).matches(BLOCK)) {
         flush();
         if ((node as Element).matches("ol,ul") && element.matches("li") && !this.itemCounts.has(element)) {
-          this.add({ element, nodes: [], code: false });
+          this.add({ element, nodes: [], code: false, synthetic: true });
         }
         this.block(node as Element);
       } else inline.push(node);
@@ -796,9 +813,12 @@ class TextMeasurement {
     else if (!element.matches(BLOCK) && element.childNodes.length === 0) this.add({ element, nodes: [], code: false });
   }
 
-  private readRuns(source: ParagraphSource): { runs: MeasuredRun[]; rects: DOMRect[]; revealSkipped: boolean } {
+  private readRuns(source: ParagraphSource): {
+    runs: MeasuredRun[]; rects: DOMRect[]; directRects: ReadonlySet<DOMRect>; revealSkipped: boolean;
+  } {
     const runs: MeasuredRun[] = [];
     const rects: DOMRect[] = [];
+    const directRects = new Set<DOMRect>();
     let breaks = 0;
     let terminalBreak: "text" | "br" | null = null;
     let revealSkipped = false;
@@ -841,7 +861,11 @@ class TextMeasurement {
       const range = node.ownerDocument!.createRange();
       range.selectNodeContents(node);
       const style = this.measurement.runStyle(element);
-      if (style.baselineShift === "none") rects.push(...Array.from(range.getClientRects()));
+      if (style.baselineShift === "none") {
+        const boxes = Array.from(range.getClientRects());
+        rects.push(...boxes);
+        if (element === source.element) for (const rect of boxes) directRects.add(rect);
+      }
       const href = element.closest("a[href]")?.getAttribute("href") ?? null;
       const text = node.nodeValue ?? "";
       const whiteSpaceCollapse = this.measurement.style(element).whiteSpaceCollapse;
@@ -873,17 +897,23 @@ class TextMeasurement {
         previous.text += run.text;
       } else merged.push(run);
     }
-    return { runs: merged, rects, revealSkipped };
+    return { runs: merged, rects, directRects, revealSkipped };
   }
 
   private add(source: ParagraphSource, listOwnership = true): void {
-    const { runs, rects, revealSkipped } = this.readRuns(source);
-    const geometry = source.range && !revealSkipped ? Array.from(source.range.getClientRects()) : rects;
-    if (source.range) this.rangeRects.set(source.range, geometry);
-    const { paragraph, firstLineTop, lastLineTop } = this.measurement.paragraph(source, runs, rects);
+    if (this.measurement.style(source.element).direction === "rtl") {
+      throw new Error(`right-to-left text is not supported by pptx export yet: ${this.fragmentId}`);
+    }
+    const { runs, rects, directRects, revealSkipped } = this.readRuns(source);
+    const { paragraph, firstLineTop, lastLineTop } = this.measurement.paragraph(source, runs, rects, directRects);
+    if (source.range) this.rangeGeometry.set(source.range, {
+      rects: revealSkipped ? rects : Array.from(source.range.getClientRects()),
+      firstLineTop, lastLineBottom: lastLineTop + paragraph.linePitchPx
+    });
     paragraph.spaceBeforePx = this.flow
       ? firstLineTop - this.flow.lastLineTop - this.flow.linePitchPx : firstLineTop;
-    this.flow = { lastLineTop, linePitchPx: paragraph.linePitchPx };
+    // A synthetic parent item before a nested list occupies no extra line.
+    this.flow = { lastLineTop, linePitchPx: source.synthetic ? 0 : paragraph.linePitchPx };
     if (listOwnership) this.assignList(paragraph, source.element);
     this.paragraphs.push(paragraph);
   }

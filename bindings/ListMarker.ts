@@ -25,9 +25,10 @@ continuation: boolean,
  * Finite and nonnegative, in CSS pixels. Used inline-start padding of the
  * item's own ul/ol container; continuations repeat their owning item's
  * value, and footnote entries use their list container.
- * The builder places the marker hangingPx to the left of the paragraph's
- * text start (`marL` = text start, `indent` = -hangingPx). Because a list
- * fragment's rect starts at its top-level items' text edge, the builder
- * extends the shape to the left by the level-0 hangingPx.
+ * This is not a measured marker position: margin-based list indents and
+ * list-style-position: inside are approximated. Relative to the fragment
+ * rect's left edge, the marker sits at marginLeftPx - hangingPx. The builder
+ * extends a shape left of its rect by max(0, max over its list paragraphs
+ * of hangingPx - marginLeftPx).
  */
 hangingPx: number, };

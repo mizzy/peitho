@@ -188,13 +188,18 @@ Contract decisions fixed here because `bindings/` freezes them (design review
   slot therefore shows up as a per-slide `y` difference, never as a silent
   shift.
 - **Text origin is on the wire, insets stay zero.** `marginLeftPx` is the distance from the fragment rect's left
-  edge (a table cell: its content-box left) to the paragraph's text start, so blockquote and list padding are
-  paragraph left margins (`marL`); `ListMarker.hangingPx` is the list container's inline-start padding, so the
-  marker hangs that far left of the text (`indent` = −hangingPx) and a list shape extends left of its fragment
-  rect by the level-0 value. The first paragraph's `spaceBeforePx` is the distance from the fragment rect's top (a cell: its
-  content-box top) to its first line box; later paragraphs report the gap after the previous paragraph's last
-  line box. Positions are line-box tops (glyph top minus half-leading), never glyph rect gaps. CSS
-  `text-indent` is not represented.
+  edge (a table cell: the cell rect inset by its padding, so a border shows up here) to the paragraph's text
+  start; blockquote and list padding are therefore paragraph left margins (`marL`). `ListMarker.hangingPx` is
+  the list container's inline-start padding (not a measured marker position): the marker sits at
+  `marginLeftPx − hangingPx` from the rect's left (`indent` = −hangingPx), and a shape extends left of its rect
+  by the largest positive `hangingPx − marginLeftPx` among its paragraphs (a list whose roots are its own
+  items; footnotes and lists inside a blockquote already carry the padding in `marginLeftPx`). The first
+  paragraph's `spaceBeforePx` is the distance from the fragment rect's top (a cell: inset by its padding) to
+  its first line box; later paragraphs report the gap after the previous paragraph's last line box. Positions
+  are line-box tops (glyph top minus half-leading); an inline-slot fragment's rect spans its line boxes
+  vertically. Chrome returns pixel-snapped glyph rects (measured, Chrome 158), so derived positions carry sub-pixel error: a
+  gap or offset strictly between −1 px and 0 is reported as 0, and −1 px or less is a real overlap that Rust rejects. CSS `text-indent` is
+  not represented, and right-to-left paragraphs are a named export error in v1.
 - **Line spacing uses an absolute distance.** `linePitchPx` is the measured
   distance between consecutive line boxes; Task 12's checked conversion rounds
   it half away from zero to hundredths of a point in `a:lnSpc/a:spcPts`.

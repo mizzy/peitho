@@ -9,6 +9,9 @@ export type MeasuredFragment = { id: string,
  * Finite geometry with nonnegative width and height. Both must be strictly
  * positive if any expected IR paragraph/cell is text-bearing or the IR
  * requires Table, Picture or Raster content.
+ * Element roots use the union of their border boxes. Range fragments keep
+ * glyph bounds horizontally and span the first line-box top through the
+ * last line-box bottom vertically, including half-leading.
  */
 rect: Rect, box: BoxStyle, content: MeasuredContent, 
 /**

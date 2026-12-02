@@ -76,6 +76,7 @@ var PeithoPptxMeasure = (() => {
   var PARAGRAPH = "p,h1,h2,h3,h4,h5,h6,pre,figcaption,td,th";
   var BLOCK = `${PARAGRAPH},ul,ol,li,blockquote,table,thead,tbody,tfoot,tr,div,figure`;
   var SIDES = ["Left", "Top", "Right", "Bottom"];
+  var GLYPH_RECT_SNAPPING_ERROR_PX = 1;
   function message(error) {
     return error instanceof Error ? error.message : String(error);
   }
@@ -150,6 +151,9 @@ var PeithoPptxMeasure = (() => {
     const value = Number.parseFloat(raw);
     if (!Number.isFinite(value)) throw new Error(`Non-finite ${property}: ${raw}`);
     return value;
+  }
+  function finalizeTextOffset(value) {
+    return value < 0 && value > -GLYPH_RECT_SNAPPING_ERROR_PX ? 0 : value;
   }
   function union(rects) {
     if (!rects.length) return { x: 0, y: 0, w: 0, h: 0 };
@@ -336,7 +340,7 @@ var PeithoPptxMeasure = (() => {
       };
     }
     fragment(source) {
-      const walker = new TextMeasurement(this);
+      const walker = new TextMeasurement(this, source.id);
       const first = source.roots[0] ?? source.ranges[0]?.startContainer;
       const element = first.nodeType === Node.ELEMENT_NODE ? first : first.parentElement;
       const raster = source.roots.some((root) => root.hasAttribute("data-peitho-pptx-raster"));
@@ -357,8 +361,10 @@ var PeithoPptxMeasure = (() => {
       }
       const rects = source.roots.map((root) => this.rect(root));
       for (const range of source.ranges) {
-        const boxes = walker.rangeRects.get(range) ?? Array.from(range.getClientRects());
-        rects.push(...boxes.map((rect2) => this.relative(rect2)));
+        const geometry = walker.rangeGeometry.get(range);
+        const boxes = geometry?.rects ?? Array.from(range.getClientRects());
+        const bounds = union(boxes.map((rect2) => this.relative(rect2)));
+        rects.push(geometry && boxes.some((rect2) => rect2.height > 0) ? { ...bounds, y: geometry.firstLineTop, h: geometry.lastLineBottom - geometry.firstLineTop } : bounds);
       }
       const rect = union(rects);
       if (content.kind === "text") walker.place(rect);
@@ -611,9 +617,9 @@ var PeithoPptxMeasure = (() => {
         probe.remove();
       }
     }
-    paragraph(source, runs, rects) {
+    paragraph(source, runs, rects, directRects) {
       const style = this.style(source.element);
-      const align = style.textAlign === "start" ? style.direction === "rtl" ? "right" : "left" : style.textAlign === "end" ? style.direction === "rtl" ? "left" : "right" : style.textAlign;
+      const align = style.textAlign === "start" ? "left" : style.textAlign === "end" ? "right" : style.textAlign;
       if (!["left", "right", "center", "justify"].includes(align)) {
         throw new Error(`Unsupported computed PPTX text-align: ${JSON.stringify(style.textAlign)}`);
       }
@@ -621,16 +627,22 @@ var PeithoPptxMeasure = (() => {
       for (const rect of rects.filter((rect2) => rect2.height > 0).sort((a, b) => a.top - b.top)) {
         const previous = lines.at(-1);
         const midpoint = rect.top + rect.height / 2;
-        if (!previous || midpoint < previous.top || midpoint >= previous.bottom) lines.push(rect);
+        if (!previous || midpoint < previous.first.top || midpoint >= previous.first.bottom) {
+          lines.push({ first: rect, anchor: rect, direct: directRects.has(rect) });
+        } else if (!previous.direct && directRects.has(rect)) {
+          previous.anchor = rect;
+          previous.direct = true;
+        }
       }
-      const linePitchPx = lines.length > 1 ? lines[1].top - lines[0].top : this.lineHeight(source.element);
+      const anchors = lines.map((line) => line.anchor);
+      const linePitchPx = anchors.length > 1 ? anchors[1].top - anchors[0].top : this.lineHeight(source.element);
       const content = this.contentBox(source.element);
       const lineBoxTop = (rect) => rect.top - this.origin.top - (linePitchPx - rect.height) / 2;
-      const firstLineTop = lines.length ? lineBoxTop(lines[0]) : content.y;
+      const firstLineTop = anchors.length ? lineBoxTop(anchors[0]) : content.y;
       const left = source.range && rects.length ? Math.min(...rects.map((rect) => rect.left)) - this.origin.left : content.x;
       return {
         firstLineTop,
-        lastLineTop: lines.length ? lineBoxTop(lines.at(-1)) : firstLineTop,
+        lastLineTop: anchors.length ? lineBoxTop(anchors.at(-1)) : firstLineTop,
         // Origins remain slide-relative until the fragment's full union is known.
         paragraph: {
           align,
@@ -694,12 +706,14 @@ var PeithoPptxMeasure = (() => {
     return result;
   }
   var TextMeasurement = class {
-    constructor(measurement) {
+    constructor(measurement, fragmentId) {
       this.measurement = measurement;
+      this.fragmentId = fragmentId;
     }
     measurement;
+    fragmentId;
     unpainted = false;
-    rangeRects = /* @__PURE__ */ new Map();
+    rangeGeometry = /* @__PURE__ */ new Map();
     paragraphs = [];
     itemCounts = /* @__PURE__ */ new Map();
     startedLists = /* @__PURE__ */ new Set();
@@ -735,10 +749,10 @@ var PeithoPptxMeasure = (() => {
     }
     /** Apply the final fragment union, or the cell's separately reported padding. */
     place(origin, paragraphs = this.paragraphs) {
-      for (const paragraph of paragraphs) {
-        paragraph.marginLeftPx = Math.max(0, paragraph.marginLeftPx - origin.x);
+      for (const [index, paragraph] of paragraphs.entries()) {
+        paragraph.marginLeftPx = finalizeTextOffset(paragraph.marginLeftPx - origin.x);
+        paragraph.spaceBeforePx = finalizeTextOffset(index === 0 ? paragraph.spaceBeforePx - origin.y : paragraph.spaceBeforePx);
       }
-      if (paragraphs.length) paragraphs[0].spaceBeforePx = Math.max(0, paragraphs[0].spaceBeforePx - origin.y);
     }
     block(element) {
       if (element.closest(REVEAL_HIDDEN)) return;
@@ -759,7 +773,7 @@ var PeithoPptxMeasure = (() => {
         if (node.nodeType === Node.ELEMENT_NODE && node.matches(BLOCK)) {
           flush();
           if (node.matches("ol,ul") && element.matches("li") && !this.itemCounts.has(element)) {
-            this.add({ element, nodes: [], code: false });
+            this.add({ element, nodes: [], code: false, synthetic: true });
           }
           this.block(node);
         } else inline.push(node);
@@ -771,6 +785,7 @@ var PeithoPptxMeasure = (() => {
     readRuns(source) {
       const runs = [];
       const rects = [];
+      const directRects = /* @__PURE__ */ new Set();
       let breaks = 0;
       let terminalBreak = null;
       let revealSkipped = false;
@@ -822,7 +837,11 @@ var PeithoPptxMeasure = (() => {
         const range = node.ownerDocument.createRange();
         range.selectNodeContents(node);
         const style = this.measurement.runStyle(element);
-        if (style.baselineShift === "none") rects.push(...Array.from(range.getClientRects()));
+        if (style.baselineShift === "none") {
+          const boxes = Array.from(range.getClientRects());
+          rects.push(...boxes);
+          if (element === source.element) for (const rect of boxes) directRects.add(rect);
+        }
         const href = element.closest("a[href]")?.getAttribute("href") ?? null;
         const text = node.nodeValue ?? "";
         const whiteSpaceCollapse = this.measurement.style(element).whiteSpaceCollapse;
@@ -855,15 +874,21 @@ var PeithoPptxMeasure = (() => {
           previous.text += run.text;
         } else merged.push(run);
       }
-      return { runs: merged, rects, revealSkipped };
+      return { runs: merged, rects, directRects, revealSkipped };
     }
     add(source, listOwnership = true) {
-      const { runs, rects, revealSkipped } = this.readRuns(source);
-      const geometry = source.range && !revealSkipped ? Array.from(source.range.getClientRects()) : rects;
-      if (source.range) this.rangeRects.set(source.range, geometry);
-      const { paragraph, firstLineTop, lastLineTop } = this.measurement.paragraph(source, runs, rects);
+      if (this.measurement.style(source.element).direction === "rtl") {
+        throw new Error(`right-to-left text is not supported by pptx export yet: ${this.fragmentId}`);
+      }
+      const { runs, rects, directRects, revealSkipped } = this.readRuns(source);
+      const { paragraph, firstLineTop, lastLineTop } = this.measurement.paragraph(source, runs, rects, directRects);
+      if (source.range) this.rangeGeometry.set(source.range, {
+        rects: revealSkipped ? rects : Array.from(source.range.getClientRects()),
+        firstLineTop,
+        lastLineBottom: lastLineTop + paragraph.linePitchPx
+      });
       paragraph.spaceBeforePx = this.flow ? firstLineTop - this.flow.lastLineTop - this.flow.linePitchPx : firstLineTop;
-      this.flow = { lastLineTop, linePitchPx: paragraph.linePitchPx };
+      this.flow = { lastLineTop, linePitchPx: source.synthetic ? 0 : paragraph.linePitchPx };
       if (listOwnership) this.assignList(paragraph, source.element);
       this.paragraphs.push(paragraph);
     }
