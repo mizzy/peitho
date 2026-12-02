@@ -46,8 +46,11 @@ marginLeftPx: number,
  * that line when in-flow content precedes the probes on it, otherwise that
  * line's top (B == T). Either the first glyph shares the probes' line
  * (start = T) or it is on the next line, whose top is B (start = B).
- * Prefer the first ordinary glyph; fall back to displaced/atomic glyphs
- * only if necessary. For its midpoint m,
+ * Prefer the first ordinary glyph, otherwise the DOM-first glyph. For a
+ * Range with B - T > 0.5 whose DOM-first glyph is excluded, require an
+ * ordinary glyph and agreement between their midpoint comparisons with B.
+ * Missing ordinary glyphs or disagreement are named shifted-inline
+ * ambiguity errors. When B - T <= 0.5, start remains T. For midpoint m,
  * start = (m < B || B - T <= 0.5) ? T : B.
  * Glyphs choose line membership, never positions.
  * A block END probe reads the last line's bottom. Probes add no wrap

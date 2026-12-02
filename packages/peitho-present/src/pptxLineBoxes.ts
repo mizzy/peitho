@@ -117,7 +117,11 @@ export function measureLineBoxes(pending: LineBoxInput[], guards: Element[], con
       .some((value, side) => value !== rootRects[index][side]))
       || segments.some((edge, index) => edge && changed(contentRects(edge.range), rangeRects[index]!))
       || context.slide.scrollHeight !== scrollHeight) {
-      throw new Error("measurement probe changed layout");
+      throw new Error(pending.some(({ source }) => source.range)
+        ? "measurement probe changed layout at an inline-slot fragment edge "
+          + "(a line that only just fits re-wrapped when the shaping run was split); "
+          + "give the slot a little more room or keep one fragment per inline slot"
+        : "measurement probe changed layout");
     }
     return pending.map(({ source, rects, excludedRects, glyphs }, index) => {
       const pair = pairs[index];
@@ -126,16 +130,24 @@ export function measureLineBoxes(pending: LineBoxInput[], guards: Element[], con
         throw new Error("measurement probe is not rendered");
       }
       const count = lineCount(rects, excludedRects);
-      const first = rects.find((rect) => rect.height > 0) ?? glyphs.find((rect) => rect.height > 0);
-      if (!count || !first) throw new Error("measurement probe found no glyph lines");
+      const ordinary = rects.find((rect) => rect.height > 0);
+      const domFirst = glyphs.find((rect) => rect.height > 0);
+      if (!count || !domFirst) throw new Error("measurement probe found no glyph lines");
+      const first = ordinary ?? domFirst;
       const T = pair.top.getBoundingClientRect().top;
       const B = pair.startBottom.getBoundingClientRect().top;
       // The inline START probe reads T; the block START probe reads B.
       // T is the top of the START probes' line. B is the bottom of that line when
       // in-flow content precedes the probes on it, otherwise that line's top (B == T).
       // Either the first glyph shares the probes' line (start = T) or it is on the next
-      // line, whose top is B (start = B). Prefer an ordinary glyph for membership.
+      // line, whose top is B (start = B). A Range's shifted DOM-first glyph needs an
+      // ordinary glyph to confirm membership when preceding content exists.
       const midpoint = first.top + first.height / 2;
+      const domOnProbeLine = domFirst.top + domFirst.height / 2 < B;
+      if (source.range && B - T > 0.5 && excludedRects.includes(domFirst)
+        && (!ordinary || domOnProbeLine !== (midpoint < B))) {
+        throw new Error("an inline-slot fragment begins with a shifted inline whose line cannot be determined");
+      }
       const midLine = (B - T > 0.5) && (midpoint < B);
       if (source.range && count > 1 && midLine) {
         throw new Error("an inline-slot fragment that starts mid-line and wraps is not supported by pptx export");

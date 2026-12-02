@@ -368,7 +368,7 @@ it.each([false, true])("Range START selects the content's line after a break opp
   expect(fragments[1].content).toMatchObject({ paragraphs: [{ spaceBeforePx: 0, linePitchPx: 48 }] });
 });
 
-it("START membership prefers ordinary glyphs to a displaced leading glyph", async () => {
+it("START rejects a displaced leading glyph that disagrees with the ordinary glyph's line", async () => {
   const browser = layout();
   const slide = fixture(`<h1><span data-peitho-slot="title" data-peitho-accepts="inline">prefix `
     + `<!--peitho-frag title:0--><sup>1</sup>text<!--peitho-frag--></span></h1>`);
@@ -379,9 +379,69 @@ it("START membership prefers ordinary glyphs to a displaced leading glyph", asyn
   browser.lines.set(sup.firstChild!, [rect(110, 90, 12, 8)]);
   browser.lines.set(slot.childNodes[3], [rect(110, 88, 100, 64)]);
   browser.probeBoxes.set(slot, { top: 48, startBottom: 96, bottom: 144 });
-  const fragment = (await measured()).pages[0].slots[0].fragments[0];
-  expect(fragment.rect).toMatchObject({ y: 96, h: 48 });
-  expect(fragment.content).toMatchObject({ paragraphs: [{ linePitchPx: 48 }] });
+  const before = slot.innerHTML;
+  await expect(measurePptx(document)).rejects.toThrow(
+    "PPTX page intro step 3 slot title fragment title:0: "
+    + "an inline-slot fragment begins with a shifted inline whose line cannot be determined"
+  );
+  expect(slot.innerHTML).toBe(before);
+});
+
+it.each([
+  { name: "excluded first on the probe line, ordinary on the next", tag: "code", property: "display",
+    value: "inline-block", excluded: rect(110, 52, 80, 45), ordinary: rect(110, 100, 100, 45),
+    B: 96, end: 144, expectedTop: null },
+  { name: "both on the probe line", tag: "sup", property: "verticalAlign", value: "super",
+    excluded: rect(110, 54, 12, 12), ordinary: rect(130, 52, 100, 45), B: 96, end: 96, expectedTop: 48 },
+  { name: "both on the next line", tag: "span", property: "position", value: "relative",
+    excluded: rect(110, 108, 12, 12), ordinary: rect(130, 100, 100, 45), B: 96, end: 144, expectedTop: 96 },
+  { name: "excluded only with B greater than T", tag: "code", property: "display", value: "inline-block",
+    excluded: rect(110, 100, 80, 45), ordinary: null, B: 96, end: 144, expectedTop: null },
+  { name: "excluded only with B equal to T", tag: "sup", property: "verticalAlign", value: "super",
+    excluded: rect(110, 52, 12, 12), ordinary: null, B: 48, end: 96, expectedTop: 48 }
+])("excluded-first Range membership: $name", async (
+  { tag, property, value, excluded, ordinary, B, end, expectedTop }
+) => {
+  const browser = layout();
+  const slide = fixture(`<h1><span data-peitho-slot="title" data-peitho-accepts="inline">prefix `
+    + `<!--peitho-frag title:0--><${tag} data-leading-inline>first</${tag}>`
+    + `${ordinary ? "ordinary" : ""}<!--peitho-frag--></span></h1>`);
+  browser.boxes.set(slide, rect(0, 0, 1280, 720));
+  const slot = slide.querySelector("span")!;
+  const leading = slot.querySelector("[data-leading-inline]")!;
+  const before = slot.innerHTML;
+  browser.styles.set(leading, { [property]: value });
+  browser.lines.set(leading.firstChild!, [excluded]);
+  if (ordinary) browser.lines.set(leading.nextSibling!, [ordinary]);
+  browser.probeBoxes.set(slot, { top: 48, startBottom: B, bottom: end });
+  if (expectedTop === null) {
+    await expect(measurePptx(document)).rejects.toThrow(
+      "PPTX page intro step 3 slot title fragment title:0: "
+      + "an inline-slot fragment begins with a shifted inline whose line cannot be determined"
+    );
+  } else {
+    const fragment = (await measured()).pages[0].slots[0].fragments[0];
+    expect(fragment.rect).toMatchObject({ y: expectedTop, h: end - expectedTop });
+    expect(fragment.content).toMatchObject({ paragraphs: [{ linePitchPx: 48 }] });
+  }
+  expect(slot.innerHTML).toBe(before);
+});
+
+it("Range probe re-wrapping reports the inline-slot remedy and cleans up", async () => {
+  const browser = layout();
+  const slide = fixture(`<h1><span data-peitho-slot="title" data-peitho-accepts="inline">`
+    + `<!--peitho-frag title:0-->AAAA<!--peitho-frag--> </span></h1>`);
+  const slot = slide.querySelector("span")!;
+  const before = slot.innerHTML;
+  browser.rangeRects.mockImplementation(() => slot.querySelector("[data-peitho-measure-probe]")
+    ? [rect(110, 52, 100, 45), rect(110, 100, 100, 45)] : [rect(110, 52, 200, 45)]);
+  await expect(measurePptx(document)).rejects.toThrow(
+    "PPTX page intro step 3 slot title fragment title:0: "
+    + "measurement probe changed layout at an inline-slot fragment edge "
+    + "(a line that only just fits re-wrapped when the shaping run was split); "
+    + "give the slot a little more room or keep one fragment per inline slot"
+  );
+  expect(slot.innerHTML).toBe(before);
 });
 
 it("multi-column rejection excludes the slide root", async () => {

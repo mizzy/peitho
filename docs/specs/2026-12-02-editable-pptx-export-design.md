@@ -211,7 +211,10 @@ Contract decisions fixed here because `bindings/` freezes them (design review
   Either the content's first glyph shares the probes' line (start = `T`) or it sits on the next line, whose
   top is `B` (measured: a second inline-slot fragment that wraps whole leaves its probes at the end of the
   previous line). An inline-slot fragment that really starts mid-line (`B > T`, first glyph on that line) and
-  wraps cannot be represented and is a named error; alignment and indentation never trigger it. The script fails loudly if a probe is not rendered, would sit directly
+  wraps cannot be represented and is a named error; alignment and indentation never trigger it. When such a
+  fragment begins with a shifted inline (a superscript, a positioned span), that glyph's midpoint cannot
+  decide the line, so the first ordinary glyph must agree with it; disagreement, or no ordinary glyph at
+  all, is its own named error rather than a guess. The script fails loudly if a probe is not rendered, would sit directly
   in a flex, grid, or multi-column container, or changes the content's vertical layout (rect count, tops,
   heights, root height), and it removes the probes afterwards. Horizontal shifts are not a failure: a probe
   between two inline-slot fragments splits the shaping run and can move glyphs by about a pixel (measured:
