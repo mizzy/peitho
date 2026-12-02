@@ -576,16 +576,17 @@ fn pptx_measurement_serde_is_closed_and_never_defaults_fields() {
 }
 
 #[test]
-fn pptx_totality_accepts_empty_code_and_blank_code_lines() {
+fn pptx_totality_accepts_zero_height_empty_code_and_blank_code_lines() {
     for body in ["", "\n"] {
         let source = format!("# Empty\n\n```\n{body}```\n");
         let deck = render(&source);
-        let m = measurement(vec![page(
+        let mut m = measurement(vec![page(
             "empty",
             0,
             vec![],
             vec![fragment("code:0", text(""))],
         )]);
+        m.pages[0].slots[2].fragments[0].rect.h = 0.0;
         assert!(
             validate_measurement(&deck, &m).is_ok(),
             "blank code {body:?}"
@@ -1981,12 +1982,7 @@ fn pptx_empty_list_item_preserves_a_zero_run_paragraph() {
     validate_measurement(&deck, &m).expect("the real empty item has one zero-run paragraph");
     let mut zero_height = m.clone();
     zero_height.pages[0].slots[1].fragments[0].rect.h = 0.0;
-    reject(
-        &deck,
-        &zero_height,
-        at_fragment("empty", 0, "body", "body:0", Some(3)),
-        "fragment rect size must be positive",
-    );
+    validate_measurement(&deck, &zero_height).expect("an empty item may have zero height");
 }
 
 #[test]
@@ -2005,13 +2001,85 @@ fn pptx_bare_blockquote_preserves_its_empty_paragraph_plan() {
     assert!(deck.slides()[0]
         .html()
         .contains("<blockquote>\n</blockquote>"));
-    let m = measurement(vec![page(
+    let mut m = measurement(vec![page(
         "empty",
         0,
         vec![fragment("body:0", json!({"kind":"text","paragraphs":[]}))],
         vec![],
     )]);
+    m.pages[0].slots[1].fragments[0].rect.h = 0.0;
     validate_measurement(&deck, &m).expect("the bare blockquote has no inner paragraph");
+}
+
+#[test]
+fn pptx_zero_size_rects_reject_text_bearing_ir_and_non_text_content() {
+    let deck = render(RICH);
+    let m = rich();
+    validate_measurement(&deck, &m).unwrap();
+    for (slot_index, fragment_index, slot, id, line) in [
+        (0, 0, "title", "title:0", 4),
+        (1, 0, "body", "body:0", 6),
+        (1, 1, "body", "body:1", 8),
+        (1, 2, "body", "body:2", 10),
+        (1, 3, "body", "body:3", 14),
+        (2, 0, "code", "code:0", 18),
+        (3, 0, "image", "image:0", 22),
+        (3, 1, "image", "image:1", 24),
+        (3, 2, "image", "image:2", 26),
+    ] {
+        for (w, h) in [(0.0, 100.0), (600.0, 0.0), (0.0, 0.0)] {
+            let mut bad = m.clone();
+            let rect = &mut bad.pages[0].slots[slot_index].fragments[fragment_index].rect;
+            rect.w = w;
+            rect.h = h;
+            reject(
+                &deck,
+                &bad,
+                at_fragment("rich", 0, slot, id, Some(line)),
+                "fragment rect size must be positive",
+            );
+        }
+    }
+
+    let mut empty_table =
+        serde_json::to_value(&rich().pages[0].slots[1].fragments[2].content).unwrap();
+    for row in empty_table["rows"].as_array_mut().unwrap() {
+        for cell in row["cells"].as_array_mut().unwrap() {
+            cell["paragraphs"] = json!([]);
+        }
+    }
+    for (source, key, content) in [
+        (
+            "# List\n\n- Item\n",
+            "list",
+            json!({"kind":"text","paragraphs":[item("Item",0,false,None)]}),
+        ),
+        (
+            "# Table\n\n| | |\n| --- | --- |\n| | |\n",
+            "table",
+            empty_table,
+        ),
+    ] {
+        let deck = render(source);
+        let m = measurement(vec![page(
+            key,
+            0,
+            vec![fragment("body:0", content)],
+            vec![],
+        )]);
+        validate_measurement(&deck, &m).unwrap();
+        for (w, h) in [(0.0, 100.0), (600.0, 0.0), (0.0, 0.0)] {
+            let mut bad = m.clone();
+            bad.pages[0].slots[1].fragments[0].rect.w = w;
+            bad.pages[0].slots[1].fragments[0].rect.h = h;
+            reject(
+                &deck,
+                &bad,
+                at_fragment(key, 0, "body", "body:0", Some(3)),
+                "fragment rect size must be positive",
+            );
+        }
+    }
 }
 
 #[test]
@@ -2105,7 +2173,7 @@ fn pptx_text_presence_follows_visible_ir_and_inline_code() {
         render("---\npublic_reveal: steps\n---\n# List\n\n::: {reveal}\n\n- \n- `Future`\n\n:::\n");
     let mut empty = item("", 0, false, None);
     empty["runs"] = json!([]);
-    let m = measurement(vec![
+    let mut m = measurement(vec![
         page("list", 0, vec![], vec![]),
         page(
             "list",
@@ -2126,8 +2194,17 @@ fn pptx_text_presence_follows_visible_ir_and_inline_code() {
             vec![],
         ),
     ]);
+    m.pages[1].slots[1].fragments[0].rect.h = 0.0;
     validate_measurement(&deck, &m)
         .expect("hidden text must not make the visible empty item text-bearing");
+    let mut zero_height = m.clone();
+    zero_height.pages[2].slots[1].fragments[0].rect.h = 0.0;
+    reject(
+        &deck,
+        &zero_height,
+        at_fragment("list", 2, "body", "body:0", Some(8)),
+        "fragment rect size must be positive",
+    );
     let mut bad = serde_json::to_value(&m).unwrap();
     bad["pages"][2]["slots"][1]["fragments"][0]["content"]["paragraphs"][1]["runs"] = json!([]);
     reject(
@@ -2156,7 +2233,7 @@ fn pptx_whitespace_only_code_and_title_may_have_zero_runs() {
 }
 
 #[test]
-fn empty_heading_builds_as_an_empty_heading_fragment() {
+fn pptx_empty_heading_accepts_zero_extents_but_requires_finite_nonnegative_geometry() {
     let deck = render("# \n");
     let title = &deck.slides()[0]
         .slots()
@@ -2169,6 +2246,42 @@ fn empty_heading_builds_as_an_empty_heading_fragment() {
     ));
     assert_eq!(title.plain_text(), "");
     assert_eq!(title.markdown(), "#");
+
+    let mut blank = paragraph("");
+    blank["runs"] = json!([]);
+    let mut p = page("slide-1", 0, vec![], vec![]);
+    p["slots"][0]["fragments"][0]["content"] = json!({"kind":"text","paragraphs":[blank]});
+    let mut m = measurement(vec![p]);
+    for (w, h) in [(0.0, 100.0), (600.0, 0.0), (0.0, 0.0)] {
+        m.pages[0].slots[0].fragments[0].rect.w = w;
+        m.pages[0].slots[0].fragments[0].rect.h = h;
+        validate_measurement(&deck, &m).expect("an empty inline heading may have zero extents");
+    }
+    for (w, h, reason) in [
+        (-1.0, 0.0, "fragment rect size must be nonnegative"),
+        (0.0, -1.0, "fragment rect size must be nonnegative"),
+        (f64::NAN, 0.0, "fragment rect coordinates must be finite"),
+        (0.0, f64::NAN, "fragment rect coordinates must be finite"),
+        (
+            f64::INFINITY,
+            0.0,
+            "fragment rect coordinates must be finite",
+        ),
+        (
+            0.0,
+            f64::NEG_INFINITY,
+            "fragment rect coordinates must be finite",
+        ),
+    ] {
+        m.pages[0].slots[0].fragments[0].rect.w = w;
+        m.pages[0].slots[0].fragments[0].rect.h = h;
+        reject(
+            &deck,
+            &m,
+            at_fragment("slide-1", 0, "title", "title:0", Some(1)),
+            reason,
+        );
+    }
 }
 
 #[test]

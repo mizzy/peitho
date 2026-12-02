@@ -98,7 +98,9 @@ pub struct MeasuredSlot {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MeasuredFragment {
     pub id: String,
-    /// Finite geometry with strictly positive width and height.
+    /// Finite geometry with nonnegative width and height. Both must be strictly
+    /// positive if any expected IR paragraph/cell is text-bearing or the IR
+    /// requires Table, Picture or Raster content.
     pub rect: Rect,
     pub r#box: BoxStyle,
     pub content: MeasuredContent,
@@ -107,8 +109,9 @@ pub struct MeasuredFragment {
 }
 
 /// Finite CSS-pixel geometry relative to the slide. Offsets may be negative.
-/// Extents are nonnegative; fragment, cell, decoration and page-number rectangles
-/// require strictly positive width and height. Any slot frame may be zero-sized.
+/// Extents are nonnegative. Cell, decoration and page-number rectangles require
+/// strictly positive width and height; fragment rectangles follow their IR
+/// content requirements. Any slot frame may be zero-sized.
 #[cfg_attr(any(test, feature = "ts-bindings"), derive(ts_rs::TS))]
 #[cfg_attr(
     any(test, feature = "ts-bindings"),
@@ -1206,7 +1209,30 @@ fn validate_page<'a>(
             if measured.id != id {
                 return Err(location.error("fragment order differs from retained IR"));
             }
-            validate_rect(measured.rect, true, "fragment rect", &location)?;
+            let requires_positive_rect = match source.kind() {
+                FragmentKind::Heading { .. }
+                | FragmentKind::Paragraph
+                | FragmentKind::Text
+                | FragmentKind::Code
+                | FragmentKind::List
+                | FragmentKind::Blockquote
+                | FragmentKind::Footnotes { .. } => {
+                    let (paragraphs, _) = expected_paragraphs(source, page.step, mode, &location)?;
+                    paragraphs.iter().any(|paragraph| paragraph.text_bearing)
+                }
+                FragmentKind::Table
+                | FragmentKind::Image { .. }
+                | FragmentKind::Math { .. }
+                | FragmentKind::EmbedCard { .. }
+                | FragmentKind::GenericEmbedCard { .. }
+                | FragmentKind::SlotGroup { .. } => true,
+            };
+            validate_rect(
+                measured.rect,
+                requires_positive_rect,
+                "fragment rect",
+                &location,
+            )?;
             validate_color(measured.r#box.fill.as_ref(), &location)?;
             validate_border(measured.r#box.border.as_ref(), &location)?;
             nonnegative(measured.r#box.radius_px, "box radius", &location)?;
@@ -1644,13 +1670,12 @@ impl ParagraphPlan {
     }
 }
 
-fn validate_paragraph_structure(
+fn expected_paragraphs(
     source: &SourceFragment<ResolvedImagePath>,
-    paragraphs: &[MeasuredParagraph],
     step: usize,
     mode: PublicReveal,
     location: &MeasurementLocation,
-) -> Result<(), InvalidMeasurement> {
+) -> Result<(Vec<ExpectedParagraph>, &'static str), InvalidMeasurement> {
     let mut plan = ParagraphPlan::default();
     let label = match source.kind() {
         FragmentKind::List => {
@@ -1726,7 +1751,18 @@ fn validate_paragraph_structure(
             return Err(location.error("non-text IR fragment cannot have text paragraphs"));
         }
     };
-    validate_plan(&plan.expected, paragraphs, label, location)
+    Ok((plan.expected, label))
+}
+
+fn validate_paragraph_structure(
+    source: &SourceFragment<ResolvedImagePath>,
+    paragraphs: &[MeasuredParagraph],
+    step: usize,
+    mode: PublicReveal,
+    location: &MeasurementLocation,
+) -> Result<(), InvalidMeasurement> {
+    let (expected, label) = expected_paragraphs(source, step, mode, location)?;
+    validate_plan(&expected, paragraphs, label, location)
 }
 
 fn validate_plan(

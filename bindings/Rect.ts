@@ -2,7 +2,8 @@
 
 /**
  * Finite CSS-pixel geometry relative to the slide. Offsets may be negative.
- * Extents are nonnegative; fragment, cell, decoration and page-number rectangles
- * require strictly positive width and height. Any slot frame may be zero-sized.
+ * Extents are nonnegative. Cell, decoration and page-number rectangles require
+ * strictly positive width and height; fragment rectangles follow their IR
+ * content requirements. Any slot frame may be zero-sized.
  */
 export type Rect = { x: number, y: number, w: number, h: number, };

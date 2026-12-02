@@ -6,7 +6,9 @@ import type { Rect } from "./Rect";
 
 export type MeasuredFragment = { id: string, 
 /**
- * Finite geometry with strictly positive width and height.
+ * Finite geometry with nonnegative width and height. Both must be strictly
+ * positive if any expected IR paragraph/cell is text-bearing or the IR
+ * requires Table, Picture or Raster content.
  */
 rect: Rect, box: BoxStyle, content: MeasuredContent, 
 /**
