@@ -277,17 +277,17 @@ fn map_slide(slide: &ParsedSlide, layout: &Layout) -> Result<MappedSlide> {
     for fragment in slide.fragments.iter().cloned() {
         if let FragmentKind::SlotGroup { name, children } = fragment.kind() {
             let target = name.as_slot_name().clone();
-            let Some(contract) = layout.slot_by_name(&target).cloned() else {
+            if layout.slot_by_name(&target).is_none() {
                 return Err(unknown_explicit_slot_error(
                     &target,
                     fragment.line(),
                     layout,
                 ));
-            };
+            }
             for child in children.iter().cloned() {
                 slots
                     .entry(target.clone())
-                    .or_insert_with(|| MappedSlot::new(contract.clone()))
+                    .or_insert_with(MappedSlot::new)
                     .push(child);
             }
             continue;
@@ -322,10 +322,10 @@ fn map_slide(slide: &ParsedSlide, layout: &Layout) -> Result<MappedSlide> {
             }
             FragmentKind::SlotGroup { .. } => unreachable!("handled above"),
         };
-        if let Some(contract) = layout.slot_by_name(&target).cloned() {
+        if layout.slot_by_name(&target).is_some() {
             slots
                 .entry(target.clone())
-                .or_insert_with(|| MappedSlot::new(contract))
+                .or_insert_with(MappedSlot::new)
                 .push(fragment);
         } else {
             unassigned.push(UnassignedFragment::new(target, fragment));

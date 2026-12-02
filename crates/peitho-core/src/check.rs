@@ -41,8 +41,8 @@ pub fn check_deck(deck: Deck<Mapped>) -> Result<Deck<Checked>> {
 /// dispatch to probe whether a slide structurally fits a candidate layout,
 /// so there is exactly one source of contract truth.
 pub(crate) fn check_slide(slide: &MappedSlide) -> Result<()> {
-    check_accepts(&slide.slots)?;
-    check_revealed_inline_slots(&slide.slots)?;
+    check_accepts(&slide.slots, &slide.layout)?;
+    check_revealed_inline_slots(&slide.slots, &slide.layout)?;
     check_arity(&slide.slots, &slide.layout)?;
     check_no_unassigned(&slide.unassigned, &slide.layout)
 }
@@ -81,9 +81,11 @@ fn no_slot_accepts<S>(layout: &Layout, fragment: &SourceFragment<S>, help: Strin
     )
 }
 
-fn check_accepts(slots: &BTreeMap<SlotName, MappedSlot>) -> Result<()> {
+fn check_accepts(slots: &BTreeMap<SlotName, MappedSlot>, layout: &Layout) -> Result<()> {
     for (slot, mapped_slot) in slots {
-        let contract = mapped_slot.contract();
+        let Some(contract) = layout.slot_by_name(slot) else {
+            continue;
+        };
         for fragment in mapped_slot.fragments() {
             if !accepts_fragment(contract.accepts, fragment) {
                 return Err(BuildError::new(
@@ -127,11 +129,15 @@ fn accepts_fragment(accepts: Accepts, fragment: &SourceFragment) -> bool {
     )
 }
 
-fn check_revealed_inline_slots(slots: &BTreeMap<SlotName, MappedSlot>) -> Result<()> {
-    for mapped_slot in slots.values() {
-        if !matches!(mapped_slot.contract().accepts, Accepts::Inline)
-            || mapped_slot.fragments().len() <= 1
-        {
+fn check_revealed_inline_slots(
+    slots: &BTreeMap<SlotName, MappedSlot>,
+    layout: &Layout,
+) -> Result<()> {
+    for (slot, mapped_slot) in slots {
+        let Some(contract) = layout.slot_by_name(slot) else {
+            continue;
+        };
+        if !matches!(contract.accepts, Accepts::Inline) || mapped_slot.fragments().len() <= 1 {
             continue;
         }
         if let Some(fragment) = mapped_slot
@@ -200,7 +206,7 @@ fn check_no_unassigned(unassigned: &[UnassignedFragment], layout: &Layout) -> Re
 mod tests {
     use super::*;
     use crate::{
-        domain::{Arity, FootnoteEntry, RawImagePath, SlideKey, SlotContract},
+        domain::{FootnoteEntry, RawImagePath, SlideKey},
         error::ErrorKind,
         layout::parse_layout,
         mapping::map_by_convention,
@@ -228,7 +234,7 @@ mod tests {
         )
         .unwrap();
         let slot = SlotName::new(slot_name).unwrap();
-        let mut mapped_slot = MappedSlot::new(layout.slot(slot_name).unwrap().clone());
+        let mut mapped_slot = MappedSlot::new();
         mapped_slot.push(SourceFragment::math(
             7,
             r#"<span class="katex-display">math html</span>"#,
@@ -266,7 +272,7 @@ mod tests {
         )
         .unwrap();
         let slot = SlotName::new(slot_name).unwrap();
-        let mut mapped_slot = MappedSlot::new(layout.slot(slot_name).unwrap().clone());
+        let mut mapped_slot = MappedSlot::new();
         mapped_slot.push(SourceFragment::embed_card(
             9,
             "<article>card</article>",
@@ -304,7 +310,7 @@ mod tests {
         )
         .unwrap();
         let slot = SlotName::new(slot_name).unwrap();
-        let mut mapped_slot = MappedSlot::new(layout.slot(slot_name).unwrap().clone());
+        let mut mapped_slot = MappedSlot::new();
         mapped_slot.push(SourceFragment::generic_embed_card(
             11,
             None::<RawImagePath>,
@@ -347,7 +353,7 @@ mod tests {
         )
         .unwrap();
         let slot = SlotName::new(slot_name).unwrap();
-        let mut mapped_slot = MappedSlot::new(layout.slot(slot_name).unwrap().clone());
+        let mut mapped_slot = MappedSlot::new();
         mapped_slot.push(SourceFragment::footnotes(
             7,
             vec![FootnoteEntry::new(1, "note", "Footnote body.", 7, None)],
@@ -873,8 +879,7 @@ mod tests {
         assert!(accepts_fragment(Accepts::Image, &image));
         assert!(!accepts_fragment(Accepts::Blocks, &image));
 
-        let contract = layout.slot_by_name(&hero).unwrap().clone();
-        let mut mapped_slot = MappedSlot::new(contract);
+        let mut mapped_slot = MappedSlot::new();
         mapped_slot.push(image);
         let mut slots = BTreeMap::new();
         slots.insert(hero, mapped_slot);
@@ -895,7 +900,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_mapped_slot_not_declared_by_layout_before_checked_conversion() {
+    fn rejects_mapped_slot_not_declared_by_layout_during_checked_conversion() {
         let layout = parse_layout(
             "title-only",
             r#"<section><slot name="title" accepts="inline" arity="1"></slot></section>"#,
@@ -903,13 +908,9 @@ mod tests {
         .unwrap();
         let title = SlotName::new("title").unwrap();
         let extra = SlotName::new("extra").unwrap();
-        let mut title_slot = MappedSlot::new(layout.slot_by_name(&title).unwrap().clone());
+        let mut title_slot = MappedSlot::new();
         title_slot.push(SourceFragment::heading(1, 1, "# Title", "Title"));
-        let mut extra_slot = MappedSlot::new(SlotContract {
-            name: extra.clone(),
-            accepts: Accepts::Blocks,
-            arity: Arity::ZeroOrMore,
-        });
+        let mut extra_slot = MappedSlot::new();
         extra_slot.push(SourceFragment::paragraph(3, "Should not disappear"));
         let mut slots = BTreeMap::new();
         slots.insert(title, title_slot);
@@ -930,6 +931,7 @@ mod tests {
             }],
         );
 
+        check_slide(&mapped.mapped_slides()[0]).unwrap();
         let err = check_deck(mapped).unwrap_err();
 
         assert_eq!(err.kind, ErrorKind::Layout);

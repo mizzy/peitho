@@ -618,24 +618,18 @@ pub struct MappedSlide {
 
 #[derive(Debug, Clone)]
 pub struct MappedSlot {
-    contract: SlotContract,
     fragments: Vec<SourceFragment>,
 }
 
 impl MappedSlot {
-    pub(crate) fn new(contract: SlotContract) -> Self {
+    pub(crate) fn new() -> Self {
         Self {
-            contract,
             fragments: Vec::new(),
         }
     }
 
     pub(crate) fn push(&mut self, fragment: SourceFragment) {
         self.fragments.push(fragment);
-    }
-
-    pub fn contract(&self) -> &SlotContract {
-        &self.contract
     }
 
     pub fn fragments(&self) -> &[SourceFragment] {

@@ -12,7 +12,7 @@ use pulldown_cmark::{
 use crate::{
     domain::{
         Accepts, AspectRatio, ContainerCodeLanguage, EditableSpan, FootnoteEntry, FragmentKind,
-        RenderedSlide, ResolvedImagePath, RevealSpan, SlideKey, SlotMap, SlotName, SourceFragment,
+        RenderedSlide, ResolvedImagePath, RevealSpan, SlotMap, SlotName, SourceFragment,
         SourceSpan,
     },
     embed_card::{generic_embed_card_css, EmbedCardAssets},
@@ -20,9 +20,12 @@ use crate::{
     error::{BuildError, ErrorKind, Result},
     fence_info::CodeTitle,
     highlight::{render_plain_lines, Highlighter},
-    layout::{Layout, LayoutAssets},
+    layout::LayoutAssets,
     math::MathAssets,
-    phase::{Checked, CheckedSlot, Deck, DeckLang, PageNumberFormat, PublicReveal, Rendered},
+    phase::{
+        Checked, CheckedSlide, CheckedSlot, Deck, DeckLang, PageNumberFormat, PublicReveal,
+        Rendered,
+    },
     theme::{build_font_scope_css, ThemeCss},
 };
 
@@ -159,9 +162,7 @@ pub fn render_deck(
             }
         };
         let html = render_slide(
-            slide.key(),
-            slide.slots(),
-            slide.layout(),
+            &slide,
             breaks,
             SlideRenderAttributes {
                 page_number,
@@ -274,9 +275,7 @@ struct DeckRenderContext<'a> {
 }
 
 fn render_slide(
-    key: &SlideKey,
-    slots: &SlotMap<CheckedSlot<ResolvedImagePath>>,
-    layout: &Layout,
+    slide: &CheckedSlide<ResolvedImagePath>,
     breaks: bool,
     attrs: SlideRenderAttributes,
     context: DeckRenderContext<'_>,
@@ -286,8 +285,10 @@ fn render_slide(
         edit_annotations,
         layout_assets,
     } = context;
+    let slots = slide.slots();
+    let layout = slide.layout();
     let mut output = Vec::new();
-    let key_value = key.as_str().to_owned();
+    let key_value = slide.key().as_str().to_owned();
     let footnote_numbers = collect_footnote_numbers(slots);
     let page_number_value = attrs.page_number.map(|number| number.to_string());
     let page_total_value = attrs.page_total.map(|total| total.to_string());
@@ -347,14 +348,9 @@ fn render_slide(
                     "rename the slot",
                 ))
             })?;
-            let checked_slot = slot_values.get(&slot).ok_or_else(|| {
-                box_build_error(BuildError::new(
-                    ErrorKind::Layout,
-                    None,
-                    format!("checked slot '{}' is missing its contract", slot.as_str()),
-                    "keep checked slides synchronized with layout slots",
-                ))
-            })?;
+            let checked_slot = slot_values
+                .get(&slot)
+                .expect("checked slides contain every layout slot");
             let html = render_slot(
                 &slot,
                 checked_slot.contract().accepts,
@@ -3242,12 +3238,12 @@ mod tests {
     use super::*;
     use crate::{
         check::check_deck,
-        domain::{Arity, AspectRatio, FootnoteEntry, RawImagePath, RevealSpan},
+        domain::{Arity, AspectRatio, FootnoteEntry, RawImagePath, RevealSpan, SlideKey},
         embed_card::{build_embed_card_html, EmbedCardAssets, OEmbedDocument},
         layout::{parse_layout, Layout, LayoutAssets},
         mapping::map_by_convention,
         parser::{parse_frontmatter, parse_markdown as parse_markdown_impl},
-        phase::{CheckedSlide, DeckSettings, PlannedTime, PublicReveal},
+        phase::{DeckSettings, PlannedTime, PublicReveal},
     };
 
     fn parse_markdown(
