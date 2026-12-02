@@ -363,8 +363,9 @@ renderer reads `public_reveal`" sentence is updated in the same PR.
 
 `peitho_core::pptx::package::Package` is the only way to produce the zip:
 
-- parts are added only through typed methods (`add_slide(layout)`,
-  `add_layout(master)`, `add_media(owner, bytes, ext)`, `add_notes(slide)`, …)
+- parts are added only through typed methods (`add_layout(master, …)`,
+  `add_slide(layout, …)`, `add_notes(slide, …)`, and, on the writer of the
+  part being created, `add_media(bytes, kind)` / `add_external_hyperlink(url)`)
   that **require the owning part**; the relationship is created in the same
   call, so an orphan part cannot be constructed;
 - `[Content_Types].xml` and every `_rels/*.rels` are **derived** at
@@ -384,11 +385,27 @@ renderer reads `public_reveal`" sentence is updated in the same PR.
   allocate it is always absent from that part's `.rels`, which the structural
   checker detects (together with the relationship Type each `r:*` attribute
   and id-list entry requires);
-- handles are branded per package at compile time. The design half is
-  therefore `build_design(&mut Package<'p>, &DesignInput) -> Result<DesignParts<'p>>`
-  called inside `Package::build`'s scope, not a function that returns a
-  package together with handles (which a lifetime brand cannot express). A
-  design-only package is that call followed by `finish()`.
+- handles share a fresh, invariant lifetime brand per package, and a package
+  has exactly one slide master and at least one layout by construction.
+  `DesignBodies::new(xml, slide_master_body, first_layout_body, notes_master_body)`
+  requires writers for both masters and the first layout; `xml` supplies the
+  presentation and the two independent themes. `Package::build(design,
+  |package, master, first_layout| …)` registers those parts before handing
+  the package and branded master/layout handles to its closure. A package
+  without a master or layout, or two masters sharing a theme, cannot be
+  written through this API. `add_layout(master, …)` adds further layouts.
+  The design half is therefore
+  `pptx::design::build(&DesignInput, |package, parts: DesignParts<'p>| …)`:
+  `DesignInput` holds a required first layout and any remaining layouts.
+  The design builder derives all bodies, including the first layout's writer,
+  from that input, opens the package scope, adds the remaining layouts, and
+  includes the supplied first layout handle in the branded `DesignParts`.
+  It passes the package and
+  `DesignParts` to the caller's closure, which adds slides (or nothing, for a
+  design-only package) before `finish()`. A function returning a package
+  together with handles cannot be expressed with a lifetime brand, and
+  supplying the bodies separately from `pptx::design::build` would let two different
+  `DesignInput`s meet in one package.
 
 #151's measured cause is the regression test: the notes master owns its own
 theme part and the presentation relates to the slide master's theme — pinned
@@ -397,6 +414,12 @@ master and rejects a theme part targeted by both a slide master and the notes
 master. The earlier suspects are kept as hygiene, not as #151 evidence: text
 styles carry real level properties because the layouts inherit from them, and
 typefaces are never empty because fonts are resolved.
+
+The independent structural checker also requires every slide/notes master
+part to be targeted by the presentation's matching relationship, and every
+notes slide to use that presentation's notes master. Every `.rels` part must
+have content type `application/vnd.openxmlformats-package.relationships+xml`;
+invalid relationship sources return errors, including `[Content_Types].xml`.
 
 ## Verification
 
@@ -541,7 +564,7 @@ What theme export still needs, recorded so it is not rediscovered:
 crates/peitho-core/src/pptx/
   mod.rs        build(&Deck<Rendered>, &PptxMeasurement, …) -> Result<Vec<u8>>
   package.rs    typed Package, content types + rels derivation, zip writer
-  design.rs     build_design(&DesignInput) -> DesignParts: the slide-independent half
+  design.rs     build(&DesignInput, |package, DesignParts| …): the slide-independent half
   master.rs     slideMaster, theme, notes master, presentation.xml
   layout.rs     slideLayout + placeholder geometry/background selection
   slide.rs      slide shapes, runs, tables, pictures, notes slides

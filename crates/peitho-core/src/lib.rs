@@ -20,6 +20,7 @@ pub mod notes_edit;
 pub mod parser;
 pub mod phase;
 mod plain;
+pub mod pptx;
 pub mod present_config;
 pub mod rehearsal;
 pub mod render;
