@@ -165,15 +165,17 @@ fn push_block_separator(text: &mut String) {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
     use crate::{
         check::check_deck,
-        domain::{RawImagePath, SlideKey, SlotMap, SlotName, SourceFragment},
+        domain::{RawImagePath, SlideKey, SlotName, SourceFragment},
         highlight::Highlighter,
         layout::{parse_layout, Layout},
         mapping::map_by_convention,
         parser::{parse_frontmatter, parse_markdown},
-        phase::{Checked, CheckedSlot, Deck},
+        phase::{Checked, Deck},
     };
 
     #[test]
@@ -310,28 +312,22 @@ mod tests {
     fn body_slot_image_markdown_produces_no_text() {
         let layout = all_slots_layout();
         let body = SlotName::new("body").unwrap();
-        let contract = layout.slot("body").unwrap().clone();
-        let mut slots = SlotMap::new();
-        slots
-            .insert(
-                body,
-                CheckedSlot::new(
-                    contract,
-                    vec![SourceFragment::paragraph(1, "![Alt text](x.png)")],
-                ),
-            )
-            .unwrap();
+        let fragments_by_slot = BTreeMap::from([(
+            body,
+            vec![SourceFragment::paragraph(1, "![Alt text](x.png)")],
+        )]);
         let slide = CheckedSlide::new(
             0,
             0,
             SlideKey::new("intro").unwrap(),
             layout,
-            slots,
+            fragments_by_slot,
             false,
             0,
             false,
             None,
-        );
+        )
+        .unwrap();
 
         let text = slide_text(&slide);
 
@@ -342,32 +338,26 @@ mod tests {
     fn embed_card_text_enters_manifest_body() {
         let layout = all_slots_layout();
         let body = SlotName::new("body").unwrap();
-        let contract = layout.slot("body").unwrap().clone();
-        let mut slots = SlotMap::new();
-        slots
-            .insert(
-                body,
-                CheckedSlot::new(
-                    contract,
-                    vec![SourceFragment::embed_card(
-                        7,
-                        "<article>generated card</article>",
-                        "selectable tweet text",
-                    )],
-                ),
-            )
-            .unwrap();
+        let fragments_by_slot = BTreeMap::from([(
+            body,
+            vec![SourceFragment::embed_card(
+                7,
+                "<article>generated card</article>",
+                "selectable tweet text",
+            )],
+        )]);
         let slide = CheckedSlide::new(
             0,
             0,
             SlideKey::new("card").unwrap(),
             layout,
-            slots,
+            fragments_by_slot,
             false,
             0,
             false,
             None,
-        );
+        )
+        .unwrap();
 
         let text = slide_text(&slide);
 
@@ -378,37 +368,31 @@ mod tests {
     fn generic_card_manifest_text_contains_title_and_author_only() {
         let layout = all_slots_layout();
         let body = SlotName::new("body").unwrap();
-        let contract = layout.slot("body").unwrap().clone();
-        let mut slots = SlotMap::new();
-        slots
-            .insert(
-                body,
-                CheckedSlot::new(
-                    contract,
-                    vec![SourceFragment::generic_embed_card(
-                        7,
-                        None::<RawImagePath>,
-                        "Title",
-                        Some("Title".to_owned()),
-                        Some("Author".to_owned()),
-                        Some("Provider must stay out".to_owned()),
-                        "https://example.com/post",
-                        "Title\nAuthor",
-                    )],
-                ),
-            )
-            .unwrap();
+        let fragments_by_slot = BTreeMap::from([(
+            body,
+            vec![SourceFragment::generic_embed_card(
+                7,
+                None::<RawImagePath>,
+                "Title",
+                Some("Title".to_owned()),
+                Some("Author".to_owned()),
+                Some("Provider must stay out".to_owned()),
+                "https://example.com/post",
+                "Title\nAuthor",
+            )],
+        )]);
         let slide = CheckedSlide::new(
             0,
             0,
             SlideKey::new("generic-card").unwrap(),
             layout,
-            slots,
+            fragments_by_slot,
             false,
             0,
             false,
             None,
-        );
+        )
+        .unwrap();
 
         let text = slide_text(&slide);
 

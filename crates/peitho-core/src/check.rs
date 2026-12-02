@@ -4,10 +4,7 @@ use crate::{
     domain::{Accepts, FragmentKind, SlotName, SourceFragment},
     error::{BuildError, ErrorKind, Result},
     layout::Layout,
-    phase::{
-        Checked, CheckedSlide, CheckedSlot, Deck, Mapped, MappedSlide, MappedSlot,
-        UnassignedFragment,
-    },
+    phase::{Checked, CheckedSlide, Deck, Mapped, MappedSlide, MappedSlot, UnassignedFragment},
 };
 
 pub fn check_deck(deck: Deck<Mapped>) -> Result<Deck<Checked>> {
@@ -17,57 +14,27 @@ pub fn check_deck(deck: Deck<Mapped>) -> Result<Deck<Checked>> {
         let slide_number = slide.source_index + 1;
         let slide_key = slide.key.as_str().to_owned();
         check_slide(&slide).map_err(|err| err.with_slide(slide_number, Some(&slide_key)))?;
-        let mut mapped_slots = slide.slots;
-        let checked_slots = slide.layout.slots().map(|slot, contract| {
-            let (checked_contract, fragments) = mapped_slots
-                .remove(slot)
-                .map(|mapped_slot| {
-                    (
-                        mapped_slot.contract().clone(),
-                        mapped_slot.fragments().to_vec(),
-                    )
-                })
-                .unwrap_or_else(|| (contract.clone(), Vec::new()));
-            CheckedSlot::new(checked_contract, fragments)
-        });
-        check_no_unknown_mapped_slots(&mapped_slots, &slide.layout)
-            .map_err(|err| err.with_slide(slide_number, Some(&slide_key)))?;
-        slides.push(CheckedSlide::new(
-            slide.index,
-            slide.source_index,
-            slide.key,
-            slide.layout,
-            checked_slots,
-            slide.skip,
-            slide.step_count,
-            slide.page_number_hidden,
-            slide.notes,
-        ));
+        let fragments_by_slot = slide
+            .slots
+            .into_iter()
+            .map(|(name, mapped_slot)| (name, mapped_slot.fragments().to_vec()))
+            .collect();
+        slides.push(
+            CheckedSlide::new(
+                slide.index,
+                slide.source_index,
+                slide.key,
+                slide.layout,
+                fragments_by_slot,
+                slide.skip,
+                slide.step_count,
+                slide.page_number_hidden,
+                slide.notes,
+            )
+            .map_err(|err| err.with_slide(slide_number, Some(&slide_key)))?,
+        );
     }
     Ok(Deck::checked(settings, slides))
-}
-
-fn check_no_unknown_mapped_slots(
-    mapped_slots: &BTreeMap<SlotName, MappedSlot>,
-    layout: &Layout,
-) -> Result<()> {
-    if mapped_slots.is_empty() {
-        return Ok(());
-    }
-    let names = mapped_slots
-        .keys()
-        .map(SlotName::as_str)
-        .collect::<Vec<_>>()
-        .join(", ");
-    Err(BuildError::new(
-        ErrorKind::Layout,
-        None,
-        format!(
-            "mapped slide for layout '{}' contains slot(s) not declared by layout: {names}",
-            layout.name()
-        ),
-        "keep mapping output synchronized with the layout slot contracts",
-    ))
 }
 
 /// Validate one mapped slide against the layout it carries. Also used by
@@ -966,13 +933,9 @@ mod tests {
         let err = check_deck(mapped).unwrap_err();
 
         assert_eq!(err.kind, ErrorKind::Layout);
-        assert!(err.to_string().contains("slide 1 ('title')"));
-        assert!(err
-            .to_string()
-            .contains("slot(s) not declared by layout: extra"));
         assert_eq!(
-            err.help,
-            "keep mapping output synchronized with the layout slot contracts"
+            err.to_string(),
+            "slide 1 ('title'): mapped slide for layout 'title-only' contains slot(s) not declared by layout: extra\n  = help: keep mapping output synchronized with the layout slot contracts"
         );
     }
 

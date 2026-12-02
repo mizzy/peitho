@@ -301,6 +301,7 @@ pub struct SlotMap<T> {
 }
 
 impl<T> SlotMap<T> {
+    /// Layout parsing creates slot sets; later phases preserve them with `map`/`try_map`.
     pub(crate) fn new() -> Self {
         Self {
             entries: Vec::new(),
@@ -371,15 +372,6 @@ impl<T> SlotMap<T> {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
-    }
-}
-
-impl<T> IntoIterator for SlotMap<T> {
-    type Item = (SlotName, T);
-    type IntoIter = std::vec::IntoIter<Self::Item>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.entries.into_iter()
     }
 }
 
@@ -1571,8 +1563,8 @@ mod tests {
             ["first", "second"]
         );
         assert_eq!(
-            slots.into_iter().map(|(name, _)| name).collect::<Vec<_>>(),
-            [zeta, alpha]
+            slots.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+            [&zeta, &alpha]
         );
     }
 

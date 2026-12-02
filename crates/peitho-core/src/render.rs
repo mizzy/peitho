@@ -292,15 +292,10 @@ fn render_slide(
     let page_number_value = attrs.page_number.map(|number| number.to_string());
     let page_total_value = attrs.page_total.map(|total| total.to_string());
     let reveal_steps_value = (attrs.reveal_steps > 0).then(|| attrs.reveal_steps.to_string());
-    let mut empty_slot_names = layout
-        .slots()
-        .keys()
-        .filter(|name| {
-            slots
-                .get(name)
-                .is_none_or(|slot| slot.fragments().is_empty())
-        })
-        .map(SlotName::as_str)
+    let mut empty_slot_names = slots
+        .iter()
+        .filter(|(_, slot)| slot.fragments().is_empty())
+        .map(|(name, _)| name.as_str())
         .collect::<Vec<_>>();
     // Preserve the existing HTML attribute bytes independently of slot order.
     empty_slot_names.sort_unstable();
@@ -3252,7 +3247,7 @@ mod tests {
         layout::{parse_layout, Layout, LayoutAssets},
         mapping::map_by_convention,
         parser::{parse_frontmatter, parse_markdown as parse_markdown_impl},
-        phase::{CheckedSlide, CheckedSlot, DeckSettings, PlannedTime, PublicReveal},
+        phase::{CheckedSlide, DeckSettings, PlannedTime, PublicReveal},
     };
 
     fn parse_markdown(
@@ -3447,17 +3442,13 @@ mod tests {
         );
         let layout = parse_layout("visual", &layout_html).unwrap();
         let slot = SlotName::new(slot_name).unwrap();
-        let contract = layout.slot(slot_name).unwrap().clone();
         let step_count = fragments
             .iter()
             .filter_map(SourceFragment::reveal_span)
             .map(|span| span.start + span.len - 1)
             .max()
             .unwrap_or(0);
-        let mut slots = SlotMap::new();
-        slots
-            .insert(slot, CheckedSlot::new(contract, fragments))
-            .unwrap();
+        let fragments_by_slot = BTreeMap::from([(slot, fragments)]);
         let checked = Deck::checked(
             DeckSettings::default(),
             vec![CheckedSlide::new(
@@ -3465,12 +3456,13 @@ mod tests {
                 0,
                 SlideKey::new("visual").unwrap(),
                 layout,
-                slots,
+                fragments_by_slot,
                 false,
                 step_count,
                 false,
                 None,
-            )],
+            )
+            .unwrap()],
         );
 
         render_deck(
@@ -8914,29 +8906,20 @@ Paragraph after heading.
         let layout = title_body_layout();
         let title = SlotName::new("title").unwrap();
         let body = SlotName::new("body").unwrap();
-        let mut slots = SlotMap::new();
-        slots
-            .insert(
+        let fragments_by_slot = BTreeMap::from([
+            (
                 title,
-                CheckedSlot::new(
-                    layout.slot("title").unwrap().clone(),
-                    vec![SourceFragment::heading(1, 1, "# Intro", "Intro")],
-                ),
-            )
-            .unwrap();
-        slots
-            .insert(
+                vec![SourceFragment::heading(1, 1, "# Intro", "Intro")],
+            ),
+            (
                 body,
-                CheckedSlot::new(
-                    layout.slot("body").unwrap().clone(),
-                    vec![SourceFragment::math(
-                        3,
-                        r#"<span class="katex-display">math html</span>"#,
-                        r#"\frac{1}{2}"#,
-                    )],
-                ),
-            )
-            .unwrap();
+                vec![SourceFragment::math(
+                    3,
+                    r#"<span class="katex-display">math html</span>"#,
+                    r#"\frac{1}{2}"#,
+                )],
+            ),
+        ]);
         Deck::checked(
             DeckSettings::default(),
             vec![CheckedSlide::new(
@@ -8944,12 +8927,13 @@ Paragraph after heading.
                 0,
                 SlideKey::new("intro").unwrap(),
                 layout,
-                slots,
+                fragments_by_slot,
                 false,
                 0,
                 false,
                 None,
-            )],
+            )
+            .unwrap()],
         )
     }
 
@@ -8973,22 +8957,13 @@ Paragraph after heading.
                 ),
             );
         }
-        let mut slots = SlotMap::new();
-        slots
-            .insert(
+        let fragments_by_slot = BTreeMap::from([
+            (
                 title,
-                CheckedSlot::new(
-                    layout.slot("title").unwrap().clone(),
-                    vec![SourceFragment::heading(1, 1, "# Intro", "Intro")],
-                ),
-            )
-            .unwrap();
-        slots
-            .insert(
-                body,
-                CheckedSlot::new(layout.slot("body").unwrap().clone(), fragments),
-            )
-            .unwrap();
+                vec![SourceFragment::heading(1, 1, "# Intro", "Intro")],
+            ),
+            (body, fragments),
+        ]);
         Deck::checked(
             DeckSettings::default(),
             vec![CheckedSlide::new(
@@ -8996,12 +8971,13 @@ Paragraph after heading.
                 0,
                 SlideKey::new("intro").unwrap(),
                 layout,
-                slots,
+                fragments_by_slot,
                 false,
                 0,
                 false,
                 None,
-            )],
+            )
+            .unwrap()],
         )
     }
 
@@ -9071,41 +9047,26 @@ Paragraph after heading.
             "https://example.com/post",
             "Title\nAuthor",
         ));
-        let mut slots = SlotMap::new();
-        slots
-            .insert(
+        let mut fragments_by_slot = BTreeMap::from([
+            (
                 title,
-                CheckedSlot::new(
-                    layout.slot("title").unwrap().clone(),
-                    vec![SourceFragment::heading(1, 1, "# Intro", "Intro")],
-                ),
-            )
-            .unwrap();
-        slots
-            .insert(
-                body,
-                CheckedSlot::new(layout.slot("body").unwrap().clone(), fragments),
-            )
-            .unwrap();
+                vec![SourceFragment::heading(1, 1, "# Intro", "Intro")],
+            ),
+            (body, fragments),
+        ]);
         if include_static_emphasis {
             let code = SlotName::new("code").unwrap();
-            slots
-                .insert(
-                    code,
-                    CheckedSlot::new(
-                        layout.slot("code").unwrap().clone(),
-                        vec![
-                            SourceFragment::code(7, Some("rust".to_owned()), "let x = 1;")
-                                .with_emphasis(
-                                    crate::emphasis::parse_emphasis_spec("1", "let x = 1;", 7)
-                                        .unwrap()
-                                        .resolve(|_| None)
-                                        .unwrap(),
-                                ),
-                        ],
+            fragments_by_slot.insert(
+                code,
+                vec![
+                    SourceFragment::code(7, Some("rust".to_owned()), "let x = 1;").with_emphasis(
+                        crate::emphasis::parse_emphasis_spec("1", "let x = 1;", 7)
+                            .unwrap()
+                            .resolve(|_| None)
+                            .unwrap(),
                     ),
-                )
-                .unwrap();
+                ],
+            );
         }
         Deck::checked(
             DeckSettings::default(),
@@ -9114,12 +9075,13 @@ Paragraph after heading.
                 0,
                 SlideKey::new("intro").unwrap(),
                 layout,
-                slots,
+                fragments_by_slot,
                 false,
                 0,
                 false,
                 None,
-            )],
+            )
+            .unwrap()],
         )
     }
 
@@ -9130,20 +9092,14 @@ Paragraph after heading.
         )
         .unwrap();
         let hero = SlotName::new("hero").unwrap();
-        let mut slots = SlotMap::new();
-        slots
-            .insert(
-                hero,
-                CheckedSlot::new(
-                    layout.slot("hero").unwrap().clone(),
-                    vec![SourceFragment::image(
-                        3,
-                        "X post by @a",
-                        RawImagePath::from_embeds_cache("pinned"),
-                    )],
-                ),
-            )
-            .unwrap();
+        let fragments_by_slot = BTreeMap::from([(
+            hero,
+            vec![SourceFragment::image(
+                3,
+                "X post by @a",
+                RawImagePath::from_embeds_cache("pinned"),
+            )],
+        )]);
         let checked = Deck::checked(
             DeckSettings::default(),
             vec![CheckedSlide::new(
@@ -9151,12 +9107,13 @@ Paragraph after heading.
                 0,
                 SlideKey::new("tweet").unwrap(),
                 layout,
-                slots,
+                fragments_by_slot,
                 false,
                 0,
                 false,
                 None,
-            )],
+            )
+            .unwrap()],
         );
         let (resolved, assets) = crate::phase::resolve_image_paths(checked, |_| {
             Ok(crate::domain::ResolvedImageAsset {

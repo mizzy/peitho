@@ -671,6 +671,7 @@ pub struct Checked<S = RawImagePath> {
     slides: Vec<CheckedSlide<S>>,
 }
 
+/// Slots are derived from the layout, including empty slots, in declaration order.
 #[derive(Debug, Clone)]
 pub struct CheckedSlide<S = RawImagePath> {
     index: usize,
@@ -761,13 +762,35 @@ impl<S> CheckedSlide<S> {
         source_index: usize,
         key: SlideKey,
         layout: Layout,
-        slots: SlotMap<CheckedSlot<S>>,
+        mut fragments_by_slot: BTreeMap<SlotName, Vec<SourceFragment<S>>>,
         skip: bool,
         step_count: usize,
         page_number_hidden: bool,
         notes: Option<String>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self> {
+        let slots = layout.slots().map(|name, contract| {
+            CheckedSlot::new(
+                contract.clone(),
+                fragments_by_slot.remove(name).unwrap_or_default(),
+            )
+        });
+        if !fragments_by_slot.is_empty() {
+            let names = fragments_by_slot
+                .keys()
+                .map(SlotName::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(BuildError::new(
+                ErrorKind::Layout,
+                None,
+                format!(
+                    "mapped slide for layout '{}' contains slot(s) not declared by layout: {names}",
+                    layout.name()
+                ),
+                "keep mapping output synchronized with the layout slot contracts",
+            ));
+        }
+        Ok(Self {
             index,
             source_index,
             key,
@@ -777,7 +800,7 @@ impl<S> CheckedSlide<S> {
             step_count,
             page_number_hidden,
             notes,
-        }
+        })
     }
 
     pub(crate) fn layout(&self) -> &Layout {
@@ -823,7 +846,7 @@ impl<S> CheckedSlide<S> {
 }
 
 impl<S> CheckedSlot<S> {
-    pub(crate) fn new(contract: SlotContract, fragments: Vec<SourceFragment<S>>) -> Self {
+    fn new(contract: SlotContract, fragments: Vec<SourceFragment<S>>) -> Self {
         Self {
             contract,
             fragments,
@@ -964,17 +987,17 @@ where
             Ok(CheckedSlot::new(contract, resolved_fragments))
         })?;
 
-        slides.push(CheckedSlide::new(
+        slides.push(CheckedSlide {
             index,
             source_index,
             key,
             layout,
-            resolved_slots,
+            slots: resolved_slots,
             skip,
             step_count,
             page_number_hidden,
             notes,
-        ));
+        });
     }
 
     Ok((Deck::checked(settings, slides), assets))
@@ -1368,11 +1391,116 @@ mod tests {
     }
 
     #[test]
-    fn resolve_image_paths_visits_slots_in_declaration_order() {
+    fn checked_slide_derives_all_slots_from_layout_in_declaration_order() {
+        let layout = parse_layout(
+            "ordered",
+            r#"<section>
+               <slot name="zeta" accepts="blocks" arity="0..*"></slot>
+               <slot name="empty" accepts="blocks" arity="0..*"></slot>
+               <slot name="alpha" accepts="blocks" arity="0..*"></slot>
+               </section>"#,
+        )
+        .unwrap();
+        let fragments_by_slot = BTreeMap::from([
+            (
+                SlotName::new("alpha").unwrap(),
+                vec![SourceFragment::paragraph(5, "Last")],
+            ),
+            (
+                SlotName::new("zeta").unwrap(),
+                vec![SourceFragment::paragraph(1, "First")],
+            ),
+        ]);
+        let slide = CheckedSlide::<RawImagePath>::new(
+            0,
+            0,
+            SlideKey::new("ordered").unwrap(),
+            layout,
+            fragments_by_slot,
+            false,
+            0,
+            false,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(
+            slide
+                .slots()
+                .keys()
+                .map(SlotName::as_str)
+                .collect::<Vec<_>>(),
+            ["zeta", "empty", "alpha"]
+        );
+        assert_eq!(slide.slots().len(), slide.layout().slots().len());
+        for ((name, slot), (layout_name, contract)) in
+            slide.slots().iter().zip(slide.layout().slots().iter())
+        {
+            assert_eq!(name, layout_name);
+            assert_eq!(slot.contract(), contract);
+        }
+        assert!(slide
+            .slots()
+            .get_by_str("empty")
+            .unwrap()
+            .fragments()
+            .is_empty());
+        assert_eq!(
+            slide.slots().get_by_str("zeta").unwrap().fragments()[0].markdown(),
+            "First"
+        );
+        assert_eq!(
+            slide.slots().get_by_str("alpha").unwrap().fragments()[0].markdown(),
+            "Last"
+        );
+    }
+
+    #[test]
+    fn checked_slide_rejects_unknown_slots_even_with_no_fragments() {
+        let layout = parse_layout(
+            "body-only",
+            r#"<section><slot name="body" accepts="blocks" arity="0..*"></slot></section>"#,
+        )
+        .unwrap();
+        let fragments_by_slot = BTreeMap::from([
+            (
+                SlotName::new("zeta").unwrap(),
+                vec![SourceFragment::paragraph(1, "Should not disappear")],
+            ),
+            (SlotName::new("alpha").unwrap(), Vec::new()),
+        ]);
+
+        let err = CheckedSlide::<RawImagePath>::new(
+            0,
+            0,
+            SlideKey::new("unknown").unwrap(),
+            layout,
+            fragments_by_slot,
+            false,
+            0,
+            false,
+            None,
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            BuildError::new(
+                ErrorKind::Layout,
+                None,
+                "mapped slide for layout 'body-only' contains slot(s) not declared by layout: alpha, zeta",
+                "keep mapping output synchronized with the layout slot contracts",
+            )
+        );
+    }
+
+    #[test]
+    fn resolve_image_paths_preserves_all_slots_in_declaration_order() {
         let layout = parse_layout(
             "images",
             r#"<section>
                <slot name="photo" accepts="image" arity="1"></slot>
+               <slot name="caption" accepts="blocks" arity="0..*"></slot>
                <slot name="logo" accepts="image" arity="1"></slot>
                </section>"#,
         )
@@ -1387,7 +1515,7 @@ mod tests {
         let checked = check_deck(map_by_convention(parsed, &layout).unwrap()).unwrap();
         let mut resolved_paths = Vec::new();
 
-        resolve_image_paths(checked, |request| {
+        let (resolved, _) = resolve_image_paths(checked, |request| {
             resolved_paths.push(request.raw.as_str().to_owned());
             Ok(ResolvedImageAsset {
                 source_abs: PathBuf::from("/tmp").join(request.raw.as_str()),
@@ -1400,6 +1528,21 @@ mod tests {
         .unwrap();
 
         assert_eq!(resolved_paths, ["photo.png", "logo.png"]);
+        let slide = &resolved.checked_slides()[0];
+        assert_eq!(
+            slide
+                .slots()
+                .keys()
+                .map(SlotName::as_str)
+                .collect::<Vec<_>>(),
+            ["photo", "caption", "logo"]
+        );
+        assert!(slide
+            .slots()
+            .get_by_str("caption")
+            .unwrap()
+            .fragments()
+            .is_empty());
     }
 
     #[test]
@@ -1410,20 +1553,13 @@ mod tests {
         )
         .unwrap();
         let hero = SlotName::new("hero").unwrap();
-        let contract = layout.slot("hero").unwrap().clone();
-        let mut slots = SlotMap::new();
-        slots
-            .insert(
-                hero,
-                CheckedSlot::new(
-                    contract,
-                    vec![
-                        SourceFragment::image(3, "A", RawImagePath::new_unchecked("a.png".into())),
-                        SourceFragment::image(5, "B", RawImagePath::new_unchecked("b.png".into())),
-                    ],
-                ),
-            )
-            .unwrap();
+        let fragments_by_slot = BTreeMap::from([(
+            hero,
+            vec![
+                SourceFragment::image(3, "A", RawImagePath::new_unchecked("a.png".into())),
+                SourceFragment::image(5, "B", RawImagePath::new_unchecked("b.png".into())),
+            ],
+        )]);
         let deck = Deck::checked(
             DeckSettings::default(),
             vec![CheckedSlide::new(
@@ -1431,12 +1567,13 @@ mod tests {
                 0,
                 SlideKey::new("gallery").unwrap(),
                 layout,
-                slots,
+                fragments_by_slot,
                 false,
                 0,
                 false,
                 None,
-            )],
+            )
+            .unwrap()],
         );
         let dist_rel = ResolvedImagePath::from_string("assets/same-a.png".to_owned());
         let mut calls = 0;
@@ -1599,27 +1736,20 @@ mod tests {
         )
         .unwrap();
         let body = SlotName::new("body").unwrap();
-        let contract = layout.slot("body").unwrap().clone();
         let raw_path = ".peitho/embeds-cache/abc123.jpg";
-        let mut slots = SlotMap::new();
-        slots
-            .insert(
-                body.clone(),
-                CheckedSlot::new(
-                    contract,
-                    vec![SourceFragment::generic_embed_card(
-                        9,
-                        Some(RawImagePath::new_unchecked(raw_path.to_owned())),
-                        "Title",
-                        Some("Title".to_owned()),
-                        Some("Author".to_owned()),
-                        Some("Provider".to_owned()),
-                        "https://example.com/post",
-                        "Title\nAuthor",
-                    )],
-                ),
-            )
-            .unwrap();
+        let fragments_by_slot = BTreeMap::from([(
+            body.clone(),
+            vec![SourceFragment::generic_embed_card(
+                9,
+                Some(RawImagePath::new_unchecked(raw_path.to_owned())),
+                "Title",
+                Some("Title".to_owned()),
+                Some("Author".to_owned()),
+                Some("Provider".to_owned()),
+                "https://example.com/post",
+                "Title\nAuthor",
+            )],
+        )]);
         let deck = Deck::checked(
             DeckSettings::default(),
             vec![CheckedSlide::new(
@@ -1627,12 +1757,13 @@ mod tests {
                 0,
                 SlideKey::new("generic").unwrap(),
                 layout,
-                slots,
+                fragments_by_slot,
                 false,
                 0,
                 false,
                 None,
-            )],
+            )
+            .unwrap()],
         );
         let mut calls = 0;
 
@@ -1678,21 +1809,14 @@ mod tests {
         )
         .unwrap();
         let hero = SlotName::new("hero").unwrap();
-        let contract = layout.slot("hero").unwrap().clone();
-        let mut slots = SlotMap::new();
-        slots
-            .insert(
-                hero,
-                CheckedSlot::new(
-                    contract,
-                    vec![SourceFragment::image(
-                        3,
-                        "A",
-                        RawImagePath::new_unchecked("a.png".into()),
-                    )],
-                ),
-            )
-            .unwrap();
+        let fragments_by_slot = BTreeMap::from([(
+            hero,
+            vec![SourceFragment::image(
+                3,
+                "A",
+                RawImagePath::new_unchecked("a.png".into()),
+            )],
+        )]);
         let deck = Deck::checked(
             DeckSettings::default(),
             vec![CheckedSlide::new(
@@ -1700,12 +1824,13 @@ mod tests {
                 0,
                 SlideKey::new("gallery").unwrap(),
                 layout,
-                slots,
+                fragments_by_slot,
                 true,
                 0,
                 false,
                 None,
-            )],
+            )
+            .unwrap()],
         );
 
         let (resolved, _assets) = resolve_image_paths(deck, |_request| {
@@ -1727,21 +1852,14 @@ mod tests {
         )
         .unwrap();
         let hero = SlotName::new("hero").unwrap();
-        let contract = layout.slot("hero").unwrap().clone();
-        let mut slots = SlotMap::new();
-        slots
-            .insert(
-                hero,
-                CheckedSlot::new(
-                    contract,
-                    vec![SourceFragment::image(
-                        3,
-                        "A",
-                        RawImagePath::new_unchecked("a.png".into()),
-                    )],
-                ),
-            )
-            .unwrap();
+        let fragments_by_slot = BTreeMap::from([(
+            hero,
+            vec![SourceFragment::image(
+                3,
+                "A",
+                RawImagePath::new_unchecked("a.png".into()),
+            )],
+        )]);
         let deck = Deck::checked(
             DeckSettings::default(),
             vec![CheckedSlide::new(
@@ -1749,12 +1867,13 @@ mod tests {
                 0,
                 SlideKey::new("gallery").unwrap(),
                 layout,
-                slots,
+                fragments_by_slot,
                 false,
                 2,
                 false,
                 None,
-            )],
+            )
+            .unwrap()],
         );
 
         let (resolved, _assets) = resolve_image_paths(deck, |_request| {
@@ -1790,21 +1909,14 @@ mod tests {
         )
         .unwrap();
         let hero = SlotName::new("hero").unwrap();
-        let contract = layout.slot("hero").unwrap().clone();
-        let mut slots = SlotMap::new();
-        slots
-            .insert(
-                hero,
-                CheckedSlot::new(
-                    contract,
-                    vec![SourceFragment::image(
-                        line,
-                        "Diagram",
-                        RawImagePath::new_unchecked(raw_path.to_owned()),
-                    )],
-                ),
-            )
-            .unwrap();
+        let fragments_by_slot = BTreeMap::from([(
+            hero,
+            vec![SourceFragment::image(
+                line,
+                "Diagram",
+                RawImagePath::new_unchecked(raw_path.to_owned()),
+            )],
+        )]);
 
         Deck::checked(
             DeckSettings::default(),
@@ -1813,12 +1925,13 @@ mod tests {
                 1,
                 SlideKey::new("gallery").unwrap(),
                 layout,
-                slots,
+                fragments_by_slot,
                 false,
                 0,
                 false,
                 None,
-            )],
+            )
+            .unwrap()],
         )
     }
 
