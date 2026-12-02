@@ -1,6 +1,6 @@
 //! Owned OPC parts, package-allocated identities, and deterministic ZIP output.
 //!
-//! XML writers supply the children of a part's root element. The package owns
+//! XML bodies supply the children of a part's root element. The package owns
 //! the root, namespaces, relationship graph, and presentation/master ID lists.
 //! Schema validation of the supplied children belongs to the part emitters.
 
@@ -42,7 +42,6 @@ macro_rules! handles {
 }
 
 handles!(
-    PresentationHandle,
     MasterHandle,
     LayoutHandle,
     SlideHandle,
@@ -87,31 +86,19 @@ impl MediaKind {
 ///
 /// For a presentation, put size/default-text-style children after the lists.
 /// For a master, put `cSld`/`clrMap` before the layout list and `txStyles` after
-/// it. Other parts can return a string directly; they have no generated lists.
+/// it. Other parts take plain strings; they have no generated lists.
 #[derive(Default)]
-pub struct XmlBody {
+pub struct SplitXml {
     before_ids: String,
     after_ids: String,
 }
 
-impl XmlBody {
-    pub fn split(before_ids: impl Into<String>, after_ids: impl Into<String>) -> Self {
+impl SplitXml {
+    pub fn new(before_ids: impl Into<String>, after_ids: impl Into<String>) -> Self {
         Self {
             before_ids: before_ids.into(),
             after_ids: after_ids.into(),
         }
-    }
-}
-
-impl From<String> for XmlBody {
-    fn from(value: String) -> Self {
-        Self::split(value, "")
-    }
-}
-
-impl From<&str> for XmlBody {
-    fn from(value: &str) -> Self {
-        Self::split(value, "")
     }
 }
 
@@ -136,17 +123,16 @@ pub struct PartWriter<'writer, 'package> {
 }
 
 impl<'package> PartWriter<'_, 'package> {
-    /// Deduplicate by bytes, then register this owner's image relationship.
-    /// For previously registered bytes, the original kind/extension is retained.
+    /// Deduplicate by bytes and kind, then register this owner's image relationship.
     pub fn add_media(
         &mut self,
         bytes: &[u8],
         kind: MediaKind,
     ) -> (MediaHandle<'package>, RelationshipId) {
-        let existing =
-            self.registry.parts.iter().position(
-                |part| matches!(&part.body, PartBody::Media(content) if content == bytes),
-            );
+        let existing = self.registry.parts.iter().position(|part| {
+            part.kind == ContentKind::Media(kind)
+                && matches!(&part.body, PartBody::Media(content) if content == bytes)
+        });
         let media = match existing {
             Some(index) => PartId(index),
             None => self.registry.add_owned(
@@ -173,11 +159,23 @@ impl<'package> PartWriter<'_, 'package> {
     }
 
     /// An external relationship has no corresponding package part.
-    pub fn add_external_hyperlink(&mut self, target: &str) -> RelationshipId {
+    ///
+    /// Hyperlinks require a parsed URL:
+    ///
+    /// ```compile_fail
+    /// use peitho_core::pptx::package::{Package, SplitXml};
+    /// Package::build(SplitXml::default(), "", "", |_| "", |mut package| {
+    ///     package.add_master(|body| {
+    ///         body.add_external_hyperlink("https://example.com/");
+    ///         SplitXml::default()
+    ///     });
+    /// });
+    /// ```
+    pub fn add_external_hyperlink(&mut self, target: &url::Url) -> RelationshipId {
         self.registry.relate(
             Some(self.owner),
             RelationshipKind::Hyperlink,
-            Target::External(target.to_owned()),
+            Target::External(target.as_str().to_owned()),
         )
     }
 }
@@ -188,9 +186,9 @@ impl<'package> PartWriter<'_, 'package> {
 /// that scope or be used in a nested package, even though both packages are live.
 ///
 /// ```
-/// use peitho_core::pptx::package::{Package, XmlBody};
-/// let bytes = Package::build(|_| XmlBody::default(), |_| "<a:themeElements/>", |_| "<p:cSld/>", |mut package| {
-///     let master = package.add_master(package.presentation(), |_| XmlBody::split("<p:cSld/>", ""));
+/// use peitho_core::pptx::package::{Package, SplitXml};
+/// let bytes = Package::build(SplitXml::default(), "<a:themeElements/>", "<a:themeElements/>", |_| "<p:cSld/>", |mut package| {
+///     let master = package.add_master(|_| SplitXml::new("<p:cSld/>", ""));
 ///     package.add_layout(master, |_| "<p:cSld/>");
 ///     // The design half can serialize before any slides exist.
 ///     package.finish().unwrap()
@@ -198,13 +196,29 @@ impl<'package> PartWriter<'_, 'package> {
 /// assert!(bytes.starts_with(b"PK"));
 /// ```
 ///
+/// A presentation body must explicitly split children around its ID lists:
+///
+/// ```compile_fail
+/// use peitho_core::pptx::package::{Package, SplitXml};
+/// Package::build("<p:sldSz/>", "", "", |_| "", |_| ());
+/// ```
+///
+/// A master body must also explicitly split its children:
+///
+/// ```compile_fail
+/// use peitho_core::pptx::package::{Package, SplitXml};
+/// Package::build(SplitXml::default(), "", "", |_| "", |mut package| {
+///     package.add_master(|_| "<p:cSld/>");
+/// });
+/// ```
+///
 /// A master from another package cannot own a layout:
 ///
 /// ```compile_fail
-/// use peitho_core::pptx::package::{Package, XmlBody};
-/// Package::build(|_| XmlBody::default(), |_| "", |_| "", |mut first| {
-///     let master = first.add_master(first.presentation(), |_| XmlBody::default());
-///     Package::build(|_| XmlBody::default(), |_| "", |_| "", |mut second| {
+/// use peitho_core::pptx::package::{Package, SplitXml};
+/// Package::build(SplitXml::default(), "", "", |_| "", |mut first| {
+///     let master = first.add_master(|_| SplitXml::default());
+///     Package::build(SplitXml::default(), "", "", |_| "", |mut second| {
 ///         second.add_layout(master, |_| "<p:cSld/>");
 ///     });
 /// });
@@ -213,17 +227,17 @@ impl<'package> PartWriter<'_, 'package> {
 /// Nor can an image be attached across package scopes:
 ///
 /// ```compile_fail
-/// use peitho_core::pptx::package::{MediaKind, Package, XmlBody};
-/// Package::build(|_| XmlBody::default(), |_| "", |_| "", |mut first| {
+/// use peitho_core::pptx::package::{MediaKind, Package, SplitXml};
+/// Package::build(SplitXml::default(), "", "", |_| "", |mut first| {
 ///     let mut image = None;
-///     first.add_master(first.presentation(), |body| {
+///     first.add_master(|body| {
 ///         image = Some(body.add_media(b"image", MediaKind::Png).0);
-///         XmlBody::default()
+///         SplitXml::default()
 ///     });
-///     Package::build(|_| XmlBody::default(), |_| "", |_| "", |mut second| {
-///         second.add_master(second.presentation(), |body| {
+///     Package::build(SplitXml::default(), "", "", |_| "", |mut second| {
+///         second.add_master(|body| {
 ///             body.attach_media(image.unwrap());
-///             XmlBody::default()
+///             SplitXml::default()
 ///         });
 ///     });
 /// });
@@ -232,8 +246,8 @@ impl<'package> PartWriter<'_, 'package> {
 /// There is no ownerless media creation operation:
 ///
 /// ```compile_fail
-/// use peitho_core::pptx::package::{MediaKind, Package, XmlBody};
-/// Package::build(|_| XmlBody::default(), |_| "", |_| "", |mut package| {
+/// use peitho_core::pptx::package::{MediaKind, Package, SplitXml};
+/// Package::build(SplitXml::default(), "", "", |_| "", |mut package| {
 ///     package.add_media(b"image", MediaKind::Png);
 /// });
 /// ```
@@ -246,17 +260,14 @@ pub struct Package<'package> {
 }
 
 impl<'package> Package<'package> {
-    /// Create the presentation, shared theme, notes master, standard properties,
-    /// and document metadata before calling `build` with a fresh package brand.
-    /// All three body writers receive an owner and return root-element children.
-    pub fn build<
-        Output,
-        PresentationBody: Into<XmlBody>,
-        ThemeBody: Into<XmlBody>,
-        NotesBody: Into<XmlBody>,
-    >(
-        presentation_body: impl for<'brand> FnOnce(&mut PartWriter<'_, 'brand>) -> PresentationBody,
-        theme_body: impl for<'brand> FnOnce(&mut PartWriter<'_, 'brand>) -> ThemeBody,
+    /// Create the presentation, slide-master theme, notes master and its own
+    /// theme, standard properties, and metadata before entering the build scope.
+    /// Bodies supply root-element children; the notes-master writer also gets
+    /// an owner for media and hyperlinks. Both theme bodies may be identical.
+    pub fn build<Output, NotesBody: Into<String>>(
+        presentation_body: SplitXml,
+        theme_body: impl Into<String>,
+        notes_master_theme_body: impl Into<String>,
         notes_master_body: impl for<'brand> FnOnce(&mut PartWriter<'_, 'brand>) -> NotesBody,
         build: impl for<'brand> FnOnce(Package<'brand>) -> Output,
     ) -> Output {
@@ -264,41 +275,42 @@ impl<'package> Package<'package> {
         let presentation = registry.add_owned(
             None,
             ContentKind::Presentation,
-            PartBody::Xml(XmlBody::default()),
-        );
-        let notes_master = registry.add_owned(
-            Some(presentation),
-            ContentKind::NotesMaster,
-            PartBody::Xml(XmlBody::default()),
+            PartBody::Xml(presentation_body),
         );
         let theme = registry.add_owned(
+            Some(presentation),
+            ContentKind::Theme,
+            PartBody::Xml(SplitXml::new(theme_body, "")),
+        );
+        let notes_master = registry.add_xml(Some(presentation), ContentKind::NotesMaster);
+        registry.add_owned(
             Some(notes_master),
             ContentKind::Theme,
-            PartBody::Xml(XmlBody::default()),
+            PartBody::Xml(SplitXml::new(notes_master_theme_body, "")),
         );
-        for (kind, body) in [
-            (ContentKind::PresProps, ""),
-            (ContentKind::ViewProps, ""),
-            (ContentKind::TableStyles, ""),
+        for kind in [
+            ContentKind::PresProps,
+            ContentKind::ViewProps,
+            ContentKind::TableStyles,
         ] {
-            registry.add_owned(Some(presentation), kind, PartBody::Xml(body.into()));
+            registry.add_xml(Some(presentation), kind);
         }
         registry.add_owned(
             None,
             ContentKind::CoreProperties,
-            PartBody::Xml(
+            PartBody::Xml(SplitXml::new(
                 concat!(
-            "<dc:creator>Peitho</dc:creator><cp:lastModifiedBy>Peitho</cp:lastModifiedBy>",
-            "<dcterms:created xsi:type=\"dcterms:W3CDTF\">1980-01-01T00:00:00Z</dcterms:created>",
-            "<dcterms:modified xsi:type=\"dcterms:W3CDTF\">1980-01-01T00:00:00Z</dcterms:modified>"
-        )
-                .into(),
-            ),
+                    "<dc:creator>Peitho</dc:creator><cp:lastModifiedBy>Peitho</cp:lastModifiedBy>",
+                    "<dcterms:created xsi:type=\"dcterms:W3CDTF\">1980-01-01T00:00:00Z</dcterms:created>",
+                    "<dcterms:modified xsi:type=\"dcterms:W3CDTF\">1980-01-01T00:00:00Z</dcterms:modified>"
+                ),
+                "",
+            )),
         );
         registry.add_owned(
             None,
             ContentKind::AppProperties,
-            PartBody::Xml(XmlBody::default()),
+            PartBody::Xml(SplitXml::new("<Application>Peitho</Application>", "")),
         );
         let mut package = Package {
             registry,
@@ -307,30 +319,23 @@ impl<'package> Package<'package> {
             theme,
             brand: PhantomData,
         };
-        package.write_body(presentation, presentation_body);
-        package.write_body(theme, theme_body);
-        package.write_body(notes_master, notes_master_body);
+        package.write_body(notes_master, |writer| {
+            SplitXml::new(notes_master_body(writer), "")
+        });
         build(package)
-    }
-
-    pub fn presentation(&self) -> PresentationHandle<'package> {
-        PresentationHandle::new(self.presentation)
     }
 
     pub fn notes_master(&self) -> NotesMasterHandle<'package> {
         NotesMasterHandle::new(self.notes_master)
     }
 
-    pub fn add_master<B: Into<XmlBody>>(
+    pub fn add_master(
         &mut self,
-        presentation: PresentationHandle<'package>,
-        body: impl FnOnce(&mut PartWriter<'_, 'package>) -> B,
+        body: impl FnOnce(&mut PartWriter<'_, 'package>) -> SplitXml,
     ) -> MasterHandle<'package> {
-        let master = self.registry.add_owned(
-            Some(presentation.part),
-            ContentKind::Master,
-            PartBody::Xml(XmlBody::default()),
-        );
+        let master = self
+            .registry
+            .add_xml(Some(self.presentation), ContentKind::Master);
         self.registry.relate(
             Some(master),
             RelationshipKind::Theme,
@@ -340,45 +345,41 @@ impl<'package> Package<'package> {
         MasterHandle::new(master)
     }
 
-    pub fn add_layout<B: Into<XmlBody>>(
+    pub fn add_layout<B: Into<String>>(
         &mut self,
         master: MasterHandle<'package>,
         body: impl FnOnce(&mut PartWriter<'_, 'package>) -> B,
     ) -> LayoutHandle<'package> {
-        let layout = self.registry.add_owned(
-            Some(master.part),
-            ContentKind::Layout,
-            PartBody::Xml(XmlBody::default()),
-        );
+        let layout = self
+            .registry
+            .add_xml(Some(master.part), ContentKind::Layout);
         self.registry.relate(
             Some(layout),
             RelationshipKind::Master,
             Target::Internal(master.part),
         );
-        self.write_body(layout, body);
+        self.write_body(layout, |writer| SplitXml::new(body(writer), ""));
         LayoutHandle::new(layout)
     }
 
-    pub fn add_slide<B: Into<XmlBody>>(
+    pub fn add_slide<B: Into<String>>(
         &mut self,
         layout: LayoutHandle<'package>,
         body: impl FnOnce(&mut PartWriter<'_, 'package>) -> B,
     ) -> SlideHandle<'package> {
-        let slide = self.registry.add_owned(
-            Some(self.presentation),
-            ContentKind::Slide,
-            PartBody::Xml(XmlBody::default()),
-        );
+        let slide = self
+            .registry
+            .add_xml(Some(self.presentation), ContentKind::Slide);
         self.registry.relate(
             Some(slide),
             RelationshipKind::Layout,
             Target::Internal(layout.part),
         );
-        self.write_body(slide, body);
+        self.write_body(slide, |writer| SplitXml::new(body(writer), ""));
         SlideHandle::new(slide)
     }
 
-    pub fn add_notes<B: Into<XmlBody>>(
+    pub fn add_notes<B: Into<String>>(
         &mut self,
         slide: SlideHandle<'package>,
         master: NotesMasterHandle<'package>,
@@ -391,11 +392,10 @@ impl<'package> Package<'package> {
         {
             return Err(NotesAlreadyPresent);
         }
-        let notes = NotesSlideHandle::new(self.registry.add_owned(
-            Some(slide.part),
-            ContentKind::NotesSlide,
-            PartBody::Xml(XmlBody::default()),
-        ));
+        let notes = NotesSlideHandle::new(
+            self.registry
+                .add_xml(Some(slide.part), ContentKind::NotesSlide),
+        );
         self.registry.relate(
             Some(notes.part),
             RelationshipKind::Slide,
@@ -406,21 +406,20 @@ impl<'package> Package<'package> {
             RelationshipKind::NotesMaster,
             Target::Internal(master.part),
         );
-        self.write_body(notes.part, body);
+        self.write_body(notes.part, |writer| SplitXml::new(body(writer), ""));
         Ok(notes)
     }
 
-    fn write_body<B: Into<XmlBody>>(
+    fn write_body(
         &mut self,
         owner: PartId,
-        body: impl FnOnce(&mut PartWriter<'_, 'package>) -> B,
+        body: impl FnOnce(&mut PartWriter<'_, 'package>) -> SplitXml,
     ) {
         let xml = body(&mut PartWriter {
             registry: &mut self.registry,
             owner,
             brand: PhantomData,
-        })
-        .into();
+        });
         self.registry.parts[owner.0].body = PartBody::Xml(xml);
     }
 
@@ -508,7 +507,7 @@ impl ContentKind {
             Self::Slide => format!("ppt/slides/slide{ordinal}.xml"),
             Self::NotesMaster => "ppt/notesMasters/notesMaster1.xml".into(),
             Self::NotesSlide => format!("ppt/notesSlides/notesSlide{ordinal}.xml"),
-            Self::Theme => "ppt/theme/theme1.xml".into(),
+            Self::Theme => format!("ppt/theme/theme{ordinal}.xml"),
             Self::PresProps => "ppt/presProps.xml".into(),
             Self::ViewProps => "ppt/viewProps.xml".into(),
             Self::TableStyles => "ppt/tableStyles.xml".into(),
@@ -644,45 +643,64 @@ struct Relationship {
 }
 
 enum PartBody {
-    Xml(XmlBody),
+    Xml(SplitXml),
     Media(Vec<u8>),
 }
 
 struct Part {
     kind: ContentKind,
     name: String,
-    ordinal: u32,
+    numeric_id: Option<u32>,
     body: PartBody,
     relationships: Vec<Relationship>,
 }
 
-#[derive(Default)]
 struct Registry {
     parts: Vec<Part>,
     root_relationships: Vec<Relationship>,
+    next_master_layout_id: u32,
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        Self {
+            parts: Vec::new(),
+            root_relationships: Vec::new(),
+            next_master_layout_id: 2147483648,
+        }
+    }
 }
 
 impl Registry {
+    fn add_xml(&mut self, owner: Option<PartId>, kind: ContentKind) -> PartId {
+        self.add_owned(owner, kind, PartBody::Xml(SplitXml::default()))
+    }
+
     // Every registration requires an existing owner or the package root, and
     // creates its inbound edge before any caller-provided body writer runs.
     fn add_owned(&mut self, owner: Option<PartId>, kind: ContentKind, body: PartBody) -> PartId {
         let count = self
             .parts
             .iter()
-            .filter(|part| match (part.kind, kind) {
-                (ContentKind::Media(_), ContentKind::Media(_)) => true,
-                (existing, new) => existing == new,
-            })
+            .filter(|part| std::mem::discriminant(&part.kind) == std::mem::discriminant(&kind))
             .count();
-        let ordinal = u32::try_from(count)
-            .expect("OPC part count fits u32")
-            .checked_add(1)
-            .expect("OPC part count fits u32");
+        let ordinal = checked_id(count, 1);
+        let numeric_id = match kind {
+            ContentKind::Master | ContentKind::Layout => {
+                let id = self.next_master_layout_id;
+                self.next_master_layout_id = id
+                    .checked_add(1)
+                    .expect("OOXML master/layout identifier range exhausted");
+                Some(id)
+            }
+            ContentKind::Slide => Some(checked_id(count, 256)),
+            _ => None,
+        };
         let id = PartId(self.parts.len());
         self.parts.push(Part {
             kind,
             name: kind.name(ordinal),
-            ordinal,
+            numeric_id,
             body,
             relationships: Vec::new(),
         });
@@ -706,12 +724,7 @@ impl Registry {
         {
             return existing.id;
         }
-        let id = RelationshipId(
-            u32::try_from(relationships.len())
-                .expect("relationship count fits u32")
-                .checked_add(1)
-                .expect("relationship count fits u32"),
-        );
+        let id = RelationshipId(checked_id(relationships.len(), 1));
         relationships.push(Relationship { kind, target, id });
         id
     }
@@ -783,7 +796,6 @@ impl Registry {
         kind: RelationshipKind,
         list_tag: &str,
         item_tag: &str,
-        base: Option<u32>,
     ) -> String {
         let mut items = String::new();
         for relationship in owner
@@ -794,12 +806,8 @@ impl Registry {
             let Target::Internal(target) = relationship.target else {
                 unreachable!("ID lists only contain internal targets")
             };
-            let id = match base {
-                Some(base) => format!(
-                    " id=\"{}\"",
-                    base.checked_add(self.parts[target.0].ordinal)
-                        .expect("OOXML identifier range exhausted")
-                ),
+            let id = match self.parts[target.0].numeric_id {
+                Some(id) => format!(" id=\"{id}\""),
                 None => String::new(),
             };
             items.push_str(&format!("<p:{item_tag}{id} r:id=\"{}\"/>", relationship.id));
@@ -811,7 +819,7 @@ impl Registry {
         }
     }
 
-    fn part_xml(&self, part: &Part, body: &XmlBody) -> String {
+    fn part_xml(&self, part: &Part, body: &SplitXml) -> String {
         let root = part.kind.root();
         let attributes = match part.kind {
             ContentKind::CoreProperties => concat!(
@@ -835,49 +843,34 @@ impl Registry {
                     RelationshipKind::Master,
                     "sldMasterIdLst",
                     "sldMasterId",
-                    Some(2147483647),
                 ));
                 xml.push_str(&self.id_list(
                     part,
                     RelationshipKind::NotesMaster,
                     "notesMasterIdLst",
                     "notesMasterId",
-                    None,
                 ));
-                xml.push_str(&self.id_list(
-                    part,
-                    RelationshipKind::Slide,
-                    "sldIdLst",
-                    "sldId",
-                    Some(255),
-                ));
+                xml.push_str(&self.id_list(part, RelationshipKind::Slide, "sldIdLst", "sldId"));
             }
             ContentKind::Master => xml.push_str(&self.id_list(
                 part,
                 RelationshipKind::Layout,
                 "sldLayoutIdLst",
                 "sldLayoutId",
-                Some(2147483648),
             )),
-            ContentKind::AppProperties => {
-                let slides = self
-                    .parts
-                    .iter()
-                    .filter(|part| part.kind == ContentKind::Slide)
-                    .count();
-                let notes = self
-                    .parts
-                    .iter()
-                    .filter(|part| part.kind == ContentKind::NotesSlide)
-                    .count();
-                xml.push_str(&format!("<Application>Peitho</Application><Slides>{slides}</Slides><Notes>{notes}</Notes>"));
-            }
             _ => {}
         }
         xml.push_str(&body.after_ids);
         xml.push_str(&format!("</{root}>"));
         xml
     }
+}
+
+fn checked_id(count: usize, start: u32) -> u32 {
+    u32::try_from(count)
+        .ok()
+        .and_then(|count| start.checked_add(count))
+        .expect("OPC identifier range exhausted")
 }
 
 fn relative_target(source: &str, target: &str) -> String {

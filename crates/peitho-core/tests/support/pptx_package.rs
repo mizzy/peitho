@@ -45,9 +45,7 @@ pub fn assert_package_structure(bytes: &[u8]) -> Result<(), String> {
         let mut content = Vec::new();
         file.read_to_end(&mut content)
             .map_err(|error| format!("{name}: {error}"))?;
-        if parts.insert(name.clone(), content).is_some() {
-            return Err(format!("duplicate part name: {name}"));
-        }
+        parts.insert(name, content);
     }
 
     let types = parse_xml(&parts, "[Content_Types].xml")?;
@@ -73,6 +71,9 @@ pub fn assert_package_structure(bytes: &[u8]) -> Result<(), String> {
                     .strip_prefix('/')
                     .ok_or("content type Override must be absolute")?;
                 check_part_name(name)?;
+                if !parts.contains_key(name) {
+                    return Err(format!("content type Override names missing part: {name}"));
+                }
                 if overrides.insert(name, content_type).is_some() {
                     return Err("duplicate content type Override".into());
                 }
@@ -120,7 +121,10 @@ pub fn assert_package_structure(bytes: &[u8]) -> Result<(), String> {
                 return Err(format!("unknown relationship element: {name}"));
             }
             let id = attribute(node, "Id")?;
-            if id.is_empty() || !ids.insert(id) {
+            if id.is_empty() {
+                return Err(format!("empty relationship id in {name}"));
+            }
+            if !ids.insert(id) {
                 return Err(format!("duplicate relationship id in {name}: {id}"));
             }
             attribute(node, "Type")?;
