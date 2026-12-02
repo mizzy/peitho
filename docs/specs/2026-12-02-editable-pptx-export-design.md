@@ -257,9 +257,11 @@ would be usable for positioning only — against the goal that the result is
 editable.
 
 - For each placeholder, the layout carries the modal paragraph and run style
-  per list level actually used (`a:lstStyle/a:lvlNpPr` with `a:defRPr`:
+  for levels One through the highest used level (`a:lstStyle/a:lvlNpPr`
+  with `a:defRPr`:
   size, color, bold, italic, resolved `latin`/`ea`, alignment, exact line
-  spacing, space-before, bullet). Mode is taken per property over the runs of
+  spacing, space-before, left margin, first-line indent, bullet). Mode is
+  taken per property over the runs of
   that slot and level across the slides using the layout, weighted by
   character count, ties broken by first deck occurrence.
 - Slides write a property only when it differs from that layout style — the
@@ -268,6 +270,10 @@ editable.
   text carries no run properties at all.
 - `DesignInput` carries these per-placeholder styles, so they are part of the
   slide-independent design half (and what a future `.potx` needs).
+  `TextStyles::new(first: TextStyle, deeper: Vec<TextStyle>)` requires level
+  One and caps deeper styles at eight. Private fields and read-only accessors
+  keep the levels contiguous. Master/default styles explicitly cover One
+  through the maximum used across all layouts.
 
 ### Background and decoration
 
@@ -415,6 +421,15 @@ renderer reads `public_reveal`" sentence is updated in the same PR.
   supplying the bodies separately from `pptx::design::build` would let two different
   `DesignInput`s meet in one package.
 
+Each `LayoutInput` is constructed through
+`LayoutInput::new(name, background_png: Option<PngBytes>, placeholders, page_number)`.
+The constructor rejects duplicate placeholder names and multiple Title
+placeholders with `InvalidDesignValue`; private fields and read-only
+accessors preserve those invariants. `PngBytes::new(bytes)` checks the full
+eight-byte PNG signature and exposes immutable bytes. Each `LayoutParts`
+keeps its branded handle and ordered placeholder definitions together;
+slide emission takes `&LayoutParts`.
+
 #151's measured cause is the regression test: the notes master owns its own
 theme part and the presentation relates to the slide master's theme — pinned
 by the structural checker, which requires exactly one theme relationship per
@@ -479,8 +494,14 @@ invalid relationship sources return errors, including `[Content_Types].xml`.
    `scripts/pptx-powerpoint-check.sh <file.pptx>…` opens each file in
    PowerPoint for Mac and decides from the on-screen window list
    (`CGWindowListCopyWindowInfo`; a document window named after the file vs
-   the nameless repair dialog) — it needs neither Accessibility nor
-   AppleScript automation permission. It is a required step of every task
+   the nameless repair dialog). It requires Screen Recording permission for
+   the terminal app, checked at startup with `CGPreflightScreenCaptureAccess()`;
+   missing permission exits 2 with guidance. Neither Accessibility nor
+   AppleScript automation permission is needed. `opened` must remain stable
+   for three seconds; `repair` needs one second. Unreadable files report
+   `unreadable`; every state other than `opened` fails. `repair` versus
+   `timeout` is best-effort labelling, and a launch timeout warns that a
+   PowerPoint instance may still be running. It is a required step of every task
    that adds XML vocabulary: Task 3 (minimal package and zero-slide design
    package), Tasks 13–15 (text, tables/pictures, links/numbers/notes), and
    Task 16 (full fixtures). The implementer runs it on a Mac with PowerPoint
@@ -569,8 +590,9 @@ What theme export still needs, recorded so it is not rediscovered:
    decision pending); v1 measures real slides, so the measurement contract must
    not assume content exists for every slot when this is added.
 4. **List levels 1–9**: a template must define `a:lvl1pPr`–`a:lvl9pPr` (bullet,
-   indent, size) in the master body style and placeholder list styles. v1 only
-   needs the levels a deck actually uses; theme export must derive all nine.
+   indent, size) in the master body style and placeholder list styles. v1
+   needs levels One through the highest level a deck uses; theme export
+   must derive all nine.
 
 ## File structure
 
@@ -584,6 +606,8 @@ crates/peitho-core/src/pptx/
   slide.rs      slide shapes, runs, tables, pictures, notes slides
   measure.rs    PptxMeasurement contract (serde + ts-rs) + totality check
 crates/peitho-core/src/render.rs   render_pptx_measure_document, MeasureAnnotations
+crates/peitho-core/tests/support/pptx_package.rs   independent checker; literal contracts only
+crates/peitho-core/tests/support/pptx_fixtures.rs  shared emitter-based fixtures
 crates/peitho-core/tests/ooxml-xsd/   vendored ECMA-376 XSDs
 crates/peitho/src/main.rs          ExportCommand::Pptx, export_pptx
 crates/peitho/src/cdp.rs           Runtime.evaluate JSON, clipped screenshot

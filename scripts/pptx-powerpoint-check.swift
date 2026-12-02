@@ -7,6 +7,25 @@ import Foundation
 
 let bundleIdentifier = "com.microsoft.Powerpoint"
 
+enum FileState: String {
+    case opened, repair, timeout, unreadable
+}
+
+struct StableWindowState {
+    private var observed: FileState?
+    private var stableSince: TimeInterval = 0
+
+    mutating func observe(_ current: FileState?, at now: TimeInterval) -> FileState? {
+        if current != observed {
+            observed = current
+            stableSince = now
+        }
+        guard let current else { return nil }
+        let requiredDuration: TimeInterval = current == .opened ? 3 : 1
+        return now - stableSince >= requiredDuration ? current : nil
+    }
+}
+
 func diagnostic(_ text: String) {
     FileHandle.standardError.write(Data((text + "\n").utf8))
 }
@@ -38,7 +57,7 @@ final class LaunchResult {
     }
 }
 
-func windowState(pid: pid_t, file: URL) -> String? {
+func windowState(pid: pid_t, file: URL) -> FileState? {
     guard let windows = CGWindowListCopyWindowInfo(
         [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
     ) as? [[String: Any]] else { return nil }
@@ -47,11 +66,11 @@ func windowState(pid: pid_t, file: URL) -> String? {
             && ($0[kCGWindowLayer as String] as? NSNumber)?.intValue == 0
     }.map { $0[kCGWindowName as String] as? String ?? "" }
     // A repair dialog can coexist with the document window: repair wins.
-    if names.contains("") { return "repair" }
+    if names.contains("") { return .repair }
     let fileNames = [file.lastPathComponent, file.deletingPathExtension().lastPathComponent]
     if names.contains(where: { name in
         fileNames.contains(where: { name == $0 || name.hasPrefix($0 + " — ") })
-    }) { return "opened" }
+    }) { return .opened }
     return nil
 }
 
@@ -75,7 +94,7 @@ func quit(_ application: NSRunningApplication) -> Bool {
     return application.isTerminated
 }
 
-func check(_ file: URL, applicationURL: URL, timeout: TimeInterval) -> (String, Bool) {
+func check(_ file: URL, applicationURL: URL, timeout: TimeInterval) -> (FileState, Bool) {
     let deadline = ProcessInfo.processInfo.systemUptime + timeout
     let result = LaunchResult()
     let configuration = NSWorkspace.OpenConfiguration()
@@ -85,26 +104,29 @@ func check(_ file: URL, applicationURL: URL, timeout: TimeInterval) -> (String, 
         result.set($0, $1)
     }
     while result.get() == nil && ProcessInfo.processInfo.systemUptime < deadline { tick() }
-    guard let (application, error) = result.get(), let application else {
-        diagnostic("PowerPoint launch failed or timed out for \(file.path): \(result.get()?.1?.localizedDescription ?? "no launch result")")
-        return ("timeout", false)
+    let launch = result.get()
+    if ProcessInfo.processInfo.systemUptime >= deadline {
+        diagnostic("PowerPoint launch timed out for \(file.path). A PowerPoint instance may still be running.")
+        if let application = launch?.0 {
+            return (.timeout, quit(application))
+        }
+        return (.timeout, false)
+    }
+    guard let (application, error) = launch, let application else {
+        diagnostic("PowerPoint launch failed for \(file.path): \(launch?.1?.localizedDescription ?? "no application returned")")
+        return (.timeout, false)
     }
     if let error { diagnostic("PowerPoint launch reported: \(error.localizedDescription)") }
     let pid = application.processIdentifier
-    var state = "timeout"
-    var observed: String?
-    var stableSince = ProcessInfo.processInfo.systemUptime
+    var state = FileState.timeout
+    var observation = StableWindowState()
     while !application.isTerminated && ProcessInfo.processInfo.systemUptime < deadline {
         let current = windowState(pid: pid, file: file)
         let now = ProcessInfo.processInfo.systemUptime
-        if current != observed {
-            observed = current
-            stableSince = now
-        }
         // Let transient startup windows settle, and recheck opened windows for
-        // a repair dialog before accepting them.
-        if let current, now - stableSince >= 1 {
-            state = current
+        // three seconds so late repair dialogs are observed (repair needs one).
+        if let stable = observation.observe(current, at: now) {
+            state = stable
             break
         }
         tick()
@@ -117,6 +139,10 @@ func check(_ file: URL, applicationURL: URL, timeout: TimeInterval) -> (String, 
 let arguments = Array(CommandLine.arguments.dropFirst())
 guard !arguments.isEmpty else {
     diagnostic("Usage: pptx-powerpoint-check file.pptx [file.pptx ...]")
+    exit(2)
+}
+guard CGPreflightScreenCaptureAccess() else {
+    diagnostic("Screen Recording permission is required for the terminal app running this check. Enable it in System Settings > Privacy & Security > Screen Recording, then restart the terminal app.")
     exit(2)
 }
 guard !powerpointIsRunning() else {
@@ -137,19 +163,20 @@ var succeeded = true
 var canLaunch = true
 for path in arguments {
     let file = URL(fileURLWithPath: path).standardizedFileURL
-    var state = "timeout"
+    var state = FileState.timeout
     if canLaunch && powerpointIsRunning() {
         diagnostic("PowerPoint started outside this check; refusing to touch that session.")
         canLaunch = false
     }
-    if canLaunch && FileManager.default.isReadableFile(atPath: file.path) {
+    if !FileManager.default.isReadableFile(atPath: file.path) {
+        state = .unreadable
+        diagnostic("Cannot read \(path)")
+    } else if canLaunch {
         let result = check(file, applicationURL: applicationURL, timeout: timeout)
         state = result.0
         canLaunch = result.1
-    } else if canLaunch {
-        diagnostic("Cannot read \(path)")
     }
-    print("\(path): \(state)")
-    if state != "opened" || !canLaunch { succeeded = false }
+    print("\(path): \(state.rawValue)")
+    if state != .opened || !canLaunch { succeeded = false }
 }
 exit(succeeded ? 0 : 1)

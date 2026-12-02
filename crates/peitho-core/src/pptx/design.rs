@@ -3,7 +3,7 @@
 //! All measurements here describe layouts. Slide content, per-page geometry,
 //! and per-page overrides belong to the later slide emitter.
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::fmt;
 
 use super::package::{DesignBodies, DesignXml, LayoutHandle, Package};
@@ -166,6 +166,18 @@ pub enum ListLevel {
 }
 
 impl ListLevel {
+    const ALL: [Self; 9] = [
+        Self::One,
+        Self::Two,
+        Self::Three,
+        Self::Four,
+        Self::Five,
+        Self::Six,
+        Self::Seven,
+        Self::Eight,
+        Self::Nine,
+    ];
+
     pub fn number(self) -> u8 {
         self as u8
     }
@@ -289,34 +301,44 @@ pub struct TextStyle {
     pub bullet: Bullet,
 }
 
-/// Non-empty, unique style definitions, serialized in DrawingML level order.
+/// Level One is required; the following zero to eight levels are contiguous.
+///
+/// ```compile_fail
+/// use peitho_core::pptx::design::{TextStyle, TextStyles};
+/// fn missing_first(deeper: Vec<TextStyle>) {
+///     let _ = TextStyles::new(deeper);
+/// }
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TextStyles(BTreeMap<ListLevel, TextStyle>);
+pub struct TextStyles {
+    first: TextStyle,
+    deeper: Vec<TextStyle>,
+}
 
 impl TextStyles {
-    pub fn new(level: ListLevel, style: TextStyle) -> Self {
-        Self(BTreeMap::from([(level, style)]))
-    }
-
-    /// Reject duplicates without replacing an earlier definition.
-    pub fn add_level(
-        &mut self,
-        level: ListLevel,
-        style: TextStyle,
-    ) -> std::result::Result<(), InvalidDesignValue> {
-        match self.0.entry(level) {
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(style);
-                Ok(())
-            }
-            std::collections::btree_map::Entry::Occupied(_) => {
-                Err(InvalidDesignValue("text style level is already defined"))
-            }
+    pub fn new(
+        first: TextStyle,
+        deeper: Vec<TextStyle>,
+    ) -> std::result::Result<Self, InvalidDesignValue> {
+        if deeper.len() > 8 {
+            return Err(InvalidDesignValue(
+                "text styles may contain at most eight deeper levels",
+            ));
         }
+        Ok(Self { first, deeper })
     }
 
-    pub fn levels(&self) -> &BTreeMap<ListLevel, TextStyle> {
-        &self.0
+    pub fn first(&self) -> &TextStyle {
+        &self.first
+    }
+    pub fn deeper(&self) -> &[TextStyle] {
+        &self.deeper
+    }
+
+    pub fn levels(&self) -> impl Iterator<Item = (ListLevel, &TextStyle)> {
+        ListLevel::ALL
+            .into_iter()
+            .zip(std::iter::once(&self.first).chain(&self.deeper))
     }
 }
 
@@ -349,15 +371,90 @@ pub struct PageNumberInput {
     pub style: TextStyle,
 }
 
+/// Captured PNG bytes with a validated eight-byte signature.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PngBytes(Vec<u8>);
+
+impl PngBytes {
+    /// Check the complete PNG signature at the capture boundary.
+    pub fn new(bytes: impl Into<Vec<u8>>) -> std::result::Result<Self, InvalidDesignValue> {
+        let bytes = bytes.into();
+        if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Err(InvalidDesignValue(
+                "PNG bytes must begin with the eight-byte PNG signature",
+            ));
+        }
+        Ok(Self(bytes))
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+/// A validated layout with unique placeholder names and at most one title.
+///
+/// Placeholder definitions cannot be replaced after validation:
+///
+/// ```compile_fail
+/// use peitho_core::pptx::design::LayoutInput;
+/// fn bypass_validation(mut layout: LayoutInput) {
+///     layout.placeholders.clear();
+/// }
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LayoutInput {
-    pub name: Name,
+    name: Name,
     /// A captured PNG, or inheritance from the slide master's background.
-    pub background_png: Option<Vec<u8>>,
+    background_png: Option<PngBytes>,
     /// HTML declaration order, including picture slots.
-    pub placeholders: Vec<PlaceholderInput>,
+    placeholders: Vec<PlaceholderInput>,
     /// `None` disables the layout's slide-number placeholder.
-    pub page_number: Option<PageNumberInput>,
+    page_number: Option<PageNumberInput>,
+}
+
+impl LayoutInput {
+    pub fn new(
+        name: Name,
+        background_png: Option<PngBytes>,
+        placeholders: Vec<PlaceholderInput>,
+        page_number: Option<PageNumberInput>,
+    ) -> std::result::Result<Self, InvalidDesignValue> {
+        let mut names = BTreeSet::new();
+        let mut has_title = false;
+        for placeholder in &placeholders {
+            if !names.insert(placeholder.name.as_str()) {
+                return Err(InvalidDesignValue("layout has duplicate placeholder names"));
+            }
+            if matches!(placeholder.content, PlaceholderContent::Title(_)) {
+                if has_title {
+                    return Err(InvalidDesignValue(
+                        "layout has more than one title placeholder",
+                    ));
+                }
+                has_title = true;
+            }
+        }
+        Ok(Self {
+            name,
+            background_png,
+            placeholders,
+            page_number,
+        })
+    }
+
+    pub fn name(&self) -> &Name {
+        &self.name
+    }
+    pub fn background_png(&self) -> Option<&PngBytes> {
+        self.background_png.as_ref()
+    }
+    pub fn placeholders(&self) -> &[PlaceholderInput] {
+        &self.placeholders
+    }
+    pub fn page_number(&self) -> Option<&PageNumberInput> {
+        self.page_number.as_ref()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

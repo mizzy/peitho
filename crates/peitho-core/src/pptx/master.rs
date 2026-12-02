@@ -1,10 +1,8 @@
 //! Presentation, theme, and master bodies derived solely from the design.
 
-use std::collections::BTreeSet;
-
 use super::design::{
-    Bullet, DesignInput, FontPair, FontSize, ListLevel, Name, ParagraphIndent, Placeholder,
-    PlaceholderKind, Rect, TextAlignment, TextSpacing, TextStyle, TextStyles, ThemeInput,
+    Bullet, DesignInput, FontPair, FontSize, ParagraphIndent, Rect, TextAlignment, TextSpacing,
+    TextStyle, TextStyles, ThemeInput,
 };
 use super::layout::{placeholder_shape, xml_attribute, GROUP};
 use super::package::SplitXml;
@@ -39,10 +37,10 @@ pub(super) fn notes_master(input: &DesignInput) -> String {
     let styles = default_styles(input, false, 1200);
     let mut shapes = String::new();
     // Notes pages use a fixed portrait size; body idx=1 is the notes-slide seam.
-    for (index, kind, label, frame) in [
+    for (index, kind, label, frame, text_styles) in [
         (
             1,
-            PlaceholderKind::Body,
+            "body",
             "Notes body",
             Rect {
                 x: 457200,
@@ -50,10 +48,11 @@ pub(super) fn notes_master(input: &DesignInput) -> String {
                 width: 5943600,
                 height: 3657600,
             },
+            Some(&styles),
         ),
         (
             2,
-            PlaceholderKind::Picture,
+            "sldImg",
             "Slide image",
             Rect {
                 x: 457200,
@@ -61,10 +60,11 @@ pub(super) fn notes_master(input: &DesignInput) -> String {
                 width: 5943600,
                 height: 3343275,
             },
+            None,
         ),
         (
             3,
-            PlaceholderKind::SlideNumber,
+            "sldNum",
             "Slide number",
             Rect {
                 x: 5943600,
@@ -72,22 +72,10 @@ pub(super) fn notes_master(input: &DesignInput) -> String {
                 width: 457200,
                 height: 228600,
             },
+            Some(&styles),
         ),
     ] {
-        let placeholder = Placeholder {
-            name: Name::new(label).expect("constant is non-empty XML text"),
-            index,
-            kind,
-            frame,
-            text_styles: (kind != PlaceholderKind::Picture).then(|| styles.clone()),
-        };
-        // Slide images occur only on notes pages, never among layout slots.
-        let kind = if kind == PlaceholderKind::Picture {
-            "sldImg"
-        } else {
-            kind.as_str()
-        };
-        shapes.push_str(&placeholder_shape(&placeholder, index + 2, kind));
+        shapes.push_str(&placeholder_shape(label, index, kind, frame, text_styles));
     }
     format!("<p:cSld>{}<p:spTree>{GROUP}{shapes}</p:spTree></p:cSld>{COLOR_MAP}<p:notesStyle>{}</p:notesStyle>", background(input), text_styles(&styles))
 }
@@ -114,21 +102,15 @@ fn default_styles(input: &DesignInput, heading: bool, size: u32) -> TextStyles {
         indent: ParagraphIndent::default(),
         bullet: Bullet::None,
     };
-    let mut levels = BTreeSet::from([ListLevel::One]);
-    for layout in input.layouts() {
-        for placeholder in &layout.placeholders {
-            if let Some(styles) = placeholder.content.text_styles() {
-                levels.extend(styles.levels().keys().copied());
-            }
-        }
-    }
-    let mut styles = TextStyles::new(ListLevel::One, style.clone());
-    for level in levels.into_iter().filter(|level| *level != ListLevel::One) {
-        styles
-            .add_level(level, style.clone())
-            .expect("set contains each level once");
-    }
-    styles
+    let max_depth = input
+        .layouts()
+        .flat_map(|layout| layout.placeholders())
+        .filter_map(|placeholder| placeholder.content.text_styles())
+        .map(|styles| styles.deeper().len())
+        .max()
+        .unwrap_or(0);
+    TextStyles::new(style.clone(), vec![style; max_depth])
+        .expect("validated layout styles have at most eight deeper levels")
 }
 
 pub(super) fn text_styles(styles: &TextStyles) -> String {

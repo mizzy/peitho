@@ -1,8 +1,7 @@
 //! Layout XML prepared from design inputs, before entering the package scope.
 
 use super::design::{
-    LayoutInput, ListLevel, Name, Placeholder, PlaceholderContent, PlaceholderKind, Rect,
-    TextStyles,
+    LayoutInput, Name, Placeholder, PlaceholderContent, PlaceholderKind, PngBytes, Rect, TextStyles,
 };
 use super::master;
 use super::package::{MediaKind, PartWriter};
@@ -22,14 +21,14 @@ pub(super) struct PreparedLayout<'input> {
 pub(super) struct LayoutBody<'input> {
     name: String,
     shapes: String,
-    background_png: Option<&'input [u8]>,
+    background_png: Option<&'input PngBytes>,
 }
 
 impl LayoutBody<'_> {
     pub fn write(self, writer: &mut PartWriter<'_, '_>) -> String {
         let background = match self.background_png {
             Some(png) => {
-                let (_, id) = writer.add_media(png, MediaKind::Png);
+                let (_, id) = writer.add_media(png.as_slice(), MediaKind::Png);
                 format!("<p:bg><p:bgPr><a:blipFill><a:blip r:embed=\"{id}\"/><a:stretch><a:fillRect/></a:stretch></a:blipFill><a:effectLst/></p:bgPr></p:bg>")
             }
             None => String::new(),
@@ -40,7 +39,7 @@ impl LayoutBody<'_> {
 
 pub(super) fn prepare(input: &LayoutInput) -> PreparedLayout<'_> {
     let placeholders: Vec<_> = input
-        .placeholders
+        .placeholders()
         .iter()
         .enumerate()
         .map(|(index, input)| {
@@ -58,41 +57,51 @@ pub(super) fn prepare(input: &LayoutInput) -> PreparedLayout<'_> {
             }
         })
         .collect();
-    let page_number = input.page_number.as_ref().map(|number| Placeholder {
+    let page_number = input.page_number().map(|number| Placeholder {
         name: Name::new("Slide number").expect("constant is non-empty XML text"),
         index: u32::try_from(placeholders.len()).expect("OOXML placeholder index range exhausted"),
         kind: PlaceholderKind::SlideNumber,
         frame: number.frame,
-        text_styles: Some(TextStyles::new(ListLevel::One, number.style.clone())),
+        text_styles: Some(
+            TextStyles::new(number.style.clone(), vec![]).expect("single style fits level limit"),
+        ),
     });
     let mut shapes = String::new();
     for placeholder in placeholders.iter().chain(&page_number) {
         shapes.push_str(&placeholder_shape(
-            placeholder,
-            placeholder
-                .index
-                .checked_add(2)
-                .expect("OOXML shape ID range exhausted"),
+            placeholder.name.as_str(),
+            placeholder.index,
             placeholder.kind.as_str(),
+            placeholder.frame,
+            placeholder.text_styles.as_ref(),
         ));
     }
     PreparedLayout {
         body: LayoutBody {
-            name: xml_attribute(input.name.as_str()),
+            name: xml_attribute(input.name().as_str()),
             shapes,
-            background_png: input.background_png.as_deref(),
+            background_png: input.background_png(),
         },
         placeholders,
         page_number,
     }
 }
 
-pub(super) fn placeholder_shape(placeholder: &Placeholder, shape_id: u32, kind: &str) -> String {
+pub(super) fn placeholder_shape(
+    name: &str,
+    index: u32,
+    kind: &str,
+    frame: Rect,
+    styles: Option<&TextStyles>,
+) -> String {
+    let shape_id = index
+        .checked_add(2)
+        .expect("OOXML shape ID range exhausted");
     let mut xml = format!(
         "<p:sp><p:nvSpPr><p:cNvPr id=\"{shape_id}\" name=\"{}\"/><p:cNvSpPr><a:spLocks noGrp=\"1\"/></p:cNvSpPr><p:nvPr><p:ph type=\"{}\" idx=\"{}\"/></p:nvPr></p:nvSpPr><p:spPr>{}<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom><a:noFill/><a:ln><a:noFill/></a:ln></p:spPr>",
-        xml_attribute(placeholder.name.as_str()), kind, placeholder.index, transform(placeholder.frame),
+        xml_attribute(name), kind, index, transform(frame),
     );
-    if let Some(styles) = &placeholder.text_styles {
+    if let Some(styles) = styles {
         xml.push_str("<p:txBody><a:bodyPr wrap=\"square\" anchor=\"t\" lIns=\"0\" tIns=\"0\" rIns=\"0\" bIns=\"0\"><a:noAutofit/></a:bodyPr><a:lstStyle>");
         xml.push_str(&master::text_styles(styles));
         xml.push_str("</a:lstStyle><a:p/></p:txBody>");
