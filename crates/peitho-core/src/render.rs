@@ -1015,7 +1015,7 @@ fn render_revealed_list_fragment(
         fragment.markdown(),
         |event, range, top_level_item| {
             let reveal_step = if top_level_item {
-                let step = span.start + top_level_item_index;
+                let step = span.list_item_step(top_level_item_index);
                 top_level_item_index += 1;
                 Some(step)
             } else {
@@ -1696,7 +1696,7 @@ fn normalize_markdown_event<'a>(
     }
 }
 
-fn drop_html_comment_event(event: &Event<'_>, in_html_comment: &mut bool) -> bool {
+pub(crate) fn drop_html_comment_event(event: &Event<'_>, in_html_comment: &mut bool) -> bool {
     let raw = if let Event::Html(raw) = event {
         Some(raw.as_ref())
     } else if let Event::InlineHtml(raw) = event {

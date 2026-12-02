@@ -14,6 +14,7 @@ const CODE_TITLE_MARKDOWN_OPTIONS: Options = Options::ENABLE_STRIKETHROUGH;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CodeTitle {
     html: String,
+    text_bearing: bool,
 }
 
 impl CodeTitle {
@@ -29,13 +30,23 @@ impl CodeTitle {
         let events = Parser::new_ext(value, CODE_TITLE_MARKDOWN_OPTIONS).collect::<Vec<_>>();
         let inner = code_title_inner_events(value, &events)
             .map_err(|violation| violation.into_build_error(line))?;
+        let text_bearing = inner.iter().any(|event| {
+            matches!(event, Event::Text(text) | Event::Code(text) if !text.trim().is_empty())
+        });
         let mut rendered = String::new();
         html::push_html(&mut rendered, inner.into_iter());
-        Ok(Self { html: rendered })
+        Ok(Self {
+            html: rendered,
+            text_bearing,
+        })
     }
 
     pub(crate) fn html(&self) -> &str {
         &self.html
+    }
+
+    pub(crate) fn has_text(&self) -> bool {
+        self.text_bearing
     }
 }
 

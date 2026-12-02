@@ -941,6 +941,13 @@ pub struct RevealSpan {
     pub len: usize,
 }
 
+impl RevealSpan {
+    /// The shared parser/renderer list walker supplies the top-level item index.
+    pub(crate) fn list_item_step(self, top_level_index: usize) -> usize {
+        self.start + top_level_index
+    }
+}
+
 impl<S> FragmentKind<S> {
     pub fn default_accepts(&self) -> Accepts {
         match self {
