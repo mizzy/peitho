@@ -2196,6 +2196,67 @@ fn pptx_package_checker_accepts_allowed_notes_master_placeholders() {
 }
 
 #[test]
+fn pptx_placeholder_reference_xml_matches_layout_and_slide_references() {
+    use peitho_core::pptx::design;
+    let (bytes, references) = design::build(&fixtures::design_input(), |package, parts| {
+        let references: Vec<Vec<String>> = parts
+            .layouts()
+            .map(|layout| {
+                layout
+                    .placeholders()
+                    .iter()
+                    .chain(layout.page_number())
+                    .map(|placeholder| placeholder.reference_xml())
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            references[0],
+            [
+                "<p:ph type=\"title\"/>",
+                "<p:ph type=\"body\" idx=\"1\"/>",
+                "<p:ph type=\"pic\" idx=\"2\"/>",
+                "<p:ph type=\"sldNum\" idx=\"3\"/>"
+            ]
+        );
+        assert_eq!(
+            references[1],
+            ["<p:ph type=\"body\" idx=\"1\"/>", "<p:ph type=\"title\"/>"]
+        );
+        Ok((package.finish().unwrap(), references))
+    })
+    .unwrap();
+    let layouts = entries(&bytes);
+    let slides = entries(&fixtures::minimal_package(false));
+    for (index, expected) in references.iter().enumerate() {
+        let number = index + 1;
+        let body = xml(
+            &layouts,
+            &format!("ppt/slideLayouts/slideLayout{number}.xml"),
+        );
+        let layout = Document::parse(&body).unwrap();
+        assert_eq!(
+            layout
+                .descendants()
+                .filter(|node| node.has_tag_name("ph"))
+                .map(|node| &body[node.range()])
+                .collect::<Vec<_>>(),
+            *expected
+        );
+        let body = xml(&slides, &format!("ppt/slides/slide{number}.xml"));
+        let slide = Document::parse(&body).unwrap();
+        assert_eq!(
+            slide
+                .descendants()
+                .filter(|node| node.has_tag_name("ph"))
+                .map(|node| &body[node.range()])
+                .collect::<Vec<_>>(),
+            expected[..2]
+        );
+    }
+}
+
+#[test]
 fn pptx_slide_number_placeholders_contain_deterministic_fields() {
     let bytes = fixtures::design_only_package();
     assert_eq!(bytes, fixtures::design_only_package());
@@ -2297,6 +2358,91 @@ fn pptx_bullet_characters_reject_whitespace_and_controls() {
         assert!(BulletCharacter::new(character).is_err(), "{character:?}");
     }
     assert_eq!(BulletCharacter::new('•').unwrap().get(), '•');
+}
+
+#[test]
+fn pptx_design_errors_identify_rejected_values_and_names() {
+    use peitho_core::pptx::design::{
+        BulletCharacter, DesignInput, FontSize, LayoutInput, LineSpacing, Name, ParagraphIndent,
+        PngBytes, SlideSize, TextStyles, Typeface,
+    };
+    let error = FontSize::new(0).unwrap_err();
+    let standard_error: &dyn std::error::Error = &error;
+    assert_eq!(
+        standard_error.to_string(),
+        "font size 0 is outside 100..=400000 hundredths of a point"
+    );
+    assert_eq!(
+        LineSpacing::new(99).unwrap_err().to_string(),
+        "line spacing 99 is outside 100..=158400 hundredths of a point"
+    );
+    assert!(Typeface::new(" \t")
+        .unwrap_err()
+        .to_string()
+        .contains("\" \\t\""));
+    assert!(Name::new("bad\0name")
+        .unwrap_err()
+        .to_string()
+        .contains("\"bad\\0name\""));
+    assert!(BulletCharacter::new('\t')
+        .unwrap_err()
+        .to_string()
+        .contains("'\\t'"));
+    assert!(SlideSize::new(123, 6858000)
+        .unwrap_err()
+        .to_string()
+        .contains("123"));
+    assert!(ParagraphIndent::new(0, -51206401)
+        .unwrap_err()
+        .to_string()
+        .contains("-51206401"));
+    assert!(PngBytes::new(vec![1, 2])
+        .unwrap_err()
+        .to_string()
+        .contains("[01, 02]"));
+    let style = fixtures::text_style();
+    assert!(TextStyles::new(style.clone(), vec![style; 9])
+        .unwrap_err()
+        .to_string()
+        .contains("9 deeper levels"));
+    let input = fixtures::design_input();
+    let mut body = input.first_layout().placeholders()[1].clone();
+    body.name = Name::new("body").unwrap();
+    assert_eq!(
+        LayoutInput::new(
+            Name::new("Repeated").unwrap(),
+            None,
+            vec![body.clone(), body],
+            None
+        )
+        .unwrap_err()
+        .to_string(),
+        "duplicate placeholder name \"body\""
+    );
+    let title = input.first_layout().placeholders()[0].clone();
+    let mut other_title = title.clone();
+    other_title.name = Name::new("second title").unwrap();
+    let message = LayoutInput::new(
+        Name::new("Two titles").unwrap(),
+        None,
+        vec![title, other_title],
+        None,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(message.contains("\"title\"") && message.contains("\"second title\""));
+    let layout = LayoutInput::new(Name::new("Title").unwrap(), None, vec![], None).unwrap();
+    assert_eq!(
+        DesignInput::new(
+            input.slide_size(),
+            input.theme().clone(),
+            layout.clone(),
+            vec![layout]
+        )
+        .unwrap_err()
+        .to_string(),
+        "duplicate layout name \"Title\""
+    );
 }
 
 #[test]

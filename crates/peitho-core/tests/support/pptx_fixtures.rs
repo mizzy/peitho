@@ -148,18 +148,13 @@ pub fn minimal_package(with_notes: bool) -> Vec<u8> {
                     PlaceholderKind::Body => "Editable body inheriting layout geometry and text styles.",
                     other => panic!("unexpected text fixture placeholder: {other:?}"),
                 };
-                let index_attribute = if placeholder.kind() == PlaceholderKind::Title {
-                    String::new()
-                } else {
-                    format!(" idx=\"{}\"", placeholder.index())
-                };
                 shapes.push_str(&format!(
                     "<p:sp><p:nvSpPr><p:cNvPr id=\"{}\" name=\"{}\"/><p:cNvSpPr/>",
                     placeholder.index() + 2, placeholder.name().as_str(),
                 ));
                 shapes.push_str(&format!(
-                    "<p:nvPr><p:ph type=\"{}\"{index_attribute}/></p:nvPr></p:nvSpPr><p:spPr/>",
-                    placeholder.kind().as_str(),
+                    "<p:nvPr>{}</p:nvPr></p:nvSpPr><p:spPr/>",
+                    placeholder.reference_xml(),
                 ));
                 shapes.push_str(&format!(
                     "<p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>{text}</a:t></a:r></a:p></p:txBody></p:sp>"

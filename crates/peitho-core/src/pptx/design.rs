@@ -14,11 +14,11 @@ pub(super) const SLIDE_NUMBER_NAME: &str = "Slide number";
 
 /// A rejected value at the boundary into the typed design model.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct InvalidDesignValue(&'static str);
+pub struct InvalidDesignValue(String);
 
 impl fmt::Display for InvalidDesignValue {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.0)
+        formatter.write_str(&self.0)
     }
 }
 
@@ -38,7 +38,7 @@ macro_rules! nonempty_text {
             pub fn new(value: impl Into<String>) -> std::result::Result<Self, InvalidDesignValue> {
                 let value = value.into();
                 if value.trim().is_empty() || !value.chars().all(is_xml_character) {
-                    return Err(InvalidDesignValue($error));
+                    return Err(InvalidDesignValue(format!($error, value)));
                 }
                 Ok(Self(value))
             }
@@ -53,12 +53,12 @@ macro_rules! nonempty_text {
 nonempty_text!(
     Name,
     "A non-empty, XML-safe layout or placeholder name.",
-    "design names must be non-empty XML text"
+    "design name {:?} must be non-empty XML text"
 );
 nonempty_text!(
     Typeface,
     "A resolved, non-empty font family, never an empty theme-font fallback.",
-    "typefaces must be non-empty XML text"
+    "typeface {:?} must be non-empty XML text"
 );
 
 /// An opaque RGB color; all three channels are representable without parsing.
@@ -85,9 +85,9 @@ pub struct SlideSize {
 impl SlideSize {
     pub fn new(width: u32, height: u32) -> std::result::Result<Self, InvalidDesignValue> {
         if !(914400..=51206400).contains(&width) || !(914400..=51206400).contains(&height) {
-            return Err(InvalidDesignValue(
-                "slide dimensions must be 914400..=51206400 EMU",
-            ));
+            return Err(InvalidDesignValue(format!(
+                "slide width {width} and height {height} must each be in 914400..=51206400 EMU"
+            )));
         }
         Ok(Self { width, height })
     }
@@ -118,7 +118,7 @@ macro_rules! bounded_value {
         impl $name {
             pub fn new(value: $storage) -> std::result::Result<Self, InvalidDesignValue> {
                 if !($range).contains(&value) {
-                    return Err(InvalidDesignValue($error));
+                    return Err(InvalidDesignValue(format!($error, value)));
                 }
                 Ok(Self(value))
             }
@@ -135,28 +135,28 @@ bounded_value!(
     u32,
     100..=400000,
     "Font size in hundredths of a point (1–4000 pt).",
-    "font size must be 100..=400000 hundredths of a point"
+    "font size {} is outside 100..=400000 hundredths of a point"
 );
 bounded_value!(
     LineSpacing,
     u32,
     100..=158400,
     "Exact line spacing in hundredths of a point (at least 1 pt).",
-    "line spacing must be 100..=158400 hundredths of a point"
+    "line spacing {} is outside 100..=158400 hundredths of a point"
 );
 bounded_value!(
     TextSpacing,
     u32,
     0..=158400,
     "Paragraph spacing in hundredths of a point; zero is allowed.",
-    "text spacing must be 0..=158400 hundredths of a point"
+    "text spacing {} is outside 0..=158400 hundredths of a point"
 );
 bounded_value!(
     BulletStart,
     u16,
     1..=32767,
     "The first number of an automatically numbered list.",
-    "bullet start must be 1..=32767"
+    "bullet start {} is outside 1..=32767"
 );
 
 /// The nine DrawingML list-style levels. Level One also styles ordinary text.
@@ -227,9 +227,9 @@ pub struct ParagraphIndent {
 impl ParagraphIndent {
     pub fn new(margin_left: u32, first_line: i32) -> std::result::Result<Self, InvalidDesignValue> {
         if margin_left > 51206400 || !(-51206400..=51206400).contains(&first_line) {
-            return Err(InvalidDesignValue(
-                "paragraph margins and indents must be within 51206400 EMU",
-            ));
+            return Err(InvalidDesignValue(format!(
+                "paragraph left margin {margin_left} must be in 0..=51206400 EMU; first-line indent {first_line} must be in -51206400..=51206400 EMU"
+            )));
         }
         Ok(Self {
             margin_left,
@@ -252,9 +252,9 @@ pub struct BulletCharacter(char);
 impl BulletCharacter {
     pub fn new(character: char) -> std::result::Result<Self, InvalidDesignValue> {
         if !is_xml_character(character) || character.is_whitespace() || character.is_control() {
-            return Err(InvalidDesignValue(
-                "bullet character must be XML text without whitespace or controls",
-            ));
+            return Err(InvalidDesignValue(format!(
+                "bullet character {character:?} must be XML text without whitespace or controls"
+            )));
         }
         Ok(Self(character))
     }
@@ -332,9 +332,10 @@ impl TextStyles {
         deeper: Vec<TextStyle>,
     ) -> std::result::Result<Self, InvalidDesignValue> {
         if deeper.len() > 8 {
-            return Err(InvalidDesignValue(
-                "text styles may contain at most eight deeper levels",
-            ));
+            return Err(InvalidDesignValue(format!(
+                "text styles have {} deeper levels; at most 8 are supported",
+                deeper.len()
+            )));
         }
         Ok(Self { first, deeper })
     }
@@ -391,9 +392,10 @@ impl PngBytes {
     pub fn new(bytes: impl Into<Vec<u8>>) -> std::result::Result<Self, InvalidDesignValue> {
         let bytes = bytes.into();
         if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-            return Err(InvalidDesignValue(
-                "PNG bytes must begin with the eight-byte PNG signature",
-            ));
+            return Err(InvalidDesignValue(format!(
+                "PNG signature {:02X?} from {} bytes does not match [89, 50, 4E, 47, 0D, 0A, 1A, 0A]",
+                &bytes[..bytes.len().min(8)], bytes.len()
+            )));
         }
         Ok(Self(bytes))
     }
@@ -435,18 +437,23 @@ impl LayoutInput {
         if page_number.is_some() {
             names.insert(SLIDE_NUMBER_NAME);
         }
-        let mut has_title = false;
+        let mut first_title: Option<&str> = None;
         for placeholder in &placeholders {
             if !names.insert(placeholder.name.as_str()) {
-                return Err(InvalidDesignValue("layout has duplicate placeholder names"));
+                return Err(InvalidDesignValue(format!(
+                    "duplicate placeholder name {:?}",
+                    placeholder.name.as_str()
+                )));
             }
             if matches!(placeholder.content, PlaceholderContent::Title(_)) {
-                if has_title {
-                    return Err(InvalidDesignValue(
-                        "layout has more than one title placeholder",
-                    ));
+                if let Some(previous) = first_title {
+                    return Err(InvalidDesignValue(format!(
+                        "multiple title placeholders {previous:?} and {:?} in layout {:?}",
+                        placeholder.name.as_str(),
+                        name.as_str()
+                    )));
                 }
-                has_title = true;
+                first_title = Some(placeholder.name.as_str());
             }
         }
         Ok(Self {
@@ -520,7 +527,10 @@ impl DesignInput {
         let mut names = BTreeSet::from([first_layout.name().as_str()]);
         for layout in &remaining_layouts {
             if !names.insert(layout.name().as_str()) {
-                return Err(InvalidDesignValue("design has duplicate layout names"));
+                return Err(InvalidDesignValue(format!(
+                    "duplicate layout name {:?}",
+                    layout.name().as_str()
+                )));
             }
         }
         Ok(Self {
@@ -559,12 +569,7 @@ pub enum PlaceholderKind {
 
 impl PlaceholderKind {
     pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Title => "title",
-            Self::Body => "body",
-            Self::Picture => "pic",
-            Self::SlideNumber => "sldNum",
-        }
+        layout::PlaceholderType::from(self).as_str()
     }
 }
 
@@ -579,6 +584,12 @@ pub struct Placeholder {
 }
 
 impl Placeholder {
+    /// Reference this layout placeholder from a slide with the same type/index
+    /// pairing. Titles use the schema's implicit index zero.
+    pub fn reference_xml(&self) -> String {
+        layout::PlaceholderType::from(self.kind).reference_xml(self.index)
+    }
+
     pub fn name(&self) -> &Name {
         &self.name
     }

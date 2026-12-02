@@ -445,7 +445,9 @@ check. Private fields and read-only accessors preserve those invariants.
 eight-byte PNG signature and exposes immutable bytes. The bytes are
 signature-checked; decodability is not guaranteed. Each `LayoutParts`
 keeps its branded handle and ordered placeholder definitions together;
-slide emission takes `&LayoutParts`.
+slide emission takes `&LayoutParts` and obtains each `<p:ph .../>` reference
+from `Placeholder::reference_xml()`, sharing the layout emitter's type/index
+pairing and omitted title index.
 
 Layout and notes-master `sldNum` placeholders hold a real field:
 `<a:fld id="{7D01B867-1873-4EE1-85C6-786748B35920}" type="slidenum">`,
@@ -523,7 +525,8 @@ invalid relationship sources return errors, including `[Content_Types].xml`.
    AppleScript automation permission is needed. `opened` must remain stable
    for three seconds; `repair` needs one second. Unreadable files report
    `unreadable`. Once further launches are refused because an external
-   PowerPoint appeared or quitting failed, remaining files report `skipped`.
+   PowerPoint appeared, quitting failed, or a launch failed or timed out,
+   remaining files report `skipped`.
    Every state other than `opened` fails. `repair` versus
    `timeout` is best-effort labelling, and a launch timeout warns that a
    PowerPoint instance may still be running. It is a required step of every task

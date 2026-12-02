@@ -15,6 +15,47 @@ pub(super) const GROUP: &str = concat!(
 
 const SLIDE_NUMBER_FIELD_ID: &str = "{7D01B867-1873-4EE1-85C6-786748B35920}";
 
+/// DrawingML placeholder types, including the notes-only slide image.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlaceholderType {
+    Title,
+    Body,
+    Picture,
+    SlideNumber,
+    SlideImage,
+}
+
+impl From<PlaceholderKind> for PlaceholderType {
+    fn from(kind: PlaceholderKind) -> Self {
+        match kind {
+            PlaceholderKind::Title => Self::Title,
+            PlaceholderKind::Body => Self::Body,
+            PlaceholderKind::Picture => Self::Picture,
+            PlaceholderKind::SlideNumber => Self::SlideNumber,
+        }
+    }
+}
+
+impl PlaceholderType {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Title => "title",
+            Self::Body => "body",
+            Self::Picture => "pic",
+            Self::SlideNumber => "sldNum",
+            Self::SlideImage => "sldImg",
+        }
+    }
+
+    pub(super) fn reference_xml(self, index: u32) -> String {
+        let kind = self.as_str();
+        match self {
+            Self::Title => format!("<p:ph type=\"{kind}\"/>"),
+            _ => format!("<p:ph type=\"{kind}\" idx=\"{index}\"/>"),
+        }
+    }
+}
+
 pub(super) struct PreparedLayout<'input> {
     pub body: LayoutBody<'input>,
     pub placeholders: Vec<Placeholder>,
@@ -80,13 +121,7 @@ pub(super) fn prepare(input: &LayoutInput) -> PreparedLayout<'_> {
     });
     let mut shapes = String::new();
     for placeholder in placeholders.iter().chain(&page_number) {
-        shapes.push_str(&placeholder_shape(
-            placeholder.name.as_str(),
-            placeholder.index,
-            placeholder.kind.as_str(),
-            placeholder.frame,
-            placeholder.text_styles.as_ref(),
-        ));
+        shapes.push_str(&placeholder_shape(placeholder));
     }
     PreparedLayout {
         body: LayoutBody {
@@ -99,30 +134,47 @@ pub(super) fn prepare(input: &LayoutInput) -> PreparedLayout<'_> {
     }
 }
 
-pub(super) fn placeholder_shape(
+fn placeholder_shape(placeholder: &Placeholder) -> String {
+    shape_xml(
+        placeholder.name.as_str(),
+        placeholder.index,
+        placeholder.kind.into(),
+        placeholder.frame,
+        placeholder.text_styles.as_ref(),
+        placeholder.reference_xml(),
+    )
+}
+
+pub(super) fn notes_placeholder_shape(
     name: &str,
     index: u32,
-    kind: &str,
+    kind: PlaceholderType,
     frame: Rect,
     styles: Option<&TextStyles>,
+) -> String {
+    shape_xml(name, index, kind, frame, styles, kind.reference_xml(index))
+}
+
+fn shape_xml(
+    name: &str,
+    index: u32,
+    kind: PlaceholderType,
+    frame: Rect,
+    styles: Option<&TextStyles>,
+    reference_xml: String,
 ) -> String {
     let shape_id = index
         .checked_add(2)
         .expect("OOXML shape ID range exhausted");
-    let index_attribute = if kind == "title" {
-        String::new()
-    } else {
-        format!(" idx=\"{index}\"")
-    };
     let mut xml = format!(
-        "<p:sp><p:nvSpPr><p:cNvPr id=\"{shape_id}\" name=\"{}\"/><p:cNvSpPr><a:spLocks noGrp=\"1\"/></p:cNvSpPr><p:nvPr><p:ph type=\"{kind}\"{index_attribute}/></p:nvPr></p:nvSpPr><p:spPr>{}<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom><a:noFill/><a:ln><a:noFill/></a:ln></p:spPr>",
+        "<p:sp><p:nvSpPr><p:cNvPr id=\"{shape_id}\" name=\"{}\"/><p:cNvSpPr><a:spLocks noGrp=\"1\"/></p:cNvSpPr><p:nvPr>{reference_xml}</p:nvPr></p:nvSpPr><p:spPr>{}<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom><a:noFill/><a:ln><a:noFill/></a:ln></p:spPr>",
         xml_attribute(name), transform(frame),
     );
     if let Some(styles) = styles {
         xml.push_str("<p:txBody><a:bodyPr wrap=\"square\" anchor=\"t\" lIns=\"0\" tIns=\"0\" rIns=\"0\" bIns=\"0\"><a:noAutofit/></a:bodyPr><a:lstStyle>");
         xml.push_str(&master::text_styles(styles));
         xml.push_str("</a:lstStyle>");
-        if kind == "sldNum" {
+        if kind == PlaceholderType::SlideNumber {
             xml.push_str(&format!("<a:p><a:fld id=\"{SLIDE_NUMBER_FIELD_ID}\" type=\"slidenum\">{}<a:pPr/><a:t>‹#›</a:t></a:fld></a:p>", master::run_properties(styles.first(), "rPr")));
         } else {
             xml.push_str("<a:p/>");
