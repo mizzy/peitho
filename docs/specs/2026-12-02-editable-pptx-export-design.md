@@ -493,10 +493,20 @@ within each part, including non-visual properties in DrawingML pictures.
 2. **Schema**: each generated XML part is validated with `xmllint --schema`
    against the ECMA-376 Transitional XSDs (PresentationML, DrawingML, shared
    types, relationships, content types), vendored under
-   `crates/peitho-core/tests/ooxml-xsd/`. `docProps/core.xml` is the one
-   exception: its schema imports the Dublin Core XSDs, which are not part of
-   ECMA-376, and the part is a constant, so it is pinned byte-for-byte by a
-   literal test instead of vendoring three more schemas. Whether Microsoft's
+   `crates/peitho-core/tests/ooxml-xsd/` and excluded from published crates.
+   PresentationML and DrawingML main roots use `transitional/pml.xsd` directly:
+   its import closure needs no location-less import, so no validation driver
+   is used. `--nonet` and `XML_CATALOG_FILES` pointing at an empty local OASIS
+   catalog keep validation offline and displace the system catalog. Unknown
+   root namespaces, including WordprocessingML, fail. Parse, namespace, and
+   schema diagnostics are collected across parts. `docProps/core.xml` is the
+   one exception: its schema imports Dublin Core XSDs outside ECMA-376, so the
+   independent checker accepts it only when all its bytes match a checker-owned
+   literal. Any difference records a failure naming the ZIP path. A literal
+   regression test covers the minimal and zero-slide fixtures and a one-character
+   mutation; no Dublin Core schemas are vendored. Per-file checksums cover only
+   the upstream schema trees, ignoring local documentation and OS/editor metadata.
+   Whether Microsoft's
    Open XML SDK validator adds signal is measured, not assumed: Task 19 runs
    it once against the reproduced #151 package (shared theme); it joins CI
    only if it flags that package, because the XSDs do not. Runs in CI for a fixture matrix

@@ -13,6 +13,16 @@ const RELATIONSHIPS: &str = "http://schemas.openxmlformats.org/package/2006/rela
 const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const P: &str = "http://schemas.openxmlformats.org/presentationml/2006/main";
 const A: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
+const CORE_PROPERTIES: &str = concat!(
+    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>",
+    "<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" ",
+    "xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:dcterms=\"http://purl.org/dc/terms/\" ",
+    "xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">",
+    "<dc:creator>Peitho</dc:creator><cp:lastModifiedBy>Peitho</cp:lastModifiedBy>",
+    "<dcterms:created xsi:type=\"dcterms:W3CDTF\">1980-01-01T00:00:00Z</dcterms:created>",
+    "<dcterms:modified xsi:type=\"dcterms:W3CDTF\">1980-01-01T00:00:00Z</dcterms:modified>",
+    "</cp:coreProperties>"
+);
 
 // Literal OPC contracts, deliberately independent of the exporter's enums.
 const INTERNAL_TARGET_TYPES: &[(&str, &[&str])] = &[
@@ -222,53 +232,84 @@ struct Relationship {
 /// Only the byte-pinned core properties have no schema; binary media have no XML.
 pub fn assert_package_xsd(bytes: &[u8]) -> Result<(), String> {
     let parts = package_parts(bytes)?;
-    let types = parse_xml(&parts, "[Content_Types].xml")?;
+    let mut failures = Vec::new();
+    // Keep checking other parts when content types are malformed or missing.
+    // Known binary extensions identify media when its type cannot be read.
+    let types = match parse_xml(&parts, "[Content_Types].xml") {
+        Ok(types) => Some(types),
+        Err(error) => {
+            failures.push(error);
+            None
+        }
+    };
+    let mut content_types_failed = types.is_none();
     let schemas = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/ooxml-xsd");
     let catalog = url::Url::from_file_path(schemas.join("catalog.xml"))
         .map_err(|()| "invalid local catalog path".to_owned())?;
     let extracted = tempfile::tempdir().map_err(|error| error.to_string())?;
-    let mut failures = Vec::new();
     for (name, bytes) in &parts {
+        if name == "[Content_Types].xml" && types.is_none() {
+            continue;
+        }
+        if name == "docProps/core.xml" {
+            if bytes == CORE_PROPERTIES.as_bytes() {
+                continue;
+            }
+            failures.push(format!(
+                "{name}: core properties differ from the expected literal"
+            ));
+            continue;
+        }
         let extension = name.rsplit_once('.').map(|(_, extension)| extension);
         let absolute_name = format!("/{name}");
-        let content_type = types
-            .root_element()
-            .children()
-            .find(|node| {
-                node.has_tag_name((CONTENT_TYPES, "Override"))
-                    && node.attribute("PartName") == Some(absolute_name.as_str())
-            })
-            .or_else(|| {
-                types.root_element().children().find(|node| {
-                    node.has_tag_name((CONTENT_TYPES, "Default"))
-                        && node.attribute("Extension") == extension
+        let content_type = types.as_ref().and_then(|types| {
+            types
+                .root_element()
+                .children()
+                .find(|node| {
+                    node.has_tag_name((CONTENT_TYPES, "Override"))
+                        && node.attribute("PartName") == Some(absolute_name.as_str())
                 })
-            })
-            .and_then(|node| node.attribute("ContentType"));
+                .or_else(|| {
+                    types.root_element().children().find(|node| {
+                        node.has_tag_name((CONTENT_TYPES, "Default"))
+                            && node.attribute("Extension") == extension
+                    })
+                })
+                .and_then(|node| node.attribute("ContentType"))
+        });
         if !matches!(extension, Some("xml" | "rels"))
-            && matches!(content_type, Some("image/png" | "image/jpeg" | "image/gif"))
+            && (matches!(content_type, Some("image/png" | "image/jpeg" | "image/gif"))
+                || (content_types_failed
+                    && content_type.is_none()
+                    && matches!(extension, Some("png" | "jpeg" | "gif"))))
         {
             continue;
         }
-        let document = parse_xml(&parts, name)?;
+        let document = match parse_xml(&parts, name) {
+            Ok(document) => document,
+            Err(error) => {
+                failures.push(error);
+                continue;
+            }
+        };
         let root = document.root_element();
         let schema = match root.tag_name().namespace() {
-            Some(P | A) => "validate-presentation.xsd",
+            Some(P | A) => "transitional/pml.xsd",
             Some(CONTENT_TYPES) => "opc/opc-contentTypes.xsd",
             Some(RELATIONSHIPS) => "opc/opc-relationships.xsd",
             Some("http://schemas.openxmlformats.org/officeDocument/2006/extended-properties") => {
                 "transitional/shared-documentPropertiesExtended.xsd"
             }
-            Some("http://schemas.openxmlformats.org/package/2006/metadata/core-properties")
-                if name == "docProps/core.xml" && root.tag_name().name() == "coreProperties" =>
-            {
-                continue
-            }
             namespace => {
-                return Err(format!(
+                if name == "[Content_Types].xml" {
+                    content_types_failed = true;
+                }
+                failures.push(format!(
                     "{name}: unrecognized root namespace {namespace:?} on {}",
                     root.tag_name().name()
-                ))
+                ));
+                continue;
             }
         };
         let path = extracted.path().join(name);
@@ -285,6 +326,9 @@ pub fn assert_package_xsd(bytes: &[u8]) -> Result<(), String> {
                 "{name}: cannot run xmllint: {error}. Install libxml2-utils (Ubuntu: sudo apt-get install libxml2-utils). macOS provides /usr/bin/xmllint; Homebrew also offers brew install libxml2."
             ))?;
         if !output.status.success() {
+            if name == "[Content_Types].xml" {
+                content_types_failed = true;
+            }
             failures.push(format!(
                 "{name}: xmllint --nonet --noout --schema {schema} failed ({}):\n{}",
                 output.status,

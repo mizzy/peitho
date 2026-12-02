@@ -1,4 +1,3 @@
-# Preserve upstream bytes, including CRLF, on every Git checkout.
-transitional/*.xsd -text linguist-vendored
-opc/*.xsd -text linguist-vendored
-w3c/*.xsd -text linguist-vendored
+# Preserve all vendor-directory bytes, including CRLF, on every Git checkout.
+* -text
+*.xsd linguist-vendored

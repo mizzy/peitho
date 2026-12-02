@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::io::{Cursor, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use roxmltree::Document;
 use sha2::{Digest, Sha256};
@@ -14,6 +14,12 @@ mod fixtures;
 mod support;
 
 fn change_part(bytes: &[u8], path: &str, change: impl FnOnce(&str) -> String) -> Vec<u8> {
+    change_part_bytes(bytes, path, |content| {
+        change(std::str::from_utf8(content).unwrap()).into_bytes()
+    })
+}
+
+fn change_part_bytes(bytes: &[u8], path: &str, change: impl FnOnce(&[u8]) -> Vec<u8>) -> Vec<u8> {
     let mut archive = ZipArchive::new(Cursor::new(bytes)).unwrap();
     let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
     let mut change = Some(change);
@@ -22,7 +28,7 @@ fn change_part(bytes: &[u8], path: &str, change: impl FnOnce(&str) -> String) ->
         let mut content = Vec::new();
         part.read_to_end(&mut content).unwrap();
         if part.name() == path {
-            content = change.take().unwrap()(std::str::from_utf8(&content).unwrap()).into_bytes();
+            content = change.take().unwrap()(&content);
         }
         writer
             .start_file(part.name(), SimpleFileOptions::default())
@@ -74,6 +80,7 @@ fn pptx_xsd_validates_minimal_package_and_rejects_wrong_order() {
     assert!(error.contains(path), "{error}");
     assert!(error.contains("Schemas validity error"), "{error}");
     assert!(error.contains("sldSz"), "{error}");
+    assert!(error.contains("--schema transitional/pml.xsd"), "{error}");
 }
 
 #[test]
@@ -86,28 +93,18 @@ fn pptx_design_only_package_is_valid() {
 
 #[test]
 fn pptx_core_properties_are_literal() {
-    let expected = concat!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>",
-        "<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" ",
-        "xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:dcterms=\"http://purl.org/dc/terms/\" ",
-        "xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">",
-        "<dc:creator>Peitho</dc:creator><cp:lastModifiedBy>Peitho</cp:lastModifiedBy>",
-        "<dcterms:created xsi:type=\"dcterms:W3CDTF\">1980-01-01T00:00:00Z</dcterms:created>",
-        "<dcterms:modified xsi:type=\"dcterms:W3CDTF\">1980-01-01T00:00:00Z</dcterms:modified>",
-        "</cp:coreProperties>"
-    );
     for bytes in [
         fixtures::minimal_package(true),
         fixtures::design_only_package(),
     ] {
-        let mut archive = ZipArchive::new(Cursor::new(bytes)).unwrap();
-        let mut actual = Vec::new();
-        archive
-            .by_name("docProps/core.xml")
-            .unwrap()
-            .read_to_end(&mut actual)
-            .unwrap();
-        assert_eq!(actual, expected.as_bytes());
+        support::assert_package_xsd(&bytes).unwrap();
+        let path = "docProps/core.xml";
+        let invalid = change_part(&bytes, path, |xml| {
+            assert!(xml.contains("<dc:creator>Peitho</dc:creator>"));
+            xml.replacen("Peitho", "Peithx", 1)
+        });
+        let error = support::assert_package_xsd(&invalid).unwrap_err();
+        assert!(error.contains(path), "{error}");
     }
 }
 
@@ -121,11 +118,6 @@ fn pptx_xsd_rejects_unrecognized_root_namespaces() {
             "urn:unknown-generated-part",
         ),
         (
-            "docProps/core.xml",
-            "http://schemas.openxmlformats.org/package/2006/metadata/core-properties",
-            "urn:unknown-generated-part",
-        ),
-        (
             "docProps/app.xml",
             "http://schemas.openxmlformats.org/officeDocument/2006/extended-properties",
             "",
@@ -136,6 +128,96 @@ fn pptx_xsd_rejects_unrecognized_root_namespaces() {
         assert!(error.contains(path), "{error}");
         assert!(error.contains("unrecognized root namespace"), "{error}");
     }
+}
+
+#[test]
+fn pptx_xsd_rejects_wordprocessingml_root_parts() {
+    let path = "ppt/presentation.xml";
+    let bytes = change_part(&fixtures::minimal_package(false), path, |_| {
+        "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body/></w:document>".into()
+    });
+    let error = support::assert_package_xsd(&bytes).unwrap_err();
+    assert!(error.contains(path), "{error}");
+    assert!(error.contains("unrecognized root namespace"), "{error}");
+}
+
+#[test]
+fn pptx_xsd_catalog_only_displaces_the_system_catalog() {
+    let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/ooxml-xsd");
+    let xml = std::fs::read_to_string(directory.join("catalog.xml")).unwrap();
+    let document = Document::parse(&xml).unwrap();
+    let root = document.root_element();
+    assert!(root.has_tag_name(("urn:oasis:names:tc:entity:xmlns:xml:catalog", "catalog")));
+    assert_eq!(root.children().filter(|node| node.is_element()).count(), 0);
+}
+
+#[test]
+fn pptx_xsd_reports_schema_namespace_and_parse_failures_together() {
+    for content_types in [
+        "<Types",
+        "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\" invalid=\"1\"/>",
+    ] {
+        let bytes = change_part(&fixtures::minimal_package(false), "[Content_Types].xml", |_| {
+            content_types.into()
+        });
+        let bytes = change_part(&bytes, "docProps/app.xml", |_| "<unknown xmlns=\"urn:unknown\"/>".into());
+        let bytes = change_part(&bytes, "ppt/slides/slide1.xml", |_| "<broken".into());
+        let bytes = change_part(&bytes, "ppt/theme/theme2.xml", |xml| {
+            xml.replacen("<a:clrScheme ", "<a:clrScheme invalid=\"1\" ", 1)
+        });
+        let error = support::assert_package_xsd(&bytes).unwrap_err();
+        for path in ["[Content_Types].xml", "docProps/app.xml", "ppt/slides/slide1.xml", "ppt/theme/theme2.xml"] {
+            assert!(error.contains(path), "missing {path}: {error}");
+        }
+        assert!(error.contains("Schemas validity error"), "{error}");
+        assert!(error.contains("unrecognized root namespace"), "{error}");
+        assert!(!error.contains("ppt/media/image1.png"), "binary media must not become a parse failure: {error}");
+    }
+}
+
+#[test]
+fn pptx_xsd_reports_missing_content_types_and_other_bad_parts() {
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    writer
+        .start_file("docProps/app.xml", SimpleFileOptions::default())
+        .unwrap();
+    writer
+        .write_all(b"<unknown xmlns=\"urn:unknown\"/>")
+        .unwrap();
+    let bytes = writer.finish().unwrap().into_inner();
+    let error = support::assert_package_xsd(&bytes).unwrap_err();
+    assert!(
+        error.contains("missing XML part: [Content_Types].xml"),
+        "{error}"
+    );
+    assert!(error.contains("docProps/app.xml"), "{error}");
+    assert!(error.contains("unrecognized root namespace"), "{error}");
+}
+
+#[test]
+fn pptx_xsd_does_not_skip_unknown_xml_with_an_undeclared_media_extension() {
+    let bytes = change_part(
+        &fixtures::minimal_package(false),
+        "[Content_Types].xml",
+        |xml| {
+            let document = Document::parse(xml).unwrap();
+            let png_default = document
+                .root_element()
+                .children()
+                .find(|node| node.attribute("Extension") == Some("png"))
+                .unwrap();
+            let mut changed = xml.to_owned();
+            changed.replace_range(png_default.range(), "");
+            changed
+        },
+    );
+    let path = "ppt/media/image1.png";
+    let bytes = change_part_bytes(&bytes, path, |_| {
+        b"<unknown xmlns=\"urn:unknown\"/>".to_vec()
+    });
+    let error = support::assert_package_xsd(&bytes).unwrap_err();
+    assert!(error.contains(path), "{error}");
+    assert!(error.contains("unrecognized root namespace"), "{error}");
 }
 
 #[test]
@@ -198,36 +280,114 @@ fn pptx_xsd_missing_xmllint_is_a_failure_with_installation_help() {
 #[test]
 fn pptx_xsd_sha256sums_match_vendored_files() {
     let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/ooxml-xsd");
-    let manifest = std::fs::read_to_string(directory.join("SHA256SUMS")).unwrap();
+    verify_schema_checksums(&directory).unwrap();
+}
+
+fn is_upstream_schema(path: &str) -> bool {
+    let Some((directory, filename)) = path.split_once('/') else {
+        return false;
+    };
+    matches!(directory, "transitional" | "opc")
+        && !filename.contains('/')
+        && filename.ends_with(".xsd")
+}
+
+fn verify_schema_checksums(directory: &Path) -> Result<(), String> {
+    let manifest =
+        std::fs::read_to_string(directory.join("SHA256SUMS")).map_err(|error| error.to_string())?;
     let mut recorded = BTreeSet::new();
     for line in manifest.lines() {
-        let (expected, path) = line.split_once("  ").expect("sha256sum format");
-        assert_eq!(expected.len(), 64, "{path}");
-        assert!(
-            recorded.insert(path.to_owned()),
-            "duplicate checksum: {path}"
-        );
-        let bytes = std::fs::read(directory.join(path)).unwrap();
+        let (expected, path) = line.split_once("  ").ok_or("invalid sha256sum format")?;
+        if !is_upstream_schema(path) || expected.len() != 64 || !recorded.insert(path.to_owned()) {
+            return Err(format!("invalid or duplicate checksum: {path}"));
+        }
+        let bytes =
+            std::fs::read(directory.join(path)).map_err(|error| format!("{path}: {error}"))?;
         let actual: String = Sha256::digest(bytes)
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
-        assert_eq!(actual, expected, "{path}");
+        if actual != expected {
+            return Err(format!("checksum mismatch: {path}"));
+        }
     }
-    let actual: BTreeSet<_> = walkdir::WalkDir::new(&directory)
-        .into_iter()
-        .map(|entry| entry.unwrap())
-        .filter(|entry| entry.file_type().is_file() && entry.file_name() != "SHA256SUMS")
-        .map(|entry| {
-            entry
-                .path()
-                .strip_prefix(&directory)
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .replace('\\', "/")
-        })
-        .collect();
-    assert!(!recorded.is_empty());
-    assert_eq!(recorded, actual, "every vendored file needs a checksum");
+    let mut actual = BTreeSet::new();
+    for subdirectory in ["transitional", "opc"] {
+        let entries = std::fs::read_dir(directory.join(subdirectory))
+            .map_err(|error| format!("{subdirectory}: {error}"))?;
+        for entry in entries {
+            let entry = entry.map_err(|error| error.to_string())?;
+            let path = format!("{subdirectory}/{}", entry.file_name().to_string_lossy());
+            if is_upstream_schema(&path)
+                && entry
+                    .file_type()
+                    .map_err(|error| error.to_string())?
+                    .is_file()
+            {
+                actual.insert(path);
+            }
+        }
+    }
+    if recorded.is_empty() || recorded != actual {
+        return Err(format!(
+            "checksum inventory mismatch: recorded {recorded:?}, actual {actual:?}"
+        ));
+    }
+    Ok(())
+}
+
+fn checksum_fixture() -> tempfile::TempDir {
+    let directory = tempfile::tempdir().unwrap();
+    let mut manifest = String::new();
+    for (path, bytes) in [
+        ("transitional/example.xsd", b"transitional".as_slice()),
+        ("opc/example.xsd", b"opc".as_slice()),
+    ] {
+        let path_on_disk = directory.path().join(path);
+        std::fs::create_dir_all(path_on_disk.parent().unwrap()).unwrap();
+        std::fs::write(path_on_disk, bytes).unwrap();
+        let digest: String = Sha256::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        manifest.push_str(&format!("{digest}  {path}\n"));
+    }
+    std::fs::write(directory.path().join("SHA256SUMS"), manifest).unwrap();
+    directory
+}
+
+#[test]
+fn pptx_xsd_checksums_ignore_local_metadata_and_untracked_files() {
+    let directory = checksum_fixture();
+    for path in [
+        ".DS_Store",
+        "transitional/.DS_Store",
+        "transitional/.example.xsd.swp",
+        "README.md",
+        "catalog.xml",
+        "LICENSE-ECMA.txt",
+        ".gitattributes",
+    ] {
+        std::fs::write(directory.path().join(path), "local data").unwrap();
+    }
+    verify_schema_checksums(directory.path()).unwrap();
+}
+
+#[test]
+fn pptx_xsd_checksums_reject_changed_missing_and_unlisted_schemas() {
+    for mutation in ["changed", "missing", "unlisted"] {
+        let directory = checksum_fixture();
+        let path = if mutation == "unlisted" {
+            "transitional/unlisted.xsd"
+        } else {
+            "transitional/example.xsd"
+        };
+        if mutation == "missing" {
+            std::fs::remove_file(directory.path().join(path)).unwrap();
+        } else {
+            std::fs::write(directory.path().join(path), "changed bytes").unwrap();
+        }
+        let error = verify_schema_checksums(directory.path()).unwrap_err();
+        assert!(error.contains(path), "{mutation}: {error}");
+    }
 }
