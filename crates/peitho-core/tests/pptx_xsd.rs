@@ -203,6 +203,16 @@ fn pptx_xsd_passes_nonet_and_displaces_the_inherited_catalog() {
         assert!(error.contains("Skipping the import"), "{error}");
         return;
     }
+    let real_xmllint = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|directory| directory.join("xmllint"))
+        .find(|path| {
+            path.is_file()
+                && std::fs::metadata(path)
+                    .is_ok_and(|metadata| metadata.permissions().mode() & 0o111 != 0)
+        })
+        .expect("xmllint must be installed on PATH (Ubuntu: install libxml2-utils)")
+        .canonicalize()
+        .unwrap();
     let copied = copied_schema_tree();
     let pml = copied.path().join("transitional/pml.xsd");
     let schema = std::fs::read_to_string(&pml).unwrap();
@@ -235,7 +245,7 @@ if [ "$XML_CATALOG_FILES" != "$PEITHO_TEST_XSD_EXPECTED_CATALOG" ]; then
   exit 65
 fi
 printf 'checked\n' >> "$PEITHO_TEST_XSD_COMMAND_LOG"
-exec /usr/bin/xmllint "$@"
+exec "$PEITHO_TEST_REAL_XMLLINT" "$@"
 "#,
     )
     .unwrap();
@@ -256,6 +266,7 @@ exec /usr/bin/xmllint "$@"
         .env("PEITHO_TEST_XSD_REMOTE_ROOT", copied.path())
         .env("PEITHO_TEST_XSD_EXPECTED_CATALOG", catalog.as_str())
         .env("PEITHO_TEST_XSD_COMMAND_LOG", &command_log)
+        .env("PEITHO_TEST_REAL_XMLLINT", real_xmllint)
         .output()
         .unwrap();
     assert!(
@@ -270,23 +281,29 @@ exec /usr/bin/xmllint "$@"
 fn pptx_package_xml_declarations_require_utf8_encoding() {
     let bytes = fixtures::minimal_package(false);
     let path = "ppt/slides/slide1.xml";
-    let invalid = change_part(&bytes, path, |xml| {
-        assert!(xml.contains("encoding=\"UTF-8\""));
-        assert!(xml.contains("Inherited title"));
-        xml.replacen("encoding=\"UTF-8\"", "encoding='ISO-8859-1'", 1)
-            .replacen("Inherited title", "Café", 1)
-    });
-    for error in [
-        support::assert_package_structure(&invalid).unwrap_err(),
-        support::assert_package_xsd(&invalid).unwrap_err(),
-        support::assert_package_valid(&invalid).unwrap_err(),
-    ] {
-        assert!(error.contains(path), "{error}");
-        assert!(error.contains("encoding must be UTF-8"), "{error}");
-        assert!(error.contains("ISO-8859-1"), "{error}");
+    for whitespace in [" ", "\t", "\n", "\r"] {
+        let invalid = change_part(&bytes, path, |xml| {
+            assert!(xml.contains("Inherited title"));
+            let (_, body) = xml.split_once("?>").unwrap();
+            format!(
+                "<?xml{whitespace}version='1.0' encoding='ISO-8859-1'?>{}",
+                body.replacen("Inherited title", "Café", 1)
+            )
+        });
+        for error in [
+            support::assert_package_structure(&invalid).unwrap_err(),
+            support::assert_package_xsd(&invalid).unwrap_err(),
+            support::assert_package_valid(&invalid).unwrap_err(),
+        ] {
+            assert!(error.contains(path), "{error}");
+            assert!(error.contains("encoding must be UTF-8"), "{error}");
+            assert!(error.contains("ISO-8859-1"), "{error}");
+        }
     }
     for declaration in [
         "<?xml version='1.0' encoding = 'uTf-8'?>",
+        "<?xml\tversion='1.0' encoding='UTF-8'?>",
+        "<?xml\nversion='1.0' encoding='utf-8'?>",
         "\u{feff}<?xml version='1.0' encoding='utf-8'?>",
         "<?xml version='1.0'?>",
         "",
@@ -299,6 +316,45 @@ fn pptx_package_xml_declarations_require_utf8_encoding() {
     }
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/ooxml-xsd");
     support::assert_package_valid_with(&bytes, &root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn pptx_xsd_rejects_nonzero_exit_even_with_exact_success_stderr() {
+    use std::os::unix::fs::PermissionsExt;
+    if std::env::var_os("PEITHO_TEST_XSD_NONZERO_EXIT").is_some() {
+        let error = support::assert_package_xsd(&fixtures::design_only_package()).unwrap_err();
+        assert!(error.contains("exit status: 7"), "{error}");
+        assert!(error.contains("validates\n"), "{error}");
+        return;
+    }
+    let proxy = tempfile::tempdir().unwrap();
+    let executable = proxy.path().join("xmllint");
+    std::fs::write(
+        &executable,
+        r#"#!/bin/sh
+for pptx_arg do pptx_part=$pptx_arg; done
+printf '%s validates\n' "$pptx_part" >&2
+exit 7
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "pptx_xsd_rejects_nonzero_exit_even_with_exact_success_stderr",
+            "--nocapture",
+        ])
+        .env("PATH", proxy.path())
+        .env("PEITHO_TEST_XSD_NONZERO_EXIT", "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]

@@ -359,9 +359,9 @@ pub fn assert_package_xsd_with(bytes: &[u8], schema_root: &Path) -> Result<(), S
                 "{name}: cannot run xmllint: {error}. Install libxml2-utils (Ubuntu: sudo apt-get install libxml2-utils). macOS provides /usr/bin/xmllint; Homebrew also offers brew install libxml2."
             ))?;
         let expected_stderr = format!("{} validates\n", path.display());
-        // Native xmllint errors/nonzero exits change stderr too. Its exact
-        // success line is the stricter contract: exit 0 can still skip imports.
-        if output.stderr != expected_stderr.as_bytes() {
+        // Require both a successful exit and the exact success line: exit 0
+        // alone can still skip imports, and stderr alone cannot prove success.
+        if !output.status.success() || output.stderr != expected_stderr.as_bytes() {
             if name == "[Content_Types].xml" {
                 content_types_failed = true;
             }
@@ -1003,9 +1003,12 @@ fn parse_xml<'a>(parts: &'a BTreeMap<String, Vec<u8>>, name: &str) -> Result<Doc
     let text = std::str::from_utf8(content).map_err(|error| format!("{name}: {error}"))?;
     let document = Document::parse(text).map_err(|error| format!("{name}: {error}"))?;
     // roxmltree consumes the declaration but ignores its encoding. Inspect its
-    // raw pseudo-attributes after parsing, preserving quotes and optional spaces.
+    // raw pseudo-attributes after parsing, preserving quotes and XML whitespace.
     let without_bom = text.strip_prefix('\u{feff}').unwrap_or(text);
-    if let Some(mut declaration) = without_bom.strip_prefix("<?xml ") {
+    if let Some(mut declaration) = without_bom
+        .strip_prefix("<?xml")
+        .filter(|rest| rest.starts_with([' ', '\t', '\r', '\n']))
+    {
         loop {
             declaration = declaration.trim_start();
             if declaration.starts_with("?>") {
