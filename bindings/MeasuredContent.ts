@@ -6,11 +6,16 @@ import type { MeasuredRow } from "./MeasuredRow";
  * One IR fragment's visible content. Raster is required for Math, EmbedCard,
  * GenericEmbedCard and capture-only images (SVG/WebP), with no embedded image
  * data. Native PNG/JPEG/GIF images require Picture; text and tables stay editable.
+ * All-empty lists and blockquotes with no text are rejected as no content.
+ * A table nested in a list item or blockquote is flattened to one paragraph per cell.
  */
 export type MeasuredContent = { "kind": "text", 
 /**
- * At least one paragraph, including for blank code. Preserve visible
- * content and explicit breaks; omit future list items and footnotes.
+ * A code block is exactly one paragraph (even when blank), with lines
+ * separated by runs using breakBefore, not newline characters in text.
+ * A code title adds exactly one preceding paragraph, title first.
+ * Heading/Paragraph/Text fragments each report exactly one paragraph.
+ * Preserve visible content; omit future list items and footnotes.
  */
 paragraphs: Array<MeasuredParagraph>, } | { "kind": "table", 
 /**

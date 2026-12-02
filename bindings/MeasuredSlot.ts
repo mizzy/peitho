@@ -4,7 +4,7 @@ import type { Rect } from "./Rect";
 
 export type MeasuredSlot = { name: string, 
 /**
- * Finite geometry with nonnegative extents; empty slots may have zero size.
+ * Finite geometry with nonnegative extents; any slot may have a zero-sized frame.
  */
 frame: Rect, 
 /**

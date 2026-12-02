@@ -15,6 +15,7 @@ fill: MeasuredColor | null,
  */
 borders: [MeasuredBorder | null, MeasuredBorder | null, MeasuredBorder | null, MeasuredBorder | null], 
 /**
- * Empty cells may report zero paragraphs. Cell paragraphs have null list markers.
+ * At most one paragraph; empty cells may report zero. Cell paragraphs have
+ * level 0 and null list markers.
  */
 paragraphs: Array<MeasuredParagraph>, };

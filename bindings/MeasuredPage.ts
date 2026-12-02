@@ -18,7 +18,8 @@ step: number,
  */
 slots: Array<MeasuredSlot>, 
 /**
- * Explicit null when no pseudo-element measurement exists. A measurement is
- * only allowed when page numbering is enabled and this slide does not hide it.
+ * Explicit null when no root pseudo-element measurement exists. Report only
+ * the slide root's pseudo-element when that root has data-peitho-page-number;
+ * a decorative pseudo-element elsewhere is a measurement error.
  */
 pageNumber: MeasuredPageNumber | null, };

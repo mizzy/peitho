@@ -1696,7 +1696,7 @@ fn normalize_markdown_event<'a>(
     }
 }
 
-fn drop_html_comment_event(event: &Event<'_>, in_html_comment: &mut bool) -> bool {
+pub(crate) fn drop_html_comment_event(event: &Event<'_>, in_html_comment: &mut bool) -> bool {
     let raw = if let Event::Html(raw) = event {
         Some(raw.as_ref())
     } else if let Event::InlineHtml(raw) = event {

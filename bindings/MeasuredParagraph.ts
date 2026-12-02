@@ -5,7 +5,8 @@ import type { TextAlign } from "./TextAlign";
 
 export type MeasuredParagraph = { align: TextAlign, 
 /**
- * Zero-based list nesting depth, retained even beyond DrawingML's nine levels.
+ * Zero for non-list paragraphs; otherwise zero-based list nesting depth,
+ * retained even beyond DrawingML's nine levels.
  * Each visible footnote entry starts a level-0, non-continuation list paragraph;
  * further paragraphs in that entry are continuations.
  */
@@ -22,6 +23,7 @@ list: ListMarker | null,
 spaceBeforePx: number, 
 /**
  * Finite and strictly positive for every paragraph. Consecutive-line-box
- * distance in CSS pixels; single-line paragraphs report the line box height.
+ * distance in CSS pixels; single-line paragraphs and paragraphs with zero
+ * runs (such as empty list items) report the computed line box height.
  */
 linePitchPx: number, runs: Array<MeasuredRun>, };

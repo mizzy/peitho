@@ -110,25 +110,30 @@ fn color(r: u8, g: u8, b: u8, a: f64) -> Value {
 }
 
 fn run(text: &str) -> Value {
-    json!({
-        "text": text, "fontFamily": "Inter, sans-serif", "sizePx": 24.5,
-        "color": color(17,34,51,1.0), "bold": false, "italic": false,
-        "underline": false, "strike": false, "letterSpacingPx": 0.0,
-        "baselineShift": "none", "highlight": null, "href": null, "breakBefore": 0,
-    })
+    json!({"text": text, "style": style(), "href": null, "breakBefore": 0})
 }
 
 fn style() -> Value {
-    let mut style = run("");
-    for field in ["text", "href", "breakBefore"] {
-        style.as_object_mut().unwrap().remove(field);
-    }
-    style
+    json!({
+        "fontFamily": "Inter, sans-serif", "sizePx": 24.5,
+        "color": color(17,34,51,1.0), "bold": false, "italic": false,
+        "underline": false, "strike": false, "letterSpacingPx": 0.0,
+        "baselineShift": "none", "highlight": null,
+    })
 }
 
 fn paragraph(text: &str) -> Value {
+    let runs: Vec<_> = text
+        .split('\n')
+        .enumerate()
+        .map(|(i, text)| {
+            let mut r = run(text);
+            r["breakBefore"] = json!(usize::from(i > 0));
+            r
+        })
+        .collect();
     json!({"align": "left", "level": 0, "list": null,
-        "spaceBeforePx": 0.0, "linePitchPx": 30.31, "runs": [run(text)]})
+        "spaceBeforePx": 0.0, "linePitchPx": 30.31, "runs": runs})
 }
 
 fn item(text: &str, level: usize, ordered: bool, start: Option<u64>) -> Value {
@@ -220,7 +225,21 @@ fn reject(deck: &Deck<Rendered>, m: &PptxMeasurement, location: MeasurementLocat
     let error: InvalidMeasurement = validate_measurement(deck, m).unwrap_err();
     assert_eq!(error.location, location, "{error}");
     assert!(error.message.contains(reason), "{error}");
-    assert_eq!(error.to_string(), format!("{location}: {}", error.message));
+    let help = error
+        .help
+        .as_ref()
+        .map_or(String::new(), |help| format!("\nhelp: {help}"));
+    assert_eq!(
+        error.to_string(),
+        format!("{location}: {}{help}", error.message)
+    );
+}
+
+fn reject_wire(value: Value, reason: &str) {
+    let error = serde_json::from_value::<PptxMeasurement>(value)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains(reason), "{error}");
 }
 
 #[test]
@@ -429,23 +448,28 @@ fn assert_list_and_footnote_visibility() {
     bad.pages[0].slots[1]
         .fragments
         .insert(1, m.pages[1].slots[1].fragments[1].clone());
-    let error = validate_measurement(&deck, &bad).unwrap_err();
-    assert_eq!(
-        error.location,
-        at_fragment("steps", 0, "body", "body:1", Some(11))
+    reject(
+        &deck,
+        &bad,
+        at_fragment("steps", 0, "body", "body:1", Some(11)),
+        "not visible",
     );
     let mut bad = m.clone();
     bad.pages[1].slots[1].fragments[1] = m.pages[2].slots[1].fragments[1].clone();
-    assert!(validate_measurement(&deck, &bad)
-        .unwrap_err()
-        .message
-        .contains("visible list items"));
+    reject(
+        &deck,
+        &bad,
+        at_fragment("steps", 1, "body", "body:1", Some(11)),
+        "visible list items",
+    );
     let mut bad = m.clone();
     bad.pages[0].slots[1].fragments[1] = m.pages[1].slots[1].fragments[2].clone();
-    assert!(validate_measurement(&deck, &bad)
-        .unwrap_err()
-        .message
-        .contains("visible footnotes"));
+    reject(
+        &deck,
+        &bad,
+        at_fragment("steps", 0, "body", "body:3", Some(19)),
+        "visible footnotes",
+    );
 
     // An all-revealed footnote wrapper is absent until its first reference.
     let delayed = STEPS
@@ -522,10 +546,7 @@ fn pptx_measurement_serde_is_closed_and_never_defaults_fields() {
             .as_object_mut()
             .unwrap()
             .insert("unexpected".into(), json!(true));
-        assert!(
-            serde_json::from_value::<PptxMeasurement>(bad).is_err(),
-            "unknown field at {path}"
-        );
+        reject_wire(bad, "unknown field `unexpected`");
     }
     for (path, field) in [
         ("", "pages"),
@@ -543,10 +564,7 @@ fn pptx_measurement_serde_is_closed_and_never_defaults_fields() {
             .as_object_mut()
             .unwrap()
             .remove(field);
-        assert!(
-            serde_json::from_value::<PptxMeasurement>(bad).is_err(),
-            "missing field {path}/{field}"
-        );
+        reject_wire(bad, &format!("missing field `{field}`"));
     }
 
     // The raw contract retains values that later OOXML conversion must handle.
@@ -558,7 +576,7 @@ fn pptx_measurement_serde_is_closed_and_never_defaults_fields() {
         paragraph["level"] = json!(9);
         paragraph["list"] = json!({"ordered": true, "start": start, "continuation": false});
         paragraph["runs"][0]["breakBefore"] = json!(3);
-        paragraph["runs"][0]["baselineShift"] = json!("super");
+        paragraph["runs"][0]["style"]["baselineShift"] = json!("super");
         let decoded: PptxMeasurement = serde_json::from_value(value.clone()).unwrap();
         assert_eq!(serde_json::to_value(decoded).unwrap(), value);
     }
@@ -621,7 +639,10 @@ fn rich() -> PptxMeasurement {
     ]});
     let mut quote = fragment("body:1", text("Quote."));
     quote["decorations"] = json!([{"rect": rect(), "fill": color(51,85,119,1.0), "border": null}]);
-    let mut code = fragment("code:0", text("Example\nfn main() {}"));
+    let mut code = fragment(
+        "code:0",
+        json!({"kind":"text", "paragraphs":[paragraph("Example"),paragraph("fn main() {}")]}),
+    );
     code["box"] = json!({"fill": color(238,238,238,1.0), "border": {"color": color(51,51,51,1.0), "widthPx": 1.25}, "radiusPx": 4.5, "ownership": "background"});
     let mut p = page(
         "rich",
@@ -654,28 +675,40 @@ fn pptx_totality_validates_tables_picture_sources_and_nested_payloads() {
 
     let mut bad = m.clone();
     bad.pages[0].slots[3].fragments[0].content = MeasuredContent::Raster {};
-    assert!(validate_measurement(&deck, &bad)
-        .unwrap_err()
-        .message
-        .contains("content kind"));
+    reject(
+        &deck,
+        &bad,
+        at_fragment("rich", 0, "image", "image:0", Some(22)),
+        "content kind",
+    );
     for (index, extension) in [(1, "svg"), (2, "webp")] {
         let mut bad = m.clone();
         bad.pages[0].slots[3].fragments[index].content = MeasuredContent::Picture {
             src: format!("assets/0123456789abcdef-converted.{extension}"),
         };
-        assert!(validate_measurement(&deck, &bad)
-            .unwrap_err()
-            .message
-            .contains("content kind"));
+        reject(
+            &deck,
+            &bad,
+            at_fragment(
+                "rich",
+                0,
+                "image",
+                &format!("image:{index}"),
+                Some(22 + index * 2),
+            ),
+            "content kind",
+        );
     }
     let mut bad = m.clone();
     bad.pages[0].slots[3].fragments[0].content = MeasuredContent::Picture {
         src: "assets/another.png".into(),
     };
-    assert!(validate_measurement(&deck, &bad)
-        .unwrap_err()
-        .message
-        .contains("resolved IR asset"));
+    reject(
+        &deck,
+        &bad,
+        at_fragment("rich", 0, "image", "image:0", Some(22)),
+        "resolved IR asset",
+    );
 
     let value = serde_json::to_value(&m).unwrap();
     let fragment = |slot, id, line| at_fragment("rich", 0, slot, id, Some(line));
@@ -699,7 +732,7 @@ fn pptx_totality_validates_tables_picture_sources_and_nested_payloads() {
             fragment("body", "body:0", 6),
         ),
         (
-            "/pages/0/slots/1/fragments/0/content/paragraphs/0/runs/0/sizePx",
+            "/pages/0/slots/1/fragments/0/content/paragraphs/0/runs/0/style/sizePx",
             json!(0),
             "font size",
             fragment("body", "body:0", 6),
@@ -809,12 +842,14 @@ fn pptx_totality_validates_tables_picture_sources_and_nested_payloads() {
 
     let mut bad = m.clone();
     if let MeasuredContent::Text { paragraphs } = &mut bad.pages[0].slots[1].fragments[0].content {
-        paragraphs[0].runs[0].letter_spacing_px = f64::NAN;
+        paragraphs[0].runs[0].style.letter_spacing_px = f64::NAN;
     }
-    assert!(validate_measurement(&deck, &bad)
-        .unwrap_err()
-        .message
-        .contains("finite"));
+    reject(
+        &deck,
+        &bad,
+        at_fragment("rich", 0, "body", "body:0", Some(6)),
+        "letter spacing must be finite",
+    );
 }
 
 #[test]
@@ -846,10 +881,7 @@ fn pptx_measurement_rejects_unknown_or_missing_fields_in_every_supporting_type()
                 .as_object_mut()
                 .unwrap()
                 .insert("unexpected".into(), json!(true));
-            assert!(
-                serde_json::from_value::<PptxMeasurement>(bad).is_err(),
-                "unknown field at {path}"
-            );
+            reject_wire(bad, "unknown field `unexpected`");
             for key in value.pointer(&path).unwrap().as_object().unwrap().keys() {
                 let mut bad = value.clone();
                 bad.pointer_mut(&path)
@@ -857,10 +889,7 @@ fn pptx_measurement_rejects_unknown_or_missing_fields_in_every_supporting_type()
                     .as_object_mut()
                     .unwrap()
                     .remove(key);
-                assert!(
-                    serde_json::from_value::<PptxMeasurement>(bad).is_err(),
-                    "missing field {path}/{key}"
-                );
+                reject_wire(bad, &format!("missing field `{key}`"));
             }
         }
     }
@@ -878,29 +907,17 @@ fn pptx_totality_uses_public_filtering_and_keeps_skipped_slides() {
         let mut bad = m.clone();
         bad.pages
             .extend(measurement(vec![page(key, 0, vec![], vec![])]).pages);
-        assert!(validate_measurement(&deck, &bad)
-            .unwrap_err()
-            .message
-            .contains("unknown page"));
+        reject(&deck, &bad, at_page(key, 0), "unknown page");
     }
     m.pages.pop();
-    assert!(validate_measurement(&deck, &m)
-        .unwrap_err()
-        .message
-        .contains("missing page"));
+    reject(&deck, &m, at_page("skipped", 0), "missing page");
 }
 
 #[test]
 fn pptx_wire_rejects_page_supplied_fonts() {
     let mut value = serde_json::to_value(baseline()).unwrap();
     value["fonts"] = json!([]);
-    let error = serde_json::from_value::<PptxMeasurement>(value)
-        .unwrap_err()
-        .to_string();
-    assert!(
-        error.contains("unknown field") && error.contains("fonts"),
-        "{error}"
-    );
+    reject_wire(value, "unknown field `fonts`");
 }
 
 #[test]
@@ -910,9 +927,11 @@ fn pptx_svg_picture_is_rejected_and_empty_table_cells_are_valid() {
     m.pages[0].slots[3].fragments[1].content = MeasuredContent::Picture {
         src: "assets/0123456789abcdef-converted.svg".into(),
     };
-    assert!(
-        validate_measurement(&deck, &m).is_err(),
-        "SVG requires raster capture"
+    reject(
+        &deck,
+        &m,
+        at_fragment("rich", 0, "image", "image:1", Some(24)),
+        "content kind",
     );
     m.pages[0].slots[3].fragments[1].content = MeasuredContent::Raster {};
     if let MeasuredContent::Table { rows, .. } = &mut m.pages[0].slots[1].fragments[2].content {
@@ -931,13 +950,15 @@ fn pptx_rejects_empty_href_and_unknown_alignment() {
     value["pages"][0]["slots"][0]["fragments"][0]["content"]["paragraphs"][0]["runs"][0]["href"] =
         json!("");
     let m = serde_json::from_value(value.clone()).unwrap();
-    assert!(validate_measurement(&deck, &m).is_err(), "empty href");
+    reject(
+        &deck,
+        &m,
+        at_fragment("intro", 0, "title", "title:0", Some(1)),
+        "href must not be empty",
+    );
     value["pages"][0]["slots"][0]["fragments"][0]["content"]["paragraphs"][0]["align"] =
         json!("arbitrary");
-    assert!(
-        serde_json::from_value::<PptxMeasurement>(value.clone()).is_err(),
-        "alignment is a closed enum"
-    );
+    reject_wire(value.clone(), "unknown variant `arbitrary`");
     for align in ["left", "center", "right", "justify"] {
         value["pages"][0]["slots"][0]["fragments"][0]["content"]["paragraphs"][0]["align"] =
             json!(align);
@@ -950,19 +971,10 @@ fn pptx_page_and_deck_errors_do_not_invent_fragment_sources() {
     let deck = render(BASELINE);
     let mut m = baseline();
     m.canvas.w = -1.0;
-    let error = validate_measurement(&deck, &m).unwrap_err().to_string();
-    assert!(
-        !error.contains("slot") && !error.contains("fragment") && !error.contains("line"),
-        "{error}"
-    );
+    reject(&deck, &m, MeasurementLocation::Deck, "canvas");
     let mut m = baseline();
     m.pages[1].key = "unknown".into();
-    let error = validate_measurement(&deck, &m).unwrap_err().to_string();
-    assert!(error.contains("unknown"));
-    assert!(
-        !error.contains("slot") && !error.contains("fragment") && !error.contains("line"),
-        "{error}"
-    );
+    reject(&deck, &m, at_page("unknown", 0), "unknown page key");
 }
 
 #[test]
@@ -978,10 +990,7 @@ fn pptx_page_number_style_contains_only_run_style_fields() {
     for field in ["text", "href", "breakBefore"] {
         let mut bad = value.clone();
         bad["pages"][0]["pageNumber"]["style"][field] = json!("");
-        assert!(
-            serde_json::from_value::<PptxMeasurement>(bad).is_err(),
-            "page-number style must not carry {field}"
-        );
+        reject_wire(bad, &format!("unknown field `{field}`"));
     }
 }
 
@@ -1035,11 +1044,11 @@ fn font(css: &str, family: &str) -> peitho_core::pptx::measure::FontResolution {
     FontResolution {
         css_family: css.into(),
         latin: ResolvedFont {
-            family: family.into(),
+            family: peitho_core::pptx::design::Typeface::new(family).unwrap(),
             custom: true,
         },
         east_asian: Some(ResolvedFont {
-            family: "CJK Font".into(),
+            family: peitho_core::pptx::design::Typeface::new("CJK Font").unwrap(),
             custom: false,
         }),
     }
@@ -1049,10 +1058,10 @@ fn font(css: &str, family: &str) -> peitho_core::pptx::measure::FontResolution {
 fn pptx_exporter_fonts_are_an_exact_set_and_bind_to_each_run() {
     let deck = render(RICH);
     let mut value = serde_json::to_value(rich()).unwrap();
-    value["pages"][0]["slots"][0]["fragments"][0]["content"]["paragraphs"][0]["runs"][0]
+    value["pages"][0]["slots"][0]["fragments"][0]["content"]["paragraphs"][0]["runs"][0]["style"]
         ["fontFamily"] = json!("Title, serif");
     value["pages"][0]["slots"][1]["fragments"][2]["content"]["rows"][0]["cells"][0]["paragraphs"]
-        [0]["runs"][0]["fontFamily"] = json!("Table, sans-serif");
+        [0]["runs"][0]["style"]["fontFamily"] = json!("Table, sans-serif");
     value["pages"][0]["pageNumber"]["style"]["fontFamily"] = json!("Number, monospace");
     let m = serde_json::from_value(value).unwrap();
     let families = [
@@ -1081,7 +1090,7 @@ fn pptx_exporter_fonts_are_an_exact_set_and_bind_to_each_run() {
         panic!("text pairing");
     };
     let title_run = text.paragraphs().next().unwrap().runs().next().unwrap();
-    assert_eq!(title_run.measured().font_family, families[0]);
+    assert_eq!(title_run.measured().style.font_family, families[0]);
     assert_eq!(title_run.font(), &fonts[0]);
     let table = page.slots().nth(1).unwrap().fragments().nth(2).unwrap();
     let FontResolvedContent::Table(table) = table.content() else {
@@ -1115,33 +1124,25 @@ fn pptx_exporter_fonts_are_an_exact_set_and_bind_to_each_run() {
     extra.push(font("Unused, serif", "Unused"));
     let mut duplicate = fonts.clone();
     duplicate.push(fonts[0].clone());
-    for (bad, reason) in [
-        (missing, "missing font"),
-        (extra, "extra font"),
-        (duplicate, "duplicate font"),
+    for (bad, location, reason) in [
+        (
+            missing,
+            at_fragment("rich", 0, "body", "body:2", Some(10)),
+            "missing font",
+        ),
+        (extra, MeasurementLocation::Deck, "extra font"),
+        (
+            duplicate,
+            at_fragment("rich", 0, "title", "title:0", Some(4)),
+            "duplicate font",
+        ),
     ] {
         let error = validate_measurement(&deck, &m)
             .unwrap()
             .with_fonts(bad)
             .unwrap_err();
+        assert_eq!(error.location, location, "{error}");
         assert!(error.message.contains(reason), "{error}");
-    }
-    for family in ["", " ", "+mn-lt", "bad\u{000b}font"] {
-        for east_asian in [false, true] {
-            let mut bad = fonts.clone();
-            if east_asian {
-                bad[0].east_asian.as_mut().unwrap().family = family.into();
-            } else {
-                bad[0].latin.family = family.into();
-            }
-            assert!(
-                validate_measurement(&deck, &m)
-                    .unwrap()
-                    .with_fonts(bad)
-                    .is_err(),
-                "family {family:?}"
-            );
-        }
     }
 }
 
@@ -1150,17 +1151,11 @@ fn pptx_rejects_invalid_steps_page_numbers_lists_and_content_kinds() {
     let deck = render(STEPS);
     let mut m = measurement((0..=3).map(step_page).collect());
     m.pages[3].step = 4;
-    assert!(validate_measurement(&deck, &m)
-        .unwrap_err()
-        .message
-        .contains("unexpected step"));
+    reject(&deck, &m, at_page("steps", 4), "unexpected step");
     let deck = render(&STEPS.replace("public_reveal: steps", "public_reveal: final"));
     let mut m = measurement(vec![step_page(3)]);
     m.pages[0].step = 0;
-    assert!(validate_measurement(&deck, &m)
-        .unwrap_err()
-        .message
-        .contains("unexpected step"));
+    reject(&deck, &m, at_page("steps", 0), "unexpected step");
 
     for source in [
         BASELINE.to_string(),
@@ -1169,55 +1164,51 @@ fn pptx_rejects_invalid_steps_page_numbers_lists_and_content_kinds() {
         let deck = render(&source);
         let mut m = baseline();
         m.pages[0].page_number = rich().pages[0].page_number.clone();
-        assert!(validate_measurement(&deck, &m)
-            .unwrap_err()
-            .message
-            .contains("disabled"));
+        reject(
+            &deck,
+            &m,
+            MeasurementLocation::PageNumber {
+                key: "intro".into(),
+                step: 0,
+            },
+            "disabled",
+        );
     }
 
     let deck = render(RICH);
     let mut value = serde_json::to_value(rich()).unwrap();
     value["pages"][0]["slots"][1]["fragments"][1]["decorations"][0]["fill"] = Value::Null;
     let m = serde_json::from_value(value).unwrap();
-    assert!(validate_measurement(&deck, &m)
-        .unwrap_err()
-        .message
-        .contains("neither fill nor border"));
-    for marker in [
-        json!({"ordered":false,"start":1,"continuation":false}),
-        json!({"ordered":true,"start":1,"continuation":true}),
-    ] {
-        let mut value = serde_json::to_value(rich()).unwrap();
-        value["pages"][0]["slots"][1]["fragments"][0]["content"]["paragraphs"][0]["list"] = marker;
-        let m = serde_json::from_value(value).unwrap();
-        assert!(validate_measurement(&deck, &m)
-            .unwrap_err()
-            .message
-            .contains("list start"));
-    }
+    reject(
+        &deck,
+        &m,
+        at_fragment("rich", 0, "body", "body:1", Some(8)),
+        "neither fill nor border",
+    );
     let mut m = rich();
     let table = m.pages[0].slots[1].fragments[2].content.clone();
     m.pages[0].slots[1].fragments[2].content = m.pages[0].slots[1].fragments[0].content.clone();
-    assert!(validate_measurement(&deck, &m)
-        .unwrap_err()
-        .message
-        .contains("content kind"));
+    reject(
+        &deck,
+        &m,
+        at_fragment("rich", 0, "body", "body:2", Some(10)),
+        "content kind",
+    );
     m = rich();
     m.pages[0].slots[1].fragments[0].content = table;
-    assert!(validate_measurement(&deck, &m)
-        .unwrap_err()
-        .message
-        .contains("content kind"));
+    reject(
+        &deck,
+        &m,
+        at_fragment("rich", 0, "body", "body:0", Some(6)),
+        "content kind",
+    );
 
     let deck = render(&format!("---\naspect_ratio: '4:3'\n---\n{BASELINE}"));
     let mut m = baseline();
     m.canvas.w = 960.0;
     assert!(validate_measurement(&deck, &m).is_ok());
     m.canvas.w = 1280.0;
-    assert!(validate_measurement(&deck, &m)
-        .unwrap_err()
-        .message
-        .contains("canvas"));
+    reject(&deck, &m, MeasurementLocation::Deck, "canvas");
 }
 
 #[test]
@@ -1258,15 +1249,26 @@ fn pptx_list_paragraphs_cannot_smuggle_future_items() {
             .unwrap()
             .push(extra);
         let bad = serde_json::from_value(value).unwrap();
-        assert!(
-            validate_measurement(&deck, &bad).is_err(),
-            "future content with continuation={continuation}"
+        reject(
+            &deck,
+            &bad,
+            at_fragment("list", 1, "body", "body:0", Some(8)),
+            if continuation {
+                "visible list items: expected 1 IR paragraphs"
+            } else {
+                "list paragraph must carry a list marker"
+            },
         );
     }
     let mut bad = serde_json::to_value(&m).unwrap();
     bad["pages"][1]["slots"][1]["fragments"][0]["content"]["paragraphs"][0]["list"]
         ["continuation"] = json!(true);
-    assert!(validate_measurement(&deck, &serde_json::from_value(bad).unwrap()).is_err());
+    reject(
+        &deck,
+        &serde_json::from_value(bad).unwrap(),
+        at_fragment("list", 1, "body", "body:0", Some(8)),
+        "first list paragraph must be non-continuation",
+    );
 }
 
 #[test]
@@ -1275,7 +1277,12 @@ fn pptx_list_markers_follow_the_ir_and_ordered_starts_are_required() {
     let mut value = serde_json::to_value(baseline()).unwrap();
     value["pages"][0]["slots"][0]["fragments"][0]["content"]["paragraphs"][0]["list"] =
         json!({"ordered":false,"start":null,"continuation":false});
-    assert!(validate_measurement(&deck, &serde_json::from_value(value).unwrap()).is_err());
+    reject(
+        &deck,
+        &serde_json::from_value(value).unwrap(),
+        at_fragment("intro", 0, "title", "title:0", Some(1)),
+        "non-list text paragraphs must not carry list markers",
+    );
 
     let deck = render("# List\n\n7. First.\n8. Second.\n");
     let m = measurement(vec![page(
@@ -1287,9 +1294,11 @@ fn pptx_list_markers_follow_the_ir_and_ordered_starts_are_required() {
         )],
         vec![],
     )]);
-    assert!(
-        validate_measurement(&deck, &m).is_err(),
-        "ordered first item must report its start"
+    reject(
+        &deck,
+        &m,
+        at_fragment("list", 0, "body", "body:0", Some(3)),
+        "list start differs from its IR paragraph role",
     );
 
     let deck = render("# List\n\n- First.\n");
@@ -1301,17 +1310,19 @@ fn pptx_list_markers_follow_the_ir_and_ordered_starts_are_required() {
         vec![fragment("body:0", json!({"kind":"text", "paragraphs":[p]}))],
         vec![],
     )]);
-    assert!(
-        validate_measurement(&deck, &m).is_err(),
-        "a list marker is not text content"
+    reject(
+        &deck,
+        &m,
+        at_fragment("list", 0, "body", "body:0", Some(3)),
+        "text payload contains no content",
     );
 }
 
 #[test]
 fn pptx_wire_color_is_rgba() {
     let mut value = serde_json::to_value(baseline()).unwrap();
-    value["pages"][0]["slots"][0]["fragments"][0]["content"]["paragraphs"][0]["runs"][0]["color"] =
-        json!({"r":17,"g":34,"b":51,"a":0.5});
+    value["pages"][0]["slots"][0]["fragments"][0]["content"]["paragraphs"][0]["runs"][0]["style"]
+        ["color"] = json!({"r":17,"g":34,"b":51,"a":0.5});
     assert!(
         serde_json::from_value::<PptxMeasurement>(value).is_ok(),
         "sRGB plus alpha is the wire color"
@@ -1324,10 +1335,7 @@ fn pptx_alignment_is_resolved_to_physical_directions() {
         let mut value = serde_json::to_value(baseline()).unwrap();
         value["pages"][0]["slots"][0]["fragments"][0]["content"]["paragraphs"][0]["align"] =
             json!(align);
-        assert!(
-            serde_json::from_value::<PptxMeasurement>(value).is_err(),
-            "unresolved {align}"
-        );
+        reject_wire(value, &format!("unknown variant `{align}`"));
     }
 }
 
@@ -1338,7 +1346,7 @@ fn pptx_content_pairing_preserves_empty_structure_and_picture_policy() {
         package::MediaKind,
     };
     let source = RICH
-        .replace("fn main() {}\n```", "fn main() {}\n\n```")
+        .replace("fn main() {}\n```", "\n```")
         .replace("| Cell |       |", "|      |       |");
     let deck = render(&source);
     let mut value = serde_json::to_value(rich()).unwrap();
@@ -1348,10 +1356,7 @@ fn pptx_content_pairing_preserves_empty_structure_and_picture_policy() {
         json!([]);
     let mut empty = paragraph("");
     empty["runs"] = json!([]);
-    value["pages"][0]["slots"][2]["fragments"][0]["content"]["paragraphs"]
-        .as_array_mut()
-        .unwrap()
-        .push(empty);
+    value["pages"][0]["slots"][2]["fragments"][0]["content"]["paragraphs"][1] = empty;
     let m = serde_json::from_value(value).unwrap();
     let paired = validate_measurement(&deck, &m).unwrap();
     let page = paired.pages().next().unwrap();
@@ -1406,7 +1411,14 @@ fn pptx_content_pairing_preserves_empty_structure_and_picture_policy() {
     let first_cell = table.rows().next().unwrap().cells().next().unwrap();
     let first_paragraph = first_cell.paragraphs().next().unwrap();
     assert_eq!(
-        first_paragraph.runs().next().unwrap().font().latin.family,
+        first_paragraph
+            .runs()
+            .next()
+            .unwrap()
+            .font()
+            .latin
+            .family
+            .as_str(),
         "Inter"
     );
     assert_eq!(first_paragraph.measured().runs[0].text, "Head");
@@ -1463,9 +1475,11 @@ fn pptx_list_continuations_retain_their_ir_owner() {
     assert!(validate_measurement(&deck, &m).is_ok());
     let mut bad = serde_json::to_value(&m).unwrap();
     bad["pages"][0]["slots"][1]["fragments"][0]["content"]["paragraphs"][3]["level"] = json!(1);
-    assert!(
-        validate_measurement(&deck, &serde_json::from_value(bad).unwrap()).is_err(),
-        "continuation belongs to the parent item"
+    reject(
+        &deck,
+        &serde_json::from_value(bad).unwrap(),
+        at_fragment("lists", 0, "body", "body:0", Some(3)),
+        "list level differs from its IR owner",
     );
 
     let deck = render("# Ordered\n\n7. First.\n8. Second.\n");
@@ -1482,9 +1496,11 @@ fn pptx_list_continuations_retain_their_ir_owner() {
     let mut bad = serde_json::to_value(&m).unwrap();
     bad["pages"][0]["slots"][1]["fragments"][0]["content"]["paragraphs"][1]["list"]["start"] =
         json!(8);
-    assert!(
-        validate_measurement(&deck, &serde_json::from_value(bad).unwrap()).is_err(),
-        "later ordered items carry null start"
+    reject(
+        &deck,
+        &serde_json::from_value(bad).unwrap(),
+        at_fragment("ordered", 0, "body", "body:0", Some(3)),
+        "list start differs from its IR paragraph role",
     );
 }
 
@@ -1492,25 +1508,39 @@ fn pptx_list_continuations_retain_their_ir_owner() {
 fn pptx_measured_colors_validate_every_site_without_css_parsing() {
     let deck = render(RICH);
     let mut value = serde_json::to_value(rich()).unwrap();
-    value["pages"][0]["slots"][0]["fragments"][0]["content"]["paragraphs"][0]["runs"][0]
+    value["pages"][0]["slots"][0]["fragments"][0]["content"]["paragraphs"][0]["runs"][0]["style"]
         ["highlight"] = color(1, 2, 3, 0.5);
     value["pages"][0]["slots"][1]["fragments"][1]["decorations"][0]["border"] =
         json!({"color":color(4,5,6,0.5),"widthPx":1.0});
     value["pages"][0]["pageNumber"]["style"]["highlight"] = color(7, 8, 9, 0.5);
     let sites = [
-        "/pages/0/slots/0/fragments/0/content/paragraphs/0/runs/0/color",
-        "/pages/0/slots/0/fragments/0/content/paragraphs/0/runs/0/highlight",
+        "/pages/0/slots/0/fragments/0/content/paragraphs/0/runs/0/style/color",
+        "/pages/0/slots/0/fragments/0/content/paragraphs/0/runs/0/style/highlight",
         "/pages/0/slots/2/fragments/0/box/fill",
         "/pages/0/slots/2/fragments/0/box/border/color",
         "/pages/0/slots/1/fragments/1/decorations/0/fill",
         "/pages/0/slots/1/fragments/1/decorations/0/border/color",
         "/pages/0/slots/1/fragments/2/content/rows/0/cells/0/fill",
         "/pages/0/slots/1/fragments/2/content/rows/0/cells/0/borders/1/color",
-        "/pages/0/slots/1/fragments/2/content/rows/0/cells/0/paragraphs/0/runs/0/color",
+        "/pages/0/slots/1/fragments/2/content/rows/0/cells/0/paragraphs/0/runs/0/style/color",
         "/pages/0/pageNumber/style/color",
         "/pages/0/pageNumber/style/highlight",
     ];
     for site in sites {
+        let location = if site.contains("pageNumber") {
+            MeasurementLocation::PageNumber {
+                key: "rich".into(),
+                step: 0,
+            }
+        } else if site.contains("slots/2") {
+            at_fragment("rich", 0, "code", "code:0", Some(18))
+        } else if site.contains("slots/0") {
+            at_fragment("rich", 0, "title", "title:0", Some(4))
+        } else if site.contains("fragments/1") {
+            at_fragment("rich", 0, "body", "body:1", Some(8))
+        } else {
+            at_fragment("rich", 0, "body", "body:2", Some(10))
+        };
         for alpha in [0.0, 0.5, 1.0] {
             let mut good = value.clone();
             *good.pointer_mut(site).unwrap() = color(0, 128, 255, alpha);
@@ -1522,43 +1552,404 @@ fn pptx_measured_colors_validate_every_site_without_css_parsing() {
         for alpha in [-0.01, 1.01] {
             let mut bad = value.clone();
             *bad.pointer_mut(site).unwrap() = color(0, 128, 255, alpha);
-            let error =
-                validate_measurement(&deck, &serde_json::from_value(bad).unwrap()).unwrap_err();
-            assert!(error.message.contains("color alpha"), "{site}: {error}");
+            reject(
+                &deck,
+                &serde_json::from_value(bad).unwrap(),
+                location.clone(),
+                "color alpha",
+            );
         }
         for channel in ["r", "g", "b"] {
             for invalid in [json!(-1), json!(256), json!(1.5)] {
                 let mut bad = value.clone();
                 bad.pointer_mut(site).unwrap()[channel] = invalid;
-                assert!(
-                    serde_json::from_value::<PptxMeasurement>(bad).is_err(),
-                    "8-bit {channel} at {site}"
-                );
+                reject_wire(bad, "expected u8");
             }
         }
         let mut bad = value.clone();
         *bad.pointer_mut(site).unwrap() = json!("#123456");
-        assert!(
-            serde_json::from_value::<PptxMeasurement>(bad).is_err(),
-            "CSS string at {site}"
-        );
+        reject_wire(bad, "expected struct MeasuredColor");
     }
     for alpha in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         let mut bad = rich();
         if let MeasuredContent::Text { paragraphs } =
             &mut bad.pages[0].slots[1].fragments[0].content
         {
-            paragraphs[0].runs[0].color.a = alpha;
+            paragraphs[0].runs[0].style.color.a = alpha;
         }
-        assert!(validate_measurement(&deck, &bad)
-            .unwrap_err()
-            .message
-            .contains("color alpha"));
+        reject(
+            &deck,
+            &bad,
+            at_fragment("rich", 0, "body", "body:0", Some(6)),
+            "color alpha",
+        );
         let mut bad = rich();
         bad.pages[0].page_number.as_mut().unwrap().style.color.a = alpha;
-        assert!(validate_measurement(&deck, &bad)
-            .unwrap_err()
-            .message
-            .contains("color alpha"));
+        reject(
+            &deck,
+            &bad,
+            MeasurementLocation::PageNumber {
+                key: "rich".into(),
+                step: 0,
+            },
+            "color alpha",
+        );
+    }
+}
+
+#[test]
+fn pptx_container_comments_are_retained_in_ir_and_raw_html_is_rejected_at_parse() {
+    for (source, needle) in [
+        (
+            "# Quote\n\n> Quote.\n>\n> <!-- pause here -->\n",
+            "<!-- pause here -->",
+        ),
+        ("# List\n\n- a\n\n  <!-- note -->\n\n  b\n", "<!-- note -->"),
+    ] {
+        let deck = render(source);
+        let slide = &deck.slides()[0];
+        let fragment = &slide.slots().get_by_str("body").unwrap().fragments()[0];
+        assert!(
+            fragment.markdown().contains(needle),
+            "retained Markdown: {:?}",
+            fragment.markdown()
+        );
+        assert!(
+            !slide.html().contains(needle),
+            "rendered HTML: {}",
+            slide.html()
+        );
+    }
+    for source in [
+        "# Raw\n\n- a <span>raw</span>\n",
+        "# Raw\n\n> <div>\n> raw\n> </div>\n",
+    ] {
+        let error = peitho_core::parse_deck(
+            source,
+            peitho_core::parse_frontmatter(source).unwrap(),
+            &Highlighter::defaults(),
+        )
+        .err()
+        .expect("raw HTML is rejected during parse");
+        assert_eq!(error.line, Some(3));
+        assert_eq!(error.message, "unsupported construct 'html'");
+        assert!(!error.help.is_empty());
+    }
+}
+
+#[test]
+fn pptx_plan_drops_renderer_comments() {
+    let deck = render("# Quote\n\n> Quote.\n>\n> <!-- pause here -->\n");
+    let m = measurement(vec![page(
+        "quote",
+        0,
+        vec![fragment("body:0", text("Quote."))],
+        vec![],
+    )]);
+    validate_measurement(&deck, &m).expect("renderer drops the comment block");
+    let deck = render("# List\n\n- a\n\n  <!-- note -->\n\n  b\n");
+    let mut continued = item("b", 0, false, None);
+    continued["list"]["continuation"] = json!(true);
+    let m = measurement(vec![page(
+        "list",
+        0,
+        vec![fragment(
+            "body:0",
+            json!({"kind":"text", "paragraphs":[item("a",0,false,None),continued]}),
+        )],
+        vec![],
+    )]);
+    validate_measurement(&deck, &m).expect("comment is not a continuation paragraph");
+}
+
+#[test]
+fn pptx_paragraph_counts_and_non_list_levels_follow_ir() {
+    let deck = render(BASELINE);
+    let mut value = serde_json::to_value(baseline()).unwrap();
+    value["pages"][0]["slots"][0]["fragments"][0]["content"]["paragraphs"]
+        .as_array_mut()
+        .unwrap()
+        .push(paragraph("extra"));
+    reject(
+        &deck,
+        &serde_json::from_value(value).unwrap(),
+        at_fragment("intro", 0, "title", "title:0", Some(1)),
+        "expected 1 IR paragraphs",
+    );
+    let mut value = serde_json::to_value(baseline()).unwrap();
+    value["pages"][0]["slots"][1]["fragments"][0]["content"]["paragraphs"][0]["level"] = json!(1);
+    reject(
+        &deck,
+        &serde_json::from_value(value).unwrap(),
+        at_fragment("intro", 0, "body", "body:0", Some(3)),
+        "non-list paragraph level must be zero",
+    );
+    let mut value = serde_json::to_value(baseline()).unwrap();
+    value["pages"][0]["slots"][2]["fragments"][0]["content"]["paragraphs"]
+        .as_array_mut()
+        .unwrap()
+        .push(paragraph("extra code line"));
+    reject(
+        &deck,
+        &serde_json::from_value(value).unwrap(),
+        at_fragment("intro", 0, "code", "code:0", Some(5)),
+        "expected 1 IR paragraphs",
+    );
+    let deck = render(RICH);
+    let mut value = serde_json::to_value(rich()).unwrap();
+    value["pages"][0]["slots"][1]["fragments"][2]["content"]["rows"][0]["cells"][0]["paragraphs"]
+        .as_array_mut()
+        .unwrap()
+        .push(paragraph("extra cell paragraph"));
+    reject(
+        &deck,
+        &serde_json::from_value(value).unwrap(),
+        at_fragment("rich", 0, "body", "body:2", Some(10)),
+        "table cell expects at most 1 paragraph",
+    );
+}
+
+#[test]
+fn pptx_run_style_is_nested_and_titled_code_has_two_paragraphs() {
+    let mut value = serde_json::to_value(baseline()).unwrap();
+    let wire_run =
+        &mut value["pages"][0]["slots"][0]["fragments"][0]["content"]["paragraphs"][0]["runs"][0];
+    assert_eq!(wire_run["style"], style());
+    assert!(wire_run.get("fontFamily").is_none());
+    assert!(serde_json::from_value::<PptxMeasurement>(value).is_ok());
+    let mut flat = serde_json::to_value(baseline()).unwrap();
+    flat["pages"][0]["slots"][0]["fragments"][0]["content"]["paragraphs"][0]["runs"][0]
+        ["fontFamily"] = json!("Inter");
+    reject_wire(flat, "unknown field `fontFamily`");
+    let deck = render("# Titled\n\n```rust title=Example\nfirst();\nsecond();\n```\n");
+    let mut code = paragraph("first();");
+    let mut second = run("second();");
+    second["breakBefore"] = json!(1);
+    code["runs"].as_array_mut().unwrap().push(second);
+    let m = measurement(vec![page(
+        "titled",
+        0,
+        vec![],
+        vec![fragment(
+            "code:0",
+            json!({"kind":"text","paragraphs":[paragraph("Example"),code]}),
+        )],
+    )]);
+    validate_measurement(&deck, &m).unwrap();
+    let mut missing = serde_json::to_value(&m).unwrap();
+    missing["pages"][0]["slots"][2]["fragments"][0]["content"]["paragraphs"]
+        .as_array_mut()
+        .unwrap()
+        .remove(0);
+    reject(
+        &deck,
+        &serde_json::from_value(missing).unwrap(),
+        at_fragment("titled", 0, "code", "code:0", Some(3)),
+        "expected 2 IR paragraphs",
+    );
+    let mut extra = serde_json::to_value(&m).unwrap();
+    extra["pages"][0]["slots"][2]["fragments"][0]["content"]["paragraphs"]
+        .as_array_mut()
+        .unwrap()
+        .push(paragraph("extra"));
+    reject(
+        &deck,
+        &serde_json::from_value(extra).unwrap(),
+        at_fragment("titled", 0, "code", "code:0", Some(3)),
+        "expected 2 IR paragraphs",
+    );
+}
+
+#[test]
+fn pptx_pairs_expose_the_ir_slots_without_lookup() {
+    let deck = render(BASELINE);
+    let m = baseline();
+    let paired = validate_measurement(&deck, &m).unwrap();
+    for slot in paired.pages().next().unwrap().slots() {
+        assert_eq!(slot.name(), &slot.source().contract().name);
+        assert!(std::ptr::eq(
+            slot.source(),
+            deck.slides()[0].slots().get(slot.name()).unwrap()
+        ));
+    }
+    let fonts = vec![font("Inter, sans-serif", "Inter")];
+    let resolved = paired.with_fonts(fonts).unwrap();
+    for slot in resolved.pages().next().unwrap().slots() {
+        assert_eq!(slot.name(), &slot.source().contract().name);
+        assert!(std::ptr::eq(
+            slot.source(),
+            deck.slides()[0].slots().get(slot.name()).unwrap()
+        ));
+    }
+}
+
+#[test]
+fn pptx_footnote_continuations_follow_public_parser_and_nested_tables_keep_owners() {
+    let deck = render("# Notes\n\nRef[^n].\n\n[^n]: First.\n\n    Second.\n");
+    let peitho_core::domain::FragmentKind::Footnotes { entries } = deck.slides()[0]
+        .slots()
+        .get_by_str("body")
+        .unwrap()
+        .fragments()[1]
+        .kind()
+    else {
+        panic!("footnotes");
+    };
+    assert_eq!(entries[0].markdown(), "First.");
+    // The public parser keeps the first paragraph as the entry and makes the
+    // separated, indented continuation a code fragment (existing behavior).
+    let m = measurement(vec![page(
+        "notes",
+        0,
+        vec![
+            fragment("body:0", text("Ref1.")),
+            fragment(
+                "body:1",
+                json!({"kind":"text","paragraphs":[item("First.",0,true,Some(1))]}),
+            ),
+        ],
+        vec![fragment("code:0", text("Second."))],
+    )]);
+    validate_measurement(&deck, &m).expect("preserve the parser's footnote/code boundary");
+
+    let source = "# Containers\n\n- Lead.\n\n  | A | B |\n  | - | - |\n  | C | D |\n\n  Tail.\n\n> Lead.\n>\n> | Q | R |\n> | - | - |\n> | S | T |\n";
+    let deck = render(source);
+    let list_paragraphs: Vec<_> = ["Lead.", "A", "B", "C", "D", "Tail."]
+        .into_iter()
+        .enumerate()
+        .map(|(i, text)| {
+            let mut p = item(text, 0, false, None);
+            p["list"]["continuation"] = json!(i > 0);
+            p
+        })
+        .collect();
+    let quote_paragraphs: Vec<_> = ["Lead.", "Q", "R", "S", "T"]
+        .into_iter()
+        .map(paragraph)
+        .collect();
+    let m = measurement(vec![page(
+        "containers",
+        0,
+        vec![
+            fragment(
+                "body:0",
+                json!({"kind":"text","paragraphs":list_paragraphs}),
+            ),
+            fragment(
+                "body:1",
+                json!({"kind":"text","paragraphs":quote_paragraphs}),
+            ),
+        ],
+        vec![],
+    )]);
+    validate_measurement(&deck, &m).expect("nested tables flatten to one paragraph per cell");
+}
+
+#[test]
+fn pptx_list_start_rules_cover_unordered_and_continuation_paragraphs() {
+    for ordered in [false, true] {
+        let deck = render(if ordered {
+            "# List\n\n7. First.\n\n   Continued.\n"
+        } else {
+            "# List\n\n- First.\n\n  Continued.\n"
+        });
+        let mut continued = item("Continued.", 0, ordered, None);
+        continued["list"]["continuation"] = json!(true);
+        let m = measurement(vec![page(
+            "list",
+            0,
+            vec![fragment(
+                "body:0",
+                json!({"kind":"text","paragraphs":[item("First.",0,ordered,ordered.then_some(42)),continued]}),
+            )],
+            vec![],
+        )]);
+        validate_measurement(&deck, &m)
+            .expect("the first rendered ordinal need not equal the Markdown start");
+        for index in if ordered { vec![1] } else { vec![0, 1] } {
+            let mut bad = serde_json::to_value(&m).unwrap();
+            bad["pages"][0]["slots"][1]["fragments"][0]["content"]["paragraphs"][index]["list"]
+                ["start"] = json!(1);
+            reject(
+                &deck,
+                &serde_json::from_value(bad).unwrap(),
+                at_fragment("list", 0, "body", "body:0", Some(3)),
+                "list start differs from its IR paragraph role",
+            );
+        }
+    }
+}
+
+#[test]
+fn pptx_table_cell_levels_and_code_line_shape_are_validated() {
+    let deck = render(RICH);
+    let mut bad = serde_json::to_value(rich()).unwrap();
+    bad["pages"][0]["slots"][1]["fragments"][2]["content"]["rows"][0]["cells"][0]["paragraphs"]
+        [0]["level"] = json!(1);
+    reject(
+        &deck,
+        &serde_json::from_value(bad).unwrap(),
+        at_fragment("rich", 0, "body", "body:2", Some(10)),
+        "non-list paragraph level must be zero",
+    );
+    let deck = render(BASELINE);
+    let mut bad = serde_json::to_value(baseline()).unwrap();
+    bad["pages"][0]["slots"][2]["fragments"][0]["content"]["paragraphs"][0]["runs"][0]["text"] =
+        json!("line one\nline two");
+    reject(
+        &deck,
+        &serde_json::from_value(bad).unwrap(),
+        at_fragment("intro", 0, "code", "code:0", Some(5)),
+        "code lines must use breakBefore",
+    );
+}
+
+#[test]
+fn pptx_resolved_font_family_is_validated_at_the_exporter_boundary() {
+    use peitho_core::pptx::{design::Typeface, measure::ResolvedFont};
+    let resolved = ResolvedFont {
+        family: Typeface::new("Inter").unwrap(),
+        custom: false,
+    };
+    assert_eq!(resolved.family.as_str(), "Inter");
+    for (family, reason) in [
+        ("", "must be non-empty XML text"),
+        (" ", "must be non-empty XML text"),
+        ("+mn-lt", "theme-font reference"),
+        ("bad\u{000b}font", "must be non-empty XML text"),
+    ] {
+        let error = Typeface::new(family).unwrap_err().to_string();
+        assert!(error.contains(reason), "{error}");
+    }
+}
+
+#[test]
+fn pptx_all_empty_list_and_blockquote_have_no_text_content() {
+    let deck = render("# Empty\n\n- A.\n\n> B.\n");
+    let m = measurement(vec![page(
+        "empty",
+        0,
+        vec![
+            fragment(
+                "body:0",
+                json!({"kind":"text","paragraphs":[item("A.",0,false,None)]}),
+            ),
+            fragment("body:1", text("B.")),
+        ],
+        vec![],
+    )]);
+    validate_measurement(&deck, &m).unwrap();
+    for (index, line) in [(0, 3), (1, 5)] {
+        let mut bad = serde_json::to_value(&m).unwrap();
+        let run = &mut bad["pages"][0]["slots"][1]["fragments"][index]["content"]["paragraphs"][0]
+            ["runs"][0];
+        run["text"] = json!("");
+        run["breakBefore"] = json!(1);
+        reject(
+            &deck,
+            &serde_json::from_value(bad).unwrap(),
+            at_fragment("empty", 0, "body", &format!("body:{index}"), Some(line)),
+            "text payload contains no content",
+        );
     }
 }

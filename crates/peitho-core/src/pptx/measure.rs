@@ -7,10 +7,11 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
     domain::{
-        FootnoteEntry, FragmentKind, RenderedSlide, ResolvedImagePath, RevealSpan, SourceFragment,
+        FootnoteEntry, FragmentKind, RenderedSlide, ResolvedImagePath, RevealSpan, SlotName,
+        SourceFragment,
     },
-    phase::{Deck, PublicReveal, Rendered},
-    render::{walk_body_markdown_list_items, BODY_MARKDOWN_OPTIONS},
+    phase::{CheckedSlot, Deck, PublicReveal, Rendered},
+    render::{drop_html_comment_event, walk_body_markdown_list_items, BODY_MARKDOWN_OPTIONS},
 };
 
 use super::{design::Typeface, package::MediaKind, pptx_kind, PptxImageKind};
@@ -66,8 +67,9 @@ pub struct MeasuredPage {
     /// Every declared slot must be present, including empty slots, in layout
     /// declaration order.
     pub slots: Vec<MeasuredSlot>,
-    /// Explicit null when no pseudo-element measurement exists. A measurement is
-    /// only allowed when page numbering is enabled and this slide does not hide it.
+    /// Explicit null when no root pseudo-element measurement exists. Report only
+    /// the slide root's pseudo-element when that root has data-peitho-page-number;
+    /// a decorative pseudo-element elsewhere is a measurement error.
     #[serde(deserialize_with = "required_option")]
     pub page_number: Option<MeasuredPageNumber>,
 }
@@ -81,7 +83,7 @@ pub struct MeasuredPage {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MeasuredSlot {
     pub name: String,
-    /// Finite geometry with nonnegative extents; empty slots may have zero size.
+    /// Finite geometry with nonnegative extents; any slot may have a zero-sized frame.
     pub frame: Rect,
     /// Exactly the visible IR fragments in IR order, with stable `<slot>:<n>` ids.
     pub fragments: Vec<MeasuredFragment>,
@@ -106,7 +108,7 @@ pub struct MeasuredFragment {
 
 /// Finite CSS-pixel geometry relative to the slide. Offsets may be negative.
 /// Extents are nonnegative; fragment, cell, decoration and page-number rectangles
-/// require strictly positive width and height. Empty slot frames may be zero-sized.
+/// require strictly positive width and height. Any slot frame may be zero-sized.
 #[cfg_attr(any(test, feature = "ts-bindings"), derive(ts_rs::TS))]
 #[cfg_attr(
     any(test, feature = "ts-bindings"),
@@ -194,10 +196,15 @@ pub struct MeasuredBorder {
 /// One IR fragment's visible content. Raster is required for Math, EmbedCard,
 /// GenericEmbedCard and capture-only images (SVG/WebP), with no embedded image
 /// data. Native PNG/JPEG/GIF images require Picture; text and tables stay editable.
+/// All-empty lists and blockquotes with no text are rejected as no content.
+/// A table nested in a list item or blockquote is flattened to one paragraph per cell.
 pub enum MeasuredContent {
     Text {
-        /// At least one paragraph, including for blank code. Preserve visible
-        /// content and explicit breaks; omit future list items and footnotes.
+        /// A code block is exactly one paragraph (even when blank), with lines
+        /// separated by runs using breakBefore, not newline characters in text.
+        /// A code title adds exactly one preceding paragraph, title first.
+        /// Heading/Paragraph/Text fragments each report exactly one paragraph.
+        /// Preserve visible content; omit future list items and footnotes.
         paragraphs: Vec<MeasuredParagraph>,
     },
     Table {
@@ -226,7 +233,8 @@ pub enum MeasuredContent {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MeasuredParagraph {
     pub align: TextAlign,
-    /// Zero-based list nesting depth, retained even beyond DrawingML's nine levels.
+    /// Zero for non-list paragraphs; otherwise zero-based list nesting depth,
+    /// retained even beyond DrawingML's nine levels.
     /// Each visible footnote entry starts a level-0, non-continuation list paragraph;
     /// further paragraphs in that entry are continuations.
     pub level: usize,
@@ -238,7 +246,8 @@ pub struct MeasuredParagraph {
     /// Finite and nonnegative, in CSS pixels.
     pub space_before_px: f64,
     /// Finite and strictly positive for every paragraph. Consecutive-line-box
-    /// distance in CSS pixels; single-line paragraphs report the line box height.
+    /// distance in CSS pixels; single-line paragraphs and paragraphs with zero
+    /// runs (such as empty list items) report the computed line box height.
     pub line_pitch_px: f64,
     pub runs: Vec<MeasuredRun>,
 }
@@ -268,24 +277,9 @@ pub enum TextAlign {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MeasuredRun {
     pub text: String,
-    /// The complete, non-empty computed CSS family list, not a resolved family.
-    pub font_family: String,
-    /// Finite and strictly positive, in CSS pixels.
-    pub size_px: f64,
-    /// Measured sRGB color.
-    pub color: MeasuredColor,
-    pub bold: bool,
-    pub italic: bool,
-    pub underline: bool,
-    pub strike: bool,
-    /// Finite, in CSS pixels; negative letter spacing is permitted.
-    pub letter_spacing_px: f64,
-    pub baseline_shift: BaselineShift,
-    #[serde(deserialize_with = "required_option")]
-    /// Explicit null or a measured sRGB highlight.
-    pub highlight: Option<MeasuredColor>,
-    #[serde(deserialize_with = "required_option")]
+    pub style: MeasuredRunStyle,
     /// Explicit null or a non-empty href, including relative and fragment links.
+    #[serde(deserialize_with = "required_option")]
     pub href: Option<String>,
     /// A count, so consecutive explicit breaks survive measurement.
     pub break_before: usize,
@@ -340,10 +334,12 @@ pub enum BaselineShift {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ListMarker {
+    /// Footnote entries report true, with start on the first VISIBLE entry.
     pub ordered: bool,
-    /// Original start on the first ordered item; no clamping to OOXML limits.
-    /// Required on the first item of each ordered list. Later items, unordered
-    /// items and continuation paragraphs must carry explicit null.
+    /// Required rendered ordinal (li.value) on the first item of an ordered list,
+    /// with no OOXML clamping. It is not checked against the Markdown start: adjacent
+    /// lists may join and footnotes may start at a later visible entry. Later
+    /// items, unordered items and continuation paragraphs carry explicit null.
     #[serde(deserialize_with = "required_option")]
     #[cfg_attr(any(test, feature = "ts-bindings"), ts(type = "number | null"))]
     pub start: Option<u64>,
@@ -383,7 +379,8 @@ pub struct MeasuredCell {
     pub fill: Option<MeasuredColor>,
     /// Four independent solid borders in left, top, right, bottom order.
     pub borders: [Option<MeasuredBorder>; 4],
-    /// Empty cells may report zero paragraphs. Cell paragraphs have null list markers.
+    /// At most one paragraph; empty cells may report zero. Cell paragraphs have
+    /// level 0 and null list markers.
     pub paragraphs: Vec<MeasuredParagraph>,
 }
 
@@ -445,7 +442,7 @@ pub struct FontResolution {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedFont {
     /// Non-empty XML-safe actual family name, never a leading `+` theme reference.
-    pub family: String,
+    pub family: Typeface,
     pub custom: bool,
 }
 
@@ -495,6 +492,7 @@ impl MeasurementLocation {
         InvalidMeasurement {
             location: self.clone(),
             message: message.into(),
+            help: None,
         }
     }
 }
@@ -530,11 +528,16 @@ impl fmt::Display for MeasurementLocation {
 pub struct InvalidMeasurement {
     pub location: MeasurementLocation,
     pub message: String,
+    pub help: Option<String>,
 }
 
 impl fmt::Display for InvalidMeasurement {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.location, self.message)
+        write!(f, "{}: {}", self.location, self.message)?;
+        if let Some(help) = &self.help {
+            write!(f, "\nhelp: {help}")?;
+        }
+        Ok(())
     }
 }
 
@@ -578,11 +581,19 @@ impl<'a> ValidatedPage<'a> {
 
 #[derive(Debug)]
 pub struct ValidatedSlot<'a> {
+    name: &'a SlotName,
+    source: &'a CheckedSlot<ResolvedImagePath>,
     measured: &'a MeasuredSlot,
     fragments: Vec<ValidatedFragment<'a>>,
 }
 
 impl<'a> ValidatedSlot<'a> {
+    pub fn name(&self) -> &'a SlotName {
+        self.name
+    }
+    pub fn source(&self) -> &'a CheckedSlot<ResolvedImagePath> {
+        self.source
+    }
     pub fn measured(&self) -> &'a MeasuredSlot {
         self.measured
     }
@@ -727,10 +738,6 @@ impl<'a> ValidatedMeasurement<'a> {
                     font.css_family
                 )));
             }
-            for resolved in std::iter::once(&font.latin).chain(font.east_asian.iter()) {
-                Typeface::new(resolved.family.as_str())
-                    .map_err(|error| location.error(error.to_string()))?;
-            }
             ordered[index] = Some(font);
         }
         let fonts = ordered
@@ -808,6 +815,12 @@ pub struct FontResolvedSlot<'a> {
 }
 
 impl<'a> FontResolvedSlot<'a> {
+    pub fn name(&self) -> &'a SlotName {
+        self.slot.name
+    }
+    pub fn source(&self) -> &'a CheckedSlot<ResolvedImagePath> {
+        self.slot.source
+    }
     pub fn measured(&self) -> &'a MeasuredSlot {
         self.slot.measured
     }
@@ -1132,6 +1145,7 @@ fn validate_page<'a>(
     }
     let mut slots = Vec::with_capacity(page.slots.len());
     for ((name, source_slot), measured_slot) in slide.slots().iter().zip(&page.slots) {
+        let ir_name = name;
         let name = name.as_str();
         let location = MeasurementLocation::slot(key, page.step, name);
         if measured_slot.name != name {
@@ -1199,6 +1213,8 @@ fn validate_page<'a>(
             });
         }
         slots.push(ValidatedSlot {
+            name: ir_name,
+            source: source_slot,
             measured: measured_slot,
             fragments,
         });
@@ -1214,14 +1230,7 @@ fn validate_page<'a>(
         validate_rect(number.rect, true, "page number rect", &location)?;
         nonempty(&number.text, "page number text", &location)?;
         let style = &number.style;
-        validate_style(
-            &style.font_family,
-            style.size_px,
-            &style.color,
-            style.letter_spacing_px,
-            style.highlight.as_ref(),
-            &location,
-        )?;
+        validate_style(style, &location)?;
         Some(PairedPageNumber {
             measured: number,
             family: register_family(&style.font_family, &location, families),
@@ -1266,12 +1275,10 @@ fn validate_content<'a>(
                 return Err(location.error("missing text paragraphs"));
             }
             let paired = pair_paragraphs(paragraphs, location, families)?;
-            validate_list_structure(source, paragraphs, step, mode, location)?;
-            let has_content = paragraphs.iter().any(|p| {
-                p.runs
-                    .iter()
-                    .any(|r| !r.text.is_empty() || r.break_before > 0)
-            });
+            validate_paragraph_structure(source, paragraphs, step, mode, location)?;
+            let has_content = paragraphs
+                .iter()
+                .any(|p| p.runs.iter().any(|r| !r.text.is_empty()));
             let empty_code =
                 matches!(source.kind(), FragmentKind::Code) && source.code_text().trim().is_empty();
             if !(has_content || empty_code) {
@@ -1323,15 +1330,23 @@ fn validate_content<'a>(
                     for border in &cell.borders {
                         validate_border(border.as_ref(), location)?;
                     }
-                    if cell
-                        .paragraphs
-                        .iter()
-                        .any(|paragraph| paragraph.list.is_some())
-                    {
-                        return Err(
-                            location.error("table cell paragraphs must not carry list markers")
-                        );
+                    if cell.paragraphs.len() > 1 {
+                        return Err(location.error("table cell expects at most 1 paragraph"));
                     }
+                    let expected = [ExpectedParagraph {
+                        list: None,
+                        code: false,
+                    }];
+                    validate_plan(
+                        if cell.paragraphs.is_empty() {
+                            &[]
+                        } else {
+                            &expected
+                        },
+                        &cell.paragraphs,
+                        "table cell",
+                        location,
+                    )?;
                     cells.push(ValidatedCell {
                         measured: cell,
                         paragraphs: pair_paragraphs(&cell.paragraphs, location, families)?,
@@ -1387,6 +1402,11 @@ struct ExpectedList {
     start_required: bool,
 }
 
+struct ExpectedParagraph {
+    list: Option<ExpectedList>,
+    code: bool,
+}
+
 struct ListScope {
     ordered: bool,
     first: bool,
@@ -1404,7 +1424,7 @@ struct ItemScope {
 /// owning item; nested items have their own scopes. Breaks stay inside a paragraph.
 #[derive(Default)]
 struct ParagraphPlan {
-    expected: Vec<Option<ExpectedList>>,
+    expected: Vec<ExpectedParagraph>,
     lists: Vec<ListScope>,
     items: Vec<ItemScope>,
     active: bool,
@@ -1414,16 +1434,22 @@ impl ParagraphPlan {
     fn paragraph(&mut self) {
         if let Some(item) = self.items.last_mut() {
             if item.visible {
-                self.expected.push(Some(ExpectedList {
-                    level: item.level,
-                    ordered: item.ordered,
-                    continuation: item.paragraphs > 0,
-                    start_required: item.start && item.paragraphs == 0,
-                }));
+                self.expected.push(ExpectedParagraph {
+                    list: Some(ExpectedList {
+                        level: item.level,
+                        ordered: item.ordered,
+                        continuation: item.paragraphs > 0,
+                        start_required: item.start && item.paragraphs == 0,
+                    }),
+                    code: false,
+                });
             }
             item.paragraphs += 1;
         } else {
-            self.expected.push(None);
+            self.expected.push(ExpectedParagraph {
+                list: None,
+                code: false,
+            });
         }
     }
 
@@ -1469,10 +1495,16 @@ impl ParagraphPlan {
                 self.items.pop();
                 self.active = false;
             }
-            Event::Start(
-                Tag::Paragraph | Tag::Heading { .. } | Tag::CodeBlock(_) | Tag::TableCell,
-            ) => {
+            Event::Start(Tag::Paragraph | Tag::Heading { .. } | Tag::TableCell) => {
                 self.paragraph();
+                self.active = true;
+            }
+            Event::Start(Tag::CodeBlock(_)) => {
+                let before = self.expected.len();
+                self.paragraph();
+                if self.expected.len() > before {
+                    self.expected.last_mut().unwrap().code = true;
+                }
                 self.active = true;
             }
             Event::End(
@@ -1480,8 +1512,6 @@ impl ParagraphPlan {
             ) => self.active = false,
             Event::Text(_)
             | Event::Code(_)
-            | Event::Html(_)
-            | Event::InlineHtml(_)
             | Event::InlineMath(_)
             | Event::DisplayMath(_)
             | Event::FootnoteReference(_)
@@ -1516,9 +1546,23 @@ impl ParagraphPlan {
         span: Option<RevealSpan>,
         step: usize,
         mode: PublicReveal,
-    ) {
+        location: &MeasurementLocation,
+    ) -> Result<(), InvalidMeasurement> {
         let mut top_index = 0;
+        let mut in_html_comment = false;
+        let mut error = None;
         walk_body_markdown_list_items(markdown, |event, top_level| {
+            if error.is_some() || drop_html_comment_event(&event, &mut in_html_comment) {
+                return;
+            }
+            if matches!(event, Event::Html(_) | Event::InlineHtml(_)) {
+                let mut invalid = location
+                    .error("raw HTML inside a list or blockquote cannot be exported to pptx");
+                invalid.help =
+                    Some("replace the raw HTML with Markdown inside the list or blockquote".into());
+                error = Some(invalid);
+                return;
+            }
             let visible = if top_level {
                 let visible = mode == PublicReveal::Final
                     || span.is_none_or(|span| span.list_item_step(top_index) <= step);
@@ -1529,10 +1573,11 @@ impl ParagraphPlan {
             };
             self.visit(event, top_level, visible);
         });
+        error.map_or(Ok(()), Err)
     }
 }
 
-fn validate_list_structure(
+fn validate_paragraph_structure(
     source: &SourceFragment<ResolvedImagePath>,
     paragraphs: &[MeasuredParagraph],
     step: usize,
@@ -1542,11 +1587,27 @@ fn validate_list_structure(
     let mut plan = ParagraphPlan::default();
     let label = match source.kind() {
         FragmentKind::List => {
-            plan.markdown(source.markdown(), source.reveal_span(), step, mode);
+            if paragraphs.iter().any(|paragraph| paragraph.list.is_none()) {
+                return Err(location.error("list paragraph must carry a list marker"));
+            }
+            if paragraphs
+                .first()
+                .and_then(|p| p.list.as_ref())
+                .is_some_and(|marker| marker.continuation)
+            {
+                return Err(location.error("first list paragraph must be non-continuation"));
+            }
+            plan.markdown(
+                source.markdown(),
+                source.reveal_span(),
+                step,
+                mode,
+                location,
+            )?;
             "visible list items"
         }
         FragmentKind::Blockquote => {
-            plan.markdown(source.markdown(), None, step, mode);
+            plan.markdown(source.markdown(), None, step, mode, location)?;
             "blockquote paragraphs"
         }
         FragmentKind::Footnotes { entries } => {
@@ -1567,7 +1628,7 @@ fn validate_list_structure(
                     paragraphs: 0,
                     visible: true,
                 });
-                entry_plan.markdown(entry.markdown(), None, step, mode);
+                entry_plan.markdown(entry.markdown(), None, step, mode, location)?;
                 if entry_plan.items[0].paragraphs == 0 {
                     entry_plan.paragraph();
                 }
@@ -1575,14 +1636,25 @@ fn validate_list_structure(
             }
             "visible footnotes"
         }
-        FragmentKind::Heading { .. }
-        | FragmentKind::Paragraph
-        | FragmentKind::Text
-        | FragmentKind::Code => {
-            if paragraphs.iter().any(|paragraph| paragraph.list.is_some()) {
-                return Err(location.error("non-list text paragraphs must not carry list markers"));
+        FragmentKind::Heading { .. } | FragmentKind::Paragraph | FragmentKind::Text => {
+            plan.expected.push(ExpectedParagraph {
+                list: None,
+                code: false,
+            });
+            "text paragraphs"
+        }
+        FragmentKind::Code => {
+            if source.code_title().is_some() {
+                plan.expected.push(ExpectedParagraph {
+                    list: None,
+                    code: false,
+                });
             }
-            return Ok(());
+            plan.expected.push(ExpectedParagraph {
+                list: None,
+                code: true,
+            });
+            "code paragraphs"
         }
         FragmentKind::Table
         | FragmentKind::Image { .. }
@@ -1593,26 +1665,57 @@ fn validate_list_structure(
             return Err(location.error("non-text IR fragment cannot have text paragraphs"));
         }
     };
-    if plan.expected.len() != paragraphs.len() {
+    validate_plan(&plan.expected, paragraphs, label, location)
+}
+
+fn validate_plan(
+    expected: &[ExpectedParagraph],
+    paragraphs: &[MeasuredParagraph],
+    label: &str,
+    location: &MeasurementLocation,
+) -> Result<(), InvalidMeasurement> {
+    if expected.len() != paragraphs.len() {
         return Err(location.error(format!(
             "{label}: expected {} IR paragraphs, got {}",
-            plan.expected.len(),
+            expected.len(),
             paragraphs.len()
         )));
     }
-    for (expected, paragraph) in plan.expected.iter().zip(paragraphs) {
-        match (expected, &paragraph.list) {
-            (None, None) => {}
-            (Some(expected), Some(marker))
-                if expected.level == paragraph.level
-                    && expected.ordered == marker.ordered
-                    && expected.continuation == marker.continuation
-                    && expected.start_required == marker.start.is_some() => {}
-            _ => {
-                return Err(location.error(format!(
-                    "{label}: list marker, level, continuation or list start differs from IR"
-                )))
+    for (expected, paragraph) in expected.iter().zip(paragraphs) {
+        match (&expected.list, &paragraph.list) {
+            (None, None) if paragraph.level == 0 => {}
+            (None, None) => return Err(location.error("non-list paragraph level must be zero")),
+            (None, Some(_)) => {
+                return Err(location.error("non-list text paragraphs must not carry list markers"))
             }
+            (Some(_), None) => {
+                return Err(location.error("list paragraph must carry a list marker"))
+            }
+            (Some(expected), Some(marker)) => {
+                let reason = if expected.level != paragraph.level {
+                    "list level differs from its IR owner"
+                } else if expected.continuation != marker.continuation {
+                    "list continuation differs from IR"
+                } else if expected.ordered != marker.ordered {
+                    "list marker kind differs from IR"
+                } else if expected.start_required != marker.start.is_some() {
+                    "list start differs from its IR paragraph role"
+                } else {
+                    ""
+                };
+                if !reason.is_empty() {
+                    return Err(location.error(format!("{label}: {reason}")));
+                }
+            }
+        }
+        if expected.code
+            && paragraph
+                .runs
+                .iter()
+                .any(|run| run.text.contains(['\n', '\r']))
+        {
+            return Err(location
+                .error("code lines must use breakBefore, not newline characters in run text"));
         }
     }
     Ok(())
@@ -1672,17 +1775,6 @@ fn nonempty(
     Ok(())
 }
 
-fn validate_optional_text(
-    value: Option<&str>,
-    label: &str,
-    location: &MeasurementLocation,
-) -> Result<(), InvalidMeasurement> {
-    if let Some(value) = value {
-        nonempty(value, label, location)?;
-    }
-    Ok(())
-}
-
 fn validate_border(
     border: Option<&MeasuredBorder>,
     location: &MeasurementLocation,
@@ -1705,41 +1797,27 @@ fn validate_paragraphs(
             location,
         )?;
         positive(paragraph.line_pitch_px, "paragraph line pitch", location)?;
-        if let Some(marker) = &paragraph.list {
-            if marker.start.is_some() && (!marker.ordered || marker.continuation) {
-                return Err(location.error("list start requires an ordered, non-continuation item"));
-            }
-        }
         for run in &paragraph.runs {
-            validate_style(
-                &run.font_family,
-                run.size_px,
-                &run.color,
-                run.letter_spacing_px,
-                run.highlight.as_ref(),
-                location,
-            )?;
-            validate_optional_text(run.href.as_deref(), "run href", location)?;
+            validate_style(&run.style, location)?;
+            if let Some(href) = &run.href {
+                nonempty(href, "run href", location)?;
+            }
         }
     }
     Ok(())
 }
 
 fn validate_style(
-    family: &str,
-    size: f64,
-    color: &MeasuredColor,
-    letter_spacing: f64,
-    highlight: Option<&MeasuredColor>,
+    style: &MeasuredRunStyle,
     location: &MeasurementLocation,
 ) -> Result<(), InvalidMeasurement> {
-    nonempty(family, "computed font family", location)?;
-    validate_color(Some(color), location)?;
-    positive(size, "run font size", location)?;
-    if !letter_spacing.is_finite() {
+    nonempty(&style.font_family, "computed font family", location)?;
+    validate_color(Some(&style.color), location)?;
+    positive(style.size_px, "run font size", location)?;
+    if !style.letter_spacing_px.is_finite() {
         return Err(location.error("letter spacing must be finite"));
     }
-    validate_color(highlight, location)
+    validate_color(style.highlight.as_ref(), location)
 }
 
 fn register_family<'a>(
@@ -1772,7 +1850,7 @@ fn pair_paragraphs<'a>(
                 .iter()
                 .map(|run| PairedRun {
                     measured: run,
-                    family: register_family(&run.font_family, location, families),
+                    family: register_family(&run.style.font_family, location, families),
                 })
                 .collect();
             ValidatedParagraph { measured, runs }
@@ -1790,4 +1868,120 @@ fn validate_color(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_container_html_has_a_located_export_error_and_help() {
+        // The public parser rejects these today. Defend the retained-IR boundary
+        // too, without permitting new Markdown syntax just for this test.
+        for source in [
+            SourceFragment::list(3, "- a <span>raw</span>\n"),
+            SourceFragment::list(3, "- a\n\n  <div>raw</div>\n"),
+            SourceFragment::blockquote(3, "> a <span>raw</span>\n"),
+            SourceFragment::blockquote(3, "> <div>\n> raw\n> </div>\n"),
+        ] {
+            let source = source
+                .try_map_image_src::<ResolvedImagePath, (), _>(|_| {
+                    unreachable!("fixture has no images")
+                })
+                .unwrap();
+            let location = MeasurementLocation::Fragment {
+                key: "raw".into(),
+                step: 0,
+                slot: "body".into(),
+                fragment: "body:0".into(),
+                line: Some(3),
+            };
+            let error =
+                validate_paragraph_structure(&source, &[], 0, PublicReveal::Final, &location)
+                    .unwrap_err();
+            assert_eq!(error.location, location);
+            assert_eq!(
+                error.message,
+                "raw HTML inside a list or blockquote cannot be exported to pptx"
+            );
+            assert_eq!(
+                error.help.as_deref(),
+                Some("replace the raw HTML with Markdown inside the list or blockquote")
+            );
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "{location}: {}\nhelp: {}",
+                    error.message,
+                    error.help.as_ref().unwrap()
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn multi_paragraph_footnote_entry_keeps_one_list_item() {
+        // The current public parser restricts entries to one paragraph. Exercise
+        // the retained-IR contract without changing that parser behavior.
+        let source = SourceFragment::footnotes(
+            5,
+            vec![FootnoteEntry::new(4, "n", "First.\n\nSecond.", 5, None)],
+        )
+        .try_map_image_src::<ResolvedImagePath, (), _>(|_| unreachable!("fixture has no images"))
+        .unwrap();
+        let location = MeasurementLocation::Fragment {
+            key: "notes".into(),
+            step: 0,
+            slot: "body".into(),
+            fragment: "body:1".into(),
+            line: Some(5),
+        };
+        let paragraph = |text, continuation| {
+            serde_json::from_value::<MeasuredParagraph>(serde_json::json!({
+            "align":"left","level":0,"spaceBeforePx":0,"linePitchPx":20,
+            "list":{"ordered":true,"start":if continuation { None } else { Some(4) },"continuation":continuation},
+            "runs":[{"text":text,"href":null,"breakBefore":0,"style":{
+                "fontFamily":"Inter","sizePx":16,"color":{"r":0,"g":0,"b":0,"a":1},
+                "bold":false,"italic":false,"underline":false,"strike":false,
+                "letterSpacingPx":0,"baselineShift":"none","highlight":null,
+            }}],
+        })).unwrap()
+        };
+        let mut content = MeasuredContent::Text {
+            paragraphs: vec![paragraph("First.", false), paragraph("Second.", true)],
+        };
+        let mut families = Vec::new();
+        let paired = validate_content(
+            &source,
+            &content,
+            0,
+            PublicReveal::Final,
+            &location,
+            &mut families,
+        )
+        .unwrap();
+        let ValidatedContent::Text { paragraphs } = paired else {
+            panic!("footnote text")
+        };
+        assert_eq!(paragraphs.len(), 2);
+        assert_eq!(paragraphs[1].measured().runs[0].text, "Second.");
+        let MeasuredContent::Text { paragraphs } = &mut content else {
+            unreachable!()
+        };
+        paragraphs[1].list.as_mut().unwrap().continuation = false;
+        let error = validate_content(
+            &source,
+            &content,
+            0,
+            PublicReveal::Final,
+            &location,
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert_eq!(error.location, location);
+        assert_eq!(
+            error.message,
+            "visible footnotes: list continuation differs from IR"
+        );
+    }
 }

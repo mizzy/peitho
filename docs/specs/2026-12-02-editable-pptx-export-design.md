@@ -155,21 +155,26 @@ PptxMeasurement { canvas: {w,h}, pages: Vec<MeasuredPage> }
 MeasuredPage    { key, step, slots: Vec<MeasuredSlot>, pageNumber: Option<MeasuredPageNumber> }
 MeasuredSlot    { name, frame: Rect, fragments: Vec<MeasuredFragment> }
 MeasuredFragment{ id, rect, box: BoxStyle, content: MeasuredContent, decorations: Vec<MeasuredDecoration> }
+BoxStyle        { fill: Option<MeasuredColor>, border: Option<MeasuredBorder>, radiusPx, ownership: Shape | Background }
+MeasuredBorder  { color: MeasuredColor, widthPx }
+MeasuredColor   { r, g, b, a }   // sRGB 8-bit channels, alpha 0..=1, normalized by the page script
 MeasuredContent = Text { paragraphs } | Table { columns, rows } | Picture { src } | Raster
-MeasuredParagraph { align, level, list: Option<ListMarker>, spaceBeforePx, linePitchPx, runs }
-MeasuredRun     { text, fontFamily (CSS computed list), sizePx, color, bold, italic, underline, strike,
-                  letterSpacingPx, baselineShift: None | Super | Sub, highlight: Option<Color>,
-                  href: Option<String>, breakBefore }
+MeasuredParagraph { align: Left | Center | Right | Justify, level, list: Option<ListMarker>, spaceBeforePx, linePitchPx, runs }
+MeasuredRun     { text, style: MeasuredRunStyle, href: Option<String>, breakBefore }
+MeasuredRunStyle{ fontFamily (CSS computed list), sizePx, color, bold, italic, underline, strike,
+                  letterSpacingPx, baselineShift: None | Super | Sub, highlight: Option<MeasuredColor> }
 MeasuredCell    { rect, padding: {l,t,r,b}, fill, borders, paragraphs }
-MeasuredDecoration { rect, fill: Option<Color>, border }   // in-content solid boxes: blockquote bar, emphasized code line band
-MeasuredPageNumber { rect, text, style: run style }          // from the slide root's ::before/::after
+MeasuredDecoration { rect, fill: Option<MeasuredColor>, border }   // in-content solid boxes: blockquote bar, emphasized code line band
+MeasuredPageNumber { rect, text, style: MeasuredRunStyle }   // from the slide root's ::before/::after
+
+Exporter-side Rust values, never on the wire and without bindings:
 FontResolution  { cssFamily, latin: ResolvedFont, eastAsian: Option<ResolvedFont> }
-ResolvedFont    { family, custom: bool }   // what Chrome actually drew with; custom = loaded via @font-face
+ResolvedFont    { family: Typeface, custom: bool }   // what Chrome actually drew with; custom = loaded via @font-face
 ```
 
 Contract notes (settled in Task 5): the page never reports `fonts` — `FontResolution` is an exporter-side
 value built from CDP font probes and attached with `ValidatedMeasurement::with_fonts`, which yields the
-`FontResolvedMeasurement` that `pptx::build` takes. `Color` on the wire is `{r,g,b,a}` (sRGB 8-bit channels,
+`FontResolvedMeasurement` that `pptx::build` takes. `MeasuredColor` on the wire is `{r,g,b,a}` (sRGB 8-bit channels,
 alpha 0..=1) normalized by the page script. `align` is `left | center | right | justify`; the page script
 resolves CSS `start`/`end` through the computed direction. A final-mode page reports `step` equal to the
 slide's reveal step count.
