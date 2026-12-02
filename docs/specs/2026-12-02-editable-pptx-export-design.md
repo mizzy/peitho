@@ -29,6 +29,14 @@ layouts, and theme are *derived* from what Chrome renders.
   master without `<p:bg>`; fixing each of those alone (and all of them
   together) while keeping the shared theme still shows the dialog. A package
   with zero slides (masters, layouts, themes only) also opens cleanly.
+- **Notes-master placeholder repair (measured 2026-12-02, PowerPoint for Mac
+  16.115):** both Task 3 fixtures (`minimal.pptx` and `design-only.pptx`)
+  trigger the repair dialog when the notes master contains a
+  `<p:ph type="title">` placeholder. Removing only that shape makes both
+  files open cleanly. Removing `presProps`/`viewProps`/`tableStyles`,
+  `defaultTextStyle`, layout shapes, or layout backgrounds does not help.
+  Notes masters may contain only `hdr`, `dt`, `sldImg`, `body`, `ftr`, and
+  `sldNum` placeholders; this design emits body/sldImg/sldNum only.
 - songmu/slidown's repair fixes (CHANGELOG, `pptx/template.go`,
   `pptx/merge.go`, `pptx/template_write.go`) are all **package integrity**
   problems: a part without a `Default`/`Override` content type, orphan parts not
@@ -180,13 +188,21 @@ step.
 |---|---|
 | canvas `aspect_ratio` px | `sldSz` = px × 9525 EMU (16:9 → 12192000×6858000) |
 | layout used by the deck | one `slideLayout` under one `slideMaster` |
-| slot `title` | `ph type="title"` |
-| any other text-bearing slot (`inline`/`blocks`/`text`/`list`/`code`) | `ph type="body" idx=N` (N stable per layout, in slot declaration order) |
-| slot accepting `image` | `ph type="pic" idx=N` |
+| slot `title` | `ph type="title"` with implicit index 0 (omit `idx`) |
+| any other text-bearing slot (`inline`/`blocks`/`text`/`list`/`code`) | `ph type="body" idx=N` (N starts at 1 per layout, in slot declaration order, skipping the title) |
+| slot accepting `image` | `ph type="pic" idx=N`, sharing the non-title index sequence |
 | page number (`page_numbers`) | `ph type="sldNum"`: `<a:fld type="slidenum">` in `final` mode, literal text when the deck has step copies (see "Page numbers") |
 | non-text decoration | layout background image (`<p:bg><p:bgPr><a:blipFill>`) |
 | speaker notes | notes slide body placeholder (plaintext) |
 | link with an absolute URL | `a:hlinkClick` with an external relationship, plus the `hlinkClr` extension so the run keeps its measured color (see "Links") |
+
+The Title placeholder always has internal index zero and omits its XML
+`idx` attribute, using the schema default. All non-title placeholders share
+one sequence from 1 in HTML declaration order, skipping the title; the
+slide-number placeholder takes the next index. Shape order remains HTML
+declaration order, including when body appears before title. The minimal
+fixture has one slide per layout so both orders exercise placeholder
+inheritance through their type/index references.
 
 ### Placeholder content
 
@@ -249,9 +265,11 @@ would be usable for positioning only — against the goal that the result is
 editable.
 
 - For each placeholder, the layout carries the modal paragraph and run style
-  per list level actually used (`a:lstStyle/a:lvlNpPr` with `a:defRPr`:
+  for levels One through the highest used level (`a:lstStyle/a:lvlNpPr`
+  with `a:defRPr`:
   size, color, bold, italic, resolved `latin`/`ea`, alignment, exact line
-  spacing, space-before, bullet). Mode is taken per property over the runs of
+  spacing, space-before, left margin, first-line indent, bullet). Mode is
+  taken per property over the runs of
   that slot and level across the slides using the layout, weighted by
   character count, ties broken by first deck occurrence.
 - Slides write a property only when it differs from that layout style — the
@@ -260,6 +278,13 @@ editable.
   text carries no run properties at all.
 - `DesignInput` carries these per-placeholder styles, so they are part of the
   slide-independent design half (and what a future `.potx` needs).
+  `TextStyles::new(first: TextStyle, deeper: Vec<TextStyle>)` requires level
+  One and caps deeper styles at eight. Private fields and read-only accessors
+  keep the levels contiguous. Master/default styles explicitly cover One
+  through the maximum used across all layouts. `TextStyle.line_spacing`
+  uses `LineSpacing`, bounded to 100..=158400 hundredths of a point (at least
+  1 pt); paragraph `space_before` uses `TextSpacing` and permits zero.
+  `BulletCharacter` rejects whitespace and control characters.
 
 ### Background and decoration
 
@@ -373,8 +398,10 @@ renderer reads `public_reveal`" sentence is updated in the same PR.
   media extension gets a `Default`, every XML part an `Override`;
 - relationship ids and slide ids are allocated by the package, never by
   callers; `sldIdLst` order is the insertion order;
-- the notes master (with title/body/sldImg/sldNum placeholders including the
-  `type="body" idx="1"` notes slides reference), a handout-free minimal set,
+- the notes master (with body/sldImg/sldNum placeholders including the
+  `type="body" idx="1"` reference returned by `DesignParts::notes_body_reference_xml()`,
+  derived from the master's placeholder-type enum and shared index constant),
+  a handout-free minimal set,
   `presProps`, `viewProps`, and `tableStyles` are always emitted and wired;
 - part names use `ppt/...` canonical paths with a deterministic order, so the
   same deck produces byte-identical output.
@@ -396,7 +423,10 @@ renderer reads `public_reveal`" sentence is updated in the same PR.
   written through this API. `add_layout(master, …)` adds further layouts.
   The design half is therefore
   `pptx::design::build(&DesignInput, |package, parts: DesignParts<'p>| …)`:
-  `DesignInput` holds a required first layout and any remaining layouts.
+  `DesignInput::new(slide_size, theme, first_layout, remaining_layouts)`
+  requires a first layout and rejects duplicate layout names with
+  `InvalidDesignValue`. Private fields and read-only accessors preserve
+  these invariants.
   The design builder derives all bodies, including the first layout's writer,
   from that input, opens the package scope, adds the remaining layouts, and
   includes the supplied first layout handle in the branded `DesignParts`.
@@ -407,19 +437,49 @@ renderer reads `public_reveal`" sentence is updated in the same PR.
   supplying the bodies separately from `pptx::design::build` would let two different
   `DesignInput`s meet in one package.
 
+Each `LayoutInput` is constructed through
+`LayoutInput::new(name, background_png: Option<PngBytes>, placeholders, page_number)`.
+The constructor rejects duplicate placeholder names and multiple Title
+placeholders with `InvalidDesignValue`. When a page number is present,
+its synthesized `Slide number` name participates in the same uniqueness
+check. Private fields and read-only accessors preserve those invariants.
+`PngBytes::new(bytes)` checks the full
+eight-byte PNG signature and exposes immutable bytes. The bytes are
+signature-checked; decodability is not guaranteed. Each `LayoutParts`
+keeps its branded handle and ordered placeholder definitions together;
+slide emission takes `&LayoutParts` and obtains each `<p:ph .../>` reference
+from `Placeholder::reference_xml()`, sharing the layout emitter's type/index
+pairing and omitted title index.
+
+Layout and notes-master `sldNum` placeholders hold a real field:
+`<a:fld id="{7D01B867-1873-4EE1-85C6-786748B35920}" type="slidenum">`,
+inside `a:p`, with cached text `‹#›`. Its GUID is a fixed valid constant for
+deterministic output. Field children are emitted in schema order:
+`a:rPr` (resolved run defaults), `a:pPr`, then `a:t`.
+
 #151's measured cause is the regression test: the notes master owns its own
 theme part and the presentation relates to the slide master's theme — pinned
 by the structural checker, which requires exactly one theme relationship per
 master and rejects a theme part targeted by both a slide master and the notes
 master. The earlier suspects are kept as hygiene, not as #151 evidence: text
 styles carry real level properties because the layouts inherit from them, and
-typefaces are never empty because fonts are resolved.
+typefaces are never empty because fonts are resolved. `Typeface::new` also
+rejects a leading `+`, which DrawingML interprets as a theme-font reference,
+and includes the rejected value in its diagnostic.
+
+The notes-master title-placeholder measurement above is also pinned by the
+structural checker: every `p:ph` in a notes-master part must explicitly use
+one of `hdr`, `dt`, `sldImg`, `body`, `ftr`, or `sldNum`. An omitted type
+defaults to `obj` and is rejected. The emitted notes master contains exactly
+body/sldImg/sldNum, with the body at `idx="1"`.
 
 The independent structural checker also requires every slide/notes master
 part to be targeted by the presentation's matching relationship, and every
 notes slide to use that presentation's notes master. Every `.rels` part must
 have content type `application/vnd.openxmlformats-package.relationships+xml`;
 invalid relationship sources return errors, including `[Content_Types].xml`.
+Namespace-qualified `cNvPr` elements must have distinct numeric `id` values
+within each part, including non-visual properties in DrawingML pictures.
 
 ## Verification
 
@@ -465,8 +525,17 @@ invalid relationship sources return errors, including `[Content_Types].xml`.
    `scripts/pptx-powerpoint-check.sh <file.pptx>…` opens each file in
    PowerPoint for Mac and decides from the on-screen window list
    (`CGWindowListCopyWindowInfo`; a document window named after the file vs
-   the nameless repair dialog) — it needs neither Accessibility nor
-   AppleScript automation permission. It is a required step of every task
+   the nameless repair dialog). It requires Screen Recording permission for
+   the terminal app, checked at startup with `CGPreflightScreenCaptureAccess()`;
+   missing permission exits 2 with guidance. Neither Accessibility nor
+   AppleScript automation permission is needed. `opened` must remain stable
+   for three seconds; `repair` needs one second. Unreadable files report
+   `unreadable`. Once further launches are refused because an external
+   PowerPoint appeared, quitting failed, or a launch failed or timed out,
+   remaining files report `skipped`.
+   Every state other than `opened` fails. `repair` versus
+   `timeout` is best-effort labelling, and a launch timeout warns that a
+   PowerPoint instance may still be running. It is a required step of every task
    that adds XML vocabulary: Task 3 (minimal package and zero-slide design
    package), Tasks 13–15 (text, tables/pictures, links/numbers/notes), and
    Task 16 (full fixtures). The implementer runs it on a Mac with PowerPoint
@@ -555,8 +624,9 @@ What theme export still needs, recorded so it is not rediscovered:
    decision pending); v1 measures real slides, so the measurement contract must
    not assume content exists for every slot when this is added.
 4. **List levels 1–9**: a template must define `a:lvl1pPr`–`a:lvl9pPr` (bullet,
-   indent, size) in the master body style and placeholder list styles. v1 only
-   needs the levels a deck actually uses; theme export must derive all nine.
+   indent, size) in the master body style and placeholder list styles. v1
+   needs levels One through the highest level a deck uses; theme export
+   must derive all nine.
 
 ## File structure
 
@@ -570,6 +640,8 @@ crates/peitho-core/src/pptx/
   slide.rs      slide shapes, runs, tables, pictures, notes slides
   measure.rs    PptxMeasurement contract (serde + ts-rs) + totality check
 crates/peitho-core/src/render.rs   render_pptx_measure_document, MeasureAnnotations
+crates/peitho-core/tests/support/pptx_package.rs   independent checker; literal contracts only
+crates/peitho-core/tests/support/pptx_fixtures.rs  shared emitter-based fixtures
 crates/peitho-core/tests/ooxml-xsd/   vendored ECMA-376 XSDs
 crates/peitho/src/main.rs          ExportCommand::Pptx, export_pptx
 crates/peitho/src/cdp.rs           Runtime.evaluate JSON, clipped screenshot

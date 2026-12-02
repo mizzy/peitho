@@ -1,4 +1,4 @@
-//! OPC read-back checks. This module deliberately imports no exporter code.
+//! OPC read-back checks. This module imports no exporter code; contracts are literals only.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{Cursor, Read};
@@ -487,7 +487,19 @@ pub fn assert_package_structure(bytes: &[u8]) -> Result<(), String> {
             }
         }
         let mut listed_relationships = BTreeSet::new();
+        let mut nonvisual_ids = BTreeSet::new();
         for node in document.descendants().filter(Node::is_element) {
+            // Shape IDs are unique within a part, across namespace prefixes and
+            // non-visual property kinds (including DrawingML pictures).
+            if node.tag_name().name() == "cNvPr" && node.tag_name().namespace().is_some() {
+                let id = node
+                    .attribute("id")
+                    .and_then(|value| value.parse::<u32>().ok())
+                    .ok_or_else(|| format!("invalid cNvPr id in {name}"))?;
+                if !nonvisual_ids.insert(id) {
+                    return Err(format!("duplicate cNvPr id in {name}: {id}"));
+                }
+            }
             for attribute in node
                 .attributes()
                 .filter(|attribute| attribute.namespace() == Some(R))
@@ -527,6 +539,18 @@ pub fn assert_package_structure(bytes: &[u8]) -> Result<(), String> {
                 continue;
             }
             let tag = node.tag_name().name();
+            if tag == "ph"
+                && content_type
+                    == "application/vnd.openxmlformats-officedocument.presentationml.notesMaster+xml"
+            {
+                // An omitted type defaults to obj, which is invalid on notes masters.
+                let kind = node.attribute("type").unwrap_or("obj");
+                if !["hdr", "dt", "sldImg", "body", "ftr", "sldNum"].contains(&kind) {
+                    return Err(format!(
+                        "invalid notes master placeholder type in {name}: {kind}"
+                    ));
+                }
+            }
             let (kind, list_tag) = match tag {
                 "sldId" => ("slide", "sldIdLst"),
                 "sldMasterId" => ("slideMaster", "sldMasterIdLst"),
