@@ -4,9 +4,11 @@
 //! the root, namespaces, relationship graph, and presentation/master ID lists.
 //! Schema validation of the supplied children belongs to the part emitters.
 //! Relationship IDs appear inside caller-written XML strings, so their use is
-//! not type-checked, and `finish()` does not verify bodies. Package-wide unique
-//! relationship IDs make any cross-part misuse an unresolved ID, which the
-//! test-only structural checker detects for packages run through it.
+//! not type-checked, and `finish()` does not verify bodies. Relationship IDs
+//! are unique within one package, so cross-part misuse within that package
+//! leaves an unresolved ID that the test-only structural checker detects.
+//! The checker cannot detect an ID from another `Package::build` when its
+//! value matches a local ID.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -105,6 +107,15 @@ impl SplitXml {
     }
 }
 
+/// Named XML bodies for the presentation and its independent slide and notes themes.
+#[derive(Default)]
+pub struct DesignXml {
+    /// Presentation children after its package-generated ID lists.
+    pub presentation_body: String,
+    pub slide_theme_body: String,
+    pub notes_theme_body: String,
+}
+
 /// The complete design: presentation children after its generated ID lists,
 /// slide theme and master, and an independent notes theme and master.
 ///
@@ -119,10 +130,8 @@ pub struct DesignBodies<MasterBody, NotesMasterBody> {
 
 impl<MasterBody, NotesMasterBody> DesignBodies<MasterBody, NotesMasterBody> {
     pub fn new<NotesBody: Into<String>>(
-        presentation_body: impl Into<String>,
-        slide_theme_body: impl Into<String>,
+        xml: DesignXml,
         slide_master_body: MasterBody,
-        notes_theme_body: impl Into<String>,
         notes_master_body: NotesMasterBody,
     ) -> Self
     where
@@ -130,10 +139,10 @@ impl<MasterBody, NotesMasterBody> DesignBodies<MasterBody, NotesMasterBody> {
         NotesMasterBody: for<'brand> FnOnce(&mut PartWriter<'_, 'brand>) -> NotesBody,
     {
         Self {
-            presentation_body: presentation_body.into(),
-            slide_theme_body: slide_theme_body.into(),
+            presentation_body: xml.presentation_body,
+            slide_theme_body: xml.slide_theme_body,
             slide_master_body,
-            notes_theme_body: notes_theme_body.into(),
+            notes_theme_body: xml.notes_theme_body,
             notes_master_body,
         }
     }
@@ -200,11 +209,11 @@ impl<'package> PartWriter<'_, 'package> {
     /// Hyperlinks require a parsed URL:
     ///
     /// ```compile_fail
-    /// use peitho_core::pptx::package::{DesignBodies, Package, SplitXml};
-    /// let design = DesignBodies::new("", "", |body| {
+    /// use peitho_core::pptx::package::{DesignBodies, DesignXml, Package, SplitXml};
+    /// let design = DesignBodies::new(DesignXml::default(), |body| {
     ///         body.add_external_hyperlink("https://example.com/");
     ///         SplitXml::default()
-    /// }, "", |_| "");
+    /// }, |_| "");
     /// Package::build(design, |package, _| package.finish().unwrap());
     /// ```
     pub fn add_external_hyperlink(&mut self, target: &url::Url) -> RelationshipId {
@@ -222,10 +231,15 @@ impl<'package> PartWriter<'_, 'package> {
 /// that scope or be used in a nested package, even though both packages are live.
 ///
 /// ```
-/// use peitho_core::pptx::package::{DesignBodies, Package, SplitXml};
+/// use peitho_core::pptx::package::{DesignBodies, DesignXml, Package, SplitXml};
 /// let design = DesignBodies::new(
-///     "", "<a:themeElements/>", |_| SplitXml::new("<p:cSld/>", ""),
-///     "<a:themeElements/>", |_| "<p:cSld/>",
+///     DesignXml {
+///         presentation_body: "".into(),
+///         slide_theme_body: "<a:themeElements/>".into(),
+///         notes_theme_body: "<a:themeElements/>".into(),
+///     },
+///     |_| SplitXml::new("<p:cSld/>", ""),
+///     |_| "<p:cSld/>",
 /// );
 /// let bytes = Package::build(design, |mut package, master| {
 ///     package.add_layout(master, |_| "<p:cSld/>");
@@ -238,17 +252,21 @@ impl<'package> PartWriter<'_, 'package> {
 /// A handle cannot escape as the build scope's return value:
 ///
 /// ```compile_fail
-/// use peitho_core::pptx::package::{DesignBodies, Package, SplitXml};
-/// let design = DesignBodies::new("", "", |_| SplitXml::default(), "", |_| "");
+/// use peitho_core::pptx::package::{DesignBodies, DesignXml, Package, SplitXml};
+/// let design = DesignBodies::new(DesignXml::default(), |_| SplitXml::default(), |_| "");
 /// let master = Package::build(design, |_, master| master);
 /// ```
 ///
 /// A presentation takes only an after-lists body; split bodies belong to masters:
 ///
 /// ```compile_fail
-/// use peitho_core::pptx::package::{DesignBodies, Package, SplitXml};
+/// use peitho_core::pptx::package::{DesignBodies, DesignXml, Package, SplitXml};
 /// let design = DesignBodies::new(
-///     SplitXml::new("<p:sldSz/>", ""), "", |_| SplitXml::default(), "", |_| "",
+///     DesignXml {
+///         presentation_body: SplitXml::new("<p:sldSz/>", ""),
+///         ..DesignXml::default()
+///     },
+///     |_| SplitXml::default(), |_| "",
 /// );
 /// Package::build(design, |_, _| ());
 /// ```
@@ -256,18 +274,18 @@ impl<'package> PartWriter<'_, 'package> {
 /// A master body must explicitly split its children:
 ///
 /// ```compile_fail
-/// use peitho_core::pptx::package::{DesignBodies, Package, SplitXml};
-/// let design = DesignBodies::new("", "", |_| "<p:cSld/>", "", |_| "");
+/// use peitho_core::pptx::package::{DesignBodies, DesignXml, Package, SplitXml};
+/// let design = DesignBodies::new(DesignXml::default(), |_| "<p:cSld/>", |_| "");
 /// Package::build(design, |_, _| ());
 /// ```
 ///
 /// A master from another package cannot own a layout:
 ///
 /// ```compile_fail
-/// use peitho_core::pptx::package::{DesignBodies, Package, SplitXml};
-/// let design = DesignBodies::new("", "", |_| SplitXml::default(), "", |_| "");
+/// use peitho_core::pptx::package::{DesignBodies, DesignXml, Package, SplitXml};
+/// let design = DesignBodies::new(DesignXml::default(), |_| SplitXml::default(), |_| "");
 /// Package::build(design, |_, master| {
-///     let design = DesignBodies::new("", "", |_| SplitXml::default(), "", |_| "");
+///     let design = DesignBodies::new(DesignXml::default(), |_| SplitXml::default(), |_| "");
 ///     Package::build(design, |mut second, second_master| {
 ///         second.add_layout(master, |_| "<p:cSld/>");
 ///     });
@@ -277,15 +295,15 @@ impl<'package> PartWriter<'_, 'package> {
 /// Nor can an image be attached across package scopes:
 ///
 /// ```compile_fail
-/// use peitho_core::pptx::package::{DesignBodies, MediaKind, Package, SplitXml};
-/// let design = DesignBodies::new("", "", |_| SplitXml::default(), "", |_| "");
+/// use peitho_core::pptx::package::{DesignBodies, DesignXml, MediaKind, Package, SplitXml};
+/// let design = DesignBodies::new(DesignXml::default(), |_| SplitXml::default(), |_| "");
 /// Package::build(design, |mut first, master| {
 ///     let mut image = None;
 ///     first.add_layout(master, |body| {
 ///         image = Some(body.add_media(b"image", MediaKind::Png).0);
 ///         "<p:cSld/>"
 ///     });
-///     let design = DesignBodies::new("", "", |_| SplitXml::default(), "", |_| "");
+///     let design = DesignBodies::new(DesignXml::default(), |_| SplitXml::default(), |_| "");
 ///     Package::build(design, |mut second, master| {
 ///         second.add_layout(master, |body| {
 ///             body.attach_media(image.unwrap());
@@ -295,11 +313,29 @@ impl<'package> PartWriter<'_, 'package> {
 /// });
 /// ```
 ///
+/// Media created in a design closure cannot be attached in the build scope:
+///
+/// ```compile_fail
+/// use std::cell::Cell;
+/// use peitho_core::pptx::package::{DesignBodies, DesignXml, MediaKind, Package, SplitXml};
+/// let image = Cell::new(None);
+/// let design = DesignBodies::new(DesignXml::default(), |body| {
+///     image.set(Some(body.add_media(b"master image", MediaKind::Png).0));
+///     SplitXml::default()
+/// }, |_| "");
+/// Package::build(design, |mut package, master| {
+///     package.add_layout(master, |body| {
+///         body.attach_media(image.get().unwrap());
+///         "<p:cSld/>"
+///     });
+/// });
+/// ```
+///
 /// There is no ownerless media creation operation:
 ///
 /// ```compile_fail
-/// use peitho_core::pptx::package::{DesignBodies, MediaKind, Package, SplitXml};
-/// let design = DesignBodies::new("", "", |_| SplitXml::default(), "", |_| "");
+/// use peitho_core::pptx::package::{DesignBodies, DesignXml, MediaKind, Package, SplitXml};
+/// let design = DesignBodies::new(DesignXml::default(), |_| SplitXml::default(), |_| "");
 /// Package::build(design, |mut package, master| {
 ///     package.add_media(b"image", MediaKind::Png);
 /// });
