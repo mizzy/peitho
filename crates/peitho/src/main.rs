@@ -11531,16 +11531,55 @@ contexts:
         assert_theme_fonts_written(&workspace);
     }
 
+    #[test]
+    fn pptx_measure_hooks_skip_when_environment_is_absent() {
+        for (hook, required) in [
+            ("pptx_measure_dump", "PEITHO_PPTX_MEASURE_OUT"),
+            ("pptx_measure_validate", "PEITHO_PPTX_MEASURE_JSON"),
+        ] {
+            for provided in [None, Some("PEITHO_PPTX_MEASURE_DECK"), Some(required)] {
+                let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+                command.args([
+                    "--ignored",
+                    "--exact",
+                    &format!("tests::{hook}"),
+                    "--nocapture",
+                ]);
+                for name in [
+                    "PEITHO_PPTX_MEASURE_DECK",
+                    "PEITHO_PPTX_MEASURE_OUT",
+                    "PEITHO_PPTX_MEASURE_JSON",
+                ] {
+                    command.env_remove(name);
+                }
+                if let Some(name) = provided {
+                    command.env(name, "/missing/measurement-hook-input");
+                }
+                let output = command.output().unwrap();
+                assert!(
+                    output.status.success(),
+                    "{hook}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert!(
+                    String::from_utf8_lossy(&output.stderr).contains(&format!("Skipping {hook}"))
+                );
+            }
+        }
+    }
+
     // Task 9's CDP E2E replaces this manual real-Chrome hand-off hook.
     #[test]
     #[ignore = "manual PPTX measurement document dump; requires PEITHO_PPTX_MEASURE_DECK and PEITHO_PPTX_MEASURE_OUT"]
     fn pptx_measure_dump() {
-        let deck = PathBuf::from(
-            std::env::var_os("PEITHO_PPTX_MEASURE_DECK").expect("set PEITHO_PPTX_MEASURE_DECK"),
-        );
-        let out = PathBuf::from(
-            std::env::var_os("PEITHO_PPTX_MEASURE_OUT").expect("set PEITHO_PPTX_MEASURE_OUT"),
-        );
+        let (Some(deck), Some(out)) = (
+            std::env::var_os("PEITHO_PPTX_MEASURE_DECK"),
+            std::env::var_os("PEITHO_PPTX_MEASURE_OUT"),
+        ) else {
+            eprintln!("Skipping pptx_measure_dump: set PEITHO_PPTX_MEASURE_DECK and PEITHO_PPTX_MEASURE_OUT");
+            return;
+        };
+        let (deck, out) = (PathBuf::from(deck), PathBuf::from(out));
         let artifacts = build_cli_artifacts(&deck, BuildTarget::Public).unwrap();
         let html = peitho_core::render_pptx_measure_document(&artifacts.rendered).unwrap();
         // Use the PDF workspace writer, including resolved assets and all fonts.
@@ -11558,12 +11597,14 @@ contexts:
     #[test]
     #[ignore = "manual PPTX measurement validation; requires PEITHO_PPTX_MEASURE_DECK and PEITHO_PPTX_MEASURE_JSON"]
     fn pptx_measure_validate() {
-        let deck = PathBuf::from(
-            std::env::var_os("PEITHO_PPTX_MEASURE_DECK").expect("set PEITHO_PPTX_MEASURE_DECK"),
-        );
-        let json = PathBuf::from(
-            std::env::var_os("PEITHO_PPTX_MEASURE_JSON").expect("set PEITHO_PPTX_MEASURE_JSON"),
-        );
+        let (Some(deck), Some(json)) = (
+            std::env::var_os("PEITHO_PPTX_MEASURE_DECK"),
+            std::env::var_os("PEITHO_PPTX_MEASURE_JSON"),
+        ) else {
+            eprintln!("Skipping pptx_measure_validate: set PEITHO_PPTX_MEASURE_DECK and PEITHO_PPTX_MEASURE_JSON");
+            return;
+        };
+        let (deck, json) = (PathBuf::from(deck), PathBuf::from(json));
         let artifacts = build_cli_artifacts(&deck, BuildTarget::Public).unwrap();
         let measurement = serde_json::from_str::<peitho_core::pptx::measure::PptxMeasurement>(
             &fs::read_to_string(json).unwrap(),

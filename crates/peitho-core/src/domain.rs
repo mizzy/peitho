@@ -1027,6 +1027,14 @@ pub struct SourceFragment<S = RawImagePath> {
 }
 
 impl SourceFragment<RawImagePath> {
+    #[cfg(test)]
+    pub(crate) fn text_for_test(line: usize, markdown: impl Into<String>) -> Self {
+        // Text is retained IR vocabulary but has no current parser constructor.
+        let mut fragment = Self::paragraph(line, markdown);
+        fragment.kind = FragmentKind::Text;
+        fragment
+    }
+
     pub fn heading(
         line: usize,
         level: u8,

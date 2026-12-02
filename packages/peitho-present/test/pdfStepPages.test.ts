@@ -245,7 +245,7 @@ it.each([
       </div>`;
 
     expect(() => expandRevealStepPages(document, slides)).toThrow(
-      `PDF slide wrap count 1 does not match Rust slide metadata count ${metadataCount}`
+      `Slide wrap count 1 does not match Rust slide metadata count ${metadataCount}`
     );
   }
 );
@@ -259,7 +259,7 @@ it("rejects a DOM slide key that differs from Rust metadata and names both", () 
   expect(() =>
     expandRevealStepPages(document, [{ key: "expected", revealSteps: 0 }])
   ).toThrow(
-    'PDF slide wrap 1 has data-slide-key "authored"; Rust metadata expects "expected"'
+    'Slide wrap 1 has data-slide-key "authored"; Rust metadata expects "expected"'
   );
 });
 
@@ -278,6 +278,6 @@ it("throws with the wrap position when a PDF wrap has no slide section", () => {
       { key: "missing", revealSteps: 0 }
     ])
   ).toThrow(
-    "PDF slide wrap 2 does not contain section.peitho-slide"
+    "Slide wrap 2 does not contain section.peitho-slide"
   );
 });

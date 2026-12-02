@@ -5,6 +5,8 @@ import type { Rect } from "./Rect";
 export type MeasuredSlot = { name: string, 
 /**
  * Finite geometry with nonnegative extents; any slot may have a zero-sized frame.
+ * Slots deleted by ordinary rendering (no retained IR fragments) must use
+ * {x:0,y:0,w:0,h:0}; a merely reveal-hidden slot is not deleted.
  * A zero-size frame carries no position and is reported as {x:0,y:0,w:0,h:0}.
  */
 frame: Rect, 

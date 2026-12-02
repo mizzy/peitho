@@ -30,6 +30,17 @@ pub(crate) fn measurement_pages(
     })
 }
 
+/// Declaration order and ordinary-render deletion, shared by metadata and
+/// totality validation. Reveal-hidden fragments never make a slot empty here.
+pub(crate) fn measurement_slots(
+    slide: &RenderedSlide,
+) -> impl Iterator<Item = (&SlotName, &CheckedSlot<ResolvedImagePath>, bool)> {
+    slide
+        .slots()
+        .iter()
+        .map(|(name, source)| (name, source, source.fragments().is_empty()))
+}
+
 /// Assign identities before visibility filtering, in retained checked-slot order.
 /// Both rendering and validation must consume this walker, never enumerate anew.
 pub(crate) fn measurement_fragments<'a>(
@@ -144,6 +155,8 @@ pub struct MeasuredPage {
 pub struct MeasuredSlot {
     pub name: String,
     /// Finite geometry with nonnegative extents; any slot may have a zero-sized frame.
+    /// Slots deleted by ordinary rendering (no retained IR fragments) must use
+    /// {x:0,y:0,w:0,h:0}; a merely reveal-hidden slot is not deleted.
     /// A zero-size frame carries no position and is reported as {x:0,y:0,w:0,h:0}.
     pub frame: Rect,
     /// Exactly the visible IR fragments in IR order, with stable `<slot>:<n>` ids.
@@ -1276,7 +1289,7 @@ fn validate_page<'a>(
             return Err(location.error("duplicate slot"));
         }
     }
-    for name in slide.slots().keys() {
+    for (name, _, _) in measurement_slots(slide) {
         if !seen.contains(name.as_str()) {
             return Err(
                 MeasurementLocation::slot(key, page.step, name.as_str()).error("missing slot")
@@ -1284,7 +1297,7 @@ fn validate_page<'a>(
         }
     }
     let mut slots = Vec::with_capacity(page.slots.len());
-    for ((name, source_slot), measured_slot) in slide.slots().iter().zip(&page.slots) {
+    for ((name, source_slot, empty), measured_slot) in measurement_slots(slide).zip(&page.slots) {
         let ir_name = name;
         let name = name.as_str();
         let location = MeasurementLocation::slot(key, page.step, name);
@@ -1292,6 +1305,17 @@ fn validate_page<'a>(
             return Err(location.error("slot order differs from layout declaration order"));
         }
         validate_rect(measured_slot.frame, false, "slot frame", &location)?;
+        if empty
+            && measured_slot.frame
+                != (Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 0.0,
+                    h: 0.0,
+                })
+        {
+            return Err(location.error("deleted empty slot must have a zero frame"));
+        }
         let expected: Vec<_> = measurement_fragments(ir_name, source_slot)
             .filter(|(_, fragment)| visible(fragment, page.step, mode))
             .collect();

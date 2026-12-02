@@ -335,21 +335,21 @@ ${text}
     );
     if (wraps.length !== slides.length) {
       throw new Error(
-        `PDF slide wrap count ${wraps.length} does not match Rust slide metadata count ${slides.length}`
+        `Slide wrap count ${wraps.length} does not match Rust slide metadata count ${slides.length}`
       );
     }
     for (const [index, wrap] of wraps.entries()) {
       const slide = wrap.querySelector("section.peitho-slide");
       if (slide === null) {
         throw new Error(
-          `PDF slide wrap ${index + 1} does not contain section.peitho-slide`
+          `Slide wrap ${index + 1} does not contain section.peitho-slide`
         );
       }
       const metadata = slides[index];
       const actualKey = slide.dataset.slideKey;
       if (actualKey !== metadata.key) {
         throw new Error(
-          `PDF slide wrap ${index + 1} has data-slide-key ${JSON.stringify(actualKey ?? "<missing>")}; Rust metadata expects ${JSON.stringify(metadata.key)}`
+          `Slide wrap ${index + 1} has data-slide-key ${JSON.stringify(actualKey ?? "<missing>")}; Rust metadata expects ${JSON.stringify(metadata.key)}`
         );
       }
       const stepCount = validatedRevealStepCount(metadata);

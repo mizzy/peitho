@@ -10,13 +10,20 @@
  * - Font and image readiness each use timeoutMs (default 30000). Measured slide
  *   images are made eager before waiting. fonts.ready also resolves when a face
  *   failed; Task 9's actual-font probe detects fallback.
- * - script#peitho-pptx-pages contains the ordered Rust JSON array of {key, step}.
+ * - script#peitho-pptx-pages contains the ordered Rust JSON array of
+ *   {key, step, slots: [{name, empty}]}. slots is in layout declaration order.
+ *   empty means ordinary rendering deleted the slot because its retained IR
+ *   has no fragments; reveal-hidden fragments do not make a slot empty.
+ *   Empty slots have NO DOM element and report a zero frame and no fragments.
+ *   A DOM root for an empty slot, a missing root for any other declared slot,
+ *   an undeclared root, or a duplicate slot declaration is an error.
  *   Match each record to section.peitho-slide[data-slide-key][data-peitho-step];
  *   both final pages and step copies carry their actual step, including zero.
  *   --peitho-canvas-width/height on documentElement are logical CSS-pixel lengths.
  *   Measurement pages are unscaled; viewport fitting and PDF resolution do not apply.
  * - data-peitho-slot="name" and data-peitho-accepts="inline|blocks|text|list|code|image"
- *   mark slot elements, including empty ones, in declaration order. Multiple roots
+ *   mark the remaining slot elements. Returned slots follow Rust record order,
+ *   including deleted slots, rather than DOM discovery order. Multiple roots
  *   (e.g. existing code-slot pre/figure siblings) may share a slot; their border-box
  *   union is its frame. No extra wrapper is needed. Inline frames use the nearest
  *   block ancestor's content box inside the slide, including the slide if necessary.
@@ -110,7 +117,9 @@ const BLOCK = `${PARAGRAPH},ul,ol,li,blockquote,table,thead,tbody,tfoot,tr,div,f
 // Only cell-origin subtraction tolerates this computed-style rounding.
 const CELL_PADDING_ROUNDING_PX = 1 / 32;
 const SIDES = ["Left", "Top", "Right", "Bottom"] as const;
-type PageRecord = Pick<MeasuredPage, "key" | "step">;
+type PageRecord = Pick<MeasuredPage, "key" | "step"> & {
+  slots: Array<{ name: string; empty: boolean }>;
+};
 type FragmentSource = { id: string; roots: Element[]; ranges: Range[] };
 type PendingParagraph = {
   source: ParagraphSource; paragraph: MeasuredParagraph; rects: DOMRect[]; excludedRects: DOMRect[];
@@ -261,9 +270,15 @@ class Measurement {
     catch (error) { throw new Error(`Unable to parse Rust PPTX page records: ${message(error)}`); }
     if (!Array.isArray(records) || records.some((record) => !record || typeof record !== "object"
       || typeof record.key !== "string" || !record.key.trim()
-      || !Number.isSafeInteger(record.step) || record.step < 0)) {
+      || !Number.isSafeInteger(record.step) || record.step < 0
+      || !Array.isArray(record.slots) || record.slots.some((slot: unknown) => {
+        if (!slot || typeof slot !== "object") return true;
+        const declaration = slot as { name?: unknown; empty?: unknown };
+        return typeof declaration.name !== "string" || !declaration.name.trim()
+          || typeof declaration.empty !== "boolean";
+      }))) {
       throw new Error("Invalid Rust PPTX page records: expected an array of "
-        + "{key: string, step: non-negative safe integer}");
+        + "{key: string, step: non-negative safe integer, slots: [{name: string, empty: boolean}]}");
     }
     const sections = Array.from(this.doc.querySelectorAll("section.peitho-slide"));
     if (sections.length !== records.length) {
@@ -307,9 +322,25 @@ class Measurement {
         roots.push(element);
         slots.set(name, roots);
       }
-      const measuredSlots = Array.from(slots, ([name, roots]) => this.slot(name, roots));
+      const declared = new Set<string>();
+      const measuredSlots = record.slots.map(({ name, empty }) => this.within(`slot ${name}`, () => {
+        if (declared.has(name)) throw new Error("duplicate Rust slot declaration");
+        declared.add(name);
+        const roots = slots.get(name) ?? [];
+        if (empty) {
+          if (roots.length) throw new Error("empty slot must have no DOM element");
+          return { name, frame: { x: 0, y: 0, w: 0, h: 0 }, fragments: [] };
+        }
+        if (!roots.length) throw new Error("missing DOM element for nonempty slot");
+        return roots;
+      }));
+      for (const name of slots.keys()) {
+        if (!declared.has(name)) this.within(`slot ${name}`, () => { throw new Error("undeclared slot DOM element"); });
+      }
+      const orderedSlots = measuredSlots.map((slot, index) => Array.isArray(slot)
+        ? this.slot(record.slots[index].name, slot) : slot);
       this.checkFragmentsCollected();
-      return { key: record.key, step: record.step, slots: measuredSlots, pageNumber: this.pageNumber() };
+      return { key: record.key, step: record.step, slots: orderedSlots, pageNumber: this.pageNumber() };
     });
   }
 

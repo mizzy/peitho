@@ -163,8 +163,16 @@ function unchangedProbeText(root: Node): () => void {
   };
 }
 
-function fixture(html: string, pages = [{ key: "intro", step: 3 }]): HTMLElement {
-  document.body.innerHTML = `<script id="peitho-pptx-pages" type="application/json">${JSON.stringify(pages)}</script>
+type TestPageRecord = { key: string; step: number; slots?: Array<{ name: string; empty: boolean }> };
+function fixture(html: string, pages: TestPageRecord[] = [{ key: "intro", step: 3 }]): HTMLElement {
+  const template = document.createElement("template");
+  template.innerHTML = html;
+  // Component fixtures default to their explicit roots; contract tests below
+  // supply independent Rust-shaped records, including deleted slot declarations.
+  const slots = Array.from(new Set(Array.from(template.content.querySelectorAll("[data-peitho-slot]"),
+    (root) => root.getAttribute("data-peitho-slot")!)), (name) => ({ name, empty: false }));
+  const records = pages.map((page) => ({ ...page, slots: page.slots ?? slots }));
+  document.body.innerHTML = `<script id="peitho-pptx-pages" type="application/json">${JSON.stringify(records)}</script>
     <section class="peitho-slide" data-slide-key="intro" data-peitho-step="3">${html}</section>`;
   return document.querySelector("section")!;
 }
@@ -2087,4 +2095,70 @@ it("does not invent positive geometry for empty title, quote or code fragments",
   expect(result.pages[0].slots.flatMap(({ fragments }) => fragments).every(({ rect }) => rect.h === 0)).toBe(true);
   expect(paragraphs({ ...result, pages: [{ ...result.pages[0], slots: [result.pages[0].slots[1]] }] }, 1))
     .toMatchObject([{ runs: [], linePitchPx: 30 }]);
+});
+
+
+it("uses Rust slot order and zero records for deleted slots without adding DOM", async () => {
+  layout();
+  const slide = fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">Body</p>'
+    + '<p data-peitho-slot="title" data-peitho-accepts="blocks" data-peitho-frag="title:0">Title</p>',
+    [{ key: "intro", step: 3, slots: [
+      { name: "subtitle", empty: true }, { name: "title", empty: false },
+      { name: "image", empty: true }, { name: "body", empty: false }
+    ] }]);
+  const html = slide.innerHTML;
+  const slots = (await measured()).pages[0].slots;
+  expect(slots.map(({ name }) => name)).toEqual(["subtitle", "title", "image", "body"]);
+  for (const index of [0, 2]) expect(slots[index]).toEqual({
+    name: index === 0 ? "subtitle" : "image", frame: { x: 0, y: 0, w: 0, h: 0 }, fragments: []
+  });
+  expect(slide.innerHTML).toBe(html);
+});
+
+it("rejects a DOM root for a slot Rust declares deleted", async () => {
+  layout();
+  fixture('<div data-peitho-slot="body" data-peitho-accepts="blocks"></div>',
+    [{ key: "intro", step: 3, slots: [{ name: "body", empty: true }] }]);
+  await fails(/page intro step 3 slot body: .*empty.*DOM element/);
+});
+
+it("rejects a missing DOM root for a nonempty declared slot", async () => {
+  layout(); fixture("", [{ key: "intro", step: 3, slots: [{ name: "body", empty: false }] }]);
+  await fails(/page intro step 3 slot body: .*missing.*element/);
+});
+
+it("rejects roots whose slot name Rust did not declare", async () => {
+  layout(); fixture('<div data-peitho-slot="unknown" data-peitho-accepts="blocks"></div>',
+    [{ key: "intro", step: 3, slots: [] }]);
+  await fails(/page intro step 3 slot unknown: .*undeclared/);
+});
+
+it("rejects duplicate Rust slot declarations", async () => {
+  layout(); fixture("", [{ key: "intro", step: 3, slots: [{ name: "body", empty: true }, { name: "body", empty: true }] }]);
+  await fails(/page intro step 3 slot body: .*duplicate/);
+});
+
+it("retains a nonempty slot root when all its fragments are reveal-hidden", async () => {
+  layout(); fixture('<div data-peitho-slot="body" data-peitho-accepts="blocks"><p data-peitho-frag="body:0" data-reveal-hidden>Future</p></div>',
+    [{ key: "intro", step: 3, slots: [{ name: "body", empty: false }] }]);
+  const slot = (await measured()).pages[0].slots[0];
+  expect(slot.fragments).toEqual([]);
+  expect(slot.frame.w).toBeGreaterThan(0);
+});
+
+it("permits the identity transform on the slide root for line-box measurement", async () => {
+  const browser = layout();
+  const slide = fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">Text</p>');
+  browser.styles.set(slide, { transform: "matrix(1, 0, 0, 1, 0, 0)" });
+  expect((await measured()).pages[0].slots[0].fragments[0].content.kind).toBe("text");
+});
+
+it.each([
+  '[{"key":"intro","step":3}]',
+  '[{"key":"intro","step":3,"slots":[{"name":"body"}]}]',
+  '[{"key":"intro","step":3,"slots":[{"name":"body","empty":"false"}]}]'
+])("rejects missing or invalid Rust slot metadata: %s", async (record) => {
+  layout(); fixture("");
+  document.getElementById("peitho-pptx-pages")!.textContent = record;
+  await fails(/Invalid Rust PPTX page records/);
 });

@@ -334,8 +334,12 @@ var PeithoPptxMeasure = (() => {
       } catch (error) {
         throw new Error(`Unable to parse Rust PPTX page records: ${message(error)}`);
       }
-      if (!Array.isArray(records) || records.some((record) => !record || typeof record !== "object" || typeof record.key !== "string" || !record.key.trim() || !Number.isSafeInteger(record.step) || record.step < 0)) {
-        throw new Error("Invalid Rust PPTX page records: expected an array of {key: string, step: non-negative safe integer}");
+      if (!Array.isArray(records) || records.some((record) => !record || typeof record !== "object" || typeof record.key !== "string" || !record.key.trim() || !Number.isSafeInteger(record.step) || record.step < 0 || !Array.isArray(record.slots) || record.slots.some((slot) => {
+        if (!slot || typeof slot !== "object") return true;
+        const declaration = slot;
+        return typeof declaration.name !== "string" || !declaration.name.trim() || typeof declaration.empty !== "boolean";
+      }))) {
+        throw new Error("Invalid Rust PPTX page records: expected an array of {key: string, step: non-negative safe integer, slots: [{name: string, empty: boolean}]}");
       }
       const sections = Array.from(this.doc.querySelectorAll("section.peitho-slide"));
       if (sections.length !== records.length) {
@@ -374,9 +378,26 @@ var PeithoPptxMeasure = (() => {
           roots.push(element);
           slots.set(name, roots);
         }
-        const measuredSlots = Array.from(slots, ([name, roots]) => this.slot(name, roots));
+        const declared = /* @__PURE__ */ new Set();
+        const measuredSlots = record.slots.map(({ name, empty }) => this.within(`slot ${name}`, () => {
+          if (declared.has(name)) throw new Error("duplicate Rust slot declaration");
+          declared.add(name);
+          const roots = slots.get(name) ?? [];
+          if (empty) {
+            if (roots.length) throw new Error("empty slot must have no DOM element");
+            return { name, frame: { x: 0, y: 0, w: 0, h: 0 }, fragments: [] };
+          }
+          if (!roots.length) throw new Error("missing DOM element for nonempty slot");
+          return roots;
+        }));
+        for (const name of slots.keys()) {
+          if (!declared.has(name)) this.within(`slot ${name}`, () => {
+            throw new Error("undeclared slot DOM element");
+          });
+        }
+        const orderedSlots = measuredSlots.map((slot, index) => Array.isArray(slot) ? this.slot(record.slots[index].name, slot) : slot);
         this.checkFragmentsCollected();
-        return { key: record.key, step: record.step, slots: measuredSlots, pageNumber: this.pageNumber() };
+        return { key: record.key, step: record.step, slots: orderedSlots, pageNumber: this.pageNumber() };
       });
     }
     checkFragmentsCollected() {
