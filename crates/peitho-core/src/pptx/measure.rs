@@ -196,14 +196,16 @@ pub struct MeasuredBorder {
 /// One IR fragment's visible content. Raster is required for Math, EmbedCard,
 /// GenericEmbedCard and capture-only images (SVG/WebP), with no embedded image
 /// data. Native PNG/JPEG/GIF images require Picture; text and tables stay editable.
-/// All-empty lists and blockquotes with no text are rejected as no content.
-/// A table nested in a list item or blockquote is flattened to one paragraph per cell.
+/// Empty IR cells in top-level tables may have zero paragraphs. Cells nested in
+/// a list or blockquote always contribute exactly one paragraph each, even when empty.
 pub enum MeasuredContent {
     Text {
         /// A code block is exactly one paragraph (even when blank), with lines
         /// separated by runs using breakBefore, not newline characters in text.
         /// A code title adds exactly one preceding paragraph, title first.
         /// Heading/Paragraph/Text fragments each report exactly one paragraph.
+        /// Empty list items report one zero-run paragraph; a bare blockquote
+        /// has no inner paragraphs.
         /// Preserve visible content; omit future list items and footnotes.
         paragraphs: Vec<MeasuredParagraph>,
     },
@@ -249,6 +251,11 @@ pub struct MeasuredParagraph {
     /// distance in CSS pixels; single-line paragraphs and paragraphs with zero
     /// runs (such as empty list items) report the computed line box height.
     pub line_pitch_px: f64,
+    /// If this paragraph's visible IR contains non-whitespace text/code or a
+    /// rendered footnote reference, report at least one run with non-empty text.
+    /// Each paragraph is checked independently, including code titles and table
+    /// cells. Truly empty IR paragraphs, such as empty list items or blank code,
+    /// may have zero runs.
     pub runs: Vec<MeasuredRun>,
 }
 
@@ -336,10 +343,12 @@ pub enum BaselineShift {
 pub struct ListMarker {
     /// Footnote entries report true, with start on the first VISIBLE entry.
     pub ordered: bool,
-    /// Required rendered ordinal (li.value) on the first item of an ordered list,
-    /// with no OOXML clamping. It is not checked against the Markdown start: adjacent
-    /// lists may join and footnotes may start at a later visible entry. Later
-    /// items, unordered items and continuation paragraphs carry explicit null.
+    /// Rendered ordinal (li.value), required on the first item of every ordered
+    /// list, including each IR list fragment even when the renderer joined it
+    /// to the previous fragment's `<ol>`. No OOXML clamping; the ordinal is not
+    /// checked against the Markdown start, and footnotes may start at a later
+    /// visible entry. Later items, unordered items and continuation paragraphs
+    /// carry explicit null.
     #[serde(deserialize_with = "required_option")]
     #[cfg_attr(any(test, feature = "ts-bindings"), ts(type = "number | null"))]
     pub start: Option<u64>,
@@ -379,8 +388,11 @@ pub struct MeasuredCell {
     pub fill: Option<MeasuredColor>,
     /// Four independent solid borders in left, top, right, bottom order.
     pub borders: [Option<MeasuredBorder>; 4],
-    /// At most one paragraph; empty cells may report zero. Cell paragraphs have
-    /// level 0 and null list markers.
+    /// Top-level table cells have at most one paragraph. Non-whitespace IR text,
+    /// code or a rendered footnote reference requires one; other cells may report zero.
+    /// A cell nested in a list/blockquote always contributes exactly one
+    /// paragraph in Text content, following its container's list ownership.
+    /// The top-level cell paragraphs here have level 0 and null list markers.
     pub paragraphs: Vec<MeasuredParagraph>,
 }
 
@@ -492,7 +504,6 @@ impl MeasurementLocation {
         InvalidMeasurement {
             location: self.clone(),
             message: message.into(),
-            help: None,
         }
     }
 }
@@ -528,16 +539,11 @@ impl fmt::Display for MeasurementLocation {
 pub struct InvalidMeasurement {
     pub location: MeasurementLocation,
     pub message: String,
-    pub help: Option<String>,
 }
 
 impl fmt::Display for InvalidMeasurement {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.location, self.message)?;
-        if let Some(help) = &self.help {
-            write!(f, "\nhelp: {help}")?;
-        }
-        Ok(())
+        write!(f, "{}: {}", self.location, self.message)
     }
 }
 
@@ -1027,14 +1033,28 @@ pub fn validate_measurement<'a>(
             .iter()
             .find(|slide| slide.key().as_str() == page.key)
         else {
-            return Err(location.error("unknown page key"));
+            return Err(location.error(format!(
+                "unknown page key: expected one of {:?}, got {:?}",
+                deck.slides()
+                    .iter()
+                    .map(|slide| slide.key().as_str())
+                    .collect::<Vec<_>>(),
+                page.key,
+            )));
         };
         let allowed = match mode {
             PublicReveal::Final => page.step == slide.reveal_steps(),
             PublicReveal::Steps => page.step <= slide.reveal_steps(),
         };
         if !allowed {
-            return Err(location.error("unexpected step for public reveal mode"));
+            let expected = match mode {
+                PublicReveal::Final => format!("{} (final)", slide.reveal_steps()),
+                PublicReveal::Steps => format!("0..={} (steps)", slide.reveal_steps()),
+            };
+            return Err(location.error(format!(
+                "unexpected step for public reveal mode: expected {expected}, got {}",
+                page.step,
+            )));
         }
         if !seen.insert((page.key.as_str(), page.step)) {
             return Err(location.error("duplicate page"));
@@ -1271,52 +1291,48 @@ fn validate_content<'a>(
             let MeasuredContent::Text { paragraphs } = content else {
                 return Err(wrong_kind());
             };
-            if paragraphs.is_empty() {
-                return Err(location.error("missing text paragraphs"));
-            }
             let paired = pair_paragraphs(paragraphs, location, families)?;
             validate_paragraph_structure(source, paragraphs, step, mode, location)?;
-            let has_content = paragraphs
-                .iter()
-                .any(|p| p.runs.iter().any(|r| !r.text.is_empty()));
-            let empty_code =
-                matches!(source.kind(), FragmentKind::Code) && source.code_text().trim().is_empty();
-            if !(has_content || empty_code) {
-                return Err(location.error("text payload contains no content"));
-            }
             Ok(ValidatedContent::Text { paragraphs: paired })
         }
         FragmentKind::Table => {
             let MeasuredContent::Table { columns, rows } = content else {
                 return Err(wrong_kind());
             };
-            let mut expected_columns = 0;
-            let mut expected_rows = 0;
-            for event in Parser::new_ext(source.markdown(), BODY_MARKDOWN_OPTIONS) {
-                match event {
-                    Event::Start(Tag::Table(alignments)) => expected_columns = alignments.len(),
-                    Event::Start(Tag::TableHead | Tag::TableRow) => expected_rows += 1,
-                    _ => {}
-                }
-            }
-            if columns.is_empty()
-                || rows.is_empty()
-                || columns.len() != expected_columns
-                || rows.len() != expected_rows
-            {
-                return Err(location.error("table dimensions differ from retained IR"));
+            let expected_columns = Parser::new_ext(source.markdown(), BODY_MARKDOWN_OPTIONS)
+                .find_map(|event| {
+                    if let Event::Start(Tag::Table(alignments)) = event {
+                        Some(alignments.len())
+                    } else {
+                        None
+                    }
+                })
+                .ok_or_else(|| location.error("missing table in retained IR"))?;
+            let expected_rows = Parser::new_ext(source.markdown(), BODY_MARKDOWN_OPTIONS)
+                .filter(|event| matches!(event, Event::Start(Tag::TableHead | Tag::TableRow)))
+                .count();
+            if columns.len() != expected_columns || rows.len() != expected_rows {
+                return Err(location.error(format!(
+                    "table dimensions differ from retained IR: expected {expected_rows} rows x {expected_columns} columns, got {} rows x {} columns",
+                    rows.len(), columns.len(),
+                )));
             }
             for &column in columns {
                 positive(column, "table column width", location)?;
             }
+            let mut plan = ParagraphPlan::default();
+            plan.markdown(source.markdown(), None, step, mode, location)?;
+            if plan.expected.len() != expected_rows * expected_columns {
+                return Err(location.error("retained IR table has inconsistent cell dimensions"));
+            }
             let mut paired_rows = Vec::with_capacity(rows.len());
-            for row in rows {
+            for (row_index, row) in rows.iter().enumerate() {
                 positive(row.height_px, "table row height", location)?;
                 if row.cells.len() != columns.len() {
                     return Err(location.error("table row has wrong cell count"));
                 }
                 let mut cells = Vec::with_capacity(row.cells.len());
-                for cell in &row.cells {
+                for (column_index, cell) in row.cells.iter().enumerate() {
                     validate_rect(cell.rect, true, "cell rect", location)?;
                     for padding in [
                         cell.padding.l,
@@ -1333,15 +1349,12 @@ fn validate_content<'a>(
                     if cell.paragraphs.len() > 1 {
                         return Err(location.error("table cell expects at most 1 paragraph"));
                     }
-                    let expected = [ExpectedParagraph {
-                        list: None,
-                        code: false,
-                    }];
+                    let expected = &plan.expected[row_index * expected_columns + column_index];
                     validate_plan(
-                        if cell.paragraphs.is_empty() {
+                        if cell.paragraphs.is_empty() && !expected.text_bearing {
                             &[]
                         } else {
-                            &expected
+                            std::slice::from_ref(expected)
                         },
                         &cell.paragraphs,
                         "table cell",
@@ -1394,7 +1407,6 @@ fn validate_content<'a>(
     }
 }
 
-#[derive(Debug)]
 struct ExpectedList {
     level: usize,
     ordered: bool,
@@ -1405,6 +1417,12 @@ struct ExpectedList {
 struct ExpectedParagraph {
     list: Option<ExpectedList>,
     code: bool,
+    text_bearing: bool,
+}
+
+fn event_has_text(event: &Event<'_>) -> bool {
+    matches!(event, Event::Text(text) | Event::Code(text) if !text.trim().is_empty())
+        || matches!(event, Event::FootnoteReference(_))
 }
 
 struct ListScope {
@@ -1442,6 +1460,7 @@ impl ParagraphPlan {
                         start_required: item.start && item.paragraphs == 0,
                     }),
                     code: false,
+                    text_bearing: false,
                 });
             }
             item.paragraphs += 1;
@@ -1449,11 +1468,19 @@ impl ParagraphPlan {
             self.expected.push(ExpectedParagraph {
                 list: None,
                 code: false,
+                text_bearing: false,
             });
         }
     }
 
-    fn visit(&mut self, event: Event<'_>, top_level: bool, visible: bool) {
+    fn visit(
+        &mut self,
+        event: Event<'_>,
+        top_level: bool,
+        visible: bool,
+        location: &MeasurementLocation,
+    ) -> Result<(), InvalidMeasurement> {
+        let text_bearing = event_has_text(&event);
         match event {
             Event::Start(Tag::List(kind)) => {
                 if self.items.last().is_some_and(|item| item.paragraphs == 0) {
@@ -1516,11 +1543,17 @@ impl ParagraphPlan {
             | Event::DisplayMath(_)
             | Event::FootnoteReference(_)
             | Event::Start(Tag::Image { .. })
-            | Event::TaskListMarker(_)
-                if !self.active =>
-            {
-                self.paragraph();
-                self.active = true;
+            | Event::TaskListMarker(_) => {
+                if !self.active {
+                    self.paragraph();
+                    self.active = true;
+                }
+                if text_bearing && self.items.last().is_none_or(|item| item.visible) {
+                    self.expected
+                        .last_mut()
+                        .expect("visible IR text has a paragraph")
+                        .text_bearing = true;
+                }
             }
             Event::Start(
                 Tag::BlockQuote(_)
@@ -1536,8 +1569,50 @@ impl ParagraphPlan {
                 | TagEnd::TableHead
                 | TagEnd::TableRow,
             ) => self.active = false,
-            _ => {}
+            // Inline formatting and breaks remain within their paragraph.
+            Event::Start(
+                Tag::Emphasis
+                | Tag::Strong
+                | Tag::Strikethrough
+                | Tag::Superscript
+                | Tag::Subscript
+                | Tag::Link { .. },
+            )
+            | Event::End(
+                TagEnd::Emphasis
+                | TagEnd::Strong
+                | TagEnd::Strikethrough
+                | TagEnd::Superscript
+                | TagEnd::Subscript
+                | TagEnd::Link
+                | TagEnd::Image,
+            )
+            | Event::SoftBreak
+            | Event::HardBreak => {}
+            Event::Html(_) | Event::InlineHtml(_) => {
+                return Err(location.error("raw HTML inside a list or blockquote cannot be exported to pptx; replace the raw HTML with Markdown inside the list or blockquote"));
+            }
+            Event::Start(
+                Tag::FootnoteDefinition(_)
+                | Tag::DefinitionList
+                | Tag::DefinitionListTitle
+                | Tag::DefinitionListDefinition
+                | Tag::MetadataBlock(_),
+            )
+            | Event::End(
+                TagEnd::FootnoteDefinition
+                | TagEnd::DefinitionList
+                | TagEnd::DefinitionListTitle
+                | TagEnd::DefinitionListDefinition
+                | TagEnd::MetadataBlock(_),
+            )
+            | Event::Rule => {
+                return Err(location.error(format!(
+                    "unsupported Markdown event inside a list or blockquote: {event:?}"
+                )));
+            }
         }
+        Ok(())
     }
 
     fn markdown(
@@ -1555,14 +1630,6 @@ impl ParagraphPlan {
             if error.is_some() || drop_html_comment_event(&event, &mut in_html_comment) {
                 return;
             }
-            if matches!(event, Event::Html(_) | Event::InlineHtml(_)) {
-                let mut invalid = location
-                    .error("raw HTML inside a list or blockquote cannot be exported to pptx");
-                invalid.help =
-                    Some("replace the raw HTML with Markdown inside the list or blockquote".into());
-                error = Some(invalid);
-                return;
-            }
             let visible = if top_level {
                 let visible = mode == PublicReveal::Final
                     || span.is_none_or(|span| span.list_item_step(top_index) <= step);
@@ -1571,7 +1638,7 @@ impl ParagraphPlan {
             } else {
                 true
             };
-            self.visit(event, top_level, visible);
+            error = self.visit(event, top_level, visible, location).err();
         });
         error.map_or(Ok(()), Err)
     }
@@ -1587,16 +1654,6 @@ fn validate_paragraph_structure(
     let mut plan = ParagraphPlan::default();
     let label = match source.kind() {
         FragmentKind::List => {
-            if paragraphs.iter().any(|paragraph| paragraph.list.is_none()) {
-                return Err(location.error("list paragraph must carry a list marker"));
-            }
-            if paragraphs
-                .first()
-                .and_then(|p| p.list.as_ref())
-                .is_some_and(|marker| marker.continuation)
-            {
-                return Err(location.error("first list paragraph must be non-continuation"));
-            }
             plan.markdown(
                 source.markdown(),
                 source.reveal_span(),
@@ -1640,19 +1697,23 @@ fn validate_paragraph_structure(
             plan.expected.push(ExpectedParagraph {
                 list: None,
                 code: false,
+                text_bearing: Parser::new_ext(source.markdown(), BODY_MARKDOWN_OPTIONS)
+                    .any(|event| event_has_text(&event)),
             });
             "text paragraphs"
         }
         FragmentKind::Code => {
-            if source.code_title().is_some() {
+            if let Some(title) = source.code_title() {
                 plan.expected.push(ExpectedParagraph {
                     list: None,
                     code: false,
+                    text_bearing: title.has_text(),
                 });
             }
             plan.expected.push(ExpectedParagraph {
                 list: None,
                 code: true,
+                text_bearing: !source.code_text().trim().is_empty(),
             });
             "code paragraphs"
         }
@@ -1707,6 +1768,9 @@ fn validate_plan(
                     return Err(location.error(format!("{label}: {reason}")));
                 }
             }
+        }
+        if expected.text_bearing && !paragraph.runs.iter().any(|run| !run.text.is_empty()) {
+            return Err(location.error("text-bearing IR paragraph requires a non-empty run"));
         }
         if expected.code
             && paragraph
@@ -1875,7 +1939,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn raw_container_html_has_a_located_export_error_and_help() {
+    fn raw_container_html_has_a_located_export_error() {
         // The public parser rejects these today. Defend the retained-IR boundary
         // too, without permitting new Markdown syntax just for this test.
         for source in [
@@ -1900,23 +1964,29 @@ mod tests {
                 validate_paragraph_structure(&source, &[], 0, PublicReveal::Final, &location)
                     .unwrap_err();
             assert_eq!(error.location, location);
-            assert_eq!(
-                error.message,
-                "raw HTML inside a list or blockquote cannot be exported to pptx"
-            );
-            assert_eq!(
-                error.help.as_deref(),
-                Some("replace the raw HTML with Markdown inside the list or blockquote")
-            );
-            assert_eq!(
-                error.to_string(),
-                format!(
-                    "{location}: {}\nhelp: {}",
-                    error.message,
-                    error.help.as_ref().unwrap()
-                )
-            );
+            assert_eq!(error.message, "raw HTML inside a list or blockquote cannot be exported to pptx; replace the raw HTML with Markdown inside the list or blockquote");
+            assert_eq!(error.to_string(), format!("{location}: {}", error.message));
         }
+    }
+
+    #[test]
+    fn unsupported_container_event_has_a_located_error() {
+        let location = MeasurementLocation::Fragment {
+            key: "unsupported".into(),
+            step: 0,
+            slot: "body".into(),
+            fragment: "body:0".into(),
+            line: Some(3),
+        };
+        let mut plan = ParagraphPlan::default();
+        let error = plan
+            .markdown("> ---\n", None, 0, PublicReveal::Final, &location)
+            .unwrap_err();
+        assert_eq!(error.location, location);
+        assert_eq!(
+            error.message,
+            "unsupported Markdown event inside a list or blockquote: Rule"
+        );
     }
 
     #[test]

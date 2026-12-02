@@ -6,10 +6,12 @@ export type ListMarker = {
  */
 ordered: boolean, 
 /**
- * Required rendered ordinal (li.value) on the first item of an ordered list,
- * with no OOXML clamping. It is not checked against the Markdown start: adjacent
- * lists may join and footnotes may start at a later visible entry. Later
- * items, unordered items and continuation paragraphs carry explicit null.
+ * Rendered ordinal (li.value), required on the first item of every ordered
+ * list, including each IR list fragment even when the renderer joined it
+ * to the previous fragment's `<ol>`. No OOXML clamping; the ordinal is not
+ * checked against the Markdown start, and footnotes may start at a later
+ * visible entry. Later items, unordered items and continuation paragraphs
+ * carry explicit null.
  */
 start: number | null, 
 /**

@@ -15,7 +15,10 @@ fill: MeasuredColor | null,
  */
 borders: [MeasuredBorder | null, MeasuredBorder | null, MeasuredBorder | null, MeasuredBorder | null], 
 /**
- * At most one paragraph; empty cells may report zero. Cell paragraphs have
- * level 0 and null list markers.
+ * Top-level table cells have at most one paragraph. Non-whitespace IR text,
+ * code or a rendered footnote reference requires one; other cells may report zero.
+ * A cell nested in a list/blockquote always contributes exactly one
+ * paragraph in Text content, following its container's list ownership.
+ * The top-level cell paragraphs here have level 0 and null list markers.
  */
 paragraphs: Array<MeasuredParagraph>, };

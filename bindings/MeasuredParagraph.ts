@@ -26,4 +26,12 @@ spaceBeforePx: number,
  * distance in CSS pixels; single-line paragraphs and paragraphs with zero
  * runs (such as empty list items) report the computed line box height.
  */
-linePitchPx: number, runs: Array<MeasuredRun>, };
+linePitchPx: number, 
+/**
+ * If this paragraph's visible IR contains non-whitespace text/code or a
+ * rendered footnote reference, report at least one run with non-empty text.
+ * Each paragraph is checked independently, including code titles and table
+ * cells. Truly empty IR paragraphs, such as empty list items or blank code,
+ * may have zero runs.
+ */
+runs: Array<MeasuredRun>, };

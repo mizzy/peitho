@@ -225,14 +225,7 @@ fn reject(deck: &Deck<Rendered>, m: &PptxMeasurement, location: MeasurementLocat
     let error: InvalidMeasurement = validate_measurement(deck, m).unwrap_err();
     assert_eq!(error.location, location, "{error}");
     assert!(error.message.contains(reason), "{error}");
-    let help = error
-        .help
-        .as_ref()
-        .map_or(String::new(), |help| format!("\nhelp: {help}"));
-    assert_eq!(
-        error.to_string(),
-        format!("{location}: {}{help}", error.message)
-    );
+    assert_eq!(error.to_string(), format!("{location}: {}", error.message));
 }
 
 fn reject_wire(value: Value, reason: &str) {
@@ -726,12 +719,6 @@ fn pptx_totality_validates_tables_picture_sources_and_nested_payloads() {
             fragment("body", "body:0", 6),
         ),
         (
-            "/pages/0/slots/1/fragments/0/content/paragraphs/0/runs",
-            json!([]),
-            "no content",
-            fragment("body", "body:0", 6),
-        ),
-        (
             "/pages/0/slots/1/fragments/0/content/paragraphs/0/runs/0/style/sizePx",
             json!(0),
             "font size",
@@ -786,9 +773,15 @@ fn pptx_totality_validates_tables_picture_sources_and_nested_payloads() {
             fragment("body", "body:2", 10),
         ),
         (
+            "/pages/0/slots/1/fragments/2/content",
+            json!({"kind":"table","columns":[],"rows":[]}),
+            "table dimensions differ from retained IR: expected 2 rows x 2 columns, got 0 rows x 0 columns",
+            fragment("body","body:2",10),
+        ),
+        (
             "/pages/0/slots/1/fragments/2/content/rows",
             json!([]),
-            "table dimensions",
+            "table dimensions differ from retained IR: expected 2 rows x 2 columns, got 0 rows x 2 columns",
             fragment("body", "body:2", 10),
         ),
         (
@@ -974,7 +967,12 @@ fn pptx_page_and_deck_errors_do_not_invent_fragment_sources() {
     reject(&deck, &m, MeasurementLocation::Deck, "canvas");
     let mut m = baseline();
     m.pages[1].key = "unknown".into();
-    reject(&deck, &m, at_page("unknown", 0), "unknown page key");
+    reject(
+        &deck,
+        &m,
+        at_page("unknown", 0),
+        "unknown page key: expected one of [\"intro\", \"closing\"], got \"unknown\"",
+    );
 }
 
 #[test]
@@ -1151,11 +1149,21 @@ fn pptx_rejects_invalid_steps_page_numbers_lists_and_content_kinds() {
     let deck = render(STEPS);
     let mut m = measurement((0..=3).map(step_page).collect());
     m.pages[3].step = 4;
-    reject(&deck, &m, at_page("steps", 4), "unexpected step");
+    reject(
+        &deck,
+        &m,
+        at_page("steps", 4),
+        "unexpected step for public reveal mode: expected 0..=3 (steps), got 4",
+    );
     let deck = render(&STEPS.replace("public_reveal: steps", "public_reveal: final"));
     let mut m = measurement(vec![step_page(3)]);
     m.pages[0].step = 0;
-    reject(&deck, &m, at_page("steps", 0), "unexpected step");
+    reject(
+        &deck,
+        &m,
+        at_page("steps", 0),
+        "unexpected step for public reveal mode: expected 3 (final), got 0",
+    );
 
     for source in [
         BASELINE.to_string(),
@@ -1253,13 +1261,18 @@ fn pptx_list_paragraphs_cannot_smuggle_future_items() {
             &deck,
             &bad,
             at_fragment("list", 1, "body", "body:0", Some(8)),
-            if continuation {
-                "visible list items: expected 1 IR paragraphs"
-            } else {
-                "list paragraph must carry a list marker"
-            },
+            "visible list items: expected 1 IR paragraphs, got 2",
         );
     }
+    let mut missing_marker = serde_json::to_value(&m).unwrap();
+    missing_marker["pages"][1]["slots"][1]["fragments"][0]["content"]["paragraphs"][0]["list"] =
+        Value::Null;
+    reject(
+        &deck,
+        &serde_json::from_value(missing_marker).unwrap(),
+        at_fragment("list", 1, "body", "body:0", Some(8)),
+        "list paragraph must carry a list marker",
+    );
     let mut bad = serde_json::to_value(&m).unwrap();
     bad["pages"][1]["slots"][1]["fragments"][0]["content"]["paragraphs"][0]["list"]
         ["continuation"] = json!(true);
@@ -1267,7 +1280,7 @@ fn pptx_list_paragraphs_cannot_smuggle_future_items() {
         &deck,
         &serde_json::from_value(bad).unwrap(),
         at_fragment("list", 1, "body", "body:0", Some(8)),
-        "first list paragraph must be non-continuation",
+        "visible list items: list continuation differs from IR",
     );
 }
 
@@ -1314,7 +1327,7 @@ fn pptx_list_markers_follow_the_ir_and_ordered_starts_are_required() {
         &deck,
         &m,
         at_fragment("list", 0, "body", "body:0", Some(3)),
-        "text payload contains no content",
+        "text-bearing IR paragraph requires a non-empty run",
     );
 }
 
@@ -1843,6 +1856,23 @@ fn pptx_footnote_continuations_follow_public_parser_and_nested_tables_keep_owner
         vec![],
     )]);
     validate_measurement(&deck, &m).expect("nested tables flatten to one paragraph per cell");
+    for (index, line) in [(0, 3), (1, 11)] {
+        let mut bad = serde_json::to_value(&m).unwrap();
+        bad["pages"][0]["slots"][1]["fragments"][index]["content"]["paragraphs"][3]["runs"] =
+            json!([]);
+        reject(
+            &deck,
+            &serde_json::from_value(bad).unwrap(),
+            at_fragment(
+                "containers",
+                0,
+                "body",
+                &format!("body:{index}"),
+                Some(line),
+            ),
+            "text-bearing IR paragraph requires a non-empty run",
+        );
+    }
 }
 
 #[test]
@@ -1924,32 +1954,245 @@ fn pptx_resolved_font_family_is_validated_at_the_exporter_boundary() {
 }
 
 #[test]
-fn pptx_all_empty_list_and_blockquote_have_no_text_content() {
-    let deck = render("# Empty\n\n- A.\n\n> B.\n");
+fn pptx_empty_list_item_preserves_a_zero_run_paragraph() {
+    let deck = render("# Empty\n\n- \n");
+    let source = &deck.slides()[0]
+        .slots()
+        .get_by_str("body")
+        .unwrap()
+        .fragments()[0];
+    assert!(matches!(
+        source.kind(),
+        peitho_core::domain::FragmentKind::List
+    ));
+    assert_eq!(source.markdown(), "-");
+    assert!(deck.slides()[0].html().contains("<li></li>"));
+    let mut empty = item("", 0, false, None);
+    empty["runs"] = json!([]);
     let m = measurement(vec![page(
         "empty",
         0,
-        vec![
-            fragment(
-                "body:0",
-                json!({"kind":"text","paragraphs":[item("A.",0,false,None)]}),
+        vec![fragment(
+            "body:0",
+            json!({"kind":"text","paragraphs":[empty]}),
+        )],
+        vec![],
+    )]);
+    validate_measurement(&deck, &m).expect("the real empty item has one zero-run paragraph");
+    let mut zero_height = m.clone();
+    zero_height.pages[0].slots[1].fragments[0].rect.h = 0.0;
+    reject(
+        &deck,
+        &zero_height,
+        at_fragment("empty", 0, "body", "body:0", Some(3)),
+        "fragment rect size must be positive",
+    );
+}
+
+#[test]
+fn pptx_bare_blockquote_preserves_its_empty_paragraph_plan() {
+    let deck = render("# Empty\n\n> \n");
+    let source = &deck.slides()[0]
+        .slots()
+        .get_by_str("body")
+        .unwrap()
+        .fragments()[0];
+    assert!(matches!(
+        source.kind(),
+        peitho_core::domain::FragmentKind::Blockquote
+    ));
+    assert_eq!(source.markdown(), ">");
+    assert!(deck.slides()[0]
+        .html()
+        .contains("<blockquote>\n</blockquote>"));
+    let m = measurement(vec![page(
+        "empty",
+        0,
+        vec![fragment("body:0", json!({"kind":"text","paragraphs":[]}))],
+        vec![],
+    )]);
+    validate_measurement(&deck, &m).expect("the bare blockquote has no inner paragraph");
+}
+
+#[test]
+fn pptx_text_bearing_ir_paragraphs_require_nonempty_runs() {
+    let deck = render(BASELINE);
+    let value = serde_json::to_value(baseline()).unwrap();
+    for (path, slot, id, line) in [
+        (
+            "/pages/0/slots/0/fragments/0/content/paragraphs/0/runs",
+            "title",
+            "title:0",
+            1,
+        ),
+        (
+            "/pages/0/slots/1/fragments/0/content/paragraphs/0/runs",
+            "body",
+            "body:0",
+            3,
+        ),
+        (
+            "/pages/0/slots/2/fragments/0/content/paragraphs/0/runs",
+            "code",
+            "code:0",
+            5,
+        ),
+    ] {
+        for runs in [json!([]), json!([run("")])] {
+            let mut bad = value.clone();
+            *bad.pointer_mut(path).unwrap() = runs;
+            reject(
+                &deck,
+                &serde_json::from_value(bad).unwrap(),
+                at_fragment("intro", 0, slot, id, Some(line)),
+                "text-bearing IR paragraph requires a non-empty run",
+            );
+        }
+    }
+    let deck = render(RICH);
+    let value = serde_json::to_value(rich()).unwrap();
+    // Text in the other paragraph must not mask a missing code title or body.
+    for index in [0, 1] {
+        for runs in [json!([]), json!([run("")])] {
+            let mut bad = value.clone();
+            bad["pages"][0]["slots"][2]["fragments"][0]["content"]["paragraphs"][index]["runs"] =
+                runs;
+            reject(
+                &deck,
+                &serde_json::from_value(bad).unwrap(),
+                at_fragment("rich", 0, "code", "code:0", Some(18)),
+                "text-bearing IR paragraph requires a non-empty run",
+            );
+        }
+    }
+}
+
+#[test]
+fn pptx_native_table_cells_require_their_own_ir_text() {
+    let deck = render(RICH);
+    let value = serde_json::to_value(rich()).unwrap();
+    let mut zero_run = paragraph("");
+    zero_run["runs"] = json!([]);
+    for (row, column) in [(0, 0), (0, 1), (1, 0)] {
+        for (paragraphs, reason) in [
+            (json!([]), "table cell: expected 1 IR paragraphs, got 0"),
+            (
+                json!([zero_run]),
+                "text-bearing IR paragraph requires a non-empty run",
             ),
-            fragment("body:1", text("B.")),
+            (
+                json!([paragraph("")]),
+                "text-bearing IR paragraph requires a non-empty run",
+            ),
+        ] {
+            let mut bad = value.clone();
+            let cell = &mut bad["pages"][0]["slots"][1]["fragments"][2]["content"]["rows"][row]
+                ["cells"][column];
+            cell["paragraphs"] = paragraphs;
+            reject(
+                &deck,
+                &serde_json::from_value(bad).unwrap(),
+                at_fragment("rich", 0, "body", "body:2", Some(10)),
+                reason,
+            );
+        }
+    }
+}
+
+#[test]
+fn pptx_text_presence_follows_visible_ir_and_inline_code() {
+    let deck =
+        render("---\npublic_reveal: steps\n---\n# List\n\n::: {reveal}\n\n- \n- `Future`\n\n:::\n");
+    let mut empty = item("", 0, false, None);
+    empty["runs"] = json!([]);
+    let m = measurement(vec![
+        page("list", 0, vec![], vec![]),
+        page(
+            "list",
+            1,
+            vec![fragment(
+                "body:0",
+                json!({"kind":"text","paragraphs":[empty]}),
+            )],
+            vec![],
+        ),
+        page(
+            "list",
+            2,
+            vec![fragment(
+                "body:0",
+                json!({"kind":"text","paragraphs":[empty,item("Future",0,false,None)]}),
+            )],
+            vec![],
+        ),
+    ]);
+    validate_measurement(&deck, &m)
+        .expect("hidden text must not make the visible empty item text-bearing");
+    let mut bad = serde_json::to_value(&m).unwrap();
+    bad["pages"][2]["slots"][1]["fragments"][0]["content"]["paragraphs"][1]["runs"] = json!([]);
+    reject(
+        &deck,
+        &serde_json::from_value(bad).unwrap(),
+        at_fragment("list", 2, "body", "body:0", Some(8)),
+        "text-bearing IR paragraph requires a non-empty run",
+    );
+}
+
+#[test]
+fn pptx_whitespace_only_code_and_title_may_have_zero_runs() {
+    let deck = render("# Blank\n\n~~~rust title=\"` `\"\n \t\n~~~\n");
+    let mut blank = paragraph("");
+    blank["runs"] = json!([]);
+    let m = measurement(vec![page(
+        "blank",
+        0,
+        vec![],
+        vec![fragment(
+            "code:0",
+            json!({"kind":"text","paragraphs":[blank,blank]}),
+        )],
+    )]);
+    validate_measurement(&deck, &m).expect("whitespace-only IR is not text-bearing");
+}
+
+#[test]
+fn empty_heading_builds_as_an_empty_heading_fragment() {
+    let deck = render("# \n");
+    let title = &deck.slides()[0]
+        .slots()
+        .get_by_str("title")
+        .unwrap()
+        .fragments()[0];
+    assert!(matches!(
+        title.kind(),
+        peitho_core::domain::FragmentKind::Heading { level: 1 }
+    ));
+    assert_eq!(title.plain_text(), "");
+    assert_eq!(title.markdown(), "#");
+}
+
+#[test]
+fn pptx_rendered_footnote_reference_is_text_bearing() {
+    let deck = render("# Note\n\n[^n]\n\n[^n]: Note.\n");
+    let m = measurement(vec![page(
+        "note",
+        0,
+        vec![
+            fragment("body:0", text("1")),
+            fragment(
+                "body:1",
+                json!({"kind":"text","paragraphs":[item("Note.",0,true,Some(1))]}),
+            ),
         ],
         vec![],
     )]);
     validate_measurement(&deck, &m).unwrap();
-    for (index, line) in [(0, 3), (1, 5)] {
-        let mut bad = serde_json::to_value(&m).unwrap();
-        let run = &mut bad["pages"][0]["slots"][1]["fragments"][index]["content"]["paragraphs"][0]
-            ["runs"][0];
-        run["text"] = json!("");
-        run["breakBefore"] = json!(1);
-        reject(
-            &deck,
-            &serde_json::from_value(bad).unwrap(),
-            at_fragment("empty", 0, "body", &format!("body:{index}"), Some(line)),
-            "text payload contains no content",
-        );
-    }
+    let mut bad = serde_json::to_value(&m).unwrap();
+    bad["pages"][0]["slots"][1]["fragments"][0]["content"]["paragraphs"][0]["runs"] = json!([]);
+    reject(
+        &deck,
+        &serde_json::from_value(bad).unwrap(),
+        at_fragment("note", 0, "body", "body:0", Some(3)),
+        "text-bearing IR paragraph requires a non-empty run",
+    );
 }

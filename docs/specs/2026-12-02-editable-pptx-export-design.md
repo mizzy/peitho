@@ -179,7 +179,6 @@ alpha 0..=1) normalized by the page script. `align` is `left | center | right | 
 resolves CSS `start`/`end` through the computed direction. A final-mode page reports `step` equal to the
 slide's reveal step count.
 
-
 Contract decisions fixed here because `bindings/` freezes them (design review
 2026-12-02):
 
