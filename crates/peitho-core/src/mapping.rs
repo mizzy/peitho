@@ -510,11 +510,11 @@ mod tests {
 
         assert_eq!(slide.step_count, 2);
         assert_eq!(
-            slide.slots[&body].fragments()[0].reveal_span(),
+            slide.slots.get(&body).unwrap().fragments()[0].reveal_span(),
             Some(RevealSpan { start: 1, len: 1 })
         );
         assert_eq!(
-            slide.slots[&code].fragments()[0].reveal_span(),
+            slide.slots.get(&code).unwrap().fragments()[0].reveal_span(),
             Some(RevealSpan { start: 2, len: 1 })
         );
     }
@@ -560,7 +560,11 @@ mod tests {
 
         let mapped = map_by_convention(deck, &layout).unwrap();
         let body = SlotName::new("body").unwrap();
-        let fragments = mapped.mapped_slides()[0].slots[&body].fragments();
+        let fragments = mapped.mapped_slides()[0]
+            .slots
+            .get(&body)
+            .unwrap()
+            .fragments();
 
         assert!(matches!(fragments[0].kind(), FragmentKind::Math { .. }));
         assert!(matches!(
@@ -924,19 +928,28 @@ mod tests {
         let slide = &mapped.mapped_slides()[0];
 
         assert_eq!(
-            slide.slots[&SlotName::new("title").unwrap()]
+            slide
+                .slots
+                .get(&SlotName::new("title").unwrap())
+                .unwrap()
                 .fragments()
                 .len(),
             1
         );
         assert_eq!(
-            slide.slots[&SlotName::new("body").unwrap()]
+            slide
+                .slots
+                .get(&SlotName::new("body").unwrap())
+                .unwrap()
                 .fragments()
                 .len(),
             1
         );
         assert_eq!(
-            slide.slots[&SlotName::new("code").unwrap()]
+            slide
+                .slots
+                .get(&SlotName::new("code").unwrap())
+                .unwrap()
                 .fragments()
                 .len(),
             1
@@ -984,8 +997,8 @@ mod tests {
         let slide = &mapped.mapped_slides()[0];
         let body = SlotName::new("body").unwrap();
 
-        assert_eq!(slide.slots[&body].fragments().len(), 1);
-        match slide.slots[&body].fragments()[0].kind() {
+        assert_eq!(slide.slots.get(&body).unwrap().fragments().len(), 1);
+        match slide.slots.get(&body).unwrap().fragments()[0].kind() {
             FragmentKind::Math { html } => {
                 assert_eq!(html, r#"<span class="katex-display">math html</span>"#);
             }
@@ -1031,7 +1044,7 @@ mod tests {
         let body = SlotName::new("body").unwrap();
 
         assert!(matches!(
-            slide.slots[&body].fragments()[0].kind(),
+            slide.slots.get(&body).unwrap().fragments()[0].kind(),
             FragmentKind::EmbedCard { .. }
         ));
         assert!(slide.unassigned.is_empty());
@@ -1079,13 +1092,13 @@ mod tests {
         let body = SlotName::new("body").unwrap();
         let footnotes = SlotName::new("footnotes").unwrap();
 
-        assert_eq!(slide.slots[&body].fragments().len(), 1);
+        assert_eq!(slide.slots.get(&body).unwrap().fragments().len(), 1);
         assert!(matches!(
-            slide.slots[&body].fragments()[0].kind(),
+            slide.slots.get(&body).unwrap().fragments()[0].kind(),
             FragmentKind::Paragraph
         ));
-        assert_eq!(slide.slots[&footnotes].fragments().len(), 1);
-        match slide.slots[&footnotes].fragments()[0].kind() {
+        assert_eq!(slide.slots.get(&footnotes).unwrap().fragments().len(), 1);
+        match slide.slots.get(&footnotes).unwrap().fragments()[0].kind() {
             FragmentKind::Footnotes { entries } => {
                 assert_eq!(entries.len(), 1);
                 assert_eq!(entries[0].label(), "note");
@@ -1135,12 +1148,12 @@ mod tests {
         let slide = &mapped.mapped_slides()[0];
         let body = SlotName::new("body").unwrap();
 
-        assert_eq!(slide.slots[&body].fragments().len(), 2);
+        assert_eq!(slide.slots.get(&body).unwrap().fragments().len(), 2);
         assert!(matches!(
-            slide.slots[&body].fragments()[0].kind(),
+            slide.slots.get(&body).unwrap().fragments()[0].kind(),
             FragmentKind::Paragraph
         ));
-        match slide.slots[&body].fragments()[1].kind() {
+        match slide.slots.get(&body).unwrap().fragments()[1].kind() {
             FragmentKind::Footnotes { entries } => {
                 assert_eq!(entries.len(), 1);
                 assert_eq!(entries[0].label(), "note");
@@ -1239,13 +1252,13 @@ mod tests {
         let title = SlotName::new("title").unwrap();
         let hero = SlotName::new("hero").unwrap();
 
-        assert_eq!(slide.slots[&title].fragments().len(), 1);
+        assert_eq!(slide.slots.get(&title).unwrap().fragments().len(), 1);
         assert_eq!(
-            slide.slots[&title].fragments()[0].kind(),
+            slide.slots.get(&title).unwrap().fragments()[0].kind(),
             &FragmentKind::Heading { level: 1 }
         );
-        assert_eq!(slide.slots[&hero].fragments().len(), 1);
-        match slide.slots[&hero].fragments()[0].kind() {
+        assert_eq!(slide.slots.get(&hero).unwrap().fragments().len(), 1);
+        match slide.slots.get(&hero).unwrap().fragments()[0].kind() {
             FragmentKind::Image { alt, src } => {
                 assert_eq!(alt, "Architecture");
                 assert_eq!(src.as_str(), "x.png");
@@ -1511,13 +1524,19 @@ mod tests {
 
         assert_eq!(mapped.mapped_slides().len(), 2);
         assert_eq!(
-            mapped.mapped_slides()[0].slots[&SlotName::new("body").unwrap()]
+            mapped.mapped_slides()[0]
+                .slots
+                .get(&SlotName::new("body").unwrap())
+                .unwrap()
                 .fragments()
                 .len(),
             1
         );
         assert_eq!(
-            mapped.mapped_slides()[1].slots[&SlotName::new("code").unwrap()]
+            mapped.mapped_slides()[1]
+                .slots
+                .get(&SlotName::new("code").unwrap())
+                .unwrap()
                 .fragments()
                 .len(),
             1
@@ -1548,12 +1567,20 @@ mod tests {
         .unwrap();
         let slots = &mapped.mapped_slides()[0].slots;
         assert_eq!(
-            slots[&SlotName::new("left").unwrap()].fragments().len(),
+            slots
+                .get(&SlotName::new("left").unwrap())
+                .unwrap()
+                .fragments()
+                .len(),
             1,
             "left slot receives its explicit content"
         );
         assert_eq!(
-            slots[&SlotName::new("right").unwrap()].fragments().len(),
+            slots
+                .get(&SlotName::new("right").unwrap())
+                .unwrap()
+                .fragments()
+                .len(),
             1,
             "right slot receives its explicit content"
         );
@@ -1603,7 +1630,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            mapped.mapped_slides()[0].slots[&SlotName::new("body").unwrap()]
+            mapped.mapped_slides()[0]
+                .slots
+                .get(&SlotName::new("body").unwrap())
+                .unwrap()
                 .fragments()
                 .len(),
             1
@@ -1623,7 +1653,7 @@ mod tests {
         .unwrap_or_else(|e| panic!("mapping failed: {}", e.message));
         let slots = &mapped.mapped_slides()[0].slots;
         // The outer '# Real title' lands in `title`; the inner heading lands in `left`.
-        let title = &slots[&SlotName::new("title").unwrap()];
+        let title = slots.get(&SlotName::new("title").unwrap()).unwrap();
         assert_eq!(
             title.fragments()[0].plain_text(),
             "Real title",

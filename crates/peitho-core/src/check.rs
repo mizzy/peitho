@@ -586,7 +586,12 @@ mod tests {
         assert_eq!(checked.checked_slides()[0].slots().len(), 1);
         let body = SlotName::new("body").unwrap();
         assert!(matches!(
-            checked.checked_slides()[0].slots()[&body].fragments()[0].kind(),
+            checked.checked_slides()[0]
+                .slots()
+                .get(&body)
+                .unwrap()
+                .fragments()[0]
+                .kind(),
             FragmentKind::Math { .. }
         ));
     }
@@ -597,7 +602,12 @@ mod tests {
         let body = SlotName::new("body").unwrap();
 
         assert!(matches!(
-            checked.checked_slides()[0].slots()[&body].fragments()[0].kind(),
+            checked.checked_slides()[0]
+                .slots()
+                .get(&body)
+                .unwrap()
+                .fragments()[0]
+                .kind(),
             FragmentKind::EmbedCard { .. }
         ));
     }
@@ -607,7 +617,12 @@ mod tests {
         let checked = check_deck(mapped_deck_with_generic_card_slot("body", "blocks")).unwrap();
         let body = SlotName::new("body").unwrap();
         assert!(matches!(
-            checked.checked_slides()[0].slots()[&body].fragments()[0].kind(),
+            checked.checked_slides()[0]
+                .slots()
+                .get(&body)
+                .unwrap()
+                .fragments()[0]
+                .kind(),
             FragmentKind::GenericEmbedCard { .. }
         ));
 
@@ -656,7 +671,12 @@ mod tests {
         assert_eq!(checked.checked_slides()[0].slots().len(), 1);
         let body = SlotName::new("body").unwrap();
         assert!(matches!(
-            checked.checked_slides()[0].slots()[&body].fragments()[0].kind(),
+            checked.checked_slides()[0]
+                .slots()
+                .get(&body)
+                .unwrap()
+                .fragments()[0]
+                .kind(),
             FragmentKind::Footnotes { .. }
         ));
     }

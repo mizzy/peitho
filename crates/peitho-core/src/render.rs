@@ -3247,7 +3247,7 @@ mod tests {
     use super::*;
     use crate::{
         check::check_deck,
-        domain::{AspectRatio, FootnoteEntry, RawImagePath, RevealSpan},
+        domain::{Arity, AspectRatio, FootnoteEntry, RawImagePath, RevealSpan},
         embed_card::{build_embed_card_html, EmbedCardAssets, OEmbedDocument},
         layout::{parse_layout, Layout, LayoutAssets},
         mapping::map_by_convention,
@@ -3494,7 +3494,6 @@ mod tests {
   <slot name="alpha" accepts="image" arity="1"></slot>
 </section>"#;
         let layout = parse_layout("ordered", layout_html).unwrap();
-        let contracts = layout.slots().clone();
         let markdown = r#"---
 page_numbers: current_of_total
 ---
@@ -3561,23 +3560,31 @@ Second **paragraph**.
                 .collect::<Vec<_>>(),
             ["title", "zeta", "alpha"]
         );
-        assert_eq!(
-            slide.layout().slots().iter().collect::<Vec<_>>(),
-            contracts.iter().collect::<Vec<_>>()
-        );
         assert_eq!(slide.slots().len(), 3);
-        for (name, contract) in contracts.iter() {
-            assert_eq!(slide.slots()[name].contract(), contract);
+        for (name, accepts, arity) in [
+            ("title", Accepts::Inline, Arity::ExactlyOne),
+            ("zeta", Accepts::Blocks, Arity::OneOrMore),
+            ("alpha", Accepts::Image, Arity::ExactlyOne),
+        ] {
+            let name = SlotName::new(name).unwrap();
+            for contract in [
+                slide.layout().slot_by_name(&name).unwrap(),
+                slide.slots().get(&name).unwrap().contract(),
+            ] {
+                assert_eq!(contract.name, name);
+                assert_eq!(contract.accepts, accepts);
+                assert_eq!(contract.arity, arity);
+            }
         }
-        let title = &slide.slots()[&SlotName::new("title").unwrap()];
+        let title = slide.slots().get(&SlotName::new("title").unwrap()).unwrap();
         assert_eq!(title.fragments().len(), 1);
         assert_eq!(title.fragments()[0].markdown(), "# Ordered");
-        let zeta = &slide.slots()[&SlotName::new("zeta").unwrap()];
+        let zeta = slide.slots().get(&SlotName::new("zeta").unwrap()).unwrap();
         assert_eq!(zeta.fragments().len(), 2);
         assert_eq!(zeta.fragments()[0].markdown(), "First paragraph.");
         assert_eq!(zeta.fragments()[1].markdown(), "Second **paragraph**.");
         assert!(zeta.fragments().iter().all(|f| f.reveal_span().is_none()));
-        let alpha = &slide.slots()[&SlotName::new("alpha").unwrap()];
+        let alpha = slide.slots().get(&SlotName::new("alpha").unwrap()).unwrap();
         assert_eq!(alpha.fragments().len(), 1);
         assert!(matches!(
             alpha.fragments()[0].kind(),

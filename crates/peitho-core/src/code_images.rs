@@ -5998,7 +5998,13 @@ mod tests {
             check_deck(map_by_convention(body_transformed, &layout).unwrap()).unwrap();
         let body = SlotName::new("body").unwrap();
 
-        match body_checked.checked_slides()[0].slots()[&body].fragments()[0].kind() {
+        match body_checked.checked_slides()[0]
+            .slots()
+            .get(&body)
+            .unwrap()
+            .fragments()[0]
+            .kind()
+        {
             FragmentKind::Math { html } => {
                 assert!(html.starts_with(r#"<span class="katex-display""#));
             }

@@ -1,7 +1,6 @@
 use std::{
     collections::BTreeMap,
     fmt,
-    ops::Index,
     path::{Component, Path, PathBuf},
     str::FromStr,
 };
@@ -372,14 +371,6 @@ impl<T> SlotMap<T> {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
-    }
-}
-
-impl<T> Index<&SlotName> for SlotMap<T> {
-    type Output = T;
-
-    fn index(&self, name: &SlotName) -> &Self::Output {
-        self.get(name).expect("slot name must be present")
     }
 }
 
@@ -1570,7 +1561,7 @@ mod tests {
         assert_eq!(slots.get(&zeta), Some(&"first"));
         assert_eq!(slots.get_by_str("alpha"), Some(&"second"));
         assert_eq!(slots.get(&SlotName::new("missing").unwrap()), None);
-        assert_eq!(slots[&alpha], "second");
+        assert_eq!(*slots.get(&alpha).unwrap(), "second");
         assert_eq!(
             slots.keys().map(SlotName::as_str).collect::<Vec<_>>(),
             ["zeta", "alpha"]

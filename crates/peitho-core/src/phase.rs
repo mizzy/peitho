@@ -1649,7 +1649,13 @@ mod tests {
         .unwrap();
 
         assert_eq!(calls, 1);
-        match resolved.checked_slides()[0].slots()[&body].fragments()[0].kind() {
+        match resolved.checked_slides()[0]
+            .slots()
+            .get(&body)
+            .unwrap()
+            .fragments()[0]
+            .kind()
+        {
             FragmentKind::GenericEmbedCard { image, .. } => assert_eq!(
                 image.as_ref().unwrap().as_str(),
                 "assets/0123456789abcdef-abc123.jpg"

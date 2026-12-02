@@ -2231,7 +2231,11 @@ mod tests {
         .unwrap();
         let mapped = crate::mapping::map_by_convention(parsed, &layout).unwrap();
         let body_slot = SlotName::new("body").unwrap();
-        let body_fragments = mapped.mapped_slides()[1].slots[&body_slot].fragments();
+        let body_fragments = mapped.mapped_slides()[1]
+            .slots
+            .get(&body_slot)
+            .unwrap()
+            .fragments();
 
         assert_eq!(body_fragments.len(), 1);
         assert_eq!(body_fragments[0].kind(), &FragmentKind::Paragraph);
