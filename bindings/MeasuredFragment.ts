@@ -12,8 +12,9 @@ export type MeasuredFragment = { id: string,
  * Element roots use the union of their border boxes. Range fragments keep
  * glyph bounds horizontally and exact line-box extents vertically, measured
  * by temporary out-of-flow probes (absolute inline start, absolute block
- * end, using their static positions). A Range with no content text keeps
- * its empty geometry.
+ * end, using their static positions at direct-child segment edges inside
+ * the Range boundary comments). Nested boundary comments are rejected.
+ * A Range with no content text keeps its empty geometry.
  */
 rect: Rect, box: BoxStyle, content: MeasuredContent, 
 /**

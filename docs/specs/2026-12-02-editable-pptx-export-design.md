@@ -196,25 +196,27 @@ Contract decisions fixed here because `bindings/` freezes them (design review
   items; footnotes and lists inside a blockquote already carry the padding in `marginLeftPx`). The first
   paragraph's `spaceBeforePx` is the distance from the fragment rect's top (a cell: inset by its padding) to
   the paragraph's start; later paragraphs report the gap after the previous paragraph's end. Vertical positions
-  are exact line-box extents, read from the static positions of two temporary out-of-flow probes: an
-  absolutely positioned inline span before a paragraph's first inline content reports the first line box's
-  top, and an absolutely positioned block span after its last content reports the last line box's bottom.
-  Out-of-flow boxes add no soft-wrap opportunity (measured in Chrome 158 on 15 shapes with no layout change:
-  an over-long unbreakable first token, mixed-font lines, a line holding only resized inline code, a
-  middle-aligned cell beside a taller one, a flex-centered fixed-height title, a trailing `<br>`). The probes
-  climb out of positioned, transformed, or non-`inline` ancestors (a `position: relative` superscript and an
-  inline-block code line displace them), the script fails loudly if a probe is not rendered, sits directly in
-  a flex or grid container, or changes layout, and the DOM is restored exactly. `linePitchPx` is the extent
-  divided by the line count. Earlier drafts failed in real Chrome and must not come back: glyph rects as line
-  boxes (lines merge at tight line-height, rects are pixel-snapped, resized inline code shifts them), content
-  boxes (stretched or centered boxes), and in-flow inline-block probes (they add a wrap opportunity next to
-  an unbreakable token). A paragraph with no text is not probed: it uses its element box, and a zero-run list
-  paragraph directly followed by a deeper level occupies no line. A cell's origin subtracts its computed
-  padding, whose string is rounded while layout snaps to 1/64 px, so only there an offset in (−1/32 px, 0)
-  is reported as 0. CSS `text-indent` is
+  are exact line-box extents, read from the static positions of two temporary out-of-flow probes placed at
+  the edges of the paragraph's content in its block container: an absolutely positioned inline span as the
+  first child reports the first line box's top, and an absolutely positioned block span as the last child
+  reports the last line box's bottom (a paragraph that is only a segment of its container — text before a
+  nested list, an inline-slot fragment — gets them at the segment's edges). Out-of-flow boxes add no
+  soft-wrap opportunity; measured in Chrome 158 on 21 shapes with zero error and no layout change (blank
+  final lines, trailing `<br>`s, pre terminal newlines, an over-long unbreakable token, mixed fonts, resized
+  inline code, a middle-aligned cell beside a taller one, a flex-centered fixed-height title, a
+  `position: relative` superscript). The script fails loudly if a probe is not rendered, would sit directly
+  in a flex, grid, or multi-column container, or changes layout, and it removes the probes afterwards.
+  `linePitchPx` is the extent divided by the line count. Earlier drafts failed in real Chrome and must not
+  come back: glyph rects as line boxes (lines merge at tight line-height, rects are pixel-snapped, resized
+  inline code shifts them), content boxes (stretched or centered boxes), in-flow inline-block probes (they
+  add a wrap opportunity next to an unbreakable token), and probes placed next to the last text node (one
+  that leads a blank final line reads that line's top; one inside a positioned inline is displaced). A
+  paragraph with no text is not probed: it uses its element box, and a zero-run list paragraph directly
+  followed by a deeper level occupies no line. A cell's origin subtracts its computed padding, whose string
+  is rounded while layout snaps to 1/64 px, so only there an offset in (−1/32 px, 0) is reported as 0. CSS `text-indent` is
   not represented, and right-to-left paragraphs are a named export error in v1.
-- **Line spacing uses an absolute distance.** `linePitchPx` is the measured
-  distance between consecutive line boxes; Task 12's checked conversion rounds
+- **Line spacing uses an absolute distance.** `linePitchPx` is the paragraph's measured
+  line-box extent divided by its line count; Task 12's checked conversion rounds
   it half away from zero to hundredths of a point in `a:lnSpc/a:spcPts`.
   CSS `line-height` is a multiple of the font size while `a:spcPct` is a
   multiple of the font's own line height, so copying the ratio drifts per

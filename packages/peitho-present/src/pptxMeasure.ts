@@ -32,19 +32,20 @@
  *   supplies paragraph boundaries. Nested tables flatten in row/cell order. Only
  *   stepState.ts's data-reveal-hidden subtree is intentionally excluded. Unexpected
  *   CSS hiding leaves an incomplete (zero-extent) fragment for Rust to reject.
- * - Measurement temporarily inserts zero-size, position:absolute spans and
- *   splits text at content boundaries, then restores the DOM. Layout scripts
- *   may observe transient mutations. Chrome 158 reports the first line's top
- *   at an inline probe's static position and the last line's bottom at a block
- *   probe's static position, without adding wrap opportunities. Start includes
- *   leading brs; end excludes the final inert br/pre newline. Probes escape the
- *   outermost positioned, transformed or non-inline ancestor below the block
- *   container / Range context. Vertical alignment alone does not require escape.
- *   Glyphs in those ancestors or non-baseline inlines cannot add phantom lines
- *   to ordinary text. Unrendered probes, direct flex/grid text and inverted
- *   extents are errors. Root rects, content Range rects and slide scrollHeight
- *   must remain unchanged. Only cell-origin subtraction rounds negative offsets
- *   above -1/32px to zero (computed padding 8.8px vs layout 8.796875px).
+ * - Measurement temporarily inserts zero-size, position:absolute spans, then
+ *   removes them without changing text nodes. Layout scripts may observe these
+ *   transient mutations. Chrome 158 reports the first line's top at an inline
+ *   probe's static position and the last line's bottom at a block probe's static
+ *   position, without adding wrap opportunities. Probes are first/last children
+ *   of a paragraph container, or at direct-child segment edges around anonymous
+ *   content / inside Range boundary comments. They never enter inline descendants;
+ *   this also measures blank final lines. Nested Range markers are rejected.
+ *   Ordinary glyph groups count lines; displaced/atomic glyphs add groups only
+ *   outside all ordinary groups' vertical spans. Unrendered probes, direct
+ *   flex/grid text, multi-column containers and inverted extents are errors.
+ *   Root rects, content Range rects and slide scrollHeight must remain unchanged.
+ *   Only cell-origin subtraction rounds negative offsets above -1/32px to zero
+ *   (computed padding 8.8px vs layout 8.796875px).
  * - A page-number candidate is a measurable root ::before/::after whose text
  *   contains the root's data-peitho-page-number as a whole numeric token, plus
  *   data-peitho-page-total when present. Exactly one is reported; zero or two
@@ -71,7 +72,7 @@ import type { MeasuredPageNumber } from "../../../bindings/MeasuredPageNumber";
 import type { BoxStyle } from "../../../bindings/BoxStyle";
 import type { Rect } from "../../../bindings/Rect";
 import { waitForImages } from "./imagesReady";
-import { measureLineBoxes, outerLineBoxAncestor } from "./pptxLineBoxes";
+import { measureLineBoxes, hasDisplacedInlineAncestor } from "./pptxLineBoxes";
 import type { LineBox, ParagraphSource } from "./pptxLineBoxes";
 
 const MEASURED = "data-peitho-pptx-measured";
@@ -87,7 +88,7 @@ const SIDES = ["Left", "Top", "Right", "Bottom"] as const;
 type PageRecord = Pick<MeasuredPage, "key" | "step">;
 type FragmentSource = { id: string; roots: Element[]; ranges: Range[] };
 type PendingParagraph = {
-  source: ParagraphSource; paragraph: MeasuredParagraph; rects: DOMRect[]; texts: Text[]; brs: Element[];
+  source: ParagraphSource; paragraph: MeasuredParagraph; rects: DOMRect[]; excludedRects: DOMRect[];
   origin?: Pick<Rect, "x" | "y">;
 };
 type RangeGeometry = { rects: DOMRect[]; top: number; bottom: number };
@@ -327,11 +328,17 @@ class Measurement {
         let id: string | null = null;
         const endRange = (end?: Comment): void => {
           if (!boundary || id === null || boundary.parentElement?.closest(REVEAL_HIDDEN)) return;
-          const range = this.doc.createRange();
-          range.setStartAfter(boundary);
-          if (end) range.setEndBefore(end);
-          else range.setEnd(root, root.childNodes.length);
-          source(id).ranges.push(range);
+          this.within(`fragment ${id}`, () => {
+            // This walker visits descendants too; reject nested markers so Range context is always the slot root.
+            if (boundary!.parentNode !== root || (end && end.parentNode !== root)) {
+              throw new Error("PPTX Range fragment boundaries must be direct children of the slot element");
+            }
+            const range = this.doc.createRange();
+            range.setStartAfter(boundary!);
+            if (end) range.setEndBefore(end);
+            else range.setEnd(root, root.childNodes.length);
+            source(id!).ranges.push(range);
+          });
         };
         while (current) {
           if (current.nodeType === Node.ELEMENT_NODE) {
@@ -692,12 +699,12 @@ class Measurement {
 
   measureLines(pending: PendingParagraph[], guards: Element[]): LineBox[] {
     return measureLineBoxes(pending.map((entry, index) => ({ ...entry,
+      hasText: entry.paragraph.runs.some((run) => run.text.length > 0),
       noLine: !entry.paragraph.runs.length && entry.paragraph.list !== null && !entry.paragraph.list.continuation
         && pending[index + 1]?.paragraph.level > entry.paragraph.level
     })), guards, {
       doc: this.doc, slide: this.slide, originTop: this.origin.top,
-      style: (element) => this.style(element), isBlock: (element) => this.isBlock(element),
-      blockContainer: (element) => this.blockContainer(element),
+      style: (element) => this.style(element),
       emptyBox: (source, noLine) => {
         const content = this.contentBox(source.element);
         return { top: content.y, bottom: content.y + (noLine ? 0 : content.h), linePitchPx: this.lineHeight(source.element) };
@@ -920,13 +927,12 @@ class TextMeasurement {
     else if (!element.matches(BLOCK) && element.childNodes.length === 0) this.add({ element, nodes: [], code: false });
   }
 
-  private readRuns(source: ParagraphSource): { runs: MeasuredRun[]; rects: DOMRect[]; texts: Text[]; brs: Element[]; revealSkipped: boolean } {
+  private readRuns(source: ParagraphSource): {
+    runs: MeasuredRun[]; rects: DOMRect[]; excludedRects: DOMRect[]; revealSkipped: boolean
+  } {
     const builder = new RunBuilder();
     const rects: DOMRect[] = [];
-    const excluded: DOMRect[] = [];
-    const breakRects: DOMRect[] = [];
-    const texts: Text[] = [];
-    const brs: Element[] = [];
+    const excludedRects: DOMRect[] = [];
     let revealSkipped = false;
     const boundary = this.measurement.blockContainer(source.element);
     const style = (element: Element): MeasuredRunStyle => this.measurement.runStyle(element, undefined, boundary);
@@ -936,43 +942,38 @@ class TextMeasurement {
       if (element.closest(REVEAL_HIDDEN)) { revealSkipped = true; return; }
       if (node.nodeType === Node.ELEMENT_NODE) {
         if (element.matches("br")) {
-          brs.push(element);
           builder.lineBreak("br");
           const range = element.ownerDocument.createRange();
           range.selectNode(element);
-          breakRects.push(...Array.from(range.getClientRects()));
+          rects.push(...Array.from(range.getClientRects()));
         }
         for (const child of element.childNodes) visit(child);
       } else if (node.nodeType === Node.TEXT_NODE) {
         if (!this.measurement.painted(element)) { this.unpainted = true; return; }
-        if (node.nodeValue) texts.push(node as Text);
         const range = node.ownerDocument!.createRange();
         range.selectNodeContents(node);
         const runStyle = style(element);
-        const target = outerLineBoxAncestor(element, source, this.measurement, true) ? excluded : rects;
+        const target = hasDisplacedInlineAncestor(element, source, this.measurement) ? excludedRects : rects;
         target.push(...Array.from(range.getClientRects()));
         builder.text(node.nodeValue ?? "", runStyle, element.closest("a[href]")?.getAttribute("href") ?? null,
           this.measurement.style(element).whiteSpaceCollapse, source.code);
       }
     };
     source.nodes.forEach(visit);
-    // Atomic-only or shifted-only paragraphs still need their own wrapped line count.
-    // When ordinary text is present, excluded glyphs must not add phantom lines.
-    if (!rects.some((rect) => rect.width > 0 && rect.height > 0)) rects.push(...excluded);
-    rects.push(...breakRects);
-    return { runs: builder.finish(() => style(source.element), source.code), rects, texts, brs, revealSkipped };
+    return { runs: builder.finish(() => style(source.element), source.code), rects, excludedRects, revealSkipped };
   }
 
   private add(source: ParagraphSource, listOwnership = true): void {
     if (this.measurement.style(source.element).direction === "rtl") {
       throw new Error("right-to-left text is not supported by pptx export yet");
     }
-    const { runs, rects, texts, brs, revealSkipped } = this.readRuns(source);
-    const paragraph = this.measurement.paragraph(source, runs, rects);
+    const { runs, rects, excludedRects, revealSkipped } = this.readRuns(source);
+    const glyphs = [...rects, ...excludedRects];
+    const paragraph = this.measurement.paragraph(source, runs, glyphs);
     if (source.range) this.rangeGeometry.set(source.range, {
-      rects: revealSkipped ? rects : Array.from(source.range.getClientRects()), top: 0, bottom: 0
+      rects: revealSkipped ? glyphs : Array.from(source.range.getClientRects()), top: 0, bottom: 0
     });
-    this.pending.push({ source, paragraph, rects, texts, brs });
+    this.pending.push({ source, paragraph, rects, excludedRects });
     if (listOwnership) this.assignList(paragraph, source.element);
     this.paragraphs.push(paragraph);
   }
