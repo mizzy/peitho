@@ -10,6 +10,7 @@ const CONTENT_TYPES: &str = "http://schemas.openxmlformats.org/package/2006/cont
 const RELATIONSHIPS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
 const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const P: &str = "http://schemas.openxmlformats.org/presentationml/2006/main";
+const A: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
 
 struct Relationship {
     kind: String,
@@ -108,11 +109,12 @@ pub fn assert_package_structure(bytes: &[u8]) -> Result<(), String> {
                     .and_then(|extension| defaults.get(extension))
             })
             .ok_or_else(|| format!("missing content type: {name}"))?;
-        if extension
-            .as_deref()
-            .is_some_and(|extension| matches!(extension, "xml" | "rels"))
-            || matches!(*content_type, "application/xml" | "text/xml")
-            || content_type.ends_with("+xml")
+        let is_media = name.starts_with("ppt/media/") || content_type.starts_with("image/");
+        if extension.as_deref() == Some("rels")
+            || (!is_media
+                && (extension.as_deref() == Some("xml")
+                    || matches!(*content_type, "application/xml" | "text/xml")
+                    || content_type.ends_with("+xml")))
         {
             documents.insert(name.as_str(), parse_xml(&parts, name)?);
         }
@@ -206,56 +208,134 @@ pub fn assert_package_structure(bytes: &[u8]) -> Result<(), String> {
 
     let mut slide_ids = BTreeSet::new();
     let mut master_layout_ids = BTreeSet::new();
+    let empty_relationships = BTreeMap::new();
     for (name, document) in &documents {
-        let relationships = relationships_by_source.get(*name);
+        let relationships = relationships_by_source
+            .get(*name)
+            .unwrap_or(&empty_relationships);
+        let root = document.root_element();
+        let mut listed_relationships = BTreeSet::new();
         for node in document.descendants().filter(Node::is_element) {
             for attribute in node
                 .attributes()
                 .filter(|attribute| attribute.namespace() == Some(R))
             {
                 let id = attribute.value();
-                if !relationships.is_some_and(|relationships| relationships.contains_key(id)) {
-                    return Err(format!("unresolved relationship in {name}: {id}"));
+                let relationship = relationships
+                    .get(id)
+                    .ok_or_else(|| format!("unresolved relationship in {name}: {id}"))?;
+                let expected = match (
+                    node.tag_name().namespace(),
+                    node.tag_name().name(),
+                    attribute.name(),
+                ) {
+                    (Some(A), "blip", "embed" | "link") => Some("image"),
+                    (Some(A), "hlinkClick" | "hlinkHover", "id") => Some("hyperlink"),
+                    _ => None,
+                };
+                if let Some(kind) = expected {
+                    if relationship.kind != format!("{R}/{kind}")
+                        || (kind == "image" && relationship.target.is_none())
+                    {
+                        return Err(format!(
+                            "{} requires {kind} relationship{} in {name}: {id}",
+                            node.tag_name().name(),
+                            if kind == "image" {
+                                " with an internal target"
+                            } else {
+                                ""
+                            },
+                        ));
+                    }
                 }
             }
             if node.tag_name().namespace() != Some(P) {
                 continue;
             }
             let tag = node.tag_name().name();
-            let kind = match tag {
-                "sldId" => "slide",
-                "sldMasterId" => "slideMaster",
-                "sldLayoutId" => "slideLayout",
-                "notesMasterId" => "notesMaster",
+            let (kind, list_tag, root_tag) = match tag {
+                "sldId" => ("slide", "sldIdLst", "presentation"),
+                "sldMasterId" => ("slideMaster", "sldMasterIdLst", "presentation"),
+                "sldLayoutId" => ("slideLayout", "sldLayoutIdLst", "sldMaster"),
+                "notesMasterId" => ("notesMaster", "notesMasterIdLst", "presentation"),
                 _ => continue,
             };
+            if !node.parent().is_some_and(|parent| {
+                parent.has_tag_name((P, list_tag))
+                    && parent.parent() == Some(root)
+                    && root.has_tag_name((P, root_tag))
+            }) {
+                return Err(format!("{tag} outside {list_tag} in {name}"));
+            }
             let id = node
                 .attribute((R, "id"))
                 .ok_or_else(|| format!("missing relationship id on {tag} in {name}"))?;
-            let relationship = &relationships.unwrap()[id];
+            let relationship = &relationships[id];
             if relationship.kind != format!("{R}/{kind}") || relationship.target.is_none() {
                 return Err(format!(
                     "{tag} relationship type in {name}: {}",
                     relationship.kind
                 ));
             }
-            let (list_tag, ids, label) = match tag {
-                "sldId" => ("sldIdLst", &mut slide_ids, "slide"),
-                "sldMasterId" => ("sldMasterIdLst", &mut master_layout_ids, "master/layout"),
-                "sldLayoutId" => ("sldLayoutIdLst", &mut master_layout_ids, "master/layout"),
+            if !listed_relationships.insert(id) {
+                return Err(format!("duplicate {tag} relationship id in {name}: {id}"));
+            }
+            let (ids, label, range) = match tag {
+                "sldId" => (&mut slide_ids, "slide", 256..=2147483647),
+                "sldMasterId" | "sldLayoutId" => (
+                    &mut master_layout_ids,
+                    "master/layout",
+                    2147483648..=u32::MAX,
+                ),
                 _ => continue,
             };
-            if node
-                .parent()
-                .is_some_and(|parent| parent.has_tag_name((P, list_tag)))
-            {
-                let id = attribute(node, "id")?
-                    .parse::<u32>()
-                    .map_err(|error| format!("invalid {label} id in {name}: {error}"))?;
-                if !ids.insert(id) {
-                    return Err(format!("duplicate {label} id in {name}: {id}"));
-                }
+            let id = attribute(node, "id")?
+                .parse::<u32>()
+                .map_err(|error| format!("invalid {label} id in {name}: {error}"))?;
+            if !range.contains(&id) {
+                return Err(format!("invalid {label} id in {name}: {id} out of range"));
             }
+            if !ids.insert(id) {
+                return Err(format!("duplicate {label} id in {name}: {id}"));
+            }
+        }
+
+        if root.tag_name().namespace() != Some(P) {
+            continue;
+        }
+        let required: &[&str] = match root.tag_name().name() {
+            "sld" => &["slideLayout"],
+            "sldLayout" => &["slideMaster"],
+            "sldMaster" | "presentation" | "notesMaster" => &["theme"],
+            "notes" => &["slide", "notesMaster"],
+            _ => &[],
+        };
+        for kind in required {
+            require_one_internal_relationship(name, relationships, kind)?;
+        }
+        if root.has_tag_name((P, "presentation"))
+            && !root.children().any(|list| {
+                list.has_tag_name((P, "sldMasterIdLst"))
+                    && list
+                        .children()
+                        .any(|entry| entry.has_tag_name((P, "sldMasterId")))
+            })
+        {
+            return Err(format!(
+                "officeDocument has no sldMasterId list entry: {name}"
+            ));
+        }
+        let lists: &[(&str, &str, &str)] = match root.tag_name().name() {
+            "presentation" => &[
+                ("sldMasterIdLst", "sldMasterId", "slideMaster"),
+                ("sldIdLst", "sldId", "slide"),
+                ("notesMasterIdLst", "notesMasterId", "notesMaster"),
+            ],
+            "sldMaster" => &[("sldLayoutIdLst", "sldLayoutId", "slideLayout")],
+            _ => &[],
+        };
+        for (list, entry, kind) in lists {
+            check_id_list(name, root, relationships, list, entry, kind)?;
         }
     }
 
@@ -274,6 +354,54 @@ pub fn assert_package_structure(bytes: &[u8]) -> Result<(), String> {
         if name != "[Content_Types].xml" && !name.ends_with(".rels") && !reached.contains(name) {
             return Err(format!("unreachable part: {name}"));
         }
+    }
+    Ok(())
+}
+
+fn require_one_internal_relationship(
+    name: &str,
+    relationships: &BTreeMap<String, Relationship>,
+    kind: &str,
+) -> Result<(), String> {
+    let mut matching = relationships
+        .values()
+        .filter(|relationship| relationship.kind == format!("{R}/{kind}"));
+    if matching
+        .next()
+        .is_none_or(|relationship| relationship.target.is_none())
+        || matching.next().is_some()
+    {
+        return Err(format!(
+            "expected exactly one internal {kind} relationship in {name}"
+        ));
+    }
+    Ok(())
+}
+
+fn check_id_list(
+    name: &str,
+    root: Node<'_, '_>,
+    relationships: &BTreeMap<String, Relationship>,
+    list: &str,
+    entry: &str,
+    kind: &str,
+) -> Result<(), String> {
+    let listed: BTreeSet<_> = root
+        .children()
+        .filter(|node| node.has_tag_name((P, list)))
+        .flat_map(|node| node.children())
+        .filter(|node| node.has_tag_name((P, entry)))
+        .filter_map(|node| node.attribute((R, "id")))
+        .collect();
+    let expected: BTreeSet<_> = relationships
+        .iter()
+        .filter(|(_, relationship)| relationship.kind == format!("{R}/{kind}"))
+        .map(|(id, _)| id.as_str())
+        .collect();
+    if listed != expected {
+        return Err(format!(
+            "{list} does not match {kind} relationships in {name}"
+        ));
     }
     Ok(())
 }
@@ -298,7 +426,9 @@ fn parse_xml<'a>(parts: &'a BTreeMap<String, Vec<u8>>, name: &str) -> Result<Doc
 }
 
 fn attribute<'a>(node: Node<'a, '_>, name: &str) -> Result<&'a str, String> {
-    node.attribute(name)
+    node.attributes()
+        .find(|attribute| attribute.namespace().is_none() && attribute.name() == name)
+        .map(|attribute| attribute.value())
         .ok_or_else(|| format!("missing {name} on {}", node.tag_name().name()))
 }
 

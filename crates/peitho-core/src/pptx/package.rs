@@ -3,8 +3,10 @@
 //! XML bodies supply the children of a part's root element. The package owns
 //! the root, namespaces, relationship graph, and presentation/master ID lists.
 //! Schema validation of the supplied children belongs to the part emitters.
-//! Relationship IDs become strings inside caller-written bodies, so resolution
-//! against each part's own relationships is enforced by the checker, not types.
+//! Relationship IDs appear inside caller-written XML strings, so their use is
+//! not type-checked, and `finish()` does not verify bodies. Package-wide unique
+//! relationship IDs make any cross-part misuse an unresolved ID, which the
+//! test-only structural checker detects for packages run through it.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -53,13 +55,23 @@ handles!(
 );
 
 /// The supported image content types and their canonical extensions.
+///
+/// Formats requiring conversion or a fallback belong to the picture emitter:
+///
+/// ```compile_fail
+/// use peitho_core::pptx::package::MediaKind;
+/// let _ = MediaKind::Svg;
+/// ```
+///
+/// ```compile_fail
+/// use peitho_core::pptx::package::MediaKind;
+/// let _ = MediaKind::Webp;
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MediaKind {
     Png,
     Jpeg,
     Gif,
-    Svg,
-    Webp,
 }
 
 impl MediaKind {
@@ -68,8 +80,6 @@ impl MediaKind {
             Self::Png => "png",
             Self::Jpeg => "jpeg",
             Self::Gif => "gif",
-            Self::Svg => "svg",
-            Self::Webp => "webp",
         }
     }
 
@@ -78,8 +88,6 @@ impl MediaKind {
             Self::Png => "image/png",
             Self::Jpeg => "image/jpeg",
             Self::Gif => "image/gif",
-            Self::Svg => "image/svg+xml",
-            Self::Webp => "image/webp",
         }
     }
 }
@@ -668,6 +676,7 @@ struct Part {
 struct Registry {
     parts: Vec<Part>,
     root_relationships: Vec<Relationship>,
+    next_relationship_id: u32,
     next_master_layout_id: u32,
 }
 
@@ -676,6 +685,7 @@ impl Default for Registry {
         Self {
             parts: Vec::new(),
             root_relationships: Vec::new(),
+            next_relationship_id: 1,
             next_master_layout_id: 2147483648,
         }
     }
@@ -734,7 +744,11 @@ impl Registry {
         {
             return existing.id;
         }
-        let id = RelationshipId(checked_id(relationships.len(), 1));
+        let id = RelationshipId(self.next_relationship_id);
+        self.next_relationship_id = self
+            .next_relationship_id
+            .checked_add(1)
+            .expect("OPC relationship identifier range exhausted");
         relationships.push(Relationship { kind, target, id });
         id
     }

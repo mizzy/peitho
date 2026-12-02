@@ -68,15 +68,12 @@ fn make_all_kinds_package() -> Vec<u8> {
                     (MediaKind::Png, b"png".as_slice()),
                     (MediaKind::Jpeg, b"jpeg".as_slice()),
                     (MediaKind::Gif, b"gif".as_slice()),
-                    (MediaKind::Svg, b"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><svg xmlns=\"http://www.w3.org/2000/svg\"/>".as_slice()),
-                    (MediaKind::Webp, b"webp".as_slice()),
                 ] {
                     let (_, id) = body.add_media(bytes, kind);
                     xml.push_str(&format!("<a:blip r:embed=\"{id}\"/>"));
                 }
-                let hyperlink = body.add_external_hyperlink(
-                    &url::Url::parse("https://example.com/").unwrap(),
-                );
+                let hyperlink =
+                    body.add_external_hyperlink(&url::Url::parse("https://example.com/").unwrap());
                 xml.push_str(&format!("<a:hlinkClick r:id=\"{hyperlink}\"/></p:cSld>"));
                 xml
             });
@@ -134,6 +131,18 @@ fn assert_rejected(bytes: &[u8], expected: &str) {
         error.contains(expected),
         "expected {expected:?}, got {error:?}"
     );
+}
+
+fn remove_element(body: &str, tag: &str) -> String {
+    let document = Document::parse(body).unwrap();
+    let range = document
+        .descendants()
+        .find(|node| node.has_tag_name(tag))
+        .unwrap()
+        .range();
+    let mut result = body.to_owned();
+    result.replace_range(range, "");
+    result
 }
 
 #[test]
@@ -493,6 +502,427 @@ fn pptx_package_checker_rejects_relationship_ids_captured_from_another_part() {
 }
 
 #[test]
+fn pptx_package_relationship_ids_are_unique_across_the_whole_package() {
+    let mut owners = BTreeMap::new();
+    for (name, body) in entries(&make_package())
+        .iter()
+        .filter(|(name, _)| name.ends_with(".rels"))
+    {
+        let document = Document::parse(std::str::from_utf8(body).unwrap()).unwrap();
+        for node in document
+            .root_element()
+            .children()
+            .filter(roxmltree::Node::is_element)
+        {
+            let id = node.attribute("Id").unwrap();
+            assert!(
+                owners.insert(id.to_owned(), name.clone()).is_none(),
+                "relationship {id} repeats in {name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn pptx_package_checker_rejects_foreign_image_ids_despite_local_relationships() {
+    // With per-part counters both slides would allocate rId2 for their image
+    // or hyperlink, silently resolving slide 1's image ID against slide 2.
+    for local_image in [false, true] {
+        let mut captured_id = None;
+        let bytes = Package::build(
+            "",
+            THEME,
+            THEME,
+            |_| NOTES_MASTER,
+            |mut package| {
+                let master = package.add_master(|_| SplitXml::default());
+                let layout = package.add_layout(master, |_| "<p:cSld/>");
+                package.add_slide(layout, |body| {
+                    let (_, id) = body.add_media(b"first slide image", MediaKind::Png);
+                    captured_id = Some(id);
+                    format!("<p:cSld><a:blip r:embed=\"{id}\"/></p:cSld>")
+                });
+                package.add_slide(layout, |body| {
+                    let local_id = if local_image {
+                        body.add_media(b"second slide image", MediaKind::Png).1
+                    } else {
+                        body.add_external_hyperlink(
+                            &url::Url::parse("https://example.com/").unwrap(),
+                        )
+                    };
+                    let local_xml = if local_image {
+                        format!("<a:blip r:embed=\"{local_id}\"/>")
+                    } else {
+                        format!("<a:hlinkClick r:id=\"{local_id}\"/>")
+                    };
+                    format!(
+                        "<p:cSld>{local_xml}<a:blip r:embed=\"{}\"/></p:cSld>",
+                        captured_id.unwrap()
+                    )
+                });
+                package.finish().unwrap()
+            },
+        );
+        assert_rejected(
+            &bytes,
+            &format!(
+                "unresolved relationship in ppt/slides/slide2.xml: {}",
+                captured_id.unwrap()
+            ),
+        );
+    }
+}
+
+#[test]
+fn pptx_package_checker_binds_drawing_attributes_to_relationship_types() {
+    for (tag, attribute, expected) in [
+        ("blip", "embed", "image"),
+        ("blip", "link", "image"),
+        ("hlinkClick", "id", "hyperlink"),
+        ("hlinkHover", "id", "hyperlink"),
+    ] {
+        let bytes = Package::build(
+            "",
+            THEME,
+            THEME,
+            |_| NOTES_MASTER,
+            |mut package| {
+                let master = package.add_master(|_| SplitXml::default());
+                let layout = package.add_layout(master, |_| "<p:cSld/>");
+                package.add_slide(layout, |body| {
+                    let id = if tag == "blip" {
+                        body.add_external_hyperlink(
+                            &url::Url::parse("https://example.com/").unwrap(),
+                        )
+                    } else {
+                        body.add_media(b"image", MediaKind::Png).1
+                    };
+                    // Namespace aliases must receive the same checks as r:.
+                    format!(
+                        "<p:cSld xmlns:rel=\"{R}\"><a:{tag} rel:{attribute}=\"{id}\"/></p:cSld>"
+                    )
+                });
+                package.finish().unwrap()
+            },
+        );
+        assert_rejected(&bytes, &format!("{tag} requires {expected} relationship"));
+    }
+}
+
+#[test]
+fn pptx_package_checker_requires_internal_blip_images() {
+    let bytes = change_xml(
+        &make_package(),
+        "ppt/slides/_rels/slide1.xml.rels",
+        |body| {
+            body.replace(
+                "Target=\"../media/image1.png\"",
+                "Target=\"https://example.com/image.png\" TargetMode=\"External\"",
+            )
+        },
+    );
+    assert_rejected(&bytes, "blip requires image relationship");
+}
+
+#[test]
+fn pptx_package_checker_requires_each_part_kind_relationship() {
+    for (part, kind) in [
+        ("ppt/slides/_rels/slide3.xml.rels", "slideLayout"),
+        (
+            "ppt/slideLayouts/_rels/slideLayout1.xml.rels",
+            "slideMaster",
+        ),
+        ("ppt/slideMasters/_rels/slideMaster1.xml.rels", "theme"),
+        ("ppt/_rels/presentation.xml.rels", "theme"),
+        ("ppt/notesSlides/_rels/notesSlide1.xml.rels", "slide"),
+        ("ppt/notesSlides/_rels/notesSlide1.xml.rels", "notesMaster"),
+        ("ppt/notesMasters/_rels/notesMaster1.xml.rels", "theme"),
+    ] {
+        // Each required relationship must occur once, and must be internal.
+        for mutation in ["remove", "duplicate", "external"] {
+            let bytes = change_xml(&make_package(), part, |body| {
+                let document = Document::parse(body).unwrap();
+                let node = document
+                    .descendants()
+                    .find(|node| node.attribute("Type") == Some(&format!("{R}/{kind}")))
+                    .unwrap();
+                let range = node.range();
+                let replacement = match mutation {
+                    "remove" => String::new(),
+                    "duplicate" => format!(
+                        "{}{}",
+                        &body[range.clone()],
+                        body[range.clone()].replace(
+                            &format!("Id=\"{}\"", node.attribute("Id").unwrap()),
+                            "Id=\"rIdDuplicate\"",
+                        )
+                    ),
+                    "external" => body[range.clone()].replace("/>", " TargetMode=\"External\"/>"),
+                    _ => unreachable!(),
+                };
+                let mut result = body.to_owned();
+                result.replace_range(range, &replacement);
+                result
+            });
+            assert_rejected(
+                &bytes,
+                &format!("expected exactly one internal {kind} relationship"),
+            );
+        }
+    }
+}
+
+#[test]
+fn pptx_package_checker_requires_lists_to_match_relationships() {
+    for (part, tag, list, kind) in [
+        (
+            "ppt/slideMasters/slideMaster1.xml",
+            "sldLayoutId",
+            "sldLayoutIdLst",
+            "slideLayout",
+        ),
+        ("ppt/presentation.xml", "sldId", "sldIdLst", "slide"),
+        (
+            "ppt/presentation.xml",
+            "notesMasterId",
+            "notesMasterIdLst",
+            "notesMaster",
+        ),
+    ] {
+        let bytes = change_xml(&make_package(), part, |body| remove_element(body, tag));
+        assert_rejected(
+            &bytes,
+            &format!("{list} does not match {kind} relationships"),
+        );
+    }
+    let bytes = change_xml(&make_package(), "ppt/presentation.xml", |body| {
+        remove_element(body, "sldMasterId")
+    });
+    assert_rejected(&bytes, "officeDocument has no sldMasterId list entry");
+
+    // A remaining master must not hide an unlisted second relationship.
+    let bytes = Package::build(
+        "",
+        THEME,
+        THEME,
+        |_| NOTES_MASTER,
+        |mut package| {
+            package.add_master(|_| SplitXml::default());
+            package.add_master(|_| SplitXml::default());
+            package.finish().unwrap()
+        },
+    );
+    let bytes = change_xml(&bytes, "ppt/presentation.xml", |body| {
+        remove_element(body, "sldMasterId")
+    });
+    assert_rejected(
+        &bytes,
+        "sldMasterIdLst does not match slideMaster relationships",
+    );
+}
+
+#[test]
+fn pptx_package_checker_requires_the_correct_list_entry_elements() {
+    for (part, tag, list, kind) in [
+        (
+            "ppt/slideMasters/slideMaster1.xml",
+            "sldLayoutId",
+            "sldLayoutIdLst",
+            "slideLayout",
+        ),
+        ("ppt/presentation.xml", "sldId", "sldIdLst", "slide"),
+        (
+            "ppt/presentation.xml",
+            "notesMasterId",
+            "notesMasterIdLst",
+            "notesMaster",
+        ),
+    ] {
+        let bytes = change_xml(&make_package(), part, |body| {
+            body.replace(&format!("<p:{tag} "), "<p:cSld ")
+        });
+        assert_rejected(
+            &bytes,
+            &format!("{list} does not match {kind} relationships"),
+        );
+    }
+}
+
+#[test]
+fn pptx_package_checker_accepts_blip_links_and_hover_hyperlinks() {
+    let bytes = change_xml(&make_package(), "ppt/slides/slide1.xml", |body| {
+        body.replace("r:embed=", "r:link=")
+            .replace("a:hlinkClick", "a:hlinkHover")
+    });
+    assert_package_structure(&bytes).unwrap();
+}
+
+#[test]
+fn pptx_package_checker_rejects_repeated_relationships_in_id_lists() {
+    for (part, tag, old_id, new_id) in [
+        ("ppt/presentation.xml", "sldId", "256", "259"),
+        (
+            "ppt/presentation.xml",
+            "sldMasterId",
+            "2147483648",
+            "2147483651",
+        ),
+        (
+            "ppt/slideMasters/slideMaster1.xml",
+            "sldLayoutId",
+            "2147483649",
+            "2147483651",
+        ),
+        ("ppt/presentation.xml", "notesMasterId", "", ""),
+    ] {
+        let bytes = change_xml(&make_package(), part, |body| {
+            let document = Document::parse(body).unwrap();
+            let range = document
+                .descendants()
+                .find(|node| node.has_tag_name(tag))
+                .unwrap()
+                .range();
+            let duplicate = body[range.clone()]
+                .replace(&format!("id=\"{old_id}\""), &format!("id=\"{new_id}\""));
+            let mut result = body.to_owned();
+            result.insert_str(range.end, &duplicate);
+            result
+        });
+        assert_rejected(&bytes, &format!("duplicate {tag} relationship id"));
+    }
+}
+
+#[test]
+fn pptx_package_checker_rejects_id_entries_outside_their_list() {
+    for (part, tag, list) in [
+        ("ppt/presentation.xml", "sldId", "sldIdLst"),
+        ("ppt/presentation.xml", "sldMasterId", "sldMasterIdLst"),
+        ("ppt/presentation.xml", "notesMasterId", "notesMasterIdLst"),
+        (
+            "ppt/slideMasters/slideMaster1.xml",
+            "sldLayoutId",
+            "sldLayoutIdLst",
+        ),
+    ] {
+        let bytes = change_xml(&make_package(), part, |body| {
+            let document = Document::parse(body).unwrap();
+            let range = document
+                .descendants()
+                .find(|node| node.has_tag_name(tag))
+                .unwrap()
+                .range();
+            let entry = &body[range.clone()];
+            let mut result = body.to_owned();
+            result.replace_range(range, &format!("<p:cSld>{entry}</p:cSld>"));
+            result
+        });
+        assert_rejected(&bytes, &format!("{tag} outside {list}"));
+    }
+}
+
+#[test]
+fn pptx_package_checker_requires_numeric_ids_on_list_entries() {
+    for (part, tag) in [
+        ("ppt/presentation.xml", "sldId"),
+        ("ppt/presentation.xml", "sldMasterId"),
+        ("ppt/slideMasters/slideMaster1.xml", "sldLayoutId"),
+    ] {
+        let bytes = change_xml(&make_package(), part, |body| {
+            let document = Document::parse(body).unwrap();
+            let id = document
+                .descendants()
+                .find(|node| node.has_tag_name(tag))
+                .unwrap()
+                .attribute("id")
+                .unwrap();
+            body.replace(&format!(" id=\"{id}\""), "")
+        });
+        assert_rejected(&bytes, &format!("missing id on {tag}"));
+    }
+}
+
+#[test]
+fn pptx_package_checker_enforces_numeric_id_ranges() {
+    for (part, old, invalid_ids, label) in [
+        (
+            "ppt/presentation.xml",
+            "256",
+            ["0", "255", "2147483648", "4294967295"],
+            "slide",
+        ),
+        (
+            "ppt/presentation.xml",
+            "2147483648",
+            ["0", "256", "2147483647", "4294967296"],
+            "master/layout",
+        ),
+        (
+            "ppt/slideMasters/slideMaster1.xml",
+            "2147483649",
+            ["0", "256", "2147483647", "4294967296"],
+            "master/layout",
+        ),
+    ] {
+        for new in invalid_ids {
+            let bytes = change_xml(&make_package(), part, |body| {
+                body.replace(&format!(" id=\"{old}\""), &format!(" id=\"{new}\""))
+            });
+            assert_rejected(&bytes, &format!("invalid {label} id"));
+        }
+    }
+}
+
+#[test]
+fn pptx_package_checker_accepts_numeric_id_range_boundaries() {
+    for (part, old, new) in [
+        ("ppt/presentation.xml", "256", "2147483647"),
+        ("ppt/presentation.xml", "2147483648", "4294967295"),
+        (
+            "ppt/slideMasters/slideMaster1.xml",
+            "2147483649",
+            "4294967295",
+        ),
+    ] {
+        let bytes = change_xml(&make_package(), part, |body| {
+            body.replace(&format!(" id=\"{old}\""), &format!(" id=\"{new}\""))
+        });
+        assert_package_structure(&bytes).unwrap();
+    }
+}
+
+#[test]
+fn pptx_package_checker_treats_svg_media_with_a_doctype_as_opaque() {
+    // A ZIP mutation exercises the generic checker without exposing SVG as a
+    // supported blip format in the package API.
+    let mut parts = entries(&make_package());
+    for (name, body) in &mut parts {
+        match name.as_str() {
+            "[Content_Types].xml" => {
+                *body = String::from_utf8(body.clone())
+                    .unwrap()
+                    .replace(
+                        "Extension=\"png\" ContentType=\"image/png\"",
+                        "Extension=\"svg\" ContentType=\"image/svg+xml\"",
+                    )
+                    .into_bytes();
+            }
+            "ppt/media/image1.png" => {
+                *name = "ppt/media/image1.svg".into();
+                *body = b"<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd\"><svg xmlns=\"http://www.w3.org/2000/svg\"/>".to_vec();
+            }
+            _ if name.ends_with(".rels") => {
+                *body = String::from_utf8(body.clone())
+                    .unwrap()
+                    .replace("image1.png", "image1.svg")
+                    .into_bytes();
+            }
+            _ => {}
+        }
+    }
+    assert_package_structure(&zip_entries(parts)).unwrap();
+}
+
+#[test]
 fn pptx_package_checker_rejects_id_lists_with_the_wrong_relationship_type() {
     let bytes = make_package();
     let parts = entries(&bytes);
@@ -599,7 +1029,7 @@ fn pptx_package_checker_rejects_duplicate_numeric_ids() {
 fn pptx_package_checker_rejects_malformed_xml_parts() {
     let bytes = make_all_kinds_package();
     for (name, _) in entries(&bytes).iter().filter(|(name, _)| {
-        name.ends_with(".xml") || name.ends_with(".rels") || name.ends_with(".svg")
+        !name.starts_with("ppt/media/") && (name.ends_with(".xml") || name.ends_with(".rels"))
     }) {
         let mutated = change_xml(&bytes, name, |body| format!("{body}<"));
         assert_rejected(&mutated, name);
@@ -632,7 +1062,7 @@ fn pptx_package_starts_every_xml_entry_with_the_standard_declaration() {
     for (name, content) in entries(&make_all_kinds_package())
         .iter()
         .filter(|(name, _)| {
-            name.ends_with(".xml") || name.ends_with(".rels") || name.ends_with(".svg")
+            !name.starts_with("ppt/media/") && (name.ends_with(".xml") || name.ends_with(".rels"))
         })
     {
         assert!(
@@ -756,7 +1186,14 @@ fn pptx_package_checker_rejects_duplicate_ids_escapes_and_unreachable_cycles() {
     let bytes = make_package();
     assert_rejected(
         &change_xml(&bytes, "_rels/.rels", |body| {
-            body.replace("Id=\"rId2\"", "Id=\"rId1\"")
+            let document = Document::parse(body).unwrap();
+            let ids: Vec<_> = document
+                .root_element()
+                .children()
+                .filter(roxmltree::Node::is_element)
+                .map(|node| node.attribute("Id").unwrap())
+                .collect();
+            body.replace(&format!("Id=\"{}\"", ids[1]), &format!("Id=\"{}\"", ids[0]))
         }),
         "duplicate relationship id",
     );
@@ -862,8 +1299,6 @@ fn pptx_package_pins_exact_content_types_and_relationship_targets() {
             ("png", "image/png"),
             ("jpeg", "image/jpeg"),
             ("gif", "image/gif"),
-            ("svg", "image/svg+xml"),
-            ("webp", "image/webp"),
         ])
     );
     let overrides: BTreeMap<_, _> = types
@@ -955,8 +1390,6 @@ fn pptx_package_pins_exact_content_types_and_relationship_targets() {
         ("ppt/slides/slide1.xml", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image", "../media/image1.png"),
         ("ppt/slides/slide1.xml", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image", "../media/image2.jpeg"),
         ("ppt/slides/slide1.xml", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image", "../media/image3.gif"),
-        ("ppt/slides/slide1.xml", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image", "../media/image4.svg"),
-        ("ppt/slides/slide1.xml", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image", "../media/image5.webp"),
         ("ppt/slides/slide1.xml", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink", "https://example.com/"),
         ("ppt/notesSlides/notesSlide1.xml", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide", "../slides/slide1.xml"),
         ("ppt/notesSlides/notesSlide1.xml", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesMaster", "../notesMasters/notesMaster1.xml"),
