@@ -98,7 +98,8 @@ deck.md ──build_artifacts(BuildTarget::Public)──▶ Deck<Rendered>
    │     Runtime.evaluate(pptx_measure.js) ──▶ PptxMeasurement JSON (ts-rs contract)
    │     Page.captureScreenshot(clip) per page ──▶ background PNGs, raster PNGs
    │
-   └─ peitho_core::pptx::build(&deck, &measurement, images) ──▶ Package ──▶ zip bytes
+   └─ peitho_core::pptx::build(&deck, &measurement, images)
+          └─▶ PptxOutput { bytes, diagnostics }
 ```
 
 - The audience is `BuildTarget::Public`: present-only slides and drafts never
@@ -109,6 +110,15 @@ deck.md ──build_artifacts(BuildTarget::Public)──▶ Deck<Rendered>
   `Page.captureScreenshot` at `deviceScaleFactor: 2`. Missing Chrome, a page
   error, or a missing readiness attribute fail the export loudly; there is no
   fallback.
+- `pptx::build(...) -> Result<PptxOutput>` returns package bytes and structured
+  emission diagnostics. Task 11's capture plan separately returns structured
+  planning diagnostics. Task 17 renders both through `LabelStyle` after the
+  build succeeds and before writing the file. Each emission diagnostic names
+  page/slot and is reported once per logical slide, keyed by logical slide
+  identity, slot, and diagnostic kind/source; step copies do not repeat it.
+  Task 16's totality test asserts deterministic bytes and diagnostics and
+  covers every emission kind: whole-list numbering fallback, depth clamping,
+  and forbidden-character removal in body, code, and notes.
 
 ### Fragment identity and the no-silent-drop seam
 
@@ -165,8 +175,9 @@ Contract decisions fixed here because `bindings/` freezes them (design review
   CSS vertical alignment is already in the measured `y`. A vertically centered
   slot therefore shows up as a per-slide `y` difference, never as a silent
   shift.
-- **Line spacing is exact, not proportional.** `linePitchPx` is the measured
-  distance between consecutive line boxes; it maps to `a:lnSpc/a:spcPts`.
+- **Line spacing uses an absolute distance.** `linePitchPx` is the measured
+  distance between consecutive line boxes; Task 12's checked conversion rounds
+  it half away from zero to hundredths of a point in `a:lnSpc/a:spcPts`.
   CSS `line-height` is a multiple of the font size while `a:spcPct` is a
   multiple of the font's own line height, so copying the ratio drifts per
   font.
@@ -186,7 +197,7 @@ step.
 
 | Peitho | pptx |
 |---|---|
-| canvas `aspect_ratio` px | `sldSz` = px × 9525 EMU (16:9 → 12192000×6858000) |
+| canvas `aspect_ratio` px | checked, rounded px × 9525 EMU in `sldSz` (16:9 → 12192000×6858000) |
 | layout used by the deck | one `slideLayout` under one `slideMaster` |
 | slot `title` | `ph type="title"` with implicit index 0 (omit `idx`) |
 | any other text-bearing slot (`inline`/`blocks`/`text`/`list`/`code`) | `ph type="body" idx=N` (N starts at 1 per layout, in slot declaration order, skipping the title) |
@@ -204,11 +215,32 @@ declaration order, including when body appears before title. The minimal
 fixture has one slide per layout so both orders exercise placeholder
 inheritance through their type/index references.
 
+Measured schema constraints from the adversarial review (2026-12-02,
+xmllint 2.9.13 against the unmodified vendored schemas through this gate):
+Task 12 introduces ONE typed px-to-unit conversion in `pptx/design.rs`, alongside
+Task 3's integer newtypes `FontSize`, `LineSpacing`, `TextSpacing`, and EMU
+geometry. Fallible measurement constructors reject non-finite input, scale it
+(px × 9525 for EMU, px × 75 for hundredths of a point), round half away from zero
+with Rust `f64::round`, and enforce each field's integer range. Tasks 12–14 use
+the converted integers for every numeric modal selection and every
+slide-versus-layout equality comparison, never px. Bare fractional size/spacing,
+offsets/extents, grid widths, cell margins, and alpha are rejected, as are
+negative extents and `srgbClr/@val` values other than six hex digits. Size is
+100..=400000, spacing points 0..=158400, letter spacing -400000..=400000, and
+alpha 0..=100000 in 1/1000-percent units; existing stricter domain bounds remain.
+Signed offsets are allowed. Emit only the checked integers and six-digit RGB
+values. Fractional fixtures use 24.5px font → `sz="1838"` and a non-tie 30.31px
+line pitch → 2273, plus fractional table geometry. Separately pin the tie rule:
+30.3px × 75 = 2272.5 → 2273. Font measurements 24.5px and 24.500001px both become
+1838, share a modal value, and produce no override. Task 12's named
+`font-1px-below-minimum` range-rejection fixture (1px → 75 < 100) reports layout,
+slot, and source line. Positive fixture packages use `assert_package_valid`.
+
 ### Placeholder content
 
 - Text fragments of a slot go into that slot's placeholder as `<a:p>`/`<a:r>`.
-  Run and paragraph properties (size `px×75`, color, bold/italic/underline,
-  resolved `latin`/`ea` fonts, alignment, exact line spacing, letter spacing)
+  Run and paragraph properties (checked rounded size, color, bold/italic/underline,
+  resolved `latin`/`ea` fonts, alignment, rounded absolute line spacing, letter spacing)
   are written on the slide **only where they differ from the layout
   placeholder's style** (next subsection). Paragraph spacing comes from
   measured gaps. Autofit is off (`<a:normAutofit/>` is not used; text overflow
@@ -228,7 +260,22 @@ inheritance through their type/index references.
   Nothing is merged into "the last placeholder". Markdown images reach pptx
   only through `image` slots (`ph type="pic"`).
 - Tables: `a:tbl` with measured column widths, row heights, cell text runs,
-  solid cell fill and solid borders.
+  solid cell fill and solid borders. Measured schema order requires `a:tcPr`
+  after `a:txBody`; every text body needs an `a:p`, so empty cells emit `<a:p/>`.
+  Table dimensions, padding, and opacity reuse the shared typed conversions.
+
+Measured XML 1.0 rules apply to body, code, notes, and attributes through ONE
+escaping function: extend the existing `pptx/layout.rs::xml_attribute` and reuse
+`pptx/design.rs::is_xml_character`; do not add a second text-escaping seam.
+Remove characters outside the XML 1.0 `Char` production, including C0 controls
+other than tab/LF/CR and U+FFFE/U+FFFF, before escaping. Return structured `note:`
+emission diagnostics naming page/slot (the notes-body identity for notes) in
+`PptxOutput`, once per logical slide across step copies. `&#x0B;` is a parser
+error, not an escape workaround. Fixtures include U+000B/U+000C/U+FFFE in all
+three text contexts. Do not emit
+`xml:space="preserve"` on `a:t`: the schema rejects it and `xsd:string` already
+preserves whitespace. Never pretty-print slide XML. Roots with `mc:Ignorable`
+are rejected, so no Markup Compatibility is emitted under this gate.
 
 ### Slot geometry
 
@@ -248,10 +295,10 @@ common title length".
 - **Equality is "renders the same", not "same four numbers"**: because shapes
   are top-anchored with no autofit, two frames with equal `x`, `y`, and `w`
   render identically whatever their heights. The layout placeholder takes the
-  modal `(x, y, w)` (ties: first deck occurrence) and the **maximum** height
-  among the slides that share that mode. A slide writes `<a:xfrm>` only when
-  its `(x, y, w)` differs (keyed CSS, a vertically centered slot, a layout
-  script).
+  modal converted EMU `(x, y, w)` (ties: first deck occurrence) and the
+  **maximum** converted height among the slides that share that mode. A slide
+  writes `<a:xfrm>` only when its converted integer `(x, y, w)` differs (keyed
+  CSS, a vertically centered slot, a layout script); no comparison uses px.
 - Consequence checked by the Task 21 manual list: "Reset Slide" keeps a title
   on one line, and a new slide created from the layout has full-width
   placeholders.
@@ -265,13 +312,18 @@ would be usable for positioning only — against the goal that the result is
 editable.
 
 - For each placeholder, the layout carries the modal paragraph and run style
-  for levels One through the highest used level (`a:lstStyle/a:lvlNpPr`
+  for levels One through the highest supported used level, at most Nine (`a:lstStyle/a:lvlNpPr`
   with `a:defRPr`:
-  size, color, bold, italic, resolved `latin`/`ea`, alignment, exact line
+  size, color, bold, italic, resolved `latin`/`ea`, alignment, rounded absolute line
   spacing, space-before, left margin, first-line indent, bullet). Mode is
   taken per property over the runs of
   that slot and level across the slides using the layout, weighted by
-  character count, ties broken by first deck occurrence.
+  character count, ties broken by first deck occurrence. Task 12 converts
+  numeric properties to checked integers before selecting modes or comparing
+  slide and layout styles. It classifies logical IR lists for fallback before
+  selecting modes and carries those decisions to Task 13; literal-number
+  paragraphs and paragraphs clamped to level nine are excluded from both
+  character-weighted style and bullet modes.
 - Slides write a property only when it differs from that layout style — the
   same inherit-or-override rule as geometry. Syntax-highlight colors, bold
   spans, links, and footnote markers are therefore explicit; ordinary body
@@ -285,6 +337,17 @@ editable.
   uses `LineSpacing`, bounded to 100..=158400 hundredths of a point (at least
   1 pt); paragraph `space_before` uses `TextSpacing` and permits zero.
   `BulletCharacter` rejects whitespace and control characters.
+- Measured list bounds are `a:buAutoNum/@startAt` 1..=32767 and `lvl` 0..=8.
+  If any item's number would leave 1..=32767, Task 13 emits the whole list as
+  literal number text with an explicit `a:buNone`.
+  Deeper-than-nine nesting is emitted at level nine (`lvl="8"`).
+  Each fallback returns a structured page/slot emission `note:` in
+  `PptxOutput`, once per logical slide with no repeats from step copies.
+  Fixtures cover start 0, start 32768, start 32767 with two items crossing the
+  upper bound, and depth ten, including exclusion from style/bullet modes.
+- Measured Transitional run order supports `a:highlight` after fill/effect
+  properties and before `a:latin`, `a:ea`, and `a:hlinkClick`. Use that order
+  for body, code, table, and notes runs; do not assume highlight needs an extension.
 
 ### Background and decoration
 
@@ -341,6 +404,8 @@ Measured 2026-12-02 in PowerPoint for Mac 16.115: an
 drawn as `1` — PowerPoint recomputes the field from the slide's actual
 position on open.
 
+- Measured schema rule: every `a:fld/@id` is a braced uppercase GUID. Keep
+  deterministic IDs and field children in `a:rPr`, `a:pPr`, `a:t` order.
 - `final` mode (one pptx slide per Peitho slide): position equals the logical
   number, so the number is a real `slidenum` field in the layout's `sldNum`
   placeholder. A total suffix (`current_of_total`) is literal text after the
@@ -371,6 +436,32 @@ color (the underline stays).
   text is kept as ordinary text with its measured style, no hyperlink is
   written, and each such link is listed in a `note:` — never dropped
   silently, never turned into a broken link.
+
+Measured with xmllint 2.9.13, `url::Url` can serialize targets that
+`opc-relationships.xsd` rejects as `xs:anyURI`. Task 15 adds ONE typed
+relationship-target conversion after URL parsing: percent-encode raw `[`/`]`,
+a `%` not followed by two hex digits, and every `#` after the first fragment
+separator ONLY within path, query, and fragment, preserving valid escapes.
+Never change the scheme or authority (userinfo, host, and port). Measured
+authority control: `https://[::1]:8080/a` validates, while
+`https://%5B::1%5D:8080/a` fails. The fixtures and Task 15 PowerPoint check cover
+these four exact pairs:
+
+| Parsed URL serialization | Relationship target |
+| --- | --- |
+| `https://example.com/a[1]?q=[x]` | `https://example.com/a%5B1%5D?q=%5Bx%5D` |
+| `https://example.com/%zz` | `https://example.com/%25zz` |
+| `https://example.com/#a#b` | `https://example.com/#a%23b` |
+| `https://[::1]:8080/a[1]` | `https://[::1]:8080/a%5B1%5D` |
+
+The hyperlink-colour extension is inside the measured lax `a:ext` wildcard:
+wrong namespaces, element names, and values still validate. Task 15 therefore
+byte-asserts its URI `{A12FA001-AC4F-418D-AE19-62706E023703}`, namespace
+`http://schemas.microsoft.com/office/drawing/2018/hyperlinkcolor`, and `val="tx"`,
+with mutation controls. XSD also permits `a:hlinkClick` without `r:id`; Task 15
+adds the structural requirement that every such element has a non-empty `r:id`
+resolving to a hyperlink relationship. Notes reuse the shared text-escaping seam
+and retain at least one `a:p`, including when empty.
 
 ### Reveal steps
 
@@ -483,6 +574,15 @@ within each part, including non-visual properties in DrawingML pictures.
 
 ## Verification
 
+Positive packages use the combined test-only `assert_package_valid(bytes)`, or
+`assert_package_valid_with(bytes, schema_root)` from CLI tests with an explicit
+absolute vendor root. Both the structural and XSD check run: PresentationML's
+schema accepts any of its global elements as a root, while the structural
+checker pins the root to each part's content type. Keep both halves callable
+for mutation tests. XML bytes and any declared encoding must be UTF-8
+(the encoding name is case-insensitive); a legacy declaration over UTF-8 bytes
+is rejected.
+
 1. **Unit**: XML fragment assertions per part; a structural checker that reads
    the zip back and asserts every part has a content type, every relationship
    target exists, every part except the root is a relationship target, every
@@ -493,10 +593,26 @@ within each part, including non-visual properties in DrawingML pictures.
 2. **Schema**: each generated XML part is validated with `xmllint --schema`
    against the ECMA-376 Transitional XSDs (PresentationML, DrawingML, shared
    types, relationships, content types), vendored under
-   `crates/peitho-core/tests/ooxml-xsd/`. `docProps/core.xml` is the one
-   exception: its schema imports the Dublin Core XSDs, which are not part of
-   ECMA-376, and the part is a constant, so it is pinned byte-for-byte by a
-   literal test instead of vendoring three more schemas. Whether Microsoft's
+   `crates/peitho-core/tests/ooxml-xsd/` as test data. peitho-core is not
+   published; the schemas and Ecma's license remain separate from Peitho's MIT
+   license.
+   PresentationML and DrawingML main roots use `transitional/pml.xsd` directly:
+   its import closure needs no location-less import, so no validation driver
+   is used. Validation stays offline because of `--nonet` plus local relative
+   schemaLocations in hash-pinned files. `XML_CATALOG_FILES` points at an empty
+   local OASIS catalog, which only displaces the system catalog so a missing
+   local file can never be resolved from the machine. A part passes only if
+   xmllint exits 0 and stderr is exactly `<extracted path> validates\n`; any
+   warning or other stderr is a failure reported with the full stderr. Unknown
+   root namespaces, including WordprocessingML, fail. Parse, namespace, and
+   schema diagnostics are collected across parts. `docProps/core.xml` is the
+   one exception: its schema imports Dublin Core XSDs outside ECMA-376, so the
+   independent checker accepts it only when all its bytes match a checker-owned
+   literal. Any difference records a failure naming the ZIP path. A literal
+   regression test covers the minimal and zero-slide fixtures and a one-character
+   mutation; no Dublin Core schemas are vendored. Per-file checksums cover only
+   the upstream schema trees, ignoring local documentation and OS/editor metadata.
+   Whether Microsoft's
    Open XML SDK validator adds signal is measured, not assumed: Task 19 runs
    it once against the reproduced #151 package (shared theme); it joins CI
    only if it flags that package, because the XSDs do not. Runs in CI for a fixture matrix
@@ -585,8 +701,12 @@ peitho export pptx <deck.md> [-o out.pptx]   # default: <deck>.pptx next to deck
 
 `OutputFile` rules from `export pdf`/`export html` apply (an output that
 contains an input is refused). Exit codes and error presentation match
-`export pdf`. Every `note:` and `warning:` this command prints goes through
-`peitho::labels::LabelStyle`, never a literal prefix.
+`export pdf`. Task 17 retains Task 11's structured planning diagnostics until
+`pptx::build(...) -> Result<PptxOutput>` succeeds. It then renders those and
+`output.diagnostics` through `peitho::labels::LabelStyle` before writing
+`output.bytes`; every `note:` and `warning:` uses that formatter, never a literal
+prefix. Emission diagnostics name page/slot and appear once per logical slide;
+step copies repeat speaker-note content but do not repeat emission diagnostics.
 
 ## Non-goals (v1)
 
@@ -632,9 +752,10 @@ What theme export still needs, recorded so it is not rediscovered:
 
 ```
 crates/peitho-core/src/pptx/
-  mod.rs        build(&Deck<Rendered>, &PptxMeasurement, …) -> Result<Vec<u8>>
+  mod.rs        build(&Deck<Rendered>, &PptxMeasurement, …) -> Result<PptxOutput>
+                PptxOutput { bytes: Vec<u8>, diagnostics: Vec<PptxDiagnostic> }
   package.rs    typed Package, content types + rels derivation, zip writer
-  design.rs     build(&DesignInput, |package, DesignParts| …): the slide-independent half
+  design.rs     slide-independent build(&DesignInput, |package, DesignParts| …); checked conversions
   master.rs     slideMaster, theme, notes master, presentation.xml
   layout.rs     slideLayout + placeholder geometry/background selection
   slide.rs      slide shapes, runs, tables, pictures, notes slides

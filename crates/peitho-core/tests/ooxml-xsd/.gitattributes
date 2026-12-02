@@ -1,0 +1,3 @@
+# Preserve all vendor-directory bytes, including CRLF, on every Git checkout.
+* -text
+*.xsd linguist-vendored

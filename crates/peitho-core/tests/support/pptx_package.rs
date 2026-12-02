@@ -2,6 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{Cursor, Read};
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use roxmltree::{Document, Node};
 use zip::ZipArchive;
@@ -11,6 +13,16 @@ const RELATIONSHIPS: &str = "http://schemas.openxmlformats.org/package/2006/rela
 const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const P: &str = "http://schemas.openxmlformats.org/presentationml/2006/main";
 const A: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
+const CORE_PROPERTIES: &str = concat!(
+    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>",
+    "<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" ",
+    "xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:dcterms=\"http://purl.org/dc/terms/\" ",
+    "xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">",
+    "<dc:creator>Peitho</dc:creator><cp:lastModifiedBy>Peitho</cp:lastModifiedBy>",
+    "<dcterms:created xsi:type=\"dcterms:W3CDTF\">1980-01-01T00:00:00Z</dcterms:created>",
+    "<dcterms:modified xsi:type=\"dcterms:W3CDTF\">1980-01-01T00:00:00Z</dcterms:modified>",
+    "</cp:coreProperties>"
+);
 
 // Literal OPC contracts, deliberately independent of the exporter's enums.
 const INTERNAL_TARGET_TYPES: &[(&str, &[&str])] = &[
@@ -216,7 +228,158 @@ struct Relationship {
     target: Option<String>,
 }
 
-pub fn assert_package_structure(bytes: &[u8]) -> Result<(), String> {
+/// Run structural and XSD checks using peitho-core's vendored schemas.
+/// Other crates use [`assert_package_valid_with`] with an explicit schema root.
+pub fn assert_package_valid(bytes: &[u8]) -> Result<(), String> {
+    let schemas = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/ooxml-xsd");
+    assert_package_valid_with(bytes, &schemas)
+}
+
+/// Run both independent checks, retaining diagnostics from each half.
+pub fn assert_package_valid_with(bytes: &[u8], schema_root: &Path) -> Result<(), String> {
+    let structure = assert_package_structure(bytes);
+    let schema = assert_package_xsd_with(bytes, schema_root);
+    match (structure, schema) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(structure), Err(schema)) => Err(format!("{structure}\n{schema}")),
+        (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+    }
+}
+
+/// Validate every XML part offline, independently of the structural checker.
+/// Only the byte-pinned core properties have no schema; binary media have no XML.
+///
+/// Resolves this crate's `tests/ooxml-xsd` through `CARGO_MANIFEST_DIR` and is for
+/// peitho-core tests only. Other crates must call [`assert_package_xsd_with`]
+/// with an explicit schema root.
+pub fn assert_package_xsd(bytes: &[u8]) -> Result<(), String> {
+    let schemas = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/ooxml-xsd");
+    assert_package_xsd_with(bytes, &schemas)
+}
+
+/// Validate with an explicit absolute schema root, including from other crates.
+pub fn assert_package_xsd_with(bytes: &[u8], schema_root: &Path) -> Result<(), String> {
+    let parts = package_parts(bytes)?;
+    let mut failures = Vec::new();
+    // Keep checking other parts when content types are malformed or missing.
+    // Known binary extensions identify media when its type cannot be read.
+    let types = match parse_xml(&parts, "[Content_Types].xml") {
+        Ok(types) => Some(types),
+        Err(error) => {
+            failures.push(error);
+            None
+        }
+    };
+    let mut content_types_failed = types.is_none();
+    let catalog = url::Url::from_file_path(schema_root.join("catalog.xml"))
+        .map_err(|()| format!("schema root must be absolute: {}", schema_root.display()))?;
+    let extracted = tempfile::tempdir().map_err(|error| error.to_string())?;
+    for (name, bytes) in &parts {
+        if name == "[Content_Types].xml" && types.is_none() {
+            continue;
+        }
+        if name == "docProps/core.xml" {
+            if bytes == CORE_PROPERTIES.as_bytes() {
+                continue;
+            }
+            failures.push(format!(
+                "{name}: core properties differ from the expected literal"
+            ));
+            continue;
+        }
+        let extension = name.rsplit_once('.').map(|(_, extension)| extension);
+        let absolute_name = format!("/{name}");
+        let content_type = types.as_ref().and_then(|types| {
+            types
+                .root_element()
+                .children()
+                .find(|node| {
+                    node.has_tag_name((CONTENT_TYPES, "Override"))
+                        && node.attribute("PartName") == Some(absolute_name.as_str())
+                })
+                .or_else(|| {
+                    types.root_element().children().find(|node| {
+                        node.has_tag_name((CONTENT_TYPES, "Default"))
+                            && node.attribute("Extension") == extension
+                    })
+                })
+                .and_then(|node| node.attribute("ContentType"))
+        });
+        if !matches!(extension, Some("xml" | "rels"))
+            && (matches!(content_type, Some("image/png" | "image/jpeg" | "image/gif"))
+                || (content_types_failed
+                    && content_type.is_none()
+                    && matches!(extension, Some("png" | "jpeg" | "gif"))))
+        {
+            continue;
+        }
+        let document = match parse_xml(&parts, name) {
+            Ok(document) => document,
+            Err(error) => {
+                failures.push(error);
+                continue;
+            }
+        };
+        let root = document.root_element();
+        let schema = match root.tag_name().namespace() {
+            Some(P | A) => "transitional/pml.xsd",
+            Some(CONTENT_TYPES) => "opc/opc-contentTypes.xsd",
+            Some(RELATIONSHIPS) => "opc/opc-relationships.xsd",
+            Some("http://schemas.openxmlformats.org/officeDocument/2006/extended-properties") => {
+                "transitional/shared-documentPropertiesExtended.xsd"
+            }
+            namespace => {
+                if name == "[Content_Types].xml" {
+                    content_types_failed = true;
+                }
+                failures.push(format!(
+                    "{name}: unrecognized root namespace {namespace:?} on {}",
+                    root.tag_name().name()
+                ));
+                continue;
+            }
+        };
+        let path = extracted.path().join(name);
+        if let Err(error) = path
+            .parent()
+            .ok_or_else(|| std::io::Error::other("XML part has no parent directory"))
+            .and_then(std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(&path, bytes))
+        {
+            failures.push(format!("{name}: cannot extract XML part: {error}"));
+            continue;
+        }
+        let output = Command::new("xmllint")
+            .args(["--nonet", "--noout", "--schema"])
+            .arg(schema_root.join(schema))
+            .arg(&path)
+            .env("XML_CATALOG_FILES", catalog.as_str())
+            .output()
+            .map_err(|error| format!(
+                "{name}: cannot run xmllint: {error}. Install libxml2-utils (Ubuntu: sudo apt-get install libxml2-utils). macOS provides /usr/bin/xmllint; Homebrew also offers brew install libxml2."
+            ))?;
+        let expected_stderr = format!("{} validates\n", path.display());
+        // Require both a successful exit and the exact success line: exit 0
+        // alone can still skip imports, and stderr alone cannot prove success.
+        if !output.status.success() || output.stderr != expected_stderr.as_bytes() {
+            if name == "[Content_Types].xml" {
+                content_types_failed = true;
+            }
+            failures.push(format!(
+                "{name}: xmllint --nonet --noout --schema {schema} failed ({}):\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("\n"))
+    }
+}
+
+fn package_parts(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
     let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(|error| error.to_string())?;
     // ZipArchive indexes by name and silently collapses duplicates. Count the
     // central-directory records before trusting that index (including ZIP64).
@@ -258,7 +421,11 @@ pub fn assert_package_structure(bytes: &[u8]) -> Result<(), String> {
             .map_err(|error| format!("{name}: {error}"))?;
         parts.insert(name, content);
     }
+    Ok(parts)
+}
 
+pub fn assert_package_structure(bytes: &[u8]) -> Result<(), String> {
+    let parts = package_parts(bytes)?;
     let types = parse_xml(&parts, "[Content_Types].xml")?;
     if !types.root_element().has_tag_name((CONTENT_TYPES, "Types")) {
         return Err("invalid content types root".into());
@@ -834,7 +1001,41 @@ fn parse_xml<'a>(parts: &'a BTreeMap<String, Vec<u8>>, name: &str) -> Result<Doc
         .get(name)
         .ok_or_else(|| format!("missing XML part: {name}"))?;
     let text = std::str::from_utf8(content).map_err(|error| format!("{name}: {error}"))?;
-    Document::parse(text).map_err(|error| format!("{name}: {error}"))
+    let document = Document::parse(text).map_err(|error| format!("{name}: {error}"))?;
+    // roxmltree consumes the declaration but ignores its encoding. Inspect its
+    // raw pseudo-attributes after parsing, preserving quotes and XML whitespace.
+    let without_bom = text.strip_prefix('\u{feff}').unwrap_or(text);
+    if let Some(mut declaration) = without_bom
+        .strip_prefix("<?xml")
+        .filter(|rest| rest.starts_with([' ', '\t', '\r', '\n']))
+    {
+        loop {
+            declaration = declaration.trim_start();
+            if declaration.starts_with("?>") {
+                break;
+            }
+            let invalid_declaration = || format!("{name}: invalid XML declaration");
+            let (attribute_name, value) = declaration
+                .split_once('=')
+                .ok_or_else(invalid_declaration)?;
+            let value = value.trim_start();
+            let quote = value
+                .chars()
+                .next()
+                .filter(|quote| matches!(quote, '\'' | '"'))
+                .ok_or_else(invalid_declaration)?;
+            let (value, rest) = value[quote.len_utf8()..]
+                .split_once(quote)
+                .ok_or_else(invalid_declaration)?;
+            if attribute_name.trim_end() == "encoding" && !value.eq_ignore_ascii_case("UTF-8") {
+                return Err(format!(
+                    "{name}: XML declaration encoding must be UTF-8, got {value:?}"
+                ));
+            }
+            declaration = rest;
+        }
+    }
+    Ok(document)
 }
 
 fn attribute<'a>(node: Node<'a, '_>, name: &str) -> Result<&'a str, String> {
