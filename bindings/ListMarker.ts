@@ -3,6 +3,7 @@
 export type ListMarker = { ordered: boolean, 
 /**
  * Original start on the first ordered item; no clamping to OOXML limits.
+ * Must be null for unordered and continuation paragraphs.
  */
 start: number | null, 
 /**

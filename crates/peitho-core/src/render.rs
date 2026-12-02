@@ -1015,7 +1015,7 @@ fn render_revealed_list_fragment(
         fragment.markdown(),
         |event, range, top_level_item| {
             let reveal_step = if top_level_item {
-                let step = span.start + top_level_item_index;
+                let step = span.list_item_step(top_level_item_index);
                 top_level_item_index += 1;
                 Some(step)
             } else {

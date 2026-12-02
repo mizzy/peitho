@@ -4,7 +4,11 @@ import type { MeasuredContent } from "./MeasuredContent";
 import type { MeasuredDecoration } from "./MeasuredDecoration";
 import type { Rect } from "./Rect";
 
-export type MeasuredFragment = { id: string, rect: Rect, box: BoxStyle, content: MeasuredContent, 
+export type MeasuredFragment = { id: string, 
+/**
+ * Finite geometry with strictly positive width and height.
+ */
+rect: Rect, box: BoxStyle, content: MeasuredContent, 
 /**
  * Each decoration belongs only to this fragment, never to its slot.
  */

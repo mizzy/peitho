@@ -3,8 +3,13 @@ import type { FontResolution } from "./FontResolution";
 import type { MeasuredPage } from "./MeasuredPage";
 import type { PptxCanvas } from "./PptxCanvas";
 
+/**
+ * Untrusted browser geometry. Every nullable field in this contract must be
+ * present, using explicit `null` when absent; no fields have implicit defaults.
+ */
 export type PptxMeasurement = { canvas: PptxCanvas, pages: Array<MeasuredPage>, 
 /**
- * Actual-font probes are filled by the capture planner, after measurement.
+ * Must be empty. Actual font resolution is supplied by the exporter through
+ * `ValidatedMeasurement::with_fonts`, never by the browser page.
  */
 fonts: Array<FontResolution>, };

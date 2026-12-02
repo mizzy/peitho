@@ -1,15 +1,20 @@
 //! The untrusted browser measurement contract and the IR totality boundary.
 
-use std::{collections::BTreeSet, fmt};
+use std::{collections::BTreeSet, fmt, ops::Deref};
 
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
-    domain::{FragmentKind, RenderedSlide, ResolvedImagePath, SourceFragment},
+    domain::{
+        FootnoteEntry, FragmentKind, PptxImageKind, RenderedSlide, ResolvedImagePath,
+        SourceFragment,
+    },
     phase::{Deck, PublicReveal, Rendered},
     render::{walk_body_markdown_list_items, BODY_MARKDOWN_OPTIONS},
 };
+
+use super::design::Typeface;
 
 // Nullable fields are still required on the wire. Missing data must not turn
 // into an implicit default, including for Option<T>.
@@ -19,6 +24,8 @@ fn required_option<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     Option::deserialize(deserializer)
 }
 
+/// Untrusted browser geometry. Every nullable field in this contract must be
+/// present, using explicit `null` when absent; no fields have implicit defaults.
 #[cfg_attr(any(test, feature = "ts-bindings"), derive(ts_rs::TS))]
 #[cfg_attr(
     any(test, feature = "ts-bindings"),
@@ -29,7 +36,8 @@ fn required_option<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
 pub struct PptxMeasurement {
     pub canvas: PptxCanvas,
     pub pages: Vec<MeasuredPage>,
-    /// Actual-font probes are filled by the capture planner, after measurement.
+    /// Must be empty. Actual font resolution is supplied by the exporter through
+    /// `ValidatedMeasurement::with_fonts`, never by the browser page.
     pub fonts: Vec<FontResolution>,
 }
 
@@ -40,6 +48,7 @@ pub struct PptxMeasurement {
 )]
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+/// Must equal the logical canvas selected by `aspect_ratio`, never PDF `resolution`.
 pub struct PptxCanvas {
     pub w: f64,
     pub h: f64,
@@ -53,10 +62,16 @@ pub struct PptxCanvas {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MeasuredPage {
+    /// Exactly the retained slide key; pages follow deck and step order.
     pub key: String,
-    /// Final mode uses the fully revealed position, without stepped emphasis.
+    /// Final mode carries the slide's `revealSteps` as its only step position,
+    /// fully revealed and without stepped emphasis. Steps mode reports 0..=N.
     pub step: usize,
+    /// Every declared slot must be present, including empty slots, in layout
+    /// declaration order.
     pub slots: Vec<MeasuredSlot>,
+    /// Explicit null when no pseudo-element measurement exists. A measurement is
+    /// only allowed when page numbering is enabled and this slide does not hide it.
     #[serde(deserialize_with = "required_option")]
     pub page_number: Option<MeasuredPageNumber>,
 }
@@ -70,7 +85,9 @@ pub struct MeasuredPage {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MeasuredSlot {
     pub name: String,
+    /// Finite geometry with nonnegative extents; empty slots may have zero size.
     pub frame: Rect,
+    /// Exactly the visible IR fragments in IR order, with stable `<slot>:<n>` ids.
     pub fragments: Vec<MeasuredFragment>,
 }
 
@@ -83,6 +100,7 @@ pub struct MeasuredSlot {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MeasuredFragment {
     pub id: String,
+    /// Finite geometry with strictly positive width and height.
     pub rect: Rect,
     pub r#box: BoxStyle,
     pub content: MeasuredContent,
@@ -90,7 +108,9 @@ pub struct MeasuredFragment {
     pub decorations: Vec<MeasuredDecoration>,
 }
 
-/// CSS-pixel geometry relative to the slide. Offsets may be negative.
+/// Finite CSS-pixel geometry relative to the slide. Offsets may be negative.
+/// Extents are nonnegative; fragment, cell, decoration and page-number rectangles
+/// require strictly positive width and height. Empty slot frames may be zero-sized.
 #[cfg_attr(any(test, feature = "ts-bindings"), derive(ts_rs::TS))]
 #[cfg_attr(
     any(test, feature = "ts-bindings"),
@@ -114,10 +134,12 @@ pub struct Rect {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BoxStyle {
+    /// Explicit null or a non-empty solid CSS color.
     #[serde(deserialize_with = "required_option")]
     pub fill: Option<String>,
     #[serde(deserialize_with = "required_option")]
     pub border: Option<MeasuredBorder>,
+    /// Finite and nonnegative, in CSS pixels.
     pub radius_px: f64,
     pub ownership: DecorationOwnership,
 }
@@ -144,7 +166,9 @@ pub enum DecorationOwnership {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MeasuredBorder {
+    /// A non-empty solid CSS color.
     pub color: String,
+    /// Finite and strictly positive, in CSS pixels; use null for no border.
     pub width_px: f64,
 }
 
@@ -155,17 +179,28 @@ pub struct MeasuredBorder {
 )]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+/// One IR fragment's visible content. Raster is required for Math, EmbedCard,
+/// GenericEmbedCard and capture-only images (SVG/WebP), with no embedded image
+/// data. Native PNG/JPEG/GIF images require Picture; text and tables stay editable.
 pub enum MeasuredContent {
     Text {
+        /// At least one paragraph, including for blank code. Preserve visible
+        /// content and explicit breaks; omit future list items and footnotes.
         paragraphs: Vec<MeasuredParagraph>,
     },
     Table {
+        /// Finite, strictly positive widths, one per retained IR column.
         columns: Vec<f64>,
+        /// Exactly the retained IR rows, including the header row.
         rows: Vec<MeasuredRow>,
     },
     Picture {
+        /// Exactly the retained resolved `assets/<hash>-<name>` string.
+        /// Only native PNG/JPEG/GIF images are pictures; capture formats use Raster.
         src: String,
     },
+    /// Math/cards and images whose resolved path requires capture, never editable
+    /// text, native tables, or native PNG/JPEG/GIF pictures. No embedded image data.
     // A unit variant would let serde accept unknown fields in this payload.
     Raster {},
 }
@@ -178,14 +213,36 @@ pub enum MeasuredContent {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MeasuredParagraph {
-    pub align: String,
-    /// Zero-based nesting depth, retained even beyond DrawingML's nine levels.
+    pub align: TextAlign,
+    /// Zero-based list nesting depth, retained even beyond DrawingML's nine levels.
+    /// Each visible footnote entry starts a level-0, non-continuation list paragraph;
+    /// further paragraphs in that entry are continuations.
     pub level: usize,
+    /// Explicit null outside a list; visible list items retain their nesting depth.
     #[serde(deserialize_with = "required_option")]
     pub list: Option<ListMarker>,
+    /// Finite and nonnegative, in CSS pixels.
     pub space_before_px: f64,
+    /// Finite and strictly positive for every paragraph. Consecutive-line-box
+    /// distance in CSS pixels; single-line paragraphs report the line box height.
     pub line_pitch_px: f64,
     pub runs: Vec<MeasuredRun>,
+}
+
+#[cfg_attr(any(test, feature = "ts-bindings"), derive(ts_rs::TS))]
+#[cfg_attr(
+    any(test, feature = "ts-bindings"),
+    ts(export, export_to = "../../bindings/")
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub enum TextAlign {
+    Left,
+    Center,
+    Right,
+    Justify,
+    Start,
+    End,
 }
 
 #[cfg_attr(any(test, feature = "ts-bindings"), derive(ts_rs::TS))]
@@ -197,22 +254,55 @@ pub struct MeasuredParagraph {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MeasuredRun {
     pub text: String,
-    /// The complete computed CSS family list, not a guessed resolved family.
+    /// The complete, non-empty computed CSS family list, not a resolved family.
     pub font_family: String,
+    /// Finite and strictly positive, in CSS pixels.
     pub size_px: f64,
+    /// A non-empty CSS color.
     pub color: String,
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
     pub strike: bool,
+    /// Finite, in CSS pixels; negative letter spacing is permitted.
     pub letter_spacing_px: f64,
     pub baseline_shift: BaselineShift,
     #[serde(deserialize_with = "required_option")]
+    /// Explicit null or a non-empty CSS color.
     pub highlight: Option<String>,
     #[serde(deserialize_with = "required_option")]
+    /// Explicit null or a non-empty href, including relative and fragment links.
     pub href: Option<String>,
     /// A count, so consecutive explicit breaks survive measurement.
     pub break_before: usize,
+}
+
+/// Style of one measured text run, without text, a link, or counted breaks.
+/// Nullable fields are required and use explicit null.
+#[cfg_attr(any(test, feature = "ts-bindings"), derive(ts_rs::TS))]
+#[cfg_attr(
+    any(test, feature = "ts-bindings"),
+    ts(export, export_to = "../../bindings/")
+)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MeasuredRunStyle {
+    /// The complete, non-empty computed CSS family list.
+    pub font_family: String,
+    /// Finite and strictly positive, in CSS pixels.
+    pub size_px: f64,
+    /// A non-empty CSS color.
+    pub color: String,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strike: bool,
+    /// Finite, in CSS pixels; negative letter spacing is permitted.
+    pub letter_spacing_px: f64,
+    pub baseline_shift: BaselineShift,
+    #[serde(deserialize_with = "required_option")]
+    /// Explicit null or a non-empty CSS color.
+    pub highlight: Option<String>,
 }
 
 #[cfg_attr(any(test, feature = "ts-bindings"), derive(ts_rs::TS))]
@@ -238,6 +328,7 @@ pub enum BaselineShift {
 pub struct ListMarker {
     pub ordered: bool,
     /// Original start on the first ordered item; no clamping to OOXML limits.
+    /// Must be null for unordered and continuation paragraphs.
     #[serde(deserialize_with = "required_option")]
     #[cfg_attr(any(test, feature = "ts-bindings"), ts(type = "number | null"))]
     pub start: Option<u64>,
@@ -253,7 +344,9 @@ pub struct ListMarker {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MeasuredRow {
+    /// Finite and strictly positive, in CSS pixels.
     pub height_px: f64,
+    /// Exactly one cell per measured column.
     pub cells: Vec<MeasuredCell>,
 }
 
@@ -267,10 +360,12 @@ pub struct MeasuredRow {
 pub struct MeasuredCell {
     pub rect: Rect,
     pub padding: MeasuredPadding,
+    /// Explicit null or a non-empty solid CSS color.
     #[serde(deserialize_with = "required_option")]
     pub fill: Option<String>,
     /// Four independent solid borders in left, top, right, bottom order.
     pub borders: [Option<MeasuredBorder>; 4],
+    /// Empty cells may report zero paragraphs.
     pub paragraphs: Vec<MeasuredParagraph>,
 }
 
@@ -281,6 +376,7 @@ pub struct MeasuredCell {
 )]
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+/// All four paddings must be finite and nonnegative CSS-pixel distances.
 pub struct MeasuredPadding {
     pub l: f64,
     pub t: f64,
@@ -296,7 +392,10 @@ pub struct MeasuredPadding {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MeasuredDecoration {
+    /// Finite geometry with strictly positive extents. At least one of fill or
+    /// border must be present for this decoration.
     pub rect: Rect,
+    /// Explicit null or a non-empty solid CSS color.
     #[serde(deserialize_with = "required_option")]
     pub fill: Option<String>,
     #[serde(deserialize_with = "required_option")]
@@ -312,8 +411,9 @@ pub struct MeasuredDecoration {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MeasuredPageNumber {
     pub rect: Rect,
+    /// Non-empty pseudo-element text. Content is reported once, outside style.
     pub text: String,
-    pub style: MeasuredRun,
+    pub style: MeasuredRunStyle,
 }
 
 #[cfg_attr(any(test, feature = "ts-bindings"), derive(ts_rs::TS))]
@@ -323,7 +423,10 @@ pub struct MeasuredPageNumber {
 )]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+/// Exporter-supplied resolution: exactly one per used computed family list, with
+/// no missing, extra or duplicate entries. Never supplied by the browser page.
 pub struct FontResolution {
+    /// Exactly the computed `fontFamily` string, including the complete CSS list.
     pub css_family: String,
     pub latin: ResolvedFont,
     #[serde(deserialize_with = "required_option")]
@@ -338,116 +441,437 @@ pub struct FontResolution {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ResolvedFont {
+    /// Non-empty XML-safe actual family name, never a leading `+` theme reference.
     pub family: String,
     pub custom: bool,
 }
 
-/// Measurement errors carry IR source context, including for page-level errors.
+/// Only fragment locations have an IR source line; unknown fragment ids have none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MeasurementLocation {
+    Deck,
+    Page {
+        key: String,
+        step: usize,
+    },
+    PageNumber {
+        key: String,
+        step: usize,
+    },
+    Slot {
+        key: String,
+        step: usize,
+        slot: String,
+    },
+    Fragment {
+        key: String,
+        step: usize,
+        slot: String,
+        fragment: String,
+        line: Option<usize>,
+    },
+}
+
+impl MeasurementLocation {
+    fn page(key: &str, step: usize) -> Self {
+        Self::Page {
+            key: key.into(),
+            step,
+        }
+    }
+
+    fn slot(key: &str, step: usize, slot: &str) -> Self {
+        Self::Slot {
+            key: key.into(),
+            step,
+            slot: slot.into(),
+        }
+    }
+
+    fn error(&self, message: impl Into<String>) -> InvalidMeasurement {
+        InvalidMeasurement {
+            location: self.clone(),
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for MeasurementLocation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Deck => f.write_str("deck"),
+            Self::Page { key, step } => write!(f, "slide '{key}' step {step}"),
+            Self::PageNumber { key, step } => write!(f, "slide '{key}' step {step}, page number"),
+            Self::Slot { key, step, slot } => write!(f, "slide '{key}' step {step}, slot '{slot}'"),
+            Self::Fragment {
+                key,
+                step,
+                slot,
+                fragment,
+                line,
+            } => {
+                write!(
+                    f,
+                    "slide '{key}' step {step}, slot '{slot}', fragment '{fragment}'"
+                )?;
+                if let Some(line) = line {
+                    write!(f, " at source line {line}")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InvalidMeasurement {
-    pub key: String,
-    pub step: usize,
-    pub slot: String,
-    pub fragment: String,
-    pub line: usize,
+    pub location: MeasurementLocation,
     pub message: String,
 }
 
 impl fmt::Display for InvalidMeasurement {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "slide '{}' step {}, slot '{}', fragment '{}' at line {}: {}",
-            self.key, self.step, self.slot, self.fragment, self.line, self.message
-        )
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.location, self.message)
     }
 }
 
 impl std::error::Error for InvalidMeasurement {}
 
-/// An immutable measurement paired with the exact rendered deck it passed.
-/// Only this module can construct it; neither input can be mutated while it lives.
+/// The immutable pairing built during validation. Constructors are module-private;
+/// builders traverse these pairs without looking up ids or deriving visibility.
+/// Pages follow public page order, slots follow layout declaration order (including
+/// empty slots), and fragments follow retained IR order.
 ///
 /// ```compile_fail
-/// use peitho_core::{Deck, Rendered, pptx::measure::{PptxMeasurement, ValidatedMeasurement}};
-/// fn unchecked<'a>(deck: &'a Deck<Rendered>, measurement: &'a PptxMeasurement) {
-///     let _ = ValidatedMeasurement { deck, measurement };
+/// use peitho_core::pptx::measure::{PptxMeasurement, ValidatedMeasurement};
+/// fn unchecked(measurement: &PptxMeasurement) -> ValidatedMeasurement<'_> {
+///     measurement.into()
 /// }
 /// ```
 #[derive(Debug)]
 pub struct ValidatedMeasurement<'a> {
-    deck: &'a Deck<Rendered>,
-    measurement: &'a PptxMeasurement,
+    canvas: PptxCanvas,
+    pages: Vec<ValidatedPage<'a>>,
+    families: Vec<UsedFamily<'a>>,
+}
+
+#[derive(Debug)]
+pub struct ValidatedPage<'a> {
+    slide: &'a RenderedSlide,
+    step: usize,
+    slots: Vec<ValidatedSlot<'a>>,
+    page_number: Option<PairedPageNumber<'a>>,
+}
+
+impl<'a> ValidatedPage<'a> {
+    pub fn slide(&self) -> &'a RenderedSlide {
+        self.slide
+    }
+    pub fn step(&self) -> usize {
+        self.step
+    }
+    pub fn slots(&self) -> impl ExactSizeIterator<Item = &ValidatedSlot<'a>> {
+        self.slots.iter()
+    }
+    pub fn page_number(&self) -> Option<&'a MeasuredPageNumber> {
+        self.page_number.as_ref().map(|number| number.measured)
+    }
+}
+
+#[derive(Debug)]
+pub struct ValidatedSlot<'a> {
+    measured: &'a MeasuredSlot,
+    fragments: Vec<ValidatedFragment<'a>>,
+}
+
+impl<'a> ValidatedSlot<'a> {
+    pub fn measured(&self) -> &'a MeasuredSlot {
+        self.measured
+    }
+    pub fn fragments(&self) -> impl ExactSizeIterator<Item = &ValidatedFragment<'a>> {
+        self.fragments.iter()
+    }
+}
+
+#[derive(Debug)]
+pub struct ValidatedFragment<'a> {
+    source: &'a SourceFragment<ResolvedImagePath>,
+    measured: &'a MeasuredFragment,
+    runs: Vec<PairedRun<'a>>,
+}
+
+impl<'a> ValidatedFragment<'a> {
+    pub fn source(&self) -> &'a SourceFragment<ResolvedImagePath> {
+        self.source
+    }
+    pub fn measured(&self) -> &'a MeasuredFragment {
+        self.measured
+    }
+}
+
+#[derive(Debug)]
+struct UsedFamily<'a> {
+    name: &'a str,
+    location: MeasurementLocation,
+}
+
+#[derive(Debug)]
+struct PairedRun<'a> {
+    measured: &'a MeasuredRun,
+    paragraph: &'a MeasuredParagraph,
+    cell: Option<&'a MeasuredCell>,
+    family: usize,
+}
+
+#[derive(Debug)]
+struct PairedPageNumber<'a> {
+    measured: &'a MeasuredPageNumber,
+    family: usize,
 }
 
 impl<'a> ValidatedMeasurement<'a> {
-    pub fn deck(&self) -> &'a Deck<Rendered> {
-        self.deck
+    pub fn canvas(&self) -> PptxCanvas {
+        self.canvas
+    }
+    pub fn pages(&self) -> impl ExactSizeIterator<Item = &ValidatedPage<'a>> {
+        self.pages.iter()
+    }
+    /// Distinct computed family lists in first-use order: page/slot/fragment runs,
+    /// including table cell runs, followed by that page's page-number style.
+    pub fn used_font_families(&self) -> impl ExactSizeIterator<Item = &'a str> + '_ {
+        self.families.iter().map(|family| family.name)
     }
 
-    pub fn measurement(&self) -> &'a PptxMeasurement {
-        self.measurement
+    /// Bind the exact set of used computed families to exporter-supplied fonts.
+    /// Supplied order is immaterial; every stored run keeps its validated index.
+    pub fn with_fonts(
+        self,
+        fonts: Vec<FontResolution>,
+    ) -> Result<FontResolvedMeasurement<'a>, InvalidMeasurement> {
+        let mut ordered = vec![None; self.families.len()];
+        for font in fonts {
+            let Some(index) = self
+                .families
+                .iter()
+                .position(|family| family.name == font.css_family)
+            else {
+                return Err(MeasurementLocation::Deck.error(format!(
+                    "extra font resolution for CSS family {:?}",
+                    font.css_family
+                )));
+            };
+            let location = &self.families[index].location;
+            if ordered[index].is_some() {
+                return Err(location.error(format!(
+                    "duplicate font resolution for {:?}",
+                    font.css_family
+                )));
+            }
+            for resolved in std::iter::once(&font.latin).chain(font.east_asian.iter()) {
+                Typeface::new(resolved.family.as_str())
+                    .map_err(|error| location.error(error.to_string()))?;
+            }
+            ordered[index] = Some(font);
+        }
+        let fonts = ordered
+            .into_iter()
+            .zip(&self.families)
+            .map(|(font, family)| {
+                font.ok_or_else(|| {
+                    family
+                        .location
+                        .error(format!("missing font resolution for {:?}", family.name))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(FontResolvedMeasurement {
+            validated: self,
+            fonts,
+        })
     }
 }
 
-/// Require ordered, one-to-one coverage of the retained public IR.
-///
-/// Final mode's only page is at `slide.reveal_steps()`, with all content visible;
-/// the measurement document must leave stepped emphasis inactive in that mode.
-/// Every declared slot is measured, including slots with no visible fragments.
-/// Font probes may still be empty here: capture planning resolves them later.
+/// The same retained pairing, with a total font binding on each run and page number.
+#[derive(Debug)]
+pub struct FontResolvedMeasurement<'a> {
+    validated: ValidatedMeasurement<'a>,
+    fonts: Vec<FontResolution>,
+}
+
+impl<'a> Deref for FontResolvedMeasurement<'a> {
+    type Target = ValidatedMeasurement<'a>;
+    fn deref(&self) -> &Self::Target {
+        &self.validated
+    }
+}
+
+impl FontResolvedMeasurement<'_> {
+    pub fn pages(&self) -> impl ExactSizeIterator<Item = FontResolvedPage<'_>> {
+        self.validated.pages.iter().map(|page| FontResolvedPage {
+            page,
+            fonts: &self.fonts,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FontResolvedPage<'a> {
+    page: &'a ValidatedPage<'a>,
+    fonts: &'a [FontResolution],
+}
+
+impl<'a> FontResolvedPage<'a> {
+    pub fn slide(&self) -> &'a RenderedSlide {
+        self.page.slide
+    }
+    pub fn step(&self) -> usize {
+        self.page.step
+    }
+    pub fn slots(&self) -> impl ExactSizeIterator<Item = FontResolvedSlot<'a>> + 'a {
+        let fonts = self.fonts;
+        self.page
+            .slots
+            .iter()
+            .map(move |slot| FontResolvedSlot { slot, fonts })
+    }
+    pub fn page_number(&self) -> Option<FontResolvedPageNumber<'a>> {
+        self.page
+            .page_number
+            .as_ref()
+            .map(|number| FontResolvedPageNumber {
+                measured: number.measured,
+                font: &self.fonts[number.family],
+            })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FontResolvedSlot<'a> {
+    slot: &'a ValidatedSlot<'a>,
+    fonts: &'a [FontResolution],
+}
+
+impl<'a> FontResolvedSlot<'a> {
+    pub fn measured(&self) -> &'a MeasuredSlot {
+        self.slot.measured
+    }
+    pub fn fragments(&self) -> impl ExactSizeIterator<Item = FontResolvedFragment<'a>> + 'a {
+        let fonts = self.fonts;
+        self.slot
+            .fragments
+            .iter()
+            .map(move |fragment| FontResolvedFragment { fragment, fonts })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FontResolvedFragment<'a> {
+    fragment: &'a ValidatedFragment<'a>,
+    fonts: &'a [FontResolution],
+}
+
+impl<'a> FontResolvedFragment<'a> {
+    pub fn source(&self) -> &'a SourceFragment<ResolvedImagePath> {
+        self.fragment.source
+    }
+    pub fn measured(&self) -> &'a MeasuredFragment {
+        self.fragment.measured
+    }
+    /// Text and cell runs in measurement order. Paragraph/cell references retain
+    /// their grouping; no raw-run lookup or independently zipped font list exists.
+    pub fn runs(&self) -> impl ExactSizeIterator<Item = FontResolvedRun<'a>> + 'a {
+        let fonts = self.fonts;
+        self.fragment.runs.iter().map(move |run| FontResolvedRun {
+            measured: run.measured,
+            paragraph: run.paragraph,
+            cell: run.cell,
+            font: &fonts[run.family],
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FontResolvedRun<'a> {
+    measured: &'a MeasuredRun,
+    paragraph: &'a MeasuredParagraph,
+    cell: Option<&'a MeasuredCell>,
+    font: &'a FontResolution,
+}
+
+impl<'a> FontResolvedRun<'a> {
+    pub fn measured(&self) -> &'a MeasuredRun {
+        self.measured
+    }
+    pub fn paragraph(&self) -> &'a MeasuredParagraph {
+        self.paragraph
+    }
+    pub fn cell(&self) -> Option<&'a MeasuredCell> {
+        self.cell
+    }
+    pub fn font(&self) -> &'a FontResolution {
+        self.font
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FontResolvedPageNumber<'a> {
+    measured: &'a MeasuredPageNumber,
+    font: &'a FontResolution,
+}
+
+impl<'a> FontResolvedPageNumber<'a> {
+    pub fn measured(&self) -> &'a MeasuredPageNumber {
+        self.measured
+    }
+    pub fn font(&self) -> &'a FontResolution {
+        self.font
+    }
+}
+
+/// Require ordered, one-to-one coverage of public retained IR. The resulting
+/// page/slot/fragment pairs are stored here, never re-derived by builder accessors.
 pub fn validate_measurement<'a>(
     deck: &'a Deck<Rendered>,
     measurement: &'a PptxMeasurement,
 ) -> Result<ValidatedMeasurement<'a>, InvalidMeasurement> {
-    let mode = deck.settings().public_reveal();
-    let first = deck.slides().first();
-    let first_step = match mode {
-        PublicReveal::Final => first.map_or(0, RenderedSlide::reveal_steps),
-        PublicReveal::Steps => 0,
-    };
-    let anchor = Context::page(first, first_step);
+    if !measurement.fonts.is_empty() {
+        return Err(MeasurementLocation::Deck
+            .error("font resolution is supplied by the exporter, not the browser page"));
+    }
     let ratio = deck.settings().aspect_ratio();
     if measurement.canvas.w != f64::from(ratio.width())
         || measurement.canvas.h != f64::from(ratio.height())
     {
-        return Err(anchor.error(format!(
+        return Err(MeasurementLocation::Deck.error(format!(
             "canvas must be the logical {} x {} CSS pixels, got {} x {}",
             ratio.width(),
             ratio.height(),
             measurement.canvas.w,
-            measurement.canvas.h,
+            measurement.canvas.h
         )));
     }
-
-    // Check identity before ordering. Sets detect duplicates; no measurement
-    // ever enters a last-wins map, even when the duplicate has another payload.
+    let mode = deck.settings().public_reveal();
     let mut seen = BTreeSet::new();
     for page in &measurement.pages {
+        let location = MeasurementLocation::page(&page.key, page.step);
         let Some(slide) = deck
             .slides()
             .iter()
             .find(|slide| slide.key().as_str() == page.key)
         else {
-            let mut context = Context::page(first, page.step);
-            context.key = &page.key;
-            return Err(context.error("unknown page key"));
+            return Err(location.error("unknown page key"));
         };
-        let context = Context::page(Some(slide), page.step);
         let allowed = match mode {
             PublicReveal::Final => page.step == slide.reveal_steps(),
             PublicReveal::Steps => page.step <= slide.reveal_steps(),
         };
         if !allowed {
-            return Err(context.error("unexpected step for public reveal mode"));
+            return Err(location.error("unexpected step for public reveal mode"));
         }
         if !seen.insert((page.key.as_str(), page.step)) {
-            return Err(context.error("duplicate page"));
+            return Err(location.error("duplicate page"));
         }
     }
-
-    // The parser's retained step count is the sole authority for page positions,
-    // including slides whose only steps change code emphasis.
     let expected_pages: Vec<_> = deck
         .slides()
         .iter()
@@ -461,148 +885,104 @@ pub fn validate_measurement<'a>(
         .collect();
     for (slide, step) in &expected_pages {
         if !seen.contains(&(slide.key().as_str(), *step)) {
-            return Err(Context::page(Some(slide), *step).error("missing page"));
+            return Err(
+                MeasurementLocation::page(slide.key().as_str(), *step).error("missing page")
+            );
         }
     }
-    for ((slide, step), page) in expected_pages.iter().zip(&measurement.pages) {
-        if page.key != slide.key().as_str() || page.step != *step {
-            return Err(Context::page(Some(slide), *step).error(format!(
-                "page order: expected ({}, {step}), got ({}, {})",
-                slide.key().as_str(),
-                page.key,
-                page.step,
-            )));
+    let mut pages = Vec::with_capacity(expected_pages.len());
+    let mut families = Vec::new();
+    for ((slide, step), page) in expected_pages.into_iter().zip(&measurement.pages) {
+        if page.key != slide.key().as_str() || page.step != step {
+            return Err(
+                MeasurementLocation::page(slide.key().as_str(), step).error(format!(
+                    "page order: expected ({}, {step}), got ({}, {})",
+                    slide.key().as_str(),
+                    page.key,
+                    page.step
+                )),
+            );
         }
-        validate_page(deck, slide, page, mode)?;
+        pages.push(validate_page(deck, slide, page, mode, &mut families)?);
     }
-    validate_fonts(deck, measurement)?;
-    Ok(ValidatedMeasurement { deck, measurement })
+    Ok(ValidatedMeasurement {
+        canvas: measurement.canvas,
+        pages,
+        families,
+    })
 }
 
-struct Context<'a> {
-    key: &'a str,
+fn fragment_id(slot: &str, index: usize) -> String {
+    format!("{slot}:{index}")
+}
+
+fn fragment_location(
+    slide: &RenderedSlide,
     step: usize,
-    slot: &'a str,
-    fragment: String,
-    line: usize,
+    slot: &str,
+    id: &str,
+) -> MeasurementLocation {
+    let line = slide.slots().get_by_str(slot).and_then(|source| {
+        source
+            .fragments()
+            .iter()
+            .enumerate()
+            .find(|(index, _)| fragment_id(slot, *index) == id)
+            .map(|(_, fragment)| fragment.line())
+    });
+    MeasurementLocation::Fragment {
+        key: slide.key().as_str().into(),
+        step,
+        slot: slot.into(),
+        fragment: id.into(),
+        line,
+    }
 }
 
-impl<'a> Context<'a> {
-    fn page(slide: Option<&'a RenderedSlide>, step: usize) -> Self {
-        if let Some(slide) = slide {
-            for (name, slot) in slide.slots().iter() {
-                if let Some(fragment) = slot.fragments().first() {
-                    return Self::fragment(slide, step, name.as_str(), 0, fragment);
-                }
-            }
-        }
-        // Blank slides have no fragment source location. Anchor errors to the
-        // document's first line and name the page rather than inventing an IR id.
-        Self {
-            key: slide.map_or("<deck>", |s| s.key().as_str()),
-            step,
-            slot: "<page>",
-            fragment: "<page>".into(),
-            line: 1,
-        }
-    }
-
-    fn fragment(
-        slide: &'a RenderedSlide,
-        step: usize,
-        slot: &'a str,
-        index: usize,
-        fragment: &SourceFragment<ResolvedImagePath>,
-    ) -> Self {
-        Self {
-            key: slide.key().as_str(),
-            step,
-            slot,
-            fragment: format!("{slot}:{index}"),
-            line: fragment.line(),
-        }
-    }
-
-    fn slot(slide: &'a RenderedSlide, step: usize, slot: &'a str) -> Self {
-        if let Some(fragment) = slide
-            .slots()
-            .get_by_str(slot)
-            .and_then(|s| s.fragments().first())
-        {
-            return Self::fragment(slide, step, slot, 0, fragment);
-        }
-        let mut context = Self::page(Some(slide), step);
-        context.slot = slot;
-        context.fragment = format!("{slot}:0");
-        context
-    }
-
-    fn measured(slide: &'a RenderedSlide, step: usize, slot: &'a str, id: &str) -> Self {
-        let mut context = Self::slot(slide, step, slot);
-        if let Some(source) = slide.slots().get_by_str(slot).and_then(|s| {
-            s.fragments()
-                .iter()
-                .enumerate()
-                .find(|(index, _)| format!("{slot}:{index}") == id)
-        }) {
-            context.line = source.1.line();
-        }
-        context.fragment = id.to_owned();
-        context
-    }
-
-    fn error(&self, message: impl Into<String>) -> InvalidMeasurement {
-        InvalidMeasurement {
-            key: self.key.to_owned(),
-            step: self.step,
-            slot: self.slot.to_owned(),
-            fragment: self.fragment.clone(),
-            line: self.line,
-            message: message.into(),
-        }
-    }
+fn entry_visible(entry: &FootnoteEntry, step: usize, mode: PublicReveal) -> bool {
+    mode == PublicReveal::Final || entry.reveal_step().is_none_or(|start| start <= step)
 }
 
 fn visible(fragment: &SourceFragment<ResolvedImagePath>, step: usize, mode: PublicReveal) -> bool {
     if let FragmentKind::Footnotes { entries } = fragment.kind() {
-        return entries.iter().any(|entry| {
-            mode == PublicReveal::Final || entry.reveal_step().is_none_or(|start| start <= step)
-        });
+        return entries.iter().any(|entry| entry_visible(entry, step, mode));
     }
     mode == PublicReveal::Final || fragment.reveal_span().is_none_or(|span| span.start <= step)
 }
 
-fn validate_page(
+fn validate_page<'a>(
     deck: &Deck<Rendered>,
-    slide: &RenderedSlide,
-    page: &MeasuredPage,
+    slide: &'a RenderedSlide,
+    page: &'a MeasuredPage,
     mode: PublicReveal,
-) -> Result<(), InvalidMeasurement> {
+    families: &mut Vec<UsedFamily<'a>>,
+) -> Result<ValidatedPage<'a>, InvalidMeasurement> {
+    let key = slide.key().as_str();
     let mut seen = BTreeSet::new();
     for slot in &page.slots {
-        let context = Context::slot(slide, page.step, &slot.name);
+        let location = MeasurementLocation::slot(key, page.step, &slot.name);
         if slide.slots().get_by_str(&slot.name).is_none() {
-            let mut context = context;
-            if let Some(fragment) = slot.fragments.first() {
-                context.fragment.clone_from(&fragment.id);
-            }
-            return Err(context.error("unknown slot"));
+            return Err(location.error("unknown slot"));
         }
         if !seen.insert(slot.name.as_str()) {
-            return Err(context.error("duplicate slot"));
+            return Err(location.error("duplicate slot"));
         }
     }
     for name in slide.slots().keys() {
         if !seen.contains(name.as_str()) {
-            return Err(Context::slot(slide, page.step, name.as_str()).error("missing slot"));
+            return Err(
+                MeasurementLocation::slot(key, page.step, name.as_str()).error("missing slot")
+            );
         }
     }
+    let mut slots = Vec::with_capacity(page.slots.len());
     for ((name, source_slot), measured_slot) in slide.slots().iter().zip(&page.slots) {
-        let context = Context::slot(slide, page.step, name.as_str());
-        if measured_slot.name != name.as_str() {
-            return Err(context.error("slot order differs from layout declaration order"));
+        let name = name.as_str();
+        let location = MeasurementLocation::slot(key, page.step, name);
+        if measured_slot.name != name {
+            return Err(location.error("slot order differs from layout declaration order"));
         }
-        validate_rect(measured_slot.frame, false, "slot frame", &context)?;
+        validate_rect(measured_slot.frame, false, "slot frame", &location)?;
         let expected: Vec<_> = source_slot
             .fragments()
             .iter()
@@ -611,55 +991,89 @@ fn validate_page(
             .collect();
         let mut seen = BTreeSet::new();
         for fragment in &measured_slot.fragments {
-            let context = Context::measured(slide, page.step, name.as_str(), &fragment.id);
+            let location = fragment_location(slide, page.step, name, &fragment.id);
             if !seen.insert(fragment.id.as_str()) {
-                return Err(context.error("duplicate fragment"));
+                return Err(location.error("duplicate fragment"));
             }
             if !expected
                 .iter()
-                .any(|(index, _)| fragment.id == format!("{}:{index}", name.as_str()))
+                .any(|(index, _)| fragment.id == fragment_id(name, *index))
             {
-                return Err(context.error("unknown fragment or fragment not visible at this step"));
+                return Err(location.error("unknown fragment or fragment not visible at this step"));
             }
         }
-        for (index, fragment) in &expected {
-            let context = Context::fragment(slide, page.step, name.as_str(), *index, fragment);
-            if !seen.contains(context.fragment.as_str()) {
-                return Err(context.error("missing fragment"));
+        for (index, _) in &expected {
+            let id = fragment_id(name, *index);
+            if !seen.contains(id.as_str()) {
+                return Err(
+                    fragment_location(slide, page.step, name, &id).error("missing fragment")
+                );
             }
         }
-        for ((index, source), fragment) in expected.into_iter().zip(&measured_slot.fragments) {
-            let context = Context::fragment(slide, page.step, name.as_str(), index, source);
-            if fragment.id != context.fragment {
-                return Err(context.error("fragment order differs from retained IR"));
+        let mut fragments = Vec::with_capacity(expected.len());
+        for ((index, source), measured) in expected.into_iter().zip(&measured_slot.fragments) {
+            let id = fragment_id(name, index);
+            let location = fragment_location(slide, page.step, name, &id);
+            if measured.id != id {
+                return Err(location.error("fragment order differs from retained IR"));
             }
-            validate_rect(fragment.rect, true, "fragment rect", &context)?;
-            validate_optional_text(fragment.r#box.fill.as_deref(), "box fill", &context)?;
-            validate_border(fragment.r#box.border.as_ref(), &context)?;
-            nonnegative(fragment.r#box.radius_px, "box radius", &context)?;
-            for decoration in &fragment.decorations {
-                validate_rect(decoration.rect, true, "decoration rect", &context)?;
-                validate_optional_text(decoration.fill.as_deref(), "decoration fill", &context)?;
-                validate_border(decoration.border.as_ref(), &context)?;
+            validate_rect(measured.rect, true, "fragment rect", &location)?;
+            validate_optional_text(measured.r#box.fill.as_deref(), "box fill", &location)?;
+            validate_border(measured.r#box.border.as_ref(), &location)?;
+            nonnegative(measured.r#box.radius_px, "box radius", &location)?;
+            for decoration in &measured.decorations {
+                validate_rect(decoration.rect, true, "decoration rect", &location)?;
+                validate_optional_text(decoration.fill.as_deref(), "decoration fill", &location)?;
+                validate_border(decoration.border.as_ref(), &location)?;
                 if decoration.fill.is_none() && decoration.border.is_none() {
-                    return Err(context.error("decoration has neither fill nor border"));
+                    return Err(location.error("decoration has neither fill nor border"));
                 }
             }
-            validate_content(source, &fragment.content, page.step, mode, &context)?;
+            validate_content(source, &measured.content, page.step, mode, &location)?;
+            let runs = pair_runs(&measured.content, &location, families);
+            fragments.push(ValidatedFragment {
+                source,
+                measured,
+                runs,
+            });
         }
+        slots.push(ValidatedSlot {
+            measured: measured_slot,
+            fragments,
+        });
     }
-    if let Some(number) = &page.page_number {
-        let mut context = Context::page(Some(slide), page.step);
-        context.slot = "<pageNumber>";
-        context.fragment = "<pageNumber>".into();
+    let page_number = if let Some(number) = &page.page_number {
+        let location = MeasurementLocation::PageNumber {
+            key: key.into(),
+            step: page.step,
+        };
         if deck.settings().page_numbers().is_none() || slide.page_number_hidden() {
-            return Err(context.error("page number measured although disabled"));
+            return Err(location.error("page number measured although disabled"));
         }
-        validate_rect(number.rect, true, "page number rect", &context)?;
-        nonempty(&number.text, "page number text", &context)?;
-        validate_run(&number.style, &context)?;
-    }
-    Ok(())
+        validate_rect(number.rect, true, "page number rect", &location)?;
+        nonempty(&number.text, "page number text", &location)?;
+        let style = &number.style;
+        validate_style(
+            &style.font_family,
+            style.size_px,
+            &style.color,
+            style.letter_spacing_px,
+            style.highlight.as_deref(),
+            &location,
+        )?;
+        Some(PairedPageNumber {
+            measured: number,
+            family: register_family(&style.font_family, &location, families),
+        })
+    } else {
+        None
+    };
+    Ok(ValidatedPage {
+        slide,
+        step: page.step,
+        slots,
+        page_number,
+    })
 }
 
 fn validate_content(
@@ -667,9 +1081,8 @@ fn validate_content(
     content: &MeasuredContent,
     step: usize,
     mode: PublicReveal,
-    context: &Context<'_>,
+    location: &MeasurementLocation,
 ) -> Result<(), InvalidMeasurement> {
-    // No wildcard: every new IR kind must make an explicit export decision here.
     let compatible = match source.kind() {
         FragmentKind::Heading { .. }
         | FragmentKind::Paragraph
@@ -683,25 +1096,27 @@ fn validate_content(
         | FragmentKind::EmbedCard { .. }
         | FragmentKind::GenericEmbedCard { .. } => matches!(content, MeasuredContent::Raster {}),
         FragmentKind::Image { src, .. } => {
-            let needs_conversion = src.as_str().rsplit_once('.').is_some_and(|(_, extension)| {
-                extension.eq_ignore_ascii_case("svg") || extension.eq_ignore_ascii_case("webp")
-            });
-            matches!(content, MeasuredContent::Picture { .. })
-                || (needs_conversion && matches!(content, MeasuredContent::Raster {}))
+            match src.pptx_kind().map_err(|error| location.error(error))? {
+                PptxImageKind::Native(_) => matches!(content, MeasuredContent::Picture { .. }),
+                PptxImageKind::NeedsCapture => matches!(content, MeasuredContent::Raster {}),
+            }
         }
         FragmentKind::SlotGroup { .. } => {
-            return Err(context.error("unexpanded slot group in retained IR"))
+            return Err(location.error("unexpanded slot group in retained IR"))
         }
     };
     if !compatible {
-        return Err(context.error(format!(
+        return Err(location.error(format!(
             "incompatible content kind for {}",
             source.kind().removal_noun()
         )));
     }
     match content {
         MeasuredContent::Text { paragraphs } => {
-            validate_paragraphs(paragraphs, context)?;
+            if paragraphs.is_empty() {
+                return Err(location.error("missing text paragraphs"));
+            }
+            validate_paragraphs(paragraphs, location)?;
             let has_content = paragraphs.iter().any(|p| {
                 p.list.is_some()
                     || p.runs
@@ -711,7 +1126,7 @@ fn validate_content(
             let empty_code =
                 matches!(source.kind(), FragmentKind::Code) && source.code_text().trim().is_empty();
             if !(has_content || empty_code) {
-                return Err(context.error("text payload contains no content"));
+                return Err(location.error("text payload contains no content"));
             }
             if matches!(source.kind(), FragmentKind::List) {
                 let expected = visible_list_levels(source, step, mode);
@@ -721,7 +1136,7 @@ fn validate_content(
                     .map(|p| p.level)
                     .collect();
                 if actual != expected {
-                    return Err(context.error(format!(
+                    return Err(location.error(format!(
                         "visible list items: expected levels {expected:?}, got {actual:?}"
                     )));
                 }
@@ -729,10 +1144,7 @@ fn validate_content(
             if let FragmentKind::Footnotes { entries } = source.kind() {
                 let expected = entries
                     .iter()
-                    .filter(|entry| {
-                        mode == PublicReveal::Final
-                            || entry.reveal_step().is_none_or(|start| start <= step)
-                    })
+                    .filter(|entry| entry_visible(entry, step, mode))
                     .count();
                 let actual = paragraphs
                     .iter()
@@ -741,7 +1153,7 @@ fn validate_content(
                     })
                     .count();
                 if actual != expected {
-                    return Err(context.error(format!(
+                    return Err(location.error(format!(
                         "visible footnotes: expected {expected}, got {actual}"
                     )));
                 }
@@ -762,38 +1174,38 @@ fn validate_content(
                 || columns.len() != expected_columns
                 || rows.len() != expected_rows
             {
-                return Err(context.error("table dimensions differ from retained IR"));
+                return Err(location.error("table dimensions differ from retained IR"));
             }
             for &column in columns {
-                positive(column, "table column width", context)?;
+                positive(column, "table column width", location)?;
             }
             for row in rows {
-                positive(row.height_px, "table row height", context)?;
+                positive(row.height_px, "table row height", location)?;
                 if row.cells.len() != columns.len() {
-                    return Err(context.error("table row has wrong cell count"));
+                    return Err(location.error("table row has wrong cell count"));
                 }
                 for cell in &row.cells {
-                    validate_rect(cell.rect, true, "cell rect", context)?;
+                    validate_rect(cell.rect, true, "cell rect", location)?;
                     for padding in [
                         cell.padding.l,
                         cell.padding.t,
                         cell.padding.r,
                         cell.padding.b,
                     ] {
-                        nonnegative(padding, "cell padding", context)?;
+                        nonnegative(padding, "cell padding", location)?;
                     }
-                    validate_optional_text(cell.fill.as_deref(), "cell fill", context)?;
+                    validate_optional_text(cell.fill.as_deref(), "cell fill", location)?;
                     for border in &cell.borders {
-                        validate_border(border.as_ref(), context)?;
+                        validate_border(border.as_ref(), location)?;
                     }
-                    validate_paragraphs(&cell.paragraphs, context)?;
+                    validate_paragraphs(&cell.paragraphs, location)?;
                 }
             }
         }
         MeasuredContent::Picture { src } => {
             if let FragmentKind::Image { src: expected, .. } = source.kind() {
                 if src != expected.as_str() {
-                    return Err(context.error("picture source differs from resolved IR asset"));
+                    return Err(location.error("picture source differs from resolved IR asset"));
                 }
             }
         }
@@ -811,14 +1223,12 @@ fn visible_list_levels(
     let mut depth = 0;
     let mut top_index = 0;
     let mut item_visible = true;
-    // Use the parser/renderer walker, including its Markdown options and its
-    // definition of top-level items. Nested items reveal with their parent.
     walk_body_markdown_list_items(source.markdown(), |event, top_level_item| {
         if top_level_item {
             item_visible = mode == PublicReveal::Final
                 || source
                     .reveal_span()
-                    .is_none_or(|span| span.start + top_index <= step);
+                    .is_none_or(|span| span.list_item_step(top_index) <= step);
             top_index += 1;
         }
         match event {
@@ -835,15 +1245,16 @@ fn validate_rect(
     rect: Rect,
     content: bool,
     label: &str,
-    context: &Context<'_>,
+    location: &MeasurementLocation,
 ) -> Result<(), InvalidMeasurement> {
-    for value in [rect.x, rect.y, rect.w, rect.h] {
-        if !value.is_finite() {
-            return Err(context.error(format!("{label} coordinates must be finite")));
-        }
+    if [rect.x, rect.y, rect.w, rect.h]
+        .iter()
+        .any(|value| !value.is_finite())
+    {
+        return Err(location.error(format!("{label} coordinates must be finite")));
     }
     if rect.w < 0.0 || rect.h < 0.0 || (content && (rect.w == 0.0 || rect.h == 0.0)) {
-        return Err(context.error(format!(
+        return Err(location.error(format!(
             "{label} size must be {}",
             if content { "positive" } else { "nonnegative" }
         )));
@@ -851,23 +1262,35 @@ fn validate_rect(
     Ok(())
 }
 
-fn nonnegative(value: f64, label: &str, context: &Context<'_>) -> Result<(), InvalidMeasurement> {
+fn nonnegative(
+    value: f64,
+    label: &str,
+    location: &MeasurementLocation,
+) -> Result<(), InvalidMeasurement> {
     if !value.is_finite() || value < 0.0 {
-        return Err(context.error(format!("{label} must be finite and nonnegative")));
+        return Err(location.error(format!("{label} must be finite and nonnegative")));
     }
     Ok(())
 }
 
-fn positive(value: f64, label: &str, context: &Context<'_>) -> Result<(), InvalidMeasurement> {
+fn positive(
+    value: f64,
+    label: &str,
+    location: &MeasurementLocation,
+) -> Result<(), InvalidMeasurement> {
     if !value.is_finite() || value <= 0.0 {
-        return Err(context.error(format!("{label} must be finite and positive")));
+        return Err(location.error(format!("{label} must be finite and positive")));
     }
     Ok(())
 }
 
-fn nonempty(value: &str, label: &str, context: &Context<'_>) -> Result<(), InvalidMeasurement> {
+fn nonempty(
+    value: &str,
+    label: &str,
+    location: &MeasurementLocation,
+) -> Result<(), InvalidMeasurement> {
     if value.trim().is_empty() {
-        return Err(context.error(format!("{label} must not be empty")));
+        return Err(location.error(format!("{label} must not be empty")));
     }
     Ok(())
 }
@@ -875,127 +1298,117 @@ fn nonempty(value: &str, label: &str, context: &Context<'_>) -> Result<(), Inval
 fn validate_optional_text(
     value: Option<&str>,
     label: &str,
-    context: &Context<'_>,
+    location: &MeasurementLocation,
 ) -> Result<(), InvalidMeasurement> {
     if let Some(value) = value {
-        nonempty(value, label, context)?;
+        nonempty(value, label, location)?;
     }
     Ok(())
 }
 
 fn validate_border(
     border: Option<&MeasuredBorder>,
-    context: &Context<'_>,
+    location: &MeasurementLocation,
 ) -> Result<(), InvalidMeasurement> {
     if let Some(border) = border {
-        positive(border.width_px, "border width", context)?;
-        nonempty(&border.color, "border color", context)?;
+        positive(border.width_px, "border width", location)?;
+        nonempty(&border.color, "border color", location)?;
     }
     Ok(())
 }
 
 fn validate_paragraphs(
     paragraphs: &[MeasuredParagraph],
-    context: &Context<'_>,
+    location: &MeasurementLocation,
 ) -> Result<(), InvalidMeasurement> {
-    if paragraphs.is_empty() {
-        return Err(context.error("missing text paragraphs"));
-    }
     for paragraph in paragraphs {
-        if !matches!(
-            paragraph.align.as_str(),
-            "left" | "center" | "right" | "justify" | "start" | "end"
-        ) {
-            return Err(context.error("unsupported paragraph alignment"));
-        }
-        nonnegative(paragraph.space_before_px, "paragraph space before", context)?;
-        positive(paragraph.line_pitch_px, "paragraph line pitch", context)?;
+        nonnegative(
+            paragraph.space_before_px,
+            "paragraph space before",
+            location,
+        )?;
+        positive(paragraph.line_pitch_px, "paragraph line pitch", location)?;
         if let Some(marker) = &paragraph.list {
             if marker.start.is_some() && (!marker.ordered || marker.continuation) {
-                return Err(context.error("list start requires an ordered, non-continuation item"));
+                return Err(location.error("list start requires an ordered, non-continuation item"));
             }
         }
         for run in &paragraph.runs {
-            validate_run(run, context)?;
+            validate_style(
+                &run.font_family,
+                run.size_px,
+                &run.color,
+                run.letter_spacing_px,
+                run.highlight.as_deref(),
+                location,
+            )?;
+            validate_optional_text(run.href.as_deref(), "run href", location)?;
         }
     }
     Ok(())
 }
 
-fn validate_run(run: &MeasuredRun, context: &Context<'_>) -> Result<(), InvalidMeasurement> {
-    nonempty(&run.font_family, "computed font family", context)?;
-    nonempty(&run.color, "run color", context)?;
-    positive(run.size_px, "run font size", context)?;
-    if !run.letter_spacing_px.is_finite() {
-        return Err(context.error("letter spacing must be finite"));
+fn validate_style(
+    family: &str,
+    size: f64,
+    color: &str,
+    letter_spacing: f64,
+    highlight: Option<&str>,
+    location: &MeasurementLocation,
+) -> Result<(), InvalidMeasurement> {
+    nonempty(family, "computed font family", location)?;
+    nonempty(color, "run color", location)?;
+    positive(size, "run font size", location)?;
+    if !letter_spacing.is_finite() {
+        return Err(location.error("letter spacing must be finite"));
     }
-    validate_optional_text(run.highlight.as_deref(), "run highlight", context)?;
-    Ok(())
+    validate_optional_text(highlight, "run highlight", location)
 }
 
-fn uses_family(content: &MeasuredContent, family: &str) -> bool {
-    let paragraphs_use_family = |paragraphs: &[MeasuredParagraph]| {
-        paragraphs
-            .iter()
-            .any(|p| p.runs.iter().any(|run| run.font_family == family))
+fn register_family<'a>(
+    name: &'a str,
+    location: &MeasurementLocation,
+    families: &mut Vec<UsedFamily<'a>>,
+) -> usize {
+    if let Some(index) = families.iter().position(|family| family.name == name) {
+        return index;
+    }
+    let index = families.len();
+    families.push(UsedFamily {
+        name,
+        location: location.clone(),
+    });
+    index
+}
+
+fn pair_runs<'a>(
+    content: &'a MeasuredContent,
+    location: &MeasurementLocation,
+    families: &mut Vec<UsedFamily<'a>>,
+) -> Vec<PairedRun<'a>> {
+    let mut runs = Vec::new();
+    let mut paragraphs = |paragraphs: &'a [MeasuredParagraph], cell| {
+        for paragraph in paragraphs {
+            for measured in &paragraph.runs {
+                runs.push(PairedRun {
+                    measured,
+                    paragraph,
+                    cell,
+                    family: register_family(&measured.font_family, location, families),
+                });
+            }
+        }
     };
     match content {
-        MeasuredContent::Text { paragraphs } => paragraphs_use_family(paragraphs),
-        MeasuredContent::Table { rows, .. } => rows
-            .iter()
-            .any(|r| r.cells.iter().any(|c| paragraphs_use_family(&c.paragraphs))),
-        MeasuredContent::Picture { .. } | MeasuredContent::Raster {} => false,
-    }
-}
-
-fn validate_fonts(
-    deck: &Deck<Rendered>,
-    measurement: &PptxMeasurement,
-) -> Result<(), InvalidMeasurement> {
-    let mut seen = BTreeSet::new();
-    for font in &measurement.fonts {
-        let first = deck.slides().first();
-        let first_step = match deck.settings().public_reveal() {
-            PublicReveal::Final => first.map_or(0, RenderedSlide::reveal_steps),
-            PublicReveal::Steps => 0,
-        };
-        let mut context = Context::page(first, first_step);
-        'pages: for (slide, page) in deck.slides().iter().flat_map(|slide| {
-            measurement
-                .pages
-                .iter()
-                .filter(move |page| page.key == slide.key().as_str())
-                .map(move |page| (slide, page))
-        }) {
-            for slot in &page.slots {
-                for fragment in &slot.fragments {
-                    if uses_family(&fragment.content, &font.css_family) {
-                        context = Context::measured(slide, page.step, &slot.name, &fragment.id);
-                        break 'pages;
-                    }
+        MeasuredContent::Text { paragraphs: text } => paragraphs(text, None),
+        MeasuredContent::Table { rows, .. } => {
+            for row in rows {
+                for cell in &row.cells {
+                    paragraphs(&cell.paragraphs, Some(cell));
                 }
             }
-            if page
-                .page_number
-                .as_ref()
-                .is_some_and(|number| number.style.font_family == font.css_family)
-            {
-                context = Context::page(Some(slide), page.step);
-                context.slot = "<pageNumber>";
-                context.fragment = "<pageNumber>".into();
-                break;
-            }
         }
-        nonempty(&font.css_family, "font CSS family", &context)?;
-        if !seen.insert(&font.css_family) {
-            return Err(context.error("duplicate font resolution"));
-        }
-        for resolved in std::iter::once(&font.latin).chain(font.east_asian.iter()) {
-            nonempty(&resolved.family, "resolved font family", &context)?;
-            if resolved.family.starts_with('+') {
-                return Err(context.error("resolved font must not be a theme-font reference"));
-            }
-        }
+        MeasuredContent::Picture { .. } | MeasuredContent::Raster {} => {}
     }
-    Ok(())
+    runs
 }

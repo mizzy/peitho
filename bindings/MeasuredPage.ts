@@ -2,8 +2,23 @@
 import type { MeasuredPageNumber } from "./MeasuredPageNumber";
 import type { MeasuredSlot } from "./MeasuredSlot";
 
-export type MeasuredPage = { key: string, 
+export type MeasuredPage = { 
 /**
- * Final mode uses the fully revealed position, without stepped emphasis.
+ * Exactly the retained slide key; pages follow deck and step order.
  */
-step: number, slots: Array<MeasuredSlot>, pageNumber: MeasuredPageNumber | null, };
+key: string, 
+/**
+ * Final mode carries the slide's `revealSteps` as its only step position,
+ * fully revealed and without stepped emphasis. Steps mode reports 0..=N.
+ */
+step: number, 
+/**
+ * Every declared slot must be present, including empty slots, in layout
+ * declaration order.
+ */
+slots: Array<MeasuredSlot>, 
+/**
+ * Explicit null when no pseudo-element measurement exists. A measurement is
+ * only allowed when page numbering is enabled and this slide does not hide it.
+ */
+pageNumber: MeasuredPageNumber | null, };

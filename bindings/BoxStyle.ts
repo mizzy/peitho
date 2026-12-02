@@ -5,4 +5,12 @@ import type { MeasuredBorder } from "./MeasuredBorder";
 /**
  * The fragment's own box, separate from its in-content decorations.
  */
-export type BoxStyle = { fill: string | null, border: MeasuredBorder | null, radiusPx: number, ownership: DecorationOwnership, };
+export type BoxStyle = { 
+/**
+ * Explicit null or a non-empty solid CSS color.
+ */
+fill: string | null, border: MeasuredBorder | null, 
+/**
+ * Finite and nonnegative, in CSS pixels.
+ */
+radiusPx: number, ownership: DecorationOwnership, };

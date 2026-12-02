@@ -3,9 +3,29 @@ import type { BaselineShift } from "./BaselineShift";
 
 export type MeasuredRun = { text: string, 
 /**
- * The complete computed CSS family list, not a guessed resolved family.
+ * The complete, non-empty computed CSS family list, not a resolved family.
  */
-fontFamily: string, sizePx: number, color: string, bold: boolean, italic: boolean, underline: boolean, strike: boolean, letterSpacingPx: number, baselineShift: BaselineShift, highlight: string | null, href: string | null, 
+fontFamily: string, 
+/**
+ * Finite and strictly positive, in CSS pixels.
+ */
+sizePx: number, 
+/**
+ * A non-empty CSS color.
+ */
+color: string, bold: boolean, italic: boolean, underline: boolean, strike: boolean, 
+/**
+ * Finite, in CSS pixels; negative letter spacing is permitted.
+ */
+letterSpacingPx: number, baselineShift: BaselineShift, 
+/**
+ * Explicit null or a non-empty CSS color.
+ */
+highlight: string | null, 
+/**
+ * Explicit null or a non-empty href, including relative and fragment links.
+ */
+href: string | null, 
 /**
  * A count, so consecutive explicit breaks survive measurement.
  */

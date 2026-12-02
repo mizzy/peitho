@@ -2,4 +2,13 @@
 import type { MeasuredBorder } from "./MeasuredBorder";
 import type { Rect } from "./Rect";
 
-export type MeasuredDecoration = { rect: Rect, fill: string | null, border: MeasuredBorder | null, };
+export type MeasuredDecoration = { 
+/**
+ * Finite geometry with strictly positive extents. At least one of fill or
+ * border must be present for this decoration.
+ */
+rect: Rect, 
+/**
+ * Explicit null or a non-empty solid CSS color.
+ */
+fill: string | null, border: MeasuredBorder | null, };

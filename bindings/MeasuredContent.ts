@@ -2,4 +2,27 @@
 import type { MeasuredParagraph } from "./MeasuredParagraph";
 import type { MeasuredRow } from "./MeasuredRow";
 
-export type MeasuredContent = { "kind": "text", paragraphs: Array<MeasuredParagraph>, } | { "kind": "table", columns: Array<number>, rows: Array<MeasuredRow>, } | { "kind": "picture", src: string, } | { "kind": "raster", };
+/**
+ * One IR fragment's visible content. Raster is required for Math, EmbedCard,
+ * GenericEmbedCard and capture-only images (SVG/WebP), with no embedded image
+ * data. Native PNG/JPEG/GIF images require Picture; text and tables stay editable.
+ */
+export type MeasuredContent = { "kind": "text", 
+/**
+ * At least one paragraph, including for blank code. Preserve visible
+ * content and explicit breaks; omit future list items and footnotes.
+ */
+paragraphs: Array<MeasuredParagraph>, } | { "kind": "table", 
+/**
+ * Finite, strictly positive widths, one per retained IR column.
+ */
+columns: Array<number>, 
+/**
+ * Exactly the retained IR rows, including the header row.
+ */
+rows: Array<MeasuredRow>, } | { "kind": "picture", 
+/**
+ * Exactly the retained resolved `assets/<hash>-<name>` string.
+ * Only native PNG/JPEG/GIF images are pictures; capture formats use Raster.
+ */
+src: string, } | { "kind": "raster", };

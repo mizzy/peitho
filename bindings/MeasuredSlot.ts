@@ -2,4 +2,12 @@
 import type { MeasuredFragment } from "./MeasuredFragment";
 import type { Rect } from "./Rect";
 
-export type MeasuredSlot = { name: string, frame: Rect, fragments: Array<MeasuredFragment>, };
+export type MeasuredSlot = { name: string, 
+/**
+ * Finite geometry with nonnegative extents; empty slots may have zero size.
+ */
+frame: Rect, 
+/**
+ * Exactly the visible IR fragments in IR order, with stable `<slot>:<n>` ids.
+ */
+fragments: Array<MeasuredFragment>, };

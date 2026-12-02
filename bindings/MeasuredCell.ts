@@ -4,8 +4,16 @@ import type { MeasuredPadding } from "./MeasuredPadding";
 import type { MeasuredParagraph } from "./MeasuredParagraph";
 import type { Rect } from "./Rect";
 
-export type MeasuredCell = { rect: Rect, padding: MeasuredPadding, fill: string | null, 
+export type MeasuredCell = { rect: Rect, padding: MeasuredPadding, 
+/**
+ * Explicit null or a non-empty solid CSS color.
+ */
+fill: string | null, 
 /**
  * Four independent solid borders in left, top, right, bottom order.
  */
-borders: [MeasuredBorder | null, MeasuredBorder | null, MeasuredBorder | null, MeasuredBorder | null], paragraphs: Array<MeasuredParagraph>, };
+borders: [MeasuredBorder | null, MeasuredBorder | null, MeasuredBorder | null, MeasuredBorder | null], 
+/**
+ * Empty cells may report zero paragraphs.
+ */
+paragraphs: Array<MeasuredParagraph>, };

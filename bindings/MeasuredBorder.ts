@@ -3,4 +3,12 @@
 /**
  * A solid border with a CSS color and a width in CSS pixels.
  */
-export type MeasuredBorder = { color: string, widthPx: number, };
+export type MeasuredBorder = { 
+/**
+ * A non-empty solid CSS color.
+ */
+color: string, 
+/**
+ * Finite and strictly positive, in CSS pixels; use null for no border.
+ */
+widthPx: number, };
