@@ -270,6 +270,38 @@ contains an input is refused). Exit codes and error presentation match
 - OMML math; math is rasterized (decision 1).
 - Font embedding; `.potx` input; `.key` output.
 - Editable layout-static text outside slots (it is background).
+- `.potx` theme output (see the next section).
+
+## Future extension: theme export (.potx)
+
+Author request (2026-12-02): v1 does not implement it, but the pptx design must
+let theme export be added on top later without restructuring. The seam v1
+commits to: **master and layout generation is separate from slide generation
+and callable on its own.** The design half (presentation size, theme, slide
+master, notes master, the used slide layouts with their placeholders and
+backgrounds) is produced from the measured layouts alone and registers its
+parts in the typed `Package` without needing any slide. Slide emission takes
+that design half as input and only adds slides, notes slides, and their media.
+A `.potx` writer then reuses the design half unchanged and differs only in the
+main content type (`…presentationml.template.main+xml`) and an empty slide list.
+
+What theme export still needs, recorded so it is not rediscovered:
+
+1. **Output shape**: a `.potx` containing the master and layouts only, with no
+   slides.
+2. **CSS variable → theme slot convention**: the theme's 12 color slots
+   (`dk1`, `lt1`, `dk2`, `lt2`, `accent1`–`accent6`, `hlink`, `folHlink`) and
+   the major/minor (heading/body) fonts need a stated mapping from theme CSS
+   custom properties, e.g. `--peitho-accent` → `accent1`. v1 derives theme
+   colors and fonts from measurements; a template that PowerPoint users restyle
+   needs a named, documented convention instead.
+3. **What to measure**: a template has no content. Whether layouts are measured
+   empty or with built-in sample content per slot is undecided (author
+   decision pending); v1 measures real slides, so the measurement contract must
+   not assume content exists for every slot when this is added.
+4. **List levels 1–9**: a template must define `a:lvl1pPr`–`a:lvl9pPr` (bullet,
+   indent, size) in the master body style and placeholder list styles. v1 only
+   needs the levels a deck actually uses; theme export must derive all nine.
 
 ## File structure
 
@@ -277,6 +309,7 @@ contains an input is refused). Exit codes and error presentation match
 crates/peitho-core/src/pptx/
   mod.rs        build(&Deck<Rendered>, &PptxMeasurement, …) -> Result<Vec<u8>>
   package.rs    typed Package, content types + rels derivation, zip writer
+  design.rs     build_design(&DesignInput) -> DesignParts: the slide-independent half
   master.rs     slideMaster, theme, notes master, presentation.xml
   layout.rs     slideLayout + placeholder geometry/background selection
   slide.rs      slide shapes, runs, tables, pictures, notes slides
