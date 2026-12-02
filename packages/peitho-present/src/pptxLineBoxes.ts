@@ -85,13 +85,20 @@ function segment({ source }: LineBoxInput, context: Context): { start: Node | nu
 }
 
 export function measureLineBoxes(pending: LineBoxInput[], guards: Element[], context: Context): LineBox[] {
-  const values = (rect: DOMRect): number[] => [rect.left, rect.top, rect.width, rect.height];
+  const vertical = (rect: DOMRect): number[] => [rect.top, rect.height];
+  const contentRects = (range: Range): number[][] => Array.from(range.getClientRects())
+    .filter((rect) => rect.width !== 0 || rect.height !== 0) // Ignore the probes' zero-size rects.
+    .map(vertical);
+  const changed = (current: number[][], before: number[][]): boolean => current.length !== before.length
+    || current.some((rect, index) => rect.some((value, side) => value !== before[index][side]));
   const segments = pending.map((entry) => entry.hasText ? segment(entry, context) : undefined);
   const empty = pending.map(({ source, noLine }, index) => segments[index]
     ? undefined : context.emptyBox(source, noLine));
-  // Snapshot all geometry before mutating any paragraph, including fixed-size roots.
-  const rangeRects = segments.map((entry) => entry && values(entry.range.getBoundingClientRect()));
-  const rootRects = guards.map((element) => values(element.getBoundingClientRect()));
+  // Chrome 158: probes at inline-slot edges can break kerning across adjacent text
+  // shaping runs, shifting glyphs horizontally without changing their line structure.
+  // Guard vertical geometry exactly; horizontal output uses glyphs captured before insertion.
+  const rangeRects = segments.map((entry) => entry && contentRects(entry.range));
+  const rootRects = guards.map((element) => vertical(element.getBoundingClientRect()));
   const scrollHeight = context.slide.scrollHeight;
   const probes: HTMLSpanElement[] = [];
   try {
@@ -106,10 +113,9 @@ export function measureLineBoxes(pending: LineBoxInput[], guards: Element[], con
       container.insertBefore(bottom, edge.end);
       return { top, startBottom, bottom };
     });
-    if (guards.some((element, index) => values(element.getBoundingClientRect())
+    if (guards.some((element, index) => vertical(element.getBoundingClientRect())
       .some((value, side) => value !== rootRects[index][side]))
-      || segments.some((edge, index) => edge && values(edge.range.getBoundingClientRect())
-        .some((value, side) => value !== rangeRects[index]![side]))
+      || segments.some((edge, index) => edge && changed(contentRects(edge.range), rangeRects[index]!))
       || context.slide.scrollHeight !== scrollHeight) {
       throw new Error("measurement probe changed layout");
     }
@@ -120,15 +126,21 @@ export function measureLineBoxes(pending: LineBoxInput[], guards: Element[], con
         throw new Error("measurement probe is not rendered");
       }
       const count = lineCount(rects, excludedRects);
-      const first = glyphs.find((rect) => rect.height > 0);
+      const first = rects.find((rect) => rect.height > 0) ?? glyphs.find((rect) => rect.height > 0);
       if (!count || !first) throw new Error("measurement probe found no glyph lines");
-      if (source.range && count > 1 && first.left - Math.min(...glyphs.map((rect) => rect.left)) > 0.5) {
+      const T = pair.top.getBoundingClientRect().top;
+      const B = pair.startBottom.getBoundingClientRect().top;
+      // The inline START probe reads T; the block START probe reads B.
+      // T is the top of the START probes' line. B is the bottom of that line when
+      // in-flow content precedes the probes on it, otherwise that line's top (B == T).
+      // Either the first glyph shares the probes' line (start = T) or it is on the next
+      // line, whose top is B (start = B). Prefer an ordinary glyph for membership.
+      const midpoint = first.top + first.height / 2;
+      const midLine = (B - T > 0.5) && (midpoint < B);
+      if (source.range && count > 1 && midLine) {
         throw new Error("an inline-slot fragment that starts mid-line and wraps is not supported by pptx export");
       }
-      const lineTop = pair.top.getBoundingClientRect().top;
-      const lineBottom = pair.startBottom.getBoundingClientRect().top;
-      // A soft break can leave START on the preceding line. Glyphs choose membership, never a position.
-      const top = (first.top + first.height / 2 < lineBottom ? lineTop : lineBottom) - context.originTop;
+      const top = (midpoint < B || B - T <= 0.5 ? T : B) - context.originTop;
       const bottom = pair.bottom.getBoundingClientRect().top - context.originTop;
       if (bottom < top) throw new Error("measurement probe end precedes start");
       return { top, bottom, linePitchPx: (bottom - top) / count };

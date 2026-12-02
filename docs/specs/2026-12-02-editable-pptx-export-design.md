@@ -205,12 +205,17 @@ Contract decisions fixed here because `bindings/` freezes them (design review
   final lines, trailing `<br>`s, pre terminal newlines, an over-long unbreakable token, mixed fonts, resized
   inline code, a middle-aligned cell beside a taller one, a flex-centered fixed-height title, a
   `position: relative` superscript). The container is always the element that directly holds the paragraph's inline content (a block `code`
-  inside `pre` is descended into; measured: probing the `pre` leaks the child's padding into the pitch). A
-  start probe that follows a break opportunity can stay at the end of the previous line (measured with two
-  fragments in one inline slot), so the start pairs an inline probe (its line's top) with a block probe (its
-  line's bottom) and takes the bottom when the content's first glyph lies below it. An inline-slot fragment
-  that starts mid-line and wraps cannot be represented and is a named error. The script fails loudly if a probe is not rendered, would sit directly
-  in a flex, grid, or multi-column container, or changes layout, and it removes the probes afterwards.
+  inside `pre` is descended into; measured: probing the `pre` leaks the child's padding into the pitch). The
+  start edge carries two probes: the inline one reads its line's top `T`; the block one reads `B`, that
+  line's bottom when in-flow content precedes the probes on it and otherwise the line's top (`B == T`).
+  Either the content's first glyph shares the probes' line (start = `T`) or it sits on the next line, whose
+  top is `B` (measured: a second inline-slot fragment that wraps whole leaves its probes at the end of the
+  previous line). An inline-slot fragment that really starts mid-line (`B > T`, first glyph on that line) and
+  wraps cannot be represented and is a named error; alignment and indentation never trigger it. The script fails loudly if a probe is not rendered, would sit directly
+  in a flex, grid, or multi-column container, or changes the content's vertical layout (rect count, tops,
+  heights, root height), and it removes the probes afterwards. Horizontal shifts are not a failure: a probe
+  between two inline-slot fragments splits the shaping run and can move glyphs by about a pixel (measured:
+  `A` + space kerning, 12.03 → 13.34 px), and horizontal values are read before the probes are inserted.
   `linePitchPx` is the extent divided by the line count. Earlier drafts failed in real Chrome and must not
   come back: glyph rects as line boxes (lines merge at tight line-height, rects are pixel-snapped, resized
   inline code shifts them), content boxes (stretched or centered boxes), in-flow inline-block probes (they

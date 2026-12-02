@@ -41,22 +41,30 @@
  *   CSS hiding leaves an incomplete (zero-extent) fragment for Rust to reject.
  * - Measurement temporarily inserts zero-size, position:absolute spans, then
  *   removes them without changing text nodes. Layout scripts may observe these
- *   transient mutations. An inline START probe reads T, its line's top; a block
- *   START probe reads B, its line's bottom. For the first content glyph midpoint
- *   m, start is T when m < B and B otherwise (content wrapped after the probes).
+ *   transient mutations. An inline START probe reads T; a block START probe reads B.
+ *   T is the top of the START probes' line. B is the bottom
+ *   of that line when in-flow content precedes the probes on it, otherwise that
+ *   line's top (B == T). Either the first glyph shares the probes' line (start = T)
+ *   or it is on the next line, whose top is B (start = B). Prefer the first
+ *   ordinary glyph, falling back to displaced/atomic glyphs only if necessary.
+ *   For its midpoint m, start = (m < B || B - T <= 0.5) ? T : B.
  *   Glyphs choose line membership, never positions. The block END probe reads
  *   the last line's bottom. Probes add no wrap opportunities. They sit at the
  *   segment edges of the container directly holding inline content: block-level
  *   children are descended into uniformly, even under pre, p, headings or cells.
  *   Range probes sit inside boundary comments. They never enter inline descendants;
  *   this also measures blank final lines. Nested Range markers are rejected.
- *   A mid-line Range spanning multiple lines is rejected when its first glyph
- *   starts more than 0.5px to the right of its minimum glyph left across lines.
+ *   A Range spanning multiple lines is rejected only if it starts mid-line:
+ *   midLine = (B - T > 0.5) && (m < B).
  *   Ordinary glyph groups count lines; displaced/atomic glyphs add groups only
  *   outside all ordinary groups' vertical spans. Unrendered probes, direct
  *   flex/grid text, columns on the container/ancestors below the slide root,
  *   and inverted extents are errors.
- *   Root rects, content Range rects and slide scrollHeight must remain unchanged.
+ *   Probes may break kerning across inline-slot edges and shift glyphs horizontally
+ *   (Chrome 158: AAAA followed by a space). Guard only vertical structure: content
+ *   rect count (ignoring zero-size probe rects), each rect's top/height, root top/height
+ *   and slide scrollHeight must remain exactly unchanged. Horizontal geometry uses
+ *   the glyph rects captured before insertion.
  *   Only cell-origin subtraction rounds negative offsets above -1/32px to zero
  *   (computed padding 8.8px vs layout 8.796875px).
  * - A page-number candidate is a measurable root ::before/::after whose text
@@ -310,7 +318,13 @@ class Measurement {
         ? fragmentMarker(current as Comment) !== null : element?.hasAttribute("data-peitho-frag");
       if (current.nodeType === Node.ELEMENT_NODE && !element?.closest(REVEAL_HIDDEN)
         && element?.hasAttribute("data-peitho-pptx-raster") && !element.hasAttribute("data-peitho-frag")) {
-        throw new Error("data-peitho-pptx-raster must be on the element carrying data-peitho-frag");
+        const fail = (): never => {
+          throw new Error("data-peitho-pptx-raster must be on the element carrying data-peitho-frag");
+        };
+        const fragment = element.closest("[data-peitho-frag]")?.getAttribute("data-peitho-frag");
+        const slot = element.closest("[data-peitho-slot]")?.getAttribute("data-peitho-slot");
+        const check = (): void => { if (fragment == null) fail(); else this.within(`fragment ${fragment}`, fail); };
+        if (slot == null) check(); else this.within(`slot ${slot}`, check);
       }
       if (annotation && !element?.closest(REVEAL_HIDDEN) && !this.collectedFragments.has(current)) {
         throw new Error(`Uncollected fragment: ${current.nodeType === Node.COMMENT_NODE
@@ -363,9 +377,6 @@ class Measurement {
             const fragmentId = element.getAttribute("data-peitho-frag");
             if (!element.closest(REVEAL_HIDDEN)) {
               const collect = (): void => {
-                if (element.hasAttribute("data-peitho-pptx-raster") && fragmentId === null) {
-                  throw new Error("data-peitho-pptx-raster must be on the element carrying data-peitho-frag");
-                }
                 if (fragmentId === null) return;
                 if (accepts === "inline") {
                   throw new Error("inline slots require boundary comments instead of data-peitho-frag");
@@ -949,12 +960,14 @@ class TextMeasurement {
     if (element.closest(REVEAL_HIDDEN)) return;
     if (!this.measurement.painted(element)) this.unpainted = true;
     code ||= element.matches("pre");
+    const inlineOnly = !Array.from(element.children).some((child) => this.measurement.isBlock(child));
     const before = this.paragraphs.length;
     const inline: Node[] = [];
     const flush = (): void => {
       if (!inline.length) return;
       // Formatting whitespace between blocks is not a DOM paragraph.
-      if (code || inline.some((node) => node.nodeType === Node.ELEMENT_NODE || /\S/.test(node.nodeValue ?? ""))) {
+      if ((code && inlineOnly)
+        || inline.some((node) => node.nodeType === Node.ELEMENT_NODE || /\S/.test(node.nodeValue ?? ""))) {
         this.add({ element, nodes: inline.splice(0), code }, listOwnership);
       } else inline.length = 0;
     };

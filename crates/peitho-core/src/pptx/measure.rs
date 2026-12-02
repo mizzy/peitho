@@ -275,20 +275,26 @@ pub struct MeasuredParagraph {
     /// so a border remains in this offset. For later paragraphs, distance from
     /// the previous paragraph's line-box end to this paragraph's first line-box
     /// top. Non-empty paragraphs use exact line-box extents measured by temporary
-    /// zero-size absolute probes. At START, an inline probe reads its line's top
-    /// T and a block probe reads its line's bottom B. For the first content glyph
-    /// midpoint m, start = T if m < B, otherwise B (content wrapped after the
-    /// probes). Glyphs choose line membership, never positions. A block END
-    /// probe reads the last line's
-    /// bottom. Probes add no wrap opportunities and sit at direct-child segment
-    /// edges in the container directly holding inline content; block children
-    /// are descended into uniformly, even under pre, headings or cells. They
-    /// never modify text nodes and measure blank final lines too. Nested Range
-    /// markers, mid-line Ranges that wrap (first glyph left exceeds the minimum
-    /// glyph left across lines by more than 0.5px), unrendered probes, direct
+    /// zero-size absolute probes. An inline START probe reads T; a block START
+    /// probe reads B. T is the top of the START probes' line. B is the bottom of
+    /// that line when in-flow content precedes the probes on it, otherwise that
+    /// line's top (B == T). Either the first glyph shares the probes' line
+    /// (start = T) or it is on the next line, whose top is B (start = B).
+    /// Prefer the first ordinary glyph; fall back to displaced/atomic glyphs
+    /// only if necessary. For its midpoint m,
+    /// start = (m < B || B - T <= 0.5) ? T : B.
+    /// Glyphs choose line membership, never positions.
+    /// A block END probe reads the last line's bottom. Probes add no wrap
+    /// opportunities and sit at direct-child segment edges in the container
+    /// directly holding inline content; block children are descended into
+    /// uniformly, even under pre, headings or cells. They never modify text
+    /// nodes and measure blank final lines too. Nested Range markers, mid-line
+    /// Ranges that wrap (B - T > 0.5 and m < B), unrendered probes, direct
     /// flex/grid text, columns on the container/ancestors below the slide root,
-    /// inverted extents and any change to root/content Range rects or slide
-    /// scrollHeight are measurement errors.
+    /// inverted extents, changes to content rect count/top/height (ignoring
+    /// zero-size probe rects), root top/height or slide scrollHeight are errors.
+    /// Kerning across inline-slot probe edges may shift glyphs horizontally;
+    /// horizontal geometry uses glyph rects captured before insertion.
     /// Empty element paragraphs use their content-box start/end, except the
     /// zero-height list parent described above. Only when subtracting a cell's
     /// padding-inset origin, offsets in (-1/32, 0) px are reported as zero:

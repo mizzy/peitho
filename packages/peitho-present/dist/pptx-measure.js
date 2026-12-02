@@ -138,11 +138,13 @@ var PeithoPptxMeasure = (() => {
     return { start: nodes[0], end: nodes.at(-1).nextSibling, range };
   }
   function measureLineBoxes(pending, guards, context) {
-    const values = (rect) => [rect.left, rect.top, rect.width, rect.height];
+    const vertical = (rect) => [rect.top, rect.height];
+    const contentRects = (range) => Array.from(range.getClientRects()).filter((rect) => rect.width !== 0 || rect.height !== 0).map(vertical);
+    const changed = (current, before) => current.length !== before.length || current.some((rect, index) => rect.some((value, side) => value !== before[index][side]));
     const segments = pending.map((entry) => entry.hasText ? segment(entry, context) : void 0);
     const empty = pending.map(({ source, noLine }, index) => segments[index] ? void 0 : context.emptyBox(source, noLine));
-    const rangeRects = segments.map((entry) => entry && values(entry.range.getBoundingClientRect()));
-    const rootRects = guards.map((element) => values(element.getBoundingClientRect()));
+    const rangeRects = segments.map((entry) => entry && contentRects(entry.range));
+    const rootRects = guards.map((element) => vertical(element.getBoundingClientRect()));
     const scrollHeight = context.slide.scrollHeight;
     const probes = [];
     try {
@@ -157,7 +159,7 @@ var PeithoPptxMeasure = (() => {
         container.insertBefore(bottom, edge.end);
         return { top, startBottom, bottom };
       });
-      if (guards.some((element, index) => values(element.getBoundingClientRect()).some((value, side) => value !== rootRects[index][side])) || segments.some((edge, index) => edge && values(edge.range.getBoundingClientRect()).some((value, side) => value !== rangeRects[index][side])) || context.slide.scrollHeight !== scrollHeight) {
+      if (guards.some((element, index) => vertical(element.getBoundingClientRect()).some((value, side) => value !== rootRects[index][side])) || segments.some((edge, index) => edge && changed(contentRects(edge.range), rangeRects[index])) || context.slide.scrollHeight !== scrollHeight) {
         throw new Error("measurement probe changed layout");
       }
       return pending.map(({ source, rects, excludedRects, glyphs }, index) => {
@@ -167,14 +169,16 @@ var PeithoPptxMeasure = (() => {
           throw new Error("measurement probe is not rendered");
         }
         const count = lineCount(rects, excludedRects);
-        const first = glyphs.find((rect) => rect.height > 0);
+        const first = rects.find((rect) => rect.height > 0) ?? glyphs.find((rect) => rect.height > 0);
         if (!count || !first) throw new Error("measurement probe found no glyph lines");
-        if (source.range && count > 1 && first.left - Math.min(...glyphs.map((rect) => rect.left)) > 0.5) {
+        const T = pair.top.getBoundingClientRect().top;
+        const B = pair.startBottom.getBoundingClientRect().top;
+        const midpoint = first.top + first.height / 2;
+        const midLine = B - T > 0.5 && midpoint < B;
+        if (source.range && count > 1 && midLine) {
           throw new Error("an inline-slot fragment that starts mid-line and wraps is not supported by pptx export");
         }
-        const lineTop = pair.top.getBoundingClientRect().top;
-        const lineBottom = pair.startBottom.getBoundingClientRect().top;
-        const top = (first.top + first.height / 2 < lineBottom ? lineTop : lineBottom) - context.originTop;
+        const top = (midpoint < B || B - T <= 0.5 ? T : B) - context.originTop;
         const bottom = pair.bottom.getBoundingClientRect().top - context.originTop;
         if (bottom < top) throw new Error("measurement probe end precedes start");
         return { top, bottom, linePitchPx: (bottom - top) / count };
@@ -376,7 +380,17 @@ var PeithoPptxMeasure = (() => {
         const element = current.nodeType === Node.ELEMENT_NODE ? current : current.parentElement;
         const annotation = current.nodeType === Node.COMMENT_NODE ? fragmentMarker(current) !== null : element?.hasAttribute("data-peitho-frag");
         if (current.nodeType === Node.ELEMENT_NODE && !element?.closest(REVEAL_HIDDEN) && element?.hasAttribute("data-peitho-pptx-raster") && !element.hasAttribute("data-peitho-frag")) {
-          throw new Error("data-peitho-pptx-raster must be on the element carrying data-peitho-frag");
+          const fail = () => {
+            throw new Error("data-peitho-pptx-raster must be on the element carrying data-peitho-frag");
+          };
+          const fragment = element.closest("[data-peitho-frag]")?.getAttribute("data-peitho-frag");
+          const slot = element.closest("[data-peitho-slot]")?.getAttribute("data-peitho-slot");
+          const check = () => {
+            if (fragment == null) fail();
+            else this.within(`fragment ${fragment}`, fail);
+          };
+          if (slot == null) check();
+          else this.within(`slot ${slot}`, check);
         }
         if (annotation && !element?.closest(REVEAL_HIDDEN) && !this.collectedFragments.has(current)) {
           throw new Error(`Uncollected fragment: ${current.nodeType === Node.COMMENT_NODE ? current.data : element?.getAttribute("data-peitho-frag")}`);
@@ -426,9 +440,6 @@ var PeithoPptxMeasure = (() => {
               const fragmentId = element.getAttribute("data-peitho-frag");
               if (!element.closest(REVEAL_HIDDEN)) {
                 const collect = () => {
-                  if (element.hasAttribute("data-peitho-pptx-raster") && fragmentId === null) {
-                    throw new Error("data-peitho-pptx-raster must be on the element carrying data-peitho-frag");
-                  }
                   if (fragmentId === null) return;
                   if (accepts === "inline") {
                     throw new Error("inline slots require boundary comments instead of data-peitho-frag");
@@ -999,11 +1010,12 @@ var PeithoPptxMeasure = (() => {
       if (element.closest(REVEAL_HIDDEN)) return;
       if (!this.measurement.painted(element)) this.unpainted = true;
       code ||= element.matches("pre");
+      const inlineOnly = !Array.from(element.children).some((child) => this.measurement.isBlock(child));
       const before = this.paragraphs.length;
       const inline = [];
       const flush = () => {
         if (!inline.length) return;
-        if (code || inline.some((node) => node.nodeType === Node.ELEMENT_NODE || /\S/.test(node.nodeValue ?? ""))) {
+        if (code && inlineOnly || inline.some((node) => node.nodeType === Node.ELEMENT_NODE || /\S/.test(node.nodeValue ?? ""))) {
           this.add({ element, nodes: inline.splice(0), code }, listOwnership);
         } else inline.length = 0;
       };
