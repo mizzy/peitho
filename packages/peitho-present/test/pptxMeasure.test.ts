@@ -39,7 +39,7 @@ function layout() {
     borderLeftColor: "rgb(0, 0, 0)", borderTopColor: "rgb(0, 0, 0)",
     borderRightColor: "rgb(0, 0, 0)", borderBottomColor: "rgb(0, 0, 0)",
     borderTopLeftRadius: "0px", borderTopRightRadius: "0px", borderBottomLeftRadius: "0px", borderBottomRightRadius: "0px",
-    paddingLeft: "0px", paddingTop: "0px", paddingRight: "0px", paddingBottom: "0px",
+    paddingLeft: "0px", paddingTop: "0px", paddingRight: "0px", paddingBottom: "0px", paddingInlineStart: "0px",
     marginLeft: "0px", marginTop: "0px", marginRight: "0px", marginBottom: "0px",
     "--peitho-canvas-width": "1280px", "--peitho-canvas-height": "720px"
   };
@@ -89,7 +89,7 @@ function layout() {
       return { data: new Uint8ClampedArray([channel(r), channel(g), channel(b), a]) };
     }
   } as unknown as CanvasRenderingContext2D);
-  Object.defineProperty(document, "fonts", { configurable: true, value: { ready: Promise.resolve(), forEach() {} } });
+  Object.defineProperty(document, "fonts", { configurable: true, value: { ready: Promise.resolve() } });
   const image = (element: HTMLImageElement, complete: boolean, width = 100): void => {
     Object.defineProperties(element, { complete: { configurable: true, value: complete }, naturalWidth: { configurable: true, value: width } });
   };
@@ -161,27 +161,55 @@ it("groups joined list roots without renumbering fragment identities or clamping
   const result = await measured();
   expect(result.pages[0].slots[0].fragments.map(({ id }) => id)).toEqual(["body:0", "body:2", "body:3"]);
   expect(paragraphs(result).map((paragraph) => ({ level: paragraph.level, list: paragraph.list }))).toEqual([
-    { level: 0, list: { ordered: true, start: 32768, continuation: false } },
-    { level: 0, list: { ordered: true, start: null, continuation: true } },
-    { level: 1, list: { ordered: false, start: null, continuation: false } },
-    { level: 0, list: { ordered: true, start: null, continuation: true } },
-    { level: 0, list: { ordered: true, start: null, continuation: false } }
+    { level: 0, list: { ordered: true, start: 32768, continuation: false, hangingPx: 0 } },
+    { level: 0, list: { ordered: true, start: null, continuation: true, hangingPx: 0 } },
+    { level: 1, list: { ordered: false, start: null, continuation: false, hangingPx: 0 } },
+    { level: 0, list: { ordered: true, start: null, continuation: true, hangingPx: 0 } },
+    { level: 0, list: { ordered: true, start: null, continuation: false, hangingPx: 0 } }
   ]);
-  expect(paragraphs(result, 1)[0].list).toEqual({ ordered: true, start: 42, continuation: false });
+  expect(paragraphs(result, 1)[0].list).toEqual({ ordered: true, start: 42, continuation: false, hangingPx: 0 });
   expect(paragraphs(result, 2)).toMatchObject([{ linePitchPx: 30, runs: [], list: { continuation: false } }]);
 });
 
+it.each(["ul", "ol"])("reports the %s marker's hanging room even for a single-level fragment at the text edge", async (tag) => {
+  const browser = layout();
+  const slide = fixture(`<div data-peitho-slot="body" data-peitho-accepts="blocks"><${tag}>
+    <li data-peitho-frag="body:0">First</li><li data-peitho-frag="body:0">Second</li></${tag}></div>`);
+  const list = slide.querySelector(tag)!;
+  browser.styles.set(list, { paddingLeft: "28.5px", paddingInlineStart: "28.5px" });
+  for (const item of list.children) browser.boxes.set(item, rect(138.5, 220, 200, 30));
+  expect(paragraphs(await measured())).toMatchObject([
+    { level: 0, marginLeftPx: 0, list: { hangingPx: 28.5, continuation: false } },
+    { level: 0, marginLeftPx: 0, list: { hangingPx: 28.5, continuation: false } }
+  ]);
+});
+
+it("repeats the owning list's hanging room for continuations before and after a nested list", async () => {
+  const browser = layout();
+  const slide = fixture(`<div data-peitho-slot="body" data-peitho-accepts="blocks"><ol>
+    <li data-peitho-frag="body:0"><p>First</p><p>More</p><ul><li><p>Nested</p><p>More nested</p></li></ul><p>After child</p></li></ol></div>`);
+  browser.styles.set(slide.querySelector("ol")!, { paddingInlineStart: "24.5px" });
+  browser.styles.set(slide.querySelector("ul")!, { direction: "rtl", paddingLeft: "3px", paddingRight: "17.25px", paddingInlineStart: "17.25px" });
+  for (const paragraph of slide.querySelectorAll("p")) browser.styles.set(paragraph, { paddingInlineStart: "99px" });
+  expect(paragraphs(await measured()).map(({ level, list }) => ({ level, hanging: list?.hangingPx, continuation: list?.continuation }))).toEqual([
+    { level: 0, hanging: 24.5, continuation: false }, { level: 0, hanging: 24.5, continuation: true },
+    { level: 1, hanging: 17.25, continuation: false }, { level: 1, hanging: 17.25, continuation: true },
+    { level: 0, hanging: 24.5, continuation: true }
+  ]);
+});
+
 it("reports only shared revealed footnotes, with the first visible rendered ordinal", async () => {
-  layout();
-  fixture(`<div data-peitho-slot="body" data-peitho-accepts="blocks"><div class="peitho-footnotes" data-peitho-frag="body:4"><ol>
+  const browser = layout();
+  const slide = fixture(`<div data-peitho-slot="body" data-peitho-accepts="blocks"><div class="peitho-footnotes" data-peitho-frag="body:4"><ol>
     <li data-reveal-hidden>Future.</li>
     <li><p>Visible.</p><p>Continued.</p></li>
     <li>Next.</li></ol></div></div>`);
+  browser.styles.set(slide.querySelector("ol")!, { paddingInlineStart: "31.25px" });
   const result = await measured();
   expect(paragraphs(result).map(({ list }) => list)).toEqual([
-    { ordered: true, start: 2, continuation: false },
-    { ordered: true, start: null, continuation: true },
-    { ordered: true, start: null, continuation: false }
+    { ordered: true, start: 2, continuation: false, hangingPx: 31.25 },
+    { ordered: true, start: null, continuation: true, hangingPx: 31.25 },
+    { ordered: true, start: null, continuation: false, hangingPx: 31.25 }
   ]);
   expect(JSON.stringify(result)).not.toContain("Future.");
 });
@@ -198,8 +226,8 @@ it("counts joined-list levels from their fragment roots inside a layout list", a
   fixture(`<ul><li><div data-peitho-slot="body" data-peitho-accepts="blocks"><ol start="4">
     <li data-peitho-frag="body:0">Outer<ul><li>Inner</li></ul></li></ol></div></li></ul>`);
   expect(paragraphs(await measured()).map(({ level, list }) => ({ level, list }))).toEqual([
-    { level: 0, list: { ordered: true, start: 4, continuation: false } },
-    { level: 1, list: { ordered: false, start: null, continuation: false } }
+    { level: 0, list: { ordered: true, start: 4, continuation: false, hangingPx: 0 } },
+    { level: 1, list: { ordered: false, start: null, continuation: false, hangingPx: 0 } }
   ]);
 });
 
@@ -209,7 +237,7 @@ it("does not let a layout li own block fragments or increase their list levels",
     <div data-peitho-frag="body:0"><p>Plain</p><ul><li>Item</li></ul></div></div></li></ol>`);
   expect(paragraphs(await measured()).map(({ level, list }) => ({ level, list }))).toEqual([
     { level: 0, list: null },
-    { level: 0, list: { ordered: false, start: null, continuation: false } }
+    { level: 0, list: { ordered: false, start: null, continuation: false, hangingPx: 0 } }
   ]);
 });
 
@@ -262,19 +290,21 @@ it("measures consecutive line pitch, paragraph gaps, empty paragraphs and physic
   browser.styles.set(empty, { lineHeight: "33.25px" });
   const result = paragraphs(await measured());
   expect(result[0]).toMatchObject({ align: "right", linePitchPx: 31.375, spaceBeforePx: 0 });
-  expect(result[1]).toMatchObject({ align: "left", linePitchPx: 40, spaceBeforePx: 5.625 });
+  expect(result[1]).toMatchObject({ align: "left", linePitchPx: 40, spaceBeforePx: 1.3125 });
   expect(result[2]).toMatchObject({ linePitchPx: 33.25, runs: [] });
 });
 
-it("starts paragraph spacing at zero in each fragment", async () => {
+it("measures the first paragraph from each fragment's own top", async () => {
   const browser = layout();
   const slide = fixture(`<div data-peitho-slot="body" data-peitho-accepts="blocks"><p data-peitho-frag="body:0">First.</p><p data-peitho-frag="body:1">Next.</p></div>`);
   const [first, second] = slide.querySelectorAll("p");
+  browser.boxes.set(first, rect(110, 210, 200, 40));
+  browser.boxes.set(second, rect(110, 240, 200, 50));
   browser.lines.set(first.firstChild!, [rect(110, 220, 100, 24)]);
   browser.lines.set(second.firstChild!, [rect(110, 260, 100, 24)]);
   const result = await measured();
-  expect(paragraphs(result, 0)[0].spaceBeforePx).toBe(0);
-  expect(paragraphs(result, 1)[0].spaceBeforePx).toBe(0);
+  expect(paragraphs(result, 0)[0].spaceBeforePx).toBe(7);
+  expect(paragraphs(result, 1)[0].spaceBeforePx).toBe(17);
 });
 
 it.each([25.2, 40])("subtracts the preceding line pitch from paragraph spacing (%s px)", async (pitch) => {
@@ -284,11 +314,117 @@ it.each([25.2, 40])("subtracts the preceding line pitch from paragraph spacing (
   const heading = slide.querySelector("h1")!;
   const next = slide.querySelector("p")!;
   browser.styles.set(heading, { lineHeight: `${pitch}px` });
-  browser.lines.set(heading.firstChild!, [rect(110, 220, 100, 30)]);
-  browser.lines.set(next.firstChild!, [rect(110, 220 + pitch + 3, 100, 24)]);
+  browser.lines.set(heading.firstChild!, [rect(110, 220 + (pitch - 30) / 2, 100, 30)]);
+  browser.lines.set(next.firstChild!, [rect(110, 220 + pitch + 3 + 3, 100, 24)]);
   const result = paragraphs(await measured());
   expect(result[0].spaceBeforePx).toBe(0);
   expect(result[1].spaceBeforePx).toBeCloseTo(3);
+});
+
+it("keeps wrapped lines separate when glyph height exceeds pitch, without chain-merging", async () => {
+  const browser = layout();
+  const slide = fixture(`<div data-peitho-slot="body" data-peitho-accepts="blocks">
+    <blockquote data-peitho-frag="body:0"><p>three wrapped lines</p><p>Second</p></blockquote></div>`);
+  const [first, second] = slide.querySelectorAll("p");
+  // Deliberately differ from the observed pitch so the fallback cannot pass.
+  browser.styles.set(first, { lineHeight: "32px" });
+  browser.lines.set(first.firstChild!, [rect(110, 217.5, 100, 35), rect(110, 247.5, 100, 35), rect(110, 277.5, 50, 35)]);
+  browser.lines.set(second.firstChild!, [rect(110, 317.5, 100, 35)]);
+  expect(paragraphs(await measured())).toMatchObject([
+    { linePitchPx: 30, spaceBeforePx: 0 }, { linePitchPx: 30, spaceBeforePx: 10 }
+  ]);
+});
+
+it("subtracts each paragraph's half-leading before measuring a code title's CSS gap", async () => {
+  const browser = layout();
+  const slide = fixture(`<figure data-peitho-slot="code" data-peitho-accepts="code" data-peitho-frag="code:0">
+    <figcaption>Title</figcaption><pre><code>first\nsecond</code></pre><p>After</p></figure>`);
+  const title = slide.querySelector("figcaption")!;
+  const code = slide.querySelector("code")!;
+  const after = slide.querySelector("p")!;
+  browser.styles.set(title, { fontSize: "16px", lineHeight: "28px" });
+  browser.lines.set(title.firstChild!, [rect(110, 225, 100, 18)]);
+  browser.lines.set(code.firstChild!, [rect(110, 257, 100, 24), rect(110, 287, 100, 24)]);
+  browser.styles.set(after, { fontSize: "12px", lineHeight: "20px" });
+  browser.lines.set(after.firstChild!, [rect(110, 327, 100, 14)]);
+  expect(paragraphs(await measured())).toMatchObject([
+    { spaceBeforePx: 0, linePitchPx: 28 }, { spaceBeforePx: 6, linePitchPx: 30 },
+    { spaceBeforePx: 10, linePitchPx: 20 }
+  ]);
+});
+
+it("reports padded blockquote origins from line-box content, independent of alignment and text-indent", async () => {
+  const browser = layout();
+  const slide = fixture(`<div data-peitho-slot="body" data-peitho-accepts="blocks">
+    <blockquote data-peitho-frag="body:0"><p>Centered</p><p>Next</p></blockquote></div>`);
+  const quote = slide.querySelector("blockquote")!;
+  const [first, second] = slide.querySelectorAll("p");
+  browser.boxes.set(quote, rect(110, 220, 500, 100));
+  browser.styles.set(quote, { borderLeftWidth: "4px", paddingLeft: "18px", borderTopWidth: "2px", paddingTop: "12px" });
+  browser.boxes.set(first, rect(132, 234, 478, 30));
+  browser.styles.set(first, { textAlign: "center", textIndent: "9px" });
+  browser.lines.set(first.firstChild!, [rect(240, 237, 100, 24)]);
+  browser.boxes.set(second, rect(140, 284, 470, 30));
+  browser.lines.set(second.firstChild!, [rect(140, 287, 100, 24)]);
+  expect(paragraphs(await measured())).toMatchObject([
+    { marginLeftPx: 22, spaceBeforePx: 14 }, { marginLeftPx: 30, spaceBeforePx: 20 }
+  ]);
+});
+
+it("preserves footnote top padding and list text indentation at adjacent levels", async () => {
+  const browser = layout();
+  const slide = fixture(`<div data-peitho-slot="body" data-peitho-accepts="blocks">
+    <div class="peitho-footnotes" data-peitho-frag="body:0"><ol><li>Note<ul><li>Nested</li></ul></li></ol></div></div>`);
+  const footnotes = slide.querySelector(".peitho-footnotes")!;
+  const [first, nested] = slide.querySelectorAll("li");
+  browser.boxes.set(footnotes, rect(110, 220, 500, 100));
+  browser.styles.set(footnotes, { paddingTop: "14px" });
+  browser.styles.set(slide.querySelector("ol")!, { paddingLeft: "28px" });
+  browser.styles.set(slide.querySelector("ul")!, { paddingLeft: "24px" });
+  browser.boxes.set(first, rect(138, 234, 472, 60));
+  browser.boxes.set(nested, rect(162, 264, 448, 30));
+  browser.lines.set(first.firstChild!, [rect(138, 237, 100, 24)]);
+  browser.lines.set(nested.firstChild!, [rect(162, 267, 100, 24)]);
+  expect(paragraphs(await measured())).toMatchObject([
+    { level: 0, marginLeftPx: 28, spaceBeforePx: 14 }, { level: 1, marginLeftPx: 52, spaceBeforePx: 0 }
+  ]);
+});
+
+it("uses the shared fragment origin for joined roots and zero indentation for inline ranges", async () => {
+  const browser = layout();
+  const slide = fixture(`<div data-peitho-slot="body" data-peitho-accepts="blocks"><ol>
+    <li data-peitho-frag="body:0">First</li><li data-peitho-frag="body:0">Second</li></ol></div>
+    <h1><span data-peitho-slot="title" data-peitho-accepts="inline"><!--peitho-frag title:0-->Title<!--peitho-frag--></span></h1>`);
+  const [first, second] = slide.querySelectorAll("li");
+  browser.boxes.set(first, rect(130, 230, 500, 30));
+  browser.boxes.set(second, rect(145, 270, 485, 30));
+  browser.lines.set(first.firstChild!, [rect(130, 233, 100, 24)]);
+  browser.lines.set(second.firstChild!, [rect(145, 273, 100, 24)]);
+  const slot = slide.querySelector("h1 > span")!;
+  browser.lines.set(slot.firstChild!, [rect(250, 300, 100, 24)]);
+  browser.lines.set(slot.childNodes[1], [rect(250, 300, 100, 24)]);
+  const result = await measured();
+  expect(paragraphs(result)).toMatchObject([
+    { marginLeftPx: 0, spaceBeforePx: 0 }, { marginLeftPx: 15, spaceBeforePx: 10 }
+  ]);
+  const inline = result.pages[0].slots[1].fragments[0].content;
+  expect(inline).toMatchObject({ paragraphs: [{ marginLeftPx: 0, spaceBeforePx: 0 }] });
+});
+
+it.each([-0.25, -8])("clamps a first line-box top above its fragment to zero (%s px)", async (offset) => {
+  const browser = layout();
+  const slide = fixture(`<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">Text</p>`);
+  browser.lines.set(slide.querySelector("p")!.firstChild!, [rect(110, 220 + offset + 3, 100, 24)]);
+  expect(paragraphs(await measured())[0].spaceBeforePx).toBe(0);
+});
+
+it("uses the content-box top as an empty paragraph's line-box fallback", async () => {
+  const browser = layout();
+  const slide = fixture(`<blockquote data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0"><p></p></blockquote>`);
+  const empty = slide.querySelector("p")!;
+  browser.boxes.set(empty, rect(120, 230, 100, 0));
+  browser.styles.set(empty, { borderTopWidth: "2px", paddingTop: "5px", paddingLeft: "4px" });
+  expect(paragraphs(await measured())[0]).toMatchObject({ marginLeftPx: 14, spaceBeforePx: 17, linePitchPx: 30, runs: [] });
 });
 
 it("uses the blank line box from consecutive br elements to measure line pitch", async () => {
@@ -397,6 +533,23 @@ it("measures native table dimensions, editable cell runs, padding, fill and inde
   expect(result.rows[1].cells[1].paragraphs).toMatchObject([{ runs: [] }]);
 });
 
+it("measures each table paragraph from its own cell's padding origin", async () => {
+  const browser = layout();
+  const slide = fixture(`<table data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0"><tr><td>First</td><td>Second</td></tr></table>`);
+  const [first, second] = slide.querySelectorAll("td");
+  browser.boxes.set(first, rect(110, 220, 200, 60));
+  browser.styles.set(first, { paddingLeft: "8px", paddingTop: "10px", textAlign: "center" });
+  browser.lines.set(first.firstChild!, [rect(150, 241, 100, 24)]);
+  browser.boxes.set(second, rect(310, 220, 200, 60));
+  browser.styles.set(second, { paddingLeft: "6px", paddingTop: "4px", borderLeftWidth: "2px" });
+  browser.lines.set(second.firstChild!, [rect(318, 227, 100, 24)]);
+  const content = (await measured()).pages[0].slots[0].fragments[0].content;
+  expect(content).toMatchObject({ kind: "table", rows: [{ cells: [
+    { paragraphs: [{ marginLeftPx: 0, spaceBeforePx: 8 }] },
+    { paragraphs: [{ marginLeftPx: 2, spaceBeforePx: 0 }] }
+  ] }] });
+});
+
 it("reports the exact picture src attribute and explicitly marked rasters without image data", async () => {
   const browser = layout();
   const slide = fixture(`<div data-peitho-slot="image" data-peitho-accepts="image"><img data-peitho-frag="image:0" src="assets/0123456789abcdef-native.png"><img data-peitho-frag="image:1" data-peitho-pptx-raster src="assets/0123456789abcdef-converted.svg"><div data-peitho-frag="image:2" data-peitho-pptx-raster>Math DOM is not editable text</div></div>`);
@@ -490,7 +643,7 @@ it("measures only root page-number pseudo-elements in the supported used-pixel q
   expect((await measured()).pages[0].pageNumber).toBeNull();
 });
 
-it("omits fixed page-number pseudos on off-viewport slides", async () => {
+it("omits fixed page-number pseudos regardless of the slide's viewport position", async () => {
   const browser = layout();
   const slide = fixture("");
   slide.setAttribute("data-peitho-page-number", "3");
@@ -509,12 +662,52 @@ it("selects the unique measurable pseudo containing the root page number", async
   expect((await measured()).pages[0].pageNumber?.text).toBe("3 / 12");
 });
 
-it("rejects ambiguous measurable page-number pseudos", async () => {
+it("reports null for ambiguous measurable page-number pseudos", async () => {
   const browser = layout();
   const slide = fixture("");
   slide.setAttribute("data-peitho-page-number", "3");
   browser.pseudos.set(slide, { "::before": numberStyle, "::after": numberStyle });
-  await fails(/Ambiguous PPTX page number.*::before.*::after/);
+  expect((await measured()).pages[0].pageNumber).toBeNull();
+  expect(document.documentElement.getAttribute("data-peitho-pptx-measured")).toBe("true");
+});
+
+it.each([2, 6, 20, 26])("matches page %s as a whole numeric token alongside a year footer", async (number) => {
+  const browser = layout();
+  const slide = fixture("");
+  slide.setAttribute("data-peitho-page-number", String(number));
+  browser.pseudos.set(slide, {
+    "::before": { ...numberStyle, content: '"RubyKaigi 2026"' },
+    "::after": { ...numberStyle, content: `"${number} / 30"` }
+  });
+  expect((await measured()).pages[0].pageNumber?.text).toBe(`${number} / 30`);
+});
+
+it.each(["23", "32", "1234"])("does not match page 3 inside the numeric token %s", async (text) => {
+  const browser = layout();
+  const slide = fixture("");
+  slide.setAttribute("data-peitho-page-number", "3");
+  browser.pseudos.set(slide, { "::after": { ...numberStyle, content: `"${text}"` } });
+  expect((await measured()).pages[0].pageNumber).toBeNull();
+});
+
+it("uses the page total token to distinguish two candidates containing the page token", async () => {
+  const browser = layout();
+  const slide = fixture("");
+  slide.setAttribute("data-peitho-page-number", "3");
+  slide.setAttribute("data-peitho-page-total", "12");
+  browser.pseudos.set(slide, {
+    "::before": { ...numberStyle, content: '"3 / 123"' }, "::after": numberStyle
+  });
+  expect((await measured()).pages[0].pageNumber?.text).toBe("3 / 12");
+});
+
+it.each(["3", "3 / 123", "3 / 112", "3 / 9"])("requires a whole page total token when supplied: %s", async (text) => {
+  const browser = layout();
+  const slide = fixture("");
+  slide.setAttribute("data-peitho-page-number", "3");
+  slide.setAttribute("data-peitho-page-total", "12");
+  browser.pseudos.set(slide, { "::after": { ...numberStyle, content: `"${text}"` } });
+  expect((await measured()).pages[0].pageNumber).toBeNull();
 });
 
 it("includes only measurable matching pseudos in the page-number ambiguity check", async () => {
@@ -588,7 +781,7 @@ it("awaits document.fonts.ready and image load events, with no decode call and n
   const decode = vi.fn(() => new Promise(() => {}));
   Object.defineProperty(image, "decode", { value: decode });
   let fontsReady!: () => void;
-  Object.defineProperty(document, "fonts", { configurable: true, value: { ready: new Promise<void>((resolve) => { fontsReady = resolve; }), forEach() {} } });
+  Object.defineProperty(document, "fonts", { configurable: true, value: { ready: new Promise<void>((resolve) => { fontsReady = resolve; }) } });
   const remove = vi.spyOn(image, "removeEventListener");
   const result = measured();
   expect(document.documentElement.hasAttribute("data-peitho-pptx-measured")).toBe(false);
@@ -608,6 +801,31 @@ async function fails(reason: string | RegExp, options?: { timeoutMs?: number }):
   expect(document.documentElement.getAttribute("data-peitho-pptx-measure-error")).toEqual(expect.stringMatching(reason));
   expect(document.documentElement.hasAttribute("data-peitho-pptx-measured")).toBe(false);
 }
+
+it("fails explicitly when document.fonts is unavailable", async () => {
+  layout(); fixture("");
+  Object.defineProperty(document, "fonts", { configurable: true, value: undefined });
+  await fails("PPTX measurement requires document.fonts");
+});
+
+it.each([0, -1, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY])(
+  "rejects invalid timeoutMs before starting readiness timers: %s", async (timeoutMs) => {
+    vi.useFakeTimers();
+    layout(); fixture("");
+    await fails("Invalid PPTX timeoutMs: expected a finite number greater than 0", { timeoutMs });
+    expect(vi.getTimerCount()).toBe(0);
+  }
+);
+
+it.each(["unknown", "Inline", "inline|blocks", "text "])("rejects data-peitho-accepts outside the closed list: %s", async (accepts) => {
+  layout(); fixture(`<div data-peitho-slot="body" data-peitho-accepts="${accepts}"></div>`);
+  await fails(`PPTX slot "body": unsupported data-peitho-accepts ${JSON.stringify(accepts)}`);
+});
+
+it.each(["inline", "blocks", "text", "list", "code", "image"])("accepts the declared slot kind %s", async (accepts) => {
+  layout(); fixture(`<div data-peitho-slot="body" data-peitho-accepts="${accepts}"></div>`);
+  expect((await measured()).pages[0].slots[0].fragments).toEqual([]);
+});
 
 it.each(["already broken", "error event"])("fails the entire measurement on a broken image (%s)", async (mode) => {
   const browser = layout();
@@ -699,7 +917,7 @@ it("preserves prior initialization errors and never marks the failed document me
 it.each([undefined, 42])("times out font readiness with the configured deadline (%s)", async (timeoutMs) => {
   vi.useFakeTimers();
   layout(); fixture("");
-  Object.defineProperty(document, "fonts", { configurable: true, value: { ready: new Promise(() => {}), forEach() {} } });
+  Object.defineProperty(document, "fonts", { configurable: true, value: { ready: new Promise(() => {}) } });
   const delay = timeoutMs ?? 30000;
   const result = fails(`document.fonts.ready timed out after ${delay}ms`, { timeoutMs });
   await vi.advanceTimersByTimeAsync(delay - 1);
@@ -746,7 +964,7 @@ it("starts every slide image eagerly before waiting and ignores images outside m
 
 it("treats rejected font readiness as a terminal measurement error", async () => {
   layout(); fixture("");
-  Object.defineProperty(document, "fonts", { configurable: true, value: { ready: Promise.reject(new Error("Font readiness failed")), forEach() {} } });
+  Object.defineProperty(document, "fonts", { configurable: true, value: { ready: Promise.reject(new Error("Font readiness failed")) } });
   await fails("Font readiness failed");
 });
 

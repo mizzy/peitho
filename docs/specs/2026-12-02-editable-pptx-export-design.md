@@ -159,7 +159,7 @@ BoxStyle        { fill: Option<MeasuredColor>, border: Option<MeasuredBorder>, r
 MeasuredBorder  { color: MeasuredColor, widthPx }
 MeasuredColor   { r, g, b, a }   // sRGB 8-bit channels, alpha 0..=1, normalized by the page script
 MeasuredContent = Text { paragraphs } | Table { columns, rows } | Picture { src } | Raster
-MeasuredParagraph { align: Left | Center | Right | Justify, level, list: Option<ListMarker>, spaceBeforePx, linePitchPx, runs }
+MeasuredParagraph { align: Left | Center | Right | Justify, level, list: Option<ListMarker>, marginLeftPx, spaceBeforePx, linePitchPx, runs }
 MeasuredRun     { text, style: MeasuredRunStyle, href: Option<String>, breakBefore }
 MeasuredRunStyle{ fontFamily (CSS computed list), sizePx, color, bold, italic, underline, strike,
                   letterSpacingPx, baselineShift: None | Super | Sub, highlight: Option<MeasuredColor> }
@@ -187,6 +187,14 @@ Contract decisions fixed here because `bindings/` freezes them (design review
   CSS vertical alignment is already in the measured `y`. A vertically centered
   slot therefore shows up as a per-slide `y` difference, never as a silent
   shift.
+- **Text origin is on the wire, insets stay zero.** `marginLeftPx` is the distance from the fragment rect's left
+  edge (a table cell: its content-box left) to the paragraph's text start, so blockquote and list padding are
+  paragraph left margins (`marL`); `ListMarker.hangingPx` is the list container's inline-start padding, so the
+  marker hangs that far left of the text (`indent` = −hangingPx) and a list shape extends left of its fragment
+  rect by the level-0 value. The first paragraph's `spaceBeforePx` is the distance from the fragment rect's top (a cell: its
+  content-box top) to its first line box; later paragraphs report the gap after the previous paragraph's last
+  line box. Positions are line-box tops (glyph top minus half-leading), never glyph rect gaps. CSS
+  `text-indent` is not represented.
 - **Line spacing uses an absolute distance.** `linePitchPx` is the measured
   distance between consecutive line boxes; Task 12's checked conversion rounds
   it half away from zero to hundredths of a point in `a:lnSpc/a:spcPts`.

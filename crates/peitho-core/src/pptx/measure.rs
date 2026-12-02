@@ -248,7 +248,19 @@ pub struct MeasuredParagraph {
     /// cannot be reported as continuations.
     #[serde(deserialize_with = "required_option")]
     pub list: Option<ListMarker>,
-    /// Finite and nonnegative, in CSS pixels.
+    /// Finite and nonnegative, in CSS pixels. Distance from the fragment rect's
+    /// left edge (for a cell, rect.x + padding.l) to the paragraph's text start
+    /// edge: the line box's content left edge for LTR, excluding any list marker.
+    /// Lists carry their text indentation here; the list marker carries its
+    /// separate hanging offset.
+    /// CSS text-indent is not represented.
+    pub margin_left_px: f64,
+    /// Finite and nonnegative, in CSS pixels. For the first paragraph, distance
+    /// from the fragment rect's top (for a cell, rect.y + padding.t) to its first
+    /// line-box top, clamped at zero only after subtracting that origin, even
+    /// when the line box starts above it. For later paragraphs, distance from
+    /// the previous last line-box top plus its line pitch to this first line-box
+    /// top, without clamping.
     pub space_before_px: f64,
     /// Finite and strictly positive for every paragraph. Consecutive-line-box
     /// distance in CSS pixels; single-line paragraphs and paragraphs with zero
@@ -360,6 +372,14 @@ pub struct ListMarker {
     /// paragraph of an item is not a continuation. Breaks within a block,
     /// including code-block newlines, use counted breaks within its paragraph.
     pub continuation: bool,
+    /// Finite and nonnegative, in CSS pixels. Used inline-start padding of the
+    /// item's own ul/ol container; continuations repeat their owning item's
+    /// value, and footnote entries use their list container.
+    /// The builder places the marker hangingPx to the left of the paragraph's
+    /// text start (`marL` = text start, `indent` = -hangingPx). Because a list
+    /// fragment's rect starts at its top-level items' text edge, the builder
+    /// extends the shape to the left by the level-0 hangingPx.
+    pub hanging_px: f64,
 }
 
 #[cfg_attr(any(test, feature = "ts-bindings"), derive(ts_rs::TS))]
@@ -1891,12 +1911,16 @@ fn validate_paragraphs(
     location: &MeasurementLocation,
 ) -> Result<(), InvalidMeasurement> {
     for paragraph in paragraphs {
+        nonnegative(paragraph.margin_left_px, "paragraph margin left", location)?;
         nonnegative(
             paragraph.space_before_px,
             "paragraph space before",
             location,
         )?;
         positive(paragraph.line_pitch_px, "paragraph line pitch", location)?;
+        if let Some(marker) = &paragraph.list {
+            nonnegative(marker.hanging_px, "list hanging indent", location)?;
+        }
         for run in &paragraph.runs {
             validate_style(&run.style, location)?;
             if let Some(href) = &run.href {
@@ -2044,8 +2068,8 @@ mod tests {
         };
         let paragraph = |text, continuation| {
             serde_json::from_value::<MeasuredParagraph>(serde_json::json!({
-            "align":"left","level":0,"spaceBeforePx":0,"linePitchPx":20,
-            "list":{"ordered":true,"start":if continuation { None } else { Some(4) },"continuation":continuation},
+            "align":"left","level":0,"marginLeftPx":0,"spaceBeforePx":0,"linePitchPx":20,
+            "list":{"ordered":true,"start":if continuation { None } else { Some(4) },"continuation":continuation,"hangingPx":24},
             "runs":[{"text":text,"href":null,"breakBefore":0,"style":{
                 "fontFamily":"Inter","sizePx":16,"color":{"r":0,"g":0,"b":0,"a":1},
                 "bold":false,"italic":false,"underline":false,"strike":false,

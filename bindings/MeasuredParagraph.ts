@@ -18,7 +18,21 @@ level: number,
  */
 list: ListMarker | null, 
 /**
- * Finite and nonnegative, in CSS pixels.
+ * Finite and nonnegative, in CSS pixels. Distance from the fragment rect's
+ * left edge (for a cell, rect.x + padding.l) to the paragraph's text start
+ * edge: the line box's content left edge for LTR, excluding any list marker.
+ * Lists carry their text indentation here; the list marker carries its
+ * separate hanging offset.
+ * CSS text-indent is not represented.
+ */
+marginLeftPx: number, 
+/**
+ * Finite and nonnegative, in CSS pixels. For the first paragraph, distance
+ * from the fragment rect's top (for a cell, rect.y + padding.t) to its first
+ * line-box top, clamped at zero only after subtracting that origin, even
+ * when the line box starts above it. For later paragraphs, distance from
+ * the previous last line-box top plus its line pitch to this first line-box
+ * top, without clamping.
  */
 spaceBeforePx: number, 
 /**

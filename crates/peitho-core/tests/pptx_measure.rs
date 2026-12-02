@@ -132,14 +132,15 @@ fn paragraph(text: &str) -> Value {
             r
         })
         .collect();
-    json!({"align": "left", "level": 0, "list": null,
+    json!({"align": "left", "level": 0, "list": null, "marginLeftPx": 0.0,
         "spaceBeforePx": 0.0, "linePitchPx": 30.31, "runs": runs})
 }
 
 fn item(text: &str, level: usize, ordered: bool, start: Option<u64>) -> Value {
     let mut result = paragraph(text);
     result["level"] = json!(level);
-    result["list"] = json!({"ordered": ordered, "start": start, "continuation": false});
+    result["list"] =
+        json!({"ordered": ordered, "start": start, "continuation": false, "hangingPx": 24.5});
     result
 }
 
@@ -233,6 +234,103 @@ fn reject_wire(value: Value, reason: &str) {
         .unwrap_err()
         .to_string();
     assert!(error.contains(reason), "{error}");
+}
+
+#[test]
+fn pptx_paragraph_origins_are_on_the_wire() {
+    let deck = render(BASELINE);
+    let mut value = serde_json::to_value(baseline()).unwrap();
+    let paragraph = &mut value["pages"][0]["slots"][1]["fragments"][0]["content"]["paragraphs"][0];
+    paragraph["marginLeftPx"] = json!(18.5);
+    paragraph["spaceBeforePx"] = json!(12.25);
+    let measured: PptxMeasurement = serde_json::from_value(value.clone()).unwrap();
+    validate_measurement(&deck, &measured).unwrap();
+    assert_eq!(serde_json::to_value(measured).unwrap(), value);
+}
+
+#[test]
+fn pptx_list_hanging_offsets_are_required_on_the_wire() {
+    let deck = render("# List\n\n- Item\n");
+    for hanging in [0.0, 24.5] {
+        let mut paragraph = item("Item", 0, false, None);
+        paragraph["list"]["hangingPx"] = json!(hanging);
+        let measured = measurement(vec![page(
+            "list",
+            0,
+            vec![fragment(
+                "body:0",
+                json!({"kind":"text","paragraphs":[paragraph]}),
+            )],
+            vec![],
+        )]);
+        validate_measurement(&deck, &measured).unwrap();
+        let mut value = serde_json::to_value(&measured).unwrap();
+        let marker =
+            &mut value["pages"][0]["slots"][1]["fragments"][0]["content"]["paragraphs"][0]["list"];
+        assert_eq!(marker["hangingPx"], json!(hanging));
+        marker.as_object_mut().unwrap().remove("hangingPx");
+        reject_wire(value, "missing field `hangingPx`");
+    }
+}
+
+#[test]
+fn pptx_list_hanging_offsets_reject_negative_and_nonfinite_values() {
+    let deck = render("# List\n\n- Item\n\n  Continued\n");
+    let mut continued = item("Continued", 0, false, None);
+    continued["list"]["continuation"] = json!(true);
+    let measured = measurement(vec![page(
+        "list",
+        0,
+        vec![fragment(
+            "body:0",
+            json!({"kind":"text","paragraphs":[item("Item",0,false,None),continued]}),
+        )],
+        vec![],
+    )]);
+    validate_measurement(&deck, &measured).unwrap();
+    for index in [0, 1] {
+        for hanging in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut bad = measured.clone();
+            let MeasuredContent::Text { paragraphs } =
+                &mut bad.pages[0].slots[1].fragments[0].content
+            else {
+                unreachable!("fixture contains list text");
+            };
+            paragraphs[index].list.as_mut().unwrap().hanging_px = hanging;
+            reject(
+                &deck,
+                &bad,
+                at_fragment("list", 0, "body", "body:0", Some(3)),
+                "list hanging indent must be finite and nonnegative",
+            );
+        }
+    }
+}
+
+#[test]
+fn pptx_paragraph_left_margins_must_be_finite_and_nonnegative() {
+    let deck = render(RICH);
+    for (fragment, line) in [(0, 6), (2, 10)] {
+        for margin in [0.0, 18.5, -0.25, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut measured = rich();
+            let paragraph = match &mut measured.pages[0].slots[1].fragments[fragment].content {
+                MeasuredContent::Text { paragraphs } => &mut paragraphs[0],
+                MeasuredContent::Table { rows, .. } => &mut rows[0].cells[0].paragraphs[0],
+                _ => unreachable!("fixture contains text or a table"),
+            };
+            paragraph.margin_left_px = margin;
+            if margin.is_finite() && margin >= 0.0 {
+                validate_measurement(&deck, &measured).unwrap();
+            } else {
+                reject(
+                    &deck,
+                    &measured,
+                    at_fragment("rich", 0, "body", &format!("body:{fragment}"), Some(line)),
+                    "paragraph margin left must be finite and nonnegative",
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -567,7 +665,8 @@ fn pptx_measurement_serde_is_closed_and_never_defaults_fields() {
         let paragraph =
             &mut value["pages"][0]["slots"][0]["fragments"][0]["content"]["paragraphs"][0];
         paragraph["level"] = json!(9);
-        paragraph["list"] = json!({"ordered": true, "start": start, "continuation": false});
+        paragraph["list"] =
+            json!({"ordered": true, "start": start, "continuation": false, "hangingPx": 24.5});
         paragraph["runs"][0]["breakBefore"] = json!(3);
         paragraph["runs"][0]["style"]["baselineShift"] = json!("super");
         let decoded: PptxMeasurement = serde_json::from_value(value.clone()).unwrap();
@@ -1251,7 +1350,8 @@ fn pptx_list_paragraphs_cannot_smuggle_future_items() {
         let mut value = serde_json::to_value(&m).unwrap();
         let mut extra = paragraph("Future.");
         if continuation {
-            extra["list"] = json!({"ordered":false,"start":null,"continuation":true});
+            extra["list"] =
+                json!({"ordered":false,"start":null,"continuation":true,"hangingPx":24.5});
         }
         value["pages"][1]["slots"][1]["fragments"][0]["content"]["paragraphs"]
             .as_array_mut()
@@ -1290,7 +1390,7 @@ fn pptx_list_markers_follow_the_ir_and_ordered_starts_are_required() {
     let deck = render(BASELINE);
     let mut value = serde_json::to_value(baseline()).unwrap();
     value["pages"][0]["slots"][0]["fragments"][0]["content"]["paragraphs"][0]["list"] =
-        json!({"ordered":false,"start":null,"continuation":false});
+        json!({"ordered":false,"start":null,"continuation":false,"hangingPx":24.5});
     reject(
         &deck,
         &serde_json::from_value(value).unwrap(),

@@ -33,8 +33,9 @@
  *   stepState.ts's data-reveal-hidden subtree is intentionally excluded. Unexpected
  *   CSS hiding leaves an incomplete (zero-extent) fragment for Rust to reject.
  * - A page-number candidate is a measurable root ::before/::after whose text
- *   contains the root's data-peitho-page-number value. Exactly one is reported;
- *   none means null; two is an error. Only absolute, untransformed pseudos with
+ *   contains the root's data-peitho-page-number as a whole numeric token, plus
+ *   data-peitho-page-total when present. Exactly one is reported; zero or two
+ *   means null. Only absolute, untransformed pseudos with
  *   used-px left/top/width/height and quoted-string content are supported. They use
  *   a positioned root's padding edge, including margins, border/padding and
  *   box-sizing. Other shapes have no page-number measurement.
@@ -90,6 +91,9 @@ export async function measurePptx(
   try {
     const prior = terminalError(doc);
     if (prior !== null) throw new Error(prior);
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+      throw new Error("Invalid PPTX timeoutMs: expected a finite number greater than 0");
+    }
     const win = doc.defaultView;
     if (!win) throw new Error("PPTX measurement requires a document with a defaultView");
     const slides = Array.from(doc.querySelectorAll("section.peitho-slide"));
@@ -125,7 +129,7 @@ async function waitForPptxFonts(
   timeoutMs: number,
   cleanups: Array<() => void>
 ): Promise<void> {
-  if (!doc.fonts) return;
+  if (!doc.fonts) throw new Error("PPTX measurement requires document.fonts");
   let timer: number | undefined;
   const cleanup = (): void => win.clearTimeout(timer);
   cleanups.push(cleanup);
@@ -269,6 +273,9 @@ class Measurement {
     if (!accepts || roots.some((root) => root.getAttribute("data-peitho-accepts") !== accepts)) {
       throw new Error(`PPTX slot ${JSON.stringify(name)}: missing or inconsistent data-peitho-accepts`);
     }
+    if (!["inline", "blocks", "text", "list", "code", "image"].includes(accepts)) {
+      throw new Error(`PPTX slot ${JSON.stringify(name)}: unsupported data-peitho-accepts ${JSON.stringify(accepts)}`);
+    }
     const sources = new Map<string, FragmentSource>();
     const source = (id: string): FragmentSource => {
       let value = sources.get(id);
@@ -379,9 +386,11 @@ class Measurement {
       const boxes = walker.rangeRects.get(range) ?? Array.from(range.getClientRects());
       rects.push(...boxes.map((rect) => this.relative(rect)));
     }
+    const rect = union(rects);
+    if (content.kind === "text") walker.place(rect);
     const hidden = walker.unpainted || source.roots.some((root) => !this.painted(root));
     return {
-      id: source.id, rect: hidden ? { x: 0, y: 0, w: 0, h: 0 } : union(rects),
+      id: source.id, rect: hidden ? { x: 0, y: 0, w: 0, h: 0 } : rect,
       box: source.ranges.length || source.roots.length !== 1 ? this.emptyBox() : this.box(element),
       content, decorations: raster ? [] : this.decorations(source)
     };
@@ -624,25 +633,35 @@ class Measurement {
     if (!["left", "right", "center", "justify"].includes(align)) {
       throw new Error(`Unsupported computed PPTX text-align: ${JSON.stringify(style.textAlign)}`);
     }
-    const lines: Array<{ top: number; bottom: number }> = [];
+    const lines: DOMRect[] = [];
     for (const rect of rects.filter((rect) => rect.height > 0).sort((a, b) => a.top - b.top)) {
       const previous = lines.at(-1);
-      if (previous && rect.top < previous.bottom && rect.bottom > previous.top) {
-        previous.bottom = Math.max(previous.bottom, rect.bottom);
-      } else lines.push({ top: rect.top, bottom: rect.bottom });
+      const midpoint = rect.top + rect.height / 2;
+      // Anchor each group to its first rect: overlapping font content areas can
+      // be taller than the pitch, so expanding the group would chain-merge lines.
+      if (!previous || midpoint < previous.top || midpoint >= previous.bottom) lines.push(rect);
     }
-    const firstLineTop = lines[0]?.top ?? source.element.getBoundingClientRect().top;
+    const linePitchPx = lines.length > 1 ? lines[1].top - lines[0].top : this.lineHeight(source.element);
+    const content = this.contentBox(source.element);
+    const lineBoxTop = (rect: DOMRect): number => rect.top - this.origin.top - (linePitchPx - rect.height) / 2;
+    // Empty paragraphs have no glyph rect; their content-box top is already a
+    // line-box top, so it needs no half-leading correction.
+    const firstLineTop = lines.length ? lineBoxTop(lines[0]) : content.y;
+    const left = source.range && rects.length
+      ? Math.min(...rects.map((rect) => rect.left)) - this.origin.left : content.x;
     return {
       firstLineTop,
-      lastLineTop: lines.at(-1)?.top ?? firstLineTop,
-      paragraph: { align: align as MeasuredParagraph["align"], level: 0, list: null, spaceBeforePx: 0,
-        linePitchPx: lines.length > 1 ? lines[1].top - lines[0].top : this.lineHeight(source.element), runs }
+      lastLineTop: lines.length ? lineBoxTop(lines.at(-1)!) : firstLineTop,
+      // Origins remain slide-relative until the fragment's full union is known.
+      paragraph: { align: align as MeasuredParagraph["align"], level: 0, list: null,
+        marginLeftPx: left, spaceBeforePx: 0, linePitchPx, runs }
     };
   }
 
   private pageNumber(): MeasuredPageNumber | null {
     const number = this.slide.getAttribute("data-peitho-page-number");
     if (number === null || !number.trim()) return null;
+    const total = this.slide.getAttribute("data-peitho-page-total");
     const candidates: MeasuredPageNumber[] = [];
     for (const pseudo of ["::before", "::after"]) {
       const style = this.win.getComputedStyle(this.slide, pseudo);
@@ -654,7 +673,8 @@ class Measurement {
       const values = [style.left, style.top, style.width, style.height];
       if (values.some((value) => !/^-?(?:\d+(?:\.\d*)?|\.\d+)px$/.test(value))) continue;
       const text = quotedContent(style.content);
-      if (text === null || !text.includes(number)) continue;
+      if (text === null || !hasNumericToken(text, number)
+        || (total !== null && !hasNumericToken(text, total))) continue;
       const [left, top, width, height] = values.map((value) => px(value, "page number geometry"));
       const extras = SIDES.map((side) => px(style[`padding${side}`], "page number padding")
         + px(style[`border${side}Width`], "page number border"));
@@ -673,11 +693,12 @@ class Measurement {
         style: run
       });
     }
-    if (candidates.length > 1) {
-      throw new Error(`Ambiguous PPTX page number ${JSON.stringify(number)}: both ::before and ::after are measurable`);
-    }
-    return candidates[0] ?? null;
+    return candidates.length === 1 ? candidates[0] : null;
   }
+}
+
+function hasNumericToken(text: string, value: string): boolean {
+  return /^\d+$/.test(value) && (text.match(/\d+/g)?.includes(value) ?? false);
 }
 
 /** CSS quoted strings only; unresolved counter()/attr()/url() cannot be measured. */
@@ -727,7 +748,22 @@ class TextMeasurement {
     this.flow = undefined;
     this.add({ element, nodes: Array.from(element.childNodes), code: false }, false);
     this.flow = undefined;
-    return this.paragraphs.slice(before);
+    const paragraphs = this.paragraphs.slice(before);
+    const rect = this.measurement.rect(element);
+    const style = this.measurement.style(element);
+    this.place({ x: rect.x + px(style.paddingLeft, "cell padding-left"),
+      y: rect.y + px(style.paddingTop, "cell padding-top") }, paragraphs);
+    return paragraphs;
+  }
+
+  /** Apply the final fragment union, or the cell's separately reported padding. */
+  place(origin: Pick<Rect, "x" | "y">, paragraphs = this.paragraphs): void {
+    for (const paragraph of paragraphs) {
+      paragraph.marginLeftPx = Math.max(0, paragraph.marginLeftPx - origin.x);
+    }
+    // Inline fragments can begin inside a glyph's content area. Clamp only the
+    // first paragraph's top offset after subtracting the complete origin.
+    if (paragraphs.length) paragraphs[0].spaceBeforePx = Math.max(0, paragraphs[0].spaceBeforePx - origin.y);
   }
 
   private block(element: Element): void {
@@ -760,7 +796,7 @@ class TextMeasurement {
     else if (!element.matches(BLOCK) && element.childNodes.length === 0) this.add({ element, nodes: [], code: false });
   }
 
-  private add(source: ParagraphSource, listOwnership = true): void {
+  private readRuns(source: ParagraphSource): { runs: MeasuredRun[]; rects: DOMRect[]; revealSkipped: boolean } {
     const runs: MeasuredRun[] = [];
     const rects: DOMRect[] = [];
     let breaks = 0;
@@ -837,33 +873,40 @@ class TextMeasurement {
         previous.text += run.text;
       } else merged.push(run);
     }
+    return { runs: merged, rects, revealSkipped };
+  }
+
+  private add(source: ParagraphSource, listOwnership = true): void {
+    const { runs, rects, revealSkipped } = this.readRuns(source);
     const geometry = source.range && !revealSkipped ? Array.from(source.range.getClientRects()) : rects;
     if (source.range) this.rangeRects.set(source.range, geometry);
-    const { paragraph, firstLineTop, lastLineTop } = this.measurement.paragraph(source, merged, rects);
+    const { paragraph, firstLineTop, lastLineTop } = this.measurement.paragraph(source, runs, rects);
     paragraph.spaceBeforePx = this.flow
-      ? Math.max(0, firstLineTop - this.flow.lastLineTop - this.flow.linePitchPx) : 0;
+      ? firstLineTop - this.flow.lastLineTop - this.flow.linePitchPx : firstLineTop;
     this.flow = { lastLineTop, linePitchPx: paragraph.linePitchPx };
-    if (listOwnership) {
-      const item = this.closestWithinFragment(source.element, "li");
-      const list = item?.parentElement;
-      if (item && list?.matches("ol,ul") && (this.root.contains(list) || item === this.root)) {
-        const count = this.itemCounts.get(item) ?? 0;
-        const ordered = list.matches("ol");
-        const start = ordered && !this.startedLists.has(list)
-          ? ordinal(item as HTMLLIElement, list as HTMLOListElement) : null;
-        this.startedLists.add(list);
-        let level = 0;
-        for (let parent = item === this.root ? null : item.parentElement;
-          parent && this.root.contains(parent); parent = parent.parentElement) {
-          if (parent.matches("li")) level += 1;
-          if (parent === this.root) break;
-        }
-        paragraph.level = level;
-        paragraph.list = { ordered, start, continuation: count > 0 };
-        this.itemCounts.set(item, count + 1);
-      }
-    }
+    if (listOwnership) this.assignList(paragraph, source.element);
     this.paragraphs.push(paragraph);
+  }
+
+  private assignList(paragraph: MeasuredParagraph, element: Element): void {
+    const item = this.closestWithinFragment(element, "li");
+    const list = item?.parentElement;
+    if (!item || !list?.matches("ol,ul") || (!this.root.contains(list) && item !== this.root)) return;
+    const count = this.itemCounts.get(item) ?? 0;
+    const ordered = list.matches("ol");
+    const start = ordered && !this.startedLists.has(list)
+      ? ordinal(item as HTMLLIElement, list as HTMLOListElement) : null;
+    this.startedLists.add(list);
+    let level = 0;
+    for (let parent = item === this.root ? null : item.parentElement;
+      parent && this.root.contains(parent); parent = parent.parentElement) {
+      if (parent.matches("li")) level += 1;
+      if (parent === this.root) break;
+    }
+    paragraph.level = level;
+    paragraph.list = { ordered, start, continuation: count > 0,
+      hangingPx: px(this.measurement.style(list).paddingInlineStart, "list padding-inline-start") };
+    this.itemCounts.set(item, count + 1);
   }
 
   private closestWithinFragment(element: Element, selector: string): Element | null {

@@ -20,4 +20,14 @@ start: number | null,
  * paragraph of an item is not a continuation. Breaks within a block,
  * including code-block newlines, use counted breaks within its paragraph.
  */
-continuation: boolean, };
+continuation: boolean, 
+/**
+ * Finite and nonnegative, in CSS pixels. Used inline-start padding of the
+ * item's own ul/ol container; continuations repeat their owning item's
+ * value, and footnote entries use their list container.
+ * The builder places the marker hangingPx to the left of the paragraph's
+ * text start (`marL` = text start, `indent` = -hangingPx). Because a list
+ * fragment's rect starts at its top-level items' text edge, the builder
+ * extends the shape to the left by the level-0 hangingPx.
+ */
+hangingPx: number, };
