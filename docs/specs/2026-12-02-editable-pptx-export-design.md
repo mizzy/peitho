@@ -397,7 +397,7 @@ renderer reads `public_reveal`" sentence is updated in the same PR.
   `DesignParts` to the caller's closure, which adds slides (or nothing, for a
   design-only package) before `finish()`. A function returning a package
   together with handles cannot be expressed with a lifetime brand, and
-  supplying the bodies separately from `build_design` would let two different
+  supplying the bodies separately from `pptx::design::build` would let two different
   `DesignInput`s meet in one package.
 
 #151's measured cause is the regression test: the notes master owns its own
