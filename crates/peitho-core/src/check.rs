@@ -4,10 +4,7 @@ use crate::{
     domain::{Accepts, FragmentKind, SlotName, SourceFragment},
     error::{BuildError, ErrorKind, Result},
     layout::Layout,
-    phase::{
-        Checked, CheckedSlide, CheckedSlot, Deck, Mapped, MappedSlide, MappedSlot,
-        UnassignedFragment,
-    },
+    phase::{Checked, CheckedSlide, Deck, Mapped, MappedSlide, MappedSlot, UnassignedFragment},
 };
 
 pub fn check_deck(deck: Deck<Mapped>) -> Result<Deck<Checked>> {
@@ -17,70 +14,35 @@ pub fn check_deck(deck: Deck<Mapped>) -> Result<Deck<Checked>> {
         let slide_number = slide.source_index + 1;
         let slide_key = slide.key.as_str().to_owned();
         check_slide(&slide).map_err(|err| err.with_slide(slide_number, Some(&slide_key)))?;
-        let mut mapped_slots = slide.slots;
-        let checked_slots = slide
-            .layout
-            .slots()
-            .iter()
-            .map(|(slot, contract)| {
-                let (checked_contract, fragments) = mapped_slots
-                    .remove(slot)
-                    .map(|mapped_slot| {
-                        (
-                            mapped_slot.contract().clone(),
-                            mapped_slot.fragments().to_vec(),
-                        )
-                    })
-                    .unwrap_or_else(|| (contract.clone(), Vec::new()));
-                (slot.clone(), CheckedSlot::new(checked_contract, fragments))
-            })
+        let fragments_by_slot = slide
+            .slots
+            .into_iter()
+            .map(|(name, mapped_slot)| (name, mapped_slot.fragments().to_vec()))
             .collect();
-        check_no_unknown_mapped_slots(&mapped_slots, &slide.layout)
-            .map_err(|err| err.with_slide(slide_number, Some(&slide_key)))?;
-        slides.push(CheckedSlide::new(
-            slide.index,
-            slide.source_index,
-            slide.key,
-            slide.layout,
-            checked_slots,
-            slide.skip,
-            slide.step_count,
-            slide.page_number_hidden,
-            slide.notes,
-        ));
+        slides.push(
+            CheckedSlide::new(
+                slide.index,
+                slide.source_index,
+                slide.key,
+                slide.layout,
+                fragments_by_slot,
+                slide.skip,
+                slide.step_count,
+                slide.page_number_hidden,
+                slide.notes,
+            )
+            .map_err(|err| err.with_slide(slide_number, Some(&slide_key)))?,
+        );
     }
     Ok(Deck::checked(settings, slides))
-}
-
-fn check_no_unknown_mapped_slots(
-    mapped_slots: &BTreeMap<SlotName, MappedSlot>,
-    layout: &Layout,
-) -> Result<()> {
-    if mapped_slots.is_empty() {
-        return Ok(());
-    }
-    let names = mapped_slots
-        .keys()
-        .map(SlotName::as_str)
-        .collect::<Vec<_>>()
-        .join(", ");
-    Err(BuildError::new(
-        ErrorKind::Layout,
-        None,
-        format!(
-            "mapped slide for layout '{}' contains slot(s) not declared by layout: {names}",
-            layout.name()
-        ),
-        "keep mapping output synchronized with the layout slot contracts",
-    ))
 }
 
 /// Validate one mapped slide against the layout it carries. Also used by
 /// dispatch to probe whether a slide structurally fits a candidate layout,
 /// so there is exactly one source of contract truth.
 pub(crate) fn check_slide(slide: &MappedSlide) -> Result<()> {
-    check_accepts(&slide.slots)?;
-    check_revealed_inline_slots(&slide.slots)?;
+    check_accepts(&slide.slots, &slide.layout)?;
+    check_revealed_inline_slots(&slide.slots, &slide.layout)?;
     check_arity(&slide.slots, &slide.layout)?;
     check_no_unassigned(&slide.unassigned, &slide.layout)
 }
@@ -119,9 +81,11 @@ fn no_slot_accepts<S>(layout: &Layout, fragment: &SourceFragment<S>, help: Strin
     )
 }
 
-fn check_accepts(slots: &BTreeMap<SlotName, MappedSlot>) -> Result<()> {
+fn check_accepts(slots: &BTreeMap<SlotName, MappedSlot>, layout: &Layout) -> Result<()> {
     for (slot, mapped_slot) in slots {
-        let contract = mapped_slot.contract();
+        let Some(contract) = layout.slot_by_name(slot) else {
+            continue;
+        };
         for fragment in mapped_slot.fragments() {
             if !accepts_fragment(contract.accepts, fragment) {
                 return Err(BuildError::new(
@@ -165,11 +129,15 @@ fn accepts_fragment(accepts: Accepts, fragment: &SourceFragment) -> bool {
     )
 }
 
-fn check_revealed_inline_slots(slots: &BTreeMap<SlotName, MappedSlot>) -> Result<()> {
-    for mapped_slot in slots.values() {
-        if !matches!(mapped_slot.contract().accepts, Accepts::Inline)
-            || mapped_slot.fragments().len() <= 1
-        {
+fn check_revealed_inline_slots(
+    slots: &BTreeMap<SlotName, MappedSlot>,
+    layout: &Layout,
+) -> Result<()> {
+    for (slot, mapped_slot) in slots {
+        let Some(contract) = layout.slot_by_name(slot) else {
+            continue;
+        };
+        if !matches!(contract.accepts, Accepts::Inline) || mapped_slot.fragments().len() <= 1 {
             continue;
         }
         if let Some(fragment) = mapped_slot
@@ -189,7 +157,7 @@ fn check_revealed_inline_slots(slots: &BTreeMap<SlotName, MappedSlot>) -> Result
 }
 
 fn check_arity(slots: &BTreeMap<SlotName, MappedSlot>, layout: &Layout) -> Result<()> {
-    for (slot, contract) in layout.slots() {
+    for (slot, contract) in layout.slots().iter() {
         let count = slots
             .get(slot)
             .map(|mapped| mapped.fragments().len())
@@ -238,7 +206,7 @@ fn check_no_unassigned(unassigned: &[UnassignedFragment], layout: &Layout) -> Re
 mod tests {
     use super::*;
     use crate::{
-        domain::{Arity, FootnoteEntry, RawImagePath, SlideKey, SlotContract},
+        domain::{FootnoteEntry, RawImagePath, SlideKey},
         error::ErrorKind,
         layout::parse_layout,
         mapping::map_by_convention,
@@ -266,7 +234,7 @@ mod tests {
         )
         .unwrap();
         let slot = SlotName::new(slot_name).unwrap();
-        let mut mapped_slot = MappedSlot::new(layout.slot(slot_name).unwrap().clone());
+        let mut mapped_slot = MappedSlot::new();
         mapped_slot.push(SourceFragment::math(
             7,
             r#"<span class="katex-display">math html</span>"#,
@@ -304,7 +272,7 @@ mod tests {
         )
         .unwrap();
         let slot = SlotName::new(slot_name).unwrap();
-        let mut mapped_slot = MappedSlot::new(layout.slot(slot_name).unwrap().clone());
+        let mut mapped_slot = MappedSlot::new();
         mapped_slot.push(SourceFragment::embed_card(
             9,
             "<article>card</article>",
@@ -342,7 +310,7 @@ mod tests {
         )
         .unwrap();
         let slot = SlotName::new(slot_name).unwrap();
-        let mut mapped_slot = MappedSlot::new(layout.slot(slot_name).unwrap().clone());
+        let mut mapped_slot = MappedSlot::new();
         mapped_slot.push(SourceFragment::generic_embed_card(
             11,
             None::<RawImagePath>,
@@ -385,7 +353,7 @@ mod tests {
         )
         .unwrap();
         let slot = SlotName::new(slot_name).unwrap();
-        let mut mapped_slot = MappedSlot::new(layout.slot(slot_name).unwrap().clone());
+        let mut mapped_slot = MappedSlot::new();
         mapped_slot.push(SourceFragment::footnotes(
             7,
             vec![FootnoteEntry::new(1, "note", "Footnote body.", 7, None)],
@@ -591,7 +559,12 @@ mod tests {
         assert_eq!(checked.checked_slides()[0].slots().len(), 1);
         let body = SlotName::new("body").unwrap();
         assert!(matches!(
-            checked.checked_slides()[0].slots()[&body].fragments()[0].kind(),
+            checked.checked_slides()[0]
+                .slots()
+                .get(&body)
+                .unwrap()
+                .fragments()[0]
+                .kind(),
             FragmentKind::Math { .. }
         ));
     }
@@ -602,7 +575,12 @@ mod tests {
         let body = SlotName::new("body").unwrap();
 
         assert!(matches!(
-            checked.checked_slides()[0].slots()[&body].fragments()[0].kind(),
+            checked.checked_slides()[0]
+                .slots()
+                .get(&body)
+                .unwrap()
+                .fragments()[0]
+                .kind(),
             FragmentKind::EmbedCard { .. }
         ));
     }
@@ -612,7 +590,12 @@ mod tests {
         let checked = check_deck(mapped_deck_with_generic_card_slot("body", "blocks")).unwrap();
         let body = SlotName::new("body").unwrap();
         assert!(matches!(
-            checked.checked_slides()[0].slots()[&body].fragments()[0].kind(),
+            checked.checked_slides()[0]
+                .slots()
+                .get(&body)
+                .unwrap()
+                .fragments()[0]
+                .kind(),
             FragmentKind::GenericEmbedCard { .. }
         ));
 
@@ -661,7 +644,12 @@ mod tests {
         assert_eq!(checked.checked_slides()[0].slots().len(), 1);
         let body = SlotName::new("body").unwrap();
         assert!(matches!(
-            checked.checked_slides()[0].slots()[&body].fragments()[0].kind(),
+            checked.checked_slides()[0]
+                .slots()
+                .get(&body)
+                .unwrap()
+                .fragments()[0]
+                .kind(),
             FragmentKind::Footnotes { .. }
         ));
     }
@@ -786,6 +774,36 @@ mod tests {
     }
 
     #[test]
+    fn arity_error_reports_first_violating_slot_in_declaration_order() {
+        let layout = parse_layout(
+            "title-body-image",
+            r#"<section>
+               <slot name="title" accepts="inline" arity="1"></slot>
+               <slot name="body" accepts="blocks" arity="1..*"></slot>
+               <slot name="image" accepts="image" arity="1"></slot>
+               </section>"#,
+        )
+        .unwrap();
+        let mapped = map_by_convention(
+            parse_markdown(
+                "![Image](image.png)",
+                &crate::highlight::Highlighter::defaults(),
+            )
+            .unwrap(),
+            &layout,
+        )
+        .unwrap();
+
+        let err = check_deck(mapped).unwrap_err();
+
+        assert_eq!(err.kind, ErrorKind::Arity);
+        assert_eq!(
+            err.message,
+            "slot 'title' got 0 item(s), but layout 'title-body-image' allows 1"
+        );
+    }
+
+    #[test]
     fn no_slot_error_for_unassigned_code_names_layout() {
         let layout = parse_layout(
             "title-body",
@@ -861,8 +879,7 @@ mod tests {
         assert!(accepts_fragment(Accepts::Image, &image));
         assert!(!accepts_fragment(Accepts::Blocks, &image));
 
-        let contract = layout.slot_by_name(&hero).unwrap().clone();
-        let mut mapped_slot = MappedSlot::new(contract);
+        let mut mapped_slot = MappedSlot::new();
         mapped_slot.push(image);
         let mut slots = BTreeMap::new();
         slots.insert(hero, mapped_slot);
@@ -883,7 +900,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_mapped_slot_not_declared_by_layout_before_checked_conversion() {
+    fn rejects_mapped_slot_not_declared_by_layout_during_checked_conversion() {
         let layout = parse_layout(
             "title-only",
             r#"<section><slot name="title" accepts="inline" arity="1"></slot></section>"#,
@@ -891,13 +908,9 @@ mod tests {
         .unwrap();
         let title = SlotName::new("title").unwrap();
         let extra = SlotName::new("extra").unwrap();
-        let mut title_slot = MappedSlot::new(layout.slot_by_name(&title).unwrap().clone());
+        let mut title_slot = MappedSlot::new();
         title_slot.push(SourceFragment::heading(1, 1, "# Title", "Title"));
-        let mut extra_slot = MappedSlot::new(SlotContract {
-            name: extra.clone(),
-            accepts: Accepts::Blocks,
-            arity: Arity::ZeroOrMore,
-        });
+        let mut extra_slot = MappedSlot::new();
         extra_slot.push(SourceFragment::paragraph(3, "Should not disappear"));
         let mut slots = BTreeMap::new();
         slots.insert(title, title_slot);
@@ -918,16 +931,13 @@ mod tests {
             }],
         );
 
+        check_slide(&mapped.mapped_slides()[0]).unwrap();
         let err = check_deck(mapped).unwrap_err();
 
         assert_eq!(err.kind, ErrorKind::Layout);
-        assert!(err.to_string().contains("slide 1 ('title')"));
-        assert!(err
-            .to_string()
-            .contains("slot(s) not declared by layout: extra"));
         assert_eq!(
-            err.help,
-            "keep mapping output synchronized with the layout slot contracts"
+            err.to_string(),
+            "slide 1 ('title'): mapped slide for layout 'title-only' contains slot(s) not declared by layout: extra\n  = help: keep mapping output synchronized with the layout slot contracts"
         );
     }
 

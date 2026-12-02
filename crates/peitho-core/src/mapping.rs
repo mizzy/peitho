@@ -277,17 +277,17 @@ fn map_slide(slide: &ParsedSlide, layout: &Layout) -> Result<MappedSlide> {
     for fragment in slide.fragments.iter().cloned() {
         if let FragmentKind::SlotGroup { name, children } = fragment.kind() {
             let target = name.as_slot_name().clone();
-            let Some(contract) = layout.slot_by_name(&target).cloned() else {
+            if layout.slot_by_name(&target).is_none() {
                 return Err(unknown_explicit_slot_error(
                     &target,
                     fragment.line(),
                     layout,
                 ));
-            };
+            }
             for child in children.iter().cloned() {
                 slots
                     .entry(target.clone())
-                    .or_insert_with(|| MappedSlot::new(contract.clone()))
+                    .or_insert_with(MappedSlot::new)
                     .push(child);
             }
             continue;
@@ -322,10 +322,10 @@ fn map_slide(slide: &ParsedSlide, layout: &Layout) -> Result<MappedSlide> {
             }
             FragmentKind::SlotGroup { .. } => unreachable!("handled above"),
         };
-        if let Some(contract) = layout.slot_by_name(&target).cloned() {
+        if layout.slot_by_name(&target).is_some() {
             slots
                 .entry(target.clone())
-                .or_insert_with(|| MappedSlot::new(contract))
+                .or_insert_with(MappedSlot::new)
                 .push(fragment);
         } else {
             unassigned.push(UnassignedFragment::new(target, fragment));
@@ -347,12 +347,13 @@ fn map_slide(slide: &ParsedSlide, layout: &Layout) -> Result<MappedSlide> {
 }
 
 fn unknown_explicit_slot_error(target: &SlotName, line: usize, layout: &Layout) -> BuildError {
-    let known = layout
+    let mut known = layout
         .slots()
         .keys()
         .map(SlotName::as_str)
-        .collect::<Vec<_>>()
-        .join(", ");
+        .collect::<Vec<_>>();
+    known.sort_unstable();
+    let known = known.join(", ");
     BuildError::new(
         ErrorKind::Layout,
         Some(line),
@@ -376,11 +377,12 @@ fn image_slot_name(layout: &Layout, fragment: &SourceFragment) -> Result<SlotNam
         [] => Err(no_image_slot_error(layout, fragment)),
         [slot] => Ok(slot.name.clone()),
         many => {
-            let names = many
+            let mut names = many
                 .iter()
                 .map(|slot| slot.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
+                .collect::<Vec<_>>();
+            names.sort_unstable();
+            let names = names.join(", ");
             Err(BuildError::new(
                 ErrorKind::Layout,
                 Some(line),
@@ -508,11 +510,11 @@ mod tests {
 
         assert_eq!(slide.step_count, 2);
         assert_eq!(
-            slide.slots[&body].fragments()[0].reveal_span(),
+            slide.slots.get(&body).unwrap().fragments()[0].reveal_span(),
             Some(RevealSpan { start: 1, len: 1 })
         );
         assert_eq!(
-            slide.slots[&code].fragments()[0].reveal_span(),
+            slide.slots.get(&code).unwrap().fragments()[0].reveal_span(),
             Some(RevealSpan { start: 2, len: 1 })
         );
     }
@@ -558,7 +560,11 @@ mod tests {
 
         let mapped = map_by_convention(deck, &layout).unwrap();
         let body = SlotName::new("body").unwrap();
-        let fragments = mapped.mapped_slides()[0].slots[&body].fragments();
+        let fragments = mapped.mapped_slides()[0]
+            .slots
+            .get(&body)
+            .unwrap()
+            .fragments();
 
         assert!(matches!(fragments[0].kind(), FragmentKind::Math { .. }));
         assert!(matches!(
@@ -922,19 +928,28 @@ mod tests {
         let slide = &mapped.mapped_slides()[0];
 
         assert_eq!(
-            slide.slots[&SlotName::new("title").unwrap()]
+            slide
+                .slots
+                .get(&SlotName::new("title").unwrap())
+                .unwrap()
                 .fragments()
                 .len(),
             1
         );
         assert_eq!(
-            slide.slots[&SlotName::new("body").unwrap()]
+            slide
+                .slots
+                .get(&SlotName::new("body").unwrap())
+                .unwrap()
                 .fragments()
                 .len(),
             1
         );
         assert_eq!(
-            slide.slots[&SlotName::new("code").unwrap()]
+            slide
+                .slots
+                .get(&SlotName::new("code").unwrap())
+                .unwrap()
                 .fragments()
                 .len(),
             1
@@ -982,8 +997,8 @@ mod tests {
         let slide = &mapped.mapped_slides()[0];
         let body = SlotName::new("body").unwrap();
 
-        assert_eq!(slide.slots[&body].fragments().len(), 1);
-        match slide.slots[&body].fragments()[0].kind() {
+        assert_eq!(slide.slots.get(&body).unwrap().fragments().len(), 1);
+        match slide.slots.get(&body).unwrap().fragments()[0].kind() {
             FragmentKind::Math { html } => {
                 assert_eq!(html, r#"<span class="katex-display">math html</span>"#);
             }
@@ -1029,7 +1044,7 @@ mod tests {
         let body = SlotName::new("body").unwrap();
 
         assert!(matches!(
-            slide.slots[&body].fragments()[0].kind(),
+            slide.slots.get(&body).unwrap().fragments()[0].kind(),
             FragmentKind::EmbedCard { .. }
         ));
         assert!(slide.unassigned.is_empty());
@@ -1077,13 +1092,13 @@ mod tests {
         let body = SlotName::new("body").unwrap();
         let footnotes = SlotName::new("footnotes").unwrap();
 
-        assert_eq!(slide.slots[&body].fragments().len(), 1);
+        assert_eq!(slide.slots.get(&body).unwrap().fragments().len(), 1);
         assert!(matches!(
-            slide.slots[&body].fragments()[0].kind(),
+            slide.slots.get(&body).unwrap().fragments()[0].kind(),
             FragmentKind::Paragraph
         ));
-        assert_eq!(slide.slots[&footnotes].fragments().len(), 1);
-        match slide.slots[&footnotes].fragments()[0].kind() {
+        assert_eq!(slide.slots.get(&footnotes).unwrap().fragments().len(), 1);
+        match slide.slots.get(&footnotes).unwrap().fragments()[0].kind() {
             FragmentKind::Footnotes { entries } => {
                 assert_eq!(entries.len(), 1);
                 assert_eq!(entries[0].label(), "note");
@@ -1133,12 +1148,12 @@ mod tests {
         let slide = &mapped.mapped_slides()[0];
         let body = SlotName::new("body").unwrap();
 
-        assert_eq!(slide.slots[&body].fragments().len(), 2);
+        assert_eq!(slide.slots.get(&body).unwrap().fragments().len(), 2);
         assert!(matches!(
-            slide.slots[&body].fragments()[0].kind(),
+            slide.slots.get(&body).unwrap().fragments()[0].kind(),
             FragmentKind::Paragraph
         ));
-        match slide.slots[&body].fragments()[1].kind() {
+        match slide.slots.get(&body).unwrap().fragments()[1].kind() {
             FragmentKind::Footnotes { entries } => {
                 assert_eq!(entries.len(), 1);
                 assert_eq!(entries[0].label(), "note");
@@ -1237,13 +1252,13 @@ mod tests {
         let title = SlotName::new("title").unwrap();
         let hero = SlotName::new("hero").unwrap();
 
-        assert_eq!(slide.slots[&title].fragments().len(), 1);
+        assert_eq!(slide.slots.get(&title).unwrap().fragments().len(), 1);
         assert_eq!(
-            slide.slots[&title].fragments()[0].kind(),
+            slide.slots.get(&title).unwrap().fragments()[0].kind(),
             &FragmentKind::Heading { level: 1 }
         );
-        assert_eq!(slide.slots[&hero].fragments().len(), 1);
-        match slide.slots[&hero].fragments()[0].kind() {
+        assert_eq!(slide.slots.get(&hero).unwrap().fragments().len(), 1);
+        match slide.slots.get(&hero).unwrap().fragments()[0].kind() {
             FragmentKind::Image { alt, src } => {
                 assert_eq!(alt, "Architecture");
                 assert_eq!(src.as_str(), "x.png");
@@ -1313,6 +1328,33 @@ mod tests {
         assert!(err
             .to_string()
             .contains("layout 'double-image' has multiple slots accepting image"));
+    }
+
+    #[test]
+    fn ambiguous_image_slot_error_lists_slots_alphabetically() {
+        let layout = parse_layout(
+            "double-image",
+            r#"<section>
+               <slot name="photo" accepts="image" arity="1"></slot>
+               <slot name="logo" accepts="image" arity="1"></slot>
+               </section>"#,
+        )
+        .unwrap();
+        let err = map_by_convention(
+            parse_markdown(
+                "![Photo](photo.png)",
+                &crate::highlight::Highlighter::defaults(),
+            )
+            .unwrap(),
+            &layout,
+        )
+        .unwrap_err();
+
+        assert_eq!(err.kind, ErrorKind::Layout);
+        assert_eq!(
+            err.message,
+            "layout 'double-image' has multiple slots accepting image: logo, photo"
+        );
     }
 
     #[test]
@@ -1482,13 +1524,19 @@ mod tests {
 
         assert_eq!(mapped.mapped_slides().len(), 2);
         assert_eq!(
-            mapped.mapped_slides()[0].slots[&SlotName::new("body").unwrap()]
+            mapped.mapped_slides()[0]
+                .slots
+                .get(&SlotName::new("body").unwrap())
+                .unwrap()
                 .fragments()
                 .len(),
             1
         );
         assert_eq!(
-            mapped.mapped_slides()[1].slots[&SlotName::new("code").unwrap()]
+            mapped.mapped_slides()[1]
+                .slots
+                .get(&SlotName::new("code").unwrap())
+                .unwrap()
                 .fragments()
                 .len(),
             1
@@ -1519,12 +1567,20 @@ mod tests {
         .unwrap();
         let slots = &mapped.mapped_slides()[0].slots;
         assert_eq!(
-            slots[&SlotName::new("left").unwrap()].fragments().len(),
+            slots
+                .get(&SlotName::new("left").unwrap())
+                .unwrap()
+                .fragments()
+                .len(),
             1,
             "left slot receives its explicit content"
         );
         assert_eq!(
-            slots[&SlotName::new("right").unwrap()].fragments().len(),
+            slots
+                .get(&SlotName::new("right").unwrap())
+                .unwrap()
+                .fragments()
+                .len(),
             1,
             "right slot receives its explicit content"
         );
@@ -1540,6 +1596,19 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("unknown slot 'middle'"));
         assert!(err.help.contains("left") && err.help.contains("right"));
+    }
+
+    #[test]
+    fn unknown_explicit_slot_help_lists_slots_alphabetically() {
+        let markdown = "# Title\n\n::: {slot=middle}\n\nmiddle body\n\n:::\n";
+        let err = map_by_convention(
+            parse_markdown(markdown, &crate::highlight::Highlighter::defaults()).unwrap(),
+            &two_column_layout(),
+        )
+        .unwrap_err();
+
+        assert_eq!(err.kind, ErrorKind::Layout);
+        assert_eq!(err.help, "use one of: left, right, title");
     }
 
     #[test]
@@ -1561,7 +1630,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            mapped.mapped_slides()[0].slots[&SlotName::new("body").unwrap()]
+            mapped.mapped_slides()[0]
+                .slots
+                .get(&SlotName::new("body").unwrap())
+                .unwrap()
                 .fragments()
                 .len(),
             1
@@ -1581,7 +1653,7 @@ mod tests {
         .unwrap_or_else(|e| panic!("mapping failed: {}", e.message));
         let slots = &mapped.mapped_slides()[0].slots;
         // The outer '# Real title' lands in `title`; the inner heading lands in `left`.
-        let title = &slots[&SlotName::new("title").unwrap()];
+        let title = slots.get(&SlotName::new("title").unwrap()).unwrap();
         assert_eq!(
             title.fragments()[0].plain_text(),
             "Real title",

@@ -12,7 +12,7 @@ use pulldown_cmark::{
 use crate::{
     domain::{
         Accepts, AspectRatio, ContainerCodeLanguage, EditableSpan, FootnoteEntry, FragmentKind,
-        RenderedSlide, ResolvedImagePath, RevealSpan, SlideKey, SlotName, SourceFragment,
+        RenderedSlide, ResolvedImagePath, RevealSpan, SlotMap, SlotName, SourceFragment,
         SourceSpan,
     },
     embed_card::{generic_embed_card_css, EmbedCardAssets},
@@ -20,9 +20,12 @@ use crate::{
     error::{BuildError, ErrorKind, Result},
     fence_info::CodeTitle,
     highlight::{render_plain_lines, Highlighter},
-    layout::{Layout, LayoutAssets},
+    layout::LayoutAssets,
     math::MathAssets,
-    phase::{Checked, CheckedSlot, Deck, DeckLang, PageNumberFormat, PublicReveal, Rendered},
+    phase::{
+        Checked, CheckedSlide, CheckedSlot, Deck, DeckLang, PageNumberFormat, PublicReveal,
+        Rendered,
+    },
     theme::{build_font_scope_css, ThemeCss},
 };
 
@@ -159,9 +162,7 @@ pub fn render_deck(
             }
         };
         let html = render_slide(
-            slide.key(),
-            slide.slots(),
-            slide.layout(),
+            &slide,
             breaks,
             SlideRenderAttributes {
                 page_number,
@@ -174,14 +175,7 @@ pub fn render_deck(
                 layout_assets,
             },
         )?;
-        let notes = slide.notes().map(|s| s.to_owned());
-        slides.push(RenderedSlide::new(
-            slide.index(),
-            slide.key().clone(),
-            reveal_steps,
-            html,
-            notes,
-        ));
+        slides.push(RenderedSlide::new(slide, html));
     }
     let math_assets = uses_math.then_some(MathAssets::katex());
     let embed_card_assets =
@@ -224,7 +218,7 @@ pub fn render_deck(
     ))
 }
 
-fn slide_uses_math(slots: &BTreeMap<SlotName, CheckedSlot<ResolvedImagePath>>) -> bool {
+fn slide_uses_math(slots: &SlotMap<CheckedSlot<ResolvedImagePath>>) -> bool {
     slots.values().any(|slot| {
         slot.fragments()
             .iter()
@@ -232,7 +226,7 @@ fn slide_uses_math(slots: &BTreeMap<SlotName, CheckedSlot<ResolvedImagePath>>) -
     })
 }
 
-fn slide_uses_embed_card(slots: &BTreeMap<SlotName, CheckedSlot<ResolvedImagePath>>) -> bool {
+fn slide_uses_embed_card(slots: &SlotMap<CheckedSlot<ResolvedImagePath>>) -> bool {
     slots.values().any(|slot| {
         slot.fragments()
             .iter()
@@ -240,9 +234,7 @@ fn slide_uses_embed_card(slots: &BTreeMap<SlotName, CheckedSlot<ResolvedImagePat
     })
 }
 
-fn slide_uses_generic_embed_card(
-    slots: &BTreeMap<SlotName, CheckedSlot<ResolvedImagePath>>,
-) -> bool {
+fn slide_uses_generic_embed_card(slots: &SlotMap<CheckedSlot<ResolvedImagePath>>) -> bool {
     slots.values().any(|slot| {
         slot.fragments()
             .iter()
@@ -250,7 +242,7 @@ fn slide_uses_generic_embed_card(
     })
 }
 
-fn slide_uses_static_emphasis(slots: &BTreeMap<SlotName, CheckedSlot<ResolvedImagePath>>) -> bool {
+fn slide_uses_static_emphasis(slots: &SlotMap<CheckedSlot<ResolvedImagePath>>) -> bool {
     slots.values().any(|slot| {
         slot.fragments()
             .iter()
@@ -258,7 +250,7 @@ fn slide_uses_static_emphasis(slots: &BTreeMap<SlotName, CheckedSlot<ResolvedIma
     })
 }
 
-fn slide_uses_code_title(slots: &BTreeMap<SlotName, CheckedSlot<ResolvedImagePath>>) -> bool {
+fn slide_uses_code_title(slots: &SlotMap<CheckedSlot<ResolvedImagePath>>) -> bool {
     slots.values().any(|slot| {
         slot.fragments()
             .iter()
@@ -283,9 +275,7 @@ struct DeckRenderContext<'a> {
 }
 
 fn render_slide(
-    key: &SlideKey,
-    slots: &BTreeMap<SlotName, CheckedSlot<ResolvedImagePath>>,
-    layout: &Layout,
+    slide: &CheckedSlide<ResolvedImagePath>,
     breaks: bool,
     attrs: SlideRenderAttributes,
     context: DeckRenderContext<'_>,
@@ -295,22 +285,21 @@ fn render_slide(
         edit_annotations,
         layout_assets,
     } = context;
+    let slots = slide.slots();
+    let layout = slide.layout();
     let mut output = Vec::new();
-    let key_value = key.as_str().to_owned();
+    let key_value = slide.key().as_str().to_owned();
     let footnote_numbers = collect_footnote_numbers(slots);
     let page_number_value = attrs.page_number.map(|number| number.to_string());
     let page_total_value = attrs.page_total.map(|total| total.to_string());
     let reveal_steps_value = (attrs.reveal_steps > 0).then(|| attrs.reveal_steps.to_string());
-    let empty_slot_names = layout
-        .slots()
-        .keys()
-        .filter(|name| {
-            slots
-                .get(*name)
-                .is_none_or(|slot| slot.fragments().is_empty())
-        })
-        .map(SlotName::as_str)
+    let mut empty_slot_names = slots
+        .iter()
+        .filter(|(_, slot)| slot.fragments().is_empty())
+        .map(|(name, _)| name.as_str())
         .collect::<Vec<_>>();
+    // Preserve the existing HTML attribute bytes independently of slot order.
+    empty_slot_names.sort_unstable();
     let empty_slots_value = (!empty_slot_names.is_empty()).then(|| empty_slot_names.join(" "));
     let slot_values = slots.clone();
     let mut handlers = vec![
@@ -359,14 +348,9 @@ fn render_slide(
                     "rename the slot",
                 ))
             })?;
-            let checked_slot = slot_values.get(&slot).ok_or_else(|| {
-                box_build_error(BuildError::new(
-                    ErrorKind::Layout,
-                    None,
-                    format!("checked slot '{}' is missing its contract", slot.as_str()),
-                    "keep checked slides synchronized with layout slots",
-                ))
-            })?;
+            let checked_slot = slot_values
+                .get(&slot)
+                .expect("checked slides contain every layout slot");
             let html = render_slot(
                 &slot,
                 checked_slot.contract().accepts,
@@ -551,7 +535,7 @@ fn link_post_process_error(err: RewritingError, line: usize) -> BuildError {
 }
 
 fn collect_footnote_numbers(
-    slots: &BTreeMap<SlotName, CheckedSlot<ResolvedImagePath>>,
+    slots: &SlotMap<CheckedSlot<ResolvedImagePath>>,
 ) -> BTreeMap<String, usize> {
     let mut numbers = BTreeMap::new();
     for slot in slots.values() {
@@ -3254,12 +3238,12 @@ mod tests {
     use super::*;
     use crate::{
         check::check_deck,
-        domain::{AspectRatio, FootnoteEntry, RawImagePath, RevealSpan},
+        domain::{Arity, AspectRatio, FootnoteEntry, RawImagePath, RevealSpan, SlideKey},
         embed_card::{build_embed_card_html, EmbedCardAssets, OEmbedDocument},
         layout::{parse_layout, Layout, LayoutAssets},
         mapping::map_by_convention,
         parser::{parse_frontmatter, parse_markdown as parse_markdown_impl},
-        phase::{CheckedSlide, CheckedSlot, DeckSettings, PlannedTime, PublicReveal},
+        phase::{DeckSettings, PlannedTime, PublicReveal},
     };
 
     fn parse_markdown(
@@ -3454,15 +3438,13 @@ mod tests {
         );
         let layout = parse_layout("visual", &layout_html).unwrap();
         let slot = SlotName::new(slot_name).unwrap();
-        let contract = layout.slot(slot_name).unwrap().clone();
         let step_count = fragments
             .iter()
             .filter_map(SourceFragment::reveal_span)
             .map(|span| span.start + span.len - 1)
             .max()
             .unwrap_or(0);
-        let mut slots = BTreeMap::new();
-        slots.insert(slot, CheckedSlot::new(contract, fragments));
+        let fragments_by_slot = BTreeMap::from([(slot, fragments)]);
         let checked = Deck::checked(
             DeckSettings::default(),
             vec![CheckedSlide::new(
@@ -3470,12 +3452,13 @@ mod tests {
                 0,
                 SlideKey::new("visual").unwrap(),
                 layout,
-                slots,
+                fragments_by_slot,
                 false,
                 step_count,
                 false,
                 None,
-            )],
+            )
+            .unwrap()],
         );
 
         render_deck(
@@ -3489,6 +3472,122 @@ mod tests {
         .slides()[0]
             .html()
             .to_owned()
+    }
+
+    #[test]
+    fn pptx_rendered_ir_preserves_slots_and_declaration_order() {
+        let layout_html = r#"<section class="slide">
+  <h1><slot name="title" accepts="inline" arity="1"></slot></h1>
+  <slot name="zeta" accepts="blocks" arity="1..*"></slot>
+  <slot name="alpha" accepts="image" arity="1"></slot>
+</section>"#;
+        let layout = parse_layout("ordered", layout_html).unwrap();
+        let markdown = r#"---
+page_numbers: current_of_total
+---
+# Ordered
+
+::: {slot=zeta}
+
+First paragraph.
+
+Second **paragraph**.
+
+:::
+
+::: {reveal}
+
+![Diagram](images/diagram.png)
+
+:::
+
+<!-- Speaker note. -->
+"#;
+        let highlighter = crate::highlight::Highlighter::defaults();
+        let checked = check_deck(
+            map_by_convention(parse_markdown(markdown, &highlighter).unwrap(), &layout).unwrap(),
+        )
+        .unwrap();
+        let image_path =
+            ResolvedImagePath::from_hashed_asset("0123456789abcdef", "diagram.png").unwrap();
+        let (resolved, assets) = crate::phase::resolve_image_paths(checked, |request| {
+            assert_eq!(request.raw.as_str(), "images/diagram.png");
+            Ok(crate::domain::ResolvedImageAsset {
+                source_abs: std::path::PathBuf::from("images/diagram.png"),
+                dist_rel: image_path.clone(),
+            })
+        })
+        .unwrap();
+        assert_eq!(assets.len(), 1);
+        let rendered = render_deck(
+            resolved,
+            &highlighter,
+            ThemeCss::new(String::new()),
+            EditAnnotations::Off,
+            &LayoutAssets::default(),
+        )
+        .unwrap();
+        let slide = &rendered.slides()[0];
+
+        assert_eq!(slide.layout().name(), "ordered");
+        assert_eq!(slide.layout().html(), layout_html);
+        assert_eq!(
+            slide
+                .slots()
+                .keys()
+                .map(SlotName::as_str)
+                .collect::<Vec<_>>(),
+            ["title", "zeta", "alpha"]
+        );
+        assert_eq!(
+            slide
+                .layout()
+                .slots()
+                .keys()
+                .map(SlotName::as_str)
+                .collect::<Vec<_>>(),
+            ["title", "zeta", "alpha"]
+        );
+        assert_eq!(slide.slots().len(), 3);
+        for (name, accepts, arity) in [
+            ("title", Accepts::Inline, Arity::ExactlyOne),
+            ("zeta", Accepts::Blocks, Arity::OneOrMore),
+            ("alpha", Accepts::Image, Arity::ExactlyOne),
+        ] {
+            let name = SlotName::new(name).unwrap();
+            for contract in [
+                slide.layout().slot_by_name(&name).unwrap(),
+                slide.slots().get(&name).unwrap().contract(),
+            ] {
+                assert_eq!(contract.name, name);
+                assert_eq!(contract.accepts, accepts);
+                assert_eq!(contract.arity, arity);
+            }
+        }
+        let title = slide.slots().get(&SlotName::new("title").unwrap()).unwrap();
+        assert_eq!(title.fragments().len(), 1);
+        assert_eq!(title.fragments()[0].markdown(), "# Ordered");
+        let zeta = slide.slots().get(&SlotName::new("zeta").unwrap()).unwrap();
+        assert_eq!(zeta.fragments().len(), 2);
+        assert_eq!(zeta.fragments()[0].markdown(), "First paragraph.");
+        assert_eq!(zeta.fragments()[1].markdown(), "Second **paragraph**.");
+        assert!(zeta.fragments().iter().all(|f| f.reveal_span().is_none()));
+        let alpha = slide.slots().get(&SlotName::new("alpha").unwrap()).unwrap();
+        assert_eq!(alpha.fragments().len(), 1);
+        assert!(matches!(
+            alpha.fragments()[0].kind(),
+            FragmentKind::Image { src, alt } if src == &image_path && alt == "Diagram"
+        ));
+        assert_eq!(
+            alpha.fragments()[0].reveal_span(),
+            Some(RevealSpan { start: 1, len: 1 })
+        );
+        assert_eq!(slide.reveal_steps(), 1);
+        assert!(!slide.page_number_hidden());
+        assert!(slide.html().contains(r#"data-peitho-page-number="1""#));
+        assert!(slide.html().contains(r#"data-peitho-page-total="1""#));
+        assert_eq!(slide.notes(), Some("Speaker note."));
+        assert!(!slide.html().contains("Speaker note."));
     }
 
     #[test]
@@ -4629,6 +4728,7 @@ mod tests {
 
         let html = rendered.slides()[1].html();
 
+        assert!(rendered.slides()[1].page_number_hidden());
         assert!(!html.contains("data-peitho-page-number"));
         assert!(!html.contains("data-peitho-page-total"));
     }
@@ -8802,25 +8902,20 @@ Paragraph after heading.
         let layout = title_body_layout();
         let title = SlotName::new("title").unwrap();
         let body = SlotName::new("body").unwrap();
-        let mut slots = BTreeMap::new();
-        slots.insert(
-            title,
-            CheckedSlot::new(
-                layout.slot("title").unwrap().clone(),
+        let fragments_by_slot = BTreeMap::from([
+            (
+                title,
                 vec![SourceFragment::heading(1, 1, "# Intro", "Intro")],
             ),
-        );
-        slots.insert(
-            body,
-            CheckedSlot::new(
-                layout.slot("body").unwrap().clone(),
+            (
+                body,
                 vec![SourceFragment::math(
                     3,
                     r#"<span class="katex-display">math html</span>"#,
                     r#"\frac{1}{2}"#,
                 )],
             ),
-        );
+        ]);
         Deck::checked(
             DeckSettings::default(),
             vec![CheckedSlide::new(
@@ -8828,12 +8923,13 @@ Paragraph after heading.
                 0,
                 SlideKey::new("intro").unwrap(),
                 layout,
-                slots,
+                fragments_by_slot,
                 false,
                 0,
                 false,
                 None,
-            )],
+            )
+            .unwrap()],
         )
     }
 
@@ -8857,18 +8953,13 @@ Paragraph after heading.
                 ),
             );
         }
-        let mut slots = BTreeMap::new();
-        slots.insert(
-            title,
-            CheckedSlot::new(
-                layout.slot("title").unwrap().clone(),
+        let fragments_by_slot = BTreeMap::from([
+            (
+                title,
                 vec![SourceFragment::heading(1, 1, "# Intro", "Intro")],
             ),
-        );
-        slots.insert(
-            body,
-            CheckedSlot::new(layout.slot("body").unwrap().clone(), fragments),
-        );
+            (body, fragments),
+        ]);
         Deck::checked(
             DeckSettings::default(),
             vec![CheckedSlide::new(
@@ -8876,12 +8967,13 @@ Paragraph after heading.
                 0,
                 SlideKey::new("intro").unwrap(),
                 layout,
-                slots,
+                fragments_by_slot,
                 false,
                 0,
                 false,
                 None,
-            )],
+            )
+            .unwrap()],
         )
     }
 
@@ -8951,34 +9043,25 @@ Paragraph after heading.
             "https://example.com/post",
             "Title\nAuthor",
         ));
-        let mut slots = BTreeMap::new();
-        slots.insert(
-            title,
-            CheckedSlot::new(
-                layout.slot("title").unwrap().clone(),
+        let mut fragments_by_slot = BTreeMap::from([
+            (
+                title,
                 vec![SourceFragment::heading(1, 1, "# Intro", "Intro")],
             ),
-        );
-        slots.insert(
-            body,
-            CheckedSlot::new(layout.slot("body").unwrap().clone(), fragments),
-        );
+            (body, fragments),
+        ]);
         if include_static_emphasis {
             let code = SlotName::new("code").unwrap();
-            slots.insert(
+            fragments_by_slot.insert(
                 code,
-                CheckedSlot::new(
-                    layout.slot("code").unwrap().clone(),
-                    vec![
-                        SourceFragment::code(7, Some("rust".to_owned()), "let x = 1;")
-                            .with_emphasis(
-                                crate::emphasis::parse_emphasis_spec("1", "let x = 1;", 7)
-                                    .unwrap()
-                                    .resolve(|_| None)
-                                    .unwrap(),
-                            ),
-                    ],
-                ),
+                vec![
+                    SourceFragment::code(7, Some("rust".to_owned()), "let x = 1;").with_emphasis(
+                        crate::emphasis::parse_emphasis_spec("1", "let x = 1;", 7)
+                            .unwrap()
+                            .resolve(|_| None)
+                            .unwrap(),
+                    ),
+                ],
             );
         }
         Deck::checked(
@@ -8988,12 +9071,13 @@ Paragraph after heading.
                 0,
                 SlideKey::new("intro").unwrap(),
                 layout,
-                slots,
+                fragments_by_slot,
                 false,
                 0,
                 false,
                 None,
-            )],
+            )
+            .unwrap()],
         )
     }
 
@@ -9004,18 +9088,14 @@ Paragraph after heading.
         )
         .unwrap();
         let hero = SlotName::new("hero").unwrap();
-        let mut slots = BTreeMap::new();
-        slots.insert(
+        let fragments_by_slot = BTreeMap::from([(
             hero,
-            CheckedSlot::new(
-                layout.slot("hero").unwrap().clone(),
-                vec![SourceFragment::image(
-                    3,
-                    "X post by @a",
-                    RawImagePath::from_embeds_cache("pinned"),
-                )],
-            ),
-        );
+            vec![SourceFragment::image(
+                3,
+                "X post by @a",
+                RawImagePath::from_embeds_cache("pinned"),
+            )],
+        )]);
         let checked = Deck::checked(
             DeckSettings::default(),
             vec![CheckedSlide::new(
@@ -9023,12 +9103,13 @@ Paragraph after heading.
                 0,
                 SlideKey::new("tweet").unwrap(),
                 layout,
-                slots,
+                fragments_by_slot,
                 false,
                 0,
                 false,
                 None,
-            )],
+            )
+            .unwrap()],
         );
         let (resolved, assets) = crate::phase::resolve_image_paths(checked, |_| {
             Ok(crate::domain::ResolvedImageAsset {

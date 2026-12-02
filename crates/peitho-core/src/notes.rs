@@ -102,25 +102,37 @@ mod tests {
 
     #[test]
     fn from_slides_skips_slides_without_notes() {
-        use crate::domain::RenderedSlide;
+        use crate::{
+            check::check_deck,
+            highlight::Highlighter,
+            layout::{parse_layout, LayoutAssets},
+            mapping::map_by_convention,
+            parser::{parse_frontmatter, parse_markdown},
+            phase::resolve_image_paths,
+            render::{render_deck, EditAnnotations},
+            theme::ThemeCss,
+        };
 
-        let slides = vec![
-            RenderedSlide::new(
-                0,
-                SlideKey::new("intro").unwrap(),
-                0,
-                String::new(),
-                Some("only the intro has a note".to_owned()),
-            ),
-            RenderedSlide::new(1, SlideKey::new("plain").unwrap(), 0, String::new(), None),
-            RenderedSlide::new(
-                2,
-                SlideKey::new("outro").unwrap(),
-                0,
-                String::new(),
-                Some("closing thought".to_owned()),
-            ),
-        ];
+        let markdown = "# Intro\n\n<!-- only the intro has a note -->\n\n---\n\n# Plain\n\n---\n\n# Outro\n\n<!-- closing thought -->\n";
+        let layout = parse_layout(
+            "title",
+            r#"<section><slot name="title" accepts="inline" arity="1"></slot></section>"#,
+        )
+        .unwrap();
+        let highlighter = Highlighter::defaults();
+        let parsed =
+            parse_markdown(markdown, parse_frontmatter(markdown).unwrap(), &highlighter).unwrap();
+        let checked = check_deck(map_by_convention(parsed, &layout).unwrap()).unwrap();
+        let (resolved, _) =
+            resolve_image_paths(checked, |_| panic!("fixture has no images")).unwrap();
+        let rendered = render_deck(
+            resolved,
+            &highlighter,
+            ThemeCss::new(String::new()),
+            EditAnnotations::Off,
+            &LayoutAssets::default(),
+        )
+        .unwrap();
         let notes = Notes::new(
             [
                 (
@@ -135,6 +147,6 @@ mod tests {
             .into_iter()
             .collect(),
         );
-        assert_eq!(super::Notes::from_slides(&slides), notes);
+        assert_eq!(super::Notes::from_slides(rendered.slides()), notes);
     }
 }
