@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read, Write};
 
-use peitho_core::pptx::package::{MediaKind, Package, SplitXml};
+use peitho_core::pptx::package::{DesignBodies, MediaKind, Package, SplitXml};
 use roxmltree::Document;
 use zip::{write::SimpleFileOptions, CompressionMethod, DateTime, ZipArchive, ZipWriter};
 
@@ -17,13 +17,14 @@ const NOTES_MASTER: &str = "<p:cSld name=\"notes master\"/>";
 
 fn make_package() -> Vec<u8> {
     Package::build(
-        String::from("<p:sldSz cx=\"12192000\" cy=\"6858000\"/>"),
-        THEME,
-        NOTES_THEME,
-        |_| NOTES_MASTER,
-        |mut package| {
-            let master =
-                package.add_master(|_| SplitXml::new("<p:cSld name=\"master\"/>", "<p:txStyles/>"));
+        DesignBodies::new(
+            String::from("<p:sldSz cx=\"12192000\" cy=\"6858000\"/>"),
+            THEME,
+            |_| SplitXml::new("<p:cSld name=\"master\"/>", "<p:txStyles/>"),
+            NOTES_THEME,
+            |_| NOTES_MASTER,
+        ),
+        |mut package, master| {
             let first_layout = package.add_layout(master, |_| "<p:cSld name=\"first layout\"/>");
             let second_layout = package.add_layout(master, |_| "<p:cSld name=\"second layout\"/>");
 
@@ -55,12 +56,14 @@ fn make_package() -> Vec<u8> {
 
 fn make_all_kinds_package() -> Vec<u8> {
     Package::build(
-        "",
-        THEME,
-        THEME,
-        |_| NOTES_MASTER,
-        |mut package| {
-            let master = package.add_master(|_| SplitXml::new("<p:cSld/>", ""));
+        DesignBodies::new(
+            "",
+            THEME,
+            |_| SplitXml::new("<p:cSld/>", ""),
+            THEME,
+            |_| NOTES_MASTER,
+        ),
+        |mut package, master| {
             let layout = package.add_layout(master, |_| "<p:cSld/>");
             let slide = package.add_slide(layout, |body| {
                 let mut xml = String::from("<p:cSld>");
@@ -362,7 +365,10 @@ fn pptx_package_derives_reachable_parts_and_identical_bytes() {
         result.replace_range(range, "");
         result
     });
-    assert_rejected(&without_content_type, "content type");
+    assert_eq!(
+        assert_package_structure(&without_content_type).unwrap_err(),
+        "missing content type: ppt/media/image1.png"
+    );
     let without_media = zip_entries(
         parts
             .iter()
@@ -379,16 +385,11 @@ fn pptx_package_derives_reachable_parts_and_identical_bytes() {
 #[test]
 fn pptx_package_allocates_distinct_master_and_layout_ids_in_creation_order() {
     let bytes = Package::build(
-        "",
-        THEME,
-        THEME,
-        |_| NOTES_MASTER,
-        |mut package| {
-            let first_master = package.add_master(|_| SplitXml::default());
-            package.add_layout(first_master, |_| "<p:cSld/>");
-            let second_master = package.add_master(|_| SplitXml::default());
-            package.add_layout(second_master, |_| "<p:cSld/>");
-            package.add_layout(first_master, |_| "<p:cSld/>");
+        DesignBodies::new("", THEME, |_| SplitXml::default(), THEME, |_| NOTES_MASTER),
+        |mut package, master| {
+            for _ in 0..3 {
+                package.add_layout(master, |_| "<p:cSld/>");
+            }
             package.finish().unwrap()
         },
     );
@@ -404,33 +405,54 @@ fn pptx_package_allocates_distinct_master_and_layout_ids_in_creation_order() {
             .collect::<Vec<_>>()
     };
     let masters = ids("ppt/presentation.xml", "sldMasterId");
-    let first_layouts = ids("ppt/slideMasters/slideMaster1.xml", "sldLayoutId");
-    let second_layouts = ids("ppt/slideMasters/slideMaster2.xml", "sldLayoutId");
-    let all_ids: Vec<_> = masters
-        .iter()
-        .chain(&first_layouts)
-        .chain(&second_layouts)
-        .copied()
-        .collect();
+    let layouts = ids("ppt/slideMasters/slideMaster1.xml", "sldLayoutId");
+    let all_ids: Vec<_> = masters.iter().chain(&layouts).copied().collect();
     let unique: std::collections::BTreeSet<_> = all_ids.iter().copied().collect();
     assert_eq!(unique.len(), all_ids.len(), "IDs must be package-wide");
-    assert_eq!(masters, [2147483648, 2147483650]);
-    assert_eq!(first_layouts, [2147483649, 2147483652]);
-    assert_eq!(second_layouts, [2147483651]);
-    for master in [1, 2] {
-        let rels = xml(
-            &parts,
-            &format!("ppt/slideMasters/_rels/slideMaster{master}.xml.rels"),
-        );
-        let rels = Document::parse(&rels).unwrap();
-        assert_eq!(
-            rels.descendants()
-                .find(|node| node.attribute("Type") == Some(&format!("{R}/theme")))
-                .unwrap()
-                .attribute("Target"),
-            Some("../theme/theme1.xml")
-        );
-    }
+    assert_eq!(masters, [2147483648]);
+    assert_eq!(layouts, [2147483649, 2147483650, 2147483651]);
+    assert!(all_ids
+        .iter()
+        .all(|id| (2147483648..=u32::MAX).contains(id)));
+}
+
+#[test]
+fn pptx_package_checker_rejects_theme_shared_by_slide_and_notes_master() {
+    let bytes = make_package();
+    assert_package_structure(&bytes).unwrap();
+    let bytes = change_xml(
+        &bytes,
+        "ppt/notesMasters/_rels/notesMaster1.xml.rels",
+        |body| {
+            let result = body.replace(
+                "Target=\"../theme/theme2.xml\"",
+                "Target=\"../theme/theme1.xml\"",
+            );
+            assert_ne!(result, body);
+            result
+        },
+    );
+    let bytes = change_xml(&bytes, "[Content_Types].xml", |body| {
+        let document = Document::parse(body).unwrap();
+        let range = document
+            .descendants()
+            .find(|node| node.attribute("PartName") == Some("/ppt/theme/theme2.xml"))
+            .unwrap()
+            .range();
+        let mut result = body.to_owned();
+        result.replace_range(range, "");
+        result
+    });
+    let bytes = zip_entries(
+        entries(&bytes)
+            .into_iter()
+            .filter(|(name, _)| name != "ppt/theme/theme2.xml")
+            .collect(),
+    );
+    assert_rejected(
+        &bytes,
+        "theme shared by slide master and notes master: ppt/theme/theme1.xml",
+    );
 }
 
 #[test]
@@ -444,6 +466,88 @@ fn pptx_package_checker_rejects_content_type_overrides_for_missing_parts() {
     assert_rejected(
         &bytes,
         "content type Override names missing part: ppt/missing.xml",
+    );
+}
+
+#[test]
+fn pptx_package_checker_rejects_a_slide_without_its_content_type_override() {
+    let bytes = change_xml(&make_package(), "[Content_Types].xml", |body| {
+        let document = Document::parse(body).unwrap();
+        let range = document
+            .descendants()
+            .find(|node| node.attribute("PartName") == Some("/ppt/slides/slide1.xml"))
+            .unwrap()
+            .range();
+        let mut result = body.to_owned();
+        result.replace_range(range, "");
+        result
+    });
+    assert_rejected(&bytes, "ppt/slides/slide1.xml has application/xml");
+}
+
+#[test]
+fn pptx_package_checker_rejects_a_slide_layout_relationship_targeting_a_master() {
+    let bytes = change_xml(
+        &make_package(),
+        "ppt/slides/_rels/slide1.xml.rels",
+        |body| {
+            let result = body.replace(
+                "Target=\"../slideLayouts/slideLayout2.xml\"",
+                "Target=\"../slideMasters/slideMaster1.xml\"",
+            );
+            assert_ne!(result, body);
+            result
+        },
+    );
+    assert_rejected(&bytes, "relationship target content type");
+}
+
+#[test]
+fn pptx_package_checker_rejects_a_blip_image_relationship_targeting_a_theme() {
+    let bytes = change_xml(
+        &make_package(),
+        "ppt/slides/_rels/slide1.xml.rels",
+        |body| {
+            let result = body.replace(
+                "Target=\"../media/image1.png\"",
+                "Target=\"../theme/theme1.xml\"",
+            );
+            assert_ne!(result, body);
+            result
+        },
+    );
+    assert_rejected(&bytes, "relationship target content type");
+}
+
+#[test]
+fn pptx_package_checker_requires_the_root_for_each_content_type() {
+    let bytes = make_all_kinds_package();
+    for (name, body) in entries(&bytes)
+        .iter()
+        .filter(|(name, _)| name.ends_with(".xml") && name != "[Content_Types].xml")
+    {
+        let document = Document::parse(std::str::from_utf8(body).unwrap()).unwrap();
+        let root = document.root_element();
+        for (namespace, tag) in [
+            (root.tag_name().namespace().unwrap(), "unexpected"),
+            ("urn:unexpected", root.tag_name().name()),
+        ] {
+            let mutated = change_xml(&bytes, name, |_| format!("<{tag} xmlns=\"{namespace}\"/>"));
+            assert_rejected(&mutated, &format!("unexpected root in {name}"));
+        }
+    }
+}
+
+#[test]
+fn pptx_package_checker_rejects_the_notes_theme_as_the_presentation_theme() {
+    let bytes = change_xml(&make_package(), "ppt/_rels/presentation.xml.rels", |body| {
+        let result = body.replace("Target=\"theme/theme1.xml\"", "Target=\"theme/theme2.xml\"");
+        assert_ne!(result, body);
+        result
+    });
+    assert_rejected(
+        &bytes,
+        "presentation theme is not a slide master theme: ppt/presentation.xml",
     );
 }
 
@@ -465,12 +569,8 @@ fn pptx_package_checker_rejects_relationship_ids_captured_from_another_part() {
     ] {
         let mut captured_id = None;
         let bytes = Package::build(
-            "",
-            THEME,
-            THEME,
-            |_| NOTES_MASTER,
-            |mut package| {
-                let master = package.add_master(|_| SplitXml::default());
+            DesignBodies::new("", THEME, |_| SplitXml::default(), THEME, |_| NOTES_MASTER),
+            |mut package, master| {
                 let layout = package.add_layout(master, |_| "<p:cSld/>");
                 package.add_slide(layout, |body| {
                     let id = body
@@ -530,12 +630,8 @@ fn pptx_package_checker_rejects_foreign_image_ids_despite_local_relationships() 
     for local_image in [false, true] {
         let mut captured_id = None;
         let bytes = Package::build(
-            "",
-            THEME,
-            THEME,
-            |_| NOTES_MASTER,
-            |mut package| {
-                let master = package.add_master(|_| SplitXml::default());
+            DesignBodies::new("", THEME, |_| SplitXml::default(), THEME, |_| NOTES_MASTER),
+            |mut package, master| {
                 let layout = package.add_layout(master, |_| "<p:cSld/>");
                 package.add_slide(layout, |body| {
                     let (_, id) = body.add_media(b"first slide image", MediaKind::Png);
@@ -582,12 +678,8 @@ fn pptx_package_checker_binds_drawing_attributes_to_relationship_types() {
         ("hlinkHover", "id", "hyperlink"),
     ] {
         let bytes = Package::build(
-            "",
-            THEME,
-            THEME,
-            |_| NOTES_MASTER,
-            |mut package| {
-                let master = package.add_master(|_| SplitXml::default());
+            DesignBodies::new("", THEME, |_| SplitXml::default(), THEME, |_| NOTES_MASTER),
+            |mut package, master| {
                 let layout = package.add_layout(master, |_| "<p:cSld/>");
                 package.add_slide(layout, |body| {
                     let id = if tag == "blip" {
@@ -699,26 +791,6 @@ fn pptx_package_checker_requires_lists_to_match_relationships() {
         remove_element(body, "sldMasterId")
     });
     assert_rejected(&bytes, "officeDocument has no sldMasterId list entry");
-
-    // A remaining master must not hide an unlisted second relationship.
-    let bytes = Package::build(
-        "",
-        THEME,
-        THEME,
-        |_| NOTES_MASTER,
-        |mut package| {
-            package.add_master(|_| SplitXml::default());
-            package.add_master(|_| SplitXml::default());
-            package.finish().unwrap()
-        },
-    );
-    let bytes = change_xml(&bytes, "ppt/presentation.xml", |body| {
-        remove_element(body, "sldMasterId")
-    });
-    assert_rejected(
-        &bytes,
-        "sldMasterIdLst does not match slideMaster relationships",
-    );
 }
 
 #[test]
@@ -891,9 +963,8 @@ fn pptx_package_checker_accepts_numeric_id_range_boundaries() {
 }
 
 #[test]
-fn pptx_package_checker_treats_svg_media_with_a_doctype_as_opaque() {
-    // A ZIP mutation exercises the generic checker without exposing SVG as a
-    // supported blip format in the package API.
+fn pptx_package_checker_rejects_svg_images_without_parsing_the_media() {
+    // Opaque image bytes must reach the content-type check, not XML parsing.
     let mut parts = entries(&make_package());
     for (name, body) in &mut parts {
         match name.as_str() {
@@ -919,7 +990,7 @@ fn pptx_package_checker_treats_svg_media_with_a_doctype_as_opaque() {
             _ => {}
         }
     }
-    assert_package_structure(&zip_entries(parts)).unwrap();
+    assert_rejected(&zip_entries(parts), "relationship target content type");
 }
 
 #[test]
@@ -973,16 +1044,11 @@ fn pptx_package_checker_rejects_id_lists_with_the_wrong_relationship_type() {
 #[test]
 fn pptx_package_checker_rejects_duplicate_numeric_ids() {
     let bytes = Package::build(
-        "",
-        THEME,
-        THEME,
-        |_| NOTES_MASTER,
-        |mut package| {
-            let first_master = package.add_master(|_| SplitXml::default());
-            let layout = package.add_layout(first_master, |_| "<p:cSld/>");
-            let second_master = package.add_master(|_| SplitXml::default());
-            package.add_layout(second_master, |_| "<p:cSld/>");
-            package.add_layout(first_master, |_| "<p:cSld/>");
+        DesignBodies::new("", THEME, |_| SplitXml::default(), THEME, |_| NOTES_MASTER),
+        |mut package, master| {
+            let layout = package.add_layout(master, |_| "<p:cSld/>");
+            package.add_layout(master, |_| "<p:cSld/>");
+            package.add_layout(master, |_| "<p:cSld/>");
             package.add_slide(layout, |_| "<p:cSld/>");
             package.add_slide(layout, |_| "<p:cSld/>");
             package.finish().unwrap()
@@ -992,19 +1058,13 @@ fn pptx_package_checker_rejects_duplicate_numeric_ids() {
     for (part, old, new, error) in [
         ("ppt/presentation.xml", "257", "0256", "duplicate slide id"),
         (
-            "ppt/presentation.xml",
-            "2147483650",
-            "2147483648",
-            "duplicate master/layout id",
-        ),
-        (
             "ppt/slideMasters/slideMaster1.xml",
-            "2147483652",
+            "2147483650",
             "2147483649",
             "duplicate master/layout id",
         ),
         (
-            "ppt/slideMasters/slideMaster2.xml",
+            "ppt/slideMasters/slideMaster1.xml",
             "2147483651",
             "2147483649",
             "duplicate master/layout id",
@@ -1052,7 +1112,15 @@ fn pptx_package_checker_rejects_case_equivalent_part_names() {
 #[test]
 fn pptx_package_checker_requires_a_master_from_the_office_document() {
     let bytes = change_xml(&make_package(), "ppt/_rels/presentation.xml.rels", |body| {
-        body.replace(&format!("{R}/slideMaster"), &format!("{R}/slide"))
+        let document = Document::parse(body).unwrap();
+        let range = document
+            .descendants()
+            .find(|node| node.attribute("Type") == Some(&format!("{R}/slideMaster")))
+            .unwrap()
+            .range();
+        let mut result = body.to_owned();
+        result.replace_range(range, "");
+        result
     });
     assert_rejected(&bytes, "officeDocument has no slideMaster relationship");
 }
@@ -1075,23 +1143,23 @@ fn pptx_package_starts_every_xml_entry_with_the_standard_declaration() {
 #[test]
 fn pptx_package_deduplicates_media_by_bytes_and_kind() {
     let bytes = Package::build(
-        "",
-        THEME,
-        THEME,
-        |_| NOTES_MASTER,
-        |mut package| {
-            let mut shared_jpeg = None;
-            let master = package.add_master(|body| {
+        DesignBodies::new(
+            "",
+            THEME,
+            |body| {
                 let (_, png) = body.add_media(b"same bytes", MediaKind::Png);
-                let (jpeg, jpeg_id) = body.add_media(b"same bytes", MediaKind::Jpeg);
+                let (_, jpeg_id) = body.add_media(b"same bytes", MediaKind::Jpeg);
                 assert_ne!(png, jpeg_id, "different kinds need distinct parts");
-                shared_jpeg = Some(jpeg);
                 assert_eq!(body.add_media(b"same bytes", MediaKind::Jpeg).1, jpeg_id);
                 SplitXml::default()
-            });
+            },
+            THEME,
+            |_| NOTES_MASTER,
+        ),
+        |mut package, master| {
             package.add_layout(master, |body| {
-                let attached = body.attach_media(shared_jpeg.unwrap());
-                assert_eq!(body.add_media(b"same bytes", MediaKind::Jpeg).1, attached);
+                let (jpeg, id) = body.add_media(b"same bytes", MediaKind::Jpeg);
+                assert_eq!(body.attach_media(jpeg), id);
                 body.add_media(b"different bytes", MediaKind::Png);
                 "<p:cSld/>"
             });
@@ -1121,20 +1189,20 @@ fn pptx_package_serializes_parsed_external_hyperlinks() {
         url::Url::parse("mailto:speaker@example.com").unwrap(),
     ];
     let bytes = Package::build(
-        "",
-        THEME,
-        THEME,
-        |_| NOTES_MASTER,
-        |mut package| {
-            package.add_master(|body| {
+        DesignBodies::new(
+            "",
+            THEME,
+            |body| {
                 for target in &targets {
                     let id = body.add_external_hyperlink(target);
                     assert_eq!(body.add_external_hyperlink(target), id);
                 }
                 SplitXml::default()
-            });
-            package.finish().unwrap()
-        },
+            },
+            THEME,
+            |_| NOTES_MASTER,
+        ),
+        |package, _| package.finish().unwrap(),
     );
     assert_package_structure(&bytes).unwrap();
     let parts = entries(&bytes);
@@ -1154,12 +1222,14 @@ fn pptx_package_serializes_parsed_external_hyperlinks() {
 #[test]
 fn pptx_package_serializes_the_design_without_slides() {
     let bytes = Package::build(
-        "",
-        THEME,
-        THEME,
-        |_| NOTES_MASTER,
-        |mut package| {
-            let master = package.add_master(|_| SplitXml::new("<p:cSld/>", ""));
+        DesignBodies::new(
+            "",
+            THEME,
+            |_| SplitXml::new("<p:cSld/>", ""),
+            THEME,
+            |_| NOTES_MASTER,
+        ),
+        |mut package, master| {
             package.add_layout(master, |body| {
                 let (_, image) = body.add_media(b"layout background", MediaKind::Png);
                 format!("<p:cSld><a:blip r:embed=\"{image}\"/></p:cSld>")
@@ -1209,9 +1279,25 @@ fn pptx_package_checker_rejects_duplicate_ids_escapes_and_unreachable_cycles() {
         );
     }
     let mut cycle = entries(&bytes);
+    let types = cycle
+        .iter_mut()
+        .find(|(name, _)| name == "[Content_Types].xml")
+        .unwrap();
+    types.1 = String::from_utf8(types.1.clone()).unwrap().replace(
+        "</Types>",
+        concat!(
+            "<Override PartName=\"/ppt/a.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.theme+xml\"/>",
+            "<Override PartName=\"/ppt/b.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.theme+xml\"/>",
+            "</Types>"
+        ),
+    ).into_bytes();
     for (name, target) in [("a", "b"), ("b", "a")] {
-        cycle.push((format!("ppt/{name}.xml"), b"<orphan/>".to_vec()));
-        cycle.push((format!("ppt/_rels/{name}.xml.rels"), format!("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"{R}/slide\" Target=\"{target}.xml\"/></Relationships>").into_bytes()));
+        cycle.push((
+            format!("ppt/{name}.xml"),
+            b"<a:theme xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"/>"
+                .to_vec(),
+        ));
+        cycle.push((format!("ppt/_rels/{name}.xml.rels"), format!("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"{R}/theme\" Target=\"{target}.xml\"/></Relationships>").into_bytes()));
     }
     assert_rejected(&zip_entries(cycle), "unreachable");
 
@@ -1232,32 +1318,18 @@ fn pptx_package_checker_rejects_duplicate_ids_escapes_and_unreachable_cycles() {
 }
 
 #[test]
-fn pptx_package_deduplicates_media_bytes_and_rejects_duplicate_notes() {
+fn pptx_package_rejects_duplicate_notes_without_changing_parts() {
     let bytes = Package::build(
-        "",
-        THEME,
-        THEME,
-        |_| NOTES_MASTER,
-        |mut package| {
-            let master = package.add_master(|_| SplitXml::default());
+        DesignBodies::new("", THEME, |_| SplitXml::default(), THEME, |_| NOTES_MASTER),
+        |mut package, master| {
             let layout = package.add_layout(master, |_| "<p:cSld/>");
-            let slide = package.add_slide(layout, |body| {
-                let (first, first_id) = body.add_media(b"same", MediaKind::Png);
-                let (_, second_id) = body.add_media(b"same", MediaKind::Png);
-                assert_eq!(first_id, second_id);
-                assert_eq!(body.attach_media(first), first_id);
-                "<p:cSld/>"
-            });
-            package.add_notes(slide, |_| "<p:cSld/>").unwrap();
+            let slide = package.add_slide(layout, |_| "<p:cSld/>");
+            assert!(matches!(package.add_notes(slide, |_| "<p:cSld/>"), Ok(())));
             assert!(package
                 .add_notes(slide, |_| -> &str {
                     panic!("duplicate notes must not call the body writer")
                 })
                 .is_err());
-            package.add_slide(layout, |body| {
-                body.add_media(b"same", MediaKind::Png);
-                "<p:cSld/>"
-            });
             package.finish().unwrap()
         },
     );
@@ -1265,14 +1337,14 @@ fn pptx_package_deduplicates_media_bytes_and_rejects_duplicate_notes() {
     assert_eq!(
         entries(&bytes)
             .iter()
-            .filter(|entry| entry.0.starts_with("ppt/media/"))
+            .filter(|entry| entry.0.starts_with("ppt/notesSlides/") && entry.0.ends_with(".xml"))
             .count(),
         1
     );
 }
 
 #[test]
-fn pptx_package_pins_exact_content_types_and_relationship_targets() {
+fn pptx_package_pins_content_types_and_relationship_types() {
     let bytes = make_all_kinds_package();
     assert_package_structure(&bytes).unwrap();
     let parts = entries(&bytes);
@@ -1446,35 +1518,46 @@ fn pptx_package_pins_exact_content_types_and_relationship_targets() {
 #[test]
 fn pptx_package_initial_parts_receive_owner_bound_relationship_ids() {
     let bytes = Package::build(
-        "",
-        THEME,
-        THEME,
-        |body| {
-            let (_, image) = body.add_media(b"notes master image", MediaKind::Png);
-            format!("<p:cSld><a:blip r:embed=\"{image}\"/></p:cSld>")
-        },
-        |mut package| {
-            package.add_master(|_| SplitXml::new("<p:cSld/>", ""));
-            package.finish().unwrap()
-        },
+        DesignBodies::new(
+            "",
+            THEME,
+            |body| {
+                let (_, image) = body.add_media(b"slide master image", MediaKind::Png);
+                SplitXml::new(
+                    format!("<p:cSld><a:blip r:embed=\"{image}\"/></p:cSld>"),
+                    "",
+                )
+            },
+            THEME,
+            |body| {
+                let (_, image) = body.add_media(b"notes master image", MediaKind::Png);
+                format!("<p:cSld><a:blip r:embed=\"{image}\"/></p:cSld>")
+            },
+        ),
+        |package, _| package.finish().unwrap(),
     );
     assert_package_structure(&bytes).unwrap();
     let parts = entries(&bytes);
-    let notes = xml(&parts, "ppt/notesMasters/notesMaster1.xml");
-    let notes = Document::parse(&notes).unwrap();
-    let image_id = notes
-        .descendants()
-        .find(|node| node.has_tag_name("blip"))
-        .unwrap()
-        .attribute((R, "embed"))
-        .unwrap();
-    let rels = xml(&parts, "ppt/notesMasters/_rels/notesMaster1.xml.rels");
-    let rels = Document::parse(&rels).unwrap();
-    assert_eq!(
-        rels.descendants()
-            .find(|node| node.attribute("Id") == Some(image_id))
+    for (directory, file, target) in [
+        ("slideMasters", "slideMaster1", "../media/image1.png"),
+        ("notesMasters", "notesMaster1", "../media/image2.png"),
+    ] {
+        let body = xml(&parts, &format!("ppt/{directory}/{file}.xml"));
+        let body = Document::parse(&body).unwrap();
+        let image_id = body
+            .descendants()
+            .find(|node| node.has_tag_name("blip"))
             .unwrap()
-            .attribute("Target"),
-        Some("../media/image1.png")
-    );
+            .attribute((R, "embed"))
+            .unwrap();
+        let rels = xml(&parts, &format!("ppt/{directory}/_rels/{file}.xml.rels"));
+        let rels = Document::parse(&rels).unwrap();
+        assert_eq!(
+            rels.descendants()
+                .find(|node| node.attribute("Id") == Some(image_id))
+                .unwrap()
+                .attribute("Target"),
+            Some(target)
+        );
+    }
 }

@@ -384,11 +384,20 @@ renderer reads `public_reveal`" sentence is updated in the same PR.
   allocate it is always absent from that part's `.rels`, which the structural
   checker detects (together with the relationship Type each `r:*` attribute
   and id-list entry requires);
-- handles are branded per package at compile time. The design half is
-  therefore `build_design(&mut Package<'p>, &DesignInput) -> Result<DesignParts<'p>>`
-  called inside `Package::build`'s scope, not a function that returns a
-  package together with handles (which a lifetime brand cannot express). A
-  design-only package is that call followed by `finish()`.
+- handles are branded per package at compile time, and a package has exactly
+  one slide master by construction: `Package::build` takes every design body
+  (presentation, slide theme, slide master, notes theme, notes master) up
+  front and hands its scope the package plus that master's handle, so a
+  package without a master, or two masters sharing a theme, cannot be
+  written. The design half is therefore
+  `pptx::design::build(&DesignInput, |package, parts: DesignParts<'p>| …)`:
+  it derives those bodies from the one `DesignInput`, opens the package
+  scope, adds the layouts, and passes the package and the branded
+  `DesignParts` to the caller's closure, which adds slides (or nothing, for a
+  design-only package) before `finish()`. A function returning a package
+  together with handles cannot be expressed with a lifetime brand, and
+  supplying the bodies separately from `build_design` would let two different
+  `DesignInput`s meet in one package.
 
 #151's measured cause is the regression test: the notes master owns its own
 theme part and the presentation relates to the slide master's theme — pinned
@@ -541,7 +550,7 @@ What theme export still needs, recorded so it is not rediscovered:
 crates/peitho-core/src/pptx/
   mod.rs        build(&Deck<Rendered>, &PptxMeasurement, …) -> Result<Vec<u8>>
   package.rs    typed Package, content types + rels derivation, zip writer
-  design.rs     build_design(&DesignInput) -> DesignParts: the slide-independent half
+  design.rs     build(&DesignInput, |package, DesignParts| …): the slide-independent half
   master.rs     slideMaster, theme, notes master, presentation.xml
   layout.rs     slideLayout + placeholder geometry/background selection
   slide.rs      slide shapes, runs, tables, pictures, notes slides

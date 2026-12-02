@@ -12,6 +12,134 @@ const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relations
 const P: &str = "http://schemas.openxmlformats.org/presentationml/2006/main";
 const A: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
 
+// Literal OPC contracts, deliberately independent of the exporter's enums.
+const INTERNAL_TARGET_TYPES: &[(&str, &[&str])] = &[
+    (
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide",
+        &["application/vnd.openxmlformats-officedocument.presentationml.slide+xml"],
+    ),
+    (
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout",
+        &["application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"],
+    ),
+    (
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster",
+        &["application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"],
+    ),
+    (
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesMaster",
+        &["application/vnd.openxmlformats-officedocument.presentationml.notesMaster+xml"],
+    ),
+    (
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide",
+        &["application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml"],
+    ),
+    (
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme",
+        &["application/vnd.openxmlformats-officedocument.theme+xml"],
+    ),
+    (
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/presProps",
+        &["application/vnd.openxmlformats-officedocument.presentationml.presProps+xml"],
+    ),
+    (
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/viewProps",
+        &["application/vnd.openxmlformats-officedocument.presentationml.viewProps+xml"],
+    ),
+    (
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/tableStyles",
+        &["application/vnd.openxmlformats-officedocument.presentationml.tableStyles+xml"],
+    ),
+    (
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument",
+        &["application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"],
+    ),
+    (
+        "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties",
+        &["application/vnd.openxmlformats-package.core-properties+xml"],
+    ),
+    (
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties",
+        &["application/vnd.openxmlformats-officedocument.extended-properties+xml"],
+    ),
+    (
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image",
+        &["image/png", "image/jpeg", "image/gif"],
+    ),
+];
+
+struct XmlPartRules {
+    root: (&'static str, &'static str),
+    required: &'static [&'static str],
+    lists: &'static [(&'static str, &'static str, &'static str)],
+}
+
+fn xml_part_rules(content_type: &str) -> Option<XmlPartRules> {
+    let (root, required, lists): (_, &[&str], &[(_, _, _)]) = match content_type {
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml" => (
+            (P, "presentation"),
+            &["theme"],
+            &[
+                ("sldMasterIdLst", "sldMasterId", "slideMaster"),
+                ("sldIdLst", "sldId", "slide"),
+                ("notesMasterIdLst", "notesMasterId", "notesMaster"),
+            ],
+        ),
+        "application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml" => (
+            (P, "sldMaster"),
+            &["theme"],
+            &[("sldLayoutIdLst", "sldLayoutId", "slideLayout")],
+        ),
+        "application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml" => {
+            ((P, "sldLayout"), &["slideMaster"], &[])
+        }
+        "application/vnd.openxmlformats-officedocument.presentationml.slide+xml" => {
+            ((P, "sld"), &["slideLayout"], &[])
+        }
+        "application/vnd.openxmlformats-officedocument.presentationml.notesMaster+xml" => {
+            ((P, "notesMaster"), &["theme"], &[])
+        }
+        "application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml" => {
+            ((P, "notes"), &["slide", "notesMaster"], &[])
+        }
+        "application/vnd.openxmlformats-officedocument.theme+xml" => ((A, "theme"), &[], &[]),
+        "application/vnd.openxmlformats-officedocument.presentationml.presProps+xml" => {
+            ((P, "presentationPr"), &[], &[])
+        }
+        "application/vnd.openxmlformats-officedocument.presentationml.viewProps+xml" => {
+            ((P, "viewPr"), &[], &[])
+        }
+        "application/vnd.openxmlformats-officedocument.presentationml.tableStyles+xml" => {
+            ((A, "tblStyleLst"), &[], &[])
+        }
+        "application/vnd.openxmlformats-package.core-properties+xml" => (
+            (
+                "http://schemas.openxmlformats.org/package/2006/metadata/core-properties",
+                "coreProperties",
+            ),
+            &[],
+            &[],
+        ),
+        "application/vnd.openxmlformats-officedocument.extended-properties+xml" => (
+            (
+                "http://schemas.openxmlformats.org/officeDocument/2006/extended-properties",
+                "Properties",
+            ),
+            &[],
+            &[],
+        ),
+        "application/vnd.openxmlformats-package.relationships+xml" => {
+            ((RELATIONSHIPS, "Relationships"), &[], &[])
+        }
+        _ => return None,
+    };
+    Some(XmlPartRules {
+        root,
+        required,
+        lists,
+    })
+}
+
 struct Relationship {
     kind: String,
     target: Option<String>,
@@ -93,6 +221,7 @@ pub fn assert_package_structure(bytes: &[u8]) -> Result<(), String> {
             _ => return Err("unknown content type element".into()),
         }
     }
+    let mut content_types = BTreeMap::new();
     let mut documents = BTreeMap::new();
     for name in parts.keys() {
         if name == "[Content_Types].xml" {
@@ -109,6 +238,7 @@ pub fn assert_package_structure(bytes: &[u8]) -> Result<(), String> {
                     .and_then(|extension| defaults.get(extension))
             })
             .ok_or_else(|| format!("missing content type: {name}"))?;
+        content_types.insert(name.as_str(), *content_type);
         let is_media = name.starts_with("ppt/media/") || content_type.starts_with("image/");
         if extension.as_deref() == Some("rels")
             || (!is_media
@@ -167,6 +297,18 @@ pub fn assert_package_structure(bytes: &[u8]) -> Result<(), String> {
                 if target == "[Content_Types].xml" || target.ends_with(".rels") {
                     return Err(format!("relationship targets OPC infrastructure: {target}"));
                 }
+                let (_, allowed) = INTERNAL_TARGET_TYPES
+                    .iter()
+                    .find(|(relationship_type, _)| *relationship_type == kind)
+                    .ok_or_else(|| {
+                        format!("unsupported internal relationship type in {name}: {kind}")
+                    })?;
+                let content_type = content_types[target.as_str()];
+                if !allowed.contains(&content_type) {
+                    return Err(format!(
+                        "relationship target content type in {name}: {target} has {content_type}, incompatible with {kind}"
+                    ));
+                }
                 edges
                     .entry(source.clone())
                     .or_default()
@@ -208,12 +350,28 @@ pub fn assert_package_structure(bytes: &[u8]) -> Result<(), String> {
 
     let mut slide_ids = BTreeSet::new();
     let mut master_layout_ids = BTreeSet::new();
+    let mut slide_master_themes = BTreeSet::new();
+    let mut notes_master_themes = BTreeSet::new();
+    let mut presentation_themes = Vec::new();
     let empty_relationships = BTreeMap::new();
     for (name, document) in &documents {
         let relationships = relationships_by_source
             .get(*name)
             .unwrap_or(&empty_relationships);
         let root = document.root_element();
+        let content_type = content_types[name];
+        let rules = xml_part_rules(content_type);
+        if let Some(rules) = &rules {
+            if !root.has_tag_name(rules.root) {
+                return Err(format!(
+                    "unexpected root in {name}: expected {{{}}}{}, got {{{}}}{}",
+                    rules.root.0,
+                    rules.root.1,
+                    root.tag_name().namespace().unwrap_or_default(),
+                    root.tag_name().name(),
+                ));
+            }
+        }
         let mut listed_relationships = BTreeSet::new();
         for node in document.descendants().filter(Node::is_element) {
             for attribute in node
@@ -229,6 +387,8 @@ pub fn assert_package_structure(bytes: &[u8]) -> Result<(), String> {
                     node.tag_name().name(),
                     attribute.name(),
                 ) {
+                    // External linked images (a:blip/@r:link) are deliberately
+                    // rejected because the exporter never writes them.
                     (Some(A), "blip", "embed" | "link") => Some("image"),
                     (Some(A), "hlinkClick" | "hlinkHover", "id") => Some("hyperlink"),
                     _ => None,
@@ -253,17 +413,19 @@ pub fn assert_package_structure(bytes: &[u8]) -> Result<(), String> {
                 continue;
             }
             let tag = node.tag_name().name();
-            let (kind, list_tag, root_tag) = match tag {
-                "sldId" => ("slide", "sldIdLst", "presentation"),
-                "sldMasterId" => ("slideMaster", "sldMasterIdLst", "presentation"),
-                "sldLayoutId" => ("slideLayout", "sldLayoutIdLst", "sldMaster"),
-                "notesMasterId" => ("notesMaster", "notesMasterIdLst", "presentation"),
+            let (kind, list_tag) = match tag {
+                "sldId" => ("slide", "sldIdLst"),
+                "sldMasterId" => ("slideMaster", "sldMasterIdLst"),
+                "sldLayoutId" => ("slideLayout", "sldLayoutIdLst"),
+                "notesMasterId" => ("notesMaster", "notesMasterIdLst"),
                 _ => continue,
             };
             if !node.parent().is_some_and(|parent| {
                 parent.has_tag_name((P, list_tag))
                     && parent.parent() == Some(root)
-                    && root.has_tag_name((P, root_tag))
+                    && rules
+                        .as_ref()
+                        .is_some_and(|rules| rules.lists.contains(&(list_tag, tag, kind)))
             }) {
                 return Err(format!("{tag} outside {list_tag} in {name}"));
             }
@@ -300,20 +462,24 @@ pub fn assert_package_structure(bytes: &[u8]) -> Result<(), String> {
             }
         }
 
-        if root.tag_name().namespace() != Some(P) {
-            continue;
+        let Some(rules) = rules else { continue };
+        for kind in rules.required {
+            let target = require_one_internal_relationship(name, relationships, kind)?;
+            match (content_type, *kind) {
+                ("application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml", "theme") => {
+                    presentation_themes.push((name, target));
+                }
+                ("application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml", "theme") => {
+                    slide_master_themes.insert(target);
+                }
+                ("application/vnd.openxmlformats-officedocument.presentationml.notesMaster+xml", "theme") => {
+                    notes_master_themes.insert(target);
+                }
+                _ => {}
+            }
         }
-        let required: &[&str] = match root.tag_name().name() {
-            "sld" => &["slideLayout"],
-            "sldLayout" => &["slideMaster"],
-            "sldMaster" | "presentation" | "notesMaster" => &["theme"],
-            "notes" => &["slide", "notesMaster"],
-            _ => &[],
-        };
-        for kind in required {
-            require_one_internal_relationship(name, relationships, kind)?;
-        }
-        if root.has_tag_name((P, "presentation"))
+        if content_type
+            == "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"
             && !root.children().any(|list| {
                 list.has_tag_name((P, "sldMasterIdLst"))
                     && list
@@ -325,18 +491,26 @@ pub fn assert_package_structure(bytes: &[u8]) -> Result<(), String> {
                 "officeDocument has no sldMasterId list entry: {name}"
             ));
         }
-        let lists: &[(&str, &str, &str)] = match root.tag_name().name() {
-            "presentation" => &[
-                ("sldMasterIdLst", "sldMasterId", "slideMaster"),
-                ("sldIdLst", "sldId", "slide"),
-                ("notesMasterIdLst", "notesMasterId", "notesMaster"),
-            ],
-            "sldMaster" => &[("sldLayoutIdLst", "sldLayoutId", "slideLayout")],
-            _ => &[],
-        };
-        for (list, entry, kind) in lists {
+        for (list, entry, kind) in rules.lists {
             check_id_list(name, root, relationships, list, entry, kind)?;
         }
+    }
+
+    for (name, theme) in presentation_themes {
+        if !slide_master_themes.contains(theme) {
+            return Err(format!(
+                "presentation theme is not a slide master theme: {name}"
+            ));
+        }
+    }
+
+    if let Some(theme) = slide_master_themes
+        .intersection(&notes_master_themes)
+        .next()
+    {
+        return Err(format!(
+            "theme shared by slide master and notes master: {theme}"
+        ));
     }
 
     let mut reached = BTreeSet::new();
@@ -358,24 +532,23 @@ pub fn assert_package_structure(bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn require_one_internal_relationship(
+fn require_one_internal_relationship<'a>(
     name: &str,
-    relationships: &BTreeMap<String, Relationship>,
+    relationships: &'a BTreeMap<String, Relationship>,
     kind: &str,
-) -> Result<(), String> {
+) -> Result<&'a str, String> {
     let mut matching = relationships
         .values()
         .filter(|relationship| relationship.kind == format!("{R}/{kind}"));
-    if matching
+    let target = matching
         .next()
-        .is_none_or(|relationship| relationship.target.is_none())
-        || matching.next().is_some()
-    {
-        return Err(format!(
+        .and_then(|relationship| relationship.target.as_deref());
+    match (target, matching.next()) {
+        (Some(target), None) => Ok(target),
+        _ => Err(format!(
             "expected exactly one internal {kind} relationship in {name}"
-        ));
+        )),
     }
-    Ok(())
 }
 
 fn check_id_list(
@@ -443,7 +616,8 @@ fn relationship_source(name: &str) -> Result<String, String> {
         .strip_suffix("/_rels")
         .or_else(|| (directory == "_rels").then_some(""))
         .ok_or_else(|| format!("invalid relationship part: {name}"))?;
-    let file = file.strip_suffix(".rels").ok_or("missing .rels suffix")?;
+    // The caller only visits part names ending in .rels.
+    let file = &file[..file.len() - ".rels".len()];
     if parent.is_empty() {
         Ok(file.to_owned())
     } else {
