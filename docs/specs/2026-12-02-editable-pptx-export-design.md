@@ -385,15 +385,22 @@ renderer reads `public_reveal`" sentence is updated in the same PR.
   allocate it is always absent from that part's `.rels`, which the structural
   checker detects (together with the relationship Type each `r:*` attribute
   and id-list entry requires);
-- handles are branded per package at compile time, and a package has exactly
-  one slide master by construction: `Package::build` takes every design body
-  (presentation, slide theme, slide master, notes theme, notes master) up
-  front and hands its scope the package plus that master's handle, so a
-  package without a master, or two masters sharing a theme, cannot be
-  written. The design half is therefore
+- handles share a fresh, invariant lifetime brand per package, and a package
+  has exactly one slide master and at least one layout by construction.
+  `DesignBodies::new(xml, slide_master_body, first_layout_body, notes_master_body)`
+  requires writers for both masters and the first layout; `xml` supplies the
+  presentation and the two independent themes. `Package::build(design,
+  |package, master, first_layout| …)` registers those parts before handing
+  the package and branded master/layout handles to its closure. A package
+  without a master or layout, or two masters sharing a theme, cannot be
+  written through this API. `add_layout(master, …)` adds further layouts.
+  The design half is therefore
   `pptx::design::build(&DesignInput, |package, parts: DesignParts<'p>| …)`:
-  it derives those bodies from the one `DesignInput`, opens the package
-  scope, adds the layouts, and passes the package and the branded
+  `DesignInput` holds a required first layout and any remaining layouts.
+  The design builder derives all bodies, including the first layout's writer,
+  from that input, opens the package scope, adds the remaining layouts, and
+  includes the supplied first layout handle in the branded `DesignParts`.
+  It passes the package and
   `DesignParts` to the caller's closure, which adds slides (or nothing, for a
   design-only package) before `finish()`. A function returning a package
   together with handles cannot be expressed with a lifetime brand, and
@@ -407,6 +414,12 @@ master and rejects a theme part targeted by both a slide master and the notes
 master. The earlier suspects are kept as hygiene, not as #151 evidence: text
 styles carry real level properties because the layouts inherit from them, and
 typefaces are never empty because fonts are resolved.
+
+The independent structural checker also requires every slide/notes master
+part to be targeted by the presentation's matching relationship, and every
+notes slide to use that presentation's notes master. Every `.rels` part must
+have content type `application/vnd.openxmlformats-package.relationships+xml`;
+invalid relationship sources return errors, including `[Content_Types].xml`.
 
 ## Verification
 

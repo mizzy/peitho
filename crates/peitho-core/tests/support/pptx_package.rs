@@ -309,6 +309,13 @@ pub fn assert_package_structure(bytes: &[u8]) -> Result<(), String> {
                     .and_then(|extension| defaults.get(extension))
             })
             .ok_or_else(|| format!("missing content type: {name}"))?;
+        if extension.as_deref() == Some("rels")
+            && *content_type != "application/vnd.openxmlformats-package.relationships+xml"
+        {
+            return Err(format!(
+                "invalid relationships content type: {name}: {content_type}"
+            ));
+        }
         content_types.insert(name.as_str(), *content_type);
         let is_media = content_type.starts_with("image/");
         if extension.as_deref() == Some("rels")
@@ -334,9 +341,12 @@ pub fn assert_package_structure(bytes: &[u8]) -> Result<(), String> {
         let allowed_types = if source.is_empty() {
             ROOT_RELATIONSHIP_TYPES
         } else {
+            let source_content_type = content_types.get(source.as_str()).ok_or_else(|| {
+                format!("relationship source has no content type: {source} (in {name})")
+            })?;
             SOURCE_RELATIONSHIP_TYPES
                 .iter()
-                .find(|(content_type, _)| *content_type == content_types[source.as_str()])
+                .find(|(content_type, _)| content_type == source_content_type)
                 .map_or(&[][..], |(_, allowed)| *allowed)
         };
         let relationships = &documents[name.as_str()];
@@ -412,32 +422,36 @@ pub fn assert_package_structure(bytes: &[u8]) -> Result<(), String> {
     for kind in ROOT_RELATIONSHIP_TYPES {
         require_one_internal_relationship("_rels/.rels", &relationships_by_source[""], kind)?;
     }
-    let office_documents: Vec<_> = relationships_by_source[""]
+    let office_document = require_one_internal_relationship(
+        "_rels/.rels",
+        &relationships_by_source[""],
+        &format!("{R}/officeDocument"),
+    )?;
+    let empty_relationships = BTreeMap::new();
+    let presentation_relationships = relationships_by_source
+        .get(office_document)
+        .unwrap_or(&empty_relationships);
+    let presentation_masters: BTreeSet<_> = presentation_relationships
         .values()
-        .filter(|relationship| relationship.kind == format!("{R}/officeDocument"))
+        .filter(|relationship| relationship.kind == format!("{R}/slideMaster"))
         .filter_map(|relationship| relationship.target.as_deref())
         .collect();
-    for office_document in office_documents {
-        if !relationships_by_source
-            .get(office_document)
-            .is_some_and(|relationships| {
-                relationships.values().any(|relationship| {
-                    relationship.kind == format!("{R}/slideMaster") && relationship.target.is_some()
-                })
-            })
-        {
-            return Err(format!(
-                "officeDocument has no slideMaster relationship: {office_document}"
-            ));
-        }
+    if presentation_masters.is_empty() {
+        return Err(format!(
+            "officeDocument has no slideMaster relationship: {office_document}"
+        ));
     }
+    let presentation_notes_master = require_one_internal_relationship(
+        office_document,
+        presentation_relationships,
+        &format!("{R}/notesMaster"),
+    )?;
 
     let mut slide_ids = BTreeSet::new();
     let mut master_layout_ids = BTreeSet::new();
     let mut slide_master_themes = BTreeSet::new();
     let mut notes_master_themes = BTreeSet::new();
     let mut presentation_themes = Vec::new();
-    let empty_relationships = BTreeMap::new();
     for (name, document) in &documents {
         let relationships = relationships_by_source
             .get(*name)
@@ -614,6 +628,16 @@ pub fn assert_package_structure(bytes: &[u8]) -> Result<(), String> {
             .unwrap_or(&empty_relationships);
         match content_types[name] {
             "application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml" => {
+                let notes_master = require_one_internal_relationship(
+                    name,
+                    relationships,
+                    &format!("{R}/notesMaster"),
+                )?;
+                if notes_master != presentation_notes_master {
+                    return Err(format!(
+                        "notes slide does not use the presentation's notes master: {name}"
+                    ));
+                }
                 let slide =
                     require_one_internal_relationship(name, relationships, &format!("{R}/slide"))?;
                 if !relationships_by_source
@@ -698,6 +722,25 @@ pub fn assert_package_structure(bytes: &[u8]) -> Result<(), String> {
     for name in parts.keys() {
         if name != "[Content_Types].xml" && !name.ends_with(".rels") && !reached.contains(name) {
             return Err(format!("unreachable part: {name}"));
+        }
+    }
+    for (name, content_type) in &content_types {
+        match *content_type {
+            "application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"
+                if !presentation_masters.contains(name) =>
+            {
+                return Err(format!(
+                    "slide master is not listed by the presentation: {name}"
+                ));
+            }
+            "application/vnd.openxmlformats-officedocument.presentationml.notesMaster+xml"
+                if *name != presentation_notes_master =>
+            {
+                return Err(format!(
+                    "notes master is not listed by the presentation: {name}"
+                ));
+            }
+            _ => {}
         }
     }
     Ok(())

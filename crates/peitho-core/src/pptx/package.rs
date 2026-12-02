@@ -117,31 +117,40 @@ pub struct DesignXml {
 }
 
 /// The complete design: presentation children after its generated ID lists,
-/// slide theme and master, and an independent notes theme and master.
+/// slide theme and master, its first layout, and an independent notes theme
+/// and master.
 ///
-/// Both masters receive an owned writer for background media and hyperlinks.
-pub struct DesignBodies<MasterBody, NotesMasterBody> {
+/// Both masters and the first layout receive an owned writer for background
+/// media and hyperlinks. Requiring the first layout writer prevents a master
+/// without layouts.
+pub struct DesignBodies<MasterBody, FirstLayoutBody, NotesMasterBody> {
     presentation_body: String,
     slide_theme_body: String,
     slide_master_body: MasterBody,
+    first_layout_body: FirstLayoutBody,
     notes_theme_body: String,
     notes_master_body: NotesMasterBody,
 }
 
-impl<MasterBody, NotesMasterBody> DesignBodies<MasterBody, NotesMasterBody> {
-    pub fn new<NotesBody: Into<String>>(
+impl<MasterBody, FirstLayoutBody, NotesMasterBody>
+    DesignBodies<MasterBody, FirstLayoutBody, NotesMasterBody>
+{
+    pub fn new<LayoutBody: Into<String>, NotesBody: Into<String>>(
         xml: DesignXml,
         slide_master_body: MasterBody,
+        first_layout_body: FirstLayoutBody,
         notes_master_body: NotesMasterBody,
     ) -> Self
     where
         MasterBody: for<'brand> FnOnce(&mut PartWriter<'_, 'brand>) -> SplitXml,
+        FirstLayoutBody: for<'brand> FnOnce(&mut PartWriter<'_, 'brand>) -> LayoutBody,
         NotesMasterBody: for<'brand> FnOnce(&mut PartWriter<'_, 'brand>) -> NotesBody,
     {
         Self {
             presentation_body: xml.presentation_body,
             slide_theme_body: xml.slide_theme_body,
             slide_master_body,
+            first_layout_body,
             notes_theme_body: xml.notes_theme_body,
             notes_master_body,
         }
@@ -213,8 +222,8 @@ impl<'package> PartWriter<'_, 'package> {
     /// let design = DesignBodies::new(DesignXml::default(), |body| {
     ///         body.add_external_hyperlink("https://example.com/");
     ///         SplitXml::default()
-    /// }, |_| "");
-    /// Package::build(design, |package, _| package.finish().unwrap());
+    /// }, |_| "<p:cSld/>", |_| "");
+    /// Package::build(design, |package, _, _| package.finish().unwrap());
     /// ```
     pub fn add_external_hyperlink(&mut self, target: &url::Url) -> RelationshipId {
         self.registry.relate(
@@ -240,10 +249,10 @@ impl<'package> PartWriter<'_, 'package> {
 ///     },
 ///     |_| SplitXml::new("<p:cSld/>", ""),
 ///     |_| "<p:cSld/>",
+///     |_| "<p:cSld/>",
 /// );
-/// let bytes = Package::build(design, |mut package, master| {
-///     package.add_layout(master, |_| "<p:cSld/>");
-///     // The design half can serialize before any slides exist.
+/// let bytes = Package::build(design, |package, _master, _first_layout| {
+///     // The master and first layout already exist, even without slides.
 ///     package.finish().unwrap()
 /// });
 /// assert!(bytes.starts_with(b"PK"));
@@ -253,8 +262,18 @@ impl<'package> PartWriter<'_, 'package> {
 ///
 /// ```compile_fail
 /// use peitho_core::pptx::package::{DesignBodies, DesignXml, Package, SplitXml};
+/// let design = DesignBodies::new(
+///     DesignXml::default(), |_| SplitXml::default(), |_| "<p:cSld/>", |_| "",
+/// );
+/// let master = Package::build(design, |_, master, _| master);
+/// ```
+///
+/// The first layout's writer cannot be omitted:
+///
+/// ```compile_fail
+/// use peitho_core::pptx::package::{DesignBodies, DesignXml, Package, SplitXml};
 /// let design = DesignBodies::new(DesignXml::default(), |_| SplitXml::default(), |_| "");
-/// let master = Package::build(design, |_, master| master);
+/// Package::build(design, |package, _, _| package.finish().unwrap());
 /// ```
 ///
 /// A presentation takes only an after-lists body; split bodies belong to masters:
@@ -266,28 +285,51 @@ impl<'package> PartWriter<'_, 'package> {
 ///         presentation_body: SplitXml::new("<p:sldSz/>", ""),
 ///         ..DesignXml::default()
 ///     },
-///     |_| SplitXml::default(), |_| "",
+///     |_| SplitXml::default(), |_| "<p:cSld/>", |_| "",
 /// );
-/// Package::build(design, |_, _| ());
+/// Package::build(design, |_, _, _| ());
 /// ```
 ///
 /// A master body must explicitly split its children:
 ///
 /// ```compile_fail
 /// use peitho_core::pptx::package::{DesignBodies, DesignXml, Package, SplitXml};
-/// let design = DesignBodies::new(DesignXml::default(), |_| "<p:cSld/>", |_| "");
-/// Package::build(design, |_, _| ());
+/// let design = DesignBodies::new(
+///     DesignXml::default(), |_| "<p:cSld/>", |_| "<p:cSld/>", |_| "",
+/// );
+/// Package::build(design, |_, _, _| ());
 /// ```
 ///
 /// A master from another package cannot own a layout:
 ///
 /// ```compile_fail
 /// use peitho_core::pptx::package::{DesignBodies, DesignXml, Package, SplitXml};
-/// let design = DesignBodies::new(DesignXml::default(), |_| SplitXml::default(), |_| "");
-/// Package::build(design, |_, master| {
-///     let design = DesignBodies::new(DesignXml::default(), |_| SplitXml::default(), |_| "");
-///     Package::build(design, |mut second, second_master| {
+/// let design = DesignBodies::new(
+///     DesignXml::default(), |_| SplitXml::default(), |_| "<p:cSld/>", |_| "",
+/// );
+/// Package::build(design, |_, master, _| {
+///     let design = DesignBodies::new(
+///         DesignXml::default(), |_| SplitXml::default(), |_| "<p:cSld/>", |_| "",
+///     );
+///     Package::build(design, |mut second, _, _| {
 ///         second.add_layout(master, |_| "<p:cSld/>");
+///     });
+/// });
+/// ```
+///
+/// The first layout cannot be used by another package either:
+///
+/// ```compile_fail
+/// use peitho_core::pptx::package::{DesignBodies, DesignXml, Package, SplitXml};
+/// let design = DesignBodies::new(
+///     DesignXml::default(), |_| SplitXml::default(), |_| "<p:cSld/>", |_| "",
+/// );
+/// Package::build(design, |_, _, first_layout| {
+///     let design = DesignBodies::new(
+///         DesignXml::default(), |_| SplitXml::default(), |_| "<p:cSld/>", |_| "",
+///     );
+///     Package::build(design, |mut second, _, _| {
+///         second.add_slide(first_layout, |_| "<p:cSld/>");
 ///     });
 /// });
 /// ```
@@ -296,15 +338,19 @@ impl<'package> PartWriter<'_, 'package> {
 ///
 /// ```compile_fail
 /// use peitho_core::pptx::package::{DesignBodies, DesignXml, MediaKind, Package, SplitXml};
-/// let design = DesignBodies::new(DesignXml::default(), |_| SplitXml::default(), |_| "");
-/// Package::build(design, |mut first, master| {
+/// let design = DesignBodies::new(
+///     DesignXml::default(), |_| SplitXml::default(), |_| "<p:cSld/>", |_| "",
+/// );
+/// Package::build(design, |mut first, master, _| {
 ///     let mut image = None;
 ///     first.add_layout(master, |body| {
 ///         image = Some(body.add_media(b"image", MediaKind::Png).0);
 ///         "<p:cSld/>"
 ///     });
-///     let design = DesignBodies::new(DesignXml::default(), |_| SplitXml::default(), |_| "");
-///     Package::build(design, |mut second, master| {
+///     let design = DesignBodies::new(
+///         DesignXml::default(), |_| SplitXml::default(), |_| "<p:cSld/>", |_| "",
+///     );
+///     Package::build(design, |mut second, master, _| {
 ///         second.add_layout(master, |body| {
 ///             body.attach_media(image.unwrap());
 ///             "<p:cSld/>"
@@ -322,8 +368,8 @@ impl<'package> PartWriter<'_, 'package> {
 /// let design = DesignBodies::new(DesignXml::default(), |body| {
 ///     image.set(Some(body.add_media(b"master image", MediaKind::Png).0));
 ///     SplitXml::default()
-/// }, |_| "");
-/// Package::build(design, |mut package, master| {
+/// }, |_| "<p:cSld/>", |_| "");
+/// Package::build(design, |mut package, master, _| {
 ///     package.add_layout(master, |body| {
 ///         body.attach_media(image.get().unwrap());
 ///         "<p:cSld/>"
@@ -335,8 +381,10 @@ impl<'package> PartWriter<'_, 'package> {
 ///
 /// ```compile_fail
 /// use peitho_core::pptx::package::{DesignBodies, DesignXml, MediaKind, Package, SplitXml};
-/// let design = DesignBodies::new(DesignXml::default(), |_| SplitXml::default(), |_| "");
-/// Package::build(design, |mut package, master| {
+/// let design = DesignBodies::new(
+///     DesignXml::default(), |_| SplitXml::default(), |_| "<p:cSld/>", |_| "",
+/// );
+/// Package::build(design, |mut package, _, _| {
 ///     package.add_media(b"image", MediaKind::Png);
 /// });
 /// ```
@@ -348,17 +396,24 @@ pub struct Package<'package> {
 }
 
 impl<'package> Package<'package> {
-    /// Create the presentation, its single slide master, the notes master,
-    /// their independent themes, standard properties, and metadata before
-    /// entering the build scope. Both theme bodies may be identical.
+    /// Create the presentation, its single slide master and first layout, the
+    /// notes master, their independent themes, standard properties, and metadata
+    /// before entering the build scope. Both theme bodies may be identical.
+    /// The scope receives the package, master handle, and first layout handle;
+    /// `add_layout` registers any further layouts.
     /// Presentation children follow its generated master, notes-master and slide
     /// ID lists, which must precede all other children in `CT_Presentation`.
-    pub fn build<Output, NotesBody: Into<String>>(
+    pub fn build<Output, LayoutBody: Into<String>, NotesBody: Into<String>>(
         design: DesignBodies<
             impl for<'brand> FnOnce(&mut PartWriter<'_, 'brand>) -> SplitXml,
+            impl for<'brand> FnOnce(&mut PartWriter<'_, 'brand>) -> LayoutBody,
             impl for<'brand> FnOnce(&mut PartWriter<'_, 'brand>) -> NotesBody,
         >,
-        build: impl for<'brand> FnOnce(Package<'brand>, MasterHandle<'brand>) -> Output,
+        build: impl for<'brand> FnOnce(
+            Package<'brand>,
+            MasterHandle<'brand>,
+            LayoutHandle<'brand>,
+        ) -> Output,
     ) -> Output {
         let mut registry = Registry::default();
         let presentation = registry.add_owned(
@@ -418,7 +473,9 @@ impl<'package> Package<'package> {
         package.write_body(notes_master, |writer| {
             PartBody::Xml((design.notes_master_body)(writer).into())
         });
-        build(package, MasterHandle::new(master))
+        let master = MasterHandle::new(master);
+        let first_layout = package.add_layout(master, design.first_layout_body);
+        build(package, master, first_layout)
     }
 
     pub fn add_layout<B: Into<String>>(
