@@ -17,10 +17,18 @@ layouts, and theme are *derived* from what Chrome renders.
   exporter that wrote one absolutely positioned text box per slot on every
   slide, a single blank slide layout, and a solid-color background. #151:
   PowerPoint flagged its files as corrupt. #152 (commit `7b37860`) removed it.
-- Suspected causes from #151 (never confirmed): empty `<p:defaultTextStyle/>`,
-  empty `<p:titleStyle/>` etc. in the master, `<a:ea typeface=""/>` in the
-  theme, no `<p:bg>` on the master, and notes slides referencing a
-  `ph type="body" idx="1"` the notes master lacked.
+- **#151 root cause (measured 2026-12-02, PowerPoint for Mac 16.115):** the
+  notes master and the slide master shared one theme part
+  (`notesMaster1.xml.rels` and `slideMaster1.xml.rels` both targeted
+  `theme1.xml`). Rebuilding the `7b37860^` exporter reproduces the repair
+  dialog on `examples/deck.md`; giving the notes master its own theme part
+  (`theme2.xml`) and changing nothing else opens the file with no dialog.
+  The earlier suspects are **not** causes: with the shared theme fixed, the
+  file opens cleanly while still containing `<p:defaultTextStyle/>`, empty
+  `<p:titleStyle/>`/`bodyStyle`/`otherStyle`, `<a:ea typeface=""/>`, and a
+  master without `<p:bg>`; fixing each of those alone (and all of them
+  together) while keeping the shared theme still shows the dialog. A package
+  with zero slides (masters, layouts, themes only) also opens cleanly.
 - songmu/slidown's repair fixes (CHANGELOG, `pptx/template.go`,
   `pptx/merge.go`, `pptx/template_write.go`) are all **package integrity**
   problems: a part without a `Default`/`Override` content type, orphan parts not
@@ -46,6 +54,11 @@ ECMA-376 schemas in CI plus a LibreOffice visual E2E.
    `<a:xfrm>` (pure inheritance), a slide that differs (keyed CSS,
    content-sized slots) keeps the `<p:ph>` reference and overrides
    `<a:xfrm>`. Only layouts actually used by the deck become slide layouts.
+   What "the measured rect" and "equals" mean is defined in "Slot geometry"
+   below (design review 2026-12-02: a slot element's own box is content-sized
+   in the default layouts, which would make almost every slide an override).
+   The same mode-and-override rule applies to text formatting: see
+   "Text formatting lives in the layout".
 4. **OOXML generation**: hand-written in Rust (`zip` crate only), with package
    integrity made unrepresentable-when-broken by a typed `Package` builder.
 5. **Schema correctness** is out of reach of the type system (element order,
@@ -94,8 +107,16 @@ deck.md ──build_artifacts(BuildTarget::Public)──▶ Deck<Rendered>
 The measure document renders slots with a closed annotation variant (the same
 technique as `EditAnnotations`, a new `MeasureAnnotations::On` that only
 `render_pptx_measure_document` can request): every top-level slot fragment
-carries `data-peitho-frag="<slot>:<n>"`. `dist/`, PDF, present, and preview
-never carry it (publish's annotation check is extended to reject it).
+carries `data-peitho-frag="<slot>:<n>"` on its element. A multi-fragment
+`inline` slot has no per-fragment element (fragments are joined inside one
+slot `<span>`, which is why edit annotations use `<!--peitho-edit …-->`
+boundary comments there), so those fragments are delimited by
+`<!--peitho-frag <slot>:<n>-->` boundary comments and measured with `Range`
+client rects; no wrapper element is added, so selectors and layout are the
+same as in the real output. `dist/`, PDF, present, and preview never carry
+either form: publish's annotation check rejects the attribute **and** the
+marker comment through a closed hit enum like `EditAnnotationHit`, never a
+substring scan.
 
 The measurement reports per page, per fragment. The Rust builder walks the
 **IR** (`RenderedSlide` slots and fragments), not the DOM, and requires a
@@ -112,15 +133,40 @@ Defined once in peitho-core, generated to `bindings/`, imported by
 `dist/pptx-measure.js`, drift-checked like `viewer.js`):
 
 ```
-PptxMeasurement { canvas: {w,h}, pages: Vec<MeasuredPage>, fonts: Vec<UsedFont> }
-MeasuredPage    { key, step, slots: Vec<MeasuredSlot>, pageNumber: Option<MeasuredBox> }
-MeasuredSlot    { name, rect, fragments: Vec<MeasuredFragment> }
-MeasuredFragment{ id, rect, box: BoxStyle, content: MeasuredContent }
+PptxMeasurement { canvas: {w,h}, pages: Vec<MeasuredPage>, fonts: Vec<FontResolution> }
+MeasuredPage    { key, step, slots: Vec<MeasuredSlot>, pageNumber: Option<MeasuredPageNumber> }
+MeasuredSlot    { name, frame: Rect, fragments: Vec<MeasuredFragment> }
+MeasuredFragment{ id, rect, box: BoxStyle, content: MeasuredContent, decorations: Vec<MeasuredDecoration> }
 MeasuredContent = Text { paragraphs } | Table { columns, rows } | Picture { src } | Raster
-MeasuredParagraph { align, level, list: Option<ListMarker>, spaceBefore, lineHeight, runs }
-MeasuredRun     { text, font, sizePx, color, bold, italic, underline, strike, href: Option<String>, breakBefore }
-UsedFont        { family, source: System | Deck }   // Deck = loaded via @font-face
+MeasuredParagraph { align, level, list: Option<ListMarker>, spaceBeforePx, linePitchPx, runs }
+MeasuredRun     { text, fontFamily (CSS computed list), sizePx, color, bold, italic, underline, strike,
+                  letterSpacingPx, baselineShift: None | Super | Sub, highlight: Option<Color>,
+                  href: Option<String>, breakBefore }
+MeasuredCell    { rect, padding: {l,t,r,b}, fill, borders, paragraphs }
+MeasuredDecoration { rect, fill: Option<Color>, border }   // in-content solid boxes: blockquote bar, emphasized code line band
+MeasuredPageNumber { rect, text, style: run style }          // from the slide root's ::before/::after
+FontResolution  { cssFamily, latin: ResolvedFont, eastAsian: Option<ResolvedFont> }
+ResolvedFont    { family, custom: bool }   // what Chrome actually drew with; custom = loaded via @font-face
 ```
+
+Contract decisions fixed here because `bindings/` freezes them (design review
+2026-12-02):
+
+- **Vertical anchor is not measured.** Every text shape is emitted top-anchored
+  (`anchor="t"`) at its measured top, with zero insets and no autofit, so the
+  CSS vertical alignment is already in the measured `y`. A vertically centered
+  slot therefore shows up as a per-slide `y` difference, never as a silent
+  shift.
+- **Line spacing is exact, not proportional.** `linePitchPx` is the measured
+  distance between consecutive line boxes; it maps to `a:lnSpc/a:spcPts`.
+  CSS `line-height` is a multiple of the font size while `a:spcPct` is a
+  multiple of the font's own line height, so copying the ratio drifts per
+  font.
+- `letterSpacingPx` → `a:rPr/@spc`; `baselineShift` → `@baseline` (footnote
+  markers are `vertical-align: super`); `highlight` (an inline element's solid
+  background, e.g. inline code) → `a:highlight`; cell padding → `a:tcPr`
+  `marL/marT/marR/marB`.
+- **Fonts are resolved, not guessed.** See "Fonts".
 
 `Raster` carries no data; the CLI captures it by `id` with a clipped screenshot.
 Code fragments are `Text` whose runs carry the computed color of each `hl-*`
@@ -137,19 +183,24 @@ step.
 | slot `title` | `ph type="title"` |
 | any other text-bearing slot (`inline`/`blocks`/`text`/`list`/`code`) | `ph type="body" idx=N` (N stable per layout, in slot declaration order) |
 | slot accepting `image` | `ph type="pic" idx=N` |
-| page number (`page_numbers`) | `ph type="sldNum"` with `<a:fld type="slidenum">` |
+| page number (`page_numbers`) | `ph type="sldNum"`: `<a:fld type="slidenum">` in `final` mode, literal text when the deck has step copies (see "Page numbers") |
 | non-text decoration | layout background image (`<p:bg><p:bgPr><a:blipFill>`) |
 | speaker notes | notes slide body placeholder (plaintext) |
-| link | `a:hlinkClick` with an external relationship |
+| link with an absolute URL | `a:hlinkClick` with an external relationship, plus the `hlinkClr` extension so the run keeps its measured color (see "Links") |
 
 ### Placeholder content
 
-- Text fragments of a slot go into that slot's placeholder as `<a:p>`/`<a:r>`
-  with explicit run properties (size `px×75`, color, bold/italic/underline,
-  first family of the computed font stack as `latin` and `ea`; never an empty
-  typeface). Paragraph spacing comes from measured gaps. Autofit is off
-  (`<a:normAutofit/>` is not used; text overflow in PowerPoint mirrors the
-  HTML).
+- Text fragments of a slot go into that slot's placeholder as `<a:p>`/`<a:r>`.
+  Run and paragraph properties (size `px×75`, color, bold/italic/underline,
+  resolved `latin`/`ea` fonts, alignment, exact line spacing, letter spacing)
+  are written on the slide **only where they differ from the layout
+  placeholder's style** (next subsection). Paragraph spacing comes from
+  measured gaps. Autofit is off (`<a:normAutofit/>` is not used; text overflow
+  in PowerPoint mirrors the HTML).
+- A slot holding several code blocks (`accepts="code" arity="1..*"`) follows
+  the mixed-slot rule below: each code block is its own measured group with
+  its own box decoration, the first stays in the placeholder, later ones are
+  text boxes.
 - **Mixed slots** (a `blocks` slot with a table or raster fragment between
   text; the slot contract does not admit `Image` in `blocks`, and this export
   does not change any slot contract): a placeholder can only hold text, and a
@@ -162,6 +213,53 @@ step.
   only through `image` slots (`ph type="pic"`).
 - Tables: `a:tbl` with measured column widths, row heights, cell text runs,
   solid cell fill and solid borders.
+
+### Slot geometry
+
+Design review 2026-12-02, verified against `themes/base.css` and
+`layouts/title-body-code.html`: an `inline` slot renders as
+`<h1><span class="slot-title">…</span></h1>`, so the slot element's rect is
+the width of its text; a `blocks` slot's `div.slot-body` sits in a column
+flexbox and is as tall as its content. Measuring the slot element therefore
+gives a different rect on almost every slide, and the mode would be "the most
+common title length".
+
+- **What is measured (`MeasuredSlot.frame`)**: for an `inline` slot, the
+  content box of its nearest block-level ancestor inside the slide (the
+  `<h1>`); for every other slot, the slot element's border box. The frame's
+  left edge, top edge, and width are layout-determined; only its height
+  depends on content.
+- **Equality is "renders the same", not "same four numbers"**: because shapes
+  are top-anchored with no autofit, two frames with equal `x`, `y`, and `w`
+  render identically whatever their heights. The layout placeholder takes the
+  modal `(x, y, w)` (ties: first deck occurrence) and the **maximum** height
+  among the slides that share that mode. A slide writes `<a:xfrm>` only when
+  its `(x, y, w)` differs (keyed CSS, a vertically centered slot, a layout
+  script).
+- Consequence checked by the Task 21 manual list: "Reset Slide" keeps a title
+  on one line, and a new slide created from the layout has full-width
+  placeholders.
+
+### Text formatting lives in the layout
+
+Design review 2026-12-02: with formatting only on slide runs, PowerPoint's
+"Reset Slide" (which restores placeholder formatting as well as position) and
+"New Slide" from a layout fall back to the master's defaults, so the layouts
+would be usable for positioning only — against the goal that the result is
+editable.
+
+- For each placeholder, the layout carries the modal paragraph and run style
+  per list level actually used (`a:lstStyle/a:lvlNpPr` with `a:defRPr`:
+  size, color, bold, italic, resolved `latin`/`ea`, alignment, exact line
+  spacing, space-before, bullet). Mode is taken per property over the runs of
+  that slot and level across the slides using the layout, weighted by
+  character count, ties broken by first deck occurrence.
+- Slides write a property only when it differs from that layout style — the
+  same inherit-or-override rule as geometry. Syntax-highlight colors, bold
+  spans, links, and footnote markers are therefore explicit; ordinary body
+  text carries no run properties at all.
+- `DesignInput` carries these per-placeholder styles, so they are part of the
+  slide-independent design half (and what a future `.potx` needs).
 
 ### Background and decoration
 
@@ -179,11 +277,75 @@ hidden. The rule for hiding is per element and principled:
   `text-shadow`/`-webkit-text-stroke`/decoration color), so slot boxes and
   layout ornaments stay.
 
+- **decoration inside slot content never rides the background when it is
+  representable** (design review 2026-12-02: `blockquote { border-left }`,
+  inline-code backgrounds, and emphasized code-line bands would otherwise be
+  baked in, stay behind when the text is edited, and give every such slide
+  its own 2560×1440 background). An inline element's solid background becomes
+  `a:highlight` on its runs; a solid box that belongs to a fragment but is not
+  the fragment's own shape box (the blockquote bar, an emphasized line band)
+  is reported as a `MeasuredDecoration` and emitted as a plain rectangle
+  shape under the text, and is hidden in the background pass. DrawingML has
+  no paragraph border, so the bar is a shape, not a paragraph property.
+  In-content decoration that is not a solid box (gradient, shadow, image)
+  stays in that slide's background and is listed in a `note:`.
+- **the page number is never in the background**: it is drawn by the slide
+  root's pseudo-element from `data-peitho-page-number` (`themes/base.css`),
+  so the background pass removes the `data-peitho-page-number` /
+  `data-peitho-page-total` attributes before capturing. Otherwise every
+  slide's background would differ and the number would be drawn twice.
+
+The background pass is the **last** thing done to the page, and the page is
+thrown away afterwards, so nothing has to be restored.
+
 The layout's background image is the most frequent background capture among
-its slides (byte-identical PNG hash); a slide whose capture differs (keyed CSS,
-layout scripts) gets its own `<p:bg>`. Same inheritance rule as geometry.
-Static text written in layout HTML (outside slots) is part of the background
-image and is not editable — documented.
+its slides; a slide whose capture differs (keyed CSS, layout scripts,
+non-representable in-content decoration) gets its own `<p:bg>`. Same
+inheritance rule as geometry. Captures are compared by a hash of their
+**decoded pixels** (the `png` crate is already in the dependency tree), not of
+the PNG file bytes, so equality never depends on encoder details. Emitting and
+testing the per-slide `<p:bg>` override belongs to the slide-emission task
+(Task 13), not only to its derivation. Static text written in layout HTML
+(outside slots) is part of the background image and is not editable —
+documented.
+
+### Page numbers
+
+Measured 2026-12-02 in PowerPoint for Mac 16.115: an
+`<a:fld type="slidenum">` whose cached text is `99` on the first slide is
+drawn as `1` — PowerPoint recomputes the field from the slide's actual
+position on open.
+
+- `final` mode (one pptx slide per Peitho slide): position equals the logical
+  number, so the number is a real `slidenum` field in the layout's `sldNum`
+  placeholder. A total suffix (`current_of_total`) is literal text after the
+  field.
+- When the export contains step copies (`public_reveal: steps` and at least
+  one slide with steps), positions no longer equal logical numbers, so every
+  page number in that file is **literal text** in the same placeholder,
+  carrying the logical number. It no longer renumbers if the recipient
+  reorders slides; that is stated in the guide.
+- Geometry and style come from the pseudo-element's computed style
+  (`MeasuredPageNumber`). A theme that draws the number some other way gives
+  no measurement; export then emits no page number and says so with a
+  `warning:` (never silently).
+- A slide with `page_number: false` has no `sldNum` shape.
+
+### Links
+
+Measured 2026-12-02 in PowerPoint for Mac 16.115: a hyperlink run with an
+explicit `FF0000` fill is drawn in the theme's `hlink` color with an
+underline; adding the `hlinkClr` extension
+(`a:hlinkClick/a:extLst/a:ext/ahyp:hlinkClr val="tx"`) keeps the run's own
+color (the underline stays).
+
+- Absolute URLs (`http:`, `https:`, `mailto:`, `tel:`, …) become external
+  relationships with `hlinkClr val="tx"` so link text keeps its measured
+  color.
+- A fragment-only (`#…`) or relative href has no meaning inside a pptx. Its
+  text is kept as ordinary text with its measured style, no hyperlink is
+  written, and each such link is listed in a `note:` — never dropped
+  silently, never turned into a broken link.
 
 ### Reveal steps
 
@@ -216,21 +378,45 @@ renderer reads `public_reveal`" sentence is updated in the same PR.
 - part names use `ppt/...` canonical paths with a deterministic order, so the
   same deck produces byte-identical output.
 
-#151's suspected causes become explicit test cases: no empty text-style
-elements (master `titleStyle`/`bodyStyle`/`otherStyle` and
-`defaultTextStyle` carry real `a:lvl1pPr`), no empty `typeface`, master
-always has `<p:bg>`.
+- relationship ids are unique across the whole package, not per part. Part
+  bodies are caller-written XML strings, so an id used in a body is not
+  type-checked; with package-wide ids, an id used in a part that did not
+  allocate it is always absent from that part's `.rels`, which the structural
+  checker detects (together with the relationship Type each `r:*` attribute
+  and id-list entry requires);
+- handles are branded per package at compile time. The design half is
+  therefore `build_design(&mut Package<'p>, &DesignInput) -> Result<DesignParts<'p>>`
+  called inside `Package::build`'s scope, not a function that returns a
+  package together with handles (which a lifetime brand cannot express). A
+  design-only package is that call followed by `finish()`.
+
+#151's measured cause is the regression test: the notes master owns its own
+theme part and the presentation relates to the slide master's theme — pinned
+by the structural checker, which requires exactly one theme relationship per
+master and rejects a theme part targeted by both a slide master and the notes
+master. The earlier suspects are kept as hygiene, not as #151 evidence: text
+styles carry real level properties because the layouts inherit from them, and
+typefaces are never empty because fonts are resolved.
 
 ## Verification
 
 1. **Unit**: XML fragment assertions per part; a structural checker that reads
    the zip back and asserts every part has a content type, every relationship
-   target exists, every part except the root is a relationship target, and no
-   empty typeface/text-style elements exist.
+   target exists, every part except the root is a relationship target, every
+   `r:*` attribute and id-list entry resolves in its own part's relationships
+   with the required Type, the required relationships of each part kind exist
+   exactly once, and no theme is shared between a slide master and the notes
+   master.
 2. **Schema**: each generated XML part is validated with `xmllint --schema`
    against the ECMA-376 Transitional XSDs (PresentationML, DrawingML, shared
    types, relationships, content types), vendored under
-   `crates/peitho-core/tests/ooxml-xsd/`. Runs in CI for a fixture matrix
+   `crates/peitho-core/tests/ooxml-xsd/`. `docProps/core.xml` is the one
+   exception: its schema imports the Dublin Core XSDs, which are not part of
+   ECMA-376, and the part is a constant, so it is pinned byte-for-byte by a
+   literal test instead of vendoring three more schemas. Whether Microsoft's
+   Open XML SDK validator adds signal is measured, not assumed: Task 19 runs
+   it once against the reproduced #151 package (shared theme); it joins CI
+   only if it flags that package, because the XSDs do not. Runs in CI for a fixture matrix
    (minimal, two-column, code-emphasis, math, image-showcase, footnotes,
    incremental-reveal in both modes, notes).
 3. **Visual E2E (Linux CI job)**: LibreOffice (`soffice --convert-to pdf`) +
@@ -242,17 +428,62 @@ always has `<p:bg>`.
      `UPDATE_GOLDEN=1` to regenerate.
    Missing `soffice` under CI is a failure, not a skip (same stance as
    `PEITHO_CHROME_PATH`).
-4. **Manual**: open the fixture decks in PowerPoint (macOS) once per release
-   that touches the exporter: no repair dialog, placeholders editable,
-   "Reset slide" keeps content in place. LibreOffice does not show repair
-   dialogs, so this step is not replaceable.
+   Both tiers render inside one container image pinned by digest (LibreOffice
+   and Noto versions fixed), in CI and for `UPDATE_GOLDEN=1` on a developer
+   machine, so a runner image update cannot move the goldens and a Mac can
+   regenerate them. A whole-page perceptual hash is too coarse for small text,
+   so the fidelity tier additionally checks, for every measured fragment rect,
+   that the pptx render has ink there and that its ink bounding box matches
+   the Chrome render's within a tolerance (a missing line or a re-wrapped
+   paragraph fails even when the page hash passes).
+4. **PowerPoint, from the first package onward** (design review 2026-12-02:
+   LibreOffice never shows a repair dialog and XSD validity does not imply
+   "no repair", so finding this out at the last task would repeat #151).
+   `scripts/pptx-powerpoint-check.sh <file.pptx>…` opens each file in
+   PowerPoint for Mac and decides from the on-screen window list
+   (`CGWindowListCopyWindowInfo`; a document window named after the file vs
+   the nameless repair dialog) — it needs neither Accessibility nor
+   AppleScript automation permission. It is a required step of every task
+   that adds XML vocabulary: Task 3 (minimal package and zero-slide design
+   package), Tasks 13–15 (text, tables/pictures, links/numbers/notes), and
+   Task 16 (full fixtures). The implementer runs it on a Mac with PowerPoint
+   and pastes the result into the PR; Codex's sandbox and CI cannot.
+5. **Attested manual checklist** (Task 21): placeholders editable, "Reset
+   Slide" keeps position and formatting, "New Slide" from each layout looks
+   right. The checklist file records a hash of the exporter sources
+   (`crates/peitho-core/src/pptx/**`, `pptxMeasure.ts`); a test fails when the
+   recorded hash is stale, so an exporter change cannot merge, and therefore
+   cannot be released, without someone re-running the PowerPoint check.
 
 ## Fonts
 
-`UsedFont` with `source: Deck` (a family loaded through `@font-face`, e.g. from
-`fonts:`) produces one `warning:` per family at export: recipients without that
-font will see substitution and different line breaks. Fonts are not embedded
-(v1).
+Design review 2026-12-02, verified against `themes/base.css`: the slide font
+stack is `"Inter", system-ui, …`. Inter has no Japanese glyphs, so Chrome
+draws Japanese text with a later family, and when the web font cannot load,
+code falls back from its first family to `ui-monospace`, which is not a real
+font name. Writing "the first family of the computed stack" as `latin` and
+`ea` would make PowerPoint substitute its own default and change widths and
+line breaks.
+
+- The fonts written to the pptx are the fonts Chrome **actually used**. For
+  each distinct computed `font-family` list, the CLI asks Chrome over CDP
+  (`CSS.getPlatformFontsForNode`) which platform font drew a probe of that
+  family's Latin characters and which drew a probe of its CJK characters,
+  using the characters the deck really contains for that family. The result
+  is one `FontResolution` per CSS family: `latin` and, when the deck has CJK
+  text in that family, `eastAsian`.
+- `a:latin` and `a:ea` are written separately from that resolution (in the
+  layout style, and on a run only when it differs).
+- A resolved font with `custom: true` (loaded through `@font-face`, e.g. from
+  `fonts:`) produces one `warning:` per family at export: recipients without
+  that font will see substitution and different line breaks. Because the
+  warning is driven by what was actually drawn, a declared but unused web font
+  does not warn, and a web font used only through fallback does.
+- Fonts are not embedded (v1).
+- `CSS.getPlatformFontsForNode` is an experimental CDP method. Task 9 first
+  measures that it reports the expected family for a Latin probe, a Japanese
+  probe, and a web-font probe on macOS and Linux Chrome; if it does not, the
+  task stops and reports instead of falling back to the first family.
 
 ## CLI
 
@@ -262,7 +493,8 @@ peitho export pptx <deck.md> [-o out.pptx]   # default: <deck>.pptx next to deck
 
 `OutputFile` rules from `export pdf`/`export html` apply (an output that
 contains an input is refused). Exit codes and error presentation match
-`export pdf`.
+`export pdf`. Every `note:` and `warning:` this command prints goes through
+`peitho::labels::LabelStyle`, never a literal prefix.
 
 ## Non-goals (v1)
 
