@@ -6,8 +6,8 @@ The [package checker](../support/pptx_package.rs) validates generated XML with
 xmllint and accepts core properties only when they match its byte literal.
 The [tests](../pptx_xsd.rs) cover the minimal and zero-slide design fixtures,
 invalid child order, OPC parts, DrawingML, extended properties, unknown roots,
-combined diagnostics, missing xmllint, and schema checksums. No Rust dependency
-was added.
+combined diagnostics, missing xmllint, skipped schema imports, and schema
+checksums. No Rust dependency was added.
 
 ## Upstream archives and manifest
 
@@ -42,11 +42,20 @@ xmllint is required. Ubuntu: `sudo apt-get install libxml2-utils`. macOS include
 executable is a failure with installation help. Both CI jobs that run workspace
 tests install libxml2-utils.
 
+The checker accepts an explicit absolute schema root through
+assert_package_xsd_with(bytes, schema_root). The peitho-core convenience wrapper,
+assert_package_xsd(bytes), supplies this crate's tests/ooxml-xsd directory.
 The checker extracts XML into a temporary directory and invokes
 `xmllint --nonet --noout --schema SCHEMA PART` for each part. It sets
 XML_CATALOG_FILES on each child process to the absolute file URI of the empty
-OASIS [catalog.xml](catalog.xml). That catalog only displaces the system catalog;
-it provides no mappings. The environment of parallel tests is unchanged.
+OASIS [catalog.xml](catalog.xml). Validation stays offline because of --nonet
+plus local relative schemaLocations in hash-pinned files. The empty catalog
+only displaces the system catalog so a missing local file can never be resolved
+from the machine. The environment of parallel tests is unchanged.
+
+A part passes only if xmllint exits 0 and its stderr is exactly
+`<extracted path> validates\n`. Any other stderr, including an import warning
+followed by a success line, records a failure with the complete stderr.
 Diagnostics retain every parse, namespace, literal, and XSD failure, with ZIP
 paths and xmllint stderr. Binary PNG/JPEG/GIF media are identified by content
 type, falling back to their extensions when damaged content types cannot
@@ -80,12 +89,12 @@ cargo test -p peitho-core --test pptx_xsd
 cargo test -p peitho-core pptx_core_properties_are_literal
 ```
 
-## Packaging and license
+## Test data and license
 
-The [peitho-core manifest](../../Cargo.toml) excludes tests/ooxml-xsd/ from
-published crates. These files are test data read at runtime; production code
-does not embed or parse them. Rust formatting and linting operate only on the
-Rust checker and tests.
+peitho-core is not published and embeds repository files outside the crate.
+These schemas are test data read at runtime; production code does not embed or
+parse them. Rust formatting and linting operate only on the Rust checker and
+tests.
 
 The schemas use [Ecma's text copyright license, version 1](LICENSE-ECMA.txt),
 separately from Peitho's MIT license. The notice covers the 2016 and 2021 editions

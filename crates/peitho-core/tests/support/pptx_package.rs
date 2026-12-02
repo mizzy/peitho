@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{Cursor, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use roxmltree::{Document, Node};
@@ -231,6 +231,12 @@ struct Relationship {
 /// Validate every XML part offline, independently of the structural checker.
 /// Only the byte-pinned core properties have no schema; binary media have no XML.
 pub fn assert_package_xsd(bytes: &[u8]) -> Result<(), String> {
+    let schemas = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/ooxml-xsd");
+    assert_package_xsd_with(bytes, &schemas)
+}
+
+/// Validate with an explicit absolute schema root, including from other crates.
+pub fn assert_package_xsd_with(bytes: &[u8], schema_root: &Path) -> Result<(), String> {
     let parts = package_parts(bytes)?;
     let mut failures = Vec::new();
     // Keep checking other parts when content types are malformed or missing.
@@ -243,8 +249,7 @@ pub fn assert_package_xsd(bytes: &[u8]) -> Result<(), String> {
         }
     };
     let mut content_types_failed = types.is_none();
-    let schemas = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/ooxml-xsd");
-    let catalog = url::Url::from_file_path(schemas.join("catalog.xml"))
+    let catalog = url::Url::from_file_path(schema_root.join("catalog.xml"))
         .map_err(|()| "invalid local catalog path".to_owned())?;
     let extracted = tempfile::tempdir().map_err(|error| error.to_string())?;
     for (name, bytes) in &parts {
@@ -318,14 +323,15 @@ pub fn assert_package_xsd(bytes: &[u8]) -> Result<(), String> {
             .map_err(|error| format!("{name}: {error}"))?;
         let output = Command::new("xmllint")
             .args(["--nonet", "--noout", "--schema"])
-            .arg(schemas.join(schema))
+            .arg(schema_root.join(schema))
             .arg(&path)
             .env("XML_CATALOG_FILES", catalog.as_str())
             .output()
             .map_err(|error| format!(
                 "{name}: cannot run xmllint: {error}. Install libxml2-utils (Ubuntu: sudo apt-get install libxml2-utils). macOS provides /usr/bin/xmllint; Homebrew also offers brew install libxml2."
             ))?;
-        if !output.status.success() {
+        let expected_stderr = format!("{} validates\n", path.display());
+        if !output.status.success() || output.stderr != expected_stderr.as_bytes() {
             if name == "[Content_Types].xml" {
                 content_types_failed = true;
             }

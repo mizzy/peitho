@@ -105,6 +105,10 @@ fn pptx_core_properties_are_literal() {
         });
         let error = support::assert_package_xsd(&invalid).unwrap_err();
         assert!(error.contains(path), "{error}");
+        assert!(
+            error.contains("core properties differ from the expected literal"),
+            "{error}"
+        );
     }
 }
 
@@ -149,6 +153,33 @@ fn pptx_xsd_catalog_only_displaces_the_system_catalog() {
     let root = document.root_element();
     assert!(root.has_tag_name(("urn:oasis:names:tc:entity:xmlns:xml:catalog", "catalog")));
     assert_eq!(root.children().filter(|node| node.is_element()).count(), 0);
+}
+
+#[test]
+fn pptx_xsd_rejects_successful_xmllint_with_a_missing_import_warning() {
+    let vendor_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/ooxml-xsd");
+    let copied = tempfile::Builder::new()
+        .prefix("pptx schemas ")
+        .tempdir()
+        .unwrap();
+    for entry in walkdir::WalkDir::new(&vendor_root) {
+        let entry = entry.unwrap();
+        let destination = copied
+            .path()
+            .join(entry.path().strip_prefix(&vendor_root).unwrap());
+        if entry.file_type().is_dir() {
+            std::fs::create_dir_all(destination).unwrap();
+        } else {
+            std::fs::copy(entry.path(), destination).unwrap();
+        }
+    }
+    let bytes = fixtures::minimal_package(true);
+    support::assert_package_xsd_with(&bytes, copied.path()).unwrap();
+    std::fs::remove_file(copied.path().join("transitional/dml-chart.xsd")).unwrap();
+    let error = support::assert_package_xsd_with(&bytes, copied.path()).unwrap_err();
+    assert!(error.contains("ppt/presentation.xml"), "{error}");
+    assert!(error.contains("Skipping the import"), "{error}");
+    assert!(error.contains("exit status: 0"), "{error}");
 }
 
 #[test]

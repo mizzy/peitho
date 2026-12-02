@@ -493,11 +493,17 @@ within each part, including non-visual properties in DrawingML pictures.
 2. **Schema**: each generated XML part is validated with `xmllint --schema`
    against the ECMA-376 Transitional XSDs (PresentationML, DrawingML, shared
    types, relationships, content types), vendored under
-   `crates/peitho-core/tests/ooxml-xsd/` and excluded from published crates.
+   `crates/peitho-core/tests/ooxml-xsd/` as test data. peitho-core is not
+   published; the schemas and Ecma's license remain separate from Peitho's MIT
+   license.
    PresentationML and DrawingML main roots use `transitional/pml.xsd` directly:
    its import closure needs no location-less import, so no validation driver
-   is used. `--nonet` and `XML_CATALOG_FILES` pointing at an empty local OASIS
-   catalog keep validation offline and displace the system catalog. Unknown
+   is used. Validation stays offline because of `--nonet` plus local relative
+   schemaLocations in hash-pinned files. `XML_CATALOG_FILES` points at an empty
+   local OASIS catalog, which only displaces the system catalog so a missing
+   local file can never be resolved from the machine. A part passes only if
+   xmllint exits 0 and stderr is exactly `<extracted path> validates\n`; any
+   warning or other stderr is a failure reported with the full stderr. Unknown
    root namespaces, including WordprocessingML, fail. Parse, namespace, and
    schema diagnostics are collected across parts. `docProps/core.xml` is the
    one exception: its schema imports Dublin Core XSDs outside ECMA-376, so the

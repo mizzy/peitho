@@ -3,7 +3,6 @@ name = "peitho-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-exclude = ["tests/ooxml-xsd/"]
 
 [features]
 ts-bindings = ["dep:ts-rs"]
