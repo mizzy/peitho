@@ -781,6 +781,36 @@ mod tests {
     }
 
     #[test]
+    fn arity_error_reports_first_violating_slot_in_declaration_order() {
+        let layout = parse_layout(
+            "title-body-image",
+            r#"<section>
+               <slot name="title" accepts="inline" arity="1"></slot>
+               <slot name="body" accepts="blocks" arity="1..*"></slot>
+               <slot name="image" accepts="image" arity="1"></slot>
+               </section>"#,
+        )
+        .unwrap();
+        let mapped = map_by_convention(
+            parse_markdown(
+                "![Image](image.png)",
+                &crate::highlight::Highlighter::defaults(),
+            )
+            .unwrap(),
+            &layout,
+        )
+        .unwrap();
+
+        let err = check_deck(mapped).unwrap_err();
+
+        assert_eq!(err.kind, ErrorKind::Arity);
+        assert_eq!(
+            err.message,
+            "slot 'title' got 0 item(s), but layout 'title-body-image' allows 1"
+        );
+    }
+
+    #[test]
     fn no_slot_error_for_unassigned_code_names_layout() {
         let layout = parse_layout(
             "title-body",

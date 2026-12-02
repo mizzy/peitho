@@ -301,22 +301,16 @@ pub struct SlotMap<T> {
     entries: Vec<(SlotName, T)>,
 }
 
-impl<T> Default for SlotMap<T> {
-    fn default() -> Self {
+impl<T> SlotMap<T> {
+    pub(crate) fn new() -> Self {
         Self {
             entries: Vec::new(),
         }
     }
-}
-
-impl<T> SlotMap<T> {
-    pub fn new() -> Self {
-        Self::default()
-    }
 
     /// Append a slot, returning its name if it is already present.
     /// A duplicate leaves the original value and order unchanged.
-    pub fn insert(&mut self, name: SlotName, value: T) -> Result<(), SlotName> {
+    pub(crate) fn insert(&mut self, name: SlotName, value: T) -> Result<(), SlotName> {
         if self.get(&name).is_some() {
             return Err(name);
         }
@@ -348,7 +342,7 @@ impl<T> SlotMap<T> {
     }
 
     /// Transform values, preserving the existing slot names and declaration order.
-    pub fn map<U>(&self, mut f: impl FnMut(&SlotName, &T) -> U) -> SlotMap<U> {
+    pub(crate) fn map<U>(&self, mut f: impl FnMut(&SlotName, &T) -> U) -> SlotMap<U> {
         SlotMap {
             entries: self
                 .entries
@@ -360,7 +354,7 @@ impl<T> SlotMap<T> {
 
     /// Transform owned values in declaration order, stopping at the first error.
     /// Slot names and their uniqueness are preserved.
-    pub fn try_map<U, E>(
+    pub(crate) fn try_map<U, E>(
         self,
         mut f: impl FnMut(&SlotName, T) -> Result<U, E>,
     ) -> Result<SlotMap<U>, E> {

@@ -1104,12 +1104,16 @@ pub fn require_checked_for_render(_: &Deck<Checked<ResolvedImagePath>>) {}
 mod tests {
     use super::*;
     use crate::{
+        check::check_deck,
         domain::{
             FragmentKind, RawImagePath, ResolvedImageAsset, ResolvedImagePath, SlideKey,
             SourceFragment,
         },
         error::ErrorKind,
+        highlight::Highlighter,
         layout::parse_layout,
+        mapping::map_by_convention,
+        parser::{parse_frontmatter, parse_markdown},
     };
     use std::{
         fs,
@@ -1361,6 +1365,41 @@ mod tests {
         );
 
         assert_eq!(deck.parsed_slides()[0].fragments[0].line(), 3);
+    }
+
+    #[test]
+    fn resolve_image_paths_visits_slots_in_declaration_order() {
+        let layout = parse_layout(
+            "images",
+            r#"<section>
+               <slot name="photo" accepts="image" arity="1"></slot>
+               <slot name="logo" accepts="image" arity="1"></slot>
+               </section>"#,
+        )
+        .unwrap();
+        let markdown = "::: {slot=logo}\n\n![Logo](logo.png)\n\n:::\n\n::: {slot=photo}\n\n![Photo](photo.png)\n\n:::\n";
+        let parsed = parse_markdown(
+            markdown,
+            parse_frontmatter(markdown).unwrap(),
+            &Highlighter::defaults(),
+        )
+        .unwrap();
+        let checked = check_deck(map_by_convention(parsed, &layout).unwrap()).unwrap();
+        let mut resolved_paths = Vec::new();
+
+        resolve_image_paths(checked, |request| {
+            resolved_paths.push(request.raw.as_str().to_owned());
+            Ok(ResolvedImageAsset {
+                source_abs: PathBuf::from("/tmp").join(request.raw.as_str()),
+                dist_rel: ResolvedImagePath::from_string(format!(
+                    "assets/{}",
+                    request.raw.as_str()
+                )),
+            })
+        })
+        .unwrap();
+
+        assert_eq!(resolved_paths, ["photo.png", "logo.png"]);
     }
 
     #[test]

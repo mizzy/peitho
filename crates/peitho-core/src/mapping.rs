@@ -1318,6 +1318,33 @@ mod tests {
     }
 
     #[test]
+    fn ambiguous_image_slot_error_lists_slots_alphabetically() {
+        let layout = parse_layout(
+            "double-image",
+            r#"<section>
+               <slot name="photo" accepts="image" arity="1"></slot>
+               <slot name="logo" accepts="image" arity="1"></slot>
+               </section>"#,
+        )
+        .unwrap();
+        let err = map_by_convention(
+            parse_markdown(
+                "![Photo](photo.png)",
+                &crate::highlight::Highlighter::defaults(),
+            )
+            .unwrap(),
+            &layout,
+        )
+        .unwrap_err();
+
+        assert_eq!(err.kind, ErrorKind::Layout);
+        assert_eq!(
+            err.message,
+            "layout 'double-image' has multiple slots accepting image: logo, photo"
+        );
+    }
+
+    #[test]
     fn dispatch_selects_layout_with_image_slot_as_unique_structural_match() {
         let cover = parse_layout(
             "cover",
@@ -1542,6 +1569,19 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("unknown slot 'middle'"));
         assert!(err.help.contains("left") && err.help.contains("right"));
+    }
+
+    #[test]
+    fn unknown_explicit_slot_help_lists_slots_alphabetically() {
+        let markdown = "# Title\n\n::: {slot=middle}\n\nmiddle body\n\n:::\n";
+        let err = map_by_convention(
+            parse_markdown(markdown, &crate::highlight::Highlighter::defaults()).unwrap(),
+            &two_column_layout(),
+        )
+        .unwrap_err();
+
+        assert_eq!(err.kind, ErrorKind::Layout);
+        assert_eq!(err.help, "use one of: left, right, title");
     }
 
     #[test]
