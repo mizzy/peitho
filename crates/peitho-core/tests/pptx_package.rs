@@ -3066,6 +3066,7 @@ fn pptx_design_only_package_is_valid() {
             .unwrap();
     assert_eq!(bytes, fixtures::design_only_package());
     assert_package_structure(&bytes).unwrap();
+    support::assert_package_xsd(&bytes).unwrap();
     let parts = entries(&bytes);
     for (directory, count) in [
         ("slideMasters", 1),

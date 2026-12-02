@@ -2,6 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{Cursor, Read};
+use std::path::PathBuf;
+use std::process::Command;
 
 use roxmltree::{Document, Node};
 use zip::ZipArchive;
@@ -216,7 +218,88 @@ struct Relationship {
     target: Option<String>,
 }
 
-pub fn assert_package_structure(bytes: &[u8]) -> Result<(), String> {
+/// Validate every XML part offline, independently of the structural checker.
+/// Only the byte-pinned core properties have no schema; binary media have no XML.
+pub fn assert_package_xsd(bytes: &[u8]) -> Result<(), String> {
+    let parts = package_parts(bytes)?;
+    let types = parse_xml(&parts, "[Content_Types].xml")?;
+    let schemas = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/ooxml-xsd");
+    let catalog = url::Url::from_file_path(schemas.join("catalog.xml"))
+        .map_err(|()| "invalid local catalog path".to_owned())?;
+    let extracted = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let mut failures = Vec::new();
+    for (name, bytes) in &parts {
+        let extension = name.rsplit_once('.').map(|(_, extension)| extension);
+        let absolute_name = format!("/{name}");
+        let content_type = types
+            .root_element()
+            .children()
+            .find(|node| {
+                node.has_tag_name((CONTENT_TYPES, "Override"))
+                    && node.attribute("PartName") == Some(absolute_name.as_str())
+            })
+            .or_else(|| {
+                types.root_element().children().find(|node| {
+                    node.has_tag_name((CONTENT_TYPES, "Default"))
+                        && node.attribute("Extension") == extension
+                })
+            })
+            .and_then(|node| node.attribute("ContentType"));
+        if !matches!(extension, Some("xml" | "rels"))
+            && matches!(content_type, Some("image/png" | "image/jpeg" | "image/gif"))
+        {
+            continue;
+        }
+        let document = parse_xml(&parts, name)?;
+        let root = document.root_element();
+        let schema = match root.tag_name().namespace() {
+            Some(P | A) => "validate-presentation.xsd",
+            Some(CONTENT_TYPES) => "opc/opc-contentTypes.xsd",
+            Some(RELATIONSHIPS) => "opc/opc-relationships.xsd",
+            Some("http://schemas.openxmlformats.org/officeDocument/2006/extended-properties") => {
+                "transitional/shared-documentPropertiesExtended.xsd"
+            }
+            Some("http://schemas.openxmlformats.org/package/2006/metadata/core-properties")
+                if name == "docProps/core.xml" && root.tag_name().name() == "coreProperties" =>
+            {
+                continue
+            }
+            namespace => {
+                return Err(format!(
+                    "{name}: unrecognized root namespace {namespace:?} on {}",
+                    root.tag_name().name()
+                ))
+            }
+        };
+        let path = extracted.path().join(name);
+        std::fs::create_dir_all(path.parent().ok_or("XML part has no parent directory")?)
+            .and_then(|()| std::fs::write(&path, bytes))
+            .map_err(|error| format!("{name}: {error}"))?;
+        let output = Command::new("xmllint")
+            .args(["--nonet", "--noout", "--schema"])
+            .arg(schemas.join(schema))
+            .arg(&path)
+            .env("XML_CATALOG_FILES", catalog.as_str())
+            .output()
+            .map_err(|error| format!(
+                "{name}: cannot run xmllint: {error}. Install libxml2-utils (Ubuntu: sudo apt-get install libxml2-utils). macOS provides /usr/bin/xmllint; Homebrew also offers brew install libxml2."
+            ))?;
+        if !output.status.success() {
+            failures.push(format!(
+                "{name}: xmllint --nonet --noout --schema {schema} failed ({}):\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("\n"))
+    }
+}
+
+fn package_parts(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
     let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(|error| error.to_string())?;
     // ZipArchive indexes by name and silently collapses duplicates. Count the
     // central-directory records before trusting that index (including ZIP64).
@@ -258,7 +341,11 @@ pub fn assert_package_structure(bytes: &[u8]) -> Result<(), String> {
             .map_err(|error| format!("{name}: {error}"))?;
         parts.insert(name, content);
     }
+    Ok(parts)
+}
 
+pub fn assert_package_structure(bytes: &[u8]) -> Result<(), String> {
+    let parts = package_parts(bytes)?;
     let types = parse_xml(&parts, "[Content_Types].xml")?;
     if !types.root_element().has_tag_name((CONTENT_TYPES, "Types")) {
         return Err("invalid content types root".into());
