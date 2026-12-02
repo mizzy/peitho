@@ -98,7 +98,7 @@ deck.md ──build_artifacts(BuildTarget::Public)──▶ Deck<Rendered>
    │     Runtime.evaluate(pptx_measure.js) ──▶ PptxMeasurement JSON (ts-rs contract)
    │     Page.captureScreenshot(clip) per page ──▶ background PNGs, raster PNGs
    │
-   └─ peitho_core::pptx::build(&deck, &measurement, images)
+   └─ peitho_core::pptx::build(&font_resolved_measurement, images)
           └─▶ PptxOutput { bytes, diagnostics }
 ```
 
@@ -151,7 +151,7 @@ Defined once in peitho-core, generated to `bindings/`, imported by
 `dist/pptx-measure.js`, drift-checked like `viewer.js`):
 
 ```
-PptxMeasurement { canvas: {w,h}, pages: Vec<MeasuredPage>, fonts: Vec<FontResolution> }
+PptxMeasurement { canvas: {w,h}, pages: Vec<MeasuredPage> }
 MeasuredPage    { key, step, slots: Vec<MeasuredSlot>, pageNumber: Option<MeasuredPageNumber> }
 MeasuredSlot    { name, frame: Rect, fragments: Vec<MeasuredFragment> }
 MeasuredFragment{ id, rect, box: BoxStyle, content: MeasuredContent, decorations: Vec<MeasuredDecoration> }
@@ -166,6 +166,14 @@ MeasuredPageNumber { rect, text, style: run style }          // from the slide r
 FontResolution  { cssFamily, latin: ResolvedFont, eastAsian: Option<ResolvedFont> }
 ResolvedFont    { family, custom: bool }   // what Chrome actually drew with; custom = loaded via @font-face
 ```
+
+Contract notes (settled in Task 5): the page never reports `fonts` — `FontResolution` is an exporter-side
+value built from CDP font probes and attached with `ValidatedMeasurement::with_fonts`, which yields the
+`FontResolvedMeasurement` that `pptx::build` takes. `Color` on the wire is `{r,g,b,a}` (sRGB 8-bit channels,
+alpha 0..=1) normalized by the page script. `align` is `left | center | right | justify`; the page script
+resolves CSS `start`/`end` through the computed direction. A final-mode page reports `step` equal to the
+slide's reveal step count.
+
 
 Contract decisions fixed here because `bindings/` freezes them (design review
 2026-12-02):
@@ -752,7 +760,7 @@ What theme export still needs, recorded so it is not rediscovered:
 
 ```
 crates/peitho-core/src/pptx/
-  mod.rs        build(&Deck<Rendered>, &PptxMeasurement, …) -> Result<PptxOutput>
+  mod.rs        build(&FontResolvedMeasurement, …) -> Result<PptxOutput>
                 PptxOutput { bytes: Vec<u8>, diagnostics: Vec<PptxDiagnostic> }
   package.rs    typed Package, content types + rels derivation, zip writer
   design.rs     slide-independent build(&DesignInput, |package, DesignParts| …); checked conversions

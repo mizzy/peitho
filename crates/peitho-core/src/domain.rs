@@ -483,13 +483,6 @@ pub struct RawImagePath(String);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedImagePath(String);
 
-/// How a resolved image can enter a PowerPoint package.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PptxImageKind {
-    Native(crate::pptx::package::MediaKind),
-    NeedsCapture,
-}
-
 impl ResolvedImagePath {
     // Test-only escape hatch. Do not make this public; it bypasses hashed
     // asset validation and the resolver boundary.
@@ -527,27 +520,6 @@ impl ResolvedImagePath {
     /// Return the distribution-relative path to use in generated HTML.
     pub fn as_str(&self) -> &str {
         &self.0
-    }
-
-    /// Classify every supported Markdown image extension for PPTX emission.
-    /// Unknown resolved extensions are errors, never an implicit capture fallback.
-    pub fn pptx_kind(&self) -> Result<PptxImageKind, String> {
-        use crate::pptx::package::MediaKind;
-
-        let extension = Path::new(self.as_str())
-            .extension()
-            .and_then(|value| value.to_str())
-            .ok_or_else(|| "resolved image has no extension".to_owned())?
-            .to_ascii_lowercase();
-        match extension.as_str() {
-            "png" => Ok(PptxImageKind::Native(MediaKind::Png)),
-            "jpg" | "jpeg" => Ok(PptxImageKind::Native(MediaKind::Jpeg)),
-            "gif" => Ok(PptxImageKind::Native(MediaKind::Gif)),
-            "svg" | "webp" => Ok(PptxImageKind::NeedsCapture),
-            unsupported => Err(format!(
-                "unsupported resolved image extension '{unsupported}'"
-            )),
-        }
     }
 }
 

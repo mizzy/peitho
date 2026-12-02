@@ -3,10 +3,14 @@
 export type ListMarker = { ordered: boolean, 
 /**
  * Original start on the first ordered item; no clamping to OOXML limits.
- * Must be null for unordered and continuation paragraphs.
+ * Required on the first item of each ordered list. Later items, unordered
+ * items and continuation paragraphs must carry explicit null.
  */
 start: number | null, 
 /**
- * Further paragraphs belonging to the same item have no new bullet.
+ * Further IR paragraphs/blocks in the same item have no new bullet and
+ * retain that item's level. Every list paragraph has a marker; the first
+ * paragraph of an item is not a continuation. Breaks within a block,
+ * including code-block newlines, use counted breaks within its paragraph.
  */
 continuation: boolean, };

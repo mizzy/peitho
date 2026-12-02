@@ -1,20 +1,19 @@
 //! The untrusted browser measurement contract and the IR totality boundary.
 
-use std::{collections::BTreeSet, fmt, ops::Deref};
+use std::{collections::BTreeSet, fmt};
 
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
     domain::{
-        FootnoteEntry, FragmentKind, PptxImageKind, RenderedSlide, ResolvedImagePath,
-        SourceFragment,
+        FootnoteEntry, FragmentKind, RenderedSlide, ResolvedImagePath, RevealSpan, SourceFragment,
     },
     phase::{Deck, PublicReveal, Rendered},
     render::{walk_body_markdown_list_items, BODY_MARKDOWN_OPTIONS},
 };
 
-use super::design::Typeface;
+use super::{design::Typeface, package::MediaKind, pptx_kind, PptxImageKind};
 
 // Nullable fields are still required on the wire. Missing data must not turn
 // into an implicit default, including for Option<T>.
@@ -36,9 +35,6 @@ fn required_option<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
 pub struct PptxMeasurement {
     pub canvas: PptxCanvas,
     pub pages: Vec<MeasuredPage>,
-    /// Must be empty. Actual font resolution is supplied by the exporter through
-    /// `ValidatedMeasurement::with_fonts`, never by the browser page.
-    pub fonts: Vec<FontResolution>,
 }
 
 #[cfg_attr(any(test, feature = "ts-bindings"), derive(ts_rs::TS))]
@@ -125,6 +121,22 @@ pub struct Rect {
     pub h: f64,
 }
 
+/// The TS measurer normalizes Chrome's computed color to sRGB 8-bit channels
+/// plus alpha. Alpha must be finite and within 0..=1; Rust never parses CSS colors.
+#[cfg_attr(any(test, feature = "ts-bindings"), derive(ts_rs::TS))]
+#[cfg_attr(
+    any(test, feature = "ts-bindings"),
+    ts(export, export_to = "../../bindings/")
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MeasuredColor {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: f64,
+}
+
 /// The fragment's own box, separate from its in-content decorations.
 #[cfg_attr(any(test, feature = "ts-bindings"), derive(ts_rs::TS))]
 #[cfg_attr(
@@ -134,9 +146,9 @@ pub struct Rect {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BoxStyle {
-    /// Explicit null or a non-empty solid CSS color.
+    /// Explicit null or a measured solid sRGB color.
     #[serde(deserialize_with = "required_option")]
-    pub fill: Option<String>,
+    pub fill: Option<MeasuredColor>,
     #[serde(deserialize_with = "required_option")]
     pub border: Option<MeasuredBorder>,
     /// Finite and nonnegative, in CSS pixels.
@@ -157,7 +169,7 @@ pub enum DecorationOwnership {
     Background,
 }
 
-/// A solid border with a CSS color and a width in CSS pixels.
+/// A solid border with a measured sRGB color and a width in CSS pixels.
 #[cfg_attr(any(test, feature = "ts-bindings"), derive(ts_rs::TS))]
 #[cfg_attr(
     any(test, feature = "ts-bindings"),
@@ -166,8 +178,8 @@ pub enum DecorationOwnership {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MeasuredBorder {
-    /// A non-empty solid CSS color.
-    pub color: String,
+    /// Measured solid sRGB color.
+    pub color: MeasuredColor,
     /// Finite and strictly positive, in CSS pixels; use null for no border.
     pub width_px: f64,
 }
@@ -218,7 +230,9 @@ pub struct MeasuredParagraph {
     /// Each visible footnote entry starts a level-0, non-continuation list paragraph;
     /// further paragraphs in that entry are continuations.
     pub level: usize,
-    /// Explicit null outside a list; visible list items retain their nesting depth.
+    /// Explicit null for non-list paragraphs. List items, continuations and
+    /// footnotes follow the visible IR paragraph structure; extra paragraphs
+    /// cannot be reported as continuations.
     #[serde(deserialize_with = "required_option")]
     pub list: Option<ListMarker>,
     /// Finite and nonnegative, in CSS pixels.
@@ -236,13 +250,13 @@ pub struct MeasuredParagraph {
 )]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+/// Physical alignment only. The TS measurer resolves CSS start/end through
+/// computed direction before reporting left/right; direction is not on the wire.
 pub enum TextAlign {
     Left,
     Center,
     Right,
     Justify,
-    Start,
-    End,
 }
 
 #[cfg_attr(any(test, feature = "ts-bindings"), derive(ts_rs::TS))]
@@ -258,8 +272,8 @@ pub struct MeasuredRun {
     pub font_family: String,
     /// Finite and strictly positive, in CSS pixels.
     pub size_px: f64,
-    /// A non-empty CSS color.
-    pub color: String,
+    /// Measured sRGB color.
+    pub color: MeasuredColor,
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
@@ -268,8 +282,8 @@ pub struct MeasuredRun {
     pub letter_spacing_px: f64,
     pub baseline_shift: BaselineShift,
     #[serde(deserialize_with = "required_option")]
-    /// Explicit null or a non-empty CSS color.
-    pub highlight: Option<String>,
+    /// Explicit null or a measured sRGB highlight.
+    pub highlight: Option<MeasuredColor>,
     #[serde(deserialize_with = "required_option")]
     /// Explicit null or a non-empty href, including relative and fragment links.
     pub href: Option<String>,
@@ -291,8 +305,8 @@ pub struct MeasuredRunStyle {
     pub font_family: String,
     /// Finite and strictly positive, in CSS pixels.
     pub size_px: f64,
-    /// A non-empty CSS color.
-    pub color: String,
+    /// Measured sRGB color.
+    pub color: MeasuredColor,
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
@@ -301,8 +315,8 @@ pub struct MeasuredRunStyle {
     pub letter_spacing_px: f64,
     pub baseline_shift: BaselineShift,
     #[serde(deserialize_with = "required_option")]
-    /// Explicit null or a non-empty CSS color.
-    pub highlight: Option<String>,
+    /// Explicit null or a measured sRGB highlight.
+    pub highlight: Option<MeasuredColor>,
 }
 
 #[cfg_attr(any(test, feature = "ts-bindings"), derive(ts_rs::TS))]
@@ -328,11 +342,15 @@ pub enum BaselineShift {
 pub struct ListMarker {
     pub ordered: bool,
     /// Original start on the first ordered item; no clamping to OOXML limits.
-    /// Must be null for unordered and continuation paragraphs.
+    /// Required on the first item of each ordered list. Later items, unordered
+    /// items and continuation paragraphs must carry explicit null.
     #[serde(deserialize_with = "required_option")]
     #[cfg_attr(any(test, feature = "ts-bindings"), ts(type = "number | null"))]
     pub start: Option<u64>,
-    /// Further paragraphs belonging to the same item have no new bullet.
+    /// Further IR paragraphs/blocks in the same item have no new bullet and
+    /// retain that item's level. Every list paragraph has a marker; the first
+    /// paragraph of an item is not a continuation. Breaks within a block,
+    /// including code-block newlines, use counted breaks within its paragraph.
     pub continuation: bool,
 }
 
@@ -360,12 +378,12 @@ pub struct MeasuredRow {
 pub struct MeasuredCell {
     pub rect: Rect,
     pub padding: MeasuredPadding,
-    /// Explicit null or a non-empty solid CSS color.
+    /// Explicit null or a measured solid sRGB color.
     #[serde(deserialize_with = "required_option")]
-    pub fill: Option<String>,
+    pub fill: Option<MeasuredColor>,
     /// Four independent solid borders in left, top, right, bottom order.
     pub borders: [Option<MeasuredBorder>; 4],
-    /// Empty cells may report zero paragraphs.
+    /// Empty cells may report zero paragraphs. Cell paragraphs have null list markers.
     pub paragraphs: Vec<MeasuredParagraph>,
 }
 
@@ -395,9 +413,9 @@ pub struct MeasuredDecoration {
     /// Finite geometry with strictly positive extents. At least one of fill or
     /// border must be present for this decoration.
     pub rect: Rect,
-    /// Explicit null or a non-empty solid CSS color.
+    /// Explicit null or a measured solid sRGB color.
     #[serde(deserialize_with = "required_option")]
-    pub fill: Option<String>,
+    pub fill: Option<MeasuredColor>,
     #[serde(deserialize_with = "required_option")]
     pub border: Option<MeasuredBorder>,
 }
@@ -416,30 +434,15 @@ pub struct MeasuredPageNumber {
     pub style: MeasuredRunStyle,
 }
 
-#[cfg_attr(any(test, feature = "ts-bindings"), derive(ts_rs::TS))]
-#[cfg_attr(
-    any(test, feature = "ts-bindings"),
-    ts(export, export_to = "../../bindings/")
-)]
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-/// Exporter-supplied resolution: exactly one per used computed family list, with
-/// no missing, extra or duplicate entries. Never supplied by the browser page.
+/// Exporter-side font resolution, bound to the exact set of used CSS family lists.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FontResolution {
-    /// Exactly the computed `fontFamily` string, including the complete CSS list.
     pub css_family: String,
     pub latin: ResolvedFont,
-    #[serde(deserialize_with = "required_option")]
     pub east_asian: Option<ResolvedFont>,
 }
 
-#[cfg_attr(any(test, feature = "ts-bindings"), derive(ts_rs::TS))]
-#[cfg_attr(
-    any(test, feature = "ts-bindings"),
-    ts(export, export_to = "../../bindings/")
-)]
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedFont {
     /// Non-empty XML-safe actual family name, never a leading `+` theme reference.
     pub family: String,
@@ -540,14 +543,9 @@ impl std::error::Error for InvalidMeasurement {}
 /// The immutable pairing built during validation. Constructors are module-private;
 /// builders traverse these pairs without looking up ids or deriving visibility.
 /// Pages follow public page order, slots follow layout declaration order (including
-/// empty slots), and fragments follow retained IR order.
-///
-/// ```compile_fail
-/// use peitho_core::pptx::measure::{PptxMeasurement, ValidatedMeasurement};
-/// fn unchecked(measurement: &PptxMeasurement) -> ValidatedMeasurement<'_> {
-///     measurement.into()
-/// }
-/// ```
+/// empty slots), and fragments follow retained IR order. Validated content retains
+/// every row, cell and paragraph, including empty ones; builders never pair raw
+/// arrays, reclassify pictures, or infer paragraph ownership from run pointers.
 #[derive(Debug)]
 pub struct ValidatedMeasurement<'a> {
     canvas: PptxCanvas,
@@ -597,7 +595,7 @@ impl<'a> ValidatedSlot<'a> {
 pub struct ValidatedFragment<'a> {
     source: &'a SourceFragment<ResolvedImagePath>,
     measured: &'a MeasuredFragment,
-    runs: Vec<PairedRun<'a>>,
+    content: ValidatedContent<'a>,
 }
 
 impl<'a> ValidatedFragment<'a> {
@@ -606,6 +604,70 @@ impl<'a> ValidatedFragment<'a> {
     }
     pub fn measured(&self) -> &'a MeasuredFragment {
         self.measured
+    }
+    pub fn content(&self) -> &ValidatedContent<'a> {
+        &self.content
+    }
+}
+
+#[derive(Debug)]
+pub enum ValidatedContent<'a> {
+    Text {
+        paragraphs: Vec<ValidatedParagraph<'a>>,
+    },
+    Table {
+        columns: &'a [f64],
+        rows: Vec<ValidatedRow<'a>>,
+    },
+    Picture {
+        src: &'a ResolvedImagePath,
+        kind: MediaKind,
+    },
+    Raster,
+}
+
+#[derive(Debug)]
+pub struct ValidatedRow<'a> {
+    measured: &'a MeasuredRow,
+    cells: Vec<ValidatedCell<'a>>,
+}
+
+impl<'a> ValidatedRow<'a> {
+    pub fn measured(&self) -> &'a MeasuredRow {
+        self.measured
+    }
+    pub fn cells(&self) -> impl ExactSizeIterator<Item = &ValidatedCell<'a>> {
+        self.cells.iter()
+    }
+}
+
+#[derive(Debug)]
+pub struct ValidatedCell<'a> {
+    measured: &'a MeasuredCell,
+    paragraphs: Vec<ValidatedParagraph<'a>>,
+}
+
+impl<'a> ValidatedCell<'a> {
+    pub fn measured(&self) -> &'a MeasuredCell {
+        self.measured
+    }
+    pub fn paragraphs(&self) -> impl ExactSizeIterator<Item = &ValidatedParagraph<'a>> {
+        self.paragraphs.iter()
+    }
+}
+
+#[derive(Debug)]
+pub struct ValidatedParagraph<'a> {
+    measured: &'a MeasuredParagraph,
+    runs: Vec<PairedRun<'a>>,
+}
+
+impl<'a> ValidatedParagraph<'a> {
+    pub fn measured(&self) -> &'a MeasuredParagraph {
+        self.measured
+    }
+    pub fn runs(&self) -> impl ExactSizeIterator<Item = &'a MeasuredRun> + '_ {
+        self.runs.iter().map(|run| run.measured)
     }
 }
 
@@ -618,8 +680,6 @@ struct UsedFamily<'a> {
 #[derive(Debug)]
 struct PairedRun<'a> {
     measured: &'a MeasuredRun,
-    paragraph: &'a MeasuredParagraph,
-    cell: Option<&'a MeasuredCell>,
     family: usize,
 }
 
@@ -698,14 +758,10 @@ pub struct FontResolvedMeasurement<'a> {
     fonts: Vec<FontResolution>,
 }
 
-impl<'a> Deref for FontResolvedMeasurement<'a> {
-    type Target = ValidatedMeasurement<'a>;
-    fn deref(&self) -> &Self::Target {
-        &self.validated
-    }
-}
-
 impl FontResolvedMeasurement<'_> {
+    pub fn canvas(&self) -> PptxCanvas {
+        self.validated.canvas()
+    }
     pub fn pages(&self) -> impl ExactSizeIterator<Item = FontResolvedPage<'_>> {
         self.validated.pages.iter().map(|page| FontResolvedPage {
             page,
@@ -777,14 +833,125 @@ impl<'a> FontResolvedFragment<'a> {
     pub fn measured(&self) -> &'a MeasuredFragment {
         self.fragment.measured
     }
-    /// Text and cell runs in measurement order. Paragraph/cell references retain
-    /// their grouping; no raw-run lookup or independently zipped font list exists.
+    /// The stored, validated content decision, including its complete structure.
+    pub fn content(&self) -> FontResolvedContent<'a> {
+        match &self.fragment.content {
+            ValidatedContent::Text { paragraphs } => FontResolvedContent::Text(FontResolvedText {
+                paragraphs,
+                fonts: self.fonts,
+            }),
+            ValidatedContent::Table { columns, rows } => {
+                FontResolvedContent::Table(FontResolvedTable {
+                    columns,
+                    rows,
+                    fonts: self.fonts,
+                })
+            }
+            ValidatedContent::Picture { src, kind } => {
+                FontResolvedContent::Picture { src, kind: *kind }
+            }
+            ValidatedContent::Raster => FontResolvedContent::Raster,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum FontResolvedContent<'a> {
+    Text(FontResolvedText<'a>),
+    Table(FontResolvedTable<'a>),
+    Picture {
+        src: &'a ResolvedImagePath,
+        kind: MediaKind,
+    },
+    Raster,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FontResolvedText<'a> {
+    paragraphs: &'a [ValidatedParagraph<'a>],
+    fonts: &'a [FontResolution],
+}
+
+impl<'a> FontResolvedText<'a> {
+    pub fn paragraphs(&self) -> impl ExactSizeIterator<Item = FontResolvedParagraph<'a>> + 'a {
+        let fonts = self.fonts;
+        self.paragraphs
+            .iter()
+            .map(move |paragraph| FontResolvedParagraph { paragraph, fonts })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FontResolvedTable<'a> {
+    columns: &'a [f64],
+    rows: &'a [ValidatedRow<'a>],
+    fonts: &'a [FontResolution],
+}
+
+impl<'a> FontResolvedTable<'a> {
+    pub fn columns(&self) -> &'a [f64] {
+        self.columns
+    }
+    pub fn rows(&self) -> impl ExactSizeIterator<Item = FontResolvedRow<'a>> + 'a {
+        let fonts = self.fonts;
+        self.rows
+            .iter()
+            .map(move |row| FontResolvedRow { row, fonts })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FontResolvedRow<'a> {
+    row: &'a ValidatedRow<'a>,
+    fonts: &'a [FontResolution],
+}
+
+impl<'a> FontResolvedRow<'a> {
+    pub fn measured(&self) -> &'a MeasuredRow {
+        self.row.measured
+    }
+    pub fn cells(&self) -> impl ExactSizeIterator<Item = FontResolvedCell<'a>> + 'a {
+        let fonts = self.fonts;
+        self.row
+            .cells
+            .iter()
+            .map(move |cell| FontResolvedCell { cell, fonts })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FontResolvedCell<'a> {
+    cell: &'a ValidatedCell<'a>,
+    fonts: &'a [FontResolution],
+}
+
+impl<'a> FontResolvedCell<'a> {
+    pub fn measured(&self) -> &'a MeasuredCell {
+        self.cell.measured
+    }
+    pub fn paragraphs(&self) -> impl ExactSizeIterator<Item = FontResolvedParagraph<'a>> + 'a {
+        let fonts = self.fonts;
+        self.cell
+            .paragraphs
+            .iter()
+            .map(move |paragraph| FontResolvedParagraph { paragraph, fonts })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FontResolvedParagraph<'a> {
+    paragraph: &'a ValidatedParagraph<'a>,
+    fonts: &'a [FontResolution],
+}
+
+impl<'a> FontResolvedParagraph<'a> {
+    pub fn measured(&self) -> &'a MeasuredParagraph {
+        self.paragraph.measured
+    }
     pub fn runs(&self) -> impl ExactSizeIterator<Item = FontResolvedRun<'a>> + 'a {
         let fonts = self.fonts;
-        self.fragment.runs.iter().map(move |run| FontResolvedRun {
+        self.paragraph.runs.iter().map(move |run| FontResolvedRun {
             measured: run.measured,
-            paragraph: run.paragraph,
-            cell: run.cell,
             font: &fonts[run.family],
         })
     }
@@ -793,20 +960,12 @@ impl<'a> FontResolvedFragment<'a> {
 #[derive(Clone, Copy, Debug)]
 pub struct FontResolvedRun<'a> {
     measured: &'a MeasuredRun,
-    paragraph: &'a MeasuredParagraph,
-    cell: Option<&'a MeasuredCell>,
     font: &'a FontResolution,
 }
 
 impl<'a> FontResolvedRun<'a> {
     pub fn measured(&self) -> &'a MeasuredRun {
         self.measured
-    }
-    pub fn paragraph(&self) -> &'a MeasuredParagraph {
-        self.paragraph
-    }
-    pub fn cell(&self) -> Option<&'a MeasuredCell> {
-        self.cell
     }
     pub fn font(&self) -> &'a FontResolution {
         self.font
@@ -834,10 +993,6 @@ pub fn validate_measurement<'a>(
     deck: &'a Deck<Rendered>,
     measurement: &'a PptxMeasurement,
 ) -> Result<ValidatedMeasurement<'a>, InvalidMeasurement> {
-    if !measurement.fonts.is_empty() {
-        return Err(MeasurementLocation::Deck
-            .error("font resolution is supplied by the exporter, not the browser page"));
-    }
     let ratio = deck.settings().aspect_ratio();
     if measurement.canvas.w != f64::from(ratio.width())
         || measurement.canvas.h != f64::from(ratio.height())
@@ -1018,23 +1173,29 @@ fn validate_page<'a>(
                 return Err(location.error("fragment order differs from retained IR"));
             }
             validate_rect(measured.rect, true, "fragment rect", &location)?;
-            validate_optional_text(measured.r#box.fill.as_deref(), "box fill", &location)?;
+            validate_color(measured.r#box.fill.as_ref(), &location)?;
             validate_border(measured.r#box.border.as_ref(), &location)?;
             nonnegative(measured.r#box.radius_px, "box radius", &location)?;
             for decoration in &measured.decorations {
                 validate_rect(decoration.rect, true, "decoration rect", &location)?;
-                validate_optional_text(decoration.fill.as_deref(), "decoration fill", &location)?;
+                validate_color(decoration.fill.as_ref(), &location)?;
                 validate_border(decoration.border.as_ref(), &location)?;
                 if decoration.fill.is_none() && decoration.border.is_none() {
                     return Err(location.error("decoration has neither fill nor border"));
                 }
             }
-            validate_content(source, &measured.content, page.step, mode, &location)?;
-            let runs = pair_runs(&measured.content, &location, families);
+            let content = validate_content(
+                source,
+                &measured.content,
+                page.step,
+                mode,
+                &location,
+                families,
+            )?;
             fragments.push(ValidatedFragment {
                 source,
                 measured,
-                runs,
+                content,
             });
         }
         slots.push(ValidatedSlot {
@@ -1058,7 +1219,7 @@ fn validate_page<'a>(
             style.size_px,
             &style.color,
             style.letter_spacing_px,
-            style.highlight.as_deref(),
+            style.highlight.as_ref(),
             &location,
         )?;
         Some(PairedPageNumber {
@@ -1076,90 +1237,52 @@ fn validate_page<'a>(
     })
 }
 
-fn validate_content(
-    source: &SourceFragment<ResolvedImagePath>,
-    content: &MeasuredContent,
+fn validate_content<'a>(
+    source: &'a SourceFragment<ResolvedImagePath>,
+    content: &'a MeasuredContent,
     step: usize,
     mode: PublicReveal,
     location: &MeasurementLocation,
-) -> Result<(), InvalidMeasurement> {
-    let compatible = match source.kind() {
+    families: &mut Vec<UsedFamily<'a>>,
+) -> Result<ValidatedContent<'a>, InvalidMeasurement> {
+    let wrong_kind = || {
+        location.error(format!(
+            "incompatible content kind for {}",
+            source.kind().removal_noun()
+        ))
+    };
+    match source.kind() {
         FragmentKind::Heading { .. }
         | FragmentKind::Paragraph
         | FragmentKind::Text
         | FragmentKind::Code
         | FragmentKind::List
         | FragmentKind::Blockquote
-        | FragmentKind::Footnotes { .. } => matches!(content, MeasuredContent::Text { .. }),
-        FragmentKind::Table => matches!(content, MeasuredContent::Table { .. }),
-        FragmentKind::Math { .. }
-        | FragmentKind::EmbedCard { .. }
-        | FragmentKind::GenericEmbedCard { .. } => matches!(content, MeasuredContent::Raster {}),
-        FragmentKind::Image { src, .. } => {
-            match src.pptx_kind().map_err(|error| location.error(error))? {
-                PptxImageKind::Native(_) => matches!(content, MeasuredContent::Picture { .. }),
-                PptxImageKind::NeedsCapture => matches!(content, MeasuredContent::Raster {}),
-            }
-        }
-        FragmentKind::SlotGroup { .. } => {
-            return Err(location.error("unexpanded slot group in retained IR"))
-        }
-    };
-    if !compatible {
-        return Err(location.error(format!(
-            "incompatible content kind for {}",
-            source.kind().removal_noun()
-        )));
-    }
-    match content {
-        MeasuredContent::Text { paragraphs } => {
+        | FragmentKind::Footnotes { .. } => {
+            let MeasuredContent::Text { paragraphs } = content else {
+                return Err(wrong_kind());
+            };
             if paragraphs.is_empty() {
                 return Err(location.error("missing text paragraphs"));
             }
-            validate_paragraphs(paragraphs, location)?;
+            let paired = pair_paragraphs(paragraphs, location, families)?;
+            validate_list_structure(source, paragraphs, step, mode, location)?;
             let has_content = paragraphs.iter().any(|p| {
-                p.list.is_some()
-                    || p.runs
-                        .iter()
-                        .any(|r| !r.text.is_empty() || r.break_before > 0)
+                p.runs
+                    .iter()
+                    .any(|r| !r.text.is_empty() || r.break_before > 0)
             });
             let empty_code =
                 matches!(source.kind(), FragmentKind::Code) && source.code_text().trim().is_empty();
             if !(has_content || empty_code) {
                 return Err(location.error("text payload contains no content"));
             }
-            if matches!(source.kind(), FragmentKind::List) {
-                let expected = visible_list_levels(source, step, mode);
-                let actual: Vec<_> = paragraphs
-                    .iter()
-                    .filter(|p| p.list.as_ref().is_some_and(|marker| !marker.continuation))
-                    .map(|p| p.level)
-                    .collect();
-                if actual != expected {
-                    return Err(location.error(format!(
-                        "visible list items: expected levels {expected:?}, got {actual:?}"
-                    )));
-                }
-            }
-            if let FragmentKind::Footnotes { entries } = source.kind() {
-                let expected = entries
-                    .iter()
-                    .filter(|entry| entry_visible(entry, step, mode))
-                    .count();
-                let actual = paragraphs
-                    .iter()
-                    .filter(|p| {
-                        p.level == 0 && p.list.as_ref().is_some_and(|marker| !marker.continuation)
-                    })
-                    .count();
-                if actual != expected {
-                    return Err(location.error(format!(
-                        "visible footnotes: expected {expected}, got {actual}"
-                    )));
-                }
-            }
+            Ok(ValidatedContent::Text { paragraphs: paired })
         }
-        MeasuredContent::Table { columns, rows } => {
+        FragmentKind::Table => {
+            let MeasuredContent::Table { columns, rows } = content else {
+                return Err(wrong_kind());
+            };
             let mut expected_columns = 0;
             let mut expected_rows = 0;
             for event in Parser::new_ext(source.markdown(), BODY_MARKDOWN_OPTIONS) {
@@ -1179,11 +1302,13 @@ fn validate_content(
             for &column in columns {
                 positive(column, "table column width", location)?;
             }
+            let mut paired_rows = Vec::with_capacity(rows.len());
             for row in rows {
                 positive(row.height_px, "table row height", location)?;
                 if row.cells.len() != columns.len() {
                     return Err(location.error("table row has wrong cell count"));
                 }
+                let mut cells = Vec::with_capacity(row.cells.len());
                 for cell in &row.cells {
                     validate_rect(cell.rect, true, "cell rect", location)?;
                     for padding in [
@@ -1194,51 +1319,303 @@ fn validate_content(
                     ] {
                         nonnegative(padding, "cell padding", location)?;
                     }
-                    validate_optional_text(cell.fill.as_deref(), "cell fill", location)?;
+                    validate_color(cell.fill.as_ref(), location)?;
                     for border in &cell.borders {
                         validate_border(border.as_ref(), location)?;
                     }
-                    validate_paragraphs(&cell.paragraphs, location)?;
+                    if cell
+                        .paragraphs
+                        .iter()
+                        .any(|paragraph| paragraph.list.is_some())
+                    {
+                        return Err(
+                            location.error("table cell paragraphs must not carry list markers")
+                        );
+                    }
+                    cells.push(ValidatedCell {
+                        measured: cell,
+                        paragraphs: pair_paragraphs(&cell.paragraphs, location, families)?,
+                    });
                 }
+                paired_rows.push(ValidatedRow {
+                    measured: row,
+                    cells,
+                });
             }
+            Ok(ValidatedContent::Table {
+                columns,
+                rows: paired_rows,
+            })
         }
-        MeasuredContent::Picture { src } => {
-            if let FragmentKind::Image { src: expected, .. } = source.kind() {
-                if src != expected.as_str() {
+        FragmentKind::Image { src, .. } => match pptx_kind(src) {
+            Some(PptxImageKind::Native(kind)) => {
+                let MeasuredContent::Picture { src: measured_src } = content else {
+                    return Err(wrong_kind());
+                };
+                if measured_src != src.as_str() {
                     return Err(location.error("picture source differs from resolved IR asset"));
                 }
+                Ok(ValidatedContent::Picture { src, kind })
             }
+            Some(PptxImageKind::NeedsCapture) => {
+                if !matches!(content, MeasuredContent::Raster {}) {
+                    return Err(wrong_kind());
+                }
+                Ok(ValidatedContent::Raster)
+            }
+            None => Err(location.error("unsupported resolved image extension")),
+        },
+        FragmentKind::Math { .. }
+        | FragmentKind::EmbedCard { .. }
+        | FragmentKind::GenericEmbedCard { .. } => {
+            if !matches!(content, MeasuredContent::Raster {}) {
+                return Err(wrong_kind());
+            }
+            Ok(ValidatedContent::Raster)
         }
-        MeasuredContent::Raster {} => {}
+        FragmentKind::SlotGroup { .. } => {
+            Err(location.error("unexpanded slot group in retained IR"))
+        }
     }
-    Ok(())
 }
 
-fn visible_list_levels(
-    source: &SourceFragment<ResolvedImagePath>,
-    step: usize,
-    mode: PublicReveal,
-) -> Vec<usize> {
-    let mut levels = Vec::new();
-    let mut depth = 0;
-    let mut top_index = 0;
-    let mut item_visible = true;
-    walk_body_markdown_list_items(source.markdown(), |event, top_level_item| {
-        if top_level_item {
-            item_visible = mode == PublicReveal::Final
-                || source
-                    .reveal_span()
-                    .is_none_or(|span| span.list_item_step(top_index) <= step);
-            top_index += 1;
+#[derive(Debug)]
+struct ExpectedList {
+    level: usize,
+    ordered: bool,
+    continuation: bool,
+    start_required: bool,
+}
+
+struct ListScope {
+    ordered: bool,
+    first: bool,
+}
+struct ItemScope {
+    level: usize,
+    ordered: bool,
+    start: bool,
+    paragraphs: usize,
+    visible: bool,
+}
+
+/// Paragraph/block boundaries come from the same Markdown events as rendering.
+/// A tight item's inline content forms one paragraph. Further blocks continue the
+/// owning item; nested items have their own scopes. Breaks stay inside a paragraph.
+#[derive(Default)]
+struct ParagraphPlan {
+    expected: Vec<Option<ExpectedList>>,
+    lists: Vec<ListScope>,
+    items: Vec<ItemScope>,
+    active: bool,
+}
+
+impl ParagraphPlan {
+    fn paragraph(&mut self) {
+        if let Some(item) = self.items.last_mut() {
+            if item.visible {
+                self.expected.push(Some(ExpectedList {
+                    level: item.level,
+                    ordered: item.ordered,
+                    continuation: item.paragraphs > 0,
+                    start_required: item.start && item.paragraphs == 0,
+                }));
+            }
+            item.paragraphs += 1;
+        } else {
+            self.expected.push(None);
         }
+    }
+
+    fn visit(&mut self, event: Event<'_>, top_level: bool, visible: bool) {
         match event {
-            Event::Start(Tag::List(_)) => depth += 1,
-            Event::End(TagEnd::List(_)) => depth -= 1,
-            Event::Start(Tag::Item) if item_visible => levels.push(depth - 1),
+            Event::Start(Tag::List(kind)) => {
+                if self.items.last().is_some_and(|item| item.paragraphs == 0) {
+                    self.paragraph();
+                }
+                self.active = false;
+                self.lists.push(ListScope {
+                    ordered: kind.is_some(),
+                    first: true,
+                });
+            }
+            Event::End(TagEnd::List(_)) => {
+                self.lists.pop();
+                self.active = false;
+            }
+            Event::Start(Tag::Item) => {
+                let inherited = self.items.last().is_none_or(|item| item.visible);
+                let level = self.lists.len() - 1;
+                let list = self.lists.last_mut().expect("IR list item has a list");
+                let item = ItemScope {
+                    level,
+                    ordered: list.ordered,
+                    start: list.ordered && list.first,
+                    paragraphs: 0,
+                    visible: if top_level {
+                        visible && inherited
+                    } else {
+                        inherited
+                    },
+                };
+                list.first = false;
+                self.items.push(item);
+                self.active = false;
+            }
+            Event::End(TagEnd::Item) => {
+                if self.items.last().is_some_and(|item| item.paragraphs == 0) {
+                    self.paragraph();
+                }
+                self.items.pop();
+                self.active = false;
+            }
+            Event::Start(
+                Tag::Paragraph | Tag::Heading { .. } | Tag::CodeBlock(_) | Tag::TableCell,
+            ) => {
+                self.paragraph();
+                self.active = true;
+            }
+            Event::End(
+                TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::CodeBlock | TagEnd::TableCell,
+            ) => self.active = false,
+            Event::Text(_)
+            | Event::Code(_)
+            | Event::Html(_)
+            | Event::InlineHtml(_)
+            | Event::InlineMath(_)
+            | Event::DisplayMath(_)
+            | Event::FootnoteReference(_)
+            | Event::Start(Tag::Image { .. })
+            | Event::TaskListMarker(_)
+                if !self.active =>
+            {
+                self.paragraph();
+                self.active = true;
+            }
+            Event::Start(
+                Tag::BlockQuote(_)
+                | Tag::HtmlBlock
+                | Tag::Table(_)
+                | Tag::TableHead
+                | Tag::TableRow,
+            )
+            | Event::End(
+                TagEnd::BlockQuote(_)
+                | TagEnd::HtmlBlock
+                | TagEnd::Table
+                | TagEnd::TableHead
+                | TagEnd::TableRow,
+            ) => self.active = false,
             _ => {}
         }
-    });
-    levels
+    }
+
+    fn markdown(
+        &mut self,
+        markdown: &str,
+        span: Option<RevealSpan>,
+        step: usize,
+        mode: PublicReveal,
+    ) {
+        let mut top_index = 0;
+        walk_body_markdown_list_items(markdown, |event, top_level| {
+            let visible = if top_level {
+                let visible = mode == PublicReveal::Final
+                    || span.is_none_or(|span| span.list_item_step(top_index) <= step);
+                top_index += 1;
+                visible
+            } else {
+                true
+            };
+            self.visit(event, top_level, visible);
+        });
+    }
+}
+
+fn validate_list_structure(
+    source: &SourceFragment<ResolvedImagePath>,
+    paragraphs: &[MeasuredParagraph],
+    step: usize,
+    mode: PublicReveal,
+    location: &MeasurementLocation,
+) -> Result<(), InvalidMeasurement> {
+    let mut plan = ParagraphPlan::default();
+    let label = match source.kind() {
+        FragmentKind::List => {
+            plan.markdown(source.markdown(), source.reveal_span(), step, mode);
+            "visible list items"
+        }
+        FragmentKind::Blockquote => {
+            plan.markdown(source.markdown(), None, step, mode);
+            "blockquote paragraphs"
+        }
+        FragmentKind::Footnotes { entries } => {
+            for (index, entry) in entries
+                .iter()
+                .filter(|entry| entry_visible(entry, step, mode))
+                .enumerate()
+            {
+                let mut entry_plan = ParagraphPlan::default();
+                entry_plan.lists.push(ListScope {
+                    ordered: true,
+                    first: false,
+                });
+                entry_plan.items.push(ItemScope {
+                    level: 0,
+                    ordered: true,
+                    start: index == 0,
+                    paragraphs: 0,
+                    visible: true,
+                });
+                entry_plan.markdown(entry.markdown(), None, step, mode);
+                if entry_plan.items[0].paragraphs == 0 {
+                    entry_plan.paragraph();
+                }
+                plan.expected.extend(entry_plan.expected);
+            }
+            "visible footnotes"
+        }
+        FragmentKind::Heading { .. }
+        | FragmentKind::Paragraph
+        | FragmentKind::Text
+        | FragmentKind::Code => {
+            if paragraphs.iter().any(|paragraph| paragraph.list.is_some()) {
+                return Err(location.error("non-list text paragraphs must not carry list markers"));
+            }
+            return Ok(());
+        }
+        FragmentKind::Table
+        | FragmentKind::Image { .. }
+        | FragmentKind::Math { .. }
+        | FragmentKind::EmbedCard { .. }
+        | FragmentKind::GenericEmbedCard { .. }
+        | FragmentKind::SlotGroup { .. } => {
+            return Err(location.error("non-text IR fragment cannot have text paragraphs"));
+        }
+    };
+    if plan.expected.len() != paragraphs.len() {
+        return Err(location.error(format!(
+            "{label}: expected {} IR paragraphs, got {}",
+            plan.expected.len(),
+            paragraphs.len()
+        )));
+    }
+    for (expected, paragraph) in plan.expected.iter().zip(paragraphs) {
+        match (expected, &paragraph.list) {
+            (None, None) => {}
+            (Some(expected), Some(marker))
+                if expected.level == paragraph.level
+                    && expected.ordered == marker.ordered
+                    && expected.continuation == marker.continuation
+                    && expected.start_required == marker.start.is_some() => {}
+            _ => {
+                return Err(location.error(format!(
+                    "{label}: list marker, level, continuation or list start differs from IR"
+                )))
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_rect(
@@ -1312,7 +1689,7 @@ fn validate_border(
 ) -> Result<(), InvalidMeasurement> {
     if let Some(border) = border {
         positive(border.width_px, "border width", location)?;
-        nonempty(&border.color, "border color", location)?;
+        validate_color(Some(&border.color), location)?;
     }
     Ok(())
 }
@@ -1339,7 +1716,7 @@ fn validate_paragraphs(
                 run.size_px,
                 &run.color,
                 run.letter_spacing_px,
-                run.highlight.as_deref(),
+                run.highlight.as_ref(),
                 location,
             )?;
             validate_optional_text(run.href.as_deref(), "run href", location)?;
@@ -1351,18 +1728,18 @@ fn validate_paragraphs(
 fn validate_style(
     family: &str,
     size: f64,
-    color: &str,
+    color: &MeasuredColor,
     letter_spacing: f64,
-    highlight: Option<&str>,
+    highlight: Option<&MeasuredColor>,
     location: &MeasurementLocation,
 ) -> Result<(), InvalidMeasurement> {
     nonempty(family, "computed font family", location)?;
-    nonempty(color, "run color", location)?;
+    validate_color(Some(color), location)?;
     positive(size, "run font size", location)?;
     if !letter_spacing.is_finite() {
         return Err(location.error("letter spacing must be finite"));
     }
-    validate_optional_text(highlight, "run highlight", location)
+    validate_color(highlight, location)
 }
 
 fn register_family<'a>(
@@ -1381,34 +1758,36 @@ fn register_family<'a>(
     index
 }
 
-fn pair_runs<'a>(
-    content: &'a MeasuredContent,
+fn pair_paragraphs<'a>(
+    paragraphs: &'a [MeasuredParagraph],
     location: &MeasurementLocation,
     families: &mut Vec<UsedFamily<'a>>,
-) -> Vec<PairedRun<'a>> {
-    let mut runs = Vec::new();
-    let mut paragraphs = |paragraphs: &'a [MeasuredParagraph], cell| {
-        for paragraph in paragraphs {
-            for measured in &paragraph.runs {
-                runs.push(PairedRun {
-                    measured,
-                    paragraph,
-                    cell,
-                    family: register_family(&measured.font_family, location, families),
-                });
-            }
+) -> Result<Vec<ValidatedParagraph<'a>>, InvalidMeasurement> {
+    validate_paragraphs(paragraphs, location)?;
+    Ok(paragraphs
+        .iter()
+        .map(|measured| {
+            let runs = measured
+                .runs
+                .iter()
+                .map(|run| PairedRun {
+                    measured: run,
+                    family: register_family(&run.font_family, location, families),
+                })
+                .collect();
+            ValidatedParagraph { measured, runs }
+        })
+        .collect())
+}
+
+fn validate_color(
+    color: Option<&MeasuredColor>,
+    location: &MeasurementLocation,
+) -> Result<(), InvalidMeasurement> {
+    if let Some(color) = color {
+        if !color.a.is_finite() || !(0.0..=1.0).contains(&color.a) {
+            return Err(location.error("color alpha must be finite and within 0..=1"));
         }
-    };
-    match content {
-        MeasuredContent::Text { paragraphs: text } => paragraphs(text, None),
-        MeasuredContent::Table { rows, .. } => {
-            for row in rows {
-                for cell in &row.cells {
-                    paragraphs(&cell.paragraphs, Some(cell));
-                }
-            }
-        }
-        MeasuredContent::Picture { .. } | MeasuredContent::Raster {} => {}
     }
-    runs
+    Ok(())
 }

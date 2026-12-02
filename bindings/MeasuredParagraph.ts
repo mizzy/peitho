@@ -11,7 +11,9 @@ export type MeasuredParagraph = { align: TextAlign,
  */
 level: number, 
 /**
- * Explicit null outside a list; visible list items retain their nesting depth.
+ * Explicit null for non-list paragraphs. List items, continuations and
+ * footnotes follow the visible IR paragraph structure; extra paragraphs
+ * cannot be reported as continuations.
  */
 list: ListMarker | null, 
 /**
