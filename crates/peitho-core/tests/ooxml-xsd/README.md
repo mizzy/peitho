@@ -39,12 +39,18 @@ exporter output.
 
 xmllint is required. Ubuntu: `sudo apt-get install libxml2-utils`. macOS includes
 `/usr/bin/xmllint`; Homebrew also provides `brew install libxml2`. A missing
-executable is a failure with installation help. Both CI jobs that run workspace
-tests install libxml2-utils.
+executable is a failure with installation help. Today only the `test` CI job
+runs the XSD tests. The `e2e` job installs libxml2-utils for the ignored export
+matrix that Task 18 adds.
 
-The checker accepts an explicit absolute schema root through
-assert_package_xsd_with(bytes, schema_root). The peitho-core convenience wrapper,
-assert_package_xsd(bytes), supplies this crate's tests/ooxml-xsd directory.
+Positive packages use assert_package_valid(bytes), combining structural and XSD
+validation. Other crates use assert_package_valid_with(bytes, schema_root) with
+an explicit absolute root; the core wrapper supplies tests/ooxml-xsd through
+CARGO_MANIFEST_DIR. Both halves remain callable for mutation tests through
+assert_package_structure and assert_package_xsd / assert_package_xsd_with.
+XSD alone accepts any PresentationML global element as a root; the structural
+half pins each part's root. XML declaration encodings, when present, must be
+UTF-8 (case-insensitive).
 The checker extracts XML into a temporary directory and invokes
 `xmllint --nonet --noout --schema SCHEMA PART` for each part. It sets
 XML_CATALOG_FILES on each child process to the absolute file URI of the empty

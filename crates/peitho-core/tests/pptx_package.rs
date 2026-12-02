@@ -2018,7 +2018,7 @@ fn pptx_package_initial_parts_receive_owner_bound_relationship_ids() {
 fn pptx_master_parts_prevent_151_regressions() {
     for with_notes in [false, true] {
         let bytes = fixtures::minimal_package(with_notes);
-        assert_package_structure(&bytes).unwrap();
+        support::assert_package_valid(&bytes).unwrap();
         let parts = entries(&bytes);
         let theme_target = |name| {
             let rels = xml(&parts, name);
@@ -2144,7 +2144,7 @@ fn pptx_notes_body_reference_matches_master_and_notes_slides() {
     .unwrap();
     assert_eq!(reference, "<p:ph type=\"body\" idx=\"1\"/>");
     for bytes in [bytes, fixtures::minimal_package(true)] {
-        assert_package_structure(&bytes).unwrap();
+        support::assert_package_valid(&bytes).unwrap();
         let parts = entries(&bytes);
         for (name, _) in parts.iter().filter(|(name, _)| {
             name == "ppt/notesMasters/notesMaster1.xml"
@@ -2341,7 +2341,7 @@ fn inject_notes_master_placeholder(bytes: &[u8], placeholder: &str) -> Vec<u8> {
 #[test]
 fn pptx_package_checker_rejects_title_notes_master_placeholder() {
     let bytes = fixtures::design_only_package();
-    assert_package_structure(&bytes).unwrap();
+    support::assert_package_valid(&bytes).unwrap();
     let mutated = inject_notes_master_placeholder(&bytes, "<p:ph type=\"title\" idx=\"0\"/>");
     assert_rejected(
         &mutated,
@@ -2352,7 +2352,7 @@ fn pptx_package_checker_rejects_title_notes_master_placeholder() {
 #[test]
 fn pptx_package_checker_rejects_other_invalid_notes_master_placeholders() {
     let bytes = fixtures::design_only_package();
-    assert_package_structure(&bytes).unwrap();
+    support::assert_package_valid(&bytes).unwrap();
     for kind in [
         None,
         Some("obj"),
@@ -2567,7 +2567,7 @@ fn pptx_typefaces_reject_theme_font_references() {
 #[test]
 fn pptx_package_checker_rejects_duplicate_nonvisual_shape_ids() {
     let bytes = fixtures::minimal_package(true);
-    assert_package_structure(&bytes).unwrap();
+    support::assert_package_valid(&bytes).unwrap();
     for part in [
         "ppt/slideMasters/slideMaster1.xml",
         "ppt/slideLayouts/slideLayout1.xml",
@@ -2812,7 +2812,7 @@ fn pptx_indices_reserve_zero_for_title_and_number_other_slots_from_one() {
 #[test]
 fn pptx_minimal_fixture_exercises_both_layouts() {
     let bytes = fixtures::minimal_package(true);
-    assert_package_structure(&bytes).unwrap();
+    support::assert_package_valid(&bytes).unwrap();
     let parts = entries(&bytes);
     assert_eq!(
         parts
@@ -3058,6 +3058,25 @@ fn assert_layout_design(parts: &[(String, Vec<u8>)]) {
 }
 
 #[test]
+fn pptx_package_validity_checks_root_per_part_beyond_xsd_globals() {
+    let bytes = fixtures::minimal_package(false);
+    support::assert_package_valid(&bytes).unwrap();
+    let schema_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/ooxml-xsd");
+    support::assert_package_valid_with(&bytes, &schema_root).unwrap();
+    let layout = xml(&entries(&bytes), "ppt/slideLayouts/slideLayout2.xml");
+    let path = "ppt/slides/slide1.xml";
+    let invalid = change_xml(&bytes, path, |_| layout);
+    support::assert_package_xsd(&invalid).unwrap();
+    for error in [
+        support::assert_package_valid(&invalid).unwrap_err(),
+        support::assert_package_valid_with(&invalid, &schema_root).unwrap_err(),
+    ] {
+        assert!(error.contains(path), "{error}");
+        assert!(error.contains("unexpected root"), "{error}");
+    }
+}
+
+#[test]
 fn pptx_design_only_package_is_valid() {
     // Hand-built DesignInput, with a scope that only consumes the package.
     let input = fixtures::design_input();
@@ -3065,8 +3084,7 @@ fn pptx_design_only_package_is_valid() {
         peitho_core::pptx::design::build(&input, |package, _parts| Ok(package.finish().unwrap()))
             .unwrap();
     assert_eq!(bytes, fixtures::design_only_package());
-    assert_package_structure(&bytes).unwrap();
-    support::assert_package_xsd(&bytes).unwrap();
+    support::assert_package_valid(&bytes).unwrap();
     let parts = entries(&bytes);
     for (directory, count) in [
         ("slideMasters", 1),
@@ -3371,7 +3389,7 @@ fn pptx_design_serializes_theme_fonts_colors_and_all_supplied_list_levels() {
     )
     .unwrap();
     let bytes = design::build(&input, |package, _| Ok(package.finish().unwrap())).unwrap();
-    assert_package_structure(&bytes).unwrap();
+    support::assert_package_valid(&bytes).unwrap();
     let parts = entries(&bytes);
     let presentation = xml(&parts, "ppt/presentation.xml");
     assert_populated_style(

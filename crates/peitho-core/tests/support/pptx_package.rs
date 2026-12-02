@@ -228,6 +228,24 @@ struct Relationship {
     target: Option<String>,
 }
 
+/// Run structural and XSD checks using peitho-core's vendored schemas.
+/// Other crates use [`assert_package_valid_with`] with an explicit schema root.
+pub fn assert_package_valid(bytes: &[u8]) -> Result<(), String> {
+    let schemas = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/ooxml-xsd");
+    assert_package_valid_with(bytes, &schemas)
+}
+
+/// Run both independent checks, retaining diagnostics from each half.
+pub fn assert_package_valid_with(bytes: &[u8], schema_root: &Path) -> Result<(), String> {
+    let structure = assert_package_structure(bytes);
+    let schema = assert_package_xsd_with(bytes, schema_root);
+    match (structure, schema) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(structure), Err(schema)) => Err(format!("{structure}\n{schema}")),
+        (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+    }
+}
+
 /// Validate every XML part offline, independently of the structural checker.
 /// Only the byte-pinned core properties have no schema; binary media have no XML.
 ///
@@ -341,7 +359,9 @@ pub fn assert_package_xsd_with(bytes: &[u8], schema_root: &Path) -> Result<(), S
                 "{name}: cannot run xmllint: {error}. Install libxml2-utils (Ubuntu: sudo apt-get install libxml2-utils). macOS provides /usr/bin/xmllint; Homebrew also offers brew install libxml2."
             ))?;
         let expected_stderr = format!("{} validates\n", path.display());
-        if !output.status.success() || output.stderr != expected_stderr.as_bytes() {
+        // Native xmllint errors/nonzero exits change stderr too. Its exact
+        // success line is the stricter contract: exit 0 can still skip imports.
+        if output.stderr != expected_stderr.as_bytes() {
             if name == "[Content_Types].xml" {
                 content_types_failed = true;
             }
@@ -981,7 +1001,38 @@ fn parse_xml<'a>(parts: &'a BTreeMap<String, Vec<u8>>, name: &str) -> Result<Doc
         .get(name)
         .ok_or_else(|| format!("missing XML part: {name}"))?;
     let text = std::str::from_utf8(content).map_err(|error| format!("{name}: {error}"))?;
-    Document::parse(text).map_err(|error| format!("{name}: {error}"))
+    let document = Document::parse(text).map_err(|error| format!("{name}: {error}"))?;
+    // roxmltree consumes the declaration but ignores its encoding. Inspect its
+    // raw pseudo-attributes after parsing, preserving quotes and optional spaces.
+    let without_bom = text.strip_prefix('\u{feff}').unwrap_or(text);
+    if let Some(mut declaration) = without_bom.strip_prefix("<?xml ") {
+        loop {
+            declaration = declaration.trim_start();
+            if declaration.starts_with("?>") {
+                break;
+            }
+            let invalid_declaration = || format!("{name}: invalid XML declaration");
+            let (attribute_name, value) = declaration
+                .split_once('=')
+                .ok_or_else(invalid_declaration)?;
+            let value = value.trim_start();
+            let quote = value
+                .chars()
+                .next()
+                .filter(|quote| matches!(quote, '\'' | '"'))
+                .ok_or_else(invalid_declaration)?;
+            let (value, rest) = value[quote.len_utf8()..]
+                .split_once(quote)
+                .ok_or_else(invalid_declaration)?;
+            if attribute_name.trim_end() == "encoding" && !value.eq_ignore_ascii_case("UTF-8") {
+                return Err(format!(
+                    "{name}: XML declaration encoding must be UTF-8, got {value:?}"
+                ));
+            }
+            declaration = rest;
+        }
+    }
+    Ok(document)
 }
 
 fn attribute<'a>(node: Node<'a, '_>, name: &str) -> Result<&'a str, String> {

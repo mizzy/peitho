@@ -42,8 +42,7 @@ fn change_part_bytes(bytes: &[u8], path: &str, change: impl FnOnce(&[u8]) -> Vec
 #[test]
 fn pptx_xsd_validates_minimal_package_and_rejects_wrong_order() {
     let bytes = fixtures::minimal_package(true);
-    support::assert_package_structure(&bytes).unwrap();
-    support::assert_package_xsd(&bytes).unwrap();
+    support::assert_package_valid(&bytes).unwrap();
     fixtures::save_artifact("xsd-minimal.pptx", &bytes);
 
     let path = "ppt/presentation.xml";
@@ -81,13 +80,14 @@ fn pptx_xsd_validates_minimal_package_and_rejects_wrong_order() {
     assert!(error.contains("Schemas validity error"), "{error}");
     assert!(error.contains("sldSz"), "{error}");
     assert!(error.contains("--schema transitional/pml.xsd"), "{error}");
+    let combined = support::assert_package_valid(&invalid).unwrap_err();
+    assert!(combined.contains("Schemas validity error"), "{combined}");
 }
 
 #[test]
 fn pptx_design_only_package_is_valid() {
     let bytes = fixtures::design_only_package();
-    support::assert_package_structure(&bytes).unwrap();
-    support::assert_package_xsd(&bytes).unwrap();
+    support::assert_package_valid(&bytes).unwrap();
     fixtures::save_artifact("xsd-design-only.pptx", &bytes);
 }
 
@@ -97,7 +97,7 @@ fn pptx_core_properties_are_literal() {
         fixtures::minimal_package(true),
         fixtures::design_only_package(),
     ] {
-        support::assert_package_xsd(&bytes).unwrap();
+        support::assert_package_valid(&bytes).unwrap();
         let path = "docProps/core.xml";
         let invalid = change_part(&bytes, path, |xml| {
             assert!(xml.contains("<dc:creator>Peitho</dc:creator>"));
@@ -155,8 +155,7 @@ fn pptx_xsd_catalog_only_displaces_the_system_catalog() {
     assert_eq!(root.children().filter(|node| node.is_element()).count(), 0);
 }
 
-#[test]
-fn pptx_xsd_rejects_successful_xmllint_with_a_missing_import_warning() {
+fn copied_schema_tree() -> tempfile::TempDir {
     let vendor_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/ooxml-xsd");
     let copied = tempfile::Builder::new()
         .prefix("pptx schemas ")
@@ -173,13 +172,175 @@ fn pptx_xsd_rejects_successful_xmllint_with_a_missing_import_warning() {
             std::fs::copy(entry.path(), destination).unwrap();
         }
     }
+    copied
+}
+
+#[test]
+fn pptx_xsd_rejects_successful_xmllint_with_a_missing_import_warning() {
+    let copied = copied_schema_tree();
     let bytes = fixtures::minimal_package(true);
-    support::assert_package_xsd_with(&bytes, copied.path()).unwrap();
+    support::assert_package_valid_with(&bytes, copied.path()).unwrap();
     std::fs::remove_file(copied.path().join("transitional/dml-chart.xsd")).unwrap();
     let error = support::assert_package_xsd_with(&bytes, copied.path()).unwrap_err();
     assert!(error.contains("ppt/presentation.xml"), "{error}");
     assert!(error.contains("Skipping the import"), "{error}");
     assert!(error.contains("exit status: 0"), "{error}");
+}
+
+// A POSIX proxy checks the actual argv/environment before delegating to the
+// native macOS/Linux xmllint. A missing --nonet cannot trigger a network wait.
+#[cfg(unix)]
+#[test]
+fn pptx_xsd_passes_nonet_and_displaces_the_inherited_catalog() {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(root) = std::env::var_os("PEITHO_TEST_XSD_REMOTE_ROOT") {
+        let error = support::assert_package_xsd_with(
+            &fixtures::minimal_package(false),
+            &PathBuf::from(root),
+        )
+        .unwrap_err();
+        assert!(error.contains("Attempt to load network entity"), "{error}");
+        assert!(error.contains("Skipping the import"), "{error}");
+        return;
+    }
+    let copied = copied_schema_tree();
+    let pml = copied.path().join("transitional/pml.xsd");
+    let schema = std::fs::read_to_string(&pml).unwrap();
+    let from = "schemaLocation=\"shared-relationshipReference.xsd\"";
+    assert!(schema.contains(from));
+    std::fs::write(
+        pml,
+        schema.replacen(
+            from,
+            "schemaLocation=\"http://127.0.0.1:9/peitho-relationships.xsd\"",
+            1,
+        ),
+    )
+    .unwrap();
+    let proxy = tempfile::tempdir().unwrap();
+    let executable = proxy.path().join("xmllint");
+    std::fs::write(
+        &executable,
+        r#"#!/bin/sh
+pptx_nonet=0
+for pptx_arg do
+  if [ "$pptx_arg" = '--nonet' ]; then pptx_nonet=1; fi
+done
+if [ "$pptx_nonet" != 1 ]; then
+  printf 'missing --nonet\n' >&2
+  exit 64
+fi
+if [ "$XML_CATALOG_FILES" != "$PEITHO_TEST_XSD_EXPECTED_CATALOG" ]; then
+  printf 'wrong XML_CATALOG_FILES\n' >&2
+  exit 65
+fi
+printf 'checked\n' >> "$PEITHO_TEST_XSD_COMMAND_LOG"
+exec /usr/bin/xmllint "$@"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let catalog = url::Url::from_file_path(copied.path().join("catalog.xml")).unwrap();
+    let command_log = proxy.path().join("commands.log");
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "pptx_xsd_passes_nonet_and_displaces_the_inherited_catalog",
+            "--nocapture",
+        ])
+        .env("PATH", proxy.path())
+        .env(
+            "XML_CATALOG_FILES",
+            "file:///must-not-inherit-this-catalog.xml",
+        )
+        .env("PEITHO_TEST_XSD_REMOTE_ROOT", copied.path())
+        .env("PEITHO_TEST_XSD_EXPECTED_CATALOG", catalog.as_str())
+        .env("PEITHO_TEST_XSD_COMMAND_LOG", &command_log)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!std::fs::read_to_string(command_log).unwrap().is_empty());
+}
+
+#[test]
+fn pptx_package_xml_declarations_require_utf8_encoding() {
+    let bytes = fixtures::minimal_package(false);
+    let path = "ppt/slides/slide1.xml";
+    let invalid = change_part(&bytes, path, |xml| {
+        assert!(xml.contains("encoding=\"UTF-8\""));
+        assert!(xml.contains("Inherited title"));
+        xml.replacen("encoding=\"UTF-8\"", "encoding='ISO-8859-1'", 1)
+            .replacen("Inherited title", "Café", 1)
+    });
+    for error in [
+        support::assert_package_structure(&invalid).unwrap_err(),
+        support::assert_package_xsd(&invalid).unwrap_err(),
+        support::assert_package_valid(&invalid).unwrap_err(),
+    ] {
+        assert!(error.contains(path), "{error}");
+        assert!(error.contains("encoding must be UTF-8"), "{error}");
+        assert!(error.contains("ISO-8859-1"), "{error}");
+    }
+    for declaration in [
+        "<?xml version='1.0' encoding = 'uTf-8'?>",
+        "\u{feff}<?xml version='1.0' encoding='utf-8'?>",
+        "<?xml version='1.0'?>",
+        "",
+    ] {
+        let valid = change_part(&bytes, path, |xml| {
+            let (_, body) = xml.split_once("?>").unwrap();
+            format!("{declaration}{body}")
+        });
+        support::assert_package_valid(&valid).unwrap();
+    }
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/ooxml-xsd");
+    support::assert_package_valid_with(&bytes, &root).unwrap();
+}
+
+#[test]
+fn pptx_xsd_invalid_content_types_without_media_default_keep_binary_media() {
+    for failure in ["namespace", "schema"] {
+        let invalid = change_part(
+            &fixtures::minimal_package(false),
+            "[Content_Types].xml",
+            |xml| {
+                let document = Document::parse(xml).unwrap();
+                let png = document
+                    .root_element()
+                    .children()
+                    .find(|node| node.attribute("Extension") == Some("png"))
+                    .unwrap();
+                let mut changed = xml.to_owned();
+                changed.replace_range(png.range(), "");
+                if failure == "namespace" {
+                    changed.replace(
+                        "http://schemas.openxmlformats.org/package/2006/content-types",
+                        "urn:unknown-content-types",
+                    )
+                } else {
+                    changed.replacen("<Types ", "<Types invalid=\"1\" ", 1)
+                }
+            },
+        );
+        let error = support::assert_package_xsd(&invalid).unwrap_err();
+        assert!(error.contains("[Content_Types].xml"), "{error}");
+        assert!(
+            error.contains(if failure == "namespace" {
+                "unrecognized root namespace"
+            } else {
+                "Schemas validity error"
+            }),
+            "{error}"
+        );
+        assert!(
+            !error.contains("ppt/media/image1.png"),
+            "{failure}: {error}"
+        );
+    }
 }
 
 #[test]

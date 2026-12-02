@@ -204,6 +204,18 @@ declaration order, including when body appears before title. The minimal
 fixture has one slide per layout so both orders exercise placeholder
 inheritance through their type/index references.
 
+Measured schema constraints from the adversarial review (2026-12-02,
+xmllint 2.9.13 against the unmodified vendored schemas through this gate):
+Tasks 13/14 use ONE typed conversion, with newtype constructors that round once
+to integer EMU, hundredths of a point, and 1/1000 percent and enforce each
+field's range. Bare fractional size/spacing, offsets/extents, grid widths, cell
+margins, and alpha are rejected, as are negative extents and `srgbClr/@val`
+values other than six hex digits. Size is 100..=400000, spacing points 0..=158400, and letter
+spacing -400000..=400000; existing stricter domain bounds remain. Signed offsets
+are allowed. Emit only the checked integers and six-digit RGB values. Tests use
+fractional pixels (24.5px font, 30.3px line pitch, fractional table geometry),
+since integer-px fixtures hide these failures.
+
 ### Placeholder content
 
 - Text fragments of a slot go into that slot's placeholder as `<a:p>`/`<a:r>`.
@@ -228,7 +240,17 @@ inheritance through their type/index references.
   Nothing is merged into "the last placeholder". Markdown images reach pptx
   only through `image` slots (`ph type="pic"`).
 - Tables: `a:tbl` with measured column widths, row heights, cell text runs,
-  solid cell fill and solid borders.
+  solid cell fill and solid borders. Measured schema order requires `a:tcPr`
+  after `a:txBody`; every text body needs an `a:p`, so empty cells emit `<a:p/>`.
+  Table dimensions, padding, and opacity reuse the shared typed conversions.
+
+Measured XML 1.0 rules apply to body, code, and notes through ONE text-escaping
+seam: remove C0 controls other than tab/LF/CR and record a `note:` naming page/slot
+(the notes-body identity for notes). `&#x0B;` is a parser error, not an escape
+workaround. Fixtures include U+000B and U+000C in all three contexts. Do not emit
+`xml:space="preserve"` on `a:t`: the schema rejects it and `xsd:string` already
+preserves whitespace. Never pretty-print slide XML. Roots with `mc:Ignorable`
+are rejected, so no Markup Compatibility is emitted under this gate.
 
 ### Slot geometry
 
@@ -285,6 +307,13 @@ editable.
   uses `LineSpacing`, bounded to 100..=158400 hundredths of a point (at least
   1 pt); paragraph `space_before` uses `TextSpacing` and permits zero.
   `BulletCharacter` rejects whitespace and control characters.
+- Measured list bounds are `a:buAutoNum/@startAt` 1..=32767 and `lvl` 0..=8.
+  Task 13 emits starts 0 or above 32767 as literal number text with an explicit
+  `a:buNone`, and deeper-than-nine nesting at level nine (`lvl="8"`). Each
+  fallback records a page/slot `note:`; fixtures cover all three cases.
+- Measured Transitional run order supports `a:highlight` after fill/effect
+  properties and before `a:latin`, `a:ea`, and `a:hlinkClick`. Use that order
+  for body, code, table, and notes runs; do not assume highlight needs an extension.
 
 ### Background and decoration
 
@@ -341,6 +370,8 @@ Measured 2026-12-02 in PowerPoint for Mac 16.115: an
 drawn as `1` — PowerPoint recomputes the field from the slide's actual
 position on open.
 
+- Measured schema rule: every `a:fld/@id` is a braced uppercase GUID. Keep
+  deterministic IDs and field children in `a:rPr`, `a:pPr`, `a:t` order.
 - `final` mode (one pptx slide per Peitho slide): position equals the logical
   number, so the number is a real `slidenum` field in the layout's `sldNum`
   placeholder. A total suffix (`current_of_total`) is literal text after the
@@ -371,6 +402,28 @@ color (the underline stays).
   text is kept as ordinary text with its measured style, no hyperlink is
   written, and each such link is listed in a `note:` — never dropped
   silently, never turned into a broken link.
+
+Measured with xmllint 2.9.13, `url::Url` can serialize targets that
+`opc-relationships.xsd` rejects as `xs:anyURI`. Task 15 adds ONE typed
+relationship-target conversion after URL parsing: percent-encode raw brackets,
+a `%` not followed by two hex digits, and every `#` after the first fragment
+separator, preserving valid escapes. The fixtures and Task 15 PowerPoint check
+cover these exact pairs:
+
+| Parsed URL serialization | Relationship target |
+| --- | --- |
+| `https://example.com/a[1]?q=[x]` | `https://example.com/a%5B1%5D?q=%5Bx%5D` |
+| `https://example.com/%zz` | `https://example.com/%25zz` |
+| `https://example.com/#a#b` | `https://example.com/#a%23b` |
+
+The hyperlink-colour extension is inside the measured lax `a:ext` wildcard:
+wrong namespaces, element names, and values still validate. Task 15 therefore
+byte-asserts its URI `{A12FA001-AC4F-418D-AE19-62706E023703}`, namespace
+`http://schemas.microsoft.com/office/drawing/2018/hyperlinkcolor`, and `val="tx"`,
+with mutation controls. XSD also permits `a:hlinkClick` without `r:id`; Task 15
+adds the structural requirement that every such element has a non-empty `r:id`
+resolving to a hyperlink relationship. Notes reuse the shared text-escaping seam
+and retain at least one `a:p`, including when empty.
 
 ### Reveal steps
 
@@ -482,6 +535,15 @@ Namespace-qualified `cNvPr` elements must have distinct numeric `id` values
 within each part, including non-visual properties in DrawingML pictures.
 
 ## Verification
+
+Positive packages use the combined test-only `assert_package_valid(bytes)`, or
+`assert_package_valid_with(bytes, schema_root)` from CLI tests with an explicit
+absolute vendor root. Both the structural and XSD check run: PresentationML's
+schema accepts any of its global elements as a root, while the structural
+checker pins the root to each part's content type. Keep both halves callable
+for mutation tests. XML bytes and any declared encoding must be UTF-8
+(the encoding name is case-insensitive); a legacy declaration over UTF-8 bytes
+is rejected.
 
 1. **Unit**: XML fragment assertions per part; a structural checker that reads
    the zip back and asserts every part has a content type, every relationship
