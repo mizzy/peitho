@@ -410,6 +410,51 @@ ${text}
     return event.isComposing || event.keyCode === 229;
   }
 
+  // src/imagesReady.ts
+  function waitForImages(root, cleanups, options) {
+    return Promise.all(Array.from(root.querySelectorAll("img"), (image) => new Promise((resolve, reject) => {
+      if (!image.hasAttribute("src") && !image.currentSrc) {
+        resolve();
+        return;
+      }
+      let settled = false;
+      let timer;
+      const cleanup = () => {
+        clearTimeout(timer);
+        image.removeEventListener("load", loaded);
+        image.removeEventListener("error", failed);
+      };
+      const finish = (error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (error) reject(error);
+        else resolve();
+      };
+      const loaded = () => finish();
+      const failed = () => finish(new Error(options.errorMessage(image.currentSrc || image.src)));
+      const checkComplete = () => {
+        if (!image.complete) return;
+        if (image.naturalWidth > 0) loaded();
+        else failed();
+      };
+      if (image.complete) {
+        checkComplete();
+        return;
+      }
+      image.addEventListener("load", loaded);
+      image.addEventListener("error", failed);
+      cleanups.push(cleanup);
+      const timeout = options.timeout;
+      if (timeout) {
+        timer = setTimeout(() => {
+          finish(new Error(timeout.errorMessage(image.currentSrc || image.src)));
+        }, timeout.ms);
+      }
+      checkComplete();
+    })));
+  }
+
   // src/scrollPage.ts
   function readSlides(input) {
     return JSON.parse(input.slideData.textContent ?? "");
@@ -534,41 +579,6 @@ ${text}
       win.removeEventListener("resize", fit);
     } };
   }
-  function waitForImages(root, cleanups) {
-    return Promise.all(Array.from(root.querySelectorAll("img"), (image) => new Promise((resolve, reject) => {
-      if (!image.hasAttribute("src") && !image.currentSrc) {
-        resolve();
-        return;
-      }
-      let settled = false;
-      const cleanup = () => {
-        image.removeEventListener("load", loaded);
-        image.removeEventListener("error", failed);
-      };
-      const finish = (error) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        if (error) reject(error);
-        else resolve();
-      };
-      const loaded = () => finish();
-      const failed = () => finish(new Error(`Unable to load capture image: ${image.currentSrc || image.src}`));
-      const checkComplete = () => {
-        if (!image.complete) return;
-        if (image.naturalWidth > 0) loaded();
-        else failed();
-      };
-      if (image.complete) {
-        checkComplete();
-        return;
-      }
-      image.addEventListener("load", loaded);
-      image.addEventListener("error", failed);
-      cleanups.push(cleanup);
-      checkComplete();
-    })));
-  }
   async function initializeSlideCapture(options) {
     const { root, canvasWidth, width, document: doc, window: win } = options;
     const cleanups = [];
@@ -612,7 +622,10 @@ ${text}
             });
           }
           root.getBoundingClientRect();
-          await Promise.all([doc.fonts.ready, waitForImages(root, cleanups)]);
+          await Promise.all([
+            doc.fonts.ready,
+            waitForImages(root, cleanups, { errorMessage: (src) => `Unable to load capture image: ${src}` })
+          ]);
         }),
         failure
       ]);

@@ -36,3 +36,12 @@ await build({
   outfile: "dist/viewer.js",
   sourcemap: false
 });
+
+await build({
+  ...shared,
+  entryPoints: ["src/pptxMeasure.ts"],
+  format: "iife",
+  globalName: "PeithoPptxMeasure",
+  outfile: "dist/pptx-measure.js",
+  sourcemap: false
+});

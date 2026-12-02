@@ -3,7 +3,8 @@ import type { MeasuredRunStyle } from "./MeasuredRunStyle";
 
 export type MeasuredRun = { text: string, style: MeasuredRunStyle, 
 /**
- * Explicit null or a non-empty href, including relative and fragment links.
+ * Explicit null or the href attribute verbatim, including an empty string,
+ * relative references and fragment links.
  */
 href: string | null, 
 /**

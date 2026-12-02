@@ -2,6 +2,7 @@ import { announceShadowMounted, executeInlineScripts, shadowMountedBacklog } fro
 import { keyBelongsToTarget } from "./interactiveTarget";
 import { createClickNavigationGuard } from "./clickNavigationGuard";
 import { hasChordModifier, isComposingKey, keyMap } from "./keyboard";
+import { waitForImages } from "./imagesReady";
 
 export type SlideRecord = { key: string; index: number; html: string };
 type SurfaceOptions = {
@@ -147,39 +148,6 @@ function mountScrollPage(options: PageOptions, slides: ReadonlyArray<SlideRecord
   } };
 }
 
-function waitForImages(root: HTMLElement, cleanups: Array<() => void>): Promise<void[]> {
-  return Promise.all(Array.from(root.querySelectorAll("img"), (image) => new Promise<void>((resolve, reject) => {
-    if (!image.hasAttribute("src") && !image.currentSrc) {
-      resolve();
-      return;
-    }
-    let settled = false;
-    const cleanup = (): void => {
-      image.removeEventListener("load", loaded);
-      image.removeEventListener("error", failed);
-    };
-    const finish = (error?: Error): void => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      if (error) reject(error);
-      else resolve();
-    };
-    const loaded = (): void => finish();
-    const failed = (): void => finish(new Error(`Unable to load capture image: ${image.currentSrc || image.src}`));
-    const checkComplete = (): void => {
-      if (!image.complete) return;
-      if (image.naturalWidth > 0) loaded();
-      else failed();
-    };
-    if (image.complete) { checkComplete(); return; }
-    image.addEventListener("load", loaded);
-    image.addEventListener("error", failed);
-    cleanups.push(cleanup);
-    checkComplete();
-  })));
-}
-
 export async function initializeSlideCapture(options: CaptureOptions): Promise<void> {
   const { root, canvasWidth, width, document: doc, window: win } = options;
   const cleanups: Array<() => void> = [];
@@ -219,7 +187,10 @@ export async function initializeSlideCapture(options: CaptureOptions): Promise<v
         }
         // Force layout so newly mounted text starts its font loads before reading fonts.ready.
         root.getBoundingClientRect();
-        await Promise.all([doc.fonts.ready, waitForImages(root, cleanups)]);
+        await Promise.all([
+          doc.fonts.ready,
+          waitForImages(root, cleanups, { errorMessage: (src) => `Unable to load capture image: ${src}` })
+        ]);
       }),
       failure
     ]);

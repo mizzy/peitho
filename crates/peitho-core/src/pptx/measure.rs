@@ -84,6 +84,7 @@ pub struct MeasuredPage {
 pub struct MeasuredSlot {
     pub name: String,
     /// Finite geometry with nonnegative extents; any slot may have a zero-sized frame.
+    /// A zero-size frame carries no position and is reported as {x:0,y:0,w:0,h:0}.
     pub frame: Rect,
     /// Exactly the visible IR fragments in IR order, with stable `<slot>:<n>` ids.
     pub fragments: Vec<MeasuredFragment>,
@@ -101,6 +102,13 @@ pub struct MeasuredFragment {
     /// Finite geometry with nonnegative width and height. Both must be strictly
     /// positive if any expected IR paragraph/cell is text-bearing or the IR
     /// requires Table, Picture or Raster content.
+    /// Element roots use the union of their border boxes. Range fragments keep
+    /// glyph bounds horizontally and exact line-box extents vertically, measured
+    /// by temporary out-of-flow START/END probes at direct-child segment edges
+    /// inside the Range boundary comments. START selects its probe line's top
+    /// or the next line's top by glyph membership, as defined on spaceBeforePx.
+    /// Nested boundary comments and mid-line Ranges that wrap are rejected.
+    /// A Range with no content text keeps its empty geometry.
     pub rect: Rect,
     pub r#box: BoxStyle,
     pub content: MeasuredContent,
@@ -236,6 +244,9 @@ pub enum MeasuredContent {
 )]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+/// A zero-run, non-continuation list paragraph immediately followed by a
+/// deeper-level paragraph occupies no line; later gaps are measured from the
+/// end of the previous paragraph's box, which for such a paragraph is its start.
 pub struct MeasuredParagraph {
     pub align: TextAlign,
     /// Zero for non-list paragraphs; otherwise zero-based list nesting depth,
@@ -248,11 +259,61 @@ pub struct MeasuredParagraph {
     /// cannot be reported as continuations.
     #[serde(deserialize_with = "required_option")]
     pub list: Option<ListMarker>,
-    /// Finite and nonnegative, in CSS pixels.
+    /// Finite and nonnegative, in CSS pixels. Distance from the fragment rect's
+    /// left edge (for a cell, rect.x + padding.l) to the paragraph's text start
+    /// edge: the line box's content left edge for LTR, excluding any list marker.
+    /// A cell's origin is its rect inset only by reported padding, so its border
+    /// appears in marginLeftPx/spaceBeforePx. Positions pass through unchanged;
+    /// negative wire values fail validation.
+    /// Lists carry their text indentation here; the list marker carries its
+    /// separate hanging offset.
+    /// CSS text-indent is not represented.
+    pub margin_left_px: f64,
+    /// Finite and nonnegative, in CSS pixels. For the first paragraph, distance
+    /// from the fragment rect's top (for a cell, rect.y + padding.t) to its
+    /// first line-box top. Cells use the rect inset only by reported padding,
+    /// so a border remains in this offset. For later paragraphs, distance from
+    /// the previous paragraph's line-box end to this paragraph's first line-box
+    /// top. Non-empty paragraphs use exact line-box extents measured by temporary
+    /// zero-size absolute probes. An inline START probe reads T; a block START
+    /// probe reads B. T is the top of the START probes' line. B is the bottom of
+    /// that line when in-flow content precedes the probes on it, otherwise that
+    /// line's top (B == T). Either the first glyph shares the probes' line
+    /// (start = T) or it is on the next line, whose top is B (start = B).
+    /// Prefer the first ordinary glyph, otherwise the DOM-first glyph. For a
+    /// Range with B - T > 0.5 whose DOM-first glyph is excluded, require an
+    /// ordinary glyph and agreement between their midpoint comparisons with B.
+    /// Missing ordinary glyphs or disagreement are named shifted-inline
+    /// ambiguity errors. When B - T <= 0.5, start remains T. For midpoint m,
+    /// start = (m < B || B - T <= 0.5) ? T : B.
+    /// Glyphs choose line membership, never positions.
+    /// A block END probe reads the last line's bottom. Probes add no wrap
+    /// opportunities and sit at direct-child segment edges in the container
+    /// directly holding inline content; block children are descended into
+    /// uniformly, even under pre, headings or cells. They never modify text
+    /// nodes and measure blank final lines too. Nested Range markers, mid-line
+    /// Ranges that wrap (B - T > 0.5 and m < B), unrendered probes, direct
+    /// flex/grid text, columns on the container/ancestors below the slide root,
+    /// inverted extents, changes to content rect count/top/height (ignoring
+    /// zero-size probe rects), root top/height or slide scrollHeight are errors.
+    /// Kerning across inline-slot probe edges may shift glyphs horizontally;
+    /// horizontal geometry uses glyph rects captured before insertion.
+    /// Empty element paragraphs use their content-box start/end, except the
+    /// zero-height list parent described above. Only when subtracting a cell's
+    /// padding-inset origin, offsets in (-1/32, 0) px are reported as zero:
+    /// Chrome 158 rounds computed padding to 8.8px for layout using 8.796875px.
+    /// All other gaps pass through unchanged; negative wire values fail validation.
     pub space_before_px: f64,
-    /// Finite and strictly positive for every paragraph. Consecutive-line-box
-    /// distance in CSS pixels; single-line paragraphs and paragraphs with zero
-    /// runs (such as empty list items) report the computed line box height.
+    /// Finite and strictly positive for every paragraph. Exact line-box extent
+    /// measured by out-of-flow probes, divided by glyph-rect line count.
+    /// Ordinary glyphs are grouped first. Rects under positioned, transformed,
+    /// non-inline or non-baseline inline ancestors add line groups only when
+    /// their vertical midpoints fall outside every ordinary group's vertical
+    /// span; when no ordinary glyphs exist, these rects alone supply the count.
+    /// Paragraphs with no content text use computed/probed line height while
+    /// occupying their content height, except a zero-height list parent. Glyph
+    /// rects supply line count and START membership, never positions or font
+    /// metrics.
     pub line_pitch_px: f64,
     /// If this paragraph's visible IR contains non-whitespace text/code or a
     /// rendered footnote reference, report at least one run with non-empty text.
@@ -269,8 +330,8 @@ pub struct MeasuredParagraph {
 )]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-/// Physical alignment only. The TS measurer resolves CSS start/end through
-/// computed direction before reporting left/right; direction is not on the wire.
+/// Physical alignment only. The TS measurer resolves CSS start/end to left/right
+/// and rejects right-to-left paragraphs; direction is not on the wire.
 pub enum TextAlign {
     Left,
     Center,
@@ -288,7 +349,8 @@ pub enum TextAlign {
 pub struct MeasuredRun {
     pub text: String,
     pub style: MeasuredRunStyle,
-    /// Explicit null or a non-empty href, including relative and fragment links.
+    /// Explicit null or the href attribute verbatim, including an empty string,
+    /// relative references and fragment links.
     #[serde(deserialize_with = "required_option")]
     pub href: Option<String>,
     /// A count, so consecutive explicit breaks survive measurement.
@@ -360,6 +422,15 @@ pub struct ListMarker {
     /// paragraph of an item is not a continuation. Breaks within a block,
     /// including code-block newlines, use counted breaks within its paragraph.
     pub continuation: bool,
+    /// Finite and nonnegative, in CSS pixels. Used inline-start padding of the
+    /// item's own ul/ol container; continuations repeat their owning item's
+    /// value, and footnote entries use their list container.
+    /// This is not a measured marker position: margin-based list indents and
+    /// list-style-position: inside are approximated. Relative to the fragment
+    /// rect's left edge, the marker sits at marginLeftPx - hangingPx. The builder
+    /// extends a shape left of its rect by max(0, max over its list paragraphs
+    /// of hangingPx - marginLeftPx).
+    pub hanging_px: f64,
 }
 
 #[cfg_attr(any(test, feature = "ts-bindings"), derive(ts_rs::TS))]
@@ -1891,17 +1962,18 @@ fn validate_paragraphs(
     location: &MeasurementLocation,
 ) -> Result<(), InvalidMeasurement> {
     for paragraph in paragraphs {
+        nonnegative(paragraph.margin_left_px, "paragraph margin left", location)?;
         nonnegative(
             paragraph.space_before_px,
             "paragraph space before",
             location,
         )?;
         positive(paragraph.line_pitch_px, "paragraph line pitch", location)?;
+        if let Some(marker) = &paragraph.list {
+            nonnegative(marker.hanging_px, "list hanging indent", location)?;
+        }
         for run in &paragraph.runs {
             validate_style(&run.style, location)?;
-            if let Some(href) = &run.href {
-                nonempty(href, "run href", location)?;
-            }
         }
     }
     Ok(())
@@ -2044,8 +2116,8 @@ mod tests {
         };
         let paragraph = |text, continuation| {
             serde_json::from_value::<MeasuredParagraph>(serde_json::json!({
-            "align":"left","level":0,"spaceBeforePx":0,"linePitchPx":20,
-            "list":{"ordered":true,"start":if continuation { None } else { Some(4) },"continuation":continuation},
+            "align":"left","level":0,"marginLeftPx":0,"spaceBeforePx":0,"linePitchPx":20,
+            "list":{"ordered":true,"start":if continuation { None } else { Some(4) },"continuation":continuation,"hangingPx":24},
             "runs":[{"text":text,"href":null,"breakBefore":0,"style":{
                 "fontFamily":"Inter","sizePx":16,"color":{"r":0,"g":0,"b":0,"a":1},
                 "bold":false,"italic":false,"underline":false,"strike":false,

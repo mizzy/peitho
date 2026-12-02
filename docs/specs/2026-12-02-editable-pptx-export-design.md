@@ -159,7 +159,7 @@ BoxStyle        { fill: Option<MeasuredColor>, border: Option<MeasuredBorder>, r
 MeasuredBorder  { color: MeasuredColor, widthPx }
 MeasuredColor   { r, g, b, a }   // sRGB 8-bit channels, alpha 0..=1, normalized by the page script
 MeasuredContent = Text { paragraphs } | Table { columns, rows } | Picture { src } | Raster
-MeasuredParagraph { align: Left | Center | Right | Justify, level, list: Option<ListMarker>, spaceBeforePx, linePitchPx, runs }
+MeasuredParagraph { align: Left | Center | Right | Justify, level, list: Option<ListMarker>, marginLeftPx, spaceBeforePx, linePitchPx, runs }
 MeasuredRun     { text, style: MeasuredRunStyle, href: Option<String>, breakBefore }
 MeasuredRunStyle{ fontFamily (CSS computed list), sizePx, color, bold, italic, underline, strike,
                   letterSpacingPx, baselineShift: None | Super | Sub, highlight: Option<MeasuredColor> }
@@ -176,7 +176,7 @@ Contract notes (settled in Task 5): the page never reports `fonts` — `FontReso
 value built from CDP font probes and attached with `ValidatedMeasurement::with_fonts`, which yields the
 `FontResolvedMeasurement` that `pptx::build` takes. `MeasuredColor` on the wire is `{r,g,b,a}` (sRGB 8-bit channels,
 alpha 0..=1) normalized by the page script. `align` is `left | center | right | justify`; the page script
-resolves CSS `start`/`end` through the computed direction. A final-mode page reports `step` equal to the
+resolves CSS `start`/`end` for left-to-right text (right-to-left paragraphs are a named error in v1). A final-mode page reports `step` equal to the
 slide's reveal step count.
 
 Contract decisions fixed here because `bindings/` freezes them (design review
@@ -187,8 +187,49 @@ Contract decisions fixed here because `bindings/` freezes them (design review
   CSS vertical alignment is already in the measured `y`. A vertically centered
   slot therefore shows up as a per-slide `y` difference, never as a silent
   shift.
-- **Line spacing uses an absolute distance.** `linePitchPx` is the measured
-  distance between consecutive line boxes; Task 12's checked conversion rounds
+- **Text origin is on the wire, insets stay zero.** `marginLeftPx` is the distance from the fragment rect's left
+  edge (a table cell: the cell rect inset by its padding, so a border shows up here) to the paragraph's text
+  start; blockquote and list padding are therefore paragraph left margins (`marL`). `ListMarker.hangingPx` is
+  the list container's inline-start padding (not a measured marker position): the marker sits at
+  `marginLeftPx − hangingPx` from the rect's left (`indent` = −hangingPx), and a shape extends left of its rect
+  by the largest positive `hangingPx − marginLeftPx` among its paragraphs (a list whose roots are its own
+  items; footnotes and lists inside a blockquote already carry the padding in `marginLeftPx`). The first
+  paragraph's `spaceBeforePx` is the distance from the fragment rect's top (a cell: inset by its padding) to
+  the paragraph's start; later paragraphs report the gap after the previous paragraph's end. Vertical positions
+  are exact line-box extents, read from the static positions of two temporary out-of-flow probes placed at
+  the edges of the paragraph's content in its block container: an absolutely positioned inline span as the
+  first child reports the first line box's top, and an absolutely positioned block span as the last child
+  reports the last line box's bottom (a paragraph that is only a segment of its container — text before a
+  nested list, an inline-slot fragment — gets them at the segment's edges). Out-of-flow boxes add no
+  soft-wrap opportunity; measured in Chrome 158 on 21 shapes with zero error and no layout change (blank
+  final lines, trailing `<br>`s, pre terminal newlines, an over-long unbreakable token, mixed fonts, resized
+  inline code, a middle-aligned cell beside a taller one, a flex-centered fixed-height title, a
+  `position: relative` superscript). The container is always the element that directly holds the paragraph's inline content (a block `code`
+  inside `pre` is descended into; measured: probing the `pre` leaks the child's padding into the pitch). The
+  start edge carries two probes: the inline one reads its line's top `T`; the block one reads `B`, that
+  line's bottom when in-flow content precedes the probes on it and otherwise the line's top (`B == T`).
+  Either the content's first glyph shares the probes' line (start = `T`) or it sits on the next line, whose
+  top is `B` (measured: a second inline-slot fragment that wraps whole leaves its probes at the end of the
+  previous line). An inline-slot fragment that really starts mid-line (`B > T`, first glyph on that line) and
+  wraps cannot be represented and is a named error; alignment and indentation never trigger it. When such a
+  fragment begins with a shifted inline (a superscript, a positioned span), that glyph's midpoint cannot
+  decide the line, so the first ordinary glyph must agree with it; disagreement, or no ordinary glyph at
+  all, is its own named error rather than a guess. The script fails loudly if a probe is not rendered, would sit directly
+  in a flex, grid, or multi-column container, or changes the content's vertical layout (rect count, tops,
+  heights, root height), and it removes the probes afterwards. Horizontal shifts are not a failure: a probe
+  between two inline-slot fragments splits the shaping run and can move glyphs by about a pixel (measured:
+  `A` + space kerning, 12.03 → 13.34 px), and horizontal values are read before the probes are inserted.
+  `linePitchPx` is the extent divided by the line count. Earlier drafts failed in real Chrome and must not
+  come back: glyph rects as line boxes (lines merge at tight line-height, rects are pixel-snapped, resized
+  inline code shifts them), content boxes (stretched or centered boxes), in-flow inline-block probes (they
+  add a wrap opportunity next to an unbreakable token), and probes placed next to the last text node (one
+  that leads a blank final line reads that line's top; one inside a positioned inline is displaced). A
+  paragraph with no text is not probed: it uses its element box, and a zero-run list paragraph directly
+  followed by a deeper level occupies no line. A cell's origin subtracts its computed padding, whose string
+  is rounded while layout snaps to 1/64 px, so only there an offset in (−1/32 px, 0) is reported as 0. CSS `text-indent` is
+  not represented, and right-to-left paragraphs are a named export error in v1.
+- **Line spacing uses an absolute distance.** `linePitchPx` is the paragraph's measured
+  line-box extent divided by its line count; Task 12's checked conversion rounds
   it half away from zero to hundredths of a point in `a:lnSpc/a:spcPts`.
   CSS `line-height` is a multiple of the font size while `a:spcPct` is a
   multiple of the font's own line height, so copying the ratio drifts per

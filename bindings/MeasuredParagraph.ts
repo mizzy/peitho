@@ -3,6 +3,11 @@ import type { ListMarker } from "./ListMarker";
 import type { MeasuredRun } from "./MeasuredRun";
 import type { TextAlign } from "./TextAlign";
 
+/**
+ * A zero-run, non-continuation list paragraph immediately followed by a
+ * deeper-level paragraph occupies no line; later gaps are measured from the
+ * end of the previous paragraph's box, which for such a paragraph is its start.
+ */
 export type MeasuredParagraph = { align: TextAlign, 
 /**
  * Zero for non-list paragraphs; otherwise zero-based list nesting depth,
@@ -18,13 +23,65 @@ level: number,
  */
 list: ListMarker | null, 
 /**
- * Finite and nonnegative, in CSS pixels.
+ * Finite and nonnegative, in CSS pixels. Distance from the fragment rect's
+ * left edge (for a cell, rect.x + padding.l) to the paragraph's text start
+ * edge: the line box's content left edge for LTR, excluding any list marker.
+ * A cell's origin is its rect inset only by reported padding, so its border
+ * appears in marginLeftPx/spaceBeforePx. Positions pass through unchanged;
+ * negative wire values fail validation.
+ * Lists carry their text indentation here; the list marker carries its
+ * separate hanging offset.
+ * CSS text-indent is not represented.
+ */
+marginLeftPx: number, 
+/**
+ * Finite and nonnegative, in CSS pixels. For the first paragraph, distance
+ * from the fragment rect's top (for a cell, rect.y + padding.t) to its
+ * first line-box top. Cells use the rect inset only by reported padding,
+ * so a border remains in this offset. For later paragraphs, distance from
+ * the previous paragraph's line-box end to this paragraph's first line-box
+ * top. Non-empty paragraphs use exact line-box extents measured by temporary
+ * zero-size absolute probes. An inline START probe reads T; a block START
+ * probe reads B. T is the top of the START probes' line. B is the bottom of
+ * that line when in-flow content precedes the probes on it, otherwise that
+ * line's top (B == T). Either the first glyph shares the probes' line
+ * (start = T) or it is on the next line, whose top is B (start = B).
+ * Prefer the first ordinary glyph, otherwise the DOM-first glyph. For a
+ * Range with B - T > 0.5 whose DOM-first glyph is excluded, require an
+ * ordinary glyph and agreement between their midpoint comparisons with B.
+ * Missing ordinary glyphs or disagreement are named shifted-inline
+ * ambiguity errors. When B - T <= 0.5, start remains T. For midpoint m,
+ * start = (m < B || B - T <= 0.5) ? T : B.
+ * Glyphs choose line membership, never positions.
+ * A block END probe reads the last line's bottom. Probes add no wrap
+ * opportunities and sit at direct-child segment edges in the container
+ * directly holding inline content; block children are descended into
+ * uniformly, even under pre, headings or cells. They never modify text
+ * nodes and measure blank final lines too. Nested Range markers, mid-line
+ * Ranges that wrap (B - T > 0.5 and m < B), unrendered probes, direct
+ * flex/grid text, columns on the container/ancestors below the slide root,
+ * inverted extents, changes to content rect count/top/height (ignoring
+ * zero-size probe rects), root top/height or slide scrollHeight are errors.
+ * Kerning across inline-slot probe edges may shift glyphs horizontally;
+ * horizontal geometry uses glyph rects captured before insertion.
+ * Empty element paragraphs use their content-box start/end, except the
+ * zero-height list parent described above. Only when subtracting a cell's
+ * padding-inset origin, offsets in (-1/32, 0) px are reported as zero:
+ * Chrome 158 rounds computed padding to 8.8px for layout using 8.796875px.
+ * All other gaps pass through unchanged; negative wire values fail validation.
  */
 spaceBeforePx: number, 
 /**
- * Finite and strictly positive for every paragraph. Consecutive-line-box
- * distance in CSS pixels; single-line paragraphs and paragraphs with zero
- * runs (such as empty list items) report the computed line box height.
+ * Finite and strictly positive for every paragraph. Exact line-box extent
+ * measured by out-of-flow probes, divided by glyph-rect line count.
+ * Ordinary glyphs are grouped first. Rects under positioned, transformed,
+ * non-inline or non-baseline inline ancestors add line groups only when
+ * their vertical midpoints fall outside every ordinary group's vertical
+ * span; when no ordinary glyphs exist, these rects alone supply the count.
+ * Paragraphs with no content text use computed/probed line height while
+ * occupying their content height, except a zero-height list parent. Glyph
+ * rects supply line count and START membership, never positions or font
+ * metrics.
  */
 linePitchPx: number, 
 /**
