@@ -1,0 +1,155 @@
+// Inspect only on-screen windows owned by the fresh PowerPoint process.
+// No Accessibility or AppleScript automation is used.
+import AppKit
+import CoreGraphics
+import Darwin
+import Foundation
+
+let bundleIdentifier = "com.microsoft.Powerpoint"
+
+func diagnostic(_ text: String) {
+    FileHandle.standardError.write(Data((text + "\n").utf8))
+}
+
+func tick() {
+    RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.1))
+}
+
+func powerpointIsRunning() -> Bool {
+    !NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier).isEmpty
+}
+
+// A new instance gives the completion handler the PID this invocation owns,
+// even if someone launches their own PowerPoint after the preflight check.
+final class LaunchResult {
+    private let lock = NSLock()
+    private var value: (NSRunningApplication?, Error?)?
+
+    func set(_ application: NSRunningApplication?, _ error: Error?) {
+        lock.lock()
+        defer { lock.unlock() }
+        value = (application, error)
+    }
+
+    func get() -> (NSRunningApplication?, Error?)? {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+}
+
+func windowState(pid: pid_t, file: URL) -> String? {
+    guard let windows = CGWindowListCopyWindowInfo(
+        [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
+    ) as? [[String: Any]] else { return nil }
+    let names = windows.filter {
+        ($0[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid
+            && ($0[kCGWindowLayer as String] as? NSNumber)?.intValue == 0
+    }.map { $0[kCGWindowName as String] as? String ?? "" }
+    // A repair dialog can coexist with the document window: repair wins.
+    if names.contains("") { return "repair" }
+    let fileNames = [file.lastPathComponent, file.deletingPathExtension().lastPathComponent]
+    if names.contains(where: { name in
+        fileNames.contains(where: { name == $0 || name.hasPrefix($0 + " — ") })
+    }) { return "opened" }
+    return nil
+}
+
+// Quit only the instance returned by our launch, including after repair. A
+// modal dialog may refuse a normal quit, so bound each grace period by PID.
+@discardableResult
+func quit(_ application: NSRunningApplication) -> Bool {
+    application.terminate()
+    for nextSignal in [SIGTERM, SIGKILL] {
+        let deadline = ProcessInfo.processInfo.systemUptime + 2
+        while !application.isTerminated && ProcessInfo.processInfo.systemUptime < deadline {
+            tick()
+        }
+        if application.isTerminated { return true }
+        kill(application.processIdentifier, nextSignal)
+    }
+    let deadline = ProcessInfo.processInfo.systemUptime + 2
+    while !application.isTerminated && ProcessInfo.processInfo.systemUptime < deadline {
+        tick()
+    }
+    return application.isTerminated
+}
+
+func check(_ file: URL, applicationURL: URL, timeout: TimeInterval) -> (String, Bool) {
+    let deadline = ProcessInfo.processInfo.systemUptime + timeout
+    let result = LaunchResult()
+    let configuration = NSWorkspace.OpenConfiguration()
+    configuration.createsNewApplicationInstance = true
+    configuration.addsToRecentItems = false
+    NSWorkspace.shared.open([file], withApplicationAt: applicationURL, configuration: configuration) {
+        result.set($0, $1)
+    }
+    while result.get() == nil && ProcessInfo.processInfo.systemUptime < deadline { tick() }
+    guard let (application, error) = result.get(), let application else {
+        diagnostic("PowerPoint launch failed or timed out for \(file.path): \(result.get()?.1?.localizedDescription ?? "no launch result")")
+        return ("timeout", false)
+    }
+    if let error { diagnostic("PowerPoint launch reported: \(error.localizedDescription)") }
+    let pid = application.processIdentifier
+    var state = "timeout"
+    var observed: String?
+    var stableSince = ProcessInfo.processInfo.systemUptime
+    while !application.isTerminated && ProcessInfo.processInfo.systemUptime < deadline {
+        let current = windowState(pid: pid, file: file)
+        let now = ProcessInfo.processInfo.systemUptime
+        if current != observed {
+            observed = current
+            stableSince = now
+        }
+        // Let transient startup windows settle, and recheck opened windows for
+        // a repair dialog before accepting them.
+        if let current, now - stableSince >= 1 {
+            state = current
+            break
+        }
+        tick()
+    }
+    let stopped = quit(application)
+    if !stopped { diagnostic("Could not stop PowerPoint PID \(pid); refusing further launches.") }
+    return (state, stopped)
+}
+
+let arguments = Array(CommandLine.arguments.dropFirst())
+guard !arguments.isEmpty else {
+    diagnostic("Usage: pptx-powerpoint-check file.pptx [file.pptx ...]")
+    exit(2)
+}
+guard !powerpointIsRunning() else {
+    diagnostic("Refusing to start: PowerPoint is already running. Quit it before running this check.")
+    exit(2)
+}
+let timeoutText = ProcessInfo.processInfo.environment["PPTX_POWERPOINT_TIMEOUT"] ?? "20"
+guard let timeout = TimeInterval(timeoutText), timeout.isFinite, timeout > 0 else {
+    diagnostic("PPTX_POWERPOINT_TIMEOUT must be a positive number of seconds.")
+    exit(2)
+}
+guard let applicationURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleIdentifier) else {
+    diagnostic("Microsoft PowerPoint is not installed.")
+    exit(2)
+}
+
+var succeeded = true
+var canLaunch = true
+for path in arguments {
+    let file = URL(fileURLWithPath: path).standardizedFileURL
+    var state = "timeout"
+    if canLaunch && powerpointIsRunning() {
+        diagnostic("PowerPoint started outside this check; refusing to touch that session.")
+        canLaunch = false
+    }
+    if canLaunch && FileManager.default.isReadableFile(atPath: file.path) {
+        let result = check(file, applicationURL: applicationURL, timeout: timeout)
+        state = result.0
+        canLaunch = result.1
+    } else if canLaunch {
+        diagnostic("Cannot read \(path)")
+    }
+    print("\(path): \(state)")
+    if state != "opened" || !canLaunch { succeeded = false }
+}
+exit(succeeded ? 0 : 1)

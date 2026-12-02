@@ -29,6 +29,14 @@ layouts, and theme are *derived* from what Chrome renders.
   master without `<p:bg>`; fixing each of those alone (and all of them
   together) while keeping the shared theme still shows the dialog. A package
   with zero slides (masters, layouts, themes only) also opens cleanly.
+- **Notes-master placeholder repair (measured 2026-12-02, PowerPoint for Mac
+  16.115):** both Task 3 fixtures (`minimal.pptx` and `design-only.pptx`)
+  trigger the repair dialog when the notes master contains a
+  `<p:ph type="title">` placeholder. Removing only that shape makes both
+  files open cleanly. Removing `presProps`/`viewProps`/`tableStyles`,
+  `defaultTextStyle`, layout shapes, or layout backgrounds does not help.
+  Notes masters may contain only `hdr`, `dt`, `sldImg`, `body`, `ftr`, and
+  `sldNum` placeholders; this design emits body/sldImg/sldNum only.
 - songmu/slidown's repair fixes (CHANGELOG, `pptx/template.go`,
   `pptx/merge.go`, `pptx/template_write.go`) are all **package integrity**
   problems: a part without a `Default`/`Override` content type, orphan parts not
@@ -373,7 +381,7 @@ renderer reads `public_reveal`" sentence is updated in the same PR.
   media extension gets a `Default`, every XML part an `Override`;
 - relationship ids and slide ids are allocated by the package, never by
   callers; `sldIdLst` order is the insertion order;
-- the notes master (with title/body/sldImg/sldNum placeholders including the
+- the notes master (with body/sldImg/sldNum placeholders including the
   `type="body" idx="1"` notes slides reference), a handout-free minimal set,
   `presProps`, `viewProps`, and `tableStyles` are always emitted and wired;
 - part names use `ppt/...` canonical paths with a deterministic order, so the
@@ -414,6 +422,12 @@ master and rejects a theme part targeted by both a slide master and the notes
 master. The earlier suspects are kept as hygiene, not as #151 evidence: text
 styles carry real level properties because the layouts inherit from them, and
 typefaces are never empty because fonts are resolved.
+
+The notes-master title-placeholder measurement above is also pinned by the
+structural checker: every `p:ph` in a notes-master part must explicitly use
+one of `hdr`, `dt`, `sldImg`, `body`, `ftr`, or `sldNum`. An omitted type
+defaults to `obj` and is rejected. The emitted notes master contains exactly
+body/sldImg/sldNum, with the body at `idx="1"`.
 
 The independent structural checker also requires every slide/notes master
 part to be targeted by the presentation's matching relationship, and every

@@ -978,6 +978,7 @@ impl Registry {
         };
         let extra = match part.kind {
             ContentKind::Theme => " name=\"Peitho\"",
+            ContentKind::Layout => " type=\"cust\" preserve=\"1\"",
             ContentKind::TableStyles => " def=\"{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}\"",
             _ => "",
         };
