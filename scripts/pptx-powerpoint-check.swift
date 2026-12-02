@@ -8,7 +8,7 @@ import Foundation
 let bundleIdentifier = "com.microsoft.Powerpoint"
 
 enum FileState: String {
-    case opened, repair, timeout, unreadable
+    case opened, repair, timeout, unreadable, skipped
 }
 
 struct StableWindowState {
@@ -163,18 +163,20 @@ var succeeded = true
 var canLaunch = true
 for path in arguments {
     let file = URL(fileURLWithPath: path).standardizedFileURL
-    var state = FileState.timeout
+    var state = FileState.skipped
     if canLaunch && powerpointIsRunning() {
         diagnostic("PowerPoint started outside this check; refusing to touch that session.")
         canLaunch = false
     }
-    if !FileManager.default.isReadableFile(atPath: file.path) {
-        state = .unreadable
-        diagnostic("Cannot read \(path)")
-    } else if canLaunch {
-        let result = check(file, applicationURL: applicationURL, timeout: timeout)
-        state = result.0
-        canLaunch = result.1
+    if canLaunch {
+        if !FileManager.default.isReadableFile(atPath: file.path) {
+            state = .unreadable
+            diagnostic("Cannot read \(path)")
+        } else {
+            let result = check(file, applicationURL: applicationURL, timeout: timeout)
+            state = result.0
+            canLaunch = result.1
+        }
     }
     print("\(path): \(state.rawValue)")
     if state != .opened || !canLaunch { succeeded = false }

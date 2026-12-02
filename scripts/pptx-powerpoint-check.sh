@@ -4,6 +4,7 @@
 # permission for the terminal app. Does not use Accessibility or AppleScript.
 # PPTX_POWERPOINT_TIMEOUT sets seconds per file. Any state other than opened
 # fails; repair versus timeout is best-effort labelling of the observed windows.
+# Remaining files report skipped once further launches are refused.
 set -eu
 
 if [ "$#" -eq 0 ]; then

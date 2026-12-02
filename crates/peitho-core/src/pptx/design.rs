@@ -10,6 +10,8 @@ use super::package::{DesignBodies, DesignXml, LayoutHandle, Package};
 use super::{layout, master};
 use crate::Result;
 
+pub(super) const SLIDE_NUMBER_NAME: &str = "Slide number";
+
 /// A rejected value at the boundary into the typed design model.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InvalidDesignValue(&'static str);
@@ -136,10 +138,17 @@ bounded_value!(
     "font size must be 100..=400000 hundredths of a point"
 );
 bounded_value!(
+    LineSpacing,
+    u32,
+    100..=158400,
+    "Exact line spacing in hundredths of a point (at least 1 pt).",
+    "line spacing must be 100..=158400 hundredths of a point"
+);
+bounded_value!(
     TextSpacing,
     u32,
     0..=158400,
-    "Exact line or paragraph spacing in hundredths of a point.",
+    "Paragraph spacing in hundredths of a point; zero is allowed.",
     "text spacing must be 0..=158400 hundredths of a point"
 );
 bounded_value!(
@@ -236,14 +245,16 @@ impl ParagraphIndent {
     }
 }
 
-/// A single XML-safe bullet glyph.
+/// A single XML-safe bullet glyph without whitespace or control characters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BulletCharacter(char);
 
 impl BulletCharacter {
     pub fn new(character: char) -> std::result::Result<Self, InvalidDesignValue> {
-        if !is_xml_character(character) {
-            return Err(InvalidDesignValue("bullet character must be XML text"));
+        if !is_xml_character(character) || character.is_whitespace() || character.is_control() {
+            return Err(InvalidDesignValue(
+                "bullet character must be XML text without whitespace or controls",
+            ));
         }
         Ok(Self(character))
     }
@@ -295,7 +306,7 @@ pub struct TextStyle {
     pub italic: bool,
     pub fonts: FontPair,
     pub alignment: TextAlignment,
-    pub line_spacing: TextSpacing,
+    pub line_spacing: LineSpacing,
     pub space_before: TextSpacing,
     pub indent: ParagraphIndent,
     pub bullet: Bullet,
@@ -371,7 +382,7 @@ pub struct PageNumberInput {
     pub style: TextStyle,
 }
 
-/// Captured PNG bytes with a validated eight-byte signature.
+/// Signature-checked PNG bytes. Decodability is not guaranteed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PngBytes(Vec<u8>);
 
@@ -421,6 +432,9 @@ impl LayoutInput {
         page_number: Option<PageNumberInput>,
     ) -> std::result::Result<Self, InvalidDesignValue> {
         let mut names = BTreeSet::new();
+        if page_number.is_some() {
+            names.insert(SLIDE_NUMBER_NAME);
+        }
         let mut has_title = false;
         for placeholder in &placeholders {
             if !names.insert(placeholder.name.as_str()) {
@@ -480,23 +494,56 @@ pub struct ThemeInput {
     pub colors: ThemeColors,
 }
 
-/// The complete design. At least one layout is required by its shape:
+/// The complete design, requiring a first layout and unique layout names.
 ///
 /// ```compile_fail
 /// use peitho_core::pptx::design::{DesignInput, SlideSize, ThemeInput};
 /// fn missing_first_layout(slide_size: SlideSize, theme: ThemeInput) {
-///     let _ = DesignInput { slide_size, theme, remaining_layouts: vec![] };
+///     let _ = DesignInput::new(slide_size, theme, vec![]);
 /// }
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DesignInput {
-    pub slide_size: SlideSize,
-    pub theme: ThemeInput,
-    pub first_layout: LayoutInput,
-    pub remaining_layouts: Vec<LayoutInput>,
+    slide_size: SlideSize,
+    theme: ThemeInput,
+    first_layout: LayoutInput,
+    remaining_layouts: Vec<LayoutInput>,
 }
 
 impl DesignInput {
+    pub fn new(
+        slide_size: SlideSize,
+        theme: ThemeInput,
+        first_layout: LayoutInput,
+        remaining_layouts: Vec<LayoutInput>,
+    ) -> std::result::Result<Self, InvalidDesignValue> {
+        let mut names = BTreeSet::from([first_layout.name().as_str()]);
+        for layout in &remaining_layouts {
+            if !names.insert(layout.name().as_str()) {
+                return Err(InvalidDesignValue("design has duplicate layout names"));
+            }
+        }
+        Ok(Self {
+            slide_size,
+            theme,
+            first_layout,
+            remaining_layouts,
+        })
+    }
+
+    pub fn slide_size(&self) -> SlideSize {
+        self.slide_size
+    }
+    pub fn theme(&self) -> &ThemeInput {
+        &self.theme
+    }
+    pub fn first_layout(&self) -> &LayoutInput {
+        &self.first_layout
+    }
+    pub fn remaining_layouts(&self) -> &[LayoutInput] {
+        &self.remaining_layouts
+    }
+
     pub fn layouts(&self) -> impl Iterator<Item = &LayoutInput> {
         std::iter::once(&self.first_layout).chain(&self.remaining_layouts)
     }

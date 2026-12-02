@@ -188,13 +188,21 @@ step.
 |---|---|
 | canvas `aspect_ratio` px | `sldSz` = px × 9525 EMU (16:9 → 12192000×6858000) |
 | layout used by the deck | one `slideLayout` under one `slideMaster` |
-| slot `title` | `ph type="title"` |
-| any other text-bearing slot (`inline`/`blocks`/`text`/`list`/`code`) | `ph type="body" idx=N` (N stable per layout, in slot declaration order) |
-| slot accepting `image` | `ph type="pic" idx=N` |
+| slot `title` | `ph type="title"` with implicit index 0 (omit `idx`) |
+| any other text-bearing slot (`inline`/`blocks`/`text`/`list`/`code`) | `ph type="body" idx=N` (N starts at 1 per layout, in slot declaration order, skipping the title) |
+| slot accepting `image` | `ph type="pic" idx=N`, sharing the non-title index sequence |
 | page number (`page_numbers`) | `ph type="sldNum"`: `<a:fld type="slidenum">` in `final` mode, literal text when the deck has step copies (see "Page numbers") |
 | non-text decoration | layout background image (`<p:bg><p:bgPr><a:blipFill>`) |
 | speaker notes | notes slide body placeholder (plaintext) |
 | link with an absolute URL | `a:hlinkClick` with an external relationship, plus the `hlinkClr` extension so the run keeps its measured color (see "Links") |
+
+The Title placeholder always has internal index zero and omits its XML
+`idx` attribute, using the schema default. All non-title placeholders share
+one sequence from 1 in HTML declaration order, skipping the title; the
+slide-number placeholder takes the next index. Shape order remains HTML
+declaration order, including when body appears before title. The minimal
+fixture has one slide per layout so both orders exercise placeholder
+inheritance through their type/index references.
 
 ### Placeholder content
 
@@ -273,7 +281,10 @@ editable.
   `TextStyles::new(first: TextStyle, deeper: Vec<TextStyle>)` requires level
   One and caps deeper styles at eight. Private fields and read-only accessors
   keep the levels contiguous. Master/default styles explicitly cover One
-  through the maximum used across all layouts.
+  through the maximum used across all layouts. `TextStyle.line_spacing`
+  uses `LineSpacing`, bounded to 100..=158400 hundredths of a point (at least
+  1 pt); paragraph `space_before` uses `TextSpacing` and permits zero.
+  `BulletCharacter` rejects whitespace and control characters.
 
 ### Background and decoration
 
@@ -410,7 +421,10 @@ renderer reads `public_reveal`" sentence is updated in the same PR.
   written through this API. `add_layout(master, …)` adds further layouts.
   The design half is therefore
   `pptx::design::build(&DesignInput, |package, parts: DesignParts<'p>| …)`:
-  `DesignInput` holds a required first layout and any remaining layouts.
+  `DesignInput::new(slide_size, theme, first_layout, remaining_layouts)`
+  requires a first layout and rejects duplicate layout names with
+  `InvalidDesignValue`. Private fields and read-only accessors preserve
+  these invariants.
   The design builder derives all bodies, including the first layout's writer,
   from that input, opens the package scope, adds the remaining layouts, and
   includes the supplied first layout handle in the branded `DesignParts`.
@@ -424,11 +438,20 @@ renderer reads `public_reveal`" sentence is updated in the same PR.
 Each `LayoutInput` is constructed through
 `LayoutInput::new(name, background_png: Option<PngBytes>, placeholders, page_number)`.
 The constructor rejects duplicate placeholder names and multiple Title
-placeholders with `InvalidDesignValue`; private fields and read-only
-accessors preserve those invariants. `PngBytes::new(bytes)` checks the full
-eight-byte PNG signature and exposes immutable bytes. Each `LayoutParts`
+placeholders with `InvalidDesignValue`. When a page number is present,
+its synthesized `Slide number` name participates in the same uniqueness
+check. Private fields and read-only accessors preserve those invariants.
+`PngBytes::new(bytes)` checks the full
+eight-byte PNG signature and exposes immutable bytes. The bytes are
+signature-checked; decodability is not guaranteed. Each `LayoutParts`
 keeps its branded handle and ordered placeholder definitions together;
 slide emission takes `&LayoutParts`.
+
+Layout and notes-master `sldNum` placeholders hold a real field:
+`<a:fld id="{7D01B867-1873-4EE1-85C6-786748B35920}" type="slidenum">`,
+inside `a:p`, with cached text `‹#›`. Its GUID is a fixed valid constant for
+deterministic output. Field children are emitted in schema order:
+`a:rPr` (resolved run defaults), `a:pPr`, then `a:t`.
 
 #151's measured cause is the regression test: the notes master owns its own
 theme part and the presentation relates to the slide master's theme — pinned
@@ -499,7 +522,9 @@ invalid relationship sources return errors, including `[Content_Types].xml`.
    missing permission exits 2 with guidance. Neither Accessibility nor
    AppleScript automation permission is needed. `opened` must remain stable
    for three seconds; `repair` needs one second. Unreadable files report
-   `unreadable`; every state other than `opened` fails. `repair` versus
+   `unreadable`. Once further launches are refused because an external
+   PowerPoint appeared or quitting failed, remaining files report `skipped`.
+   Every state other than `opened` fails. `repair` versus
    `timeout` is best-effort labelling, and a launch timeout warns that a
    PowerPoint instance may still be running. It is a required step of every task
    that adds XML vocabulary: Task 3 (minimal package and zero-slide design

@@ -2195,6 +2195,276 @@ fn pptx_package_checker_accepts_allowed_notes_master_placeholders() {
     }
 }
 
+#[test]
+fn pptx_slide_number_placeholders_contain_deterministic_fields() {
+    let bytes = fixtures::design_only_package();
+    assert_eq!(bytes, fixtures::design_only_package());
+    let parts = entries(&bytes);
+    for name in [
+        "ppt/slideLayouts/slideLayout1.xml",
+        "ppt/notesMasters/notesMaster1.xml",
+    ] {
+        let body = xml(&parts, name);
+        let document = Document::parse(&body).unwrap();
+        let shape = document
+            .descendants()
+            .find(|node| {
+                node.has_tag_name("sp")
+                    && node.descendants().any(|child| {
+                        child.has_tag_name("ph") && child.attribute("type") == Some("sldNum")
+                    })
+            })
+            .unwrap();
+        let paragraph = shape
+            .descendants()
+            .find(|node| node.has_tag_name("p"))
+            .unwrap();
+        let field = paragraph
+            .children()
+            .find(|node| node.has_tag_name("fld"))
+            .expect("slide number must contain a real field");
+        assert_eq!(field.attribute("type"), Some("slidenum"));
+        assert_eq!(
+            field.attribute("id"),
+            Some("{7D01B867-1873-4EE1-85C6-786748B35920}")
+        );
+        assert_eq!(
+            field
+                .children()
+                .filter(roxmltree::Node::is_element)
+                .map(|node| node.tag_name().name())
+                .collect::<Vec<_>>(),
+            ["rPr", "pPr", "t"]
+        );
+        let run = field
+            .children()
+            .find(|node| node.has_tag_name("rPr"))
+            .unwrap();
+        assert_eq!(
+            run.attribute("sz"),
+            Some(if name.contains("notesMasters") {
+                "1200"
+            } else {
+                "2400"
+            })
+        );
+        assert_eq!(
+            run.children()
+                .find(|node| node.has_tag_name("latin"))
+                .unwrap()
+                .attribute("typeface"),
+            Some("Arial")
+        );
+        assert_eq!(
+            field
+                .children()
+                .find(|node| node.has_tag_name("t"))
+                .unwrap()
+                .text(),
+            Some("‹#›")
+        );
+    }
+}
+
+#[test]
+fn pptx_layout_names_include_the_synthesized_slide_number() {
+    use peitho_core::pptx::design::{LayoutInput, Name};
+    let input = fixtures::design_input();
+    let mut placeholder = input.first_layout().placeholders()[1].clone();
+    placeholder.name = Name::new("Slide number").unwrap();
+    assert!(LayoutInput::new(
+        Name::new("collision").unwrap(),
+        None,
+        vec![placeholder.clone()],
+        input.first_layout().page_number().cloned()
+    )
+    .is_err());
+    assert!(LayoutInput::new(
+        Name::new("number disabled").unwrap(),
+        None,
+        vec![placeholder],
+        None
+    )
+    .is_ok());
+}
+
+#[test]
+fn pptx_bullet_characters_reject_whitespace_and_controls() {
+    use peitho_core::pptx::design::BulletCharacter;
+    for character in [
+        ' ', '\t', '\n', '\r', '\u{a0}', '\u{2003}', '\u{2028}', '\u{85}', '\u{7f}',
+    ] {
+        assert!(BulletCharacter::new(character).is_err(), "{character:?}");
+    }
+    assert_eq!(BulletCharacter::new('•').unwrap().get(), '•');
+}
+
+#[test]
+fn pptx_line_spacing_is_positive_and_paragraph_spacing_may_be_zero() {
+    use peitho_core::pptx::design::{LineSpacing, TextSpacing};
+    for value in [0, 1, 99, 158401] {
+        assert!(LineSpacing::new(value).is_err());
+    }
+    assert_eq!(LineSpacing::new(100).unwrap().get(), 100);
+    assert_eq!(LineSpacing::new(158400).unwrap().get(), 158400);
+    assert_eq!(TextSpacing::new(0).unwrap().get(), 0);
+}
+
+#[test]
+fn pptx_design_input_rejects_duplicate_layout_names() {
+    use peitho_core::pptx::design::DesignInput;
+    let input = fixtures::design_input();
+    assert!(DesignInput::new(
+        input.slide_size(),
+        input.theme().clone(),
+        input.first_layout().clone(),
+        vec![input.first_layout().clone()]
+    )
+    .is_err());
+    assert!(DesignInput::new(
+        input.slide_size(),
+        input.theme().clone(),
+        input.first_layout().clone(),
+        vec![
+            input.remaining_layouts()[0].clone(),
+            input.remaining_layouts()[0].clone()
+        ]
+    )
+    .is_err());
+    let valid = DesignInput::new(
+        input.slide_size(),
+        input.theme().clone(),
+        input.first_layout().clone(),
+        input.remaining_layouts().to_vec(),
+    )
+    .unwrap();
+    assert_eq!(valid.slide_size(), input.slide_size());
+    assert_eq!(valid.theme(), input.theme());
+    assert_eq!(valid.first_layout(), input.first_layout());
+    assert_eq!(valid.remaining_layouts(), input.remaining_layouts());
+}
+
+#[test]
+fn pptx_indices_reserve_zero_for_title_and_number_other_slots_from_one() {
+    use peitho_core::pptx::design::{self, DesignInput, LayoutInput, Name, PlaceholderKind};
+    let input = fixtures::design_input();
+    let title = input.first_layout().placeholders()[0].clone();
+    let body = input.first_layout().placeholders()[1].clone();
+    let picture = input.first_layout().placeholders()[2].clone();
+    let cases = [
+        (
+            vec![title.clone(), body.clone(), picture.clone()],
+            vec![0, 1, 2],
+            3,
+        ),
+        (
+            vec![body.clone(), title.clone(), picture.clone()],
+            vec![1, 0, 2],
+            3,
+        ),
+        (vec![body.clone(), picture], vec![1, 2], 3),
+        (vec![title], vec![0], 1),
+        (vec![], vec![], 1),
+    ];
+    for (placeholders, indices, number_index) in cases {
+        let layout = LayoutInput::new(
+            Name::new("allocation").unwrap(),
+            None,
+            placeholders,
+            input.first_layout().page_number().cloned(),
+        )
+        .unwrap();
+        let design =
+            DesignInput::new(input.slide_size(), input.theme().clone(), layout, vec![]).unwrap();
+        let bytes = design::build(&design, |package, parts| {
+            let layout = parts.first_layout();
+            assert_eq!(
+                layout
+                    .placeholders()
+                    .iter()
+                    .map(|placeholder| placeholder.index())
+                    .collect::<Vec<_>>(),
+                indices
+            );
+            assert_eq!(layout.page_number().unwrap().index(), number_index);
+            for placeholder in layout.placeholders() {
+                assert_eq!(
+                    placeholder.index() == 0,
+                    placeholder.kind() == PlaceholderKind::Title
+                );
+            }
+            Ok(package.finish().unwrap())
+        })
+        .unwrap();
+        let parts = entries(&bytes);
+        let body = xml(&parts, "ppt/slideLayouts/slideLayout1.xml");
+        let layout = Document::parse(&body).unwrap();
+        for placeholder in layout.descendants().filter(|node| node.has_tag_name("ph")) {
+            if placeholder.attribute("type") == Some("title") {
+                assert!(
+                    placeholder.attribute("idx").is_none(),
+                    "title uses the schema's default index zero"
+                );
+            } else {
+                assert!(
+                    placeholder
+                        .attribute("idx")
+                        .unwrap()
+                        .parse::<u32>()
+                        .unwrap()
+                        >= 1
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn pptx_minimal_fixture_exercises_both_layouts() {
+    let bytes = fixtures::minimal_package(true);
+    assert_package_structure(&bytes).unwrap();
+    let parts = entries(&bytes);
+    assert_eq!(
+        parts
+            .iter()
+            .filter(|(name, _)| name.starts_with("ppt/slides/") && name.ends_with(".xml"))
+            .count(),
+        2
+    );
+    for number in [1, 2] {
+        let relationships = xml(&parts, &format!("ppt/slides/_rels/slide{number}.xml.rels"));
+        let relationships = Document::parse(&relationships).unwrap();
+        assert_eq!(
+            relationships
+                .descendants()
+                .find(|node| node.attribute("Type") == Some(&format!("{R}/slideLayout")))
+                .unwrap()
+                .attribute("Target"),
+            Some(format!("../slideLayouts/slideLayout{number}.xml").as_str())
+        );
+        let slide = xml(&parts, &format!("ppt/slides/slide{number}.xml"));
+        let slide = Document::parse(&slide).unwrap();
+        let identities: Vec<_> = slide
+            .descendants()
+            .filter(|node| node.has_tag_name("ph"))
+            .map(|node| {
+                (
+                    node.attribute("type").unwrap(),
+                    node.attribute("idx").unwrap_or("0"),
+                )
+            })
+            .collect();
+        assert_eq!(
+            identities,
+            if number == 1 {
+                vec![("title", "0"), ("body", "1")]
+            } else {
+                vec![("body", "1"), ("title", "0")]
+            }
+        );
+    }
+}
+
 fn assert_populated_style(document: &Document<'_>, tag: &str, level_count: u8) {
     let style = document
         .descendants()
@@ -2240,7 +2510,7 @@ fn assert_layout_design(parts: &[(String, Vec<u8>)]) {
             vec!["title", "zeta", "alpha", "Slide number"],
             vec!["0", "1", "2", "3"],
         ),
-        (2, vec!["zeta", "title"], vec!["0", "1"]),
+        (2, vec!["zeta", "title"], vec!["1", "0"]),
     ] {
         let layout = xml(parts, &format!("ppt/slideLayouts/slideLayout{number}.xml"));
         let layout = Document::parse(&layout).unwrap();
@@ -2269,7 +2539,7 @@ fn assert_layout_design(parts: &[(String, Vec<u8>)]) {
                     .find(|node| node.has_tag_name("ph"))
                     .unwrap()
                     .attribute("idx")
-                    .unwrap())
+                    .unwrap_or("0"))
                 .collect::<Vec<_>>(),
             indices
         );
@@ -2453,7 +2723,7 @@ fn pptx_design_only_package_is_valid() {
 
 #[test]
 fn pptx_design_parts_keep_layout_scoped_placeholder_identities() {
-    use peitho_core::pptx::design::{self, PlaceholderKind};
+    use peitho_core::pptx::design::{self, DesignInput, PlaceholderKind};
 
     let input = fixtures::design_input();
     let bytes = design::build(&input, |mut package, parts| {
@@ -2461,13 +2731,9 @@ fn pptx_design_parts_keep_layout_scoped_placeholder_identities() {
         assert_eq!(parts.remaining_layouts().len(), 1);
         for (layout, expected) in parts.layouts().zip(input.layouts()) {
             assert_eq!(layout.placeholders().len(), expected.placeholders().len());
-            for (index, (placeholder, definition)) in layout
-                .placeholders()
-                .iter()
-                .zip(expected.placeholders())
-                .enumerate()
+            for (placeholder, definition) in
+                layout.placeholders().iter().zip(expected.placeholders())
             {
-                assert_eq!(placeholder.index(), index as u32);
                 assert_eq!(placeholder.name(), &definition.name);
                 assert_eq!(placeholder.frame(), definition.frame);
                 assert_eq!(placeholder.text_styles(), definition.content.text_styles());
@@ -2475,7 +2741,15 @@ fn pptx_design_parts_keep_layout_scoped_placeholder_identities() {
             match (expected.page_number(), layout.page_number()) {
                 (Some(expected), Some(actual)) => {
                     assert_eq!(actual.kind(), PlaceholderKind::SlideNumber);
-                    assert_eq!(actual.index(), layout.placeholders().len() as u32);
+                    assert_eq!(
+                        actual.index(),
+                        layout
+                            .placeholders()
+                            .iter()
+                            .filter(|placeholder| placeholder.kind() != PlaceholderKind::Title)
+                            .count() as u32
+                            + 1
+                    );
                     assert_eq!(actual.frame(), expected.frame);
                     assert_eq!(*actual.text_styles().unwrap().first(), expected.style);
                 }
@@ -2503,8 +2777,13 @@ fn pptx_design_parts_keep_layout_scoped_placeholder_identities() {
     }
 
     // The first handle is supplied by Package, with no add_layout fallback.
-    let mut single = input;
-    single.remaining_layouts.clear();
+    let single = DesignInput::new(
+        input.slide_size(),
+        input.theme().clone(),
+        input.first_layout().clone(),
+        vec![],
+    )
+    .unwrap();
     design::build(&single, |package, parts| {
         assert_eq!(parts.layouts().count(), 1);
         assert!(parts.remaining_layouts().is_empty());
@@ -2572,7 +2851,7 @@ fn pptx_text_styles_require_first_and_contiguous_deeper_levels() {
 fn pptx_layout_input_rejects_duplicate_titles_and_names() {
     use peitho_core::pptx::design::{LayoutInput, Name, PlaceholderContent};
     let input = fixtures::design_input();
-    let title = input.first_layout.placeholders()[0].clone();
+    let title = input.first_layout().placeholders()[0].clone();
     let mut second_title = title.clone();
     second_title.name = Name::new("other title").unwrap();
     assert!(LayoutInput::new(
@@ -2619,9 +2898,9 @@ fn pptx_png_bytes_require_the_complete_signature() {
 
 #[test]
 fn pptx_master_styles_include_depth_from_remaining_layouts() {
-    use peitho_core::pptx::design::{self, LayoutInput, PlaceholderContent};
-    let mut input = fixtures::design_input();
-    let first = &input.first_layout;
+    use peitho_core::pptx::design::{self, DesignInput, LayoutInput, PlaceholderContent};
+    let input = fixtures::design_input();
+    let first = input.first_layout();
     let title = first
         .placeholders()
         .iter()
@@ -2629,11 +2908,18 @@ fn pptx_master_styles_include_depth_from_remaining_layouts() {
         .unwrap()
         .clone();
     assert!(title.content.text_styles().unwrap().deeper().is_empty());
-    input.first_layout = LayoutInput::new(
+    let first_layout = LayoutInput::new(
         first.name().clone(),
         first.background_png().cloned(),
         vec![title],
         None,
+    )
+    .unwrap();
+    let input = DesignInput::new(
+        input.slide_size(),
+        input.theme().clone(),
+        first_layout,
+        input.remaining_layouts().to_vec(),
     )
     .unwrap();
     let bytes = design::build(&input, |package, _| Ok(package.finish().unwrap())).unwrap();
@@ -2654,18 +2940,19 @@ fn pptx_master_styles_include_depth_from_remaining_layouts() {
 #[test]
 fn pptx_design_serializes_theme_fonts_colors_and_all_supplied_list_levels() {
     use peitho_core::pptx::design::{
-        self, Bullet, BulletCharacter, BulletStart, LayoutInput, Name, NumberingScheme,
-        PlaceholderContent, TextAlignment, TextStyles, Typeface,
+        self, Bullet, BulletCharacter, BulletStart, DesignInput, LayoutInput, Name,
+        NumberingScheme, PlaceholderContent, TextAlignment, TextStyles, Typeface,
     };
-    let mut input = fixtures::design_input();
-    input.theme.fonts.major.latin = Typeface::new("Title & \"Display\"").unwrap();
-    input.theme.fonts.major.east_asian = Typeface::new("East <Heading>").unwrap();
-    input.theme.fonts.minor.latin = Typeface::new("Body Serif").unwrap();
-    input.theme.fonts.minor.east_asian = Typeface::new("East Body").unwrap();
-    let mut placeholders = input.first_layout.placeholders().to_vec();
+    let input = fixtures::design_input();
+    let mut theme = input.theme().clone();
+    theme.fonts.major.latin = Typeface::new("Title & \"Display\"").unwrap();
+    theme.fonts.major.east_asian = Typeface::new("East <Heading>").unwrap();
+    theme.fonts.minor.latin = Typeface::new("Body Serif").unwrap();
+    theme.fonts.minor.east_asian = Typeface::new("East Body").unwrap();
+    let mut placeholders = input.first_layout().placeholders().to_vec();
     placeholders[0].name = Name::new("Title & \"name\"").unwrap();
     let mut style = fixtures::text_style();
-    style.fonts = input.theme.fonts.major.clone();
+    style.fonts = theme.fonts.major.clone();
     style.bullet = Bullet::AutoNumber {
         scheme: NumberingScheme::LowerRomanPeriod,
         start_at: BulletStart::new(7).unwrap(),
@@ -2678,11 +2965,18 @@ fn pptx_design_serializes_theme_fonts_colors_and_all_supplied_list_levels() {
     deeper.push(last);
     let styles = TextStyles::new(style, deeper).unwrap();
     placeholders[0].content = PlaceholderContent::Title(styles);
-    input.first_layout = LayoutInput::new(
+    let first_layout = LayoutInput::new(
         Name::new("Layout \"One\" & <Two>\t\r\n").unwrap(),
-        input.first_layout.background_png().cloned(),
+        input.first_layout().background_png().cloned(),
         placeholders,
-        input.first_layout.page_number().cloned(),
+        input.first_layout().page_number().cloned(),
+    )
+    .unwrap();
+    let input = DesignInput::new(
+        input.slide_size(),
+        theme,
+        first_layout,
+        input.remaining_layouts().to_vec(),
     )
     .unwrap();
     let bytes = design::build(&input, |package, _| Ok(package.finish().unwrap())).unwrap();
@@ -2769,7 +3063,7 @@ fn pptx_design_serializes_theme_fonts_colors_and_all_supplied_list_levels() {
             .find(|node| node.has_tag_name("cSld"))
             .unwrap()
             .attribute("name"),
-        Some(input.first_layout.name().as_str())
+        Some(input.first_layout().name().as_str())
     );
     let shape = layout
         .descendants()

@@ -1,10 +1,10 @@
 //! Shared design fixtures for package, schema, and visual checks.
 
 use peitho_core::pptx::design::{
-    self, Bullet, BulletCharacter, DesignInput, FontPair, FontSize, LayoutInput, Name,
-    PageNumberInput, ParagraphIndent, PlaceholderContent, PlaceholderInput, PngBytes, Rect,
-    RgbColor, SlideSize, TextAlignment, TextSpacing, TextStyle, TextStyles, ThemeColors,
-    ThemeFonts, ThemeInput, Typeface,
+    self, Bullet, BulletCharacter, DesignInput, FontPair, FontSize, LayoutInput, LineSpacing, Name,
+    PageNumberInput, ParagraphIndent, PlaceholderContent, PlaceholderInput, PlaceholderKind,
+    PngBytes, Rect, RgbColor, SlideSize, TextAlignment, TextSpacing, TextStyle, TextStyles,
+    ThemeColors, ThemeFonts, ThemeInput, Typeface,
 };
 
 // A real 1x1 RGB PNG, so the fixture can also be opened by desktop renderers.
@@ -30,7 +30,7 @@ pub fn text_style() -> TextStyle {
             east_asian: Typeface::new("Hiragino Sans").unwrap(),
         },
         alignment: TextAlignment::Left,
-        line_spacing: TextSpacing::new(3000).unwrap(),
+        line_spacing: LineSpacing::new(3000).unwrap(),
         space_before: TextSpacing::new(600).unwrap(),
         indent: ParagraphIndent::new(0, 0).unwrap(),
         bullet: Bullet::None,
@@ -45,7 +45,7 @@ pub fn design_input() -> DesignInput {
     nested.font_size = FontSize::new(2100).unwrap();
     nested.italic = true;
     nested.alignment = TextAlignment::Center;
-    nested.line_spacing = TextSpacing::new(2700).unwrap();
+    nested.line_spacing = LineSpacing::new(2700).unwrap();
     nested.space_before = TextSpacing::new(300).unwrap();
     nested.indent = ParagraphIndent::new(457200, -228600).unwrap();
     nested.bullet = Bullet::Character(BulletCharacter::new('•').unwrap());
@@ -82,9 +82,9 @@ pub fn design_input() -> DesignInput {
         },
         content: PlaceholderContent::Picture,
     };
-    DesignInput {
-        slide_size: SlideSize::new(12192000, 6858000).unwrap(),
-        theme: ThemeInput {
+    DesignInput::new(
+        SlideSize::new(12192000, 6858000).unwrap(),
+        ThemeInput {
             fonts: ThemeFonts {
                 major: title.content.text_styles().unwrap().first().fonts.clone(),
                 minor: text_style().fonts,
@@ -106,7 +106,7 @@ pub fn design_input() -> DesignInput {
                 followed_hyperlink: RgbColor::new(0x7c, 0x3a, 0xed),
             },
         },
-        first_layout: LayoutInput::new(
+        LayoutInput::new(
             Name::new("Title & Body").unwrap(),
             Some(PngBytes::new(BACKGROUND).unwrap()),
             vec![title.clone(), body.clone(), picture],
@@ -121,36 +121,45 @@ pub fn design_input() -> DesignInput {
             }),
         )
         .unwrap(),
-        remaining_layouts: vec![LayoutInput::new(
+        vec![LayoutInput::new(
             Name::new("Body before title").unwrap(),
             None,
             vec![body, title],
             None,
         )
         .unwrap()],
-    }
+    )
+    .unwrap()
 }
 
 pub fn design_only_package() -> Vec<u8> {
     design::build(&design_input(), |package, _| Ok(package.finish().unwrap())).unwrap()
 }
 
-/// All slide text inherits its position and styles from the first layout.
+/// One slide per layout; all text inherits geometry and styles from its layout.
 pub fn minimal_package(with_notes: bool) -> Vec<u8> {
     design::build(&design_input(), |mut package, parts| {
-        let layout = parts.first_layout();
+        for layout in parts.layouts() {
         let slide = package.add_slide(layout.handle(), |_| {
             let mut shapes = String::new();
-            for (placeholder, text) in layout.placeholders().iter().take(2).zip([
-                "Inherited title", "Editable body inheriting layout geometry and text styles.",
-            ]) {
+            for placeholder in layout.placeholders().iter().take(2) {
+                let text = match placeholder.kind() {
+                    PlaceholderKind::Title => "Inherited title",
+                    PlaceholderKind::Body => "Editable body inheriting layout geometry and text styles.",
+                    other => panic!("unexpected text fixture placeholder: {other:?}"),
+                };
+                let index_attribute = if placeholder.kind() == PlaceholderKind::Title {
+                    String::new()
+                } else {
+                    format!(" idx=\"{}\"", placeholder.index())
+                };
                 shapes.push_str(&format!(
                     "<p:sp><p:nvSpPr><p:cNvPr id=\"{}\" name=\"{}\"/><p:cNvSpPr/>",
                     placeholder.index() + 2, placeholder.name().as_str(),
                 ));
                 shapes.push_str(&format!(
-                    "<p:nvPr><p:ph type=\"{}\" idx=\"{}\"/></p:nvPr></p:nvSpPr><p:spPr/>",
-                    placeholder.kind().as_str(), placeholder.index(),
+                    "<p:nvPr><p:ph type=\"{}\"{index_attribute}/></p:nvPr></p:nvSpPr><p:spPr/>",
+                    placeholder.kind().as_str(),
                 ));
                 shapes.push_str(&format!(
                     "<p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>{text}</a:t></a:r></a:p></p:txBody></p:sp>"
@@ -162,6 +171,7 @@ pub fn minimal_package(with_notes: bool) -> Vec<u8> {
             package.add_notes(slide, |_| format!(
                 "<p:cSld><p:spTree>{GROUP}<p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"Notes\"/><p:cNvSpPr/><p:nvPr><p:ph type=\"body\" idx=\"1\"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Speaker notes</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>"
             )).unwrap();
+        }
         }
         Ok(package.finish().unwrap())
     }).unwrap()

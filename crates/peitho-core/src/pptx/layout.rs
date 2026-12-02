@@ -1,7 +1,8 @@
 //! Layout XML prepared from design inputs, before entering the package scope.
 
 use super::design::{
-    LayoutInput, Name, Placeholder, PlaceholderContent, PlaceholderKind, PngBytes, Rect, TextStyles,
+    LayoutInput, Name, Placeholder, PlaceholderContent, PlaceholderKind, PngBytes, Rect,
+    TextStyles, SLIDE_NUMBER_NAME,
 };
 use super::master;
 use super::package::{MediaKind, PartWriter};
@@ -11,6 +12,8 @@ pub(super) const GROUP: &str = concat!(
     "<p:grpSpPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/>",
     "<a:chOff x=\"0\" y=\"0\"/><a:chExt cx=\"0\" cy=\"0\"/></a:xfrm></p:grpSpPr>"
 );
+
+const SLIDE_NUMBER_FIELD_ID: &str = "{7D01B867-1873-4EE1-85C6-786748B35920}";
 
 pub(super) struct PreparedLayout<'input> {
     pub body: LayoutBody<'input>,
@@ -38,19 +41,28 @@ impl LayoutBody<'_> {
 }
 
 pub(super) fn prepare(input: &LayoutInput) -> PreparedLayout<'_> {
+    let mut next_index = 1_u32;
     let placeholders: Vec<_> = input
         .placeholders()
         .iter()
-        .enumerate()
-        .map(|(index, input)| {
+        .map(|input| {
             let kind = match input.content {
                 PlaceholderContent::Title(_) => PlaceholderKind::Title,
                 PlaceholderContent::Body(_) => PlaceholderKind::Body,
                 PlaceholderContent::Picture => PlaceholderKind::Picture,
             };
+            let index = if kind == PlaceholderKind::Title {
+                0
+            } else {
+                let index = next_index;
+                next_index = next_index
+                    .checked_add(1)
+                    .expect("OOXML placeholder index range exhausted");
+                index
+            };
             Placeholder {
                 name: input.name.clone(),
-                index: u32::try_from(index).expect("OOXML placeholder index range exhausted"),
+                index,
                 kind,
                 frame: input.frame,
                 text_styles: input.content.text_styles().cloned(),
@@ -58,8 +70,8 @@ pub(super) fn prepare(input: &LayoutInput) -> PreparedLayout<'_> {
         })
         .collect();
     let page_number = input.page_number().map(|number| Placeholder {
-        name: Name::new("Slide number").expect("constant is non-empty XML text"),
-        index: u32::try_from(placeholders.len()).expect("OOXML placeholder index range exhausted"),
+        name: Name::new(SLIDE_NUMBER_NAME).expect("constant is non-empty XML text"),
+        index: next_index,
         kind: PlaceholderKind::SlideNumber,
         frame: number.frame,
         text_styles: Some(
@@ -97,14 +109,25 @@ pub(super) fn placeholder_shape(
     let shape_id = index
         .checked_add(2)
         .expect("OOXML shape ID range exhausted");
+    let index_attribute = if kind == "title" {
+        String::new()
+    } else {
+        format!(" idx=\"{index}\"")
+    };
     let mut xml = format!(
-        "<p:sp><p:nvSpPr><p:cNvPr id=\"{shape_id}\" name=\"{}\"/><p:cNvSpPr><a:spLocks noGrp=\"1\"/></p:cNvSpPr><p:nvPr><p:ph type=\"{}\" idx=\"{}\"/></p:nvPr></p:nvSpPr><p:spPr>{}<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom><a:noFill/><a:ln><a:noFill/></a:ln></p:spPr>",
-        xml_attribute(name), kind, index, transform(frame),
+        "<p:sp><p:nvSpPr><p:cNvPr id=\"{shape_id}\" name=\"{}\"/><p:cNvSpPr><a:spLocks noGrp=\"1\"/></p:cNvSpPr><p:nvPr><p:ph type=\"{kind}\"{index_attribute}/></p:nvPr></p:nvSpPr><p:spPr>{}<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom><a:noFill/><a:ln><a:noFill/></a:ln></p:spPr>",
+        xml_attribute(name), transform(frame),
     );
     if let Some(styles) = styles {
         xml.push_str("<p:txBody><a:bodyPr wrap=\"square\" anchor=\"t\" lIns=\"0\" tIns=\"0\" rIns=\"0\" bIns=\"0\"><a:noAutofit/></a:bodyPr><a:lstStyle>");
         xml.push_str(&master::text_styles(styles));
-        xml.push_str("</a:lstStyle><a:p/></p:txBody>");
+        xml.push_str("</a:lstStyle>");
+        if kind == "sldNum" {
+            xml.push_str(&format!("<a:p><a:fld id=\"{SLIDE_NUMBER_FIELD_ID}\" type=\"slidenum\">{}<a:pPr/><a:t>‹#›</a:t></a:fld></a:p>", master::run_properties(styles.first(), "rPr")));
+        } else {
+            xml.push_str("<a:p/>");
+        }
+        xml.push_str("</p:txBody>");
     }
     xml.push_str("</p:sp>");
     xml
