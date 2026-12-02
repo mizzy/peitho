@@ -39,7 +39,7 @@ Drift commands compare regenerated files against the intended committed version.
 
 **Goal:** Make Rust capable of enumerating the exact source fragments and placeholder order after rendering.
 
-**Files:** `crates/peitho-core/src/domain.rs`, `crates/peitho-core/src/layout.rs`, `crates/peitho-core/src/phase.rs`, `crates/peitho-core/src/render.rs`, `crates/peitho-core/src/notes.rs`, `crates/peitho-core/src/check.rs`, `crates/peitho-core/src/mapping.rs`, `crates/peitho-core/src/plain.rs`.
+**Files:** `crates/peitho-core/src/domain.rs`, `crates/peitho-core/src/layout.rs`, `crates/peitho-core/src/phase.rs`, `crates/peitho-core/src/render.rs`, `crates/peitho-core/src/notes.rs`, `crates/peitho-core/src/check.rs`, `crates/peitho-core/src/mapping.rs`, `crates/peitho-core/src/plain.rs` (plus test-only edits in `code_images.rs` and `include.rs`).
 
 **Test:** `pptx_rendered_ir_preserves_slots_and_declaration_order` builds a layout declaring `title`, `zeta`, `alpha`, and verifies preserved contracts, resolved fragments, reveal metadata, page-number attributes, and notes. Sketch: `assert_eq!(slot_names(slide.layout().slots().keys()), ["title", "zeta", "alpha"]); assert_eq!(slide.slots().get(&zeta).unwrap().fragments().len(), 2);`. Existing example HTML hashes must remain unchanged.
 
