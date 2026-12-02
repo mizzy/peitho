@@ -61,17 +61,17 @@ Drift commands compare regenerated files against the intended committed version.
 
 **Verification:** `cargo test -p peitho-core --test pptx_package`; `cargo test -p peitho-core --doc`.
 
-### 3. Emit complete presentation, master, theme, and notes-master parts
+### 3. Build the standalone presentation design half
 
 **Dependencies:** 2.
 
-**Goal:** Establish a valid minimal package and pin every suspected #151 cause with an explicit assertion.
+**Goal:** Establish a slide-independent design API and pin every suspected #151 cause with an explicit assertion.
 
-**Files:** `crates/peitho-core/src/pptx/package.rs`, `crates/peitho-core/src/pptx/master.rs`, `crates/peitho-core/src/pptx/mod.rs`, `crates/peitho-core/tests/pptx_package.rs`, `crates/peitho-core/tests/support/pptx_package.rs`.
+**Files:** `crates/peitho-core/src/pptx/design.rs`, `crates/peitho-core/src/pptx/package.rs`, `crates/peitho-core/src/pptx/master.rs`, `crates/peitho-core/src/pptx/layout.rs`, `crates/peitho-core/src/pptx/mod.rs`, `crates/peitho-core/tests/pptx_package.rs`, `crates/peitho-core/tests/support/pptx_package.rs`.
 
-**Test:** `pptx_master_parts_prevent_151_regressions` examines a minimal slide package with and without notes. Sketch: `assert_xpath(master, "p:cSld/p:bg"); assert_xpath(master, "p:txStyles/p:titleStyle/a:lvl1pPr"); assert_notes_body_matches_master(1);`. Also assert populated `bodyStyle`, `otherStyle`, presentation `defaultTextStyle`, no empty `typeface`, and 16:9 size `12192000 × 6858000` EMU.
+**Test:** `pptx_master_parts_prevent_151_regressions` extends `DesignParts` from hand-built `DesignInput` into a minimal slide package with and without notes. Sketch: `assert_xpath(master, "p:cSld/p:bg"); assert_xpath(master, "p:txStyles/p:titleStyle/a:lvl1pPr"); assert_notes_body_matches_master(1);`. Also assert populated `bodyStyle`, `otherStyle`, presentation `defaultTextStyle`, no empty `typeface`, and 16:9 size `12192000 × 6858000` EMU.
 
-**Implementation:** Emit one slide master, derived theme fonts/colors, presentation size, notes size, notes master, `presProps`, `viewProps`, and `tableStyles`; wire every part through the package. Populate real text-style levels and schema-required theme format lists; use non-empty Latin, East Asian, and complex-script families from measured fonts or a documented fallback. Always include master background and notes-master title/body/sldImg/sldNum placeholders, with body `idx="1"`. Emit no handout master. Add these semantic checks to the structural checker because XSDs alone do not establish the repair-dialog contract. Use a small placeholder-inheritance fixture for early LibreOffice inspection.
+**Implementation:** Implement `pptx::design::build_design(&DesignInput) -> Result<DesignParts>`. `DesignInput` contains only slide size, theme fonts/colors, used-layout geometry/background PNGs and ordered placeholder definitions, and page-number placeholder enablement; no `RenderedSlide`, slide-level IR, or per-slide measurements. Register presentation size, theme, one slide master, notes master, used layouts with placeholders/background media, notes size, `presProps`, `viewProps`, and `tableStyles` into the typed `Package`, with zero slides or notes slides. Return `DesignParts` owning that package, `LayoutHandle`s, layout-scoped `PlaceholderHandle`s carrying type/idx, and the notes-master handle. Allocate placeholder indices in HTML declaration order; derive master/layout relationships and layout ID lists through `Package`. Populate real text-style levels and schema-required theme format lists; use non-empty Latin, East Asian, and complex-script families from input theme fonts or a documented fallback. Always include master background and notes-master title/body/sldImg/sldNum placeholders, with body `idx="1"`. Emit no handout master. Add these semantic checks to the structural checker because XSDs alone do not establish the repair-dialog contract. Use a small placeholder-inheritance fixture for early LibreOffice inspection.
 
 **Verification:** `cargo test -p peitho-core --test pptx_package pptx_master_parts_prevent_151_regressions -- --exact`.
 
@@ -191,15 +191,17 @@ Drift commands compare regenerated files against the intended committed version.
 
 **Dependencies:** 3, 4, 5, 11.
 
-**Goal:** Build actual slide layouts from Chrome measurements with deterministic inheritance and overrides.
+**Goal:** Derive layout-only `DesignInput` and separate per-page overrides from Chrome measurements.
 
-**Files:** `crates/peitho-core/src/pptx/layout.rs`, `crates/peitho-core/src/pptx/master.rs`, `crates/peitho-core/src/pptx/mod.rs`, `crates/peitho-core/tests/pptx_package.rs`.
+**Files:** `crates/peitho-core/src/pptx/layout.rs`, `crates/peitho-core/src/pptx/design.rs`, `crates/peitho-core/src/pptx/mod.rs`, `crates/peitho-core/tests/pptx_package.rs`, `crates/peitho-core/tests/pptx_xsd.rs`.
 
 **Test:** `pptx_layout_modes_inherit_and_override_deterministically` supplies three pages sharing a layout, one keyed rect/background variation, a tied mode, and an unused layout; validate its package with XSDs. Sketch: `assert_eq!(layout.body_rect(), common_rect); assert!(common_page.slot_override("body").is_none()); assert!(keyed_page.slot_override("body").is_some()); assert!(!package.has_layout("unused"));`.
 
-**Implementation:** Group pages by retained layout identity. Canonicalize px rectangles at the EMU boundary (`px × 9525`); select the mode per slot with first deck-page occurrence breaking ties. Allocate stable placeholder indices in HTML declaration order: title, body, picture, and enabled slide number. Select each layout's background by exact PNG-byte hash frequency with the same tie rule. Attach one background to the layout and return typed per-page geometry/background overrides only for differences. Produce one master and only used layouts, with master/layout relationships and layout ID lists derived from the package. Shape emission later keeps placeholder references when applying those overrides.
+Add `pptx_design_only_package_is_valid`: hand-build `DesignInput` with layout geometry, title/body/picture/number placeholders, background PNGs, theme fonts/colors, and slide size, without a deck or per-slide measurements. Call `pptx::design::build_design` and serialize its package without slide emission. Sketch: `let design = pptx::design::build_design(&input).unwrap(); let bytes = design.package.serialize().unwrap(); assert_eq!(slide_count(&bytes), 0); assert_eq!(notes_slide_count(&bytes), 0); assert_package_structure(&bytes).unwrap(); validate_all_xml(&bytes).unwrap();`. Assert the design layouts, placeholders, backgrounds, theme, and masters are present.
 
-**Verification:** `cargo test -p peitho-core pptx_layout_modes_inherit_and_override_deterministically`.
+**Implementation:** Group pages by retained layout identity. Canonicalize px rectangles at the EMU boundary (`px × 9525`); select modes for slots and enabled page-number geometry with first deck-page occurrence breaking ties. Select each layout's background by exact PNG-byte hash frequency with the same tie rule. Keep only used layouts and preserve HTML slot declaration order in `DesignInput`, alongside slide size, derived theme fonts/colors, and page-number placeholder enablement. Return typed per-page geometry/background overrides only for differences, separately from `DesignInput`. Derivation emits no package parts; `pptx::design::build_design` alone registers masters/layouts/backgrounds and returns `DesignParts`. Slide emission consumes its handles and applies the per-page overrides.
+
+**Verification:** `cargo test -p peitho-core pptx_layout_modes_inherit_and_override_deterministically`; `cargo test -p peitho-core --test pptx_xsd pptx_design_only_package_is_valid -- --exact`.
 
 ### 13. Emit editable placeholder text and measured text styles
 
@@ -211,7 +213,7 @@ Drift commands compare regenerated files against the intended committed version.
 
 **Test:** `pptx_placeholder_text_preserves_runs_and_inheritance` checks title/body placeholders, code colors, code titles, list starts/continuations, blockquotes, and footnotes. Sketch: `assert_xpath(slide, "p:cSld/p:spTree/p:sp/p:nvSpPr/p:nvPr/p:ph[@type='body']"); assert!(!matching_placeholder_has_xfrm(slide)); assert_run_size(slide, 32.0 * 75.0);`. Validate the generated package against XSDs.
 
-**Implementation:** Write ordered `a:p`/`a:r` content with measured alignment, list level/marker/continuation, paragraph gaps, line heights, counted `a:br`, bold/italic/underline/strike, alpha/color, and non-empty Latin/East Asian font names. Use explicit `a:noAutofit`, measured insets, and preserved whitespace; never `a:normAutofit`. Emit a placeholder reference on each text-bearing slot, omit `a:xfrm` for matching geometry, and override it for keyed/content-sized differences. Transfer native code-box decoration to shape properties; leave baked decoration in its background.
+**Implementation:** Add slides using `LayoutHandle`s and `PlaceholderHandle`s from `DesignParts`, leaving its design parts unchanged. Write ordered `a:p`/`a:r` content with measured alignment, list level/marker/continuation, paragraph gaps, line heights, counted `a:br`, bold/italic/underline/strike, alpha/color, and non-empty Latin/East Asian font names. Use explicit `a:noAutofit`, measured insets, and preserved whitespace; never `a:normAutofit`. Emit a placeholder reference on each text-bearing slot, omit `a:xfrm` for matching geometry, and override it for keyed/content-sized differences. Transfer native code-box decoration to shape properties; leave baked decoration in its background.
 
 **Verification:** `cargo test -p peitho-core pptx_placeholder_text_preserves_runs_and_inheritance`; `cargo test -p peitho-core --test pptx_xsd`.
 
@@ -225,7 +227,7 @@ Drift commands compare regenerated files against the intended committed version.
 
 **Test:** `pptx_mixed_slot_keeps_every_group_and_editable_table` builds text → table → text → raster → text. Sketch: `assert_eq!(shape_kinds(slide), ["placeholder", "table", "textbox", "picture", "textbox"]); assert_table_cell_text(slide, 0, 0, "A");`. Assert every rect and source-fragment accounting entry, plus schema validity.
 
-**Implementation:** Partition each validated mixed slot into contiguous text groups, tables, and raster fragments (`Math`, `EmbedCard`, `GenericEmbedCard`). Keep the first text group in its slot placeholder with a group-rect transform; later groups become ordinary text boxes. Emit tables as `p:graphicFrame` containing `a:graphic/a:graphicData/a:tbl` with measured widths/heights, editable cell runs, solid fills/borders. Emit rasters as `p:pic` with package-owned media relationships and measured transforms. Markdown images reach PPTX only through `image` slots as `ph type="pic"` picture placeholders, retaining their index and IR alt text; inherit matching geometry and override transforms only when it differs. Resolve picture sources only through resolved build assets; unknown sources fail. Preserve every existing slot contract for every output. No surplus fragment is merged into a last placeholder and no unknown variant is skipped.
+**Implementation:** Partition each validated mixed slot into contiguous text groups, tables, and raster fragments (`Math`, `EmbedCard`, `GenericEmbedCard`). Keep the first text group in its slot placeholder using the `PlaceholderHandle` from `DesignParts`, with a group-rect transform; later groups become ordinary text boxes. Emit tables as `p:graphicFrame` containing `a:graphic/a:graphicData/a:tbl` with measured widths/heights, editable cell runs, solid fills/borders. Emit rasters as `p:pic` with package-owned media relationships and measured transforms. Markdown images reach PPTX only through `image` slots as `ph type="pic"` picture placeholders, using their `PlaceholderHandle` from `DesignParts` and IR alt text; inherit matching geometry and override transforms only when it differs. Add only slide shapes/media, reusing existing layout and placeholder handles. Resolve picture sources only through resolved build assets; unknown sources fail. Preserve every existing slot contract for every output. No surplus fragment is merged into a last placeholder and no unknown variant is skipped.
 
 **Verification:** `cargo test -p peitho-core pptx_mixed_slot_keeps_every_group_and_editable_table`; `cargo test -p peitho-core --test pptx_xsd`.
 
@@ -235,11 +237,11 @@ Drift commands compare regenerated files against the intended committed version.
 
 **Goal:** Preserve navigation, logical page numbering, and editable hand-off notes.
 
-**Files:** `crates/peitho-core/src/pptx/slide.rs`, `crates/peitho-core/src/pptx/package.rs`, `crates/peitho-core/src/pptx/master.rs`, `crates/peitho-core/tests/pptx_xsd.rs`.
+**Files:** `crates/peitho-core/src/pptx/slide.rs`, `crates/peitho-core/src/pptx/package.rs`, `crates/peitho-core/tests/pptx_xsd.rs`.
 
 **Test:** `pptx_links_numbers_and_notes_are_wired` checks external hyperlink targets, hidden page numbers, current/total text, and notes on reveal copies. Sketch: `assert_external_hlink(slide, "https://example.com/"); assert_xpath(slide, "//a:fld[@type='slidenum']"); assert_eq!(notes_text(step_copy), original_note);`.
 
-**Implementation:** Emit `a:hlinkClick` with package-allocated external relationships, including links in table cells. Measure generated page-number pseudo-content and create the layout/slide `sldNum` placeholder with a deterministic field ID, logical cached number, and literal total suffix when configured. Preserve the original logical number and total across step copies; test LibreOffice's treatment explicitly in visual tests. Emit plaintext notes with escaped text and blank paragraphs, body `idx="1"` matching the notes master, and relationships to both slide and notes master. Notes master remains present when notes slides are absent. Notes never enter the measurement HTML, PDF, or distribution.
+**Implementation:** Emit `a:hlinkClick` with package-allocated external relationships, including links in table cells. Use measured page-number pseudo-content and the `sldNum` `PlaceholderHandle` already supplied by `DesignParts` to emit the slide field with a deterministic field ID, logical cached number, and literal total suffix when configured. Preserve the original logical number and total across step copies; test LibreOffice's treatment explicitly in visual tests. Emit plaintext notes with escaped text and blank paragraphs, body `idx="1"` matching the notes master, and relationships to both slide and the notes-master handle from `DesignParts`. Add only slide content, notes slides, and their media; layout placeholders and the notes master were registered by `pptx::design::build_design`, including when notes slides are absent. Notes never enter the measurement HTML, PDF, or distribution.
 
 **Verification:** `cargo test -p peitho-core pptx_links_numbers_and_notes_are_wired`; `cargo test -p peitho-core --test pptx_xsd`.
 
@@ -247,13 +249,13 @@ Drift commands compare regenerated files against the intended committed version.
 
 **Dependencies:** 4, 5, 11, 12, 14, 15.
 
-**Goal:** Make the complete Rust IR walk the only production route to PPTX bytes.
+**Goal:** Compose the standalone design half with a total Rust IR walk to PPTX bytes.
 
 **Files:** `crates/peitho-core/src/pptx/mod.rs`, `crates/peitho-core/src/pptx/measure.rs`, `crates/peitho-core/tests/pptx_package.rs`, `crates/peitho-core/tests/pptx_xsd.rs`.
 
 **Test:** `pptx_build_is_total_and_repeatable` builds a mixed two-layout deck twice, then removes a measurement and a raster capture independently. Sketch: `assert_eq!(build(&deck, &m, &images).unwrap(), build(&deck, &m, &images).unwrap()); assert!(build(&deck, &missing_code, &images).is_err()); assert!(build(&deck, &m, &missing_raster).is_err());`.
 
-**Implementation:** Implement `pptx::build(&Deck<Rendered>, &PptxMeasurement, images) -> Result<Vec<u8>>`: validate page/fragment coverage and capture keys, derive layouts, emit parts by walking IR slots/fragments, then serialize only through `Package`. Require every expected fragment to be consumed exactly once by the shape plan, including fragments coalesced into one text placeholder; reject unused measurements/captures and missing media. Keep image loading/capture in the CLI and package generation pure. Run structural and XSD checks over the resulting rich package in tests.
+**Implementation:** Implement `pptx::build(&Deck<Rendered>, &PptxMeasurement, images) -> Result<Vec<u8>>`: validate page/fragment coverage and capture keys, derive `DesignInput` and separate per-page overrides, then call `pptx::design::build_design(&input)` once. Pass its `DesignParts` and the overrides to slide emission, walking IR slots/fragments to add only slides, notes slides, and their media through the returned layout/placeholder/notes-master handles; serialize the same `Package`. Require every expected fragment to be consumed exactly once by the shape plan, including fragments coalesced into one text placeholder; reject unused measurements/captures and missing media. Keep image loading/capture in the CLI and package generation pure. Run structural and XSD checks over the resulting rich package in tests.
 
 **Verification:** `cargo test -p peitho-core pptx_build_is_total_and_repeatable`; `cargo test -p peitho-core --test pptx_package --test pptx_xsd`.
 
@@ -329,6 +331,7 @@ Drift commands compare regenerated files against the intended committed version.
 
 ## Risks and measurements to confirm early
 
+- Deliberately stop at the design seam; `.potx` writing/CLI/content-type switching, CSS-variable → theme-slot mapping, levels 1–9 derivation, and empty-layout measurement remain [future work](../specs/2026-12-02-editable-pptx-export-design.md#future-extension-theme-export-potx).
 - Use the Task 3 inheritance fixture before building rich slides: verify LibreOffice honors text/picture placeholder geometry and background inheritance, then check PowerPoint “Reset slide,” especially intentional transform overrides.
 - Probe annotation boundaries for joined Markdown lists, multiple inline fragments, and partially revealed footnotes without changing Chrome geometry.
 - Measure native-table and text spacing, code emphasis backgrounds, pseudo-element page numbers/list markers, opacity, font fallback classification, and complex decoration isolation. Confirm `sldNum` fields preserve logical numbers across reveal copies in both applications.
