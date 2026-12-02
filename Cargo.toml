@@ -35,7 +35,8 @@ tempfile = "3"
 terminal_size = "0.4"
 textwrap = { version = "0.16", default-features = false, features = ["unicode-width"] }
 tiny_http = "0.12.0"
-ts-rs = { version = "12.0.1", default-features = true }
+# Silence warnings for serde attributes ts-rs does not model: deny_unknown_fields, deserialize_with.
+ts-rs = { version = "12.0.1", default-features = true, features = ["no-serde-warnings"] }
 tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
 url = "2.5.8"
 walkdir = "2"
