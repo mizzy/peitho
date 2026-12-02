@@ -199,7 +199,8 @@ fn pptx_xsd_passes_nonet_and_displaces_the_inherited_catalog() {
             &PathBuf::from(root),
         )
         .unwrap_err();
-        assert!(error.contains("Attempt to load network entity"), "{error}");
+        // Refusal wording varies across libxml2 versions, so assert only the
+        // version-independent "Skipping the import" diagnostic.
         assert!(error.contains("Skipping the import"), "{error}");
         return;
     }
