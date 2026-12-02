@@ -18,23 +18,18 @@ pub fn check_deck(deck: Deck<Mapped>) -> Result<Deck<Checked>> {
         let slide_key = slide.key.as_str().to_owned();
         check_slide(&slide).map_err(|err| err.with_slide(slide_number, Some(&slide_key)))?;
         let mut mapped_slots = slide.slots;
-        let checked_slots = slide
-            .layout
-            .slots()
-            .iter()
-            .map(|(slot, contract)| {
-                let (checked_contract, fragments) = mapped_slots
-                    .remove(slot)
-                    .map(|mapped_slot| {
-                        (
-                            mapped_slot.contract().clone(),
-                            mapped_slot.fragments().to_vec(),
-                        )
-                    })
-                    .unwrap_or_else(|| (contract.clone(), Vec::new()));
-                (slot.clone(), CheckedSlot::new(checked_contract, fragments))
-            })
-            .collect();
+        let checked_slots = slide.layout.slots().map(|slot, contract| {
+            let (checked_contract, fragments) = mapped_slots
+                .remove(slot)
+                .map(|mapped_slot| {
+                    (
+                        mapped_slot.contract().clone(),
+                        mapped_slot.fragments().to_vec(),
+                    )
+                })
+                .unwrap_or_else(|| (contract.clone(), Vec::new()));
+            CheckedSlot::new(checked_contract, fragments)
+        });
         check_no_unknown_mapped_slots(&mapped_slots, &slide.layout)
             .map_err(|err| err.with_slide(slide_number, Some(&slide_key)))?;
         slides.push(CheckedSlide::new(
@@ -189,7 +184,7 @@ fn check_revealed_inline_slots(slots: &BTreeMap<SlotName, MappedSlot>) -> Result
 }
 
 fn check_arity(slots: &BTreeMap<SlotName, MappedSlot>, layout: &Layout) -> Result<()> {
-    for (slot, contract) in layout.slots() {
+    for (slot, contract) in layout.slots().iter() {
         let count = slots
             .get(slot)
             .map(|mapped| mapped.fragments().len())

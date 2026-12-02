@@ -10,7 +10,7 @@ pub(crate) fn slide_text<S>(slide: &CheckedSlide<S>) -> ManifestSlideText {
     let mut body = Vec::new();
     let mut code = Vec::new();
 
-    for (slot, checked_slot) in slide.slots() {
+    for (slot, checked_slot) in slide.slots().iter() {
         let fragments = checked_slot.fragments();
         match slot.as_str() {
             "title" => {
@@ -165,12 +165,10 @@ fn push_block_separator(text: &mut String) {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use super::*;
     use crate::{
         check::check_deck,
-        domain::{RawImagePath, SlideKey, SlotName, SourceFragment},
+        domain::{RawImagePath, SlideKey, SlotMap, SlotName, SourceFragment},
         highlight::Highlighter,
         layout::{parse_layout, Layout},
         mapping::map_by_convention,
@@ -313,14 +311,16 @@ mod tests {
         let layout = all_slots_layout();
         let body = SlotName::new("body").unwrap();
         let contract = layout.slot("body").unwrap().clone();
-        let mut slots = BTreeMap::new();
-        slots.insert(
-            body,
-            CheckedSlot::new(
-                contract,
-                vec![SourceFragment::paragraph(1, "![Alt text](x.png)")],
-            ),
-        );
+        let mut slots = SlotMap::new();
+        slots
+            .insert(
+                body,
+                CheckedSlot::new(
+                    contract,
+                    vec![SourceFragment::paragraph(1, "![Alt text](x.png)")],
+                ),
+            )
+            .unwrap();
         let slide = CheckedSlide::new(
             0,
             0,
@@ -343,18 +343,20 @@ mod tests {
         let layout = all_slots_layout();
         let body = SlotName::new("body").unwrap();
         let contract = layout.slot("body").unwrap().clone();
-        let mut slots = BTreeMap::new();
-        slots.insert(
-            body,
-            CheckedSlot::new(
-                contract,
-                vec![SourceFragment::embed_card(
-                    7,
-                    "<article>generated card</article>",
-                    "selectable tweet text",
-                )],
-            ),
-        );
+        let mut slots = SlotMap::new();
+        slots
+            .insert(
+                body,
+                CheckedSlot::new(
+                    contract,
+                    vec![SourceFragment::embed_card(
+                        7,
+                        "<article>generated card</article>",
+                        "selectable tweet text",
+                    )],
+                ),
+            )
+            .unwrap();
         let slide = CheckedSlide::new(
             0,
             0,
@@ -377,23 +379,25 @@ mod tests {
         let layout = all_slots_layout();
         let body = SlotName::new("body").unwrap();
         let contract = layout.slot("body").unwrap().clone();
-        let mut slots = BTreeMap::new();
-        slots.insert(
-            body,
-            CheckedSlot::new(
-                contract,
-                vec![SourceFragment::generic_embed_card(
-                    7,
-                    None::<RawImagePath>,
-                    "Title",
-                    Some("Title".to_owned()),
-                    Some("Author".to_owned()),
-                    Some("Provider must stay out".to_owned()),
-                    "https://example.com/post",
-                    "Title\nAuthor",
-                )],
-            ),
-        );
+        let mut slots = SlotMap::new();
+        slots
+            .insert(
+                body,
+                CheckedSlot::new(
+                    contract,
+                    vec![SourceFragment::generic_embed_card(
+                        7,
+                        None::<RawImagePath>,
+                        "Title",
+                        Some("Title".to_owned()),
+                        Some("Author".to_owned()),
+                        Some("Provider must stay out".to_owned()),
+                        "https://example.com/post",
+                        "Title\nAuthor",
+                    )],
+                ),
+            )
+            .unwrap();
         let slide = CheckedSlide::new(
             0,
             0,

@@ -8,7 +8,7 @@ use std::{
 use lol_html::{element, errors::RewritingError, HtmlRewriter, Settings};
 
 use crate::{
-    domain::{Accepts, Arity, ResolvedImagePath, SlotContract, SlotName},
+    domain::{Accepts, Arity, ResolvedImagePath, SlotContract, SlotMap, SlotName},
     error::{BuildError, ErrorKind, Result},
 };
 
@@ -108,7 +108,7 @@ impl LayoutAssets {
 pub struct Layout {
     name: String,
     html: String,
-    slots: BTreeMap<SlotName, SlotContract>,
+    slots: SlotMap<SlotContract>,
     root_classes: BTreeSet<String>,
     asset_refs: Vec<LayoutAssetRef>,
 }
@@ -122,7 +122,7 @@ impl Layout {
         &self.html
     }
 
-    pub fn slots(&self) -> &BTreeMap<SlotName, SlotContract> {
+    pub fn slots(&self) -> &SlotMap<SlotContract> {
         &self.slots
     }
 
@@ -144,9 +144,7 @@ impl Layout {
     }
 
     pub fn slot(&self, name: &str) -> Option<&SlotContract> {
-        SlotName::new(name)
-            .ok()
-            .and_then(|slot| self.slots.get(&slot))
+        self.slots.get_by_str(name)
     }
 
     pub fn slot_by_name(&self, name: &SlotName) -> Option<&SlotContract> {
@@ -225,11 +223,11 @@ impl Layouts {
 
     /// Slot class names across all provided layouts; bare `.slot-*`
     /// selectors in theme CSS are validated against this union.
-    pub fn slot_classes(&self) -> std::collections::BTreeSet<String> {
+    pub fn slot_classes(&self) -> BTreeSet<String> {
         self.layouts
             .iter()
             .flat_map(|layout| layout.slots().keys().map(SlotName::class_name))
-            .collect()
+            .collect::<BTreeSet<_>>()
     }
 
     /// Class attribute tokens from the single root `<section>` of every
@@ -246,9 +244,8 @@ impl Layouts {
 pub fn describe_layouts(layouts: &Layouts) -> Vec<LayoutSummary> {
     layouts
         .iter()
-        .map(|layout| LayoutSummary {
-            name: layout.name().to_owned(),
-            slots: layout
+        .map(|layout| {
+            let mut slots = layout
                 .slots()
                 .values()
                 .map(|slot| SlotSummary {
@@ -256,14 +253,20 @@ pub fn describe_layouts(layouts: &Layouts) -> Vec<LayoutSummary> {
                     accepts: slot.accepts.to_string(),
                     arity: slot.arity.to_string(),
                 })
-                .collect(),
+                .collect::<Vec<_>>();
+            // Keep CLI summaries alphabetical regardless of declaration order.
+            slots.sort_by(|left, right| left.name.cmp(&right.name));
+            LayoutSummary {
+                name: layout.name().to_owned(),
+                slots,
+            }
         })
         .collect()
 }
 
 pub fn parse_layout(name: impl Into<String>, html: &str) -> Result<Layout> {
     let name = name.into();
-    let slots = Rc::new(RefCell::new(BTreeMap::new()));
+    let slots = Rc::new(RefCell::new(SlotMap::new()));
     let sink = slots.clone();
     let section_count = Rc::new(RefCell::new(0usize));
     let section_sink = section_count.clone();
@@ -284,7 +287,7 @@ pub fn parse_layout(name: impl Into<String>, html: &str) -> Result<Layout> {
             let contract = SlotContract::from_element(el).map_err(box_build_error)?;
             let key = contract.name.clone();
             let mut slots = sink.borrow_mut();
-            if slots.contains_key(&key) {
+            if let Err(key) = slots.insert(key, contract) {
                 return Err(box_build_error(BuildError::new(
                     ErrorKind::Layout,
                     None,
@@ -292,7 +295,6 @@ pub fn parse_layout(name: impl Into<String>, html: &str) -> Result<Layout> {
                     "rename one slot so every slot contract has a unique name",
                 )));
             }
-            slots.insert(key, contract);
             Ok(())
         }),
     ];

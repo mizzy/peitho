@@ -8,8 +8,8 @@ use crate::{
     code_images::{check_image_svg, SvgImageProblem},
     domain::{
         AspectRatio, CodeImagesConfig, EditableSpan, FragmentKind, RawImagePath, RenderedSlide,
-        Resolution, ResolvedImageAsset, ResolvedImagePath, SlideKey, SlotContract, SlotName,
-        SourceFragment, SourceSpan,
+        Resolution, ResolvedImageAsset, ResolvedImagePath, SlideKey, SlotContract, SlotMap,
+        SlotName, SourceFragment, SourceSpan,
     },
     error::{BuildError, ErrorKind, Result},
     layout::Layout,
@@ -677,7 +677,7 @@ pub struct CheckedSlide<S = RawImagePath> {
     source_index: usize,
     key: SlideKey,
     layout: Layout,
-    slots: BTreeMap<SlotName, CheckedSlot<S>>,
+    slots: SlotMap<CheckedSlot<S>>,
     skip: bool,
     step_count: usize,
     page_number_hidden: bool,
@@ -761,7 +761,7 @@ impl<S> CheckedSlide<S> {
         source_index: usize,
         key: SlideKey,
         layout: Layout,
-        slots: BTreeMap<SlotName, CheckedSlot<S>>,
+        slots: SlotMap<CheckedSlot<S>>,
         skip: bool,
         step_count: usize,
         page_number_hidden: bool,
@@ -792,7 +792,7 @@ impl<S> CheckedSlide<S> {
         &self.key
     }
 
-    pub(crate) fn slots(&self) -> &BTreeMap<SlotName, CheckedSlot<S>> {
+    pub(crate) fn slots(&self) -> &SlotMap<CheckedSlot<S>> {
         &self.slots
     }
 
@@ -922,9 +922,7 @@ where
         } = slide;
         let slide_number = source_index + 1;
         let slide_key_for_error = key.as_str().to_owned();
-        let mut resolved_slots = BTreeMap::new();
-
-        for (slot, checked_slot) in slots {
+        let resolved_slots = slots.try_map(|_, checked_slot| -> Result<_> {
             let CheckedSlot {
                 contract,
                 fragments,
@@ -963,8 +961,8 @@ where
                 })?;
                 resolved_fragments.push(resolved);
             }
-            resolved_slots.insert(slot, CheckedSlot::new(contract, resolved_fragments));
-        }
+            Ok(CheckedSlot::new(contract, resolved_fragments))
+        })?;
 
         slides.push(CheckedSlide::new(
             index,
@@ -1374,17 +1372,19 @@ mod tests {
         .unwrap();
         let hero = SlotName::new("hero").unwrap();
         let contract = layout.slot("hero").unwrap().clone();
-        let mut slots = BTreeMap::new();
-        slots.insert(
-            hero,
-            CheckedSlot::new(
-                contract,
-                vec![
-                    SourceFragment::image(3, "A", RawImagePath::new_unchecked("a.png".into())),
-                    SourceFragment::image(5, "B", RawImagePath::new_unchecked("b.png".into())),
-                ],
-            ),
-        );
+        let mut slots = SlotMap::new();
+        slots
+            .insert(
+                hero,
+                CheckedSlot::new(
+                    contract,
+                    vec![
+                        SourceFragment::image(3, "A", RawImagePath::new_unchecked("a.png".into())),
+                        SourceFragment::image(5, "B", RawImagePath::new_unchecked("b.png".into())),
+                    ],
+                ),
+            )
+            .unwrap();
         let deck = Deck::checked(
             DeckSettings::default(),
             vec![CheckedSlide::new(
@@ -1562,23 +1562,25 @@ mod tests {
         let body = SlotName::new("body").unwrap();
         let contract = layout.slot("body").unwrap().clone();
         let raw_path = ".peitho/embeds-cache/abc123.jpg";
-        let mut slots = BTreeMap::new();
-        slots.insert(
-            body.clone(),
-            CheckedSlot::new(
-                contract,
-                vec![SourceFragment::generic_embed_card(
-                    9,
-                    Some(RawImagePath::new_unchecked(raw_path.to_owned())),
-                    "Title",
-                    Some("Title".to_owned()),
-                    Some("Author".to_owned()),
-                    Some("Provider".to_owned()),
-                    "https://example.com/post",
-                    "Title\nAuthor",
-                )],
-            ),
-        );
+        let mut slots = SlotMap::new();
+        slots
+            .insert(
+                body.clone(),
+                CheckedSlot::new(
+                    contract,
+                    vec![SourceFragment::generic_embed_card(
+                        9,
+                        Some(RawImagePath::new_unchecked(raw_path.to_owned())),
+                        "Title",
+                        Some("Title".to_owned()),
+                        Some("Author".to_owned()),
+                        Some("Provider".to_owned()),
+                        "https://example.com/post",
+                        "Title\nAuthor",
+                    )],
+                ),
+            )
+            .unwrap();
         let deck = Deck::checked(
             DeckSettings::default(),
             vec![CheckedSlide::new(
@@ -1632,18 +1634,20 @@ mod tests {
         .unwrap();
         let hero = SlotName::new("hero").unwrap();
         let contract = layout.slot("hero").unwrap().clone();
-        let mut slots = BTreeMap::new();
-        slots.insert(
-            hero,
-            CheckedSlot::new(
-                contract,
-                vec![SourceFragment::image(
-                    3,
-                    "A",
-                    RawImagePath::new_unchecked("a.png".into()),
-                )],
-            ),
-        );
+        let mut slots = SlotMap::new();
+        slots
+            .insert(
+                hero,
+                CheckedSlot::new(
+                    contract,
+                    vec![SourceFragment::image(
+                        3,
+                        "A",
+                        RawImagePath::new_unchecked("a.png".into()),
+                    )],
+                ),
+            )
+            .unwrap();
         let deck = Deck::checked(
             DeckSettings::default(),
             vec![CheckedSlide::new(
@@ -1679,18 +1683,20 @@ mod tests {
         .unwrap();
         let hero = SlotName::new("hero").unwrap();
         let contract = layout.slot("hero").unwrap().clone();
-        let mut slots = BTreeMap::new();
-        slots.insert(
-            hero,
-            CheckedSlot::new(
-                contract,
-                vec![SourceFragment::image(
-                    3,
-                    "A",
-                    RawImagePath::new_unchecked("a.png".into()),
-                )],
-            ),
-        );
+        let mut slots = SlotMap::new();
+        slots
+            .insert(
+                hero,
+                CheckedSlot::new(
+                    contract,
+                    vec![SourceFragment::image(
+                        3,
+                        "A",
+                        RawImagePath::new_unchecked("a.png".into()),
+                    )],
+                ),
+            )
+            .unwrap();
         let deck = Deck::checked(
             DeckSettings::default(),
             vec![CheckedSlide::new(
@@ -1740,18 +1746,20 @@ mod tests {
         .unwrap();
         let hero = SlotName::new("hero").unwrap();
         let contract = layout.slot("hero").unwrap().clone();
-        let mut slots = BTreeMap::new();
-        slots.insert(
-            hero,
-            CheckedSlot::new(
-                contract,
-                vec![SourceFragment::image(
-                    line,
-                    "Diagram",
-                    RawImagePath::new_unchecked(raw_path.to_owned()),
-                )],
-            ),
-        );
+        let mut slots = SlotMap::new();
+        slots
+            .insert(
+                hero,
+                CheckedSlot::new(
+                    contract,
+                    vec![SourceFragment::image(
+                        line,
+                        "Diagram",
+                        RawImagePath::new_unchecked(raw_path.to_owned()),
+                    )],
+                ),
+            )
+            .unwrap();
 
         Deck::checked(
             DeckSettings::default(),

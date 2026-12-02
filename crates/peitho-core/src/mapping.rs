@@ -347,12 +347,13 @@ fn map_slide(slide: &ParsedSlide, layout: &Layout) -> Result<MappedSlide> {
 }
 
 fn unknown_explicit_slot_error(target: &SlotName, line: usize, layout: &Layout) -> BuildError {
-    let known = layout
+    let mut known = layout
         .slots()
         .keys()
         .map(SlotName::as_str)
-        .collect::<Vec<_>>()
-        .join(", ");
+        .collect::<Vec<_>>();
+    known.sort_unstable();
+    let known = known.join(", ");
     BuildError::new(
         ErrorKind::Layout,
         Some(line),
@@ -376,11 +377,12 @@ fn image_slot_name(layout: &Layout, fragment: &SourceFragment) -> Result<SlotNam
         [] => Err(no_image_slot_error(layout, fragment)),
         [slot] => Ok(slot.name.clone()),
         many => {
-            let names = many
+            let mut names = many
                 .iter()
                 .map(|slot| slot.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
+                .collect::<Vec<_>>();
+            names.sort_unstable();
+            let names = names.join(", ");
             Err(BuildError::new(
                 ErrorKind::Layout,
                 Some(line),

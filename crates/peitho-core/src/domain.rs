@@ -1,13 +1,19 @@
 use std::{
     collections::BTreeMap,
     fmt,
+    ops::Index,
     path::{Component, Path, PathBuf},
     str::FromStr,
 };
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::{emphasis::LineEmphasis, fence_info::CodeTitle};
+use crate::{
+    emphasis::LineEmphasis,
+    fence_info::CodeTitle,
+    layout::Layout,
+    phase::{CheckedSlide, CheckedSlot},
+};
 
 /// Slide canvas aspect ratio.
 ///
@@ -286,6 +292,109 @@ impl SlotName {
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+/// Unique slots in layout declaration order. Every iterator preserves that order.
+#[derive(Debug, Clone)]
+pub struct SlotMap<T> {
+    entries: Vec<(SlotName, T)>,
+}
+
+impl<T> Default for SlotMap<T> {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+}
+
+impl<T> SlotMap<T> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Append a slot, returning its name if it is already present.
+    /// A duplicate leaves the original value and order unchanged.
+    pub fn insert(&mut self, name: SlotName, value: T) -> Result<(), SlotName> {
+        if self.get(&name).is_some() {
+            return Err(name);
+        }
+        self.entries.push((name, value));
+        Ok(())
+    }
+
+    pub fn get(&self, name: &SlotName) -> Option<&T> {
+        self.get_by_str(name.as_str())
+    }
+
+    pub fn get_by_str(&self, name: &str) -> Option<&T> {
+        self.entries
+            .iter()
+            .find(|(key, _)| key.as_str() == name)
+            .map(|(_, value)| value)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&SlotName, &T)> {
+        self.entries.iter().map(|(name, value)| (name, value))
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &SlotName> {
+        self.entries.iter().map(|(name, _)| name)
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &T> {
+        self.entries.iter().map(|(_, value)| value)
+    }
+
+    /// Transform values, preserving the existing slot names and declaration order.
+    pub fn map<U>(&self, mut f: impl FnMut(&SlotName, &T) -> U) -> SlotMap<U> {
+        SlotMap {
+            entries: self
+                .entries
+                .iter()
+                .map(|(name, value)| (name.clone(), f(name, value)))
+                .collect(),
+        }
+    }
+
+    /// Transform owned values in declaration order, stopping at the first error.
+    /// Slot names and their uniqueness are preserved.
+    pub fn try_map<U, E>(
+        self,
+        mut f: impl FnMut(&SlotName, T) -> Result<U, E>,
+    ) -> Result<SlotMap<U>, E> {
+        let entries = self
+            .entries
+            .into_iter()
+            .map(|(name, value)| f(&name, value).map(|value| (name, value)))
+            .collect::<Result<Vec<_>, E>>()?;
+        Ok(SlotMap { entries })
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+impl<T> Index<&SlotName> for SlotMap<T> {
+    type Output = T;
+
+    fn index(&self, name: &SlotName) -> &Self::Output {
+        self.get(name).expect("slot name must be present")
+    }
+}
+
+impl<T> IntoIterator for SlotMap<T> {
+    type Item = (SlotName, T);
+    type IntoIter = std::vec::IntoIter<Self::Item>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.into_iter()
     }
 }
 
@@ -1401,42 +1510,39 @@ impl<S> SourceFragment<S> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct RenderedSlide {
-    index: usize,
-    key: SlideKey,
-    reveal_steps: usize,
+    checked: CheckedSlide<ResolvedImagePath>,
     html: String,
-    notes: Option<String>,
 }
 
 impl RenderedSlide {
-    pub(crate) fn new(
-        index: usize,
-        key: SlideKey,
-        reveal_steps: usize,
-        html: String,
-        notes: Option<String>,
-    ) -> Self {
-        Self {
-            index,
-            key,
-            reveal_steps,
-            html,
-            notes,
-        }
+    pub(crate) fn new(checked: CheckedSlide<ResolvedImagePath>, html: String) -> Self {
+        Self { checked, html }
     }
 
     pub fn index(&self) -> usize {
-        self.index
+        self.checked.index()
     }
 
     pub fn key(&self) -> &SlideKey {
-        &self.key
+        self.checked.key()
     }
 
     pub fn reveal_steps(&self) -> usize {
-        self.reveal_steps
+        self.checked.step_count()
+    }
+
+    pub fn layout(&self) -> &Layout {
+        self.checked.layout()
+    }
+
+    pub fn slots(&self) -> &SlotMap<CheckedSlot<ResolvedImagePath>> {
+        self.checked.slots()
+    }
+
+    pub fn page_number_hidden(&self) -> bool {
+        self.checked.page_number_hidden()
     }
 
     pub fn html(&self) -> &str {
@@ -1444,17 +1550,46 @@ impl RenderedSlide {
     }
 
     pub fn notes(&self) -> Option<&str> {
-        self.notes.as_deref()
+        self.checked.notes()
     }
 
     pub fn src(&self) -> String {
-        crate::manifest::fragment_src(self.index, &self.key)
+        crate::manifest::fragment_src(self.index(), self.key())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slot_map_rejects_duplicates_without_changing_values_or_order() {
+        let mut slots = SlotMap::new();
+        assert!(slots.is_empty());
+        let zeta = SlotName::new("zeta").unwrap();
+        let alpha = SlotName::new("alpha").unwrap();
+        slots.insert(zeta.clone(), "first").unwrap();
+        slots.insert(alpha.clone(), "second").unwrap();
+
+        assert_eq!(slots.insert(zeta.clone(), "replacement"), Err(zeta.clone()));
+        assert_eq!(slots.len(), 2);
+        assert_eq!(slots.get(&zeta), Some(&"first"));
+        assert_eq!(slots.get_by_str("alpha"), Some(&"second"));
+        assert_eq!(slots.get(&SlotName::new("missing").unwrap()), None);
+        assert_eq!(slots[&alpha], "second");
+        assert_eq!(
+            slots.keys().map(SlotName::as_str).collect::<Vec<_>>(),
+            ["zeta", "alpha"]
+        );
+        assert_eq!(
+            slots.values().copied().collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+        assert_eq!(
+            slots.into_iter().map(|(name, _)| name).collect::<Vec<_>>(),
+            [zeta, alpha]
+        );
+    }
 
     #[test]
     fn code_images_renderer_for_resolves_explicit_builtin_and_absent_tags() {
