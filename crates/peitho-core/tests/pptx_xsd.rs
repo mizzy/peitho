@@ -183,6 +183,40 @@ fn pptx_xsd_rejects_successful_xmllint_with_a_missing_import_warning() {
 }
 
 #[test]
+fn pptx_xsd_reports_schema_and_extraction_failures_together() {
+    let valid = "<p:presentationPr xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"/>";
+    let invalid = "<p:presentationPr xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" invalid=\"1\"/>";
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, xml) in [
+        ("[Content_Types].xml", "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\" invalid=\"1\"/>"),
+        ("ppt/slides", valid),
+        ("ppt/slides/slide1.xml", valid),
+        ("ppt/zz-invalid.xml", invalid),
+    ] {
+        writer.start_file(name, SimpleFileOptions::default()).unwrap();
+        writer.write_all(xml.as_bytes()).unwrap();
+    }
+    let bytes = writer.finish().unwrap().into_inner();
+    let error = support::assert_package_xsd(&bytes).unwrap_err();
+    assert!(error.contains("[Content_Types].xml: xmllint"), "{error}");
+    assert!(error.contains("Schemas validity error"), "{error}");
+    assert!(
+        error.contains("ppt/slides/slide1.xml: cannot extract XML part"),
+        "{error}"
+    );
+    assert!(error.contains("ppt/zz-invalid.xml: xmllint"), "{error}");
+}
+
+#[test]
+fn pptx_xsd_relative_schema_root_diagnostic_includes_the_given_path() {
+    let schema_root = Path::new("relative/schema-root");
+    let error = support::assert_package_xsd_with(&fixtures::design_only_package(), schema_root)
+        .unwrap_err();
+    assert!(error.contains("relative/schema-root"), "{error}");
+    assert!(error.contains("schema root must be absolute"), "{error}");
+}
+
+#[test]
 fn pptx_xsd_reports_schema_namespace_and_parse_failures_together() {
     for content_types in [
         "<Types",

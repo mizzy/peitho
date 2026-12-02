@@ -230,6 +230,10 @@ struct Relationship {
 
 /// Validate every XML part offline, independently of the structural checker.
 /// Only the byte-pinned core properties have no schema; binary media have no XML.
+///
+/// Resolves this crate's `tests/ooxml-xsd` through `CARGO_MANIFEST_DIR` and is for
+/// peitho-core tests only. Other crates must call [`assert_package_xsd_with`]
+/// with an explicit schema root.
 pub fn assert_package_xsd(bytes: &[u8]) -> Result<(), String> {
     let schemas = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/ooxml-xsd");
     assert_package_xsd_with(bytes, &schemas)
@@ -250,7 +254,7 @@ pub fn assert_package_xsd_with(bytes: &[u8], schema_root: &Path) -> Result<(), S
     };
     let mut content_types_failed = types.is_none();
     let catalog = url::Url::from_file_path(schema_root.join("catalog.xml"))
-        .map_err(|()| "invalid local catalog path".to_owned())?;
+        .map_err(|()| format!("schema root must be absolute: {}", schema_root.display()))?;
     let extracted = tempfile::tempdir().map_err(|error| error.to_string())?;
     for (name, bytes) in &parts {
         if name == "[Content_Types].xml" && types.is_none() {
@@ -318,9 +322,15 @@ pub fn assert_package_xsd_with(bytes: &[u8], schema_root: &Path) -> Result<(), S
             }
         };
         let path = extracted.path().join(name);
-        std::fs::create_dir_all(path.parent().ok_or("XML part has no parent directory")?)
+        if let Err(error) = path
+            .parent()
+            .ok_or_else(|| std::io::Error::other("XML part has no parent directory"))
+            .and_then(std::fs::create_dir_all)
             .and_then(|()| std::fs::write(&path, bytes))
-            .map_err(|error| format!("{name}: {error}"))?;
+        {
+            failures.push(format!("{name}: cannot extract XML part: {error}"));
+            continue;
+        }
         let output = Command::new("xmllint")
             .args(["--nonet", "--noout", "--schema"])
             .arg(schema_root.join(schema))
