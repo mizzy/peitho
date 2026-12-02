@@ -2764,9 +2764,18 @@ fn emit_distribution(out: &OutputRoot, artifacts: &BuildArtifacts) -> miette::Re
 }
 
 fn emit_pdf_workspace(workspace: &OutputRoot, artifacts: &BuildArtifacts) -> miette::Result<()> {
-    write_shared_assets(workspace, artifacts)?;
     let pdf_html = peitho_core::render_pdf_document(&artifacts.rendered);
-    fs::write(workspace.join("pdf.html"), pdf_html).into_diagnostic()?;
+    write_export_workspace(workspace, artifacts, "pdf.html", &pdf_html)
+}
+
+fn write_export_workspace(
+    workspace: &OutputRoot,
+    artifacts: &BuildArtifacts,
+    entry: &str,
+    html: &str,
+) -> miette::Result<()> {
+    write_shared_assets(workspace, artifacts)?;
+    fs::write(workspace.join(entry), html).into_diagnostic()?;
     Ok(())
 }
 
@@ -11520,6 +11529,57 @@ contexts:
         assert!(!workspace.join("slides").exists());
         assert!(workspace.join("peitho.css").is_file());
         assert_theme_fonts_written(&workspace);
+    }
+
+    // Task 9's CDP E2E replaces this manual real-Chrome hand-off hook.
+    #[test]
+    #[ignore = "manual PPTX measurement document dump; requires PEITHO_PPTX_MEASURE_DECK and PEITHO_PPTX_MEASURE_OUT"]
+    fn pptx_measure_dump() {
+        let deck = PathBuf::from(
+            std::env::var_os("PEITHO_PPTX_MEASURE_DECK").expect("set PEITHO_PPTX_MEASURE_DECK"),
+        );
+        let out = PathBuf::from(
+            std::env::var_os("PEITHO_PPTX_MEASURE_OUT").expect("set PEITHO_PPTX_MEASURE_OUT"),
+        );
+        let artifacts = build_cli_artifacts(&deck, BuildTarget::Public).unwrap();
+        let html = peitho_core::render_pptx_measure_document(&artifacts.rendered).unwrap();
+        // Use the PDF workspace writer, including resolved assets and all fonts.
+        write_export_workspace(
+            &test_output_root(&out, &artifacts),
+            &artifacts,
+            "index.html",
+            &html,
+        )
+        .unwrap();
+        println!("Wrote {}", out.join("index.html").display());
+    }
+
+    // Task 9's CDP E2E replaces this manual real-Chrome validation hook.
+    #[test]
+    #[ignore = "manual PPTX measurement validation; requires PEITHO_PPTX_MEASURE_DECK and PEITHO_PPTX_MEASURE_JSON"]
+    fn pptx_measure_validate() {
+        let deck = PathBuf::from(
+            std::env::var_os("PEITHO_PPTX_MEASURE_DECK").expect("set PEITHO_PPTX_MEASURE_DECK"),
+        );
+        let json = PathBuf::from(
+            std::env::var_os("PEITHO_PPTX_MEASURE_JSON").expect("set PEITHO_PPTX_MEASURE_JSON"),
+        );
+        let artifacts = build_cli_artifacts(&deck, BuildTarget::Public).unwrap();
+        let measurement = serde_json::from_str::<peitho_core::pptx::measure::PptxMeasurement>(
+            &fs::read_to_string(json).unwrap(),
+        )
+        .unwrap();
+        let validated =
+            peitho_core::pptx::measure::validate_measurement(&artifacts.rendered, &measurement)
+                .unwrap_or_else(|error| panic!("{error}"));
+        let pages = validated.pages().len();
+        let slots: usize = validated.pages().map(|page| page.slots().len()).sum();
+        let fragments: usize = validated
+            .pages()
+            .flat_map(|page| page.slots())
+            .map(|slot| slot.fragments().len())
+            .sum();
+        println!("Validated {pages} pages, {slots} slots, {fragments} fragments");
     }
 
     #[test]

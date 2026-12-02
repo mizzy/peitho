@@ -16,6 +16,66 @@ use crate::{
 
 use super::{design::Typeface, package::MediaKind, pptx_kind, PptxImageKind};
 
+/// The sole page-position authority for the private document and its validator.
+pub(crate) fn measurement_pages(
+    deck: &Deck<Rendered>,
+) -> impl Iterator<Item = (&RenderedSlide, usize)> {
+    let mode = deck.settings().public_reveal();
+    deck.slides().iter().flat_map(move |slide| {
+        let start = match mode {
+            PublicReveal::Final => slide.reveal_steps(),
+            PublicReveal::Steps => 0,
+        };
+        (start..=slide.reveal_steps()).map(move |step| (slide, step))
+    })
+}
+
+/// Assign identities before visibility filtering, in retained checked-slot order.
+/// Both rendering and validation must consume this walker, never enumerate anew.
+pub(crate) fn measurement_fragments<'a>(
+    name: &'a SlotName,
+    slot: &'a CheckedSlot<ResolvedImagePath>,
+) -> impl ExactSizeIterator<Item = (String, &'a SourceFragment<ResolvedImagePath>)> + 'a {
+    slot.fragments()
+        .iter()
+        .enumerate()
+        .map(move |(index, fragment)| (format!("{}:{index}", name.as_str()), fragment))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ContentKind {
+    Text,
+    Table,
+    Picture(MediaKind),
+    Raster,
+}
+
+/// The renderer's raster marks and the validator's wire-kind checks share this
+/// exhaustive IR classification, including the PPTX image-format accessor.
+pub(crate) fn measurement_content_kind(
+    source: &SourceFragment<ResolvedImagePath>,
+) -> Result<ContentKind, &'static str> {
+    match source.kind() {
+        FragmentKind::Heading { .. }
+        | FragmentKind::Paragraph
+        | FragmentKind::Text
+        | FragmentKind::Code
+        | FragmentKind::List
+        | FragmentKind::Blockquote
+        | FragmentKind::Footnotes { .. } => Ok(ContentKind::Text),
+        FragmentKind::Table => Ok(ContentKind::Table),
+        FragmentKind::Image { src, .. } => match pptx_kind(src) {
+            Some(PptxImageKind::Native(kind)) => Ok(ContentKind::Picture(kind)),
+            Some(PptxImageKind::NeedsCapture) => Ok(ContentKind::Raster),
+            None => Err("unsupported resolved image extension"),
+        },
+        FragmentKind::Math { .. }
+        | FragmentKind::EmbedCard { .. }
+        | FragmentKind::GenericEmbedCard { .. } => Ok(ContentKind::Raster),
+        FragmentKind::SlotGroup { .. } => Err("unexpanded slot group in retained IR"),
+    }
+}
+
 // Nullable fields are still required on the wire. Missing data must not turn
 // into an implicit default, including for Option<T>.
 fn required_option<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
@@ -1099,6 +1159,7 @@ pub fn validate_measurement<'a>(
         )));
     }
     let mode = deck.settings().public_reveal();
+    let expected_pages: Vec<_> = measurement_pages(deck).collect();
     let mut seen = BTreeSet::new();
     for page in &measurement.pages {
         let location = MeasurementLocation::page(&page.key, page.step);
@@ -1116,10 +1177,9 @@ pub fn validate_measurement<'a>(
                 page.key,
             )));
         };
-        let allowed = match mode {
-            PublicReveal::Final => page.step == slide.reveal_steps(),
-            PublicReveal::Steps => page.step <= slide.reveal_steps(),
-        };
+        let allowed = expected_pages
+            .iter()
+            .any(|(expected, step)| std::ptr::eq(*expected, slide) && *step == page.step);
         if !allowed {
             let expected = match mode {
                 PublicReveal::Final => format!("{} (final)", slide.reveal_steps()),
@@ -1134,17 +1194,6 @@ pub fn validate_measurement<'a>(
             return Err(location.error("duplicate page"));
         }
     }
-    let expected_pages: Vec<_> = deck
-        .slides()
-        .iter()
-        .flat_map(|slide| {
-            let start = match mode {
-                PublicReveal::Final => slide.reveal_steps(),
-                PublicReveal::Steps => 0,
-            };
-            (start..=slide.reveal_steps()).map(move |step| (slide, step))
-        })
-        .collect();
     for (slide, step) in &expected_pages {
         if !seen.contains(&(slide.key().as_str(), *step)) {
             return Err(
@@ -1174,24 +1223,21 @@ pub fn validate_measurement<'a>(
     })
 }
 
-fn fragment_id(slot: &str, index: usize) -> String {
-    format!("{slot}:{index}")
-}
-
 fn fragment_location(
     slide: &RenderedSlide,
     step: usize,
     slot: &str,
     id: &str,
 ) -> MeasurementLocation {
-    let line = slide.slots().get_by_str(slot).and_then(|source| {
-        source
-            .fragments()
-            .iter()
-            .enumerate()
-            .find(|(index, _)| fragment_id(slot, *index) == id)
-            .map(|(_, fragment)| fragment.line())
-    });
+    let line = slide
+        .slots()
+        .iter()
+        .find(|(name, _)| name.as_str() == slot)
+        .and_then(|(name, source)| {
+            measurement_fragments(name, source)
+                .find(|(candidate, _)| candidate == id)
+                .map(|(_, fragment)| fragment.line())
+        });
     MeasurementLocation::Fragment {
         key: slide.key().as_str().into(),
         step,
@@ -1246,10 +1292,7 @@ fn validate_page<'a>(
             return Err(location.error("slot order differs from layout declaration order"));
         }
         validate_rect(measured_slot.frame, false, "slot frame", &location)?;
-        let expected: Vec<_> = source_slot
-            .fragments()
-            .iter()
-            .enumerate()
+        let expected: Vec<_> = measurement_fragments(ir_name, source_slot)
             .filter(|(_, fragment)| visible(fragment, page.step, mode))
             .collect();
         let mut seen = BTreeSet::new();
@@ -1258,24 +1301,17 @@ fn validate_page<'a>(
             if !seen.insert(fragment.id.as_str()) {
                 return Err(location.error("duplicate fragment"));
             }
-            if !expected
-                .iter()
-                .any(|(index, _)| fragment.id == fragment_id(name, *index))
-            {
+            if !expected.iter().any(|(id, _)| fragment.id == *id) {
                 return Err(location.error("unknown fragment or fragment not visible at this step"));
             }
         }
-        for (index, _) in &expected {
-            let id = fragment_id(name, *index);
+        for (id, _) in &expected {
             if !seen.contains(id.as_str()) {
-                return Err(
-                    fragment_location(slide, page.step, name, &id).error("missing fragment")
-                );
+                return Err(fragment_location(slide, page.step, name, id).error("missing fragment"));
             }
         }
         let mut fragments = Vec::with_capacity(expected.len());
-        for ((index, source), measured) in expected.into_iter().zip(&measured_slot.fragments) {
-            let id = fragment_id(name, index);
+        for ((id, source), measured) in expected.into_iter().zip(&measured_slot.fragments) {
             let location = fragment_location(slide, page.step, name, &id);
             if measured.id != id {
                 return Err(location.error("fragment order differs from retained IR"));
@@ -1377,14 +1413,9 @@ fn validate_content<'a>(
             source.kind().removal_noun()
         ))
     };
-    match source.kind() {
-        FragmentKind::Heading { .. }
-        | FragmentKind::Paragraph
-        | FragmentKind::Text
-        | FragmentKind::Code
-        | FragmentKind::List
-        | FragmentKind::Blockquote
-        | FragmentKind::Footnotes { .. } => {
+    let kind = measurement_content_kind(source).map_err(|message| location.error(message))?;
+    match kind {
+        ContentKind::Text => {
             let MeasuredContent::Text { paragraphs } = content else {
                 return Err(wrong_kind());
             };
@@ -1392,7 +1423,7 @@ fn validate_content<'a>(
             validate_paragraph_structure(source, paragraphs, step, mode, location)?;
             Ok(ValidatedContent::Text { paragraphs: paired })
         }
-        FragmentKind::Table => {
+        ContentKind::Table => {
             let MeasuredContent::Table { columns, rows } = content else {
                 return Err(wrong_kind());
             };
@@ -1472,34 +1503,23 @@ fn validate_content<'a>(
                 rows: paired_rows,
             })
         }
-        FragmentKind::Image { src, .. } => match pptx_kind(src) {
-            Some(PptxImageKind::Native(kind)) => {
-                let MeasuredContent::Picture { src: measured_src } = content else {
-                    return Err(wrong_kind());
-                };
-                if measured_src != src.as_str() {
-                    return Err(location.error("picture source differs from resolved IR asset"));
-                }
-                Ok(ValidatedContent::Picture { src, kind })
+        ContentKind::Picture(kind) => {
+            let FragmentKind::Image { src, .. } = source.kind() else {
+                unreachable!("only an IR image classifies as a native picture")
+            };
+            let MeasuredContent::Picture { src: measured_src } = content else {
+                return Err(wrong_kind());
+            };
+            if measured_src != src.as_str() {
+                return Err(location.error("picture source differs from resolved IR asset"));
             }
-            Some(PptxImageKind::NeedsCapture) => {
-                if !matches!(content, MeasuredContent::Raster {}) {
-                    return Err(wrong_kind());
-                }
-                Ok(ValidatedContent::Raster)
-            }
-            None => Err(location.error("unsupported resolved image extension")),
-        },
-        FragmentKind::Math { .. }
-        | FragmentKind::EmbedCard { .. }
-        | FragmentKind::GenericEmbedCard { .. } => {
+            Ok(ValidatedContent::Picture { src, kind })
+        }
+        ContentKind::Raster => {
             if !matches!(content, MeasuredContent::Raster {}) {
                 return Err(wrong_kind());
             }
             Ok(ValidatedContent::Raster)
-        }
-        FragmentKind::SlotGroup { .. } => {
-            Err(location.error("unexpanded slot group in retained IR"))
         }
     }
 }

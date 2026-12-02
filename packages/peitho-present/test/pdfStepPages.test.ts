@@ -1,6 +1,16 @@
 import { expect, it, vi } from "vitest";
 import { expandRevealStepPages } from "../src/pdfStepPages";
 
+it("stamps the Rust step position on clones, originals, and zero-step pages", () => {
+  document.body.innerHTML = `
+    <div class="peitho-slide-wrap"><section class="peitho-slide" data-slide-key="steps" data-peitho-step="99"></section></div>
+    <div class="peitho-slide-wrap"><section class="peitho-slide" data-slide-key="plain"></section></div>`;
+  expandRevealStepPages(document, [{ key: "steps", revealSteps: 2 }, { key: "plain", revealSteps: 0 }]);
+  expect(Array.from(document.querySelectorAll<HTMLElement>("section.peitho-slide"),
+    (slide) => [slide.dataset.slideKey, slide.dataset.peithoStep]))
+    .toEqual([["steps", "0"], ["steps", "1"], ["steps", "2"], ["plain", "0"]]);
+});
+
 it("expands stepped wraps in order and preserves logical page numbers", () => {
   document.body.innerHTML = `
     <div id="stepped" class="peitho-slide-wrap">

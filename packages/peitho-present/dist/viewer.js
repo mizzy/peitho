@@ -353,9 +353,11 @@ ${text}
         );
       }
       const stepCount = validatedRevealStepCount(metadata);
+      slide.dataset.peithoStep = String(stepCount);
       if (stepCount === 0) continue;
       for (let step = 0; step < stepCount; step += 1) {
         const copy = wrap.cloneNode(true);
+        copy.querySelector("section.peitho-slide").dataset.peithoStep = String(step);
         copyCanvasBitmaps(wrap, copy, metadata.key);
         applyStepState(copy, step);
         wrap.before(copy);

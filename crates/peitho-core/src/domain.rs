@@ -1501,6 +1501,10 @@ pub struct RenderedSlide {
 }
 
 impl RenderedSlide {
+    pub(crate) fn checked(&self) -> &CheckedSlide<ResolvedImagePath> {
+        &self.checked
+    }
+
     pub(crate) fn new(checked: CheckedSlide<ResolvedImagePath>, html: String) -> Self {
         Self { checked, html }
     }

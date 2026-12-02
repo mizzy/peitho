@@ -77,10 +77,12 @@ export function expandRevealStepPages(
     }
 
     const stepCount = validatedRevealStepCount(metadata);
+    slide.dataset.peithoStep = String(stepCount);
     if (stepCount === 0) continue;
 
     for (let step = 0; step < stepCount; step += 1) {
       const copy = wrap.cloneNode(true) as HTMLElement;
+      copy.querySelector<HTMLElement>("section.peitho-slide")!.dataset.peithoStep = String(step);
       copyCanvasBitmaps(wrap, copy, metadata.key);
       // Other script-set property values and later async changes reach only the final page.
       applyStepState(copy, step);
