@@ -24,7 +24,9 @@ two-face.workspace = true
 ts-rs = { workspace = true, optional = true }
 url.workspace = true
 walkdir.workspace = true
+zip.workspace = true
 
 [dev-dependencies]
+roxmltree.workspace = true
 tempfile.workspace = true
 ts-rs.workspace = true
