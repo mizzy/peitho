@@ -11,7 +11,7 @@ use super::{layout, master};
 use crate::Result;
 
 pub(super) const SLIDE_NUMBER_NAME: &str = "Slide number";
-pub(crate) const NOTES_BODY_INDEX: u32 = 1;
+pub(super) const NOTES_BODY_INDEX: u32 = 1;
 
 /// A rejected value at the boundary into the typed design model.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,33 +29,34 @@ fn is_xml_character(character: char) -> bool {
     matches!(character, '\t' | '\n' | '\r' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}')
 }
 
-macro_rules! nonempty_text {
-    ($name:ident, $description:literal, $error:literal) => {
-        #[doc = $description]
-        #[derive(Clone, Debug, PartialEq, Eq)]
-        pub struct $name(String);
-
-        impl $name {
-            pub fn new(value: impl Into<String>) -> std::result::Result<Self, InvalidDesignValue> {
-                let value = value.into();
-                if value.trim().is_empty() || !value.chars().all(is_xml_character) {
-                    return Err(InvalidDesignValue(format!($error, value)));
-                }
-                Ok(Self(value))
-            }
-
-            pub fn as_str(&self) -> &str {
-                &self.0
-            }
-        }
-    };
+fn check_nonempty_xml_text(
+    value: &str,
+    label: &str,
+) -> std::result::Result<(), InvalidDesignValue> {
+    if value.trim().is_empty() || !value.chars().all(is_xml_character) {
+        return Err(InvalidDesignValue(format!(
+            "{label} {value:?} must be non-empty XML text"
+        )));
+    }
+    Ok(())
 }
 
-nonempty_text!(
-    Name,
-    "A non-empty, XML-safe layout or placeholder name.",
-    "design name {:?} must be non-empty XML text"
-);
+/// A non-empty, XML-safe layout or placeholder name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Name(String);
+
+impl Name {
+    pub fn new(value: impl Into<String>) -> std::result::Result<Self, InvalidDesignValue> {
+        let value = value.into();
+        check_nonempty_xml_text(&value, "design name")?;
+        Ok(Self(value))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// A resolved, non-empty font family, excluding DrawingML theme-font references.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Typeface(String);
@@ -63,11 +64,7 @@ pub struct Typeface(String);
 impl Typeface {
     pub fn new(value: impl Into<String>) -> std::result::Result<Self, InvalidDesignValue> {
         let value = value.into();
-        if value.trim().is_empty() || !value.chars().all(is_xml_character) {
-            return Err(InvalidDesignValue(format!(
-                "typeface {value:?} must be non-empty XML text"
-            )));
-        }
+        check_nonempty_xml_text(&value, "typeface")?;
         if value.starts_with('+') {
             return Err(InvalidDesignValue(format!(
                 "typeface {value:?} is a DrawingML theme-font reference; use a resolved typeface"

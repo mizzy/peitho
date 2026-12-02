@@ -4,7 +4,7 @@ use super::design::{
     Bullet, DesignInput, FontPair, FontSize, LineSpacing, ParagraphIndent, Rect, TextAlignment,
     TextSpacing, TextStyle, TextStyles, ThemeInput, NOTES_BODY_INDEX,
 };
-use super::layout::{notes_placeholder_shape, xml_attribute, PlaceholderType, GROUP};
+use super::layout::{shape_xml, xml_attribute, PlaceholderType, GROUP};
 use super::package::SplitXml;
 
 const COLOR_MAP: &str = "<p:clrMap bg1=\"lt1\" tx1=\"dk1\" bg2=\"lt2\" tx2=\"dk2\" accent1=\"accent1\" accent2=\"accent2\" accent3=\"accent3\" accent4=\"accent4\" accent5=\"accent5\" accent6=\"accent6\" hlink=\"hlink\" folHlink=\"folHlink\"/>";
@@ -75,13 +75,7 @@ pub(super) fn notes_master(input: &DesignInput) -> String {
             Some(&styles),
         ),
     ] {
-        shapes.push_str(&notes_placeholder_shape(
-            label,
-            index,
-            kind,
-            frame,
-            text_styles,
-        ));
+        shapes.push_str(&shape_xml(label, index, kind, frame, text_styles));
     }
     format!("<p:cSld>{}<p:spTree>{GROUP}{shapes}</p:spTree></p:cSld>{COLOR_MAP}<p:notesStyle>{}</p:notesStyle>", background(input), text_styles(&styles))
 }

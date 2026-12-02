@@ -15,9 +15,9 @@ pub(super) const GROUP: &str = concat!(
 
 const SLIDE_NUMBER_FIELD_ID: &str = "{7D01B867-1873-4EE1-85C6-786748B35920}";
 
-/// DrawingML placeholder types, including the notes-only slide image.
+/// PresentationML `ST_PlaceholderType`, including the notes-only slide image.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PlaceholderType {
+pub(super) enum PlaceholderType {
     Title,
     Body,
     Picture,
@@ -37,7 +37,7 @@ impl From<PlaceholderKind> for PlaceholderType {
 }
 
 impl PlaceholderType {
-    pub(super) fn as_str(self) -> &'static str {
+    fn as_str(self) -> &'static str {
         match self {
             Self::Title => "title",
             Self::Body => "body",
@@ -144,17 +144,7 @@ fn placeholder_shape(placeholder: &Placeholder) -> String {
     )
 }
 
-pub(super) fn notes_placeholder_shape(
-    name: &str,
-    index: u32,
-    kind: PlaceholderType,
-    frame: Rect,
-    styles: Option<&TextStyles>,
-) -> String {
-    shape_xml(name, index, kind, frame, styles)
-}
-
-fn shape_xml(
+pub(super) fn shape_xml(
     name: &str,
     index: u32,
     kind: PlaceholderType,

@@ -110,23 +110,25 @@ func check(_ file: URL, applicationURL: URL, timeout: TimeInterval) -> (FileStat
     while result.get() == nil && ProcessInfo.processInfo.systemUptime < deadline { tick() }
     let launch = result.get()
     guard let (application, error) = launch, let application else {
-        if ProcessInfo.processInfo.systemUptime >= deadline {
-            diagnostic("PowerPoint launch timed out for \(file.path). A PowerPoint instance may still be running.")
+        if let launch {
+            diagnostic("PowerPoint launch failed for \(file.path): \(launch.1?.localizedDescription ?? "no application returned")")
         } else {
-            diagnostic("PowerPoint launch failed for \(file.path): \(launch?.1?.localizedDescription ?? "no application returned")")
+            diagnostic("PowerPoint launch timed out for \(file.path). A PowerPoint instance may still be running.")
         }
         return (.timeout, false)
     }
+    if let error { diagnostic("PowerPoint launch reported: \(error.localizedDescription)") }
     let pid = application.processIdentifier
     guard pid > 0 else {
         diagnostic("Invalid PowerPoint PID \(pid) for \(file.path); refusing to inspect or stop it.")
         return (.timeout, false)
     }
     if ProcessInfo.processInfo.systemUptime >= deadline {
-        diagnostic("PowerPoint launch timed out for \(file.path). A PowerPoint instance may still be running.")
+        if error == nil {
+            diagnostic("PowerPoint launch timed out for \(file.path). A PowerPoint instance may still be running.")
+        }
         return (.timeout, quit(application, pid: pid))
     }
-    if let error { diagnostic("PowerPoint launch reported: \(error.localizedDescription)") }
     var state = FileState.timeout
     var observation = StableWindowState()
     while !application.isTerminated && ProcessInfo.processInfo.systemUptime < deadline {
