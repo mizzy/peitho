@@ -448,7 +448,8 @@ it.each([true, false])("capture_reports_image_failure_and_releases_wait (cached=
   options.root.querySelector("img")!.dispatchEvent(new Event("error"));
   await ready;
   expect(document.documentElement.hasAttribute("data-peitho-og-ready")).toBe(true);
-  expect(document.documentElement.getAttribute("data-peitho-og-error")).toContain("broken.png");
+  expect(document.documentElement.getAttribute("data-peitho-og-error"))
+    .toBe(`Unable to load capture image: ${new URL("broken.png", document.baseURI).href}`);
 });
 
 it("capture_closes_the_image_complete_listener_race", async () => {
