@@ -8,6 +8,13 @@ use zip::ZipArchive;
 
 const CONTENT_TYPES: &str = "http://schemas.openxmlformats.org/package/2006/content-types";
 const RELATIONSHIPS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+const P: &str = "http://schemas.openxmlformats.org/presentationml/2006/main";
+
+struct Relationship {
+    kind: String,
+    target: Option<String>,
+}
 
 pub fn assert_package_structure(bytes: &[u8]) -> Result<(), String> {
     let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(|error| error.to_string())?;
@@ -35,6 +42,7 @@ pub fn assert_package_structure(bytes: &[u8]) -> Result<(), String> {
     }
 
     let mut parts = BTreeMap::new();
+    let mut part_names = BTreeSet::new();
     for index in 0..archive.len() {
         let mut file = archive.by_index(index).map_err(|error| error.to_string())?;
         let name = file.name().to_owned();
@@ -42,6 +50,9 @@ pub fn assert_package_structure(bytes: &[u8]) -> Result<(), String> {
             continue;
         }
         check_part_name(&name)?;
+        if !part_names.insert(name.to_ascii_lowercase()) {
+            return Err(format!("duplicate part name: {name}"));
+        }
         let mut content = Vec::new();
         file.read_to_end(&mut content)
             .map_err(|error| format!("{name}: {error}"))?;
@@ -81,17 +92,29 @@ pub fn assert_package_structure(bytes: &[u8]) -> Result<(), String> {
             _ => return Err("unknown content type element".into()),
         }
     }
-    for name in parts
-        .keys()
-        .filter(|name| name.as_str() != "[Content_Types].xml")
-    {
+    let mut documents = BTreeMap::new();
+    for name in parts.keys() {
+        if name == "[Content_Types].xml" {
+            continue;
+        }
         let extension = name
             .rsplit_once('.')
             .map(|(_, extension)| extension.to_ascii_lowercase());
-        if !overrides.contains_key(name.as_str())
-            && !extension.is_some_and(|extension| defaults.contains_key(&extension))
+        let content_type = overrides
+            .get(name.as_str())
+            .or_else(|| {
+                extension
+                    .as_ref()
+                    .and_then(|extension| defaults.get(extension))
+            })
+            .ok_or_else(|| format!("missing content type: {name}"))?;
+        if extension
+            .as_deref()
+            .is_some_and(|extension| matches!(extension, "xml" | "rels"))
+            || matches!(*content_type, "application/xml" | "text/xml")
+            || content_type.ends_with("+xml")
         {
-            return Err(format!("missing content type: {name}"));
+            documents.insert(name.as_str(), parse_xml(&parts, name)?);
         }
     }
 
@@ -99,19 +122,20 @@ pub fn assert_package_structure(bytes: &[u8]) -> Result<(), String> {
         return Err("missing root relationships".into());
     }
     let mut edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut relationships_by_source = BTreeMap::new();
     for name in parts.keys().filter(|name| name.ends_with(".rels")) {
         let source = relationship_source(name)?;
         if !source.is_empty() && !parts.contains_key(&source) {
             return Err(format!("relationship source does not exist: {name}"));
         }
-        let relationships = parse_xml(&parts, name)?;
+        let relationships = &documents[name.as_str()];
         if !relationships
             .root_element()
             .has_tag_name((RELATIONSHIPS, "Relationships"))
         {
             return Err(format!("invalid relationships root: {name}"));
         }
-        let mut ids = BTreeSet::new();
+        let mut by_id = BTreeMap::new();
         for node in relationships
             .root_element()
             .children()
@@ -124,24 +148,114 @@ pub fn assert_package_structure(bytes: &[u8]) -> Result<(), String> {
             if id.is_empty() {
                 return Err(format!("empty relationship id in {name}"));
             }
-            if !ids.insert(id) {
+            if by_id.contains_key(id) {
                 return Err(format!("duplicate relationship id in {name}: {id}"));
             }
-            attribute(node, "Type")?;
+            let kind = attribute(node, "Type")?;
             let target = attribute(node, "Target")?;
-            match node.attribute("TargetMode") {
-                Some("External") => continue,
-                None | Some("Internal") => {}
+            let target = match node.attribute("TargetMode") {
+                Some("External") => None,
+                None | Some("Internal") => Some(resolve_target(&source, target)?),
                 Some(mode) => return Err(format!("unknown relationship target mode: {mode}")),
+            };
+            if let Some(target) = &target {
+                if !parts.contains_key(target) {
+                    return Err(format!("missing target from {name}: {target}"));
+                }
+                if target == "[Content_Types].xml" || target.ends_with(".rels") {
+                    return Err(format!("relationship targets OPC infrastructure: {target}"));
+                }
+                edges
+                    .entry(source.clone())
+                    .or_default()
+                    .push(target.clone());
             }
-            let target = resolve_target(&source, target)?;
-            if !parts.contains_key(&target) {
-                return Err(format!("missing target from {name}: {target}"));
+            by_id.insert(
+                id.to_owned(),
+                Relationship {
+                    kind: kind.to_owned(),
+                    target,
+                },
+            );
+        }
+        relationships_by_source.insert(source, by_id);
+    }
+
+    let office_documents: Vec<_> = relationships_by_source[""]
+        .values()
+        .filter(|relationship| relationship.kind == format!("{R}/officeDocument"))
+        .filter_map(|relationship| relationship.target.as_deref())
+        .collect();
+    if office_documents.is_empty() {
+        return Err("missing officeDocument relationship".into());
+    }
+    for office_document in office_documents {
+        if !relationships_by_source
+            .get(office_document)
+            .is_some_and(|relationships| {
+                relationships.values().any(|relationship| {
+                    relationship.kind == format!("{R}/slideMaster") && relationship.target.is_some()
+                })
+            })
+        {
+            return Err(format!(
+                "officeDocument has no slideMaster relationship: {office_document}"
+            ));
+        }
+    }
+
+    let mut slide_ids = BTreeSet::new();
+    let mut master_layout_ids = BTreeSet::new();
+    for (name, document) in &documents {
+        let relationships = relationships_by_source.get(*name);
+        for node in document.descendants().filter(Node::is_element) {
+            for attribute in node
+                .attributes()
+                .filter(|attribute| attribute.namespace() == Some(R))
+            {
+                let id = attribute.value();
+                if !relationships.is_some_and(|relationships| relationships.contains_key(id)) {
+                    return Err(format!("unresolved relationship in {name}: {id}"));
+                }
             }
-            if target == "[Content_Types].xml" || target.ends_with(".rels") {
-                return Err(format!("relationship targets OPC infrastructure: {target}"));
+            if node.tag_name().namespace() != Some(P) {
+                continue;
             }
-            edges.entry(source.clone()).or_default().push(target);
+            let tag = node.tag_name().name();
+            let kind = match tag {
+                "sldId" => "slide",
+                "sldMasterId" => "slideMaster",
+                "sldLayoutId" => "slideLayout",
+                "notesMasterId" => "notesMaster",
+                _ => continue,
+            };
+            let id = node
+                .attribute((R, "id"))
+                .ok_or_else(|| format!("missing relationship id on {tag} in {name}"))?;
+            let relationship = &relationships.unwrap()[id];
+            if relationship.kind != format!("{R}/{kind}") || relationship.target.is_none() {
+                return Err(format!(
+                    "{tag} relationship type in {name}: {}",
+                    relationship.kind
+                ));
+            }
+            let (list_tag, ids, label) = match tag {
+                "sldId" => ("sldIdLst", &mut slide_ids, "slide"),
+                "sldMasterId" => ("sldMasterIdLst", &mut master_layout_ids, "master/layout"),
+                "sldLayoutId" => ("sldLayoutIdLst", &mut master_layout_ids, "master/layout"),
+                _ => continue,
+            };
+            if node
+                .parent()
+                .is_some_and(|parent| parent.has_tag_name((P, list_tag)))
+            {
+                let id = attribute(node, "id")?
+                    .parse::<u32>()
+                    .map_err(|error| format!("invalid {label} id in {name}: {error}"))?;
+                if !ids.insert(id) {
+                    return Err(format!("duplicate {label} id in {name}: {id}"));
+                }
+            }
         }
     }
 

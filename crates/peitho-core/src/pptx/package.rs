@@ -3,6 +3,8 @@
 //! XML bodies supply the children of a part's root element. The package owns
 //! the root, namespaces, relationship graph, and presentation/master ID lists.
 //! Schema validation of the supplied children belongs to the part emitters.
+//! Relationship IDs become strings inside caller-written bodies, so resolution
+//! against each part's own relationships is enforced by the checker, not types.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -17,6 +19,7 @@ const A: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
 const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const OPC: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
 const CONTENT_TYPES: &str = "http://schemas.openxmlformats.org/package/2006/content-types";
+const XML_DECLARATION: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>";
 
 // Both the package and every handle are invariant in the generative brand.
 type Brand<'package> = PhantomData<fn(&'package ()) -> &'package ()>;
@@ -45,7 +48,6 @@ handles!(
     MasterHandle,
     LayoutHandle,
     SlideHandle,
-    NotesMasterHandle,
     NotesSlideHandle,
     MediaHandle,
 );
@@ -82,11 +84,10 @@ impl MediaKind {
     }
 }
 
-/// Child XML surrounding a package-generated ID list.
+/// Master child XML surrounding its package-generated layout ID list.
 ///
-/// For a presentation, put size/default-text-style children after the lists.
-/// For a master, put `cSld`/`clrMap` before the layout list and `txStyles` after
-/// it. Other parts take plain strings; they have no generated lists.
+/// Put `cSld`/`clrMap` before the list and `txStyles` after it. Other parts take
+/// plain strings; presentation children follow all package-generated ID lists.
 #[derive(Default)]
 pub struct SplitXml {
     before_ids: String,
@@ -164,7 +165,7 @@ impl<'package> PartWriter<'_, 'package> {
     ///
     /// ```compile_fail
     /// use peitho_core::pptx::package::{Package, SplitXml};
-    /// Package::build(SplitXml::default(), "", "", |_| "", |mut package| {
+    /// Package::build("", "", "", |_| "", |mut package| {
     ///     package.add_master(|body| {
     ///         body.add_external_hyperlink("https://example.com/");
     ///         SplitXml::default()
@@ -187,7 +188,7 @@ impl<'package> PartWriter<'_, 'package> {
 ///
 /// ```
 /// use peitho_core::pptx::package::{Package, SplitXml};
-/// let bytes = Package::build(SplitXml::default(), "<a:themeElements/>", "<a:themeElements/>", |_| "<p:cSld/>", |mut package| {
+/// let bytes = Package::build("", "<a:themeElements/>", "<a:themeElements/>", |_| "<p:cSld/>", |mut package| {
 ///     let master = package.add_master(|_| SplitXml::new("<p:cSld/>", ""));
 ///     package.add_layout(master, |_| "<p:cSld/>");
 ///     // The design half can serialize before any slides exist.
@@ -196,18 +197,27 @@ impl<'package> PartWriter<'_, 'package> {
 /// assert!(bytes.starts_with(b"PK"));
 /// ```
 ///
-/// A presentation body must explicitly split children around its ID lists:
+/// A handle cannot escape as the build scope's return value:
 ///
 /// ```compile_fail
 /// use peitho_core::pptx::package::{Package, SplitXml};
-/// Package::build("<p:sldSz/>", "", "", |_| "", |_| ());
+/// let master = Package::build("", "", "", |_| "", |mut package| {
+///     package.add_master(|_| SplitXml::default())
+/// });
 /// ```
 ///
-/// A master body must also explicitly split its children:
+/// A presentation takes only an after-lists body; split bodies belong to masters:
 ///
 /// ```compile_fail
 /// use peitho_core::pptx::package::{Package, SplitXml};
-/// Package::build(SplitXml::default(), "", "", |_| "", |mut package| {
+/// Package::build(SplitXml::new("<p:sldSz/>", ""), "", "", |_| "", |_| ());
+/// ```
+///
+/// A master body must explicitly split its children:
+///
+/// ```compile_fail
+/// use peitho_core::pptx::package::{Package, SplitXml};
+/// Package::build("", "", "", |_| "", |mut package| {
 ///     package.add_master(|_| "<p:cSld/>");
 /// });
 /// ```
@@ -216,9 +226,9 @@ impl<'package> PartWriter<'_, 'package> {
 ///
 /// ```compile_fail
 /// use peitho_core::pptx::package::{Package, SplitXml};
-/// Package::build(SplitXml::default(), "", "", |_| "", |mut first| {
+/// Package::build("", "", "", |_| "", |mut first| {
 ///     let master = first.add_master(|_| SplitXml::default());
-///     Package::build(SplitXml::default(), "", "", |_| "", |mut second| {
+///     Package::build("", "", "", |_| "", |mut second| {
 ///         second.add_layout(master, |_| "<p:cSld/>");
 ///     });
 /// });
@@ -228,13 +238,13 @@ impl<'package> PartWriter<'_, 'package> {
 ///
 /// ```compile_fail
 /// use peitho_core::pptx::package::{MediaKind, Package, SplitXml};
-/// Package::build(SplitXml::default(), "", "", |_| "", |mut first| {
+/// Package::build("", "", "", |_| "", |mut first| {
 ///     let mut image = None;
 ///     first.add_master(|body| {
 ///         image = Some(body.add_media(b"image", MediaKind::Png).0);
 ///         SplitXml::default()
 ///     });
-///     Package::build(SplitXml::default(), "", "", |_| "", |mut second| {
+///     Package::build("", "", "", |_| "", |mut second| {
 ///         second.add_master(|body| {
 ///             body.attach_media(image.unwrap());
 ///             SplitXml::default()
@@ -247,7 +257,7 @@ impl<'package> PartWriter<'_, 'package> {
 ///
 /// ```compile_fail
 /// use peitho_core::pptx::package::{MediaKind, Package, SplitXml};
-/// Package::build(SplitXml::default(), "", "", |_| "", |mut package| {
+/// Package::build("", "", "", |_| "", |mut package| {
 ///     package.add_media(b"image", MediaKind::Png);
 /// });
 /// ```
@@ -264,8 +274,10 @@ impl<'package> Package<'package> {
     /// theme, standard properties, and metadata before entering the build scope.
     /// Bodies supply root-element children; the notes-master writer also gets
     /// an owner for media and hyperlinks. Both theme bodies may be identical.
+    /// Presentation children follow its generated master, notes-master and slide
+    /// ID lists, which must precede all other children in `CT_Presentation`.
     pub fn build<Output, NotesBody: Into<String>>(
-        presentation_body: SplitXml,
+        presentation_body: impl Into<String>,
         theme_body: impl Into<String>,
         notes_master_theme_body: impl Into<String>,
         notes_master_body: impl for<'brand> FnOnce(&mut PartWriter<'_, 'brand>) -> NotesBody,
@@ -275,18 +287,18 @@ impl<'package> Package<'package> {
         let presentation = registry.add_owned(
             None,
             ContentKind::Presentation,
-            PartBody::Xml(presentation_body),
+            PartBody::Xml(presentation_body.into()),
         );
         let theme = registry.add_owned(
             Some(presentation),
             ContentKind::Theme,
-            PartBody::Xml(SplitXml::new(theme_body, "")),
+            PartBody::Xml(theme_body.into()),
         );
         let notes_master = registry.add_xml(Some(presentation), ContentKind::NotesMaster);
         registry.add_owned(
             Some(notes_master),
             ContentKind::Theme,
-            PartBody::Xml(SplitXml::new(notes_master_theme_body, "")),
+            PartBody::Xml(notes_master_theme_body.into()),
         );
         for kind in [
             ContentKind::PresProps,
@@ -298,19 +310,18 @@ impl<'package> Package<'package> {
         registry.add_owned(
             None,
             ContentKind::CoreProperties,
-            PartBody::Xml(SplitXml::new(
+            PartBody::Xml(
                 concat!(
                     "<dc:creator>Peitho</dc:creator><cp:lastModifiedBy>Peitho</cp:lastModifiedBy>",
                     "<dcterms:created xsi:type=\"dcterms:W3CDTF\">1980-01-01T00:00:00Z</dcterms:created>",
                     "<dcterms:modified xsi:type=\"dcterms:W3CDTF\">1980-01-01T00:00:00Z</dcterms:modified>"
-                ),
-                "",
-            )),
+                ).into(),
+            ),
         );
         registry.add_owned(
             None,
             ContentKind::AppProperties,
-            PartBody::Xml(SplitXml::new("<Application>Peitho</Application>", "")),
+            PartBody::Xml("<Application>Peitho</Application>".into()),
         );
         let mut package = Package {
             registry,
@@ -320,13 +331,9 @@ impl<'package> Package<'package> {
             brand: PhantomData,
         };
         package.write_body(notes_master, |writer| {
-            SplitXml::new(notes_master_body(writer), "")
+            PartBody::Xml(notes_master_body(writer).into())
         });
         build(package)
-    }
-
-    pub fn notes_master(&self) -> NotesMasterHandle<'package> {
-        NotesMasterHandle::new(self.notes_master)
     }
 
     pub fn add_master(
@@ -341,7 +348,7 @@ impl<'package> Package<'package> {
             RelationshipKind::Theme,
             Target::Internal(self.theme),
         );
-        self.write_body(master, body);
+        self.write_body(master, |writer| PartBody::Master(body(writer)));
         MasterHandle::new(master)
     }
 
@@ -358,7 +365,7 @@ impl<'package> Package<'package> {
             RelationshipKind::Master,
             Target::Internal(master.part),
         );
-        self.write_body(layout, |writer| SplitXml::new(body(writer), ""));
+        self.write_body(layout, |writer| PartBody::Xml(body(writer).into()));
         LayoutHandle::new(layout)
     }
 
@@ -375,14 +382,14 @@ impl<'package> Package<'package> {
             RelationshipKind::Layout,
             Target::Internal(layout.part),
         );
-        self.write_body(slide, |writer| SplitXml::new(body(writer), ""));
+        self.write_body(slide, |writer| PartBody::Xml(body(writer).into()));
         SlideHandle::new(slide)
     }
 
+    /// Add notes using this package's single notes master.
     pub fn add_notes<B: Into<String>>(
         &mut self,
         slide: SlideHandle<'package>,
-        master: NotesMasterHandle<'package>,
         body: impl FnOnce(&mut PartWriter<'_, 'package>) -> B,
     ) -> Result<NotesSlideHandle<'package>, NotesAlreadyPresent> {
         if self.registry.parts[slide.part.0]
@@ -404,23 +411,23 @@ impl<'package> Package<'package> {
         self.registry.relate(
             Some(notes.part),
             RelationshipKind::NotesMaster,
-            Target::Internal(master.part),
+            Target::Internal(self.notes_master),
         );
-        self.write_body(notes.part, |writer| SplitXml::new(body(writer), ""));
+        self.write_body(notes.part, |writer| PartBody::Xml(body(writer).into()));
         Ok(notes)
     }
 
     fn write_body(
         &mut self,
         owner: PartId,
-        body: impl FnOnce(&mut PartWriter<'_, 'package>) -> SplitXml,
+        body: impl FnOnce(&mut PartWriter<'_, 'package>) -> PartBody,
     ) {
         let xml = body(&mut PartWriter {
             registry: &mut self.registry,
             owner,
             brand: PhantomData,
         });
-        self.registry.parts[owner.0].body = PartBody::Xml(xml);
+        self.registry.parts[owner.0].body = xml;
     }
 
     /// Serialize canonical, sorted entries with fixed metadata and deflate level.
@@ -436,7 +443,9 @@ impl<'package> Package<'package> {
         );
         for (index, part) in self.registry.parts.iter().enumerate() {
             let content = match &part.body {
-                PartBody::Xml(body) => Cow::Owned(self.registry.part_xml(part, body).into_bytes()),
+                PartBody::Xml(_) | PartBody::Master(_) => {
+                    Cow::Owned(self.registry.part_xml(part).into_bytes())
+                }
                 PartBody::Media(bytes) => Cow::Borrowed(bytes.as_slice()),
             };
             entries.insert(part.name.clone(), content);
@@ -643,7 +652,8 @@ struct Relationship {
 }
 
 enum PartBody {
-    Xml(SplitXml),
+    Xml(String),
+    Master(SplitXml),
     Media(Vec<u8>),
 }
 
@@ -673,7 +683,7 @@ impl Default for Registry {
 
 impl Registry {
     fn add_xml(&mut self, owner: Option<PartId>, kind: ContentKind) -> PartId {
-        self.add_owned(owner, kind, PartBody::Xml(SplitXml::default()))
+        self.add_owned(owner, kind, PartBody::Xml(String::new()))
     }
 
     // Every registration requires an existing owner or the package root, and
@@ -748,7 +758,7 @@ impl Registry {
                 }
             }
         }
-        let mut xml = format!("<Types xmlns=\"{CONTENT_TYPES}\">");
+        let mut xml = format!("{XML_DECLARATION}<Types xmlns=\"{CONTENT_TYPES}\">");
         for (extension, content_type) in defaults {
             xml.push_str(&format!(
                 "<Default Extension=\"{extension}\" ContentType=\"{content_type}\"/>"
@@ -771,7 +781,7 @@ impl Registry {
             ),
             None => ("", &self.root_relationships),
         };
-        let mut xml = format!("<Relationships xmlns=\"{OPC}\">");
+        let mut xml = format!("{XML_DECLARATION}<Relationships xmlns=\"{OPC}\">");
         for relationship in relationships {
             let (target, mode) = match &relationship.target {
                 Target::Internal(target) => {
@@ -819,7 +829,12 @@ impl Registry {
         }
     }
 
-    fn part_xml(&self, part: &Part, body: &SplitXml) -> String {
+    fn part_xml(&self, part: &Part) -> String {
+        let (before_ids, after_ids) = match &part.body {
+            PartBody::Master(body) => (body.before_ids.as_str(), body.after_ids.as_str()),
+            PartBody::Xml(body) => ("", body.as_str()),
+            PartBody::Media(_) => unreachable!("media has no XML body"),
+        };
         let root = part.kind.root();
         let attributes = match part.kind {
             ContentKind::CoreProperties => concat!(
@@ -835,7 +850,7 @@ impl Registry {
             ContentKind::TableStyles => " def=\"{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}\"",
             _ => "",
         };
-        let mut xml = format!("<{root} {attributes}{extra}>{}", body.before_ids);
+        let mut xml = format!("{XML_DECLARATION}<{root} {attributes}{extra}>{before_ids}");
         match part.kind {
             ContentKind::Presentation => {
                 xml.push_str(&self.id_list(
@@ -860,7 +875,7 @@ impl Registry {
             )),
             _ => {}
         }
-        xml.push_str(&body.after_ids);
+        xml.push_str(after_ids);
         xml.push_str(&format!("</{root}>"));
         xml
     }
