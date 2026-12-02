@@ -141,7 +141,6 @@ fn placeholder_shape(placeholder: &Placeholder) -> String {
         placeholder.kind.into(),
         placeholder.frame,
         placeholder.text_styles.as_ref(),
-        placeholder.reference_xml(),
     )
 }
 
@@ -152,7 +151,7 @@ pub(super) fn notes_placeholder_shape(
     frame: Rect,
     styles: Option<&TextStyles>,
 ) -> String {
-    shape_xml(name, index, kind, frame, styles, kind.reference_xml(index))
+    shape_xml(name, index, kind, frame, styles)
 }
 
 fn shape_xml(
@@ -161,8 +160,8 @@ fn shape_xml(
     kind: PlaceholderType,
     frame: Rect,
     styles: Option<&TextStyles>,
-    reference_xml: String,
 ) -> String {
+    let reference_xml = kind.reference_xml(index);
     let shape_id = index
         .checked_add(2)
         .expect("OOXML shape ID range exhausted");

@@ -11,6 +11,7 @@ use super::{layout, master};
 use crate::Result;
 
 pub(super) const SLIDE_NUMBER_NAME: &str = "Slide number";
+pub(crate) const NOTES_BODY_INDEX: u32 = 1;
 
 /// A rejected value at the boundary into the typed design model.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,11 +56,30 @@ nonempty_text!(
     "A non-empty, XML-safe layout or placeholder name.",
     "design name {:?} must be non-empty XML text"
 );
-nonempty_text!(
-    Typeface,
-    "A resolved, non-empty font family, never an empty theme-font fallback.",
-    "typeface {:?} must be non-empty XML text"
-);
+/// A resolved, non-empty font family, excluding DrawingML theme-font references.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Typeface(String);
+
+impl Typeface {
+    pub fn new(value: impl Into<String>) -> std::result::Result<Self, InvalidDesignValue> {
+        let value = value.into();
+        if value.trim().is_empty() || !value.chars().all(is_xml_character) {
+            return Err(InvalidDesignValue(format!(
+                "typeface {value:?} must be non-empty XML text"
+            )));
+        }
+        if value.starts_with('+') {
+            return Err(InvalidDesignValue(format!(
+                "typeface {value:?} is a DrawingML theme-font reference; use a resolved typeface"
+            )));
+        }
+        Ok(Self(value))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
 
 /// An opaque RGB color; all three channels are representable without parsing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -440,6 +460,12 @@ impl LayoutInput {
         let mut first_title: Option<&str> = None;
         for placeholder in &placeholders {
             if !names.insert(placeholder.name.as_str()) {
+                if page_number.is_some() && placeholder.name.as_str() == SLIDE_NUMBER_NAME {
+                    return Err(InvalidDesignValue(format!(
+                        "placeholder name {SLIDE_NUMBER_NAME:?} is reserved for the page-number placeholder in layout {:?}",
+                        name.as_str()
+                    )));
+                }
                 return Err(InvalidDesignValue(format!(
                     "duplicate placeholder name {:?}",
                     placeholder.name.as_str()
@@ -567,12 +593,6 @@ pub enum PlaceholderKind {
     SlideNumber,
 }
 
-impl PlaceholderKind {
-    pub fn as_str(self) -> &'static str {
-        layout::PlaceholderType::from(self).as_str()
-    }
-}
-
 /// A placeholder identity and inheritance defaults, scoped by its `LayoutParts`.
 #[derive(Clone, Debug)]
 pub struct Placeholder {
@@ -634,6 +654,11 @@ pub struct DesignParts<'package> {
 }
 
 impl<'package> DesignParts<'package> {
+    /// Reference the notes master's body placeholder from a notes slide.
+    pub fn notes_body_reference_xml(&self) -> String {
+        layout::PlaceholderType::Body.reference_xml(NOTES_BODY_INDEX)
+    }
+
     pub fn first_layout(&self) -> &LayoutParts<'package> {
         &self.first_layout
     }

@@ -139,6 +139,7 @@ pub fn design_only_package() -> Vec<u8> {
 /// One slide per layout; all text inherits geometry and styles from its layout.
 pub fn minimal_package(with_notes: bool) -> Vec<u8> {
     design::build(&design_input(), |mut package, parts| {
+        let notes_body_reference = parts.notes_body_reference_xml();
         for layout in parts.layouts() {
         let slide = package.add_slide(layout.handle(), |_| {
             let mut shapes = String::new();
@@ -164,7 +165,7 @@ pub fn minimal_package(with_notes: bool) -> Vec<u8> {
         });
         if with_notes {
             package.add_notes(slide, |_| format!(
-                "<p:cSld><p:spTree>{GROUP}<p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"Notes\"/><p:cNvSpPr/><p:nvPr><p:ph type=\"body\" idx=\"1\"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Speaker notes</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>"
+                "<p:cSld><p:spTree>{GROUP}<p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"Notes\"/><p:cNvSpPr/><p:nvPr>{notes_body_reference}</p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Speaker notes</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>"
             )).unwrap();
         }
         }

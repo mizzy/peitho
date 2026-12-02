@@ -2,7 +2,7 @@
 
 use super::design::{
     Bullet, DesignInput, FontPair, FontSize, LineSpacing, ParagraphIndent, Rect, TextAlignment,
-    TextSpacing, TextStyle, TextStyles, ThemeInput,
+    TextSpacing, TextStyle, TextStyles, ThemeInput, NOTES_BODY_INDEX,
 };
 use super::layout::{notes_placeholder_shape, xml_attribute, PlaceholderType, GROUP};
 use super::package::SplitXml;
@@ -36,10 +36,10 @@ pub(super) fn slide_master(input: &DesignInput) -> SplitXml {
 pub(super) fn notes_master(input: &DesignInput) -> String {
     let styles = default_styles(input, false, 1200);
     let mut shapes = String::new();
-    // Notes pages use a fixed portrait size; body idx=1 is the notes-slide seam.
+    // Notes pages use a fixed portrait size and the shared notes-body identity.
     for (index, kind, label, frame, text_styles) in [
         (
-            1,
+            NOTES_BODY_INDEX,
             PlaceholderType::Body,
             "Notes body",
             Rect {

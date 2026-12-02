@@ -399,7 +399,9 @@ renderer reads `public_reveal`" sentence is updated in the same PR.
 - relationship ids and slide ids are allocated by the package, never by
   callers; `sldIdLst` order is the insertion order;
 - the notes master (with body/sldImg/sldNum placeholders including the
-  `type="body" idx="1"` notes slides reference), a handout-free minimal set,
+  `type="body" idx="1"` reference returned by `DesignParts::notes_body_reference_xml()`,
+  derived from the master's placeholder-type enum and shared index constant),
+  a handout-free minimal set,
   `presProps`, `viewProps`, and `tableStyles` are always emitted and wired;
 - part names use `ppt/...` canonical paths with a deterministic order, so the
   same deck produces byte-identical output.
@@ -461,7 +463,9 @@ by the structural checker, which requires exactly one theme relationship per
 master and rejects a theme part targeted by both a slide master and the notes
 master. The earlier suspects are kept as hygiene, not as #151 evidence: text
 styles carry real level properties because the layouts inherit from them, and
-typefaces are never empty because fonts are resolved.
+typefaces are never empty because fonts are resolved. `Typeface::new` also
+rejects a leading `+`, which DrawingML interprets as a theme-font reference,
+and includes the rejected value in its diagnostic.
 
 The notes-master title-placeholder measurement above is also pinned by the
 structural checker: every `p:ph` in a notes-master part must explicitly use
@@ -474,6 +478,8 @@ part to be targeted by the presentation's matching relationship, and every
 notes slide to use that presentation's notes master. Every `.rels` part must
 have content type `application/vnd.openxmlformats-package.relationships+xml`;
 invalid relationship sources return errors, including `[Content_Types].xml`.
+Namespace-qualified `cNvPr` elements must have distinct numeric `id` values
+within each part, including non-visual properties in DrawingML pictures.
 
 ## Verification
 

@@ -2135,6 +2135,198 @@ fn pptx_master_parts_prevent_151_regressions() {
     }
 }
 
+#[test]
+fn pptx_notes_body_reference_matches_master_and_notes_slides() {
+    use peitho_core::pptx::design;
+    let (bytes, reference) = design::build(&fixtures::design_input(), |package, parts| {
+        Ok((package.finish().unwrap(), parts.notes_body_reference_xml()))
+    })
+    .unwrap();
+    assert_eq!(reference, "<p:ph type=\"body\" idx=\"1\"/>");
+    for bytes in [bytes, fixtures::minimal_package(true)] {
+        assert_package_structure(&bytes).unwrap();
+        let parts = entries(&bytes);
+        for (name, _) in parts.iter().filter(|(name, _)| {
+            name == "ppt/notesMasters/notesMaster1.xml"
+                || (name.starts_with("ppt/notesSlides/") && name.ends_with(".xml"))
+        }) {
+            let body = xml(&parts, name);
+            let document = Document::parse(&body).unwrap();
+            let placeholders: Vec<_> = document
+                .descendants()
+                .filter(|node| node.has_tag_name("ph") && node.attribute("type") == Some("body"))
+                .collect();
+            assert_eq!(placeholders.len(), 1, "{name}");
+            assert_eq!(&body[placeholders[0].range()], reference, "{name}");
+        }
+    }
+}
+
+#[test]
+fn pptx_master_text_styles_use_major_titles_and_minor_body_fonts() {
+    use peitho_core::pptx::design::{self, DesignInput, FontPair, RgbColor, Typeface};
+    let input = fixtures::design_input();
+    let mut theme = input.theme().clone();
+    theme.fonts.major = FontPair {
+        latin: Typeface::new("Major Latin").unwrap(),
+        east_asian: Typeface::new("Major East Asian").unwrap(),
+    };
+    theme.fonts.minor = FontPair {
+        latin: Typeface::new("Minor Latin").unwrap(),
+        east_asian: Typeface::new("Minor East Asian").unwrap(),
+    };
+    theme.colors.light1 = RgbColor::new(0xaa, 0xbb, 0xcc);
+    let input = DesignInput::new(
+        input.slide_size(),
+        theme,
+        input.first_layout().clone(),
+        input.remaining_layouts().to_vec(),
+    )
+    .unwrap();
+    let bytes = design::build(&input, |package, _| Ok(package.finish().unwrap())).unwrap();
+    let parts = entries(&bytes);
+    let master = xml(&parts, "ppt/slideMasters/slideMaster1.xml");
+    let master = Document::parse(&master).unwrap();
+    for (tag, size, bold, latin, east_asian) in [
+        ("titleStyle", "4400", "1", "Major Latin", "Major East Asian"),
+        ("bodyStyle", "2400", "0", "Minor Latin", "Minor East Asian"),
+        ("otherStyle", "2400", "0", "Minor Latin", "Minor East Asian"),
+    ] {
+        let style = master
+            .descendants()
+            .find(|node| node.has_tag_name(tag))
+            .unwrap();
+        let runs: Vec<_> = style
+            .descendants()
+            .filter(|node| node.has_tag_name("defRPr"))
+            .collect();
+        assert_eq!(runs.len(), 3, "{tag}");
+        for run in runs {
+            assert_eq!(run.attribute("sz"), Some(size), "{tag}");
+            assert_eq!(run.attribute("b"), Some(bold), "{tag}");
+            for (font_tag, expected) in [("latin", latin), ("ea", east_asian)] {
+                let font = run
+                    .children()
+                    .find(|node| node.has_tag_name(font_tag))
+                    .unwrap();
+                assert_eq!(
+                    font.attribute("typeface"),
+                    Some(expected),
+                    "{tag}/{font_tag}"
+                );
+            }
+        }
+    }
+    let notes = xml(&parts, "ppt/notesMasters/notesMaster1.xml");
+    let notes = Document::parse(&notes).unwrap();
+    let slide = notes
+        .root_element()
+        .children()
+        .find(|node| node.has_tag_name("cSld"))
+        .unwrap();
+    let background = slide
+        .children()
+        .find(|node| node.has_tag_name("bg"))
+        .unwrap();
+    let color = background
+        .descendants()
+        .find(|node| node.has_tag_name("srgbClr"))
+        .unwrap();
+    assert_eq!(color.attribute("val"), Some("AABBCC"));
+}
+
+#[test]
+fn pptx_layout_text_bodies_have_top_anchor_zero_insets_and_no_autofit() {
+    let bytes = fixtures::design_only_package();
+    let parts = entries(&bytes);
+    for (name, count) in [
+        ("ppt/slideLayouts/slideLayout1.xml", 3),
+        ("ppt/slideLayouts/slideLayout2.xml", 2),
+    ] {
+        let body = xml(&parts, name);
+        let layout = Document::parse(&body).unwrap();
+        let bodies: Vec<_> = layout
+            .descendants()
+            .filter(|node| node.has_tag_name("txBody"))
+            .collect();
+        assert_eq!(bodies.len(), count, "{name}");
+        for body in bodies {
+            let properties = body
+                .children()
+                .find(|node| node.has_tag_name("bodyPr"))
+                .unwrap();
+            assert_eq!(properties.attribute("anchor"), Some("t"));
+            for inset in ["lIns", "tIns", "rIns", "bIns"] {
+                assert_eq!(properties.attribute(inset), Some("0"), "{name}/{inset}");
+            }
+            assert!(properties
+                .children()
+                .any(|node| node.has_tag_name("noAutofit")));
+        }
+    }
+}
+
+#[test]
+fn pptx_bullet_styles_emit_none_and_all_numbering_schemes() {
+    use peitho_core::pptx::design::{
+        self, Bullet, BulletStart, DesignInput, LayoutInput, Name, NumberingScheme,
+        PlaceholderContent, TextStyles,
+    };
+    let schemes = [
+        (NumberingScheme::DecimalPeriod, "arabicPeriod"),
+        (NumberingScheme::DecimalParenRight, "arabicParenR"),
+        (NumberingScheme::LowerAlphaPeriod, "alphaLcPeriod"),
+        (NumberingScheme::UpperAlphaPeriod, "alphaUcPeriod"),
+        (NumberingScheme::LowerRomanPeriod, "romanLcPeriod"),
+        (NumberingScheme::UpperRomanPeriod, "romanUcPeriod"),
+    ];
+    let first = fixtures::text_style();
+    assert_eq!(first.bullet, Bullet::None);
+    let deeper = schemes
+        .iter()
+        .enumerate()
+        .map(|(index, (scheme, _))| {
+            let mut style = first.clone();
+            style.bullet = Bullet::AutoNumber {
+                scheme: *scheme,
+                start_at: BulletStart::new(index as u16 + 3).unwrap(),
+            };
+            style
+        })
+        .collect();
+    let input = fixtures::design_input();
+    let mut body = input.first_layout().placeholders()[1].clone();
+    body.content = PlaceholderContent::Body(TextStyles::new(first, deeper).unwrap());
+    let layout = LayoutInput::new(Name::new("Bullets").unwrap(), None, vec![body], None).unwrap();
+    let input =
+        DesignInput::new(input.slide_size(), input.theme().clone(), layout, vec![]).unwrap();
+    let bytes = design::build(&input, |package, _| Ok(package.finish().unwrap())).unwrap();
+    let parts = entries(&bytes);
+    let layout = xml(&parts, "ppt/slideLayouts/slideLayout1.xml");
+    let layout = Document::parse(&layout).unwrap();
+    let styles = layout
+        .descendants()
+        .find(|node| node.has_tag_name("lstStyle"))
+        .unwrap();
+    let levels: Vec<_> = styles
+        .children()
+        .filter(roxmltree::Node::is_element)
+        .collect();
+    assert_eq!(levels.len(), 7);
+    assert!(levels[0].children().any(|node| node.has_tag_name("buNone")));
+    for (index, (_, expected)) in schemes.iter().enumerate() {
+        let number = levels[index + 1]
+            .children()
+            .find(|node| node.has_tag_name("buAutoNum"))
+            .unwrap();
+        assert_eq!(number.attribute("type"), Some(*expected));
+        assert_eq!(
+            number.attribute("startAt").unwrap().parse::<u32>().unwrap(),
+            index as u32 + 3
+        );
+    }
+}
+
 fn inject_notes_master_placeholder(bytes: &[u8], placeholder: &str) -> Vec<u8> {
     change_xml(bytes, "ppt/notesMasters/notesMaster1.xml", |body| {
         let shape = format!(
@@ -2333,13 +2525,14 @@ fn pptx_layout_names_include_the_synthesized_slide_number() {
     let input = fixtures::design_input();
     let mut placeholder = input.first_layout().placeholders()[1].clone();
     placeholder.name = Name::new("Slide number").unwrap();
-    assert!(LayoutInput::new(
+    let error = LayoutInput::new(
         Name::new("collision").unwrap(),
         None,
         vec![placeholder.clone()],
-        input.first_layout().page_number().cloned()
+        input.first_layout().page_number().cloned(),
     )
-    .is_err());
+    .unwrap_err();
+    assert_eq!(error.to_string(), "placeholder name \"Slide number\" is reserved for the page-number placeholder in layout \"collision\"");
     assert!(LayoutInput::new(
         Name::new("number disabled").unwrap(),
         None,
@@ -2347,6 +2540,57 @@ fn pptx_layout_names_include_the_synthesized_slide_number() {
         None
     )
     .is_ok());
+}
+
+#[test]
+fn pptx_typefaces_reject_theme_font_references() {
+    use peitho_core::pptx::design::{Name, Typeface};
+    for value in ["+", "+mn-lt", "+mj-lt", "+mn-ea", "+mj-cs"] {
+        let error = Typeface::new(value).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "typeface {value:?} is a DrawingML theme-font reference; use a resolved typeface"
+            )
+        );
+        assert!(
+            Name::new(value).is_ok(),
+            "layout/placeholder names may start with plus"
+        );
+    }
+    assert_eq!(
+        Typeface::new("Font + Symbols").unwrap().as_str(),
+        "Font + Symbols"
+    );
+}
+
+#[test]
+fn pptx_package_checker_rejects_duplicate_nonvisual_shape_ids() {
+    let bytes = fixtures::minimal_package(true);
+    assert_package_structure(&bytes).unwrap();
+    for part in [
+        "ppt/slideMasters/slideMaster1.xml",
+        "ppt/slideLayouts/slideLayout1.xml",
+        "ppt/slideLayouts/slideLayout2.xml",
+        "ppt/notesMasters/notesMaster1.xml",
+        "ppt/slides/slide1.xml",
+        "ppt/slides/slide2.xml",
+        "ppt/notesSlides/notesSlide1.xml",
+        "ppt/notesSlides/notesSlide2.xml",
+    ] {
+        for namespace in [
+            "http://schemas.openxmlformats.org/presentationml/2006/main",
+            "http://schemas.openxmlformats.org/drawingml/2006/main",
+            "http://schemas.openxmlformats.org/drawingml/2006/picture",
+        ] {
+            for id in ["1", "01"] {
+                let mutated = change_xml(&bytes, part, |body| {
+                    body.replace("</p:spTree>", &format!("<p:sp><p:nvSpPr><props:cNvPr xmlns:props=\"{namespace}\" id=\"{id}\" name=\"Duplicate shape\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/></p:sp></p:spTree>"))
+                });
+                assert_rejected(&mutated, &format!("duplicate cNvPr id in {part}: 1"));
+            }
+        }
+    }
 }
 
 #[test]

@@ -77,7 +77,11 @@ func windowState(pid: pid_t, file: URL) -> FileState? {
 // Quit only the instance returned by our launch, including after repair. A
 // modal dialog may refuse a normal quit, so bound each grace period by PID.
 @discardableResult
-func quit(_ application: NSRunningApplication) -> Bool {
+func quit(_ application: NSRunningApplication, pid: pid_t) -> Bool {
+    guard pid > 0 else {
+        diagnostic("Refusing to stop PowerPoint with non-positive PID \(pid).")
+        return false
+    }
     application.terminate()
     for nextSignal in [SIGTERM, SIGKILL] {
         let deadline = ProcessInfo.processInfo.systemUptime + 2
@@ -85,7 +89,7 @@ func quit(_ application: NSRunningApplication) -> Bool {
             tick()
         }
         if application.isTerminated { return true }
-        kill(application.processIdentifier, nextSignal)
+        kill(pid, nextSignal)
     }
     let deadline = ProcessInfo.processInfo.systemUptime + 2
     while !application.isTerminated && ProcessInfo.processInfo.systemUptime < deadline {
@@ -105,19 +109,24 @@ func check(_ file: URL, applicationURL: URL, timeout: TimeInterval) -> (FileStat
     }
     while result.get() == nil && ProcessInfo.processInfo.systemUptime < deadline { tick() }
     let launch = result.get()
-    if ProcessInfo.processInfo.systemUptime >= deadline {
-        diagnostic("PowerPoint launch timed out for \(file.path). A PowerPoint instance may still be running.")
-        if let application = launch?.0 {
-            return (.timeout, quit(application))
+    guard let (application, error) = launch, let application else {
+        if ProcessInfo.processInfo.systemUptime >= deadline {
+            diagnostic("PowerPoint launch timed out for \(file.path). A PowerPoint instance may still be running.")
+        } else {
+            diagnostic("PowerPoint launch failed for \(file.path): \(launch?.1?.localizedDescription ?? "no application returned")")
         }
         return (.timeout, false)
     }
-    guard let (application, error) = launch, let application else {
-        diagnostic("PowerPoint launch failed for \(file.path): \(launch?.1?.localizedDescription ?? "no application returned")")
+    let pid = application.processIdentifier
+    guard pid > 0 else {
+        diagnostic("Invalid PowerPoint PID \(pid) for \(file.path); refusing to inspect or stop it.")
         return (.timeout, false)
     }
+    if ProcessInfo.processInfo.systemUptime >= deadline {
+        diagnostic("PowerPoint launch timed out for \(file.path). A PowerPoint instance may still be running.")
+        return (.timeout, quit(application, pid: pid))
+    }
     if let error { diagnostic("PowerPoint launch reported: \(error.localizedDescription)") }
-    let pid = application.processIdentifier
     var state = FileState.timeout
     var observation = StableWindowState()
     while !application.isTerminated && ProcessInfo.processInfo.systemUptime < deadline {
@@ -131,7 +140,7 @@ func check(_ file: URL, applicationURL: URL, timeout: TimeInterval) -> (FileStat
         }
         tick()
     }
-    let stopped = quit(application)
+    let stopped = quit(application, pid: pid)
     if !stopped { diagnostic("Could not stop PowerPoint PID \(pid); refusing further launches.") }
     return (state, stopped)
 }
