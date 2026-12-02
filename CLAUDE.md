@@ -81,6 +81,7 @@ git diff --exit-code packages/peitho-present/dist/shell.js  # embedded shell dri
 git diff --exit-code packages/peitho-present/dist/preview.js  # embedded preview drift (after npm run build)
 git diff --exit-code packages/peitho-present/dist/remote.js  # embedded remote drift (after npm run build)
 git diff --exit-code packages/peitho-present/dist/viewer.js  # embedded viewer drift (after npm run build)
+git diff --exit-code packages/peitho-present/dist/pptx-measure.js  # embedded PPTX measurement drift (after npm run build)
 ```
 
 Always verify UX changes end-to-end in a real browser/real display (jsdom cannot detect layout, flashing, or window behavior. Past incidents — a fully black screen, undelivered SSE, infinite rebuild loops — were only caught via E2E). For checking present, a fixed `--port` + `curl POST /sync` + `screencapture -x -D <n>` is handy.

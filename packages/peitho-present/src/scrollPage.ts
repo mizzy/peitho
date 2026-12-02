@@ -147,7 +147,7 @@ function mountScrollPage(options: PageOptions, slides: ReadonlyArray<SlideRecord
   } };
 }
 
-function waitForImages(root: HTMLElement, cleanups: Array<() => void>): Promise<void[]> {
+export function waitForImages(root: ParentNode, cleanups: Array<() => void>): Promise<void[]> {
   return Promise.all(Array.from(root.querySelectorAll("img"), (image) => new Promise<void>((resolve, reject) => {
     if (!image.hasAttribute("src") && !image.currentSrc) {
       resolve();
