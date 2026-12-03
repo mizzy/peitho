@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    links::{classify_link, LinkTarget, PlainTextReason},
+    links::PlainTextReason,
     measure::{
         fragment_location, FontResolution, FontResolvedMeasurement, InvalidMeasurement,
         MeasuredRunStyle, MeasurementLocation, Rect, ResolvedFont, ValidatedContent,
@@ -250,8 +250,6 @@ pub struct FontProbe {
     pub characters: String,
     /// Deck occurrences, including repeated characters, rather than unique glyphs.
     pub character_count: usize,
-    /// Only the first use is retained for language and diagnostic context.
-    pub locations: Vec<MeasurementLocation>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -320,7 +318,10 @@ pub enum DiagnosticKind {
     PrivateSystemFont {
         family: String,
     },
-    MissingPageNumber,
+    MissingPageNumber {
+        pages: usize,
+        first: MeasurementLocation,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -339,7 +340,7 @@ impl CaptureDiagnostic {
             | DiagnosticKind::FontVariant { .. } => DiagnosticSeverity::Note,
             DiagnosticKind::CustomFont { .. }
             | DiagnosticKind::PrivateSystemFont { .. }
-            | DiagnosticKind::MissingPageNumber => DiagnosticSeverity::Warning,
+            | DiagnosticKind::MissingPageNumber { .. } => DiagnosticSeverity::Warning,
         }
     }
 }
@@ -437,7 +438,7 @@ impl<'a> CapturePlan<'a> {
         let mut rasters = Vec::new();
         let mut backgrounds = Vec::new();
         let mut diagnostics = Vec::new();
-        let mut missing_page_number_warned = false;
+        let mut missing_page_numbers = None;
         for page in measurement.pages() {
             let key = page.slide().key().as_str();
             backgrounds.push(BackgroundCapture {
@@ -452,7 +453,7 @@ impl<'a> CapturePlan<'a> {
                         page.slide(),
                         page.step(),
                         slot.name().as_str(),
-                        &fragment.measured().id,
+                        fragment.id(),
                     );
                     match fragment.content() {
                         ValidatedContent::Text { paragraphs } => {
@@ -461,7 +462,7 @@ impl<'a> CapturePlan<'a> {
                                 &location,
                                 &mut characters,
                                 &mut diagnostics,
-                            )?;
+                            );
                         }
                         ValidatedContent::Table { rows, .. } => {
                             for row in rows {
@@ -472,7 +473,7 @@ impl<'a> CapturePlan<'a> {
                                             &location,
                                             &mut characters,
                                             &mut diagnostics,
-                                        )?;
+                                        );
                                     }
                                 }
                             }
@@ -483,7 +484,7 @@ impl<'a> CapturePlan<'a> {
                                 id: PptxRasterIdentity {
                                     key: key.into(),
                                     step: page.step(),
-                                    fragment: fragment.measured().id.clone(),
+                                    fragment: fragment.id().into(),
                                 },
                                 location: location.clone(),
                             });
@@ -501,13 +502,16 @@ impl<'a> CapturePlan<'a> {
             };
             if let Some(number) = page.page_number() {
                 collect_characters(&number.style, &number.text, &location, &mut characters);
-            } else if page.page_number_enabled() && !missing_page_number_warned {
-                missing_page_number_warned = true;
-                diagnostics.push(CaptureDiagnostic {
-                    location,
-                    kind: DiagnosticKind::MissingPageNumber,
-                });
+            } else if page.page_number_enabled() {
+                let (pages, _) = missing_page_numbers.get_or_insert((0, location));
+                *pages += 1;
             }
+        }
+        if let Some((pages, first)) = missing_page_numbers {
+            diagnostics.push(CaptureDiagnostic {
+                location: MeasurementLocation::Deck,
+                kind: DiagnosticKind::MissingPageNumber { pages, first },
+            });
         }
         let mut probes = Vec::new();
         for (family, _) in measurement.used_font_locations() {
@@ -528,11 +532,10 @@ impl<'a> CapturePlan<'a> {
                             css_family: family.into(),
                             script,
                             variant,
-                            location: text.location.clone(),
+                            location: text.location,
                         },
                         characters: text.characters.into_iter().collect(),
                         character_count: text.count,
-                        locations: vec![text.location],
                     });
                 }
             }
@@ -773,32 +776,23 @@ fn collect_paragraphs<'a>(
     location: &MeasurementLocation,
     characters: &mut ProbeCharacters<'a>,
     diagnostics: &mut Vec<CaptureDiagnostic>,
-) -> Result<(), InvalidMeasurement> {
+) {
     for paragraph in paragraphs {
         for run in paragraph.runs() {
-            collect_characters(&run.style, &run.text, location, characters);
-            if let Some(href) = &run.href {
-                match classify_link(href)
-                    .map_err(|error| location.error(format!("invalid link {href:?}: {error}")))?
-                {
-                    LinkTarget::External(_) => (),
-                    LinkTarget::PlainText(reason) => {
-                        let diagnostic = CaptureDiagnostic {
-                            location: location.clone(),
-                            kind: DiagnosticKind::PlainTextLink {
-                                href: href.clone(),
-                                reason,
-                            },
-                        };
-                        if !diagnostics.contains(&diagnostic) {
-                            diagnostics.push(diagnostic);
-                        }
-                    }
+            collect_characters(run.style(), run.text(), location, characters);
+            if let Some(diagnostic) = run.plain_text_link_diagnostic(location) {
+                if !diagnostics.contains(&diagnostic) {
+                    diagnostics.push(diagnostic);
                 }
             }
         }
     }
-    Ok(())
+}
+
+struct FontCoverage {
+    character_count: usize,
+    least_styled: (bool, bool),
+    font: ResolvedFont,
 }
 
 fn resolve_fonts(
@@ -807,8 +801,7 @@ fn resolve_fonts(
     reports: &FontProbeResults,
     diagnostics: &mut Vec<CaptureDiagnostic>,
 ) -> Result<Vec<FontResolution>, InvalidMeasurement> {
-    let mut coverage =
-        BTreeMap::<(&str, FontScript), BTreeMap<String, (usize, ResolvedFont)>>::new();
+    let mut coverage = BTreeMap::<(&str, FontScript), BTreeMap<String, FontCoverage>>::new();
     let mut resolved = Vec::new();
     for probe in probes {
         let location = &probe.id.location;
@@ -838,7 +831,7 @@ fn resolve_fonts(
                 probe.id.css_family, probe.id.script, probe.id.variant
             )));
         };
-        if fonts.len() > 1 {
+        if probe.character_count > 0 && fonts.len() > 1 {
             diagnostics.push(CaptureDiagnostic {
                 location: location.clone(),
                 kind: DiagnosticKind::FontFallback {
@@ -850,34 +843,50 @@ fn resolve_fonts(
                 },
             });
         }
+        // Compare italic before bold: regular, bold, italic, then bold italic.
+        let style = (probe.id.variant.italic, probe.id.variant.bold);
         let family = coverage
             .entry((probe.id.css_family.as_str(), probe.id.script))
             .or_default()
             .entry(font.family.as_str().to_owned())
-            .or_insert_with(|| (0, font.clone()));
+            .or_insert_with(|| FontCoverage {
+                character_count: 0,
+                least_styled: style,
+                font: font.clone(),
+            });
         // Variants resolving to the same actual family contribute together.
         // Count deck occurrences, rather than distinct probe characters.
-        family.0 += probe.character_count;
-        family.1.custom |= font.custom;
+        family.character_count += probe.character_count;
+        family.least_styled = family.least_styled.min(style);
+        family.font.custom |= font.custom;
         resolved.push((probe, font.clone()));
     }
     let selected = coverage
         .into_iter()
         .map(|(key, families)| {
-            let (_, font) = families
+            let family = families
                 .into_values()
-                .max_by(|(a_count, a), (b_count, b)| {
-                    a_count
-                        .cmp(b_count)
-                        .then_with(|| b.family.as_str().cmp(a.family.as_str()))
+                .max_by(|a, b| {
+                    a.character_count
+                        .cmp(&b.character_count)
+                        .then_with(|| {
+                            // Synthetic-only coverage supplies a family for
+                            // sizing without preferring a styled A probe.
+                            if a.character_count == 0 {
+                                b.least_styled.cmp(&a.least_styled)
+                            } else {
+                                std::cmp::Ordering::Equal
+                            }
+                        })
+                        .then_with(|| b.font.family.as_str().cmp(a.font.family.as_str()))
                 })
                 .expect("each script has a resolved probe");
-            (key, font)
+            (key, family.font)
         })
         .collect::<BTreeMap<_, _>>();
     for (probe, actual) in resolved {
         let chosen = &selected[&(probe.id.css_family.as_str(), probe.id.script)];
-        if actual.family != chosen.family {
+        if probe.character_count > 0 && actual.family != chosen.family {
             diagnostics.push(CaptureDiagnostic {
                 location: probe.id.location.clone(),
                 kind: DiagnosticKind::FontVariant {
@@ -992,7 +1001,7 @@ fn decoration_location(
             if let Some(fragment) = fragment {
                 if !measured_slot
                     .fragments()
-                    .any(|candidate| candidate.measured().id == *fragment)
+                    .any(|candidate| candidate.id() == fragment)
                 {
                     return Err(location.error("decoration diagnostic names an unknown fragment"));
                 }

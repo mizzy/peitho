@@ -18,7 +18,7 @@ use peitho_core::pptx::capture::{
     DiagnosticSeverity, FontProbeReport, FontScript, FontUsage, FontVariant, PngImage,
     PptxCaptureClip, PptxDecorationDiagnostic, PptxDecorationKind, RasterPng,
 };
-use peitho_core::pptx::links::PlainTextReason;
+use peitho_core::pptx::links::{LinkTarget, PlainTextReason};
 
 struct NoExternal;
 
@@ -1182,15 +1182,12 @@ fn pptx_validated_pairing_keeps_page_slot_and_ir_order() {
         assert!(page.page_number().is_none());
         assert_eq!(
             page.slots()
-                .map(|slot| slot.measured().name.as_str())
+                .map(|slot| slot.name().as_str())
                 .collect::<Vec<_>>(),
             ["title", "body", "code", "image"]
         );
         for (slot_index, slot) in page.slots().enumerate() {
-            assert!(std::ptr::eq(
-                slot.measured(),
-                &m.pages[step].slots[slot_index]
-            ));
+            assert_eq!(slot.frame(), m.pages[step].slots[slot_index].frame);
         }
         let body = page.slots().nth(1).unwrap();
         let source = deck.slides()[0]
@@ -1205,9 +1202,14 @@ fn pptx_validated_pairing_keeps_page_slot_and_ir_order() {
                 &source[body_indices[step][position]]
             ));
             assert!(std::ptr::eq(
-                fragment.measured(),
-                &m.pages[step].slots[1].fragments[position]
+                fragment.box_style(),
+                &m.pages[step].slots[1].fragments[position].r#box
             ));
+            assert_eq!(fragment.id(), m.pages[step].slots[1].fragments[position].id);
+            assert_eq!(
+                fragment.rect(),
+                m.pages[step].slots[1].fragments[position].rect
+            );
         }
         assert_eq!(page.slots().nth(2).unwrap().fragments().len(), 0);
         assert_eq!(page.slots().nth(3).unwrap().fragments().len(), 0);
@@ -1270,7 +1272,7 @@ fn pptx_exporter_fonts_bind_to_each_run_after_capture() {
         panic!("text pairing");
     };
     let title_run = text.paragraphs().next().unwrap().runs().next().unwrap();
-    assert_eq!(title_run.measured().style.font_family, families[0]);
+    assert_eq!(title_run.style().font_family, families[0]);
     assert_eq!(title_run.font(), &fonts[0]);
     let table = page.slots().nth(1).unwrap().fragments().nth(2).unwrap();
     let FontResolvedContent::Table(table) = table.content() else {
@@ -1288,9 +1290,12 @@ fn pptx_exporter_fonts_bind_to_each_run_after_capture() {
         .unwrap();
     let table_run = paragraph.runs().next().unwrap();
     assert_eq!(table_run.font(), &fonts[2]);
+    let MeasuredContent::Table { rows, .. } = &m.pages[0].slots[1].fragments[2].content else {
+        panic!("measured table")
+    };
     assert!(std::ptr::eq(
-        &paragraph.measured().runs[0],
-        table_run.measured()
+        table_run.style(),
+        &rows[0].cells[0].paragraphs[0].runs[0].style
     ));
     assert_eq!(page.page_number().unwrap().font(), &fonts[3]);
     assert!(std::ptr::eq(
@@ -1853,7 +1858,7 @@ fn pptx_content_pairing_preserves_empty_structure_and_picture_policy() {
     assert_eq!(table.columns(), [300.25, 299.75]);
     assert_eq!(table.rows().len(), 2);
     let row = table.rows().nth(1).unwrap();
-    assert_eq!(row.measured().height_px, 40.75);
+    assert_eq!(row.height_px(), 40.75);
     assert_eq!(row.cells().nth(1).unwrap().paragraphs().len(), 0);
     let first_cell = table.rows().next().unwrap().cells().next().unwrap();
     let first_paragraph = first_cell.paragraphs().next().unwrap();
@@ -1868,7 +1873,7 @@ fn pptx_content_pairing_preserves_empty_structure_and_picture_policy() {
             .as_str(),
         "Actual custom fallback"
     );
-    assert_eq!(first_paragraph.measured().runs[0].text, "Head");
+    assert_eq!(first_paragraph.runs().next().unwrap().text(), "Head");
     let code = page.slots().nth(2).unwrap().fragments().next().unwrap();
     let FontResolvedContent::Text(text) = code.content() else {
         panic!("resolved code text")
@@ -2975,7 +2980,7 @@ fn pptx_capture_plan_accounts_for_backgrounds_rasters_and_diagnostics() {
         1
     );
     assert_eq!(
-        count(|kind| matches!(kind, DiagnosticKind::MissingPageNumber)),
+        count(|kind| matches!(kind, DiagnosticKind::MissingPageNumber { .. })),
         1
     );
     assert!(completed
@@ -3315,7 +3320,200 @@ fn pptx_capture_preserves_distinct_decoration_details_and_locates_relative_links
     assert!(!completed
         .diagnostics
         .iter()
-        .any(|d| matches!(d.kind, DiagnosticKind::MissingPageNumber)));
+        .any(|d| matches!(d.kind, DiagnosticKind::MissingPageNumber { .. })));
+}
+
+#[test]
+fn pptx_run_validation_retains_classified_links_for_text_and_table_writers() {
+    use peitho_core::pptx::measure::{FontResolvedContent, ValidatedContent};
+
+    fn assert_link(link: Option<&LinkTarget>, expected: Option<Result<&str, PlainTextReason>>) {
+        match (link, expected) {
+            (None, None) => (),
+            (Some(LinkTarget::External(external)), Some(Ok(url))) => {
+                assert_eq!(external.url().as_str(), url);
+            }
+            (Some(LinkTarget::PlainText(reason)), Some(Err(expected))) => {
+                assert_eq!(*reason, expected);
+            }
+            _ => panic!("unexpected link {link:?}, expected {expected:?}"),
+        }
+    }
+
+    let deck = render(RICH);
+    for (href, expected) in [
+        (None, None),
+        (Some("http://example.com"), Some(Ok("http://example.com/"))),
+        (
+            Some("HTTPS://EXAMPLE.COM/path"),
+            Some(Ok("https://example.com/path")),
+        ),
+        (
+            Some("mailto:a@example.com"),
+            Some(Ok("mailto:a@example.com")),
+        ),
+        (Some("tel:123"), Some(Ok("tel:123"))),
+        (Some(""), Some(Err(PlainTextReason::Relative))),
+        (Some("#local"), Some(Err(PlainTextReason::Relative))),
+        (Some("../deck"), Some(Err(PlainTextReason::Relative))),
+        (
+            Some("//example.com/deck"),
+            Some(Err(PlainTextReason::Relative)),
+        ),
+        (
+            Some("javascript:alert(1)"),
+            Some(Err(PlainTextReason::UnsupportedScheme)),
+        ),
+        (
+            Some("ftp://example.com/deck"),
+            Some(Err(PlainTextReason::UnsupportedScheme)),
+        ),
+    ] {
+        let mut measured = rich();
+        let MeasuredContent::Text { paragraphs } =
+            &mut measured.pages[0].slots[1].fragments[0].content
+        else {
+            panic!("text fixture")
+        };
+        paragraphs[0].runs[0].href = href.map(str::to_owned);
+        let MeasuredContent::Table { rows, .. } =
+            &mut measured.pages[0].slots[1].fragments[2].content
+        else {
+            panic!("table fixture")
+        };
+        rows[0].cells[0].paragraphs[0].runs[0].href = href.map(str::to_owned);
+        let validated = validate_measurement(&deck, &measured).unwrap();
+        let stored = {
+            let body = validated.pages().next().unwrap().slots().nth(1).unwrap();
+            let ValidatedContent::Text { paragraphs } = body.fragments().next().unwrap().content()
+            else {
+                panic!("validated text")
+            };
+            let ValidatedContent::Table { rows, .. } = body.fragments().nth(2).unwrap().content()
+            else {
+                panic!("validated table")
+            };
+            [
+                paragraphs[0].runs().next().unwrap(),
+                rows[0]
+                    .cells()
+                    .next()
+                    .unwrap()
+                    .paragraphs()
+                    .next()
+                    .unwrap()
+                    .runs()
+                    .next()
+                    .unwrap(),
+            ]
+            .map(|run| {
+                assert_link(run.link(), expected);
+                run.link().cloned()
+            })
+        };
+        let plan = CapturePlan::new(validated, 1.0).unwrap();
+        let results = capture_results(&plan);
+        let completed = plan.complete(results).unwrap();
+        let body = completed
+            .measurement
+            .pages()
+            .next()
+            .unwrap()
+            .slots()
+            .nth(1)
+            .unwrap();
+        let FontResolvedContent::Text(text) = body.fragments().next().unwrap().content() else {
+            panic!("resolved text")
+        };
+        let FontResolvedContent::Table(table) = body.fragments().nth(2).unwrap().content() else {
+            panic!("resolved table")
+        };
+        for (run, stored) in [
+            text.paragraphs().next().unwrap().runs().next().unwrap(),
+            table
+                .rows()
+                .next()
+                .unwrap()
+                .cells()
+                .next()
+                .unwrap()
+                .paragraphs()
+                .next()
+                .unwrap()
+                .runs()
+                .next()
+                .unwrap(),
+        ]
+        .into_iter()
+        .zip(stored)
+        {
+            assert_link(run.link(), expected);
+            assert_eq!(run.link(), stored.as_ref());
+        }
+        let notes = completed
+            .diagnostics
+            .iter()
+            .filter(|d| matches!(d.kind, DiagnosticKind::PlainTextLink { .. }))
+            .collect::<Vec<_>>();
+        if let Some(Err(reason)) = expected {
+            assert_eq!(notes.len(), 2);
+            for (note, location) in notes.into_iter().zip([
+                at_fragment("rich", 0, "body", "body:0", Some(6)),
+                at_fragment("rich", 0, "body", "body:2", Some(10)),
+            ]) {
+                assert_eq!(note.location, location);
+                assert_eq!(
+                    note.kind,
+                    DiagnosticKind::PlainTextLink {
+                        href: href.unwrap().into(),
+                        reason
+                    }
+                );
+            }
+        } else {
+            assert!(notes.is_empty());
+        }
+    }
+}
+
+#[test]
+fn pptx_run_validation_rejects_malformed_absolute_links_with_source_locations() {
+    let deck = render(RICH);
+    for href in ["http://[", "https://[", "https://example.com:invalid"] {
+        for table in [false, true] {
+            let mut measured = rich();
+            let (paragraphs, location) = if table {
+                let MeasuredContent::Table { rows, .. } =
+                    &mut measured.pages[0].slots[1].fragments[2].content
+                else {
+                    panic!("table fixture")
+                };
+                (
+                    &mut rows[0].cells[0].paragraphs,
+                    at_fragment("rich", 0, "body", "body:2", Some(10)),
+                )
+            } else {
+                let MeasuredContent::Text { paragraphs } =
+                    &mut measured.pages[0].slots[1].fragments[0].content
+                else {
+                    panic!("text fixture")
+                };
+                (
+                    paragraphs,
+                    at_fragment("rich", 0, "body", "body:0", Some(6)),
+                )
+            };
+            paragraphs[0].runs[0].href = Some(href.into());
+            let Err(error) = validate_measurement(&deck, &measured) else {
+                panic!("malformed links must fail before capture planning")
+            };
+            assert_eq!(error.location, location);
+            assert!(
+                error.message.contains(&format!("invalid link {href:?}:")),
+                "{error}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -3451,18 +3649,162 @@ fn pptx_capture_synthetic_latin_probes_never_outvote_deck_characters() {
                 })
                 .unwrap();
             report.fonts[0].glyph_count = if id.variant.bold { 100 } else { 1 };
+            if id.variant.bold {
+                let mut fallback = report.fonts[0].clone();
+                fallback.font.family =
+                    peitho_core::pptx::design::Typeface::new("Synthetic fallback").unwrap();
+                fallback.glyph_count = 1;
+                report.fonts.push(fallback);
+            }
         }
     }
     for background in results.backgrounds.values_mut() {
         background.diagnostics.clear();
     }
     let completed = plan.complete(results).unwrap();
-    assert!(completed.diagnostics.iter().any(|diagnostic| matches!(
-        &diagnostic.kind,
-        DiagnosticKind::FontVariant { script: FontScript::Latin, variant, actual, selected, .. }
-            if variant.bold && actual.family.as_str() == "A synthetic"
-                && selected.family.as_str() == "Z actual"
-    )));
+    let peitho_core::pptx::measure::FontResolvedContent::Text(title) = completed
+        .measurement
+        .pages()
+        .next()
+        .unwrap()
+        .slots()
+        .next()
+        .unwrap()
+        .fragments()
+        .next()
+        .unwrap()
+        .content()
+    else {
+        panic!("title text")
+    };
+    assert_eq!(
+        title
+            .paragraphs()
+            .next()
+            .unwrap()
+            .runs()
+            .next()
+            .unwrap()
+            .font()
+            .latin
+            .family
+            .as_str(),
+        "Z actual"
+    );
+    assert!(
+        !completed.diagnostics.iter().any(|diagnostic| matches!(
+            &diagnostic.kind,
+            DiagnosticKind::FontVariant {
+                script: FontScript::Latin,
+                ..
+            } | DiagnosticKind::FontFallback {
+                script: FontScript::Latin,
+                ..
+            }
+        )),
+        "{:?}",
+        completed.diagnostics
+    );
+}
+
+#[test]
+fn pptx_capture_synthetic_latin_probes_prefer_the_least_styled_variant() {
+    let variants = [
+        (false, false, "Z regular"),
+        (true, false, "Y bold"),
+        (false, true, "B italic"),
+        (true, true, "A bold italic"),
+    ];
+    for first in 0..variants.len() {
+        let deck = render(&format!(
+            "# Probe\n\n{}\n",
+            "漢".repeat(variants.len() - first)
+        ));
+        let mut p = paragraph("");
+        p["runs"] = Value::Array(
+            variants[first..]
+                .iter()
+                .map(|(bold, italic, _)| {
+                    let mut r = run("漢");
+                    r["style"]["bold"] = json!(bold);
+                    r["style"]["italic"] = json!(italic);
+                    r
+                })
+                .collect(),
+        );
+        let mut page = page(
+            "probe",
+            0,
+            vec![fragment("body:0", json!({"kind":"text", "paragraphs":[p]}))],
+            vec![],
+        );
+        page["slots"][0]["fragments"][0]["content"]["paragraphs"][0]["runs"][0]["style"]
+            ["fontFamily"] = json!("Title, serif");
+        let measured = measurement(vec![page]);
+        let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+        for operation in plan.operations() {
+            if let CaptureOperation::Probe(probe) = operation {
+                if probe.id.css_family == "Inter, sans-serif"
+                    && probe.id.script == FontScript::Latin
+                {
+                    assert_eq!(probe.characters, "A");
+                    assert_eq!(probe.character_count, 0);
+                }
+            }
+        }
+        let mut results = capture_results(&plan);
+        for (id, report) in &mut results.fonts {
+            if id.css_family == "Inter, sans-serif" && id.script == FontScript::Latin {
+                let (_, _, family) = variants
+                    .iter()
+                    .find(|(bold, italic, _)| {
+                        *bold == id.variant.bold && *italic == id.variant.italic
+                    })
+                    .unwrap();
+                report.fonts[0].font.family =
+                    peitho_core::pptx::design::Typeface::new(*family).unwrap();
+            }
+        }
+        let completed = plan.complete(results).unwrap();
+        let peitho_core::pptx::measure::FontResolvedContent::Text(body) = completed
+            .measurement
+            .pages()
+            .next()
+            .unwrap()
+            .slots()
+            .nth(1)
+            .unwrap()
+            .fragments()
+            .next()
+            .unwrap()
+            .content()
+        else {
+            panic!("body text")
+        };
+        assert_eq!(
+            body.paragraphs()
+                .next()
+                .unwrap()
+                .runs()
+                .next()
+                .unwrap()
+                .font()
+                .latin
+                .family
+                .as_str(),
+            variants[first].2
+        );
+        assert!(!completed.diagnostics.iter().any(|d| matches!(
+            d.kind,
+            DiagnosticKind::FontVariant {
+                script: FontScript::Latin,
+                ..
+            } | DiagnosticKind::FontFallback {
+                script: FontScript::Latin,
+                ..
+            }
+        )));
+    }
 }
 
 #[test]
@@ -3675,7 +4017,6 @@ fn pptx_planning_diagnostics_keep_first_reveal_location() {
         (|kind: &DiagnosticKind| matches!(kind, DiagnosticKind::RasterizedFragment))
             as fn(&DiagnosticKind) -> bool,
         |kind| matches!(kind, DiagnosticKind::PlainTextLink { .. }),
-        |kind| matches!(kind, DiagnosticKind::MissingPageNumber),
         |kind| matches!(kind, DiagnosticKind::Decoration { .. }),
     ] {
         let diagnostics = completed
@@ -3686,6 +4027,23 @@ fn pptx_planning_diagnostics_keep_first_reveal_location() {
         assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
         assert!(diagnostics[0].location.to_string().contains("step 0"));
     }
+    let missing = completed
+        .diagnostics
+        .iter()
+        .filter(|d| matches!(d.kind, DiagnosticKind::MissingPageNumber { .. }))
+        .collect::<Vec<_>>();
+    assert_eq!(missing.len(), 1);
+    assert_eq!(missing[0].location, MeasurementLocation::Deck);
+    assert_eq!(
+        missing[0].kind,
+        DiagnosticKind::MissingPageNumber {
+            pages: 2,
+            first: MeasurementLocation::PageNumber {
+                key: "once".into(),
+                step: 0
+            },
+        }
+    );
     let notes = completed
         .diagnostics
         .iter()
@@ -3708,16 +4066,71 @@ fn pptx_capture_warns_about_missing_page_numbers_once_per_deck() {
     let warnings = completed
         .diagnostics
         .iter()
-        .filter(|diagnostic| matches!(diagnostic.kind, DiagnosticKind::MissingPageNumber))
+        .filter(|diagnostic| matches!(diagnostic.kind, DiagnosticKind::MissingPageNumber { .. }))
         .collect::<Vec<_>>();
     assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0].location, MeasurementLocation::Deck);
+    assert_eq!(warnings[0].severity(), DiagnosticSeverity::Warning);
     assert_eq!(
-        warnings[0].location,
-        MeasurementLocation::PageNumber {
-            key: "intro".into(),
-            step: 0,
+        warnings[0].kind,
+        DiagnosticKind::MissingPageNumber {
+            pages: 2,
+            first: MeasurementLocation::PageNumber {
+                key: "intro".into(),
+                step: 0
+            },
         }
     );
+}
+
+#[test]
+fn pptx_capture_counts_only_enabled_pages_without_measured_numbers() {
+    use peitho_core::pptx::measure::MeasuredPageNumber;
+
+    for (disable_first, measured_pages, missing) in [
+        (false, &[0][..], Some("closing")),
+        (true, &[][..], Some("closing")),
+        (false, &[0, 1][..], None),
+    ] {
+        let override_first = if disable_first {
+            "<!-- {\"page_number\":false} -->\n"
+        } else {
+            ""
+        };
+        let deck = render(&format!(
+            "---\npage_numbers: current\n---\n{override_first}{BASELINE}"
+        ));
+        let mut measured = baseline();
+        let number: MeasuredPageNumber =
+            serde_json::from_value(json!({"rect":rect(), "text":"1", "style":style()})).unwrap();
+        for &index in measured_pages {
+            measured.pages[index].page_number = Some(number.clone());
+        }
+        let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+        let results = capture_results(&plan);
+        let completed = plan.complete(results).unwrap();
+        let warnings = completed
+            .diagnostics
+            .iter()
+            .filter(|d| matches!(d.kind, DiagnosticKind::MissingPageNumber { .. }))
+            .collect::<Vec<_>>();
+        if let Some(key) = missing {
+            assert_eq!(warnings.len(), 1);
+            assert_eq!(warnings[0].location, MeasurementLocation::Deck);
+            assert_eq!(
+                warnings[0].kind,
+                DiagnosticKind::MissingPageNumber {
+                    pages: 1,
+                    first: MeasurementLocation::PageNumber {
+                        key: key.into(),
+                        step: 0
+                    }
+                }
+            );
+        } else {
+            assert!(warnings.is_empty());
+        }
+    }
 }
 
 #[test]
@@ -3797,9 +4210,6 @@ fn pptx_capture_font_probes_include_table_and_page_number_characters_per_family(
         })
         .collect::<Vec<_>>();
     assert_eq!(probes.len(), 4);
-    for probe in &probes {
-        assert_eq!(probe.locations, std::slice::from_ref(&probe.id.location));
-    }
     assert!(probes[2].id.variant.bold);
     assert!(probes[3].id.variant.italic);
     assert_eq!(

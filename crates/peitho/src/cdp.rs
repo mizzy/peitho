@@ -1183,7 +1183,6 @@ mod tests {
             },
             characters: "漢".into(),
             character_count: 1,
-            locations: vec![],
         };
         let expression = pptx::font_probe_expression(&probe);
         assert!(!expression.contains("all:"), "{expression}");
@@ -1240,7 +1239,6 @@ mod tests {
                     },
                     characters: characters.into(),
                     character_count: characters.chars().count(),
-                    locations: vec![],
                 },
                 family,
                 custom,
@@ -1309,7 +1307,6 @@ mod tests {
             },
             characters: "Text".into(),
             character_count: 4,
-            locations: vec![],
         };
         for failure in ["creation", "platform fonts", "typeface"] {
             let mut steps = vec![CdpStep::evaluation(

@@ -123,7 +123,10 @@ pub fn render_pptx_diagnostic(
         }
         DiagnosticKind::CustomFont { family } => format!("font {family:?} is not embedded; recipients without it will see substitution and different line breaks"),
         DiagnosticKind::PrivateSystemFont { family } => format!("PowerPoint cannot use the system UI font {family:?}; it will substitute it with different widths and line breaks; naming a real font in the theme's font-family avoids this"),
-        DiagnosticKind::MissingPageNumber => "page numbers are enabled but no pseudo-element measurement exists; no editable page number is emitted".into(),
+        DiagnosticKind::MissingPageNumber { pages, first } => {
+            let affected = if *pages == 1 { "page has" } else { "pages have" };
+            format!("page numbers are enabled but {pages} {affected} no measured page number, first: {first}")
+        }
     };
     format!("{label}{}: {message}", diagnostic.location)
 }
@@ -177,6 +180,29 @@ mod tests {
     }
 
     #[test]
+    fn pptx_missing_page_number_warning_describes_all_affected_pages() {
+        use peitho_core::pptx::{
+            capture::{CaptureDiagnostic, DiagnosticKind},
+            measure::MeasurementLocation,
+        };
+        for (pages, affected) in [(1, "1 page has"), (3, "3 pages have")] {
+            let diagnostic = CaptureDiagnostic {
+                location: MeasurementLocation::Deck,
+                kind: DiagnosticKind::MissingPageNumber {
+                    pages,
+                    first: MeasurementLocation::PageNumber {
+                        key: "intro".into(),
+                        step: 1,
+                    },
+                },
+            };
+            for style in [LabelStyle::PLAIN, LabelStyle::COLORED] {
+                assert_eq!(render_pptx_diagnostic(&diagnostic, style), format!("{}deck: page numbers are enabled but {affected} no measured page number, first: slide 'intro' step 1, page number", style.warning()));
+            }
+        }
+    }
+
+    #[test]
     fn pptx_renderer_covers_every_diagnostic_kind() {
         use peitho_core::pptx::{
             capture::{
@@ -204,13 +230,17 @@ mod tests {
             (DiagnosticKind::FontVariant { css_family: "Brand, serif".into(), script: FontScript::Latin, variant: FontVariant { bold: true, italic: true }, actual, selected: fallback }, false, "Latin font variant italic 700 for \"Brand, serif\" draws \"Actual\"; this drawn font is not written to the pptx for this variant; PowerPoint will use the written family \"Fallback\" there"),
             (DiagnosticKind::CustomFont { family: "Custom".into() }, true, "font \"Custom\" is not embedded"),
             (DiagnosticKind::PrivateSystemFont { family: ".Private".into() }, true, "PowerPoint cannot use the system UI font \".Private\""),
-            (DiagnosticKind::MissingPageNumber, true, "no editable page number is emitted"),
+            (DiagnosticKind::MissingPageNumber { pages: 2, first: MeasurementLocation::PageNumber { key: "intro".into(), step: 1 } }, true, "page numbers are enabled but 2 pages have no measured page number, first: slide 'intro' step 1, page number"),
         ];
         for (kind, warning, expected) in cases {
             let diagnostic = CaptureDiagnostic {
-                location: MeasurementLocation::Page {
-                    key: "intro".into(),
-                    step: 1,
+                location: if matches!(kind, DiagnosticKind::MissingPageNumber { .. }) {
+                    MeasurementLocation::Deck
+                } else {
+                    MeasurementLocation::Page {
+                        key: "intro".into(),
+                        step: 1,
+                    }
                 },
                 kind,
             };

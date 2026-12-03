@@ -617,7 +617,9 @@ color (the underline stays).
   scheme (`javascript:`, `file:`, `data:`, a Windows path parsed as scheme
   `c`, a custom scheme) is kept as plain text with a `note:` naming the
   scheme reason, so a deck cannot plant a script or local-file link in the
-  file it hands to other people.
+  file it hands to other people. The decision is made once, where runs are
+  validated, and the writer can read a link only as that classified target:
+  an external target cannot be constructed anywhere else.
 - A fragment-only (`#…`) or relative href has no meaning inside a pptx. Its
   text is kept as ordinary text with its measured style, no hyperlink is
   written, and each such link is listed in a `note:` — never dropped

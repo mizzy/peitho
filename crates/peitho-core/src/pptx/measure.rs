@@ -15,7 +15,9 @@ use crate::{
 };
 
 use super::{
+    capture::{CaptureDiagnostic, DiagnosticKind},
     design::{BulletStart, Typeface},
+    links::{classify_link, LinkTarget},
     package::MediaKind,
     pptx_kind, PptxImageKind,
 };
@@ -776,6 +778,8 @@ impl std::error::Error for InvalidMeasurement {}
 /// empty slots), and fragments follow retained IR order. Validated content retains
 /// every row, cell and paragraph, including empty ones; builders never pair raw
 /// arrays, reclassify pictures, or infer paragraph ownership from run pointers.
+/// Metadata accessors keep raw wire containers private so every run's link comes
+/// only from its stored classification.
 #[derive(Debug)]
 pub struct ValidatedMeasurement<'a> {
     canvas: PptxCanvas,
@@ -825,8 +829,8 @@ impl<'a> ValidatedSlot<'a> {
     pub fn source(&self) -> &'a CheckedSlot<ResolvedImagePath> {
         self.source
     }
-    pub fn measured(&self) -> &'a MeasuredSlot {
-        self.measured
+    pub fn frame(&self) -> Rect {
+        self.measured.frame
     }
     pub fn fragments(&self) -> impl ExactSizeIterator<Item = &ValidatedFragment<'a>> {
         self.fragments.iter()
@@ -844,8 +848,17 @@ impl<'a> ValidatedFragment<'a> {
     pub fn source(&self) -> &'a SourceFragment<ResolvedImagePath> {
         self.source
     }
-    pub fn measured(&self) -> &'a MeasuredFragment {
-        self.measured
+    pub fn id(&self) -> &'a str {
+        &self.measured.id
+    }
+    pub fn rect(&self) -> Rect {
+        self.measured.rect
+    }
+    pub fn box_style(&self) -> &'a BoxStyle {
+        &self.measured.r#box
+    }
+    pub fn decorations(&self) -> &'a [MeasuredDecoration] {
+        &self.measured.decorations
     }
     pub fn content(&self) -> &ValidatedContent<'a> {
         &self.content
@@ -875,8 +888,8 @@ pub struct ValidatedRow<'a> {
 }
 
 impl<'a> ValidatedRow<'a> {
-    pub fn measured(&self) -> &'a MeasuredRow {
-        self.measured
+    pub fn height_px(&self) -> f64 {
+        self.measured.height_px
     }
     pub fn cells(&self) -> impl ExactSizeIterator<Item = &ValidatedCell<'a>> {
         self.cells.iter()
@@ -890,26 +903,67 @@ pub struct ValidatedCell<'a> {
 }
 
 impl<'a> ValidatedCell<'a> {
-    pub fn measured(&self) -> &'a MeasuredCell {
-        self.measured
+    pub fn rect(&self) -> Rect {
+        self.measured.rect
+    }
+    pub fn padding(&self) -> MeasuredPadding {
+        self.measured.padding
+    }
+    pub fn fill(&self) -> Option<MeasuredColor> {
+        self.measured.fill
+    }
+    pub fn borders(&self) -> &'a [Option<MeasuredBorder>; 4] {
+        &self.measured.borders
     }
     pub fn paragraphs(&self) -> impl ExactSizeIterator<Item = &ValidatedParagraph<'a>> {
         self.paragraphs.iter()
     }
 }
 
+/// Runs expose their stored link decision, never a raw wire href.
+///
+/// ```compile_fail,E0609
+/// use peitho_core::pptx::measure::ValidatedParagraph;
+/// fn raw_href(paragraph: &ValidatedParagraph<'_>) {
+///     let _ = &paragraph.runs().next().unwrap().href;
+/// }
+/// ```
+///
+/// Paragraph metadata must not expose the raw run array either.
+///
+/// ```compile_fail,E0599
+/// use peitho_core::pptx::measure::ValidatedParagraph;
+/// fn raw_href(paragraph: &ValidatedParagraph<'_>) {
+///     let _ = &paragraph.measured().runs[0].href;
+/// }
+/// ```
 #[derive(Debug)]
 pub struct ValidatedParagraph<'a> {
     measured: &'a MeasuredParagraph,
-    runs: Vec<PairedRun<'a>>,
+    runs: Vec<ValidatedRun<'a>>,
 }
 
 impl<'a> ValidatedParagraph<'a> {
-    pub fn measured(&self) -> &'a MeasuredParagraph {
-        self.measured
+    pub fn align(&self) -> TextAlign {
+        self.measured.align
     }
-    pub fn runs(&self) -> impl ExactSizeIterator<Item = &'a MeasuredRun> + '_ {
-        self.runs.iter().map(|run| run.measured)
+    pub fn level(&self) -> usize {
+        self.measured.level
+    }
+    pub fn list(&self) -> Option<&'a ListMarker> {
+        self.measured.list.as_ref()
+    }
+    pub fn margin_left_px(&self) -> f64 {
+        self.measured.margin_left_px
+    }
+    pub fn space_before_px(&self) -> f64 {
+        self.measured.space_before_px
+    }
+    pub fn line_pitch_px(&self) -> f64 {
+        self.measured.line_pitch_px
+    }
+    pub fn runs(&self) -> impl ExactSizeIterator<Item = &ValidatedRun<'a>> {
+        self.runs.iter()
     }
 }
 
@@ -920,9 +974,47 @@ struct UsedFamily<'a> {
 }
 
 #[derive(Debug)]
-struct PairedRun<'a> {
+pub struct ValidatedRun<'a> {
     measured: &'a MeasuredRun,
     family: usize,
+    link: Option<LinkTarget>,
+}
+
+impl<'a> ValidatedRun<'a> {
+    pub fn text(&self) -> &'a str {
+        &self.measured.text
+    }
+    pub fn style(&self) -> &'a MeasuredRunStyle {
+        &self.measured.style
+    }
+    pub fn break_before(&self) -> usize {
+        self.measured.break_before
+    }
+    pub fn link(&self) -> Option<&LinkTarget> {
+        self.link.as_ref()
+    }
+
+    pub(super) fn plain_text_link_diagnostic(
+        &self,
+        location: &MeasurementLocation,
+    ) -> Option<CaptureDiagnostic> {
+        let Some(LinkTarget::PlainText(reason)) = self.link() else {
+            return None;
+        };
+        Some(CaptureDiagnostic {
+            location: location.clone(),
+            kind: DiagnosticKind::PlainTextLink {
+                // The wire href is retained only to explain the stored decision.
+                href: self
+                    .measured
+                    .href
+                    .as_ref()
+                    .expect("classified link has an href")
+                    .clone(),
+                reason: *reason,
+            },
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -1060,8 +1152,8 @@ impl<'a> FontResolvedSlot<'a> {
     pub fn source(&self) -> &'a CheckedSlot<ResolvedImagePath> {
         self.slot.source
     }
-    pub fn measured(&self) -> &'a MeasuredSlot {
-        self.slot.measured
+    pub fn frame(&self) -> Rect {
+        self.slot.frame()
     }
     pub fn fragments(&self) -> impl ExactSizeIterator<Item = FontResolvedFragment<'a>> + 'a {
         let fonts = self.fonts;
@@ -1082,8 +1174,17 @@ impl<'a> FontResolvedFragment<'a> {
     pub fn source(&self) -> &'a SourceFragment<ResolvedImagePath> {
         self.fragment.source
     }
-    pub fn measured(&self) -> &'a MeasuredFragment {
-        self.fragment.measured
+    pub fn id(&self) -> &'a str {
+        self.fragment.id()
+    }
+    pub fn rect(&self) -> Rect {
+        self.fragment.rect()
+    }
+    pub fn box_style(&self) -> &'a BoxStyle {
+        self.fragment.box_style()
+    }
+    pub fn decorations(&self) -> &'a [MeasuredDecoration] {
+        self.fragment.decorations()
     }
     /// The stored, validated content decision, including its complete structure.
     pub fn content(&self) -> FontResolvedContent<'a> {
@@ -1159,8 +1260,8 @@ pub struct FontResolvedRow<'a> {
 }
 
 impl<'a> FontResolvedRow<'a> {
-    pub fn measured(&self) -> &'a MeasuredRow {
-        self.row.measured
+    pub fn height_px(&self) -> f64 {
+        self.row.height_px()
     }
     pub fn cells(&self) -> impl ExactSizeIterator<Item = FontResolvedCell<'a>> + 'a {
         let fonts = self.fonts;
@@ -1178,8 +1279,17 @@ pub struct FontResolvedCell<'a> {
 }
 
 impl<'a> FontResolvedCell<'a> {
-    pub fn measured(&self) -> &'a MeasuredCell {
-        self.cell.measured
+    pub fn rect(&self) -> Rect {
+        self.cell.rect()
+    }
+    pub fn padding(&self) -> MeasuredPadding {
+        self.cell.padding()
+    }
+    pub fn fill(&self) -> Option<MeasuredColor> {
+        self.cell.fill()
+    }
+    pub fn borders(&self) -> &'a [Option<MeasuredBorder>; 4] {
+        self.cell.borders()
     }
     pub fn paragraphs(&self) -> impl ExactSizeIterator<Item = FontResolvedParagraph<'a>> + 'a {
         let fonts = self.fonts;
@@ -1197,27 +1307,59 @@ pub struct FontResolvedParagraph<'a> {
 }
 
 impl<'a> FontResolvedParagraph<'a> {
-    pub fn measured(&self) -> &'a MeasuredParagraph {
-        self.paragraph.measured
+    pub fn align(&self) -> TextAlign {
+        self.paragraph.align()
+    }
+    pub fn level(&self) -> usize {
+        self.paragraph.level()
+    }
+    pub fn list(&self) -> Option<&'a ListMarker> {
+        self.paragraph.list()
+    }
+    pub fn margin_left_px(&self) -> f64 {
+        self.paragraph.margin_left_px()
+    }
+    pub fn space_before_px(&self) -> f64 {
+        self.paragraph.space_before_px()
+    }
+    pub fn line_pitch_px(&self) -> f64 {
+        self.paragraph.line_pitch_px()
     }
     pub fn runs(&self) -> impl ExactSizeIterator<Item = FontResolvedRun<'a>> + 'a {
         let fonts = self.fonts;
         self.paragraph.runs.iter().map(move |run| FontResolvedRun {
-            measured: run.measured,
+            run,
             font: &fonts[run.family],
         })
     }
 }
 
+/// Font resolution preserves the validated link decision.
+///
+/// ```compile_fail,E0599
+/// use peitho_core::pptx::measure::FontResolvedRun;
+/// fn raw_href(run: FontResolvedRun<'_>) {
+///     let _ = &run.measured().href;
+/// }
+/// ```
 #[derive(Clone, Copy, Debug)]
 pub struct FontResolvedRun<'a> {
-    measured: &'a MeasuredRun,
+    run: &'a ValidatedRun<'a>,
     font: &'a FontResolution,
 }
 
 impl<'a> FontResolvedRun<'a> {
-    pub fn measured(&self) -> &'a MeasuredRun {
-        self.measured
+    pub fn text(&self) -> &'a str {
+        self.run.text()
+    }
+    pub fn style(&self) -> &'a MeasuredRunStyle {
+        self.run.style()
+    }
+    pub fn break_before(&self) -> usize {
+        self.run.break_before()
+    }
+    pub fn link(&self) -> Option<&'a LinkTarget> {
+        self.run.link()
     }
     pub fn font(&self) -> &'a FontResolution {
         self.font
@@ -2177,20 +2319,32 @@ fn pair_paragraphs<'a>(
     families: &mut Vec<UsedFamily<'a>>,
 ) -> Result<Vec<ValidatedParagraph<'a>>, InvalidMeasurement> {
     validate_paragraphs(paragraphs, location)?;
-    Ok(paragraphs
+    paragraphs
         .iter()
         .map(|measured| {
             let runs = measured
                 .runs
                 .iter()
-                .map(|run| PairedRun {
-                    measured: run,
-                    family: register_family(&run.style.font_family, location, families),
+                .map(|run| {
+                    let link = run
+                        .href
+                        .as_deref()
+                        .map(|href| {
+                            classify_link(href).map_err(|error| {
+                                location.error(format!("invalid link {href:?}: {error}"))
+                            })
+                        })
+                        .transpose()?;
+                    Ok(ValidatedRun {
+                        measured: run,
+                        family: register_family(&run.style.font_family, location, families),
+                        link,
+                    })
                 })
-                .collect();
-            ValidatedParagraph { measured, runs }
+                .collect::<Result<_, InvalidMeasurement>>()?;
+            Ok(ValidatedParagraph { measured, runs })
         })
-        .collect())
+        .collect()
 }
 
 fn validate_color(
@@ -2364,7 +2518,7 @@ mod tests {
             panic!("footnote text")
         };
         assert_eq!(paragraphs.len(), 2);
-        assert_eq!(paragraphs[1].measured().runs[0].text, "Second.");
+        assert_eq!(paragraphs[1].runs().next().unwrap().text(), "Second.");
         let MeasuredContent::Text { paragraphs } = &mut content else {
             unreachable!()
         };

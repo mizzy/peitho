@@ -2,10 +2,32 @@
 
 use url::{ParseError, Url};
 
+/// External targets must pass the closed scheme allowlist.
+///
+/// ```compile_fail,E0308
+/// use peitho_core::pptx::links::LinkTarget;
+/// let url = url::Url::parse("javascript:alert(1)").unwrap();
+/// let _ = LinkTarget::External(url);
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LinkTarget {
-    External(Url),
+    External(ExternalUrl),
     PlainText(PlainTextReason),
+}
+
+/// An immutable URL admitted by [`classify_link`].
+///
+/// ```compile_fail,E0423
+/// use peitho_core::pptx::links::ExternalUrl;
+/// let _ = ExternalUrl(url::Url::parse("javascript:alert(1)").unwrap());
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalUrl(Url);
+
+impl ExternalUrl {
+    pub fn url(&self) -> &Url {
+        &self.0
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,7 +41,7 @@ pub enum PlainTextReason {
 pub fn classify_link(href: &str) -> Result<LinkTarget, ParseError> {
     match Url::parse(href) {
         Ok(url) if matches!(url.scheme(), "http" | "https" | "mailto" | "tel") => {
-            Ok(LinkTarget::External(url))
+            Ok(LinkTarget::External(ExternalUrl(url)))
         }
         Ok(_) => Ok(LinkTarget::PlainText(PlainTextReason::UnsupportedScheme)),
         Err(ParseError::RelativeUrlWithoutBase) => {
