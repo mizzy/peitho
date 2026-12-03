@@ -43,8 +43,9 @@ pub(super) fn font_probe_expression(probe: &FontProbe) -> String {
         if (document.getElementById('peitho-pptx-font-probe')) throw new Error('PPTX font probe id already exists');
         const node = document.createElement('span');
         node.id = 'peitho-pptx-font-probe';
-        node.style.cssText = 'position: fixed !important; left: 0 !important; top: 0 !important; width: max-content !important; height: auto !important; white-space: pre !important; pointer-events: none !important; contain: layout style paint !important';
+        node.style.cssText = 'display: block !important; visibility: visible !important; content-visibility: visible !important; opacity: 1 !important; position: fixed !important; left: 0 !important; top: 0 !important; width: max-content !important; height: auto !important; white-space: pre !important; pointer-events: none !important; contain: layout style paint !important';
         node.style.setProperty('font', {font}, 'important');
+        if (!node.style.font) throw new Error('PPTX font probe rejected the font shorthand');
         const slide = Array.from(document.querySelectorAll('section.peitho-slide')).find(slide =>
             slide.getAttribute('data-slide-key') === {key} && slide.getAttribute('data-peitho-step') === '{step}');
         const languageOwner = slide?.closest('[lang]');
@@ -85,7 +86,8 @@ pub fn probe_font(
                 Ok(FontUsage {
                     font: ResolvedFont {
                         family: Typeface::new(&font.family_name).map_err(|error| {
-                            miette::miette!("invalid actual font family: {error}")
+                            let message = format!("invalid actual font family: {error}");
+                            capture_error(error).wrap_err(message)
                         })?,
                         custom: font.is_custom_font,
                     },
@@ -99,6 +101,29 @@ pub fn probe_font(
         .evaluate_json::<serde_json::Value>(REMOVE_FONT_PROBE, deadline)
         .map(|_| ());
     finish_with_cleanup(result, cleanup, "removing the PPTX font probe")
+        .map_err(|error| operation_error(CaptureOperation::Probe(probe), error))
+}
+
+/// Preserve the concrete error itself, including errors with no own source.
+#[derive(Debug)]
+struct PptxCaptureSource<E>(E);
+
+impl<E: std::fmt::Display> std::fmt::Display for PptxCaptureSource<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl<E: std::error::Error + 'static> std::error::Error for PptxCaptureSource<E> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+impl<E: std::error::Error + 'static> miette::Diagnostic for PptxCaptureSource<E> {}
+
+fn capture_error<E: std::error::Error + Send + Sync + 'static>(error: E) -> miette::Report {
+    miette::Report::new(PptxCaptureSource(error))
 }
 
 /// Keep the core error and its location inspectable across the miette boundary.
@@ -173,13 +198,10 @@ fn execute_operations(
     client.css_enable(deadline)?;
     let root = client.dom_document(deadline)?;
     for operation in plan.operations() {
-        let location = match operation {
-            CaptureOperation::Probe(probe) => probe.id.location.clone(),
-            CaptureOperation::Raster(raster) => raster.location.clone(),
-            CaptureOperation::Background(background) => background.id.location(),
-        };
+        client
+            .ensure_status_succeeded(ERROR_EXPRESSION, "PPTX capture document", deadline)
+            .map_err(|error| operation_error(operation, error))?;
         let result = (|| {
-            client.ensure_status_succeeded(ERROR_EXPRESSION, "PPTX capture document", deadline)?;
             match operation {
                 CaptureOperation::Probe(probe) => {
                     let report = probe_font(client, root, probe, deadline)?;
@@ -247,14 +269,32 @@ fn execute_operations(
                     );
                 }
             }
-            client.ensure_status_succeeded(ERROR_EXPRESSION, "PPTX capture document", deadline)
+            Ok(())
         })();
-        result.map_err(|error| {
-            let message = format!("{location}: {error}");
-            error.wrap_err(message)
+        result.map_err(|error| match operation {
+            // probe_font already supplies its identity and first location.
+            CaptureOperation::Probe(_) => error,
+            _ => operation_error(operation, error),
         })?;
+        client
+            .ensure_status_succeeded(ERROR_EXPRESSION, "PPTX capture document", deadline)
+            .map_err(|error| operation_error(operation, error))?;
     }
     Ok(results)
+}
+
+fn operation_error(operation: CaptureOperation<'_>, error: miette::Report) -> miette::Report {
+    let message = match operation {
+        CaptureOperation::Probe(probe) => format!(
+            "{}: font probe {:?} {:?} {}: {error}",
+            probe.id.location, probe.id.css_family, probe.id.script, probe.id.variant,
+        ),
+        CaptureOperation::Raster(raster) => format!("{}: {error}", raster.location),
+        CaptureOperation::Background(background) => {
+            format!("{}: {error}", background.id.location())
+        }
+    };
+    error.wrap_err(message)
 }
 
 fn page_json<T: DeserializeOwned>(
@@ -263,8 +303,10 @@ fn page_json<T: DeserializeOwned>(
     deadline: Instant,
 ) -> miette::Result<T> {
     let json: String = client.evaluate_json(expression, deadline)?;
-    serde_json::from_str(&json)
-        .map_err(|error| miette::miette!("invalid PPTX capture JSON: {error}"))
+    serde_json::from_str(&json).map_err(|error| {
+        let message = format!("invalid PPTX capture JSON: {error}");
+        capture_error(error).wrap_err(message)
+    })
 }
 
 fn capture_png(
@@ -274,7 +316,7 @@ fn capture_png(
 ) -> miette::Result<PngImage> {
     let clip = ScreenshotClip::new(clip.x, clip.y, clip.width, clip.height)?;
     let png = client.page_capture_screenshot(PngCaptureRequest::new(clip), deadline)?;
-    PngImage::decode(png.as_ref().to_vec()).map_err(|error| miette::miette!("{error}"))
+    PngImage::decode(png.as_ref().to_vec()).map_err(capture_error)
 }
 
 fn finish_with_cleanup<T>(
@@ -285,7 +327,10 @@ fn finish_with_cleanup<T>(
     match (result, cleanup) {
         (Ok(value), Ok(())) => Ok(value),
         (Err(error), Ok(())) => Err(error),
-        (Ok(_), Err(error)) => Err(miette::miette!("{action}: {error}")),
+        (Ok(_), Err(error)) => {
+            let message = format!("{action}: {error}");
+            Err(error.wrap_err(message))
+        }
         (Err(error), Err(cleanup)) => {
             let message = format!("{error}; {action}: {cleanup}");
             Err(error.wrap_err(message))
@@ -326,5 +371,23 @@ mod tests {
                 .any(|source| source.downcast_ref::<InvalidMeasurement>() == Some(&invalid)));
             assert_eq!(error.to_string().matches("slide 'intro' step 1").count(), 1);
         }
+    }
+
+    #[test]
+    fn successful_capture_keeps_a_cleanup_errors_structured_source() {
+        let invalid = InvalidMeasurement {
+            location: MeasurementLocation::Deck,
+            message: "cleanup failed".into(),
+        };
+        let error = finish_with_cleanup(
+            Ok(()),
+            Err(measurement_error(invalid.clone())),
+            "discarding document",
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("discarding document"));
+        assert!(error
+            .chain()
+            .any(|source| source.downcast_ref::<InvalidMeasurement>() == Some(&invalid)));
     }
 }

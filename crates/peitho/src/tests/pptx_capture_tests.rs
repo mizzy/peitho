@@ -666,7 +666,8 @@ pub(super) fn run_unloadable_font_probe() {
                 if ({language} !== null) slide.setAttribute('lang', {language});
                 const style = document.createElement('style');
                 style.textContent = `@font-face {{ font-family: 'Unloadable Probe'; src: url('./intentionally-absent.woff2') format('woff2'); }}
-                    .capture-pixels, .capture-pixels * {{ font-family: 'Unloadable Probe', sans-serif !important; }}`;
+                    .capture-pixels, .capture-pixels * {{ font-family: 'Unloadable Probe', sans-serif !important; }}
+                    body > span {{ display: none !important; visibility: hidden !important; content-visibility: hidden !important; opacity: 0 !important; }}`;
                 document.head.append(style);
                 let loadError = null;
                 try {{ await document.fonts.load('32px "Unloadable Probe", sans-serif', '漢'); }}
@@ -681,7 +682,9 @@ pub(super) fn run_unloadable_font_probe() {
                         window.pptxProbeStyles.push({{
                             locale: computed.getPropertyValue('-webkit-locale'),
                             weight: computed.fontWeight, italic: computed.fontStyle,
-                            family: computed.fontFamily, text: node.textContent
+                            family: computed.fontFamily, text: node.textContent,
+                            display: computed.display, visibility: computed.visibility,
+                            contentVisibility: computed.contentVisibility, opacity: computed.opacity
                         }});
                     }}
                 }}).observe(document.body, {{childList:true}});
@@ -718,6 +721,10 @@ pub(super) fn run_unloadable_font_probe() {
                 assert_eq!(snapshot["weight"], if variant.bold { "700" } else { "400" });
                 assert_eq!(snapshot["italic"], if variant.italic { "italic" } else { "normal" });
                 assert!(snapshot["family"].as_str().unwrap().contains("Unloadable Probe"));
+                assert_eq!(snapshot["display"], "block");
+                assert_eq!(snapshot["visibility"], "visible");
+                assert_eq!(snapshot["contentVisibility"], "visible");
+                assert_eq!(snapshot["opacity"], "1");
             }
             client.ensure_status_succeeded("document.documentElement.getAttribute('data-peitho-pptx-error')", "PPTX unloadable font probe", deadline)?;
             let captured = cdp::execute_pptx_capture(client, plan, deadline)?;

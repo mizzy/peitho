@@ -918,8 +918,15 @@ line breaks.
   the `font` shorthand (style, weight, size, family list) and its own
   positioning. Its identity is (CSS family, script class, bold, italic) for
   every combination the deck uses; one `FontResolution` per CSS family is the
-  answer that covers the most deck characters, and a `note:` names any
-  variant that resolved to a different actual family.
+  actual family that covers the most deck characters (occurrences summed
+  over the variants that resolved to it; ties by family name), and one
+  `note:` per variant names a variant that resolved to a different actual
+  family. Custom-font and private-font warnings are issued only for families
+  the pptx names; a font that was drawn but is not written is a note. Inside
+  one probe only Chrome's per-font glyph counts over the distinct probed
+  characters are available. The probe pins `display`, `visibility`,
+  `content-visibility` and `opacity` so deck CSS cannot hide it (measured:
+  `body > span { display: none }` made Chrome report no fonts).
 - Measured the same day: `document.fonts.load()` rejects (`NetworkError`)
   when a matching `@font-face` cannot load, while the page simply draws the
   fallback and the measurement document's terminal error listener is not

@@ -105,14 +105,14 @@ pub fn render_pptx_diagnostic(
             message
         }
         DiagnosticKind::PlainTextLink { href } => format!("link {href:?} is kept as plain text"),
-        DiagnosticKind::FontFallback { css_family, script, selected, others } => {
+        DiagnosticKind::FontFallback { css_family, script, variant, selected, others } => {
             let script = match script { FontScript::Latin => "Latin", FontScript::EastAsian => "East Asian" };
             let others = others.iter().map(|font| format!("{:?}", font.family.as_str())).collect::<Vec<_>>().join(", ");
-            format!("{script} font probe for {css_family:?} resolves to {:?}; other glyphs use {others}", selected.family.as_str())
+            format!("{script} font probe {variant} for {css_family:?} resolves to {:?}; other glyphs use {others}; per-glyph fallback fonts are not written to the pptx; PowerPoint will use the written family there", selected.family.as_str())
         }
         DiagnosticKind::FontVariant { css_family, script, variant, actual, selected } => {
             let script = match script { FontScript::Latin => "Latin", FontScript::EastAsian => "East Asian" };
-            format!("{script} font variant {variant} for {css_family:?} draws {:?}; the family resolution uses {:?}", actual.family.as_str(), selected.family.as_str())
+            format!("{script} font variant {variant} for {css_family:?} draws {:?}; this drawn font is not written to the pptx for this variant; PowerPoint will use the written family {:?} there", actual.family.as_str(), selected.family.as_str())
         }
         DiagnosticKind::CustomFont { family } => format!("font {family:?} is not embedded; recipients without it will see substitution and different line breaks"),
         DiagnosticKind::PrivateSystemFont { family } => format!("PowerPoint cannot use the system UI font {family:?}; it will substitute it with different widths and line breaks; naming a real font in the theme's font-family avoids this"),
@@ -191,8 +191,8 @@ mod tests {
             (DiagnosticKind::Decoration { kind: PptxDecorationKind::Shadow, detail: Some("paint detail".into()) }, false, "shadow remains in the background: paint detail"),
             (DiagnosticKind::Decoration { kind: PptxDecorationKind::ClipText, detail: None }, false, "editing the text in PowerPoint"),
             (DiagnosticKind::PlainTextLink { href: "#local".into() }, false, "link \"#local\" is kept as plain text"),
-            (DiagnosticKind::FontFallback { css_family: "Brand, serif".into(), script: FontScript::EastAsian, selected: actual.clone(), others: vec![fallback.clone()] }, false, "East Asian font probe for \"Brand, serif\" resolves to \"Actual\"; other glyphs use \"Fallback\""),
-            (DiagnosticKind::FontVariant { css_family: "Brand, serif".into(), script: FontScript::Latin, variant: FontVariant { bold: true, italic: true }, actual, selected: fallback }, false, "Latin font variant italic 700 for \"Brand, serif\" draws \"Actual\"; the family resolution uses \"Fallback\""),
+            (DiagnosticKind::FontFallback { css_family: "Brand, serif".into(), script: FontScript::EastAsian, variant: FontVariant::default(), selected: actual.clone(), others: vec![fallback.clone()] }, false, "East Asian font probe normal 400 for \"Brand, serif\" resolves to \"Actual\"; other glyphs use \"Fallback\"; per-glyph fallback fonts are not written to the pptx; PowerPoint will use the written family there"),
+            (DiagnosticKind::FontVariant { css_family: "Brand, serif".into(), script: FontScript::Latin, variant: FontVariant { bold: true, italic: true }, actual, selected: fallback }, false, "Latin font variant italic 700 for \"Brand, serif\" draws \"Actual\"; this drawn font is not written to the pptx for this variant; PowerPoint will use the written family \"Fallback\" there"),
             (DiagnosticKind::CustomFont { family: "Custom".into() }, true, "font \"Custom\" is not embedded"),
             (DiagnosticKind::PrivateSystemFont { family: ".Private".into() }, true, "PowerPoint cannot use the system UI font \".Private\""),
             (DiagnosticKind::MissingPageNumber, true, "no editable page number is emitted"),

@@ -301,6 +301,7 @@ pub enum DiagnosticKind {
     FontFallback {
         css_family: String,
         script: FontScript,
+        variant: FontVariant,
         selected: ResolvedFont,
         others: Vec<ResolvedFont>,
     },
@@ -801,10 +802,9 @@ fn resolve_fonts(
     reports: &FontProbeResults,
     diagnostics: &mut Vec<CaptureDiagnostic>,
 ) -> Result<Vec<FontResolution>, InvalidMeasurement> {
-    let mut selected = BTreeMap::<(&str, FontScript), (usize, ResolvedFont)>::new();
+    let mut coverage =
+        BTreeMap::<(&str, FontScript), BTreeMap<String, (usize, ResolvedFont)>>::new();
     let mut resolved = Vec::new();
-    let mut custom_warned = BTreeSet::new();
-    let mut private_warned = BTreeSet::new();
     for probe in probes {
         let location = &probe.id.location;
         let mut usage = reports[&probe.id]
@@ -814,6 +814,9 @@ fn resolve_fonts(
             .collect::<Vec<_>>();
         // Counts describe platform fonts, not combined families. Keep every
         // reported font (and its custom flag) when listing fallback glyphs.
+        // Within a probe, Chrome's glyph counts are all we have: it does not
+        // map fonts to characters, so we cannot reweight this distinct probe
+        // text by each character's occurrences in the deck.
         usage.sort_by(|a, b| {
             b.glyph_count
                 .cmp(&a.glyph_count)
@@ -836,68 +839,59 @@ fn resolve_fonts(
                 kind: DiagnosticKind::FontFallback {
                     css_family: probe.id.css_family.clone(),
                     script: probe.id.script,
+                    variant: probe.id.variant,
                     selected: font.clone(),
                     others: fonts[1..].to_vec(),
                 },
             });
         }
-        for font in &fonts {
-            let family = font.family.as_str();
-            if font.custom && custom_warned.insert(family.to_owned()) {
-                diagnostics.push(CaptureDiagnostic {
-                    location: location.clone(),
-                    kind: DiagnosticKind::CustomFont {
-                        family: family.into(),
-                    },
-                });
-            }
-            if family.starts_with('.') && private_warned.insert(family.to_owned()) {
-                diagnostics.push(CaptureDiagnostic {
-                    location: location.clone(),
-                    kind: DiagnosticKind::PrivateSystemFont {
-                        family: family.into(),
-                    },
-                });
-            }
-        }
-        let choice = selected
+        let family = coverage
             .entry((probe.id.css_family.as_str(), probe.id.script))
-            .or_insert_with(|| (probe.character_count, font.clone()));
-        // CDP chooses the actual font within each variant/script. When the
-        // family-wide contract needs one answer, prefer the variant used for
-        // the most deck characters (not the most distinct probe characters).
-        // Equal coverage retains the first planned variant deterministically.
-        if probe.character_count > choice.0 {
-            *choice = (probe.character_count, font.clone());
-        }
+            .or_default()
+            .entry(font.family.as_str().to_owned())
+            .or_insert_with(|| (0, font.clone()));
+        // Variants resolving to the same actual family contribute together.
+        // Count deck occurrences, rather than distinct probe characters.
+        family.0 += probe.character_count;
+        family.1.custom |= font.custom;
         resolved.push((probe, font.clone()));
     }
+    let selected = coverage
+        .into_iter()
+        .map(|(key, families)| {
+            let (_, font) = families
+                .into_values()
+                .max_by(|(a_count, a), (b_count, b)| {
+                    a_count
+                        .cmp(b_count)
+                        .then_with(|| b.family.as_str().cmp(a.family.as_str()))
+                })
+                .expect("each script has a resolved probe");
+            (key, font)
+        })
+        .collect::<BTreeMap<_, _>>();
     for (probe, actual) in resolved {
-        let chosen = &selected[&(probe.id.css_family.as_str(), probe.id.script)].1;
+        let chosen = &selected[&(probe.id.css_family.as_str(), probe.id.script)];
         if actual.family != chosen.family {
-            for location in &probe.locations {
-                diagnostics.push(CaptureDiagnostic {
-                    location: location.clone(),
-                    kind: DiagnosticKind::FontVariant {
-                        css_family: probe.id.css_family.clone(),
-                        script: probe.id.script,
-                        variant: probe.id.variant,
-                        actual: actual.clone(),
-                        selected: chosen.clone(),
-                    },
-                });
-            }
+            diagnostics.push(CaptureDiagnostic {
+                location: probe.id.location.clone(),
+                kind: DiagnosticKind::FontVariant {
+                    css_family: probe.id.css_family.clone(),
+                    script: probe.id.script,
+                    variant: probe.id.variant,
+                    actual,
+                    selected: chosen.clone(),
+                },
+            });
         }
     }
+    let mut custom_warned = BTreeSet::new();
+    let mut private_warned = BTreeSet::new();
     measurement
         .used_font_locations()
         .map(|(family, location)| {
-            let latin = selected
-                .get(&(family, FontScript::Latin))
-                .map(|(_, font)| font);
-            let east_asian = selected
-                .get(&(family, FontScript::EastAsian))
-                .map(|(_, font)| font);
+            let latin = selected.get(&(family, FontScript::Latin));
+            let east_asian = selected.get(&(family, FontScript::EastAsian));
             // A family containing only CJK still needs DrawingML's required Latin
             // entry. Reuse its actual CJK resolution without inventing probe text.
             let latin = latin.or(east_asian).ok_or_else(|| {
@@ -905,11 +899,33 @@ fn resolve_fonts(
                     "used CSS family {family:?} has no deck characters to probe"
                 ))
             })?;
-            Ok(FontResolution {
+            let resolution = FontResolution {
                 css_family: family.into(),
                 latin: latin.clone(),
                 east_asian: east_asian.cloned(),
-            })
+            };
+            // Warnings describe the families named in DrawingML. Fonts used
+            // only by fallback glyphs or losing variants are covered by notes.
+            for font in std::iter::once(&resolution.latin).chain(&resolution.east_asian) {
+                let family = font.family.as_str();
+                if font.custom && custom_warned.insert(family.to_owned()) {
+                    diagnostics.push(CaptureDiagnostic {
+                        location: location.clone(),
+                        kind: DiagnosticKind::CustomFont {
+                            family: family.into(),
+                        },
+                    });
+                }
+                if family.starts_with('.') && private_warned.insert(family.to_owned()) {
+                    diagnostics.push(CaptureDiagnostic {
+                        location: location.clone(),
+                        kind: DiagnosticKind::PrivateSystemFont {
+                            family: family.into(),
+                        },
+                    });
+                }
+            }
+            Ok(resolution)
         })
         .collect()
 }
@@ -923,7 +939,6 @@ fn deduplicate_diagnostics(diagnostics: &mut Vec<CaptureDiagnostic>) {
                 | DiagnosticKind::PlainTextLink { .. }
                 | DiagnosticKind::MissingPageNumber
                 | DiagnosticKind::Decoration { .. }
-                | DiagnosticKind::FontVariant { .. }
         ) {
             return true;
         }

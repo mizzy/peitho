@@ -1221,15 +1221,12 @@ fn font(css: &str, family: &str) -> peitho_core::pptx::measure::FontResolution {
             family: peitho_core::pptx::design::Typeface::new(family).unwrap(),
             custom: true,
         },
-        east_asian: Some(ResolvedFont {
-            family: peitho_core::pptx::design::Typeface::new("CJK Font").unwrap(),
-            custom: false,
-        }),
+        east_asian: None,
     }
 }
 
 #[test]
-fn pptx_exporter_fonts_are_an_exact_set_and_bind_to_each_run() {
+fn pptx_exporter_fonts_bind_to_each_run_after_capture() {
     let deck = render(RICH);
     let mut value = serde_json::to_value(rich()).unwrap();
     value["pages"][0]["slots"][0]["fragments"][0]["content"]["paragraphs"][0]["runs"][0]["style"]
@@ -1251,9 +1248,17 @@ fn pptx_exporter_fonts_are_an_exact_set_and_bind_to_each_run() {
         .map(|css| font(css, &format!("Resolved {css}")))
         .collect();
 
-    let mut reversed = fonts.clone();
-    reversed.reverse();
-    let resolved = validated.with_fonts(reversed).unwrap();
+    let plan = CapturePlan::new(validated, 1.0).unwrap();
+    let mut results = capture_results(&plan);
+    for (id, report) in &mut results.fonts {
+        report.fonts[0].font = fonts
+            .iter()
+            .find(|font| font.css_family == id.css_family)
+            .unwrap()
+            .latin
+            .clone();
+    }
+    let resolved = plan.complete(results).unwrap().measurement;
     assert_eq!(resolved.canvas(), m.canvas);
     let page = resolved.pages().next().unwrap();
     assert!(std::ptr::eq(page.slide(), &deck.slides()[0]));
@@ -1291,33 +1296,6 @@ fn pptx_exporter_fonts_are_an_exact_set_and_bind_to_each_run() {
         page.page_number().unwrap().measured(),
         m.pages[0].page_number.as_ref().unwrap()
     ));
-
-    let mut missing = fonts.clone();
-    missing.remove(2);
-    let mut extra = fonts.clone();
-    extra.push(font("Unused, serif", "Unused"));
-    let mut duplicate = fonts.clone();
-    duplicate.push(fonts[0].clone());
-    for (bad, location, reason) in [
-        (
-            missing,
-            at_fragment("rich", 0, "body", "body:2", Some(10)),
-            "missing font",
-        ),
-        (extra, MeasurementLocation::Deck, "extra font"),
-        (
-            duplicate,
-            at_fragment("rich", 0, "title", "title:0", Some(4)),
-            "duplicate font",
-        ),
-    ] {
-        let error = validate_measurement(&deck, &m)
-            .unwrap()
-            .with_fonts(bad)
-            .unwrap_err();
-        assert_eq!(error.location, location, "{error}");
-        assert!(error.message.contains(reason), "{error}");
-    }
 }
 
 #[test]
@@ -1863,9 +1841,9 @@ fn pptx_content_pairing_preserves_empty_structure_and_picture_policy() {
         ValidatedContent::Raster
     ));
 
-    let resolved = paired
-        .with_fonts(vec![font("Inter, sans-serif", "Inter")])
-        .unwrap();
+    let plan = CapturePlan::new(paired, 1.0).unwrap();
+    let results = capture_results(&plan);
+    let resolved = plan.complete(results).unwrap().measurement;
     let page = resolved.pages().next().unwrap();
     let table_fragment = page.slots().nth(1).unwrap().fragments().nth(2).unwrap();
     let FontResolvedContent::Table(table) = table_fragment.content() else {
@@ -1887,7 +1865,7 @@ fn pptx_content_pairing_preserves_empty_structure_and_picture_policy() {
             .latin
             .family
             .as_str(),
-        "Inter"
+        "Actual custom fallback"
     );
     assert_eq!(first_paragraph.measured().runs[0].text, "Head");
     let code = page.slots().nth(2).unwrap().fragments().next().unwrap();
@@ -2261,8 +2239,9 @@ fn pptx_pairs_expose_the_ir_slots_without_lookup() {
             deck.slides()[0].slots().get(slot.name()).unwrap()
         ));
     }
-    let fonts = vec![font("Inter, sans-serif", "Inter")];
-    let resolved = paired.with_fonts(fonts).unwrap();
+    let plan = CapturePlan::new(paired, 1.0).unwrap();
+    let results = capture_results(&plan);
+    let resolved = plan.complete(results).unwrap().measurement;
     for slot in resolved.pages().next().unwrap().slots() {
         assert_eq!(slot.name(), &slot.source().contract().name);
         assert!(std::ptr::eq(
@@ -3081,7 +3060,7 @@ fn pptx_capture_coverage_is_total_and_located_before_font_resolution() {
 }
 
 #[test]
-fn pptx_font_reports_choose_majority_deterministically_and_warn_for_every_used_family() {
+fn pptx_font_reports_choose_majority_deterministically_and_warn_only_for_written_families() {
     let source = BASELINE.replace("Before.", "日本語");
     let deck = render(&source);
     let mut measured = baseline();
@@ -3103,7 +3082,7 @@ fn pptx_font_reports_choose_majority_deterministically_and_warn_for_every_used_f
                 (".SF NS", false, 1),
             ]
         } else {
-            vec![("Japanese", true, 8)]
+            vec![(".Japanese", true, 8)]
         }
         .into_iter()
         .map(|(family, custom, glyph_count)| FontUsage {
@@ -3123,9 +3102,15 @@ fn pptx_font_reports_choose_majority_deterministically_and_warn_for_every_used_f
             .iter()
             .filter(|d| matches!(&d.kind, DiagnosticKind::CustomFont { .. }))
             .count(),
-        2
+        1
     );
-    assert_eq!(diagnostics.iter().filter(|d| matches!(&d.kind, DiagnosticKind::PrivateSystemFont {family} if family == ".SF NS")).count(), 1);
+    assert!(!diagnostics.iter().any(
+        |d| matches!(&d.kind, DiagnosticKind::CustomFont {family} if family == "Custom fallback")
+    ));
+    assert!(!diagnostics.iter().any(
+        |d| matches!(&d.kind, DiagnosticKind::PrivateSystemFont {family} if family == ".SF NS")
+    ));
+    assert_eq!(diagnostics.iter().filter(|d| matches!(&d.kind, DiagnosticKind::PrivateSystemFont {family} if family == ".Japanese")).count(), 1);
     let fallback = diagnostics
         .iter()
         .find_map(|d| match &d.kind {
@@ -3535,13 +3520,17 @@ fn pptx_family_resolution_prefers_variant_covering_most_deck_characters_and_repo
         .unwrap()
         .font();
     assert_eq!(font.latin.family.as_str(), "Majority");
-    assert!(completed.diagnostics.iter().any(|diagnostic| matches!(&diagnostic.kind, DiagnosticKind::CustomFont { family } if family == ".Private Variant")));
-    assert!(completed.diagnostics.iter().any(|diagnostic| matches!(&diagnostic.kind, DiagnosticKind::PrivateSystemFont { family } if family == ".Private Variant")));
+    assert!(!completed.diagnostics.iter().any(|diagnostic| matches!(&diagnostic.kind, DiagnosticKind::CustomFont { family } if family == ".Private Variant")));
+    assert!(!completed.diagnostics.iter().any(|diagnostic| matches!(&diagnostic.kind, DiagnosticKind::PrivateSystemFont { family } if family == ".Private Variant")));
     let notes = completed.diagnostics.iter().filter(|diagnostic| matches!(&diagnostic.kind, DiagnosticKind::FontVariant { css_family, script: FontScript::Latin, variant, actual, selected } if css_family == "Inter, sans-serif" && *variant == FontVariant::default() && actual.family.as_str() == ".Private Variant" && selected.family.as_str() == "Majority")).collect::<Vec<_>>();
     assert_eq!(
         notes.len(),
-        2,
-        "each logical fragment using the differing variant is reported"
+        1,
+        "a differing variant is reported once at its first location"
+    );
+    assert_eq!(
+        notes[0].location,
+        at_fragment("pick", 0, "title", "title:0", Some(1))
     );
     assert!(notes
         .iter()
@@ -3805,7 +3794,244 @@ fn pptx_font_resolution_uses_the_largest_reported_platform_font() {
     assert_eq!(primary.0.family.as_str(), "Majority font");
     assert!(!primary.0.custom);
     assert_eq!(primary.1.len(), 2);
-    assert!(completed.diagnostics.iter().any(
+    assert!(!completed.diagnostics.iter().any(
         |d| matches!(&d.kind,DiagnosticKind::CustomFont{family} if family == "Repeated family")
     ));
+}
+
+#[test]
+fn pptx_family_resolution_sums_deck_occurrences_across_variants_per_script() {
+    let deck = render(
+        "# Coverage\n\naaaaaa漢漢漢漢漢漢 bbbbbb字字字字字字 cccccccccc語語語語語語語語語語\n",
+    );
+    let mut p = paragraph("");
+    p["runs"] = json!([
+        run("aaaaaa漢漢漢漢漢漢 "),
+        run("bbbbbb字字字字字字 "),
+        run("cccccccccc語語語語語語語語語語")
+    ]);
+    p["runs"][1]["style"]["italic"] = json!(true);
+    p["runs"][2]["style"]["bold"] = json!(true);
+    let mut page = page(
+        "coverage",
+        0,
+        vec![fragment("body:0", json!({"kind":"text", "paragraphs":[p]}))],
+        vec![],
+    );
+    page["slots"][0]["fragments"][0]["content"]["paragraphs"][0]["runs"][0]["style"]
+        ["fontFamily"] = json!("Title, serif");
+    let measured = measurement(vec![page]);
+    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let mut results = capture_results(&plan);
+    for (id, report) in &mut results.fonts {
+        if id.css_family == "Title, serif" {
+            continue;
+        }
+        let family = match id.script {
+            FontScript::Latin if id.variant.bold => "Largest variant",
+            FontScript::Latin => "Combined family",
+            FontScript::EastAsian if id.variant.italic => "CJK minority",
+            FontScript::EastAsian => "CJK majority",
+        };
+        report.fonts = vec![FontUsage {
+            font: peitho_core::pptx::measure::ResolvedFont {
+                family: peitho_core::pptx::design::Typeface::new(family).unwrap(),
+                custom: id.variant.italic,
+            },
+            glyph_count: if id.variant.bold { 100 } else { 1 },
+        }];
+    }
+    let completed = plan.complete(results).unwrap();
+    let peitho_core::pptx::measure::FontResolvedContent::Text(body) = completed
+        .measurement
+        .pages()
+        .next()
+        .unwrap()
+        .slots()
+        .nth(1)
+        .unwrap()
+        .fragments()
+        .next()
+        .unwrap()
+        .content()
+    else {
+        panic!("body")
+    };
+    let font = body
+        .paragraphs()
+        .next()
+        .unwrap()
+        .runs()
+        .next()
+        .unwrap()
+        .font();
+    assert_eq!(font.latin.family.as_str(), "Combined family");
+    assert!(
+        font.latin.custom,
+        "custom provenance survives family aggregation"
+    );
+    assert_eq!(
+        font.east_asian.as_ref().unwrap().family.as_str(),
+        "CJK majority"
+    );
+    let differences = completed
+        .diagnostics
+        .iter()
+        .filter(|d| matches!(d.kind, DiagnosticKind::FontVariant { .. }))
+        .collect::<Vec<_>>();
+    assert_eq!(differences.len(), 2, "{differences:?}");
+}
+
+#[test]
+fn pptx_family_resolution_breaks_equal_deck_coverage_by_actual_family_name() {
+    let deck = render("# Tie\n\naaaa漢漢漢漢bbbb字字字字\n");
+    let mut p = paragraph("");
+    p["runs"] = json!([run("aaaa漢漢漢漢"), run("bbbb字字字字")]);
+    p["runs"][1]["style"]["bold"] = json!(true);
+    let mut page = page(
+        "tie",
+        0,
+        vec![fragment("body:0", json!({"kind":"text", "paragraphs":[p]}))],
+        vec![],
+    );
+    page["slots"][0]["fragments"][0]["content"]["paragraphs"][0]["runs"][0]["style"]
+        ["fontFamily"] = json!("Title, serif");
+    let measured = measurement(vec![page]);
+    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let mut results = capture_results(&plan);
+    for (id, report) in &mut results.fonts {
+        report.fonts[0].font.family =
+            peitho_core::pptx::design::Typeface::new(if id.variant.bold {
+                "A family"
+            } else {
+                "Z family"
+            })
+            .unwrap();
+    }
+    let completed = plan.complete(results).unwrap();
+    let peitho_core::pptx::measure::FontResolvedContent::Text(body) = completed
+        .measurement
+        .pages()
+        .next()
+        .unwrap()
+        .slots()
+        .nth(1)
+        .unwrap()
+        .fragments()
+        .next()
+        .unwrap()
+        .content()
+    else {
+        panic!("body")
+    };
+    let font = body
+        .paragraphs()
+        .next()
+        .unwrap()
+        .runs()
+        .next()
+        .unwrap()
+        .font();
+    assert_eq!(font.latin.family.as_str(), "A family");
+    assert_eq!(
+        font.east_asian.as_ref().unwrap().family.as_str(),
+        "A family"
+    );
+}
+
+#[test]
+fn pptx_font_notes_report_each_variant_once_at_its_first_location() {
+    let deck = render("# Notes\n\nplain bold\n\nplain bold\n\n---\n\n# Again\n\nplain bold\n");
+    let mut p = paragraph("");
+    p["runs"] = json!([run("plain "), run("bold")]);
+    p["runs"][1]["style"]["bold"] = json!(true);
+    let content = json!({"kind":"text", "paragraphs":[p]});
+    let measured = measurement(vec![
+        page(
+            "notes",
+            0,
+            vec![
+                fragment("body:0", content.clone()),
+                fragment("body:1", content.clone()),
+            ],
+            vec![],
+        ),
+        page("again", 0, vec![fragment("body:0", content)], vec![]),
+    ]);
+    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let mut results = capture_results(&plan);
+    for (id, report) in &mut results.fonts {
+        report.fonts = [
+            (
+                if id.variant.bold {
+                    "Bold actual"
+                } else {
+                    "Regular actual"
+                },
+                5,
+            ),
+            ("Fallback", 1),
+        ]
+        .into_iter()
+        .map(|(family, glyph_count)| FontUsage {
+            font: peitho_core::pptx::measure::ResolvedFont {
+                family: peitho_core::pptx::design::Typeface::new(family).unwrap(),
+                custom: false,
+            },
+            glyph_count,
+        })
+        .collect();
+    }
+    let completed = plan.complete(results).unwrap();
+    let fallbacks = completed
+        .diagnostics
+        .iter()
+        .filter(|d| matches!(d.kind, DiagnosticKind::FontFallback { .. }))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        fallbacks.len(),
+        2,
+        "one fallback note per variant: {fallbacks:?}"
+    );
+    let fallback_variants = fallbacks
+        .iter()
+        .map(|diagnostic| {
+            let DiagnosticKind::FontFallback { variant, .. } = diagnostic.kind else {
+                unreachable!()
+            };
+            variant
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        fallback_variants,
+        [
+            FontVariant::default(),
+            FontVariant {
+                bold: true,
+                italic: false
+            }
+        ]
+    );
+    assert_eq!(
+        fallbacks[0].location,
+        at_fragment("notes", 0, "title", "title:0", Some(1))
+    );
+    assert_eq!(
+        fallbacks[1].location,
+        at_fragment("notes", 0, "body", "body:0", Some(3))
+    );
+    let variants = completed
+        .diagnostics
+        .iter()
+        .filter(|d| matches!(d.kind, DiagnosticKind::FontVariant { .. }))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        variants.len(),
+        1,
+        "one note for the differing bold variant: {variants:?}"
+    );
+    assert_eq!(
+        variants[0].location,
+        at_fragment("notes", 0, "body", "body:0", Some(3))
+    );
 }

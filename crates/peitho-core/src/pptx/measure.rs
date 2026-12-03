@@ -945,7 +945,7 @@ impl<'a> ValidatedMeasurement<'a> {
 
     /// Bind the exact set of used computed families to exporter-supplied fonts.
     /// Supplied order is immaterial; every stored run keeps its validated index.
-    pub fn with_fonts(
+    pub(crate) fn with_fonts(
         self,
         fonts: Vec<FontResolution>,
     ) -> Result<FontResolvedMeasurement<'a>, InvalidMeasurement> {
@@ -2199,6 +2199,65 @@ fn validate_color(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn font_binding_requires_an_exact_set_and_orders_it_by_first_use() {
+        let location = |slot: &str| MeasurementLocation::Fragment {
+            key: "fonts".into(),
+            step: 0,
+            slot: slot.into(),
+            fragment: format!("{slot}:0"),
+            line: Some(4),
+        };
+        let measurement = || ValidatedMeasurement {
+            canvas: PptxCanvas {
+                w: 1280.0,
+                h: 720.0,
+            },
+            pages: vec![],
+            families: vec![
+                UsedFamily {
+                    name: "Title, serif",
+                    location: location("title"),
+                },
+                UsedFamily {
+                    name: "Body, sans-serif",
+                    location: location("body"),
+                },
+            ],
+        };
+        let resolution = |css: &str| FontResolution {
+            css_family: css.into(),
+            latin: ResolvedFont {
+                family: Typeface::new(format!("Resolved {css}")).unwrap(),
+                custom: false,
+            },
+            east_asian: None,
+        };
+        let title = resolution("Title, serif");
+        let body = resolution("Body, sans-serif");
+        let resolved = measurement()
+            .with_fonts(vec![body.clone(), title.clone()])
+            .unwrap();
+        assert_eq!(resolved.fonts, [title.clone(), body.clone()]);
+        for (fonts, location, message) in [
+            (vec![title.clone()], location("body"), "missing font"),
+            (
+                vec![title.clone(), body.clone(), resolution("Unused")],
+                MeasurementLocation::Deck,
+                "extra font",
+            ),
+            (
+                vec![title.clone(), body, title],
+                location("title"),
+                "duplicate font",
+            ),
+        ] {
+            let error = measurement().with_fonts(fonts).unwrap_err();
+            assert_eq!(error.location, location, "{error}");
+            assert!(error.message.contains(message), "{error}");
+        }
+    }
 
     #[test]
     fn raw_container_html_has_a_located_export_error() {

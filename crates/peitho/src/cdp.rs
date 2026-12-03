@@ -1188,6 +1188,19 @@ mod tests {
         let expression = pptx::font_probe_expression(&probe);
         assert!(!expression.contains("all:"), "{expression}");
         assert!(expression.contains("setProperty('font',"), "{expression}");
+        for declaration in [
+            "display: block !important",
+            "visibility: visible !important",
+            "content-visibility: visible !important",
+            "opacity: 1 !important",
+        ] {
+            assert!(expression.contains(declaration), "{expression}");
+        }
+        let validation = expression
+            .find("if (!node.style.font)")
+            .expect("reject an invalid font shorthand");
+        assert!(expression.find("setProperty('font',").unwrap() < validation);
+        assert!(validation < expression.find("document.body.append(node)").unwrap());
         assert!(
             expression.contains("normal 400 32px Brand, sans-serif"),
             "{expression}"
@@ -1298,16 +1311,16 @@ mod tests {
             character_count: 4,
             locations: vec![],
         };
-        for evaluation_fails in [true, false] {
+        for failure in ["creation", "platform fonts", "typeface"] {
             let mut steps = vec![CdpStep::evaluation(
                 &pptx::font_probe_expression(&probe),
-                if evaluation_fails {
+                if failure == "creation" {
                     json!({"result":{"exceptionDetails":{"text":"probe creation failed"}}})
                 } else {
                     json!({"result":{"result":{"type":"boolean","value":true}}})
                 },
             )];
-            if !evaluation_fails {
+            if failure != "creation" {
                 steps.extend([
                     CdpStep::result(
                         "DOM.querySelector",
@@ -1317,7 +1330,11 @@ mod tests {
                     CdpStep::result(
                         "CSS.getPlatformFontsForNode",
                         json!({"nodeId":2}),
-                        json!({"fonts":[]}),
+                        if failure == "typeface" {
+                            json!({"fonts":[{"familyName":"+theme","isCustomFont":false,"glyphCount":4}]})
+                        } else {
+                            json!({"fonts":[]})
+                        },
                     ),
                 ]);
             }
@@ -1335,10 +1352,10 @@ mod tests {
                 .unwrap_err();
                 let message = error.to_string();
                 assert!(
-                    message.contains(if evaluation_fails {
-                        "probe creation failed"
-                    } else {
-                        "no platform fonts"
+                    message.contains(match failure {
+                        "creation" => "probe creation failed",
+                        "typeface" => "invalid actual font family",
+                        _ => "no platform fonts",
                     }),
                     "{message}"
                 );
@@ -1347,6 +1364,22 @@ mod tests {
                     !message.contains("removing the PPTX font probe"),
                     "{message}"
                 );
+                for context in ["Brand, sans-serif", "Latin", "italic 700"] {
+                    assert!(message.contains(context), "{message}");
+                }
+                assert_eq!(
+                    message.matches("slide 'intro' step 1").count(),
+                    1,
+                    "{message}"
+                );
+                if failure == "typeface" {
+                    assert!(
+                        error
+                            .chain()
+                            .any(|source| source
+                                .is::<peitho_core::pptx::design::InvalidDesignValue>())
+                    );
+                }
             });
         }
     }
@@ -1464,7 +1497,7 @@ mod tests {
         };
         let deck = pptx_executor_test_deck();
         let measured = pptx_executor_test_measurement();
-        for failure in ["probe", "background JSON", "plan"] {
+        for failure in ["probe", "background JSON", "background PNG", "plan"] {
             let plan =
                 CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 2.0).unwrap();
             let probe = plan
@@ -1524,18 +1557,23 @@ mod tests {
                     ),
                     json!({"result":{"result":{"type":"string","value":value}}}),
                 ));
-                if failure == "plan" {
-                    steps.extend([
-                        CdpStep::result(
-                            "Page.captureScreenshot",
-                            PngCaptureRequest::new(
-                                ScreenshotClip::new(0.0, 0.0, 1280.0, 720.0).unwrap(),
-                            )
-                            .parameters(),
-                            json!({"data":base64::engine::general_purpose::STANDARD.encode(test_png())}),
-                        ),
-                        CdpStep::attribute(pptx::ERROR_EXPRESSION, json!({"result":{"result":{"type":"object","subtype":"null","value":null}}})),
-                    ]);
+                if matches!(failure, "plan" | "background PNG") {
+                    let png = if failure == "background PNG" {
+                        b"\x89PNG\r\n\x1a\n".to_vec()
+                    } else {
+                        test_png()
+                    };
+                    steps.push(CdpStep::result(
+                        "Page.captureScreenshot",
+                        PngCaptureRequest::new(
+                            ScreenshotClip::new(0.0, 0.0, 1280.0, 720.0).unwrap(),
+                        )
+                        .parameters(),
+                        json!({"data":base64::engine::general_purpose::STANDARD.encode(png)}),
+                    ));
+                    if failure == "plan" {
+                        steps.push(CdpStep::attribute(pptx::ERROR_EXPRESSION, json!({"result":{"result":{"type":"object","subtype":"null","value":null}}})));
+                    }
                 }
             }
             steps.extend([
@@ -1565,13 +1603,24 @@ mod tests {
                     assert!(source.message.contains("scale"), "{source}");
                 } else {
                     assert!(
-                        message.contains(if failure == "probe" {
-                            "probe creation failed"
-                        } else {
-                            "invalid PPTX capture JSON"
+                        message.contains(match failure {
+                            "probe" => "probe creation failed",
+                            "background PNG" => "invalid capture PNG",
+                            _ => "invalid PPTX capture JSON",
                         }),
                         "{message}"
                     );
+                    match failure {
+                        "probe" => {
+                            for context in ["Brand, sans-serif", "Latin", "normal 400"] {
+                                assert!(message.contains(context), "{message}");
+                            }
+                        }
+                        "background PNG" => assert!(error
+                            .chain()
+                            .any(|source| source.is::<peitho_core::pptx::capture::InvalidPng>())),
+                        _ => assert!(error.chain().any(|source| source.is::<serde_json::Error>())),
+                    }
                 }
             });
         }
