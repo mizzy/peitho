@@ -1853,6 +1853,7 @@ dependencies = [
  "katex-rs",
  "lol_html",
  "merman",
+ "png",
  "pulldown-cmark 0.13.4",
  "qrcodegen",
  "roxmltree",

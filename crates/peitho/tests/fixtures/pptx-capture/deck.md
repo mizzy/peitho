@@ -27,4 +27,6 @@ Paragraph first letter paint.
 
 1. Lower alpha marker
 
+Japanese text: 日本語漢字かなカナ。
+
 ![Filtered SVG](circle.svg)

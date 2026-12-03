@@ -71,9 +71,116 @@ impl LabelStyle {
     }
 }
 
+/// Render a retained planning diagnostic when export has successfully built.
+/// This function performs no I/O and always obtains severity labels from the
+/// same style as the CLI's other diagnostics.
+pub fn render_pptx_diagnostic(
+    diagnostic: &peitho_core::pptx::capture::CaptureDiagnostic,
+    style: LabelStyle,
+) -> String {
+    use peitho_core::pptx::capture::{DiagnosticKind, DiagnosticSeverity, FontScript};
+    let label = match diagnostic.severity() {
+        DiagnosticSeverity::Note => style.note(),
+        DiagnosticSeverity::Warning => style.warning(),
+    };
+    let message = match &diagnostic.kind {
+        DiagnosticKind::RasterizedFragment => "content is rasterized as a picture".into(),
+        DiagnosticKind::Decoration { kind, detail } => {
+            use peitho_core::pptx::capture::PptxDecorationKind;
+            let mut message = if *kind == PptxDecorationKind::ClipText {
+                "gradient text remains in the background; editing the text in PowerPoint will not change its visible ink".into()
+            } else {
+                format!("{} remains in the background", decoration_name(*kind))
+            };
+            if let Some(detail) = detail {
+                message.push_str(": ");
+                message.push_str(detail);
+            }
+            message
+        }
+        DiagnosticKind::PlainTextLink { href } => format!("link {href:?} is kept as plain text"),
+        DiagnosticKind::FontFallback { css_family, script, selected, others } => {
+            let script = match script { FontScript::Latin => "Latin", FontScript::EastAsian => "East Asian" };
+            let others = others.iter().map(|font| format!("{:?}", font.family.as_str())).collect::<Vec<_>>().join(", ");
+            format!("{script} font probe for {css_family:?} resolves to {:?}; other glyphs use {others}", selected.family.as_str())
+        }
+        DiagnosticKind::CustomFont { family } => format!("font {family:?} is not embedded; recipients without it will see substitution and different line breaks"),
+        DiagnosticKind::PrivateSystemFont { family } => format!("PowerPoint cannot use the system UI font {family:?}; it will substitute it with different widths and line breaks; naming a real font in the theme's font-family avoids this"),
+        DiagnosticKind::MissingPageNumber => "page numbers are enabled but no pseudo-element measurement exists; no editable page number is emitted".into(),
+    };
+    format!("{label}{}: {message}", diagnostic.location)
+}
+
+fn decoration_name(kind: peitho_core::pptx::capture::PptxDecorationKind) -> &'static str {
+    use peitho_core::pptx::capture::PptxDecorationKind;
+    match kind {
+        PptxDecorationKind::Gradient => "in-content gradient",
+        PptxDecorationKind::Shadow => "in-content shadow",
+        PptxDecorationKind::Image => "in-content background image",
+        PptxDecorationKind::Border => "in-content border",
+        PptxDecorationKind::Radius => "in-content corner radius",
+        PptxDecorationKind::Fill => "in-content fill",
+        PptxDecorationKind::Generated => "generated content",
+        PptxDecorationKind::Outline => "in-content outline",
+        PptxDecorationKind::Filter => "in-content filter",
+        PptxDecorationKind::BackdropFilter => "in-content backdrop filter",
+        PptxDecorationKind::MixBlendMode => "in-content blend mode",
+        PptxDecorationKind::ListImage => "list marker image",
+        PptxDecorationKind::PageNumberDecoration => "page-number decoration",
+        PptxDecorationKind::ClipText => "gradient text",
+        PptxDecorationKind::GeneratedDecoration => "generated decoration",
+        PptxDecorationKind::JoiningDecoration => "joined-fragment decoration",
+        PptxDecorationKind::BorderImage => "in-content border image",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pptx_diagnostics_render_severity_through_label_style() {
+        use peitho_core::pptx::{
+            capture::{CaptureDiagnostic, DiagnosticKind},
+            measure::MeasurementLocation,
+        };
+        let diagnostic = CaptureDiagnostic {
+            location: MeasurementLocation::Fragment {
+                key: "intro".into(),
+                step: 1,
+                slot: "body".into(),
+                fragment: "body:2".into(),
+                line: Some(12),
+            },
+            kind: DiagnosticKind::RasterizedFragment,
+        };
+        for style in [LabelStyle::PLAIN, LabelStyle::COLORED] {
+            let rendered = render_pptx_diagnostic(&diagnostic, style);
+            assert!(rendered.starts_with(style.note()));
+            assert!(rendered.contains(
+                "slide 'intro' step 1, slot 'body', fragment 'body:2' at source line 12"
+            ));
+            assert!(rendered.contains("rasterized"));
+            let private = CaptureDiagnostic {
+                kind: DiagnosticKind::PrivateSystemFont {
+                    family: ".SF NS".into(),
+                },
+                ..diagnostic.clone()
+            };
+            let rendered = render_pptx_diagnostic(&private, style);
+            assert!(rendered.starts_with(style.warning()));
+            for text in [
+                ".SF NS",
+                "PowerPoint cannot use",
+                "substitute",
+                "widths",
+                "line breaks",
+                "font-family",
+            ] {
+                assert!(rendered.contains(text), "{rendered}");
+            }
+        }
+    }
 
     #[test]
     fn plain_style_emits_bare_labels() {

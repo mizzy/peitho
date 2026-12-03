@@ -892,10 +892,23 @@ line breaks.
   A probe must therefore be a node whose subtree is exactly the text being
   asked about; asking an ancestor and taking one entry would guess.
 - **A reported family is not always a name PowerPoint can use.** `system-ui`
-  resolves to `.SF NS` on macOS, a private system font name. How PowerPoint
-  treats such a name is not measured yet: Task 11 measures it in PowerPoint
-  before choosing a rule, and whatever the rule is, it is reported to the
-  author and never a silent substitution.
+  resolves to `.SF NS` on macOS, a private system font name.
+  **Measured 2026-12-03, PowerPoint for Mac (same machine):** a slide with the
+  same 24pt line in seven `a:latin` typefaces showed `.SF NS`, `SF Pro Text`,
+  `.AppleSystemUIFont` and `system-ui` drawn exactly like the nonexistent
+  `NoSuchFontXyz` (PowerPoint's substitute, about 9.5% narrower than Arial,
+  where Chrome's `system-ui` is 1.9% narrower), while `Helvetica Neue` and
+  `Arial` were honoured. So a private system font cannot be reproduced.
+  Rule: the exporter writes the family Chrome reported, unchanged (it invents
+  no replacement), and a resolved family whose name starts with `.` produces
+  one `warning:` per family saying PowerPoint cannot use the system UI font,
+  will substitute it with different widths and line breaks, and that naming a
+  real font in the theme's `font-family` avoids it. It is the same class of
+  warning as a custom font and is never silent.
+- When one probe reports more than one platform font (some characters fell
+  back), the font that drew the most glyphs is the resolution and a `note:`
+  names the others; a tie is broken by the reported order being unusable
+  (not document order), so by family name, and the note still lists all.
 
 ## CLI
 

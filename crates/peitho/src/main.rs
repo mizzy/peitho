@@ -11546,6 +11546,12 @@ contexts:
     use pptx_capture_tests::PptxTestPixels;
 
     #[test]
+    #[ignore = "requires Chrome; runs the ordered PPTX capture executor"]
+    fn pptx_capture_plan_executor() {
+        pptx_capture_tests::run_capture_plan();
+    }
+
+    #[test]
     #[ignore = "requires real Chrome; verifies PPTX capture cascade and pixels"]
     fn pptx_capture_pixels() {
         pptx_capture_tests::run_pixels();
@@ -11673,6 +11679,180 @@ contexts:
             CdpExportKind::Pptx,
             |client, deadline| {
                 capture_pptx_background(client, deadline, &artifacts, &out, &url, page_index)
+            },
+        )
+        .unwrap();
+    }
+
+    // Background page indexes follow measurement order, including reveal copies.
+    // PEITHO_PPTX_MEASURE_DECK=/absolute/deck.md \
+    // PEITHO_PPTX_MEASURE_OUT=/tmp/pptx-plan cargo test -p peitho \
+    // --bin peitho tests::pptx_plan_dump -- --ignored --exact --nocapture
+    #[test]
+    #[ignore = "manual PPTX capture plan dump; requires PEITHO_PPTX_MEASURE_DECK and PEITHO_PPTX_MEASURE_OUT"]
+    fn pptx_plan_dump() {
+        use peitho_core::pptx::{
+            capture::{CapturePlan, PngImage, PptxCaptureClip, PptxPageIdentity},
+            measure::{
+                validate_measurement, FontResolution, FontResolvedContent, PptxMeasurement,
+                ResolvedFont,
+            },
+        };
+
+        let (Some(deck), Some(out)) = (
+            std::env::var_os("PEITHO_PPTX_MEASURE_DECK"),
+            std::env::var_os("PEITHO_PPTX_MEASURE_OUT"),
+        ) else {
+            eprintln!(
+                "Skipping pptx_plan_dump: set PEITHO_PPTX_MEASURE_DECK and PEITHO_PPTX_MEASURE_OUT"
+            );
+            return;
+        };
+        let chrome =
+            chrome_test_util::test_chrome_path().expect("Chrome is required for pptx_plan_dump");
+        let (deck, out) = (PathBuf::from(deck), PathBuf::from(out));
+        let artifacts = build_cli_artifacts(&deck, BuildTarget::Public).unwrap();
+        let html = peitho_core::render_pptx_measure_document(&artifacts.rendered).unwrap();
+        write_export_workspace(
+            &test_output_root(&out, &artifacts),
+            &artifacts,
+            "index.html",
+            &html,
+        )
+        .unwrap();
+        let profile = tempfile::tempdir().unwrap();
+        let url = file_url(&out.join("index.html")).unwrap();
+        run_chrome_cdp_with_timeout(
+            &chrome,
+            profile.path(),
+            CHROME_ONE_SHOT_TIMEOUT,
+            CdpExportKind::Pptx,
+            |client, deadline| {
+                let ratio = artifacts.rendered.settings().aspect_ratio();
+                client.set_device_metrics(
+                    cdp::DeviceMetrics::new(ratio.width(), ratio.height(), 2.0)?,
+                    deadline,
+                )?;
+                client.page_enable(deadline)?;
+                client.page_navigate(&url, deadline)?;
+                client.wait_for_attribute_ready(
+                    "data-peitho-pptx-ready",
+                    "PPTX measurement",
+                    deadline,
+                )?;
+                client.ensure_status_succeeded(
+                    "document.documentElement.getAttribute('data-peitho-pptx-error')",
+                    "PPTX initialization",
+                    deadline,
+                )?;
+                let json: String = client.evaluate_json(
+                    "document[Symbol.for('peitho.pptx.measure')]({ timeoutMs: 30000 })",
+                    deadline,
+                )?;
+                fs::write(out.join("measurement.json"), &json).into_diagnostic()?;
+                let measured: PptxMeasurement =
+                    serde_json::from_str(&json).into_diagnostic()?;
+                let validated = validate_measurement(&artifacts.rendered, &measured)
+                    .map_err(|error| miette::miette!("{error}"))?;
+                let plan = CapturePlan::new(validated)
+                    .map_err(|error| miette::miette!("{error}"))?;
+                let captured = cdp::execute_pptx_capture(client, plan, deadline)?;
+
+                let font_json = |font: &ResolvedFont| {
+                    serde_json::json!({"family": font.family.as_str(), "custom": font.custom})
+                };
+                let mut fonts = BTreeMap::new();
+                let mut record_font = |font: &FontResolution| {
+                    fonts.insert(
+                        font.css_family.clone(),
+                        serde_json::json!({
+                            "latin": font_json(&font.latin),
+                            "eastAsian": font.east_asian.as_ref().map(font_json),
+                        }),
+                    );
+                };
+                for page in captured.measurement.pages() {
+                    for slot in page.slots() {
+                        for fragment in slot.fragments() {
+                            let paragraphs: Vec<_> = match fragment.content() {
+                                FontResolvedContent::Text(text) => text.paragraphs().collect(),
+                                FontResolvedContent::Table(table) => table
+                                    .rows()
+                                    .flat_map(|row| row.cells())
+                                    .flat_map(|cell| cell.paragraphs())
+                                    .collect(),
+                                FontResolvedContent::Picture { .. }
+                                | FontResolvedContent::Raster => Vec::new(),
+                            };
+                            for paragraph in paragraphs {
+                                for run in paragraph.runs() {
+                                    record_font(run.font());
+                                }
+                            }
+                        }
+                    }
+                    if let Some(number) = page.page_number() {
+                        record_font(number.font());
+                    }
+                }
+                fs::write(
+                    out.join("fonts.json"),
+                    serde_json::to_vec_pretty(&fonts).into_diagnostic()?,
+                )
+                .into_diagnostic()?;
+                let mut diagnostics = fs::File::create(out.join("diagnostics.txt"))
+                    .into_diagnostic()?;
+                for diagnostic in &captured.diagnostics {
+                    let line = peitho::labels::render_pptx_diagnostic(diagnostic, LabelStyle::PLAIN);
+                    writeln!(diagnostics, "{}", line.replace('\r', "\\r").replace('\n', "\\n"))
+                        .into_diagnostic()?;
+                }
+
+                let mut images = Vec::new();
+                let mut write_png = |file: String,
+                                     identity: serde_json::Value,
+                                     clip: PptxCaptureClip,
+                                     png: &PngImage|
+                 -> miette::Result<()> {
+                    fs::write(out.join(&file), png.bytes()).into_diagnostic()?;
+                    images.push(serde_json::json!({
+                        "file": file,
+                        "identity": identity,
+                        "clip": clip,
+                        "pixelHash": format!("{:?}", png.pixel_hash()),
+                        "width": png.width(),
+                        "height": png.height(),
+                    }));
+                    Ok(())
+                };
+                for (index, (identity, raster)) in captured.images.rasters().iter().enumerate() {
+                    write_png(
+                        format!("raster-{index}.png"),
+                        serde_json::to_value(identity).into_diagnostic()?,
+                        raster.clip(),
+                        raster.png(),
+                    )?;
+                }
+                for (page_index, page) in captured.measurement.pages().enumerate() {
+                    let identity = PptxPageIdentity {
+                        key: page.slide().key().as_str().into(),
+                        step: page.step(),
+                    };
+                    let background = &captured.images.backgrounds()[&identity];
+                    write_png(
+                        format!("background-{page_index}.png"),
+                        serde_json::to_value(&identity).into_diagnostic()?,
+                        background.clip,
+                        &background.png,
+                    )?;
+                }
+                fs::write(
+                    out.join("images.json"),
+                    serde_json::to_vec_pretty(&images).into_diagnostic()?,
+                )
+                .into_diagnostic()?;
+                println!("Wrote PPTX capture plan artifacts to {}", out.display());
+                Ok(())
             },
         )
         .unwrap();

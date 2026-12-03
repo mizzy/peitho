@@ -561,3 +561,66 @@ fn assert_region(
 struct GeometryClip {
     clip: PptxTestClip,
 }
+
+pub(super) fn run_capture_plan() {
+    use peitho_core::pptx::{
+        capture::{CapturePlan, DiagnosticKind},
+        measure::{validate_measurement, FontResolvedContent, PptxMeasurement},
+    };
+    let Some(chrome) = chrome_test_util::test_chrome_path() else {
+        eprintln!("Skipping pptx_capture_plan_executor: Chrome is unavailable");
+        return;
+    };
+    let artifacts = build_cli_artifacts(&pptx_capture_fixture_path(), BuildTarget::Public).unwrap();
+    let html = peitho_core::render_pptx_measure_document(&artifacts.rendered).unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    write_export_workspace(
+        &test_output_root(workspace.path(), &artifacts),
+        &artifacts,
+        "index.html",
+        &html,
+    )
+    .unwrap();
+    let font = base64::engine::general_purpose::STANDARD.encode(include_bytes!(
+        "../../../../examples/custom-fonts/fonts/playfair-display-latin.woff2"
+    ));
+    let url = file_url(&workspace.path().join("index.html")).unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    run_chrome_cdp_with_timeout(&chrome, profile.path(), CHROME_ONE_SHOT_TIMEOUT, CdpExportKind::Pptx, |client, deadline| {
+        let ratio = artifacts.rendered.settings().aspect_ratio();
+        client.set_device_metrics(cdp::DeviceMetrics::new(ratio.width(), ratio.height(), 2.0)?, deadline)?;
+        client.page_enable(deadline)?;
+        client.page_navigate(&url, deadline)?;
+        client.wait_for_attribute_ready("data-peitho-pptx-ready", "PPTX executor fixture", deadline)?;
+        // The pixel fixture remains independent of font downloads. This test
+        // adds the same local web font as Task 9, before measuring the deck.
+        let css = serde_json::to_string(&format!("@font-face {{ font-family: 'Playfair Display'; src: url(data:font/woff2;base64,{font}) format('woff2'); }} .capture-pixels {{ font-family: 'Missing Capture Family', 'Playfair Display', sans-serif !important; }}")).unwrap();
+        client.evaluate_json::<bool>(&format!(r#"(async () => {{ const style = document.createElement('style'); style.textContent = {css}; document.head.append(style); await document.fonts.load('24px "Playfair Display"'); await document.fonts.ready; return true; }})()"#), deadline)?;
+        let json: String = client.evaluate_json("document[Symbol.for('peitho.pptx.measure')]({timeoutMs:30000})", deadline)?;
+        let measured: PptxMeasurement = serde_json::from_str(&json).into_diagnostic()?;
+        let plan = CapturePlan::new(validate_measurement(&artifacts.rendered, &measured).map_err(|error| miette::miette!("{error}"))?).map_err(|error| miette::miette!("{error}"))?;
+        let captured = cdp::execute_pptx_capture(client, plan, deadline)?;
+        assert_eq!(captured.images.backgrounds().len(), measured.pages.len());
+        assert_eq!(captured.images.rasters().len(), 1);
+        for raster in captured.images.rasters().values() {
+            assert_eq!(f64::from(raster.png().width()), raster.clip().width * 2.0);
+            assert_eq!(f64::from(raster.png().height()), raster.clip().height * 2.0);
+            let pixels = PptxTestPixels::decode(raster.png().bytes())?;
+            assert_eq!(pixels.pixel(0, 0)[3], 0, "raster corner is transparent");
+        }
+        let title = captured.measurement.pages().next().unwrap().slots().next().unwrap().fragments().next().unwrap();
+        let FontResolvedContent::Text(text) = title.content() else { panic!("title is text") };
+        let font = text.paragraphs().next().unwrap().runs().next().unwrap().font();
+        assert_eq!(font.latin.family.as_str(), "Playfair Display");
+        assert!(font.latin.custom, "font used through fallback preserves custom");
+        let japanese = font.east_asian.as_ref().expect("Japanese uses a separate probe");
+        assert_ne!(japanese.family, font.latin.family);
+        assert!(!japanese.custom);
+        assert!(captured.diagnostics.iter().any(|d| matches!(d.kind, DiagnosticKind::RasterizedFragment)));
+        assert!(captured.diagnostics.iter().any(|d| matches!(d.kind, DiagnosticKind::Decoration {..})));
+        assert!(captured.diagnostics.iter().any(|d| matches!(&d.kind, DiagnosticKind::CustomFont {family} if family == "Playfair Display")));
+        let discarded: String = client.evaluate_json("location.href", deadline)?;
+        assert_eq!(discarded, "about:blank");
+        Ok(())
+    }).unwrap();
+}

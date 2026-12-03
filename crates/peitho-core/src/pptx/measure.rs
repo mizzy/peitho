@@ -93,7 +93,7 @@ pub(crate) fn measurement_content_kind(
 
 // Nullable fields are still required on the wire. Missing data must not turn
 // into an implicit default, including for Option<T>.
-fn required_option<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+pub(crate) fn required_option<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     deserializer: D,
 ) -> Result<Option<T>, D::Error> {
     Option::deserialize(deserializer)
@@ -671,7 +671,7 @@ pub struct ResolvedFont {
 }
 
 /// Only fragment locations have an IR source line; unknown fragment ids have none.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MeasurementLocation {
     Deck,
     Page {
@@ -697,14 +697,14 @@ pub enum MeasurementLocation {
 }
 
 impl MeasurementLocation {
-    fn page(key: &str, step: usize) -> Self {
+    pub(crate) fn page(key: &str, step: usize) -> Self {
         Self::Page {
             key: key.into(),
             step,
         }
     }
 
-    fn slot(key: &str, step: usize, slot: &str) -> Self {
+    pub(crate) fn slot(key: &str, step: usize, slot: &str) -> Self {
         Self::Slot {
             key: key.into(),
             step,
@@ -712,7 +712,7 @@ impl MeasurementLocation {
         }
     }
 
-    fn error(&self, message: impl Into<String>) -> InvalidMeasurement {
+    pub(crate) fn error(&self, message: impl Into<String>) -> InvalidMeasurement {
         InvalidMeasurement {
             location: self.clone(),
             message: message.into(),
@@ -780,6 +780,7 @@ pub struct ValidatedPage<'a> {
     step: usize,
     slots: Vec<ValidatedSlot<'a>>,
     page_number: Option<PairedPageNumber<'a>>,
+    page_number_enabled: bool,
 }
 
 impl<'a> ValidatedPage<'a> {
@@ -794,6 +795,9 @@ impl<'a> ValidatedPage<'a> {
     }
     pub fn page_number(&self) -> Option<&'a MeasuredPageNumber> {
         self.page_number.as_ref().map(|number| number.measured)
+    }
+    pub fn page_number_enabled(&self) -> bool {
+        self.page_number_enabled
     }
 }
 
@@ -929,6 +933,14 @@ impl<'a> ValidatedMeasurement<'a> {
     /// including table cell runs, followed by that page's page-number style.
     pub fn used_font_families(&self) -> impl ExactSizeIterator<Item = &'a str> + '_ {
         self.families.iter().map(|family| family.name)
+    }
+
+    pub(crate) fn used_font_locations(
+        &self,
+    ) -> impl Iterator<Item = (&'a str, &MeasurementLocation)> {
+        self.families
+            .iter()
+            .map(|family| (family.name, &family.location))
     }
 
     /// Bind the exact set of used computed families to exporter-supplied fonts.
@@ -1301,7 +1313,7 @@ pub fn validate_measurement<'a>(
     })
 }
 
-fn fragment_location(
+pub(crate) fn fragment_location(
     slide: &RenderedSlide,
     step: usize,
     slot: &str,
@@ -1461,12 +1473,14 @@ fn validate_page<'a>(
             fragments,
         });
     }
+    let page_number_enabled =
+        deck.settings().page_numbers().is_some() && !slide.page_number_hidden();
     let page_number = if let Some(number) = &page.page_number {
         let location = MeasurementLocation::PageNumber {
             key: key.into(),
             step: page.step,
         };
-        if deck.settings().page_numbers().is_none() || slide.page_number_hidden() {
+        if !page_number_enabled {
             return Err(location.error("page number measured although disabled"));
         }
         validate_rect(number.rect, true, "page number rect", &location)?;
@@ -1485,6 +1499,7 @@ fn validate_page<'a>(
         step: page.step,
         slots,
         page_number,
+        page_number_enabled,
     })
 }
 

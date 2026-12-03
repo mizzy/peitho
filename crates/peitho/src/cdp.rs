@@ -13,6 +13,9 @@ use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
 use tungstenite::{protocol::WebSocketConfig, Message, WebSocket};
 
+mod pptx;
+pub use pptx::execute_pptx_capture;
+
 pub const DEVTOOLS_PORT_FILE: &str = "DevToolsActivePort";
 const HTTP_RESPONSE_LIMIT: usize = 1024 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -1158,6 +1161,76 @@ fn websocket_error(method: &str, err: tungstenite::Error) -> miette::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pptx_font_probes_query_exact_text_subtrees_and_preserve_custom() {
+        use peitho_core::pptx::{
+            capture::{FontProbe, FontProbeId, FontScript},
+            measure::MeasurementLocation,
+        };
+        let probes = [
+            (FontScript::Latin, "Abz", "Actual Latin", true),
+            (FontScript::EastAsian, "日本語", "Actual Japanese", false),
+        ]
+        .map(|(script, characters, family, custom)| {
+            (
+                FontProbe {
+                    id: FontProbeId {
+                        css_family: "Missing, Custom, sans-serif".into(),
+                        script,
+                        location: MeasurementLocation::Slot {
+                            key: "probe".into(),
+                            step: 0,
+                            slot: "body".into(),
+                        },
+                    },
+                    characters: characters.into(),
+                },
+                family,
+                custom,
+            )
+        });
+        let mut steps = Vec::new();
+        for (probe, family, custom) in &probes {
+            let expression = pptx::font_probe_expression(probe);
+            assert!(expression.contains(&format!(
+                "node.textContent = {}",
+                serde_json::to_string(&probe.characters).unwrap()
+            )));
+            assert!(expression.contains("position: fixed"));
+            steps.extend([
+                CdpStep::evaluation(
+                    &expression,
+                    json!({"result": {"result": {"type": "boolean", "value": true}}}),
+                ),
+                CdpStep::result(
+                    "DOM.querySelector",
+                    json!({"nodeId":1,"selector":pptx::FONT_PROBE_SELECTOR}),
+                    json!({"nodeId":2}),
+                ),
+                CdpStep::result(
+                    "CSS.getPlatformFontsForNode",
+                    json!({"nodeId":2}),
+                    json!({"fonts":[{"familyName":family,"isCustomFont":custom,"glyphCount":3}]}),
+                ),
+                CdpStep::evaluation(
+                    pptx::REMOVE_FONT_PROBE,
+                    json!({"result": {"result": {"type": "object", "subtype": "null", "value": null}}}),
+                ),
+            ]);
+        }
+        with_cdp_peer(steps, |client, deadline| {
+            let root = NodeId(NonZeroU32::new(1).unwrap());
+            let reports = probes
+                .iter()
+                .map(|(probe, _, _)| pptx::probe_font(client, root, probe, deadline).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(reports[0].fonts[0].font.family.as_str(), "Actual Latin");
+            assert!(reports[0].fonts[0].font.custom);
+            assert_eq!(reports[1].fonts[0].font.family.as_str(), "Actual Japanese");
+            assert!(!reports[1].fonts[0].font.custom);
+        });
+    }
 
     #[test]
     fn pptx_raster_canvas_transparency_is_explicit_and_resettable() {
