@@ -557,12 +557,14 @@ editable.
   paragraph that is not natively numbered with the same scheme (a
   continuation paragraph, a plain paragraph between two lists, a `none`
   item) ends the run, and the next item starts a run at its own ordinal, so
-  `1., 2., continuation, 3.` is right whether or not PowerPoint keeps
-  counting across the interruption. One case depends on that unmeasured
-  behaviour: a run that follows any same-level paragraph not natively numbered
-  (plain paragraph, bullet item, `none` item, continuation) and starts at the
-  previous run's number is right only if PowerPoint restarts there (manual
-  checklist, Task 21). Two same-scheme, same-start ordered lists with nothing
+  `1., 2., continuation, 3.` writes `startAt` 1, 1, none, 3. Measured in
+  PowerPoint for Mac (2026-12-04, ten outlined text boxes): paragraphs with
+  the same `startAt` count on (3, 4, 5); a differing or omitted `startAt`
+  starts a new sequence at that value; a same-level `a:buNone` paragraph
+  interrupts the count (1, 2, plain, then 1 again), while a deeper-level
+  paragraph (bullet, number, or plain) does not; a scheme change starts a
+  new sequence. So a new list after a plain paragraph restarts by itself,
+  and the item after a continuation needs its own ordinal. Two same-scheme, same-start ordered lists with nothing
   between them merge into one sequence in PowerPoint; that is a `warning:`
   naming the slide and slot, never silent.
   Deeper-than-nine nesting is emitted at level nine (`lvl="8"`) with a

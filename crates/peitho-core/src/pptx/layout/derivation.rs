@@ -1020,9 +1020,10 @@ struct NativeRun {
 /// Every same-level paragraph without native numbering in the same scheme breaks
 /// the run; deeper paragraphs leave it intact. Each native item repeats the run's
 /// first ordinal, and the first item after a break uses its own ordinal.
-/// A new list that follows a same-level plain paragraph and starts at the same
-/// number as the previous run is correct only if PowerPoint restarts after a
-/// non-numbered paragraph (unmeasured, to be confirmed in the manual PowerPoint checklist).
+/// PowerPoint for Mac (2026-12-04) counts on with equal `startAt` values (3, 4, 5).
+/// A differing `startAt` starts a new sequence at that value; omission starts at 1.
+/// Same-level `a:buNone` interrupts the count (1, 2, plain, 1); deeper bullet,
+/// numbered or plain paragraphs do not. A scheme change starts a new sequence.
 fn native_run_start(
     runs: &mut NativeRuns,
     level: usize,
