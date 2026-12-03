@@ -2711,6 +2711,48 @@ it("retains the layout frame when a contents slot has only reveal-hidden fragmen
   expect((await measured()).pages[0].slots[0]).toMatchObject({ frame: { x: 0, y: 0, w: 1280, h: 720 }, fragments: [] });
 });
 
+it("uses the ancestor content box for an auto-height image slot with an absolute inset image", async () => {
+  const browser = layout();
+  const slide = fixture('<div class="frame"><div class="slot-image" data-peitho-slot="image" '
+    + 'data-peitho-accepts="image"><img src="assets/image.png" data-peitho-frag="image:0"></div></div>');
+  browser.boxes.set(slide, rect(100, 200, 1280, 720));
+  const ancestor = slide.querySelector(".frame")!;
+  browser.boxes.set(ancestor, rect(130, 240, 900, 200));
+  browser.styles.set(ancestor, { position: "relative", borderLeftWidth: "2px", paddingLeft: "10px",
+    paddingRight: "20px", paddingTop: "15px", paddingBottom: "25px" });
+  browser.boxes.set(slide.querySelector(".slot-image")!, rect(142, 255, 868, 0));
+  const image = slide.querySelector("img")!;
+  browser.styles.set(image, { position: "absolute", inset: "0px" });
+  browser.boxes.set(image, rect(132, 240, 898, 200));
+  browser.image(image, true);
+  const slot = (await measured()).pages[0].slots[0];
+  expect(slot.frame).toEqual({ x: 42, y: 55, w: 868, h: 160 });
+  expect(slot.fragments[0].rect).toEqual({ x: 32, y: 40, w: 898, h: 200 });
+});
+
+it.each(["blocks", "inline"])("skips zero-extent boxes and content boxes for a %s slot", async (accepts) => {
+  const browser = layout();
+  const slide = fixture(`<div class="zero-content"><div class="zero-height"><div class="zero-width">
+    <div data-peitho-slot="body" data-peitho-accepts="${accepts}"></div></div></div></div>`);
+  browser.boxes.set(slide, rect(100, 200, 1280, 720));
+  browser.styles.set(slide, { paddingLeft: "20px", paddingTop: "30px", paddingRight: "40px", paddingBottom: "50px" });
+  const contentless = slide.querySelector(".zero-content")!;
+  browser.boxes.set(contentless, rect(120, 230, 20, 30));
+  browser.styles.set(contentless, { paddingLeft: "20px" });
+  browser.boxes.set(slide.querySelector(".zero-height")!, rect(120, 230, 100, 0));
+  browser.boxes.set(slide.querySelector(".zero-width")!, rect(120, 230, 0, 30));
+  browser.boxes.set(slide.querySelector("[data-peitho-slot]")!, rect(120, 230, 100, 0));
+  expect((await measured()).pages[0].slots[0].frame).toEqual({ x: 20, y: 30, w: 1220, h: 640 });
+});
+
+it.each([[0, 720], [1280, 0], [0, 0]])("rejects a last-resort slide box with extent %s by %s", async (w, h) => {
+  const browser = layout();
+  const slide = fixture('<div data-peitho-slot="body" data-peitho-accepts="blocks"></div>');
+  browser.boxes.set(slide, rect(100, 200, w, h));
+  browser.boxes.set(slide.firstElementChild!, rect(100, 200, 100, 0));
+  await expect(measured()).rejects.toThrow(/slot body: Slot has no frame ancestor inside its slide/);
+});
+
 it.each(["blocks", "inline"])("walks nested contents ancestors for a %s contents slot", async (accepts) => {
   const browser = layout();
   const content = accepts === "inline" ? "<!--peitho-frag body:0--><!--peitho-frag-->"
@@ -2757,6 +2799,32 @@ it("uses null for a fragment root that generates no box", async () => {
   browser.boxes.set(quote, rect(110, 220, 200, 30));
   expect((await measured()).pages[0].slots[0].fragments[0].rect).toBeNull();
 });
+
+it.each(["contents", "none", "hidden", "transparent", "zero-width", "zero-height"])(
+  "a null-rect fragment transfers no box or decoration paint: %s", async (reason) => {
+    const browser = layout();
+    const slide = fixture('<div data-peitho-slot="body" data-peitho-accepts="blocks">'
+      + '<blockquote data-peitho-frag="body:0"><p></p></blockquote></div>');
+    const quote = slide.querySelector<HTMLElement>("blockquote")!;
+    const child = quote.querySelector("p")!;
+    browser.styles.set(quote, {
+      backgroundColor: "rgb(255, 255, 0)", borderLeftStyle: "solid", borderLeftWidth: "3px",
+      ...(reason === "contents" || reason === "none" ? { display: reason } : {}),
+      ...(reason === "hidden" ? { visibility: "hidden" } : {}),
+      ...(reason === "transparent" ? { opacity: "0" } : {})
+    });
+    browser.styles.set(child, { backgroundColor: "rgb(255, 255, 0)" });
+    if (reason.startsWith("zero-")) browser.boxes.set(quote,
+      rect(110, 220, reason === "zero-width" ? 0 : 200, reason === "zero-height" ? 0 : 30));
+    const api = await captureApi();
+    const result: PptxMeasurement = JSON.parse(await api.measurePptx(document));
+    expect(result.pages[0].slots[0].fragments[0]).toMatchObject({ rect: null,
+      box: { fill: null, border: null, radiusPx: 0, ownership: "shape" }, decorations: [] });
+    api.preparePptxBackground(document, { key: "intro", step: 3 });
+    expect(quote.style.backgroundColor).not.toBe("transparent");
+    expect(quote.style.borderLeftColor).not.toBe("transparent");
+    expect(child.style.backgroundColor).not.toBe("transparent");
+  });
 
 it("refuses raster isolation for a fragment without a measured box", async () => {
   const browser = layout();

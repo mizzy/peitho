@@ -2,8 +2,8 @@
 
 /**
  * Finite CSS-pixel geometry relative to the slide. Offsets may be negative.
- * Cell, decoration, page-number and non-null fragment rectangles require
- * strictly positive extents. Slot frames require positive width and nonnegative
- * height. Absence is always explicit null, never a zero rectangle.
+ * Cell, decoration, page-number, non-null fragment and slot rectangles require
+ * strictly positive width and height. Absence is always explicit null, never a
+ * zero rectangle.
  */
 export type Rect = { x: number, y: number, w: number, h: number, };

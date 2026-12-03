@@ -1084,18 +1084,22 @@ ${rules.join("\n")}
       return { x: rect.left - this.origin.left, y: rect.top - this.origin.top, w: rect.width, h: rect.height };
     }
     generatesBox(element) {
-      return !["contents", "none"].includes(this.style(element).display) && element.getClientRects().length > 0;
+      if (["contents", "none"].includes(this.style(element).display) || !element.getClientRects().length) return false;
+      const rect = this.rect(element);
+      return rect.w > 0 && rect.h > 0;
     }
     slotFrame(element, inline) {
       if (!inline && this.generatesBox(element)) return this.rect(element);
       let block = element.parentElement;
-      while (block && block !== this.slide && (!this.generatesBox(block) || inline && this.style(block).display.startsWith("inline"))) {
+      while (block && this.slide.contains(block)) {
+        if (this.generatesBox(block) && (!inline || !this.style(block).display.startsWith("inline"))) {
+          const frame = this.contentBox(block);
+          if (frame.w > 0 && frame.h > 0) return frame;
+        }
+        if (block === this.slide) break;
         block = block.parentElement;
       }
-      if (!block || !this.slide.contains(block)) {
-        throw new Error("Slot has no frame ancestor inside its slide");
-      }
-      return this.contentBox(block);
+      throw new Error("Slot has no frame ancestor inside its slide");
     }
     contentBox(element) {
       const rect = this.rect(element);
@@ -1148,19 +1152,20 @@ ${rules.join("\n")}
         for (const range of source.ranges) {
           const geometry = walker.rangeGeometry.get(range);
           const boxes = geometry.rects;
-          const bounds = union(boxes.map((rect2) => this.relative(rect2)));
-          if (bounds === null) continue;
-          rects.push(boxes.some((rect2) => rect2.height > 0) ? { ...bounds, y: geometry.top, h: geometry.bottom - geometry.top } : bounds);
+          const bounds2 = union(boxes.map((rect2) => this.relative(rect2)));
+          if (bounds2 === null) continue;
+          rects.push(boxes.some((rect2) => rect2.height > 0) ? { ...bounds2, y: geometry.top, h: geometry.bottom - geometry.top } : bounds2);
         }
-        const rect = union(rects);
-        if (content.kind === "text" && rect !== null) walker.place(rect);
+        const bounds = union(rects);
         const hidden = walker.unpainted || source.roots.some((root) => !this.painted(root));
+        const rect = hidden || bounds === null || bounds.w <= 0 || bounds.h <= 0 ? null : bounds;
+        if (content.kind === "text" && rect !== null) walker.place(rect);
         const measured = {
           id: source.id,
-          rect: hidden || rect === null || rect.w <= 0 || rect.h <= 0 ? null : rect,
-          box: source.ranges.length || source.roots.length !== 1 ? this.emptyBox() : this.box(element),
+          rect,
+          box: rect === null || source.ranges.length || source.roots.length !== 1 ? this.emptyBox() : this.box(element),
           content,
-          decorations: raster ? [] : this.decorations(source)
+          decorations: rect === null || raster ? [] : this.decorations(source)
         };
         if (this.fragmentClipsText) this.clipTextFragments.add(measured);
         if (source.roots.length === 1) {

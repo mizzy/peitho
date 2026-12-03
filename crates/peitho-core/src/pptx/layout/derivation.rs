@@ -51,6 +51,8 @@ pub enum LayoutInvariant {
     NonOpaqueBackground,
     MissingPageNumberDefaults,
     MissingRasterCapture,
+    MissingFragmentFrame,
+    MissingSlotPlaceholder,
     MissingListStart,
     ListSchemeChanged,
     ListOrdinalOverflow,
@@ -63,6 +65,8 @@ impl fmt::Display for LayoutInvariant {
             Self::NonOpaqueBackground => "dominant background pixel must be opaque",
             Self::MissingPageNumberDefaults => "page number has no layout defaults",
             Self::MissingRasterCapture => "missing planned raster capture",
+            Self::MissingFragmentFrame => "visible fragment has no frame",
+            Self::MissingSlotPlaceholder => "slot frame has no layout placeholder",
             Self::MissingListStart => "native numbering lost its validated list start",
             Self::ListSchemeChanged => "native numbering changed scheme without a restart",
             Self::ListOrdinalOverflow => "list ordinal overflow",
@@ -195,12 +199,10 @@ impl SlotOverrides {
 
 /// Fragment geometry is retained even when its slot frame is inherited. Mixed
 /// slots, independent code boxes and raster ink clips need it at emission time.
-/// An absent frame has no box to place on this page; emitters must handle None.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FragmentOverrides<P = ParagraphOverrides> {
     id: String,
     location: MeasurementLocation,
-    frame: Option<Rect>,
     box_style: BoxInput,
     decorations: Vec<DecorationInput>,
     content: ContentOverrides<P>,
@@ -229,13 +231,23 @@ pub struct DecorationInput {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ContentOverrides<P = ParagraphOverrides> {
-    Text(Vec<P>),
-    Table(TableOverrides<P>),
+    Text {
+        frame: Rect,
+        paragraphs: Vec<P>,
+    },
+    /// Only non-text-bearing IR can have no visible box in a checked measurement.
+    BoxlessText(Vec<P>),
+    Table {
+        frame: Rect,
+        table: TableOverrides<P>,
+    },
     Picture {
+        frame: Rect,
         src: ResolvedImagePath,
         kind: MediaKind,
     },
     Raster {
+        frame: Rect,
         id: PptxRasterIdentity,
         png: PngBytes,
         placement: Rect,
@@ -245,8 +257,8 @@ pub enum ContentOverrides<P = ParagraphOverrides> {
 impl<P> ContentOverrides<P> {
     fn paragraphs(&self) -> impl Iterator<Item = &P> {
         let (text, rows): (&[P], &[RowOverrides<P>]) = match self {
-            Self::Text(paragraphs) => (paragraphs, &[]),
-            Self::Table(table) => (&[], &table.rows),
+            Self::Text { paragraphs, .. } | Self::BoxlessText(paragraphs) => (paragraphs, &[]),
+            Self::Table { table, .. } => (&[], &table.rows),
             Self::Picture { .. } | Self::Raster { .. } => (&[], &[]),
         };
         text.iter().chain(
@@ -257,32 +269,53 @@ impl<P> ContentOverrides<P> {
 
     fn map<Q>(self, mut convert: impl FnMut(P) -> Q) -> ContentOverrides<Q> {
         match self {
-            Self::Text(paragraphs) => {
-                ContentOverrides::Text(paragraphs.into_iter().map(convert).collect())
+            Self::Text { frame, paragraphs } => ContentOverrides::Text {
+                frame,
+                paragraphs: paragraphs.into_iter().map(convert).collect(),
+            },
+            Self::BoxlessText(paragraphs) => {
+                ContentOverrides::BoxlessText(paragraphs.into_iter().map(convert).collect())
             }
-            Self::Table(table) => ContentOverrides::Table(TableOverrides {
-                columns: table.columns,
-                rows: table
-                    .rows
-                    .into_iter()
-                    .map(|row| RowOverrides {
-                        height: row.height,
-                        cells: row
-                            .cells
-                            .into_iter()
-                            .map(|cell| CellOverrides {
-                                frame: cell.frame,
-                                padding: cell.padding,
-                                fill: cell.fill,
-                                borders: cell.borders,
-                                paragraphs: cell.paragraphs.into_iter().map(&mut convert).collect(),
-                            })
-                            .collect(),
-                    })
-                    .collect(),
-            }),
-            Self::Picture { src, kind } => ContentOverrides::Picture { src, kind },
-            Self::Raster { id, png, placement } => ContentOverrides::Raster { id, png, placement },
+            Self::Table { frame, table } => ContentOverrides::Table {
+                frame,
+                table: TableOverrides {
+                    columns: table.columns,
+                    rows: table
+                        .rows
+                        .into_iter()
+                        .map(|row| RowOverrides {
+                            height: row.height,
+                            cells: row
+                                .cells
+                                .into_iter()
+                                .map(|cell| CellOverrides {
+                                    frame: cell.frame,
+                                    padding: cell.padding,
+                                    fill: cell.fill,
+                                    borders: cell.borders,
+                                    paragraphs: cell
+                                        .paragraphs
+                                        .into_iter()
+                                        .map(&mut convert)
+                                        .collect(),
+                                })
+                                .collect(),
+                        })
+                        .collect(),
+                },
+            },
+            Self::Picture { frame, src, kind } => ContentOverrides::Picture { frame, src, kind },
+            Self::Raster {
+                frame,
+                id,
+                png,
+                placement,
+            } => ContentOverrides::Raster {
+                frame,
+                id,
+                png,
+                placement,
+            },
         }
     }
 }
@@ -440,9 +473,6 @@ impl<P> FragmentOverrides<P> {
     }
     pub fn location(&self) -> &MeasurementLocation {
         &self.location
-    }
-    pub fn frame(&self) -> Option<Rect> {
-        self.frame
     }
     pub fn box_style(&self) -> &BoxInput {
         &self.box_style
@@ -761,6 +791,25 @@ fn background_color(
 
 fn geometry_key(frame: Rect) -> (i32, i32, u32) {
     (frame.x, frame.y, frame.width)
+}
+
+fn slot_geometry(
+    frame: Option<Rect>,
+    placeholder: Option<&PlaceholderInput>,
+    context: &Context,
+) -> Result<SlotGeometry> {
+    Ok(match (frame, placeholder) {
+        (None, None) => SlotGeometry::NoPlaceholder,
+        (Some(_), None) => return Err(context.invariant(LayoutInvariant::MissingSlotPlaceholder)),
+        (None, Some(_)) => SlotGeometry::NoFrame,
+        (Some(frame), Some(placeholder)) => {
+            if geometry_key(frame) == geometry_key(placeholder.frame) {
+                SlotGeometry::Inherited
+            } else {
+                SlotGeometry::Override(frame)
+            }
+        }
+    })
 }
 
 fn modal_frame(frames: impl Iterator<Item = Rect>) -> Option<Rect> {
@@ -1088,7 +1137,11 @@ fn convert_slot(
     capture: &PlannedCapture<'_>,
 ) -> Result<SlotData> {
     let context = slot_context(page, slot);
-    let frame = context.check(slot.frame().map(Rect::from_px).transpose())?;
+    let frame = context.check(
+        slot.frame()
+            .map(|frame| Rect::from_px(frame).and_then(Rect::require_positive_size))
+            .transpose(),
+    )?;
     let kind = crate::pptx::slot_placeholder_kind(slot.name(), slot.source().contract().accepts);
     let fragments = slot
         .fragments()
@@ -1108,6 +1161,8 @@ fn convert_slot(
                     .map(|rect| Rect::from_px(rect).and_then(Rect::require_positive_size))
                     .transpose(),
             )?;
+            let required_frame =
+                || frame.ok_or_else(|| context.invariant(LayoutInvariant::MissingFragmentFrame));
             let box_style = fragment.box_style();
             let box_style = BoxInput {
                 fill: context.check(box_style.fill.map(RgbColor::from_measurement).transpose())?,
@@ -1131,7 +1186,11 @@ fn convert_slot(
                 .collect::<Result<_>>()?;
             let content = match fragment.content() {
                 FontResolvedContent::Text(text) => {
-                    ContentOverrides::Text(convert_paragraphs(text.paragraphs(), &context)?)
+                    let paragraphs = convert_paragraphs(text.paragraphs(), &context)?;
+                    match frame {
+                        Some(frame) => ContentOverrides::Text { frame, paragraphs },
+                        None => ContentOverrides::BoxlessText(paragraphs),
+                    }
                 }
                 FontResolvedContent::Table(table) => {
                     let columns = table
@@ -1175,9 +1234,13 @@ fn convert_slot(
                             Ok(RowOverrides { height, cells })
                         })
                         .collect::<Result<_>>()?;
-                    ContentOverrides::Table(TableOverrides { columns, rows })
+                    ContentOverrides::Table {
+                        frame: required_frame()?,
+                        table: TableOverrides { columns, rows },
+                    }
                 }
                 FontResolvedContent::Picture { src, kind } => ContentOverrides::Picture {
+                    frame: required_frame()?,
                     src: src.clone(),
                     kind,
                 },
@@ -1192,6 +1255,7 @@ fn convert_slot(
                             context.invariant(LayoutInvariant::MissingRasterCapture)
                         })?;
                     ContentOverrides::Raster {
+                        frame: required_frame()?,
                         id,
                         png: context.check(PngBytes::new(image.png().bytes()))?,
                         placement: context.check(
@@ -1203,7 +1267,6 @@ fn convert_slot(
             Ok(FragmentOverrides {
                 id: fragment.id().into(),
                 location: context.location,
-                frame,
                 box_style,
                 decorations,
                 content,
@@ -1357,7 +1420,9 @@ fn classify_lists(pages: &mut [PageData]) {
             for fragment in &mut slot.fragments {
                 // Only Text content can own IR lists; validated table cells
                 // explicitly have no list markers.
-                if let ContentOverrides::Text(paragraphs) = &mut fragment.content {
+                if let ContentOverrides::Text { paragraphs, .. }
+                | ContentOverrides::BoxlessText(paragraphs) = &mut fragment.content
+                {
                     for paragraph in paragraphs {
                         if let Some(list) = &mut paragraph.list {
                             if literal.contains(&(
@@ -1429,22 +1494,12 @@ fn paragraph_style_overrides(
     }
 }
 
-fn paragraph_overrides(
-    paragraph: ParagraphData,
-    inherited: Option<&TextStyles>,
-    root: &TextStyle,
-) -> ParagraphOverrides {
-    // A slot without a box on any voting page has no placeholder. Its measured
-    // fragments still retain their content, relative to the root defaults.
+fn paragraph_overrides(paragraph: ParagraphData, inherited: &TextStyles) -> ParagraphOverrides {
     let defaults = inherited
-        .map(|styles| {
-            styles
-                .levels()
-                .find(|(level, _)| *level == paragraph.level)
-                .map(|(_, style)| style)
-                .expect("all used levels have defaults")
-        })
-        .unwrap_or(root);
+        .levels()
+        .find(|(level, _)| *level == paragraph.level)
+        .map(|(_, style)| style)
+        .expect("all used levels have defaults");
     let literal = paragraph
         .list
         .as_ref()
@@ -1724,41 +1779,32 @@ pub fn derive(capture: &PlannedCapture<'_>) -> Result<(DerivedLayouts, Vec<Captu
                 .into_iter()
                 .map(|slot| {
                     let placeholder = layout.placeholders().iter().find(|p| p.name == slot.name);
+                    let geometry = slot_geometry(slot.frame, placeholder, &slot.context)?;
                     let fragments = slot
                         .fragments
                         .into_iter()
                         .map(|fragment| FragmentOverrides {
                             id: fragment.id,
                             location: fragment.location,
-                            frame: fragment.frame,
                             box_style: fragment.box_style,
                             decorations: fragment.decorations,
                             content: fragment.content.map(|p| {
                                 paragraph_overrides(
                                     p,
-                                    placeholder.and_then(|p| p.content.text_styles()),
-                                    design.root_style(),
+                                    placeholder
+                                        .and_then(|p| p.content.text_styles())
+                                        .expect("text fragment has a layout text placeholder"),
                                 )
                             }),
                         })
                         .collect();
-                    SlotOverrides {
+                    Ok(SlotOverrides {
                         name: slot.name,
-                        geometry: match (slot.frame, placeholder) {
-                            (_, None) => SlotGeometry::NoPlaceholder,
-                            (None, Some(_)) => SlotGeometry::NoFrame,
-                            (Some(frame), Some(placeholder)) => {
-                                if geometry_key(frame) == geometry_key(placeholder.frame) {
-                                    SlotGeometry::Inherited
-                                } else {
-                                    SlotGeometry::Override(frame)
-                                }
-                            }
-                        },
+                        geometry,
                         fragments,
-                    }
+                    })
                 })
-                .collect();
+                .collect::<Result<_>>()?;
             let page_number = page
                 .number
                 .map(|number| {
@@ -1817,6 +1863,35 @@ pub fn derive(capture: &PlannedCapture<'_>) -> Result<(DerivedLayouts, Vec<Captu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slot_frame_without_a_placeholder_is_a_located_invariant() {
+        let context = Context {
+            layout: "measurement".into(),
+            location: MeasurementLocation::Slot {
+                key: "one".into(),
+                step: 0,
+                slot: "body".into(),
+            },
+        };
+        let frame = Rect {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+        };
+        let error = slot_geometry(Some(frame), None, &context).unwrap_err();
+        assert_eq!(
+            error,
+            context.invariant(LayoutInvariant::MissingSlotPlaceholder)
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("slot frame has no layout placeholder"),
+            "{error}"
+        );
+    }
 
     #[test]
     fn pptx_background_colour_uses_frequency_scan_order_and_preserves_alpha() {

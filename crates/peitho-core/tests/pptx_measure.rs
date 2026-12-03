@@ -75,33 +75,86 @@ fn pptx_visible_text_and_nontext_content_require_a_nonnull_fragment_rect() {
         bad["pages"][0]["slots"][slot_index]["fragments"][fragment_index]["rect"] = Value::Null;
         let measured: PptxMeasurement = serde_json::from_value(bad).unwrap();
         let error = validate_measurement(&deck, &measured).unwrap_err();
+        let fragment = &measured.pages[0].slots[slot_index].fragments[fragment_index];
         assert!(
-            error
-                .to_string()
-                .contains("visible fragment requires a positive rect"),
+            matches!(&error.location, MeasurementLocation::Fragment { key, step: 0, slot, fragment: id, line: Some(_) }
+            if key == "rich" && slot == &measured.pages[0].slots[slot_index].name && id == &fragment.id),
             "{error}"
         );
+        for message in [
+            "fragment's content is hidden or has no box",
+            "layout's CSS",
+            "display: none",
+            "visibility: hidden",
+            "opacity: 0",
+            "zero size",
+            "PPTX export cannot represent",
+            "Change the layout's CSS",
+        ] {
+            assert!(error.message.contains(message), "{error}");
+        }
     }
 }
 
 #[test]
-fn pptx_non_null_slot_frame_requires_positive_width_and_nonnegative_height() {
+fn pptx_non_null_slot_frame_requires_positive_width_and_height() {
     let deck = render(BASELINE);
     for (width, height, valid) in [
         (0.0, 10.0, false),
         (0.0, 0.0, false),
-        (1.0, 0.0, true),
+        (1.0, 0.0, false),
         (1.0, -1.0, false),
+        (1.0, 1.0, true),
     ] {
         let mut value = serde_json::to_value(baseline()).unwrap();
         value["pages"][0]["slots"][0]["frame"]["w"] = json!(width);
         value["pages"][0]["slots"][0]["frame"]["h"] = json!(height);
         let measured: PptxMeasurement = serde_json::from_value(value).unwrap();
-        let result = validate_measurement(&deck, &measured);
-        assert_eq!(
-            result.is_ok(),
-            valid,
-            "width {width}, height {height}: {result:?}"
+        if valid {
+            validate_measurement(&deck, &measured).unwrap();
+        } else {
+            reject(
+                &deck,
+                &measured,
+                at_slot("intro", 0, "title"),
+                "slot frame size must be positive",
+            );
+        }
+    }
+}
+
+#[test]
+fn pptx_null_rect_fragment_rejects_box_and_decoration_paint() {
+    let deck = render("# \n");
+    let mut p = page("slide-1", 0, vec![], vec![]);
+    let fragment = &mut p["slots"][0]["fragments"][0];
+    fragment["rect"] = Value::Null;
+    fragment["content"] = text("");
+    fragment["content"]["paragraphs"][0]["runs"] = json!([]);
+    let measured = measurement(vec![p]);
+    validate_measurement(&deck, &measured).unwrap();
+    for (field, paint) in [
+        ("fill", color(1, 2, 3, 1.0)),
+        ("border", json!({"color":color(1, 2, 3, 1.0),"widthPx":1})),
+        ("radiusPx", json!(4)),
+        ("ownership", json!("background")),
+        (
+            "decorations",
+            json!([{"rect":rect(),"fill":color(1, 2, 3, 1.0),"border":null}]),
+        ),
+    ] {
+        let mut value = serde_json::to_value(&measured).unwrap();
+        let fragment = &mut value["pages"][0]["slots"][0]["fragments"][0];
+        if field == "decorations" {
+            fragment[field] = paint;
+        } else {
+            fragment["box"][field] = paint;
+        }
+        reject(
+            &deck,
+            &serde_json::from_value(value).unwrap(),
+            at_fragment("slide-1", 0, "title", "title:0", Some(1)),
+            "fragment without a rect must not carry box paint or decorations",
         );
     }
 }

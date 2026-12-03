@@ -82,7 +82,69 @@ fn pptx_boxless_fragment_frame_remains_absent_through_derivation() {
     let measured = m::measurement(vec![page]);
     let captured = capture(&deck, &measured);
     let derived = layout::derive(&captured).unwrap().0;
-    assert_eq!(derived.pages()[0].slots()[0].fragments()[0].frame(), None);
+    let layout::ContentOverrides::BoxlessText(paragraphs) =
+        derived.pages()[0].slots()[0].fragments()[0].content()
+    else {
+        panic!("non-text-bearing boxless text retained")
+    };
+    assert_eq!(paragraphs.len(), 1);
+    assert!(paragraphs[0].runs().is_empty());
+}
+
+#[test]
+fn pptx_visible_content_variants_carry_required_frames() {
+    let deck = m::render(m::RICH);
+    let measured = m::rich();
+    let captured = capture(&deck, &measured);
+    let derived = layout::derive(&captured).unwrap().0;
+    for (slot, fragment) in [(0, 0), (1, 0), (1, 2), (1, 3), (2, 0), (3, 0), (3, 1)] {
+        let frame: Rect = match derived.pages()[0].slots()[slot].fragments()[fragment].content() {
+            layout::ContentOverrides::Text { frame, .. }
+            | layout::ContentOverrides::Table { frame, .. }
+            | layout::ContentOverrides::Picture { frame, .. }
+            | layout::ContentOverrides::Raster { frame, .. } => *frame,
+            layout::ContentOverrides::BoxlessText(_) => panic!("visible content requires a frame"),
+        };
+        assert_eq!(
+            frame,
+            Rect::from_px(
+                measured.pages[0].slots[slot].fragments[fragment]
+                    .rect
+                    .unwrap()
+            )
+            .unwrap()
+        );
+    }
+}
+
+#[test]
+fn pptx_slot_override_frame_cannot_round_to_zero_emu() {
+    let deck =
+        m::render("---\npublic_reveal: steps\n---\n# One\n\n::: {reveal}\n\nLater.\n\n:::\n");
+    for dimension in ["w", "h"] {
+        let mut first = m::page("one", 0, vec![], vec![]);
+        first["slots"][0]["frame"][dimension] = json!(0.000001);
+        let measured = m::measurement(vec![
+            first,
+            m::page(
+                "one",
+                1,
+                vec![m::fragment("body:0", m::text("Later."))],
+                vec![],
+            ),
+        ]);
+        let captured = capture(&deck, &measured);
+        let error = layout::derive(&captured).unwrap_err();
+        assert!(matches!(&error, layout::LayoutDerivationError::Conversion {
+            layout, location:peitho_core::pptx::measure::MeasurementLocation::Slot { key, step:0, slot }, ..
+        } if layout == "measurement" && key == "one" && slot == "title"));
+        assert!(
+            error
+                .to_string()
+                .contains("rectangle size must be positive"),
+            "{error}"
+        );
+    }
 }
 
 #[test]

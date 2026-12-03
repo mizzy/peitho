@@ -397,7 +397,7 @@ fn assert_converted_mixed_content() {
     let captured = planned_capture(&deck, &measured);
     let derived = layout::derive(&captured).unwrap().0;
     let page = &derived.pages()[0];
-    let ContentOverrides::Table(table) = &page.slots()[1].fragments()[2].content() else {
+    let ContentOverrides::Table { table, .. } = &page.slots()[1].fragments()[2].content() else {
         panic!("table retained")
     };
     assert_eq!(table.columns()[0].get(), 2859881);
@@ -420,15 +420,16 @@ fn assert_converted_mixed_content() {
         page.slots()[3].fragments()[0].content(),
         ContentOverrides::Picture { .. }
     ));
-    let ContentOverrides::Raster { placement, .. } = &page.slots()[3].fragments()[1].content()
+    let ContentOverrides::Raster {
+        frame, placement, ..
+    } = &page.slots()[3].fragments()[1].content()
     else {
         panic!("raster retained")
     };
     assert_eq!(placement.x, 152400);
     assert_eq!(placement.y, 304800);
     assert_ne!(
-        *placement,
-        page.slots()[3].fragments()[1].frame().unwrap(),
+        *placement, *frame,
         "ink clip survives separately from border box"
     );
 }

@@ -17,9 +17,11 @@ export type MeasuredFragment = { id: string,
  * or the next line's top by glyph membership, as defined on spaceBeforePx.
  * Nested boundary comments and mid-line Ranges that wrap are rejected.
  * A Range with no content text and no positive box has a null rect.
+ * A null rect requires an empty box: null fill/border, zero radius, shape ownership.
  */
 rect: Rect | null, box: BoxStyle, content: MeasuredContent, 
 /**
  * Each decoration belongs only to this fragment, never to its slot.
+ * Must be empty when rect is null.
  */
 decorations: Array<MeasuredDecoration>, };

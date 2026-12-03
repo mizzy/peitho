@@ -383,12 +383,23 @@ common title length".
   (review 2026-12-03). When a slot element generates no box
   (`display: contents`, as `.slot-shot` in the peitho-tour theme), its frame
   is the content box of its nearest box-generating ancestor inside the
-  slide, the same idea as the inline rule; for an inline slot the question
+  slide, the same idea as the inline rule (that box can still move with
+  preceding content, as a `blocks` slot does: peitho-tour's `shot` frame has
+  one `x` and `w` but four `y` values); for an inline slot the question
   "has a box?" is asked of the block ancestor only. A slot with no retained
   fragments has no DOM element and its frame is absent (`null` on the wire),
   never a zero rectangle: it does not vote for the layout's geometry and
-  gets no transform override. The same holds for a fragment that is hidden
-  by reveal on a page or generates no box: its rectangle is `null`. History:
+  gets no transform override. A box with zero width or height is not a
+  usable frame either and falls through to the same ancestor rule (a slot
+  whose only content is absolutely positioned is W×0), so every frame on the
+  wire is strictly positive. Fragments follow the same principle: a fragment
+  hidden by reveal on a page is not reported for that page at all, and a
+  fragment that is present but has no box or is unpainted by CSS
+  (`display: none`, `visibility: hidden`, `opacity: 0`) has a `null`
+  rectangle and no box paint; only a fragment with no text may be in that
+  state, and hidden text is a located export error. Known limit: a slot
+  hidden with `display: none` still reports its ancestor's content box as
+  its frame. History:
   a zero frame voted twice in review (slots with no fragments made the
   `code` placeholder of `title-body-code` 0×0 at the origin; then the
   box-less filled slot, because the first fix asked "has fragments?"

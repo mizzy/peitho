@@ -163,13 +163,14 @@ pub struct MeasuredPage {
 pub struct MeasuredSlot {
     pub name: String,
     /// The slot's border box, or its nearest box-generating ancestor's content
-    /// box inside the slide when it generates no box (e.g. display: contents).
+    /// box inside the slide when it generates no positive-size box (e.g.
+    /// display: contents, zero width or zero height). Skip ancestors without a
+    /// positive-size content box as well.
     /// Inline slots always use their nearest box-generating block ancestor's
     /// content box, regardless of the span's box. The slide is the last resort.
     /// Only IR-empty slots deleted by ordinary rendering have an explicit null;
     /// reveal-hidden fragments do not remove a slot's layout-determined frame.
-    /// Non-null frames must be finite, with positive width and nonnegative height;
-    /// a zero-size frame cannot represent a box.
+    /// Non-null frames must be finite, with strictly positive width and height.
     #[serde(deserialize_with = "required_option")]
     pub frame: Option<Rect>,
     /// Exactly the visible IR fragments in IR order, with stable `<slot>:<n>` ids.
@@ -196,18 +197,20 @@ pub struct MeasuredFragment {
     /// or the next line's top by glyph membership, as defined on spaceBeforePx.
     /// Nested boundary comments and mid-line Ranges that wrap are rejected.
     /// A Range with no content text and no positive box has a null rect.
+    /// A null rect requires an empty box: null fill/border, zero radius, shape ownership.
     #[serde(deserialize_with = "required_option")]
     pub rect: Option<Rect>,
     pub r#box: BoxStyle,
     pub content: MeasuredContent,
     /// Each decoration belongs only to this fragment, never to its slot.
+    /// Must be empty when rect is null.
     pub decorations: Vec<MeasuredDecoration>,
 }
 
 /// Finite CSS-pixel geometry relative to the slide. Offsets may be negative.
-/// Cell, decoration, page-number and non-null fragment rectangles require
-/// strictly positive extents. Slot frames require positive width and nonnegative
-/// height. Absence is always explicit null, never a zero rectangle.
+/// Cell, decoration, page-number, non-null fragment and slot rectangles require
+/// strictly positive width and height. Absence is always explicit null, never a
+/// zero rectangle.
 #[cfg_attr(any(test, feature = "ts-bindings"), derive(ts_rs::TS))]
 #[cfg_attr(
     any(test, feature = "ts-bindings"),
@@ -1602,8 +1605,7 @@ fn validate_page<'a>(
             return Err(location.error("nonempty slot requires a frame"));
         }
         if let Some(frame) = measured_slot.frame {
-            validate_rect(frame, false, "slot frame", &location)?;
-            positive(frame.w, "slot frame width", &location)?;
+            validate_rect(frame, "slot frame", &location)?;
         }
         let expected: Vec<_> = measurement_fragments(ir_name, source_slot)
             .filter(|(_, fragment)| visible(fragment, page.step, mode))
@@ -1648,17 +1650,32 @@ fn validate_page<'a>(
                 | FragmentKind::SlotGroup { .. } => true,
             };
             match measured.rect {
-                Some(rect) => validate_rect(rect, true, "fragment rect", &location)?,
+                Some(rect) => validate_rect(rect, "fragment rect", &location)?,
                 None if requires_positive_rect => {
-                    return Err(location.error("visible fragment requires a positive rect"));
+                    return Err(location.error(
+                        "fragment's content is hidden or has no box in this layout's CSS \
+                         (display: none, visibility: hidden, opacity: 0, or zero size), \
+                         which a PPTX export cannot represent. Change the layout's CSS \
+                         so the fragment's content is visible and has a positive-size box",
+                    ));
                 }
                 None => {}
+            }
+            if measured.rect.is_none()
+                && (measured.r#box.fill.is_some()
+                    || measured.r#box.border.is_some()
+                    || measured.r#box.radius_px != 0.0
+                    || measured.r#box.ownership != DecorationOwnership::Shape
+                    || !measured.decorations.is_empty())
+            {
+                return Err(location
+                    .error("fragment without a rect must not carry box paint or decorations"));
             }
             validate_color(measured.r#box.fill.as_ref(), &location)?;
             validate_border(measured.r#box.border.as_ref(), &location)?;
             nonnegative(measured.r#box.radius_px, "box radius", &location)?;
             for decoration in &measured.decorations {
-                validate_rect(decoration.rect, true, "decoration rect", &location)?;
+                validate_rect(decoration.rect, "decoration rect", &location)?;
                 validate_color(decoration.fill.as_ref(), &location)?;
                 validate_border(decoration.border.as_ref(), &location)?;
                 if decoration.fill.is_none() && decoration.border.is_none() {
@@ -1696,7 +1713,7 @@ fn validate_page<'a>(
         if !page_number_enabled {
             return Err(location.error("page number measured although disabled"));
         }
-        validate_rect(number.rect, true, "page number rect", &location)?;
+        validate_rect(number.rect, "page number rect", &location)?;
         positive(number.line_pitch_px, "page number line pitch", &location)?;
         nonempty(&number.text, "page number text", &location)?;
         let style = &number.style;
@@ -1791,7 +1808,7 @@ fn validate_content<'a>(
                 }
                 let mut cells = Vec::with_capacity(row.cells.len());
                 for (column_index, cell) in row.cells.iter().enumerate() {
-                    validate_rect(cell.rect, true, "cell rect", location)?;
+                    validate_rect(cell.rect, "cell rect", location)?;
                     for padding in [
                         cell.padding.l,
                         cell.padding.t,
@@ -2261,7 +2278,6 @@ fn validate_plan(
 
 fn validate_rect(
     rect: Rect,
-    content: bool,
     label: &str,
     location: &MeasurementLocation,
 ) -> Result<(), InvalidMeasurement> {
@@ -2271,11 +2287,8 @@ fn validate_rect(
     {
         return Err(location.error(format!("{label} coordinates must be finite")));
     }
-    if rect.w < 0.0 || rect.h < 0.0 || (content && (rect.w == 0.0 || rect.h == 0.0)) {
-        return Err(location.error(format!(
-            "{label} size must be {}",
-            if content { "positive" } else { "nonnegative" }
-        )));
+    if rect.w <= 0.0 || rect.h <= 0.0 {
+        return Err(location.error(format!("{label} size must be positive")));
     }
     Ok(())
 }
