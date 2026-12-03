@@ -71,9 +71,238 @@ impl LabelStyle {
     }
 }
 
+/// Render a retained planning diagnostic when export has successfully built.
+/// This function performs no I/O and always obtains severity labels from the
+/// same style as the CLI's other diagnostics.
+pub fn render_pptx_diagnostic(
+    diagnostic: &peitho_core::pptx::capture::CaptureDiagnostic,
+    style: LabelStyle,
+) -> String {
+    use peitho_core::pptx::capture::{DiagnosticKind, DiagnosticSeverity, FontScript};
+    use peitho_core::pptx::links::PlainTextReason;
+    let label = match diagnostic.severity() {
+        DiagnosticSeverity::Note => style.note(),
+        DiagnosticSeverity::Warning => style.warning(),
+    };
+    let message = match &diagnostic.kind {
+        DiagnosticKind::RasterizedFragment => "content is rasterized as a picture".into(),
+        DiagnosticKind::Decoration { kind, detail } => {
+            use peitho_core::pptx::capture::PptxDecorationKind;
+            let mut message = if *kind == PptxDecorationKind::ClipText {
+                "gradient text remains in the background; editing the text in PowerPoint will not change its visible ink".into()
+            } else {
+                format!("{} remains in the background", decoration_name(*kind))
+            };
+            if let Some(detail) = detail {
+                message.push_str(": ");
+                for character in detail.chars() {
+                    if character.is_control() {
+                        message.extend(character.escape_default());
+                    } else {
+                        message.push(character);
+                    }
+                }
+            }
+            message
+        }
+        DiagnosticKind::PlainTextLink { href, reason } => {
+            let detail = match reason {
+                PlainTextReason::Relative => "is kept as plain text",
+                PlainTextReason::UnsupportedScheme => "uses a scheme a pptx hyperlink does not support and is kept as plain text",
+            };
+            format!("link {href:?} {detail}")
+        }
+        DiagnosticKind::FontFallback { css_family, script, variant, selected, others } => {
+            let script = match script { FontScript::Latin => "Latin", FontScript::EastAsian => "East Asian" };
+            let others = others.iter().map(|font| format!("{:?}", font.family.as_str())).collect::<Vec<_>>().join(", ");
+            format!("{script} font probe {variant} for {css_family:?} resolves to {:?}; other glyphs use {others}; per-glyph fallback fonts are not written to the pptx; PowerPoint will use the written family there", selected.family.as_str())
+        }
+        DiagnosticKind::FontVariant { css_family, script, variant, actual, selected } => {
+            let script = match script { FontScript::Latin => "Latin", FontScript::EastAsian => "East Asian" };
+            format!("{script} font variant {variant} for {css_family:?} draws {:?}; this drawn font is not written to the pptx for this variant; PowerPoint will use the written family {:?} there", actual.family.as_str(), selected.family.as_str())
+        }
+        DiagnosticKind::CustomFont { family } => format!("font {family:?} is not embedded; recipients without it will see substitution and different line breaks"),
+        DiagnosticKind::PrivateSystemFont { family } => format!("PowerPoint cannot use the system UI font {family:?}; it will substitute it with different widths and line breaks; naming a real font in the theme's font-family avoids this"),
+        DiagnosticKind::MissingPageNumber { pages, first } => {
+            let affected = if *pages == 1 { "page has" } else { "pages have" };
+            format!("page numbers are enabled but {pages} {affected} no measured page number, first: {first}")
+        }
+    };
+    format!("{label}{}: {message}", diagnostic.location)
+}
+
+fn decoration_name(kind: peitho_core::pptx::capture::PptxDecorationKind) -> &'static str {
+    use peitho_core::pptx::capture::PptxDecorationKind;
+    match kind {
+        PptxDecorationKind::Gradient => "in-content gradient",
+        PptxDecorationKind::Shadow => "in-content shadow",
+        PptxDecorationKind::Image => "in-content background image",
+        PptxDecorationKind::Border => "in-content border",
+        PptxDecorationKind::Radius => "in-content corner radius",
+        PptxDecorationKind::Fill => "in-content fill",
+        PptxDecorationKind::Generated => "generated content",
+        PptxDecorationKind::Outline => "in-content outline",
+        PptxDecorationKind::Filter => "in-content filter",
+        PptxDecorationKind::BackdropFilter => "in-content backdrop filter",
+        PptxDecorationKind::MixBlendMode => "in-content blend mode",
+        PptxDecorationKind::ListImage => "list marker image",
+        PptxDecorationKind::PageNumberDecoration => "page-number decoration",
+        PptxDecorationKind::ClipText => "gradient text",
+        PptxDecorationKind::GeneratedDecoration => "generated decoration",
+        PptxDecorationKind::JoiningDecoration => "joined-fragment decoration",
+        PptxDecorationKind::BorderImage => "in-content border image",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pptx_decoration_details_escape_terminal_controls() {
+        use peitho_core::pptx::{
+            capture::{CaptureDiagnostic, DiagnosticKind, PptxDecorationKind},
+            measure::MeasurementLocation,
+        };
+        let diagnostic = CaptureDiagnostic {
+            location: MeasurementLocation::Deck,
+            kind: DiagnosticKind::Decoration {
+                kind: PptxDecorationKind::Gradient,
+                detail: Some("page\n\r\t\0\x1b[31m\u{7f}\u{85}".into()),
+            },
+        };
+        let rendered = render_pptx_diagnostic(&diagnostic, LabelStyle::PLAIN);
+        assert!(!rendered.chars().any(char::is_control), "{rendered:?}");
+        assert!(
+            rendered.contains(r"page\n\r\t\u{0}\u{1b}[31m\u{7f}\u{85}"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn pptx_missing_page_number_warning_describes_all_affected_pages() {
+        use peitho_core::pptx::{
+            capture::{CaptureDiagnostic, DiagnosticKind},
+            measure::MeasurementLocation,
+        };
+        for (pages, affected) in [(1, "1 page has"), (3, "3 pages have")] {
+            let diagnostic = CaptureDiagnostic {
+                location: MeasurementLocation::Deck,
+                kind: DiagnosticKind::MissingPageNumber {
+                    pages,
+                    first: MeasurementLocation::PageNumber {
+                        key: "intro".into(),
+                        step: 1,
+                    },
+                },
+            };
+            for style in [LabelStyle::PLAIN, LabelStyle::COLORED] {
+                assert_eq!(render_pptx_diagnostic(&diagnostic, style), format!("{}deck: page numbers are enabled but {affected} no measured page number, first: slide 'intro' step 1, page number", style.warning()));
+            }
+        }
+    }
+
+    #[test]
+    fn pptx_renderer_covers_every_diagnostic_kind() {
+        use peitho_core::pptx::{
+            capture::{
+                CaptureDiagnostic, DiagnosticKind, FontScript, FontVariant, PptxDecorationKind,
+            },
+            design::Typeface,
+            links::PlainTextReason,
+            measure::{MeasurementLocation, ResolvedFont},
+        };
+        let actual = ResolvedFont {
+            family: Typeface::new("Actual").unwrap(),
+            custom: false,
+        };
+        let fallback = ResolvedFont {
+            family: Typeface::new("Fallback").unwrap(),
+            custom: true,
+        };
+        let cases = [
+            (DiagnosticKind::RasterizedFragment, false, "rasterized"),
+            (DiagnosticKind::Decoration { kind: PptxDecorationKind::Shadow, detail: Some("paint detail".into()) }, false, "shadow remains in the background: paint detail"),
+            (DiagnosticKind::Decoration { kind: PptxDecorationKind::ClipText, detail: None }, false, "editing the text in PowerPoint"),
+            (DiagnosticKind::PlainTextLink { href: "#local".into(), reason: PlainTextReason::Relative }, false, "link \"#local\" is kept as plain text"),
+            (DiagnosticKind::PlainTextLink { href: "javascript:alert(1)".into(), reason: PlainTextReason::UnsupportedScheme }, false, "link \"javascript:alert(1)\" uses a scheme a pptx hyperlink does not support and is kept as plain text"),
+            (DiagnosticKind::FontFallback { css_family: "Brand, serif".into(), script: FontScript::EastAsian, variant: FontVariant::default(), selected: actual.clone(), others: vec![fallback.clone()] }, false, "East Asian font probe normal 400 for \"Brand, serif\" resolves to \"Actual\"; other glyphs use \"Fallback\"; per-glyph fallback fonts are not written to the pptx; PowerPoint will use the written family there"),
+            (DiagnosticKind::FontVariant { css_family: "Brand, serif".into(), script: FontScript::Latin, variant: FontVariant { bold: true, italic: true }, actual, selected: fallback }, false, "Latin font variant italic 700 for \"Brand, serif\" draws \"Actual\"; this drawn font is not written to the pptx for this variant; PowerPoint will use the written family \"Fallback\" there"),
+            (DiagnosticKind::CustomFont { family: "Custom".into() }, true, "font \"Custom\" is not embedded"),
+            (DiagnosticKind::PrivateSystemFont { family: ".Private".into() }, true, "PowerPoint cannot use the system UI font \".Private\""),
+            (DiagnosticKind::MissingPageNumber { pages: 2, first: MeasurementLocation::PageNumber { key: "intro".into(), step: 1 } }, true, "page numbers are enabled but 2 pages have no measured page number, first: slide 'intro' step 1, page number"),
+        ];
+        for (kind, warning, expected) in cases {
+            let diagnostic = CaptureDiagnostic {
+                location: if matches!(kind, DiagnosticKind::MissingPageNumber { .. }) {
+                    MeasurementLocation::Deck
+                } else {
+                    MeasurementLocation::Page {
+                        key: "intro".into(),
+                        step: 1,
+                    }
+                },
+                kind,
+            };
+            for style in [LabelStyle::PLAIN, LabelStyle::COLORED] {
+                let rendered = render_pptx_diagnostic(&diagnostic, style);
+                assert!(
+                    rendered.starts_with(if warning {
+                        style.warning()
+                    } else {
+                        style.note()
+                    }),
+                    "{rendered}"
+                );
+                assert!(rendered.contains(expected), "{rendered}");
+                assert_eq!(rendered.matches("slide 'intro' step 1").count(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn pptx_diagnostics_render_severity_through_label_style() {
+        use peitho_core::pptx::{
+            capture::{CaptureDiagnostic, DiagnosticKind},
+            measure::MeasurementLocation,
+        };
+        let diagnostic = CaptureDiagnostic {
+            location: MeasurementLocation::Fragment {
+                key: "intro".into(),
+                step: 1,
+                slot: "body".into(),
+                fragment: "body:2".into(),
+                line: Some(12),
+            },
+            kind: DiagnosticKind::RasterizedFragment,
+        };
+        for style in [LabelStyle::PLAIN, LabelStyle::COLORED] {
+            let rendered = render_pptx_diagnostic(&diagnostic, style);
+            assert!(rendered.starts_with(style.note()));
+            assert!(rendered.contains(
+                "slide 'intro' step 1, slot 'body', fragment 'body:2' at source line 12"
+            ));
+            assert!(rendered.contains("rasterized"));
+            let private = CaptureDiagnostic {
+                kind: DiagnosticKind::PrivateSystemFont {
+                    family: ".SF NS".into(),
+                },
+                ..diagnostic.clone()
+            };
+            let rendered = render_pptx_diagnostic(&private, style);
+            assert!(rendered.starts_with(style.warning()));
+            for text in [
+                ".SF NS",
+                "PowerPoint cannot use",
+                "substitute",
+                "widths",
+                "line breaks",
+                "font-family",
+            ] {
+                assert!(rendered.contains(text), "{rendered}");
+            }
+        }
+    }
 
     #[test]
     fn plain_style_emits_bare_labels() {

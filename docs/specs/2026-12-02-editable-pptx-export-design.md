@@ -611,9 +611,15 @@ underline; adding the `hlinkClr` extension
 (`a:hlinkClick/a:extLst/a:ext/ahyp:hlinkClr val="tx"`) keeps the run's own
 color (the underline stays).
 
-- Absolute URLs (`http:`, `https:`, `mailto:`, `tel:`, …) become external
-  relationships with `hlinkClr val="tx"` so link text keeps its measured
-  color.
+- Absolute URLs with the scheme `http`, `https`, `mailto` or `tel` become
+  external relationships with `hlinkClr val="tx"` so link text keeps its
+  measured color. The list is closed (review 2026-12-03): any other absolute
+  scheme (`javascript:`, `file:`, `data:`, a Windows path parsed as scheme
+  `c`, a custom scheme) is kept as plain text with a `note:` naming the
+  scheme reason, so a deck cannot plant a script or local-file link in the
+  file it hands to other people. The decision is made once, where runs are
+  validated, and the writer can read a link only as that classified target:
+  an external target cannot be constructed anywhere else.
 - A fragment-only (`#…`) or relative href has no meaning inside a pptx. Its
   text is kept as ordinary text with its measured style, no hyperlink is
   written, and each such link is listed in a `note:` — never dropped
@@ -892,10 +898,59 @@ line breaks.
   A probe must therefore be a node whose subtree is exactly the text being
   asked about; asking an ancestor and taking one entry would guess.
 - **A reported family is not always a name PowerPoint can use.** `system-ui`
-  resolves to `.SF NS` on macOS, a private system font name. How PowerPoint
-  treats such a name is not measured yet: Task 11 measures it in PowerPoint
-  before choosing a rule, and whatever the rule is, it is reported to the
-  author and never a silent substitution.
+  resolves to `.SF NS` on macOS, a private system font name.
+  **Measured 2026-12-03, PowerPoint for Mac (same machine):** a slide with the
+  same 24pt line in seven `a:latin` typefaces showed `.SF NS`, `SF Pro Text`,
+  `.AppleSystemUIFont` and `system-ui` drawn exactly like the nonexistent
+  `NoSuchFontXyz` (PowerPoint's substitute, about 9.5% narrower than Arial,
+  where Chrome's `system-ui` is 1.9% narrower), while `Helvetica Neue` and
+  `Arial` were honoured. So a private system font cannot be reproduced.
+  Rule: the exporter writes the family Chrome reported, unchanged (it invents
+  no replacement), and a resolved family whose name starts with `.` produces
+  one `warning:` per family saying PowerPoint cannot use the system UI font,
+  will substitute it with different widths and line breaks, and that naming a
+  real font in the theme's `font-family` avoids it. It is the same class of
+  warning as a custom font and is never silent.
+- When one probe reports more than one platform font (some characters fell
+  back), the font that drew the most glyphs is the resolution and a `note:`
+  names the others; a tie is broken by the reported order being unusable
+  (not document order), so by family name, and the note still lists all.
+- **A probe is drawn exactly as the text it stands for.** Measured
+  2026-12-03 (Chrome 158, `<html lang="zh-CN">`): a probe styled
+  `all: initial` computes `-webkit-locale: auto` while the paragraph beside it
+  computes `"zh-CN"`, even with a `lang` attribute on the probe itself, and
+  Chrome picks the Han fallback and the generic families by locale. The probe
+  therefore sits under `<body>`, inherits the deck language, and sets only
+  the `font` shorthand (style, weight, size, family list) and its own
+  positioning. Its identity is (CSS family, script class, bold, italic) for
+  every combination the deck uses; one `FontResolution` per CSS family is the
+  actual family that covers the most deck characters (occurrences summed
+  over the variants that resolved to it; ties by family name), and one
+  `note:` per variant names a variant that resolved to a different actual
+  family. Custom-font and private-font warnings are issued only for families
+  the pptx names; a font that was drawn but is not written is a note. Inside
+  one probe only Chrome's per-font glyph counts over the distinct probed
+  characters are available. The probe pins `display`, `visibility`,
+  `content-visibility` and `opacity` so deck CSS cannot hide it (measured:
+  `body > span { display: none }` made Chrome report no fonts).
+- Measured the same day: `document.fonts.load()` rejects (`NetworkError`)
+  when a matching `@font-face` cannot load, while the page simply draws the
+  fallback and the measurement document's terminal error listener is not
+  tripped. The probe ignores that rejection; the platform-font report is the
+  only authority, so an unloadable web font resolves to the fallback Chrome
+  drew.
+- Script classes: CJK, kana, Hangul and the halfwidth/fullwidth forms
+  (including U+FF61–FF64) are East Asian; everything else is probed as Latin.
+  Variation selectors and joiners are not probed. `latin` is always measured:
+  a family variant with no Latin-class deck characters (East Asian text only,
+  or only empty runs) is probed with the single character `A`, with weight 0,
+  so it never outvotes real text and is never a copy of the East Asian
+  answer.
+- Planning diagnostics are reported once per logical slide and fragment, not
+  once per reveal-step page.
+- Open measurement for Task 13: with `lang: ja`, Chrome draws the generic
+  `monospace` with `Osaka` (Osaka-Mono's family name) on macOS; how
+  PowerPoint draws a typeface named `Osaka` is not measured yet.
 
 ## CLI
 

@@ -13,6 +13,13 @@ use peitho_core::{
 };
 use serde_json::{json, Value};
 
+use peitho_core::pptx::capture::{
+    BackgroundPng, CaptureOperation, CapturePlan, CaptureResults, DiagnosticKind,
+    DiagnosticSeverity, FontProbeReport, FontScript, FontUsage, FontVariant, PngImage,
+    PptxCaptureClip, PptxDecorationDiagnostic, PptxDecorationKind, RasterPng,
+};
+use peitho_core::pptx::links::{LinkTarget, PlainTextReason};
+
 struct NoExternal;
 
 impl SvgRunner for NoExternal {
@@ -45,6 +52,10 @@ impl OEmbedFetcher for NoExternal {
 // All fixtures use the actual public parse/transform/map/check/resolve/render
 // pipeline. Neither the JSON oracle nor its helpers inspect retained IR.
 fn render(source: &str) -> Deck<Rendered> {
+    render_with_css(source, "")
+}
+
+fn render_with_css(source: &str, css: &str) -> Deck<Rendered> {
     let highlighter = Highlighter::defaults();
     let temp = tempfile::tempdir().unwrap();
     let parsed = peitho_core::parse_deck_and_transform(
@@ -94,7 +105,7 @@ fn render(source: &str) -> Deck<Rendered> {
     peitho_core::render_deck(
         resolved,
         &highlighter,
-        ThemeCss::new(String::new()),
+        ThemeCss::new(css.into()),
         EditAnnotations::Off,
         &LayoutAssets::default(),
     )
@@ -1171,15 +1182,12 @@ fn pptx_validated_pairing_keeps_page_slot_and_ir_order() {
         assert!(page.page_number().is_none());
         assert_eq!(
             page.slots()
-                .map(|slot| slot.measured().name.as_str())
+                .map(|slot| slot.name().as_str())
                 .collect::<Vec<_>>(),
             ["title", "body", "code", "image"]
         );
         for (slot_index, slot) in page.slots().enumerate() {
-            assert!(std::ptr::eq(
-                slot.measured(),
-                &m.pages[step].slots[slot_index]
-            ));
+            assert_eq!(slot.frame(), m.pages[step].slots[slot_index].frame);
         }
         let body = page.slots().nth(1).unwrap();
         let source = deck.slides()[0]
@@ -1194,9 +1202,14 @@ fn pptx_validated_pairing_keeps_page_slot_and_ir_order() {
                 &source[body_indices[step][position]]
             ));
             assert!(std::ptr::eq(
-                fragment.measured(),
-                &m.pages[step].slots[1].fragments[position]
+                fragment.box_style(),
+                &m.pages[step].slots[1].fragments[position].r#box
             ));
+            assert_eq!(fragment.id(), m.pages[step].slots[1].fragments[position].id);
+            assert_eq!(
+                fragment.rect(),
+                m.pages[step].slots[1].fragments[position].rect
+            );
         }
         assert_eq!(page.slots().nth(2).unwrap().fragments().len(), 0);
         assert_eq!(page.slots().nth(3).unwrap().fragments().len(), 0);
@@ -1211,15 +1224,12 @@ fn font(css: &str, family: &str) -> peitho_core::pptx::measure::FontResolution {
             family: peitho_core::pptx::design::Typeface::new(family).unwrap(),
             custom: true,
         },
-        east_asian: Some(ResolvedFont {
-            family: peitho_core::pptx::design::Typeface::new("CJK Font").unwrap(),
-            custom: false,
-        }),
+        east_asian: None,
     }
 }
 
 #[test]
-fn pptx_exporter_fonts_are_an_exact_set_and_bind_to_each_run() {
+fn pptx_exporter_fonts_bind_to_each_run_after_capture() {
     let deck = render(RICH);
     let mut value = serde_json::to_value(rich()).unwrap();
     value["pages"][0]["slots"][0]["fragments"][0]["content"]["paragraphs"][0]["runs"][0]["style"]
@@ -1241,9 +1251,17 @@ fn pptx_exporter_fonts_are_an_exact_set_and_bind_to_each_run() {
         .map(|css| font(css, &format!("Resolved {css}")))
         .collect();
 
-    let mut reversed = fonts.clone();
-    reversed.reverse();
-    let resolved = validated.with_fonts(reversed).unwrap();
+    let plan = CapturePlan::new(validated, 1.0).unwrap();
+    let mut results = capture_results(&plan);
+    for (id, report) in &mut results.fonts {
+        report.fonts[0].font = fonts
+            .iter()
+            .find(|font| font.css_family == id.css_family)
+            .unwrap()
+            .latin
+            .clone();
+    }
+    let resolved = plan.complete(results).unwrap().measurement;
     assert_eq!(resolved.canvas(), m.canvas);
     let page = resolved.pages().next().unwrap();
     assert!(std::ptr::eq(page.slide(), &deck.slides()[0]));
@@ -1254,7 +1272,7 @@ fn pptx_exporter_fonts_are_an_exact_set_and_bind_to_each_run() {
         panic!("text pairing");
     };
     let title_run = text.paragraphs().next().unwrap().runs().next().unwrap();
-    assert_eq!(title_run.measured().style.font_family, families[0]);
+    assert_eq!(title_run.style().font_family, families[0]);
     assert_eq!(title_run.font(), &fonts[0]);
     let table = page.slots().nth(1).unwrap().fragments().nth(2).unwrap();
     let FontResolvedContent::Table(table) = table.content() else {
@@ -1272,42 +1290,18 @@ fn pptx_exporter_fonts_are_an_exact_set_and_bind_to_each_run() {
         .unwrap();
     let table_run = paragraph.runs().next().unwrap();
     assert_eq!(table_run.font(), &fonts[2]);
+    let MeasuredContent::Table { rows, .. } = &m.pages[0].slots[1].fragments[2].content else {
+        panic!("measured table")
+    };
     assert!(std::ptr::eq(
-        &paragraph.measured().runs[0],
-        table_run.measured()
+        table_run.style(),
+        &rows[0].cells[0].paragraphs[0].runs[0].style
     ));
     assert_eq!(page.page_number().unwrap().font(), &fonts[3]);
     assert!(std::ptr::eq(
         page.page_number().unwrap().measured(),
         m.pages[0].page_number.as_ref().unwrap()
     ));
-
-    let mut missing = fonts.clone();
-    missing.remove(2);
-    let mut extra = fonts.clone();
-    extra.push(font("Unused, serif", "Unused"));
-    let mut duplicate = fonts.clone();
-    duplicate.push(fonts[0].clone());
-    for (bad, location, reason) in [
-        (
-            missing,
-            at_fragment("rich", 0, "body", "body:2", Some(10)),
-            "missing font",
-        ),
-        (extra, MeasurementLocation::Deck, "extra font"),
-        (
-            duplicate,
-            at_fragment("rich", 0, "title", "title:0", Some(4)),
-            "duplicate font",
-        ),
-    ] {
-        let error = validate_measurement(&deck, &m)
-            .unwrap()
-            .with_fonts(bad)
-            .unwrap_err();
-        assert_eq!(error.location, location, "{error}");
-        assert!(error.message.contains(reason), "{error}");
-    }
 }
 
 #[test]
@@ -1853,9 +1847,9 @@ fn pptx_content_pairing_preserves_empty_structure_and_picture_policy() {
         ValidatedContent::Raster
     ));
 
-    let resolved = paired
-        .with_fonts(vec![font("Inter, sans-serif", "Inter")])
-        .unwrap();
+    let plan = CapturePlan::new(paired, 1.0).unwrap();
+    let results = capture_results(&plan);
+    let resolved = plan.complete(results).unwrap().measurement;
     let page = resolved.pages().next().unwrap();
     let table_fragment = page.slots().nth(1).unwrap().fragments().nth(2).unwrap();
     let FontResolvedContent::Table(table) = table_fragment.content() else {
@@ -1864,7 +1858,7 @@ fn pptx_content_pairing_preserves_empty_structure_and_picture_policy() {
     assert_eq!(table.columns(), [300.25, 299.75]);
     assert_eq!(table.rows().len(), 2);
     let row = table.rows().nth(1).unwrap();
-    assert_eq!(row.measured().height_px, 40.75);
+    assert_eq!(row.height_px(), 40.75);
     assert_eq!(row.cells().nth(1).unwrap().paragraphs().len(), 0);
     let first_cell = table.rows().next().unwrap().cells().next().unwrap();
     let first_paragraph = first_cell.paragraphs().next().unwrap();
@@ -1877,9 +1871,9 @@ fn pptx_content_pairing_preserves_empty_structure_and_picture_policy() {
             .latin
             .family
             .as_str(),
-        "Inter"
+        "Actual custom fallback"
     );
-    assert_eq!(first_paragraph.measured().runs[0].text, "Head");
+    assert_eq!(first_paragraph.runs().next().unwrap().text(), "Head");
     let code = page.slots().nth(2).unwrap().fragments().next().unwrap();
     let FontResolvedContent::Text(text) = code.content() else {
         panic!("resolved code text")
@@ -2251,8 +2245,9 @@ fn pptx_pairs_expose_the_ir_slots_without_lookup() {
             deck.slides()[0].slots().get(slot.name()).unwrap()
         ));
     }
-    let fonts = vec![font("Inter, sans-serif", "Inter")];
-    let resolved = paired.with_fonts(fonts).unwrap();
+    let plan = CapturePlan::new(paired, 1.0).unwrap();
+    let results = capture_results(&plan);
+    let resolved = plan.complete(results).unwrap().measurement;
     for slot in resolved.pages().next().unwrap().slots() {
         assert_eq!(slot.name(), &slot.source().contract().name);
         assert!(std::ptr::eq(
@@ -2772,5 +2767,1821 @@ fn pptx_rendered_footnote_reference_is_text_bearing() {
         &serde_json::from_value(bad).unwrap(),
         at_fragment("note", 0, "body", "body:0", Some(3)),
         "text-bearing IR paragraph requires a non-empty run",
+    );
+}
+
+fn capture_png(width: u32, height: u32, rgba: bool) -> PngImage {
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut bytes, width, height);
+        encoder.set_color(if rgba {
+            png::ColorType::Rgba
+        } else {
+            png::ColorType::Rgb
+        });
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer
+            .write_image_data(
+                &[17, 34, 51, 255][..if rgba { 4 } else { 3 }].repeat((width * height) as usize),
+            )
+            .unwrap();
+    }
+    PngImage::decode(bytes).unwrap()
+}
+
+fn capture_results(plan: &CapturePlan<'_>) -> CaptureResults {
+    let mut results = CaptureResults::default();
+    for operation in plan.operations() {
+        match operation {
+            CaptureOperation::Probe(probe) => {
+                let name = match probe.id.script {
+                    FontScript::Latin => "Actual custom fallback",
+                    FontScript::EastAsian => "Actual Japanese",
+                };
+                results.fonts.insert(
+                    probe.id.clone(),
+                    FontProbeReport {
+                        fonts: vec![FontUsage {
+                            font: peitho_core::pptx::measure::ResolvedFont {
+                                family: peitho_core::pptx::design::Typeface::new(name).unwrap(),
+                                custom: probe.id.script == FontScript::Latin,
+                            },
+                            glyph_count: 12,
+                        }],
+                    },
+                );
+            }
+            CaptureOperation::Raster(raster) => {
+                results.rasters.insert(
+                    raster.id.clone(),
+                    RasterPng {
+                        clip: PptxCaptureClip {
+                            x: 16.0,
+                            y: 32.0,
+                            width: 620.0,
+                            height: 120.0,
+                        },
+                        png: capture_png(620, 120, true),
+                    },
+                );
+            }
+            CaptureOperation::Background(background) => {
+                results.backgrounds.insert(
+                    background.id.clone(),
+                    BackgroundPng {
+                        clip: PptxCaptureClip {
+                            x: 0.0,
+                            y: 0.0,
+                            width: 1280.0,
+                            height: 720.0,
+                        },
+                        png: capture_png(1280, 720, false),
+                        diagnostics: vec![PptxDecorationDiagnostic {
+                            key: background.id.key.clone(),
+                            step: background.id.step,
+                            slot: Some("body".into()),
+                            fragment: Some("body:0".into()),
+                            kind: PptxDecorationKind::Gradient,
+                            detail: None,
+                        }],
+                    },
+                );
+            }
+        }
+    }
+    results
+}
+
+#[test]
+fn pptx_capture_plan_accounts_for_backgrounds_rasters_and_diagnostics() {
+    let source = RICH.replace(
+        "Text with `code` and [link](https://example.com).",
+        "Text with `code` and [link](#local). 日本語日本",
+    );
+    let deck = render_with_css(
+        &source,
+        "@font-face { font-family: 'Declared but unused'; src: url(unused.woff2); }",
+    );
+    let mut value = serde_json::to_value(rich()).unwrap();
+    value["pages"][0]["slots"][1]["fragments"][0]["content"]["paragraphs"][0]["runs"] = json!([
+        run("Text with code and "), {"text":"link", "style":style(), "href":"#local", "breakBefore":0}, run(". 日本語日本")
+    ]);
+    value["pages"][0]["pageNumber"] = Value::Null;
+    let measured: PptxMeasurement = serde_json::from_value(value).unwrap();
+    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let mut phases = Vec::new();
+    let mut rasters = Vec::new();
+    for operation in plan.operations() {
+        phases.push(match operation {
+            CaptureOperation::Probe(probe) => {
+                assert_eq!(probe.id.css_family, "Inter, sans-serif");
+                if probe.id.script == FontScript::EastAsian {
+                    assert_eq!(
+                        probe
+                            .characters
+                            .chars()
+                            .collect::<std::collections::BTreeSet<_>>(),
+                        "日本語".chars().collect()
+                    );
+                    assert_eq!(probe.characters.chars().count(), 3);
+                }
+                0
+            }
+            CaptureOperation::Raster(raster) => {
+                rasters.push(raster.id.fragment.clone());
+                1
+            }
+            CaptureOperation::Background(_) => 2,
+        });
+    }
+    assert_eq!(phases, [0, 0, 1, 1, 1, 2]);
+    assert_eq!(rasters, ["body:3", "image:1", "image:2"]);
+    let results = capture_results(&plan);
+    let completed = plan.complete(results).unwrap();
+    assert_eq!(completed.images.rasters().len(), 3);
+    assert_eq!(completed.images.backgrounds().len(), 1);
+    for raster in completed.images.rasters().values() {
+        assert_eq!(
+            raster.placement(),
+            peitho_core::pptx::measure::Rect {
+                x: 16.0,
+                y: 32.0,
+                w: 620.0,
+                h: 120.0
+            }
+        );
+        assert_ne!(
+            raster.placement(),
+            measured.pages[0].slots[1].fragments[3].rect
+        );
+    }
+    let peitho_core::pptx::measure::FontResolvedContent::Text(text) = completed
+        .measurement
+        .pages()
+        .next()
+        .unwrap()
+        .slots()
+        .next()
+        .unwrap()
+        .fragments()
+        .next()
+        .unwrap()
+        .content()
+    else {
+        panic!("title is text")
+    };
+    let font = text
+        .paragraphs()
+        .next()
+        .unwrap()
+        .runs()
+        .next()
+        .unwrap()
+        .font();
+    assert_eq!(font.latin.family.as_str(), "Actual custom fallback");
+    assert!(font.latin.custom);
+    assert_eq!(
+        font.east_asian.as_ref().unwrap().family.as_str(),
+        "Actual Japanese"
+    );
+    assert!(!font.east_asian.as_ref().unwrap().custom);
+    let count = |predicate: fn(&DiagnosticKind) -> bool| {
+        completed
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| predicate(&diagnostic.kind))
+            .count()
+    };
+    assert_eq!(
+        count(|kind| matches!(kind, DiagnosticKind::RasterizedFragment)),
+        3
+    );
+    assert_eq!(
+        count(|kind| matches!(
+            kind,
+            DiagnosticKind::Decoration {
+                kind: PptxDecorationKind::Gradient,
+                ..
+            }
+        )),
+        1
+    );
+    assert_eq!(
+        count(
+            |kind| matches!(kind, DiagnosticKind::PlainTextLink { href, reason: PlainTextReason::Relative } if href == "#local")
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            |kind| matches!(kind, DiagnosticKind::CustomFont { family } if family == "Actual custom fallback")
+        ),
+        1
+    );
+    assert_eq!(
+        count(|kind| matches!(kind, DiagnosticKind::MissingPageNumber { .. })),
+        1
+    );
+    assert!(completed
+        .diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.severity() == DiagnosticSeverity::Note));
+    assert!(completed
+        .diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.severity() == DiagnosticSeverity::Warning));
+    assert!(!completed
+        .diagnostics
+        .iter()
+        .any(|diagnostic| matches!(&diagnostic.kind,
+        DiagnosticKind::CustomFont { family } if family == "Declared but unused")));
+    assert_eq!(
+        capture_png(3, 2, false).pixel_hash(),
+        capture_png(3, 2, true).pixel_hash()
+    );
+    assert_ne!(
+        capture_png(3, 2, false).bytes(),
+        capture_png(3, 2, true).bytes()
+    );
+    assert_ne!(
+        capture_png(3, 2, false).pixel_hash(),
+        capture_png(2, 3, false).pixel_hash()
+    );
+}
+
+#[test]
+fn pptx_capture_coverage_is_total_and_located_before_font_resolution() {
+    let deck = render(RICH);
+    let measured = rich();
+    for category in ["font", "raster", "background"] {
+        for extra in [false, true] {
+            let plan =
+                CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+            let mut results = capture_results(&plan);
+            let (expected_location, label) = match category {
+                "font" => {
+                    let (mut id, result) = results.fonts.pop_first().unwrap();
+                    let location = id.location.clone();
+                    if extra {
+                        results.fonts.insert(id.clone(), result.clone());
+                        id.css_family = "Declared but unused".into();
+                        results.fonts.insert(id, result);
+                    }
+                    (location, "font probe")
+                }
+                "raster" => {
+                    let (mut id, result) = results.rasters.pop_first().unwrap();
+                    let mut location = at_fragment("rich", 0, "body", "body:3", Some(14));
+                    if extra {
+                        results.rasters.insert(id.clone(), result.clone());
+                        id.fragment = "body:999".into();
+                        results.rasters.insert(id, result);
+                        location = at_fragment("rich", 0, "body", "body:999", None);
+                    }
+                    (location, "raster PNG")
+                }
+                "background" => {
+                    let (mut id, result) = results.backgrounds.pop_first().unwrap();
+                    let mut location = at_page("rich", 0);
+                    if extra {
+                        results.backgrounds.insert(id.clone(), result.clone());
+                        id.step = 99;
+                        results.backgrounds.insert(id, result);
+                        location = at_page("rich", 99);
+                    }
+                    (location, "background PNG")
+                }
+                other => panic!("unexpected test category {other}"),
+            };
+            let error = plan.complete(results).unwrap_err();
+            assert_eq!(error.location, expected_location, "{error}");
+            assert!(error.message.contains(label), "{error}");
+            assert!(
+                error
+                    .message
+                    .contains(if extra { "extra" } else { "missing" }),
+                "{error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn pptx_font_reports_choose_majority_deterministically_and_warn_only_for_written_families() {
+    let source = BASELINE.replace("Before.", "日本語");
+    let deck = render(&source);
+    let mut measured = baseline();
+    if let MeasuredContent::Text { paragraphs } =
+        &mut measured.pages[0].slots[1].fragments[0].content
+    {
+        paragraphs[0].runs[0].text = "日本語".into();
+    } else {
+        panic!("paragraph")
+    }
+    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let mut results = capture_results(&plan);
+    for (id, report) in &mut results.fonts {
+        report.fonts = if id.script == FontScript::Latin {
+            vec![
+                ("Z family", false, 5),
+                ("A family", false, 5),
+                ("Custom fallback", true, 1),
+                (".SF NS", false, 1),
+            ]
+        } else {
+            vec![(".Japanese", true, 8)]
+        }
+        .into_iter()
+        .map(|(family, custom, glyph_count)| FontUsage {
+            font: peitho_core::pptx::measure::ResolvedFont {
+                family: peitho_core::pptx::design::Typeface::new(family).unwrap(),
+                custom,
+            },
+            glyph_count,
+        })
+        .collect();
+    }
+    // No font declaration is consulted: only reports of actual deck glyphs matter.
+    let completed = plan.complete(results).unwrap();
+    let diagnostics = &completed.diagnostics;
+    assert_eq!(
+        diagnostics
+            .iter()
+            .filter(|d| matches!(&d.kind, DiagnosticKind::CustomFont { .. }))
+            .count(),
+        1
+    );
+    assert!(!diagnostics.iter().any(
+        |d| matches!(&d.kind, DiagnosticKind::CustomFont {family} if family == "Custom fallback")
+    ));
+    assert!(!diagnostics.iter().any(
+        |d| matches!(&d.kind, DiagnosticKind::PrivateSystemFont {family} if family == ".SF NS")
+    ));
+    assert_eq!(diagnostics.iter().filter(|d| matches!(&d.kind, DiagnosticKind::PrivateSystemFont {family} if family == ".Japanese")).count(), 1);
+    let fallback = diagnostics
+        .iter()
+        .find_map(|d| match &d.kind {
+            DiagnosticKind::FontFallback {
+                selected, others, ..
+            } => Some((selected, others)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(fallback.0.family.as_str(), "A family");
+    assert_eq!(
+        fallback
+            .1
+            .iter()
+            .map(|f| f.family.as_str())
+            .collect::<Vec<_>>(),
+        ["Z family", ".SF NS", "Custom fallback"]
+    );
+}
+
+#[test]
+fn pptx_decoration_wire_kinds_are_closed() {
+    let diagnostic =
+        json!({"key":"intro", "step":0, "slot":"body", "fragment":"body:0", "kind":"gradient"});
+    assert!(serde_json::from_value::<PptxDecorationDiagnostic>(diagnostic.clone()).is_ok());
+    let mut unknown = diagnostic;
+    unknown["kind"] = json!("future-silent-drop");
+    assert!(serde_json::from_value::<PptxDecorationDiagnostic>(unknown).is_err());
+}
+
+#[test]
+fn pptx_capture_backgrounds_follow_all_pages_rasters_and_translate_ink_clips() {
+    let first = RICH.replace("# Rich", "# First");
+    let second = RICH.split_once("# Rich").unwrap().1;
+    let deck = render(&format!("{first}\n---\n# Second{second}"));
+    let mut pages = vec![rich().pages.remove(0), rich().pages.remove(0)];
+    pages[0].key = "first".into();
+    pages[1].key = "second".into();
+    let measured = PptxMeasurement {
+        canvas: rich().canvas,
+        pages,
+    };
+    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let phases = plan
+        .operations()
+        .map(|operation| match operation {
+            CaptureOperation::Probe(_) => 0,
+            CaptureOperation::Raster(_) => 1,
+            CaptureOperation::Background(_) => 2,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(phases, [0, 1, 1, 1, 1, 1, 1, 2, 2]);
+    let mut results = capture_results(&plan);
+    for (id, raster) in &mut results.rasters {
+        if id.key == "second" {
+            raster.clip.x += 20.25;
+            raster.clip.y += 1000.5;
+        }
+    }
+    let second = results
+        .backgrounds
+        .iter_mut()
+        .find(|(id, _)| id.key == "second")
+        .unwrap()
+        .1;
+    second.clip.x = 20.25;
+    second.clip.y = 1000.5;
+    second.png = capture_png(1280, 720, true);
+    let completed = plan.complete(results).unwrap();
+    assert!(completed
+        .images
+        .rasters()
+        .values()
+        .all(|raster| raster.placement().x == 16.0 && raster.placement().y == 32.0));
+    let hashes = completed
+        .images
+        .backgrounds()
+        .values()
+        .map(|image| image.png.pixel_hash())
+        .collect::<Vec<_>>();
+    assert_eq!(hashes[0], hashes[1]);
+}
+
+#[test]
+fn pptx_capture_rejects_invalid_geometry_and_foreign_decoration_diagnostics() {
+    let deck = render(RICH);
+    let measured = rich();
+    for case in [
+        "outside",
+        "invalid clip",
+        "size",
+        "canvas",
+        "unknown fragment",
+        "foreign page",
+    ] {
+        let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+        let mut results = capture_results(&plan);
+        let expected = match case {
+            "outside" => {
+                results.rasters.first_entry().unwrap().get_mut().clip.x = 2000.0;
+                "outside"
+            }
+            "invalid clip" => {
+                results.rasters.first_entry().unwrap().get_mut().clip.x = f64::NAN;
+                "finite"
+            }
+            "size" => {
+                results.rasters.first_entry().unwrap().get_mut().png = capture_png(1, 1, true);
+                "dimensions"
+            }
+            "canvas" => {
+                results
+                    .backgrounds
+                    .first_entry()
+                    .unwrap()
+                    .get_mut()
+                    .clip
+                    .width = 1000.0;
+                "canvas"
+            }
+            "unknown fragment" => {
+                results
+                    .backgrounds
+                    .first_entry()
+                    .unwrap()
+                    .get_mut()
+                    .diagnostics[0]
+                    .fragment = Some("body:999".into());
+                "unknown fragment"
+            }
+            "foreign page" => {
+                results
+                    .backgrounds
+                    .first_entry()
+                    .unwrap()
+                    .get_mut()
+                    .diagnostics[0]
+                    .key = "other".into();
+                "different background page"
+            }
+            other => panic!("unexpected case {other}"),
+        };
+        let error = plan.complete(results).unwrap_err();
+        assert!(error.message.contains(expected), "{case}: {error}");
+        assert_ne!(error.location, MeasurementLocation::Deck, "{error}");
+        if case == "canvas" {
+            let help = error
+                .help
+                .as_deref()
+                .expect("canvas mismatch needs sizing help");
+            assert!(help.contains(".peitho-slide"), "{help}");
+            assert!(help.contains("var(--peitho-canvas-width)"), "{help}");
+            assert!(help.contains("var(--peitho-canvas-height)"), "{help}");
+            assert!(help.contains("base theme"), "{help}");
+        }
+    }
+}
+
+#[test]
+fn pptx_capture_preserves_distinct_decoration_details_and_locates_relative_links() {
+    let source = BASELINE.replace("Before.", "[Before.](../talk.md)");
+    let deck = render(&source);
+    let mut measured = baseline();
+    if let MeasuredContent::Text { paragraphs } =
+        &mut measured.pages[0].slots[1].fragments[0].content
+    {
+        paragraphs[0].runs[0].href = Some("../talk.md".into());
+    } else {
+        panic!("text fixture")
+    }
+    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let mut results = capture_results(&plan);
+    for background in results.backgrounds.values_mut() {
+        let mut repeated = background.diagnostics[0].clone();
+        repeated.detail = Some("a second element of the same kind".into());
+        background.diagnostics.push(repeated);
+    }
+    let completed = plan.complete(results).unwrap();
+    let notes = completed
+        .diagnostics
+        .iter()
+        .filter(
+            |d| matches!(&d.kind, DiagnosticKind::PlainTextLink { href, reason: PlainTextReason::Relative } if href == "../talk.md"),
+        )
+        .collect::<Vec<_>>();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(
+        notes[0].location,
+        at_fragment("intro", 0, "body", "body:0", Some(3))
+    );
+    assert_eq!(
+        completed
+            .diagnostics
+            .iter()
+            .filter(|d| matches!(d.kind, DiagnosticKind::Decoration { .. }))
+            .count(),
+        4
+    );
+    assert!(!completed
+        .diagnostics
+        .iter()
+        .any(|d| matches!(d.kind, DiagnosticKind::MissingPageNumber { .. })));
+}
+
+#[test]
+fn pptx_run_validation_retains_classified_links_for_text_and_table_writers() {
+    use peitho_core::pptx::measure::{FontResolvedContent, ValidatedContent};
+
+    fn assert_link(link: Option<&LinkTarget>, expected: Option<Result<&str, PlainTextReason>>) {
+        match (link, expected) {
+            (None, None) => (),
+            (Some(LinkTarget::External(external)), Some(Ok(url))) => {
+                assert_eq!(external.url().as_str(), url);
+            }
+            (Some(LinkTarget::PlainText(reason)), Some(Err(expected))) => {
+                assert_eq!(*reason, expected);
+            }
+            _ => panic!("unexpected link {link:?}, expected {expected:?}"),
+        }
+    }
+
+    let deck = render(RICH);
+    for (href, expected) in [
+        (None, None),
+        (Some("http://example.com"), Some(Ok("http://example.com/"))),
+        (
+            Some("HTTPS://EXAMPLE.COM/path"),
+            Some(Ok("https://example.com/path")),
+        ),
+        (
+            Some("mailto:a@example.com"),
+            Some(Ok("mailto:a@example.com")),
+        ),
+        (Some("tel:123"), Some(Ok("tel:123"))),
+        (Some(""), Some(Err(PlainTextReason::Relative))),
+        (Some("#local"), Some(Err(PlainTextReason::Relative))),
+        (Some("../deck"), Some(Err(PlainTextReason::Relative))),
+        (
+            Some("//example.com/deck"),
+            Some(Err(PlainTextReason::Relative)),
+        ),
+        (
+            Some("javascript:alert(1)"),
+            Some(Err(PlainTextReason::UnsupportedScheme)),
+        ),
+        (
+            Some("ftp://example.com/deck"),
+            Some(Err(PlainTextReason::UnsupportedScheme)),
+        ),
+    ] {
+        let mut measured = rich();
+        let MeasuredContent::Text { paragraphs } =
+            &mut measured.pages[0].slots[1].fragments[0].content
+        else {
+            panic!("text fixture")
+        };
+        paragraphs[0].runs[0].href = href.map(str::to_owned);
+        let MeasuredContent::Table { rows, .. } =
+            &mut measured.pages[0].slots[1].fragments[2].content
+        else {
+            panic!("table fixture")
+        };
+        rows[0].cells[0].paragraphs[0].runs[0].href = href.map(str::to_owned);
+        let validated = validate_measurement(&deck, &measured).unwrap();
+        let stored = {
+            let body = validated.pages().next().unwrap().slots().nth(1).unwrap();
+            let ValidatedContent::Text { paragraphs } = body.fragments().next().unwrap().content()
+            else {
+                panic!("validated text")
+            };
+            let ValidatedContent::Table { rows, .. } = body.fragments().nth(2).unwrap().content()
+            else {
+                panic!("validated table")
+            };
+            [
+                paragraphs[0].runs().next().unwrap(),
+                rows[0]
+                    .cells()
+                    .next()
+                    .unwrap()
+                    .paragraphs()
+                    .next()
+                    .unwrap()
+                    .runs()
+                    .next()
+                    .unwrap(),
+            ]
+            .map(|run| {
+                assert_link(run.link(), expected);
+                run.link().cloned()
+            })
+        };
+        let plan = CapturePlan::new(validated, 1.0).unwrap();
+        let results = capture_results(&plan);
+        let completed = plan.complete(results).unwrap();
+        let body = completed
+            .measurement
+            .pages()
+            .next()
+            .unwrap()
+            .slots()
+            .nth(1)
+            .unwrap();
+        let FontResolvedContent::Text(text) = body.fragments().next().unwrap().content() else {
+            panic!("resolved text")
+        };
+        let FontResolvedContent::Table(table) = body.fragments().nth(2).unwrap().content() else {
+            panic!("resolved table")
+        };
+        for (run, stored) in [
+            text.paragraphs().next().unwrap().runs().next().unwrap(),
+            table
+                .rows()
+                .next()
+                .unwrap()
+                .cells()
+                .next()
+                .unwrap()
+                .paragraphs()
+                .next()
+                .unwrap()
+                .runs()
+                .next()
+                .unwrap(),
+        ]
+        .into_iter()
+        .zip(stored)
+        {
+            assert_link(run.link(), expected);
+            assert_eq!(run.link(), stored.as_ref());
+        }
+        let notes = completed
+            .diagnostics
+            .iter()
+            .filter(|d| matches!(d.kind, DiagnosticKind::PlainTextLink { .. }))
+            .collect::<Vec<_>>();
+        if let Some(Err(reason)) = expected {
+            assert_eq!(notes.len(), 2);
+            for (note, location) in notes.into_iter().zip([
+                at_fragment("rich", 0, "body", "body:0", Some(6)),
+                at_fragment("rich", 0, "body", "body:2", Some(10)),
+            ]) {
+                assert_eq!(note.location, location);
+                assert_eq!(
+                    note.kind,
+                    DiagnosticKind::PlainTextLink {
+                        href: href.unwrap().into(),
+                        reason
+                    }
+                );
+            }
+        } else {
+            assert!(notes.is_empty());
+        }
+    }
+}
+
+#[test]
+fn pptx_run_validation_rejects_malformed_absolute_links_with_source_locations() {
+    let deck = render(RICH);
+    for href in ["http://[", "https://[", "https://example.com:invalid"] {
+        for table in [false, true] {
+            let mut measured = rich();
+            let (paragraphs, location) = if table {
+                let MeasuredContent::Table { rows, .. } =
+                    &mut measured.pages[0].slots[1].fragments[2].content
+                else {
+                    panic!("table fixture")
+                };
+                (
+                    &mut rows[0].cells[0].paragraphs,
+                    at_fragment("rich", 0, "body", "body:2", Some(10)),
+                )
+            } else {
+                let MeasuredContent::Text { paragraphs } =
+                    &mut measured.pages[0].slots[1].fragments[0].content
+                else {
+                    panic!("text fixture")
+                };
+                (
+                    paragraphs,
+                    at_fragment("rich", 0, "body", "body:0", Some(6)),
+                )
+            };
+            paragraphs[0].runs[0].href = Some(href.into());
+            let Err(error) = validate_measurement(&deck, &measured) else {
+                panic!("malformed links must fail before capture planning")
+            };
+            assert_eq!(error.location, location);
+            assert!(
+                error.message.contains(&format!("invalid link {href:?}:")),
+                "{error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn pptx_capture_locates_unsupported_scheme_links_as_plain_text() {
+    for href in [
+        "javascript:alert(1)",
+        "file:///tmp/deck.md",
+        "data:text/plain,deck",
+        "C:/path",
+        "custom:target",
+    ] {
+        let source = BASELINE.replace("Before.", &format!("[Before.](<{href}>)"));
+        let deck = render(&source);
+        let mut measured = baseline();
+        let MeasuredContent::Text { paragraphs } =
+            &mut measured.pages[0].slots[1].fragments[0].content
+        else {
+            panic!("text fixture")
+        };
+        paragraphs[0].runs[0].href = Some(href.into());
+        let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+        let results = capture_results(&plan);
+        let completed = plan.complete(results).unwrap();
+        let notes = completed.diagnostics.iter().filter(|diagnostic| matches!(
+            &diagnostic.kind, DiagnosticKind::PlainTextLink { href: target, reason: PlainTextReason::UnsupportedScheme } if target == href
+        )).collect::<Vec<_>>();
+        assert_eq!(notes.len(), 1, "{href}");
+        assert_eq!(notes[0].severity(), DiagnosticSeverity::Note);
+        assert_eq!(
+            notes[0].location,
+            at_fragment("intro", 0, "body", "body:0", Some(3))
+        );
+    }
+}
+
+#[test]
+fn pptx_capture_probes_latin_a_for_cjk_only_families() {
+    let deck = render("# 日本語\n");
+    let measured = measurement(vec![
+        json!({"key":"slide-1", "step":0,"pageNumber":null,"slots":[
+            slot("title",vec![fragment("title:0",text("日本語"))]), slot("body",vec![]), slot("code",vec![]),slot("image",vec![])
+        ]}),
+    ]);
+    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let probes = plan
+        .operations()
+        .filter_map(|op| {
+            if let CaptureOperation::Probe(probe) = op {
+                Some(probe)
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(probes.len(), 2);
+    assert_eq!(probes[0].id.script, FontScript::Latin);
+    assert_eq!(probes[0].characters, "A");
+    assert_eq!(probes[0].character_count, 0);
+    assert_eq!(probes[1].id.script, FontScript::EastAsian);
+    assert_eq!(probes[1].characters, "日本語");
+    assert_eq!(probes[1].character_count, 3);
+    let mut results = capture_results(&plan);
+    for background in results.backgrounds.values_mut() {
+        background.diagnostics.clear();
+    }
+    let completed = plan.complete(results).unwrap();
+    let peitho_core::pptx::measure::FontResolvedContent::Text(title) = completed
+        .measurement
+        .pages()
+        .next()
+        .unwrap()
+        .slots()
+        .next()
+        .unwrap()
+        .fragments()
+        .next()
+        .unwrap()
+        .content()
+    else {
+        panic!("title")
+    };
+    let font = title
+        .paragraphs()
+        .next()
+        .unwrap()
+        .runs()
+        .next()
+        .unwrap()
+        .font();
+    assert_eq!(font.latin.family.as_str(), "Actual custom fallback");
+    assert_eq!(
+        font.east_asian.as_ref().unwrap().family.as_str(),
+        "Actual Japanese"
+    );
+}
+
+#[test]
+fn pptx_capture_synthetic_latin_probes_never_outvote_deck_characters() {
+    let deck = render("# a\n\n**漢漢漢**\n");
+    let mut body = paragraph("漢漢漢");
+    body["runs"][0]["style"]["bold"] = json!(true);
+    let measured = measurement(vec![page(
+        "a",
+        0,
+        vec![fragment(
+            "body:0",
+            json!({"kind":"text", "paragraphs":[body]}),
+        )],
+        vec![],
+    )]);
+    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let probe = plan
+        .operations()
+        .find_map(|op| match op {
+            CaptureOperation::Probe(probe)
+                if probe.id.script == FontScript::Latin && probe.id.variant.bold =>
+            {
+                Some(probe)
+            }
+            _ => None,
+        })
+        .expect("a CJK-only variant still needs a Latin probe");
+    assert_eq!(probe.characters, "A");
+    assert_eq!(probe.character_count, 0);
+    let mut results = capture_results(&plan);
+    for (id, report) in &mut results.fonts {
+        if id.script == FontScript::Latin {
+            report.fonts[0].font.family =
+                peitho_core::pptx::design::Typeface::new(if id.variant.bold {
+                    "A synthetic"
+                } else {
+                    "Z actual"
+                })
+                .unwrap();
+            report.fonts[0].glyph_count = if id.variant.bold { 100 } else { 1 };
+            if id.variant.bold {
+                let mut fallback = report.fonts[0].clone();
+                fallback.font.family =
+                    peitho_core::pptx::design::Typeface::new("Synthetic fallback").unwrap();
+                fallback.glyph_count = 1;
+                report.fonts.push(fallback);
+            }
+        }
+    }
+    for background in results.backgrounds.values_mut() {
+        background.diagnostics.clear();
+    }
+    let completed = plan.complete(results).unwrap();
+    let peitho_core::pptx::measure::FontResolvedContent::Text(title) = completed
+        .measurement
+        .pages()
+        .next()
+        .unwrap()
+        .slots()
+        .next()
+        .unwrap()
+        .fragments()
+        .next()
+        .unwrap()
+        .content()
+    else {
+        panic!("title text")
+    };
+    assert_eq!(
+        title
+            .paragraphs()
+            .next()
+            .unwrap()
+            .runs()
+            .next()
+            .unwrap()
+            .font()
+            .latin
+            .family
+            .as_str(),
+        "Z actual"
+    );
+    assert!(
+        !completed.diagnostics.iter().any(|diagnostic| matches!(
+            &diagnostic.kind,
+            DiagnosticKind::FontVariant {
+                script: FontScript::Latin,
+                ..
+            } | DiagnosticKind::FontFallback {
+                script: FontScript::Latin,
+                ..
+            }
+        )),
+        "{:?}",
+        completed.diagnostics
+    );
+}
+
+#[test]
+fn pptx_capture_synthetic_latin_probes_prefer_the_least_styled_variant() {
+    let variants = [
+        (false, false, "Z regular"),
+        (true, false, "Y bold"),
+        (false, true, "B italic"),
+        (true, true, "A bold italic"),
+    ];
+    for first in 0..variants.len() {
+        let deck = render(&format!(
+            "# Probe\n\n{}\n",
+            "漢".repeat(variants.len() - first)
+        ));
+        let mut p = paragraph("");
+        p["runs"] = Value::Array(
+            variants[first..]
+                .iter()
+                .map(|(bold, italic, _)| {
+                    let mut r = run("漢");
+                    r["style"]["bold"] = json!(bold);
+                    r["style"]["italic"] = json!(italic);
+                    r
+                })
+                .collect(),
+        );
+        let mut page = page(
+            "probe",
+            0,
+            vec![fragment("body:0", json!({"kind":"text", "paragraphs":[p]}))],
+            vec![],
+        );
+        page["slots"][0]["fragments"][0]["content"]["paragraphs"][0]["runs"][0]["style"]
+            ["fontFamily"] = json!("Title, serif");
+        let measured = measurement(vec![page]);
+        let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+        for operation in plan.operations() {
+            if let CaptureOperation::Probe(probe) = operation {
+                if probe.id.css_family == "Inter, sans-serif"
+                    && probe.id.script == FontScript::Latin
+                {
+                    assert_eq!(probe.characters, "A");
+                    assert_eq!(probe.character_count, 0);
+                }
+            }
+        }
+        let mut results = capture_results(&plan);
+        for (id, report) in &mut results.fonts {
+            if id.css_family == "Inter, sans-serif" && id.script == FontScript::Latin {
+                let (_, _, family) = variants
+                    .iter()
+                    .find(|(bold, italic, _)| {
+                        *bold == id.variant.bold && *italic == id.variant.italic
+                    })
+                    .unwrap();
+                report.fonts[0].font.family =
+                    peitho_core::pptx::design::Typeface::new(*family).unwrap();
+            }
+        }
+        let completed = plan.complete(results).unwrap();
+        let peitho_core::pptx::measure::FontResolvedContent::Text(body) = completed
+            .measurement
+            .pages()
+            .next()
+            .unwrap()
+            .slots()
+            .nth(1)
+            .unwrap()
+            .fragments()
+            .next()
+            .unwrap()
+            .content()
+        else {
+            panic!("body text")
+        };
+        assert_eq!(
+            body.paragraphs()
+                .next()
+                .unwrap()
+                .runs()
+                .next()
+                .unwrap()
+                .font()
+                .latin
+                .family
+                .as_str(),
+            variants[first].2
+        );
+        assert!(!completed.diagnostics.iter().any(|d| matches!(
+            d.kind,
+            DiagnosticKind::FontVariant {
+                script: FontScript::Latin,
+                ..
+            } | DiagnosticKind::FontFallback {
+                script: FontScript::Latin,
+                ..
+            }
+        )));
+    }
+}
+
+#[test]
+fn pptx_capture_locates_extra_native_picture_and_probes_empty_family_for_line_sizing() {
+    let deck = render(RICH);
+    let measured = rich();
+    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let mut results = capture_results(&plan);
+    let mut id = results.rasters.first_key_value().unwrap().0.clone();
+    id.fragment = "image:0".into();
+    results
+        .rasters
+        .insert(id, results.rasters.first_key_value().unwrap().1.clone());
+    let error = plan.complete(results).unwrap_err();
+    assert_eq!(
+        error.location,
+        at_fragment("rich", 0, "image", "image:0", Some(22))
+    );
+
+    let deck = render("# Empty\n\n```\n\n```\n");
+    let mut empty = page("empty", 0, vec![], vec![fragment("code:0", text(""))]);
+    empty["slots"][2]["fragments"][0]["content"]["paragraphs"][0]["runs"][0]["style"]
+        ["fontFamily"] = json!("Empty only family");
+    let measured = measurement(vec![empty]);
+    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let probe = plan
+        .operations()
+        .find_map(|operation| match operation {
+            CaptureOperation::Probe(probe) if probe.id.css_family == "Empty only family" => {
+                Some(probe)
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        probe.id.location,
+        at_fragment("empty", 0, "code", "code:0", Some(3))
+    );
+    assert_eq!(probe.characters, "A");
+    assert_eq!(probe.character_count, 0);
+    let mut results = capture_results(&plan);
+    for background in results.backgrounds.values_mut() {
+        background.diagnostics.clear();
+    }
+    plan.complete(results).unwrap();
+}
+
+#[test]
+fn pptx_probe_character_sets_classify_halfwidth_punctuation_and_ignore_format_controls() {
+    let content = "A漢｡｢｣､\u{fe00}\u{fe0f}\u{e0100}\u{e01ef}\u{200c}\u{200d}😀";
+    let deck = render(&format!("# Probe\n\n{content}\n"));
+    let measured = measurement(vec![page(
+        "probe",
+        0,
+        vec![fragment("body:0", text(content))],
+        vec![],
+    )]);
+    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    for operation in plan.operations() {
+        if let CaptureOperation::Probe(probe) = operation {
+            let expected = match probe.id.script {
+                FontScript::Latin => "Aprobe😀",
+                FontScript::EastAsian => "漢｡｢｣､",
+            };
+            assert_eq!(
+                probe
+                    .characters
+                    .chars()
+                    .collect::<std::collections::BTreeSet<_>>(),
+                expected.chars().collect()
+            );
+        }
+    }
+}
+
+#[test]
+fn pptx_capture_probes_every_drawn_font_variant() {
+    let deck = render("# Variants\n\nplain漢 bold漢 italic漢 both漢\n");
+    let mut p = paragraph("plain漢 bold漢 italic漢 both漢");
+    p["runs"] = json!([
+        run("plain漢 "),
+        run("bold漢 "),
+        run("italic漢 "),
+        run("both漢")
+    ]);
+    p["runs"][1]["style"]["bold"] = json!(true);
+    p["runs"][2]["style"]["italic"] = json!(true);
+    p["runs"][3]["style"]["bold"] = json!(true);
+    p["runs"][3]["style"]["italic"] = json!(true);
+    let measured = measurement(vec![page(
+        "variants",
+        0,
+        vec![fragment("body:0", json!({"kind":"text", "paragraphs":[p]}))],
+        vec![],
+    )]);
+    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let variants = plan
+        .operations()
+        .filter_map(|operation| match operation {
+            CaptureOperation::Probe(probe) => Some((probe.id.script, probe.id.variant)),
+            _ => None,
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    for script in [FontScript::Latin, FontScript::EastAsian] {
+        for bold in [false, true] {
+            for italic in [false, true] {
+                assert!(variants.contains(&(script, FontVariant { bold, italic })));
+            }
+        }
+    }
+    assert_eq!(variants.len(), 8);
+}
+
+#[test]
+fn pptx_family_resolution_prefers_variant_covering_most_deck_characters_and_reports_differences() {
+    let deck = render("# Pick\n\nshort aaaaaaaaaaaaaaaaaaaa\n");
+    let mut p = paragraph("short aaaaaaaaaaaaaaaaaaaa");
+    p["runs"] = json!([run("short "), run("aaaaaaaaaaaaaaaaaaaa")]);
+    p["runs"][1]["style"]["bold"] = json!(true);
+    let measured = measurement(vec![page(
+        "pick",
+        0,
+        vec![fragment("body:0", json!({"kind":"text", "paragraphs":[p]}))],
+        vec![],
+    )]);
+    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let mut results = capture_results(&plan);
+    for (id, report) in &mut results.fonts {
+        report.fonts = vec![FontUsage {
+            font: peitho_core::pptx::measure::ResolvedFont {
+                family: peitho_core::pptx::design::Typeface::new(if id.variant.bold {
+                    "Majority"
+                } else {
+                    ".Private Variant"
+                })
+                .unwrap(),
+                custom: !id.variant.bold,
+            },
+            glyph_count: if id.variant.bold { 1 } else { 9 },
+        }];
+    }
+    let completed = plan.complete(results).unwrap();
+    let peitho_core::pptx::measure::FontResolvedContent::Text(title) = completed
+        .measurement
+        .pages()
+        .next()
+        .unwrap()
+        .slots()
+        .next()
+        .unwrap()
+        .fragments()
+        .next()
+        .unwrap()
+        .content()
+    else {
+        panic!("title")
+    };
+    let font = title
+        .paragraphs()
+        .next()
+        .unwrap()
+        .runs()
+        .next()
+        .unwrap()
+        .font();
+    assert_eq!(font.latin.family.as_str(), "Majority");
+    assert!(!completed.diagnostics.iter().any(|diagnostic| matches!(&diagnostic.kind, DiagnosticKind::CustomFont { family } if family == ".Private Variant")));
+    assert!(!completed.diagnostics.iter().any(|diagnostic| matches!(&diagnostic.kind, DiagnosticKind::PrivateSystemFont { family } if family == ".Private Variant")));
+    let notes = completed.diagnostics.iter().filter(|diagnostic| matches!(&diagnostic.kind, DiagnosticKind::FontVariant { css_family, script: FontScript::Latin, variant, actual, selected } if css_family == "Inter, sans-serif" && *variant == FontVariant::default() && actual.family.as_str() == ".Private Variant" && selected.family.as_str() == "Majority")).collect::<Vec<_>>();
+    assert_eq!(
+        notes.len(),
+        1,
+        "a differing variant is reported once at its first location"
+    );
+    assert_eq!(
+        notes[0].location,
+        at_fragment("pick", 0, "title", "title:0", Some(1))
+    );
+    assert!(notes
+        .iter()
+        .all(|diagnostic| diagnostic.severity() == DiagnosticSeverity::Note));
+}
+
+#[test]
+fn pptx_planning_diagnostics_keep_first_reveal_location() {
+    let deck = render("---\npublic_reveal: steps\npage_numbers: current\n---\n# Once\n\n[Before.](#local)\n\n```math\nx^2\n```\n\n::: {reveal}\n\nAfter.\n\n:::\n");
+    let mut before = paragraph("Before.");
+    before["runs"][0]["href"] = json!("#local");
+    before["runs"][0]["style"]["italic"] = json!(true);
+    let body = vec![
+        fragment("body:0", json!({"kind":"text", "paragraphs":[before]})),
+        fragment("body:1", json!({"kind":"raster"})),
+    ];
+    let mut revealed = body.clone();
+    revealed.push(fragment("body:2", text("After.")));
+    let measured = measurement(vec![
+        page("once", 0, body, vec![]),
+        page("once", 1, revealed, vec![]),
+    ]);
+    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let mut results = capture_results(&plan);
+    for (id, report) in &mut results.fonts {
+        if id.variant.italic {
+            report.fonts[0].font.family =
+                peitho_core::pptx::design::Typeface::new("Italic face").unwrap();
+        }
+    }
+    let completed = plan.complete(results).unwrap();
+    for predicate in [
+        (|kind: &DiagnosticKind| matches!(kind, DiagnosticKind::RasterizedFragment))
+            as fn(&DiagnosticKind) -> bool,
+        |kind| matches!(kind, DiagnosticKind::PlainTextLink { .. }),
+        |kind| matches!(kind, DiagnosticKind::Decoration { .. }),
+    ] {
+        let diagnostics = completed
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| predicate(&diagnostic.kind))
+            .collect::<Vec<_>>();
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert!(diagnostics[0].location.to_string().contains("step 0"));
+    }
+    let missing = completed
+        .diagnostics
+        .iter()
+        .filter(|d| matches!(d.kind, DiagnosticKind::MissingPageNumber { .. }))
+        .collect::<Vec<_>>();
+    assert_eq!(missing.len(), 1);
+    assert_eq!(missing[0].location, MeasurementLocation::Deck);
+    assert_eq!(
+        missing[0].kind,
+        DiagnosticKind::MissingPageNumber {
+            pages: 2,
+            first: MeasurementLocation::PageNumber {
+                key: "once".into(),
+                step: 0
+            },
+        }
+    );
+    let notes = completed
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| matches!(diagnostic.kind, DiagnosticKind::FontVariant { .. }))
+        .collect::<Vec<_>>();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(
+        notes[0].location,
+        at_fragment("once", 0, "body", "body:0", Some(7))
+    );
+}
+
+#[test]
+fn pptx_capture_warns_about_missing_page_numbers_once_per_deck() {
+    let deck = render(&format!("---\npage_numbers: current\n---\n{BASELINE}"));
+    let measured = baseline();
+    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let results = capture_results(&plan);
+    let completed = plan.complete(results).unwrap();
+    let warnings = completed
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| matches!(diagnostic.kind, DiagnosticKind::MissingPageNumber { .. }))
+        .collect::<Vec<_>>();
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0].location, MeasurementLocation::Deck);
+    assert_eq!(warnings[0].severity(), DiagnosticSeverity::Warning);
+    assert_eq!(
+        warnings[0].kind,
+        DiagnosticKind::MissingPageNumber {
+            pages: 2,
+            first: MeasurementLocation::PageNumber {
+                key: "intro".into(),
+                step: 0
+            },
+        }
+    );
+}
+
+#[test]
+fn pptx_capture_counts_only_enabled_pages_without_measured_numbers() {
+    use peitho_core::pptx::measure::MeasuredPageNumber;
+
+    for (disable_first, measured_pages, missing) in [
+        (false, &[0][..], Some("closing")),
+        (true, &[][..], Some("closing")),
+        (false, &[0, 1][..], None),
+    ] {
+        let override_first = if disable_first {
+            "<!-- {\"page_number\":false} -->\n"
+        } else {
+            ""
+        };
+        let deck = render(&format!(
+            "---\npage_numbers: current\n---\n{override_first}{BASELINE}"
+        ));
+        let mut measured = baseline();
+        let number: MeasuredPageNumber =
+            serde_json::from_value(json!({"rect":rect(), "text":"1", "style":style()})).unwrap();
+        for &index in measured_pages {
+            measured.pages[index].page_number = Some(number.clone());
+        }
+        let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+        let results = capture_results(&plan);
+        let completed = plan.complete(results).unwrap();
+        let warnings = completed
+            .diagnostics
+            .iter()
+            .filter(|d| matches!(d.kind, DiagnosticKind::MissingPageNumber { .. }))
+            .collect::<Vec<_>>();
+        if let Some(key) = missing {
+            assert_eq!(warnings.len(), 1);
+            assert_eq!(warnings[0].location, MeasurementLocation::Deck);
+            assert_eq!(
+                warnings[0].kind,
+                DiagnosticKind::MissingPageNumber {
+                    pages: 1,
+                    first: MeasurementLocation::PageNumber {
+                        key: key.into(),
+                        step: 0
+                    }
+                }
+            );
+        } else {
+            assert!(warnings.is_empty());
+        }
+    }
+}
+
+#[test]
+fn pptx_background_png_must_match_the_requested_scale_on_every_page() {
+    let deck = render(BASELINE);
+    let measured = baseline();
+    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let mut results = capture_results(&plan);
+    results
+        .backgrounds
+        .iter_mut()
+        .find(|(id, _)| id.key == "closing")
+        .unwrap()
+        .1
+        .png = capture_png(2560, 1440, false);
+    let error = plan
+        .complete(results)
+        .expect_err("wrong background scale must be rejected");
+    assert_eq!(error.location, at_page("closing", 0));
+    assert!(error.message.contains("scale"), "{error}");
+}
+
+#[test]
+fn pptx_capture_uses_one_validated_device_scale_for_the_export() {
+    let deck = render(BASELINE);
+    let measured = baseline();
+    for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        let error =
+            CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), invalid).unwrap_err();
+        assert_eq!(error.location, MeasurementLocation::Deck);
+        assert!(error.message.contains("scale"));
+    }
+    for fractional in [0.5, 1.5, 2.5] {
+        let error = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), fractional)
+            .expect_err("whole CSS-pixel clips require an integer capture scale");
+        assert_eq!(error.location, MeasurementLocation::Deck);
+        assert!(error.message.contains("positive integer"), "{error}");
+    }
+    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 2.0).unwrap();
+    assert_eq!(plan.device_scale(), 2.0);
+    let mut results = capture_results(&plan);
+    for background in results.backgrounds.values_mut() {
+        background.png = capture_png(2560, 1440, false);
+    }
+    plan.complete(results).unwrap();
+}
+
+#[test]
+fn pptx_measurement_document_sets_the_deck_language_on_html() {
+    let deck = render("---\nlang: zh-CN\n---\n# Probe\n");
+    let html = peitho_core::render_pptx_measure_document(&deck).unwrap();
+    assert!(html.contains("<html lang=\"zh-CN\">"));
+}
+
+#[test]
+fn pptx_capture_font_probes_include_table_and_page_number_characters_per_family() {
+    let deck = render(RICH);
+    let mut value = serde_json::to_value(rich()).unwrap();
+    value["pages"][0]["slots"][0]["fragments"][0]["content"]["paragraphs"][0]["runs"][0]["style"]
+        ["fontFamily"] = json!("Title, serif");
+    value["pages"][0]["slots"][1]["fragments"][2]["content"]["rows"][0]["cells"][0]["paragraphs"]
+        [0]["runs"][0]["style"]["fontFamily"] = json!("Table, sans-serif");
+    value["pages"][0]["pageNumber"]["style"]["fontFamily"] = json!("Number, monospace");
+    value["pages"][0]["pageNumber"]["style"]["italic"] = json!(true);
+    value["pages"][0]["slots"][1]["fragments"][2]["content"]["rows"][0]["cells"][0]["paragraphs"]
+        [0]["runs"][0]["style"]["bold"] = json!(true);
+    let measured = serde_json::from_value(value).unwrap();
+    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let probes = plan
+        .operations()
+        .filter_map(|op| {
+            if let CaptureOperation::Probe(probe) = op {
+                Some(probe)
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(probes.len(), 4);
+    assert!(probes[2].id.variant.bold);
+    assert!(probes[3].id.variant.italic);
+    assert_eq!(
+        probes
+            .iter()
+            .map(|probe| probe.id.css_family.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "Title, serif",
+            "Inter, sans-serif",
+            "Table, sans-serif",
+            "Number, monospace"
+        ]
+    );
+    for (index, text) in [(0, "rich"), (2, "Head"), (3, "1 / 1")] {
+        assert_eq!(
+            probes[index]
+                .characters
+                .chars()
+                .collect::<std::collections::BTreeSet<_>>(),
+            text.chars().collect()
+        );
+        assert_eq!(probes[index].id.script, FontScript::Latin);
+    }
+    assert_eq!(
+        probes[2].id.location,
+        at_fragment("rich", 0, "body", "body:2", Some(10))
+    );
+    assert_eq!(
+        probes[3].id.location,
+        MeasurementLocation::PageNumber {
+            key: "rich".into(),
+            step: 0
+        }
+    );
+    let results = capture_results(&plan);
+    let captured = plan.complete(results).unwrap();
+    let peitho_core::pptx::measure::FontResolvedContent::Text(title) = captured
+        .measurement
+        .pages()
+        .next()
+        .unwrap()
+        .slots()
+        .next()
+        .unwrap()
+        .fragments()
+        .next()
+        .unwrap()
+        .content()
+    else {
+        panic!("title")
+    };
+    assert!(title
+        .paragraphs()
+        .next()
+        .unwrap()
+        .runs()
+        .next()
+        .unwrap()
+        .font()
+        .east_asian
+        .is_none());
+    assert_eq!(
+        captured
+            .diagnostics
+            .iter()
+            .filter(|d| matches!(d.kind, DiagnosticKind::CustomFont { .. }))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn pptx_capture_never_guesses_a_font_for_empty_or_zero_glyph_reports() {
+    let deck = render(BASELINE);
+    let measured = baseline();
+    for zero_count in [false, true] {
+        let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+        let mut results = capture_results(&plan);
+        for report in results.fonts.values_mut() {
+            if zero_count {
+                for usage in &mut report.fonts {
+                    usage.glyph_count = 0;
+                }
+            } else {
+                report.fonts.clear();
+            }
+        }
+        let error = plan.complete(results).unwrap_err();
+        assert!(error.message.contains("no drawn glyphs"), "{error}");
+        assert_eq!(
+            error.location,
+            at_fragment("intro", 0, "title", "title:0", Some(1))
+        );
+    }
+}
+
+#[test]
+fn pptx_font_resolution_uses_the_largest_reported_platform_font() {
+    let deck = render(BASELINE);
+    let measured = baseline();
+    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let mut results = capture_results(&plan);
+    let report = results.fonts.values_mut().next().unwrap();
+    let reported_font = |family, custom, glyph_count| FontUsage {
+        font: peitho_core::pptx::measure::ResolvedFont {
+            family: peitho_core::pptx::design::Typeface::new(family).unwrap(),
+            custom,
+        },
+        glyph_count,
+    };
+    report.fonts = vec![
+        reported_font("Repeated family", true, 3),
+        reported_font("Repeated family", false, 3),
+        reported_font("Majority font", false, 5),
+    ];
+    let completed = plan.complete(results).unwrap();
+    let primary = completed
+        .diagnostics
+        .iter()
+        .find_map(|d| {
+            if let DiagnosticKind::FontFallback {
+                selected, others, ..
+            } = &d.kind
+            {
+                Some((selected, others))
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    assert_eq!(primary.0.family.as_str(), "Majority font");
+    assert!(!primary.0.custom);
+    assert_eq!(primary.1.len(), 2);
+    assert!(!completed.diagnostics.iter().any(
+        |d| matches!(&d.kind,DiagnosticKind::CustomFont{family} if family == "Repeated family")
+    ));
+}
+
+#[test]
+fn pptx_family_resolution_sums_deck_occurrences_across_variants_per_script() {
+    let deck = render(
+        "# Coverage\n\naaaaaa漢漢漢漢漢漢 bbbbbb字字字字字字 cccccccccc語語語語語語語語語語\n",
+    );
+    let mut p = paragraph("");
+    p["runs"] = json!([
+        run("aaaaaa漢漢漢漢漢漢 "),
+        run("bbbbbb字字字字字字 "),
+        run("cccccccccc語語語語語語語語語語")
+    ]);
+    p["runs"][1]["style"]["italic"] = json!(true);
+    p["runs"][2]["style"]["bold"] = json!(true);
+    let mut page = page(
+        "coverage",
+        0,
+        vec![fragment("body:0", json!({"kind":"text", "paragraphs":[p]}))],
+        vec![],
+    );
+    page["slots"][0]["fragments"][0]["content"]["paragraphs"][0]["runs"][0]["style"]
+        ["fontFamily"] = json!("Title, serif");
+    let measured = measurement(vec![page]);
+    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let mut results = capture_results(&plan);
+    for (id, report) in &mut results.fonts {
+        if id.css_family == "Title, serif" {
+            continue;
+        }
+        let family = match id.script {
+            FontScript::Latin if id.variant.bold => "Largest variant",
+            FontScript::Latin => "Combined family",
+            FontScript::EastAsian if id.variant.italic => "CJK minority",
+            FontScript::EastAsian => "CJK majority",
+        };
+        report.fonts = vec![FontUsage {
+            font: peitho_core::pptx::measure::ResolvedFont {
+                family: peitho_core::pptx::design::Typeface::new(family).unwrap(),
+                custom: id.variant.italic,
+            },
+            glyph_count: if id.variant.bold { 100 } else { 1 },
+        }];
+    }
+    let completed = plan.complete(results).unwrap();
+    let peitho_core::pptx::measure::FontResolvedContent::Text(body) = completed
+        .measurement
+        .pages()
+        .next()
+        .unwrap()
+        .slots()
+        .nth(1)
+        .unwrap()
+        .fragments()
+        .next()
+        .unwrap()
+        .content()
+    else {
+        panic!("body")
+    };
+    let font = body
+        .paragraphs()
+        .next()
+        .unwrap()
+        .runs()
+        .next()
+        .unwrap()
+        .font();
+    assert_eq!(font.latin.family.as_str(), "Combined family");
+    assert!(
+        font.latin.custom,
+        "custom provenance survives family aggregation"
+    );
+    assert_eq!(
+        font.east_asian.as_ref().unwrap().family.as_str(),
+        "CJK majority"
+    );
+    let differences = completed
+        .diagnostics
+        .iter()
+        .filter(|d| matches!(d.kind, DiagnosticKind::FontVariant { .. }))
+        .collect::<Vec<_>>();
+    assert_eq!(differences.len(), 2, "{differences:?}");
+}
+
+#[test]
+fn pptx_family_resolution_breaks_equal_deck_coverage_by_actual_family_name() {
+    let deck = render("# Tie\n\naaaa漢漢漢漢bbbb字字字字\n");
+    let mut p = paragraph("");
+    p["runs"] = json!([run("aaaa漢漢漢漢"), run("bbbb字字字字")]);
+    p["runs"][1]["style"]["bold"] = json!(true);
+    let mut page = page(
+        "tie",
+        0,
+        vec![fragment("body:0", json!({"kind":"text", "paragraphs":[p]}))],
+        vec![],
+    );
+    page["slots"][0]["fragments"][0]["content"]["paragraphs"][0]["runs"][0]["style"]
+        ["fontFamily"] = json!("Title, serif");
+    let measured = measurement(vec![page]);
+    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let mut results = capture_results(&plan);
+    for (id, report) in &mut results.fonts {
+        report.fonts[0].font.family =
+            peitho_core::pptx::design::Typeface::new(if id.variant.bold {
+                "A family"
+            } else {
+                "Z family"
+            })
+            .unwrap();
+    }
+    let completed = plan.complete(results).unwrap();
+    let peitho_core::pptx::measure::FontResolvedContent::Text(body) = completed
+        .measurement
+        .pages()
+        .next()
+        .unwrap()
+        .slots()
+        .nth(1)
+        .unwrap()
+        .fragments()
+        .next()
+        .unwrap()
+        .content()
+    else {
+        panic!("body")
+    };
+    let font = body
+        .paragraphs()
+        .next()
+        .unwrap()
+        .runs()
+        .next()
+        .unwrap()
+        .font();
+    assert_eq!(font.latin.family.as_str(), "A family");
+    assert_eq!(
+        font.east_asian.as_ref().unwrap().family.as_str(),
+        "A family"
+    );
+}
+
+#[test]
+fn pptx_font_notes_report_each_variant_once_at_its_first_location() {
+    let deck = render("# Notes\n\nplain bold\n\nplain bold\n\n---\n\n# Again\n\nplain bold\n");
+    let mut p = paragraph("");
+    p["runs"] = json!([run("plain "), run("bold")]);
+    p["runs"][1]["style"]["bold"] = json!(true);
+    let content = json!({"kind":"text", "paragraphs":[p]});
+    let measured = measurement(vec![
+        page(
+            "notes",
+            0,
+            vec![
+                fragment("body:0", content.clone()),
+                fragment("body:1", content.clone()),
+            ],
+            vec![],
+        ),
+        page("again", 0, vec![fragment("body:0", content)], vec![]),
+    ]);
+    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let mut results = capture_results(&plan);
+    for (id, report) in &mut results.fonts {
+        report.fonts = [
+            (
+                if id.variant.bold {
+                    "Bold actual"
+                } else {
+                    "Regular actual"
+                },
+                5,
+            ),
+            ("Fallback", 1),
+        ]
+        .into_iter()
+        .map(|(family, glyph_count)| FontUsage {
+            font: peitho_core::pptx::measure::ResolvedFont {
+                family: peitho_core::pptx::design::Typeface::new(family).unwrap(),
+                custom: false,
+            },
+            glyph_count,
+        })
+        .collect();
+    }
+    let completed = plan.complete(results).unwrap();
+    let fallbacks = completed
+        .diagnostics
+        .iter()
+        .filter(|d| matches!(d.kind, DiagnosticKind::FontFallback { .. }))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        fallbacks.len(),
+        2,
+        "one fallback note per variant: {fallbacks:?}"
+    );
+    let fallback_variants = fallbacks
+        .iter()
+        .map(|diagnostic| {
+            let DiagnosticKind::FontFallback { variant, .. } = diagnostic.kind else {
+                unreachable!()
+            };
+            variant
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        fallback_variants,
+        [
+            FontVariant::default(),
+            FontVariant {
+                bold: true,
+                italic: false
+            }
+        ]
+    );
+    assert_eq!(
+        fallbacks[0].location,
+        at_fragment("notes", 0, "title", "title:0", Some(1))
+    );
+    assert_eq!(
+        fallbacks[1].location,
+        at_fragment("notes", 0, "body", "body:0", Some(3))
+    );
+    let variants = completed
+        .diagnostics
+        .iter()
+        .filter(|d| matches!(d.kind, DiagnosticKind::FontVariant { .. }))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        variants.len(),
+        1,
+        "one note for the differing bold variant: {variants:?}"
+    );
+    assert_eq!(
+        variants[0].location,
+        at_fragment("notes", 0, "body", "body:0", Some(3))
     );
 }

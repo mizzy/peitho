@@ -1,7 +1,9 @@
 //! Editable PowerPoint package construction.
 
+pub mod capture;
 pub mod design;
 mod layout;
+pub mod links;
 mod master;
 pub mod measure;
 pub mod package;

@@ -1,31 +1,20 @@
 /** Capture consumes decisions recorded by Measurement; it never classifies CSS. */
 import type { MeasuredFragment } from "../../../bindings/MeasuredFragment";
-import type { MeasuredPage } from "../../../bindings/MeasuredPage";
 import type { ListMarkerKind } from "../../../bindings/ListMarkerKind";
+import type { PptxPageIdentity } from "../../../bindings/PptxPageIdentity";
+import type { PptxRasterIdentity } from "../../../bindings/PptxRasterIdentity";
+import type { PptxCaptureClip } from "../../../bindings/PptxCaptureClip";
+import type { PptxDecorationDiagnostic } from "../../../bindings/PptxDecorationDiagnostic";
+import type { PptxBackgroundPreparation } from "../../../bindings/PptxBackgroundPreparation";
+import type { PptxRasterPreparation } from "../../../bindings/PptxRasterPreparation";
+
+export type { PptxPageIdentity, PptxRasterIdentity, PptxCaptureClip,
+  PptxDecorationDiagnostic, PptxBackgroundPreparation, PptxRasterPreparation };
 
 export const ERROR = "data-peitho-pptx-measure-error";
 // Owned by stepState.ts, never inferred from step numbers.
 export const REVEAL_HIDDEN = "[data-reveal-hidden]";
 export const CAPTURE_KEEP = "data-peitho-pptx-keep";
-
-export type PptxPageIdentity = Pick<MeasuredPage, "key" | "step">;
-export type PptxRasterIdentity = PptxPageIdentity & { fragment: string };
-export type PptxCaptureClip = { x: number; y: number; width: number; height: number };
-export type PptxDecorationDiagnostic = PptxPageIdentity & {
-  slot: string | null; fragment: string | null;
-  kind: "gradient" | "shadow" | "image" | "border" | "radius" | "fill" | "generated" | "outline"
-    | "filter" | "backdrop-filter" | "mix-blend-mode" | "list-image" | "page-number-decoration"
-    | "clip-text" | "generated-decoration" | "joining-decoration" | "border-image";
-  detail?: string;
-};
-export type PptxBackgroundPreparation = PptxPageIdentity & {
-  clip: PptxCaptureClip; diagnostics: PptxDecorationDiagnostic[];
-};
-export type PptxRasterPreparation = PptxRasterIdentity & {
-  clip: PptxCaptureClip; rect: PptxCaptureClip;
-  overflow: Array<{ rect: PptxCaptureClip; scrollWidth: number; scrollHeight: number;
-    clientWidth: number; clientHeight: number; descendantsRect: PptxCaptureClip | null }>;
-};
 
 export type PaintProperty = "background-color" | "background-image" | "box-shadow"
   | "border-left-color" | "border-top-color" | "border-right-color" | "border-bottom-color" | "outline-color"

@@ -561,3 +561,181 @@ fn assert_region(
 struct GeometryClip {
     clip: PptxTestClip,
 }
+
+pub(super) fn run_capture_plan() {
+    use peitho_core::pptx::{
+        capture::{CapturePlan, DiagnosticKind},
+        measure::{validate_measurement, FontResolvedContent, PptxMeasurement},
+    };
+    let Some(chrome) = chrome_test_util::test_chrome_path() else {
+        eprintln!("Skipping pptx_capture_plan_executor: Chrome is unavailable");
+        return;
+    };
+    let artifacts = build_cli_artifacts(&pptx_capture_fixture_path(), BuildTarget::Public).unwrap();
+    let html = peitho_core::render_pptx_measure_document(&artifacts.rendered).unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    write_export_workspace(
+        &test_output_root(workspace.path(), &artifacts),
+        &artifacts,
+        "index.html",
+        &html,
+    )
+    .unwrap();
+    let font = base64::engine::general_purpose::STANDARD.encode(include_bytes!(
+        "../../../../examples/custom-fonts/fonts/playfair-display-latin.woff2"
+    ));
+    let url = file_url(&workspace.path().join("index.html")).unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    run_chrome_cdp_with_timeout(&chrome, profile.path(), CHROME_ONE_SHOT_TIMEOUT, CdpExportKind::Pptx, |client, deadline| {
+        let ratio = artifacts.rendered.settings().aspect_ratio();
+        let device_scale = 2.0;
+        client.set_device_metrics(cdp::DeviceMetrics::new(ratio.width(), ratio.height(), device_scale)?, deadline)?;
+        client.page_enable(deadline)?;
+        client.page_navigate(&url, deadline)?;
+        client.wait_for_attribute_ready("data-peitho-pptx-ready", "PPTX executor fixture", deadline)?;
+        // The pixel fixture remains independent of font downloads. This test
+        // adds the same local web font as Task 9, before measuring the deck.
+        let css = serde_json::to_string(&format!("@font-face {{ font-family: 'Playfair Display'; src: url(data:font/woff2;base64,{font}) format('woff2'); }} .capture-pixels {{ font-family: 'Missing Capture Family', 'Playfair Display', sans-serif !important; }}")).unwrap();
+        client.evaluate_json::<bool>(&format!(r#"(async () => {{ const style = document.createElement('style'); style.textContent = {css}; document.head.append(style); await document.fonts.load('24px "Playfair Display"'); await document.fonts.ready; return true; }})()"#), deadline)?;
+        let json: String = client.evaluate_json("document[Symbol.for('peitho.pptx.measure')]({timeoutMs:30000})", deadline)?;
+        let measured: PptxMeasurement = serde_json::from_str(&json).into_diagnostic()?;
+        let plan = CapturePlan::new(validate_measurement(&artifacts.rendered, &measured).map_err(cdp::measurement_error)?, device_scale).map_err(cdp::measurement_error)?;
+        let captured = cdp::execute_pptx_capture(client, plan, deadline)?;
+        assert_eq!(captured.images.backgrounds().len(), measured.pages.len());
+        assert_eq!(captured.images.rasters().len(), 1);
+        for raster in captured.images.rasters().values() {
+            assert_eq!(f64::from(raster.png().width()), raster.clip().width * 2.0);
+            assert_eq!(f64::from(raster.png().height()), raster.clip().height * 2.0);
+            let pixels = PptxTestPixels::decode(raster.png().bytes())?;
+            assert_eq!(pixels.pixel(0, 0)[3], 0, "raster corner is transparent");
+        }
+        let title = captured.measurement.pages().next().unwrap().slots().next().unwrap().fragments().next().unwrap();
+        let FontResolvedContent::Text(text) = title.content() else { panic!("title is text") };
+        let font = text.paragraphs().next().unwrap().runs().next().unwrap().font();
+        assert_eq!(font.latin.family.as_str(), "Playfair Display");
+        assert!(font.latin.custom, "font used through fallback preserves custom");
+        let japanese = font.east_asian.as_ref().expect("Japanese uses a separate probe");
+        assert_ne!(japanese.family, font.latin.family);
+        assert!(!japanese.custom);
+        assert!(captured.diagnostics.iter().any(|d| matches!(d.kind, DiagnosticKind::RasterizedFragment)));
+        assert!(captured.diagnostics.iter().any(|d| matches!(d.kind, DiagnosticKind::Decoration {..})));
+        assert!(captured.diagnostics.iter().any(|d| matches!(&d.kind, DiagnosticKind::CustomFont {family} if family == "Playfair Display")));
+        let discarded: String = client.evaluate_json("location.href", deadline)?;
+        assert_eq!(discarded, "about:blank");
+        Ok(())
+    }).unwrap();
+}
+
+// Uses the real bootstrap, including its terminal window-error listener. A
+// missing file is intentional and needs neither a server nor network access.
+pub(super) fn run_unloadable_font_probe() {
+    use peitho_core::pptx::{
+        capture::{CaptureOperation, CapturePlan, FontScript},
+        measure::{validate_measurement, FontResolvedContent, PptxMeasurement},
+    };
+    let Some(chrome) = chrome_test_util::test_chrome_path() else {
+        eprintln!("Skipping pptx_font_probe_unloadable_face_falls_back: Chrome is unavailable");
+        return;
+    };
+    let artifacts = build_cli_artifacts(&pptx_capture_fixture_path(), BuildTarget::Public).unwrap();
+    let html = peitho_core::render_pptx_measure_document(&artifacts.rendered)
+        .unwrap()
+        .replacen("<html lang=\"en\">", "<html lang=\"zh-CN\">", 1);
+    assert!(html.contains("<html lang=\"zh-CN\">"));
+    let workspace = tempfile::tempdir().unwrap();
+    write_export_workspace(
+        &test_output_root(workspace.path(), &artifacts),
+        &artifacts,
+        "index.html",
+        &html,
+    )
+    .unwrap();
+    let url = file_url(&workspace.path().join("index.html")).unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    run_chrome_cdp_with_timeout(&chrome, profile.path(), CHROME_ONE_SHOT_TIMEOUT, CdpExportKind::Pptx, |client, deadline| {
+        let ratio = artifacts.rendered.settings().aspect_ratio();
+        let device_scale = 2.0;
+        client.set_device_metrics(cdp::DeviceMetrics::new(ratio.width(), ratio.height(), device_scale)?, deadline)?;
+        for slide_language in [None, Some("ja")] {
+            client.page_enable(deadline)?;
+            client.page_navigate(&url, deadline)?;
+            client.wait_for_attribute_ready("data-peitho-pptx-ready", "PPTX unloadable font fixture", deadline)?;
+            let language = serde_json::to_string(&slide_language).unwrap();
+            let setup: serde_json::Value = client.evaluate_json(&format!(r#"(async () => {{
+                const slide = document.querySelector('section.peitho-slide');
+                if ({language} !== null) slide.setAttribute('lang', {language});
+                const style = document.createElement('style');
+                style.textContent = `@font-face {{ font-family: 'Unloadable Probe'; src: url('./intentionally-absent.woff2') format('woff2'); }}
+                    .capture-pixels, .capture-pixels * {{ font-family: 'Unloadable Probe', sans-serif !important; }}
+                    body > span {{ display: none !important; visibility: hidden !important; content-visibility: hidden !important; opacity: 0 !important; }}`;
+                document.head.append(style);
+                let loadError = null;
+                try {{ await document.fonts.load('32px "Unloadable Probe", sans-serif', '漢'); }}
+                catch (error) {{ loadError = error.name; }}
+                await document.fonts.ready;
+                await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+                window.pptxProbeStyles = [];
+                new MutationObserver(records => {{
+                    for (const record of records) for (const node of record.addedNodes) {{
+                        if (node.id !== 'peitho-pptx-font-probe') continue;
+                        const computed = getComputedStyle(node);
+                        window.pptxProbeStyles.push({{
+                            locale: computed.getPropertyValue('-webkit-locale'),
+                            weight: computed.fontWeight, italic: computed.fontStyle,
+                            family: computed.fontFamily, text: node.textContent,
+                            display: computed.display, visibility: computed.visibility,
+                            contentVisibility: computed.contentVisibility, opacity: computed.opacity
+                        }});
+                    }}
+                }}).observe(document.body, {{childList:true}});
+                return {{loadError, locale: getComputedStyle(slide).getPropertyValue('-webkit-locale'),
+                    terminalError: document.documentElement.getAttribute('data-peitho-pptx-error')}};
+            }})()"#), deadline)?;
+            assert_eq!(setup["loadError"], "NetworkError", "{setup}");
+            assert_eq!(setup["terminalError"], serde_json::Value::Null, "the unloadable font tripped the terminal window-error listener: {setup}");
+            assert_ne!(setup["locale"], "auto", "{setup}");
+            let json: String = client.evaluate_json("document[Symbol.for('peitho.pptx.measure')]({timeoutMs:30000})", deadline)?;
+            let measured: PptxMeasurement = serde_json::from_str(&json).into_diagnostic()?;
+            let plan = CapturePlan::new(validate_measurement(&artifacts.rendered, &measured).map_err(cdp::measurement_error)?, device_scale).map_err(cdp::measurement_error)?;
+            client.dom_enable(deadline)?;
+            client.css_enable(deadline)?;
+            let root = client.dom_document(deadline)?;
+            let japanese = client.dom_query_selector(root, r#"[data-peitho-frag="body:6"]"#, deadline)?;
+            let deck_fonts = client.platform_fonts_for_node(japanese, deadline)?;
+            let mut variants = Vec::new();
+            for operation in plan.operations() {
+                if let CaptureOperation::Probe(probe) = operation {
+                    let report = cdp::probe_pptx_font(client, root, probe, deadline)?;
+                    assert!(!report.fonts.is_empty());
+                    assert!(report.fonts.iter().all(|usage| !usage.font.custom && usage.font.family.as_str() != "Unloadable Probe"));
+                    if probe.id.script == FontScript::EastAsian {
+                        assert!(report.fonts.iter().all(|usage| deck_fonts.fonts().iter().any(|font| font.family_name == usage.font.family.as_str())), "the probe must draw the same Han fallback as the original paragraph");
+                    }
+                    variants.push(probe.id.variant);
+                }
+            }
+            let snapshots: Vec<serde_json::Value> = client.evaluate_json("window.pptxProbeStyles", deadline)?;
+            assert_eq!(snapshots.len(), variants.len());
+            for (snapshot, variant) in snapshots.iter().zip(variants) {
+                assert_eq!(snapshot["locale"], setup["locale"], "probe and slide must have the same locale: {snapshot}");
+                assert_eq!(snapshot["weight"], if variant.bold { "700" } else { "400" });
+                assert_eq!(snapshot["italic"], if variant.italic { "italic" } else { "normal" });
+                assert!(snapshot["family"].as_str().unwrap().contains("Unloadable Probe"));
+                assert_eq!(snapshot["display"], "block");
+                assert_eq!(snapshot["visibility"], "visible");
+                assert_eq!(snapshot["contentVisibility"], "visible");
+                assert_eq!(snapshot["opacity"], "1");
+            }
+            client.ensure_status_succeeded("document.documentElement.getAttribute('data-peitho-pptx-error')", "PPTX unloadable font probe", deadline)?;
+            let captured = cdp::execute_pptx_capture(client, plan, deadline)?;
+            let title = captured.measurement.pages().next().unwrap().slots().next().unwrap().fragments().next().unwrap();
+            let FontResolvedContent::Text(text) = title.content() else { panic!("title is text") };
+            let resolution = text.paragraphs().next().unwrap().runs().next().unwrap().font();
+            for actual in std::iter::once(&resolution.latin).chain(resolution.east_asian.iter()) {
+                assert!(!actual.custom, "the failed face must resolve to a system fallback");
+                assert_ne!(actual.family.as_str(), "Unloadable Probe");
+            }
+        }
+        Ok(())
+    }).unwrap();
+}
