@@ -179,6 +179,8 @@ Measure table columns/rows, cell fills/solid borders and four-sided padding. Mea
 
 ### 8. Reject measurement annotation contamination at publish
 
+**Status (2026-12-03):** landed in #797 with Task 7. `find_private_annotation` and the closed `PrivateAnnotationHit` enum replace `find_edit_annotation`/`EditAnnotationHit`; the slot, accepts, and raster attributes are rejected as well as the fragment attribute and marker comment. The edit-annotation diagnostic keeps its "preview-only" wording and measurement hits have their own message, rather than one generalized wording. The text below is the original task.
+
 **Dependencies:** 7.
 
 **Goal:** Prevent measurement-only fragment identity from reaching published HTML.
