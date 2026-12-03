@@ -79,6 +79,7 @@ pub fn render_pptx_diagnostic(
     style: LabelStyle,
 ) -> String {
     use peitho_core::pptx::capture::{DiagnosticKind, DiagnosticSeverity, FontScript};
+    use peitho_core::pptx::links::PlainTextReason;
     let label = match diagnostic.severity() {
         DiagnosticSeverity::Note => style.note(),
         DiagnosticSeverity::Warning => style.warning(),
@@ -104,7 +105,13 @@ pub fn render_pptx_diagnostic(
             }
             message
         }
-        DiagnosticKind::PlainTextLink { href } => format!("link {href:?} is kept as plain text"),
+        DiagnosticKind::PlainTextLink { href, reason } => {
+            let detail = match reason {
+                PlainTextReason::Relative => "is kept as plain text",
+                PlainTextReason::UnsupportedScheme => "uses a scheme a pptx hyperlink does not support and is kept as plain text",
+            };
+            format!("link {href:?} {detail}")
+        }
         DiagnosticKind::FontFallback { css_family, script, variant, selected, others } => {
             let script = match script { FontScript::Latin => "Latin", FontScript::EastAsian => "East Asian" };
             let others = others.iter().map(|font| format!("{:?}", font.family.as_str())).collect::<Vec<_>>().join(", ");
@@ -176,6 +183,7 @@ mod tests {
                 CaptureDiagnostic, DiagnosticKind, FontScript, FontVariant, PptxDecorationKind,
             },
             design::Typeface,
+            links::PlainTextReason,
             measure::{MeasurementLocation, ResolvedFont},
         };
         let actual = ResolvedFont {
@@ -190,7 +198,8 @@ mod tests {
             (DiagnosticKind::RasterizedFragment, false, "rasterized"),
             (DiagnosticKind::Decoration { kind: PptxDecorationKind::Shadow, detail: Some("paint detail".into()) }, false, "shadow remains in the background: paint detail"),
             (DiagnosticKind::Decoration { kind: PptxDecorationKind::ClipText, detail: None }, false, "editing the text in PowerPoint"),
-            (DiagnosticKind::PlainTextLink { href: "#local".into() }, false, "link \"#local\" is kept as plain text"),
+            (DiagnosticKind::PlainTextLink { href: "#local".into(), reason: PlainTextReason::Relative }, false, "link \"#local\" is kept as plain text"),
+            (DiagnosticKind::PlainTextLink { href: "javascript:alert(1)".into(), reason: PlainTextReason::UnsupportedScheme }, false, "link \"javascript:alert(1)\" uses a scheme a pptx hyperlink does not support and is kept as plain text"),
             (DiagnosticKind::FontFallback { css_family: "Brand, serif".into(), script: FontScript::EastAsian, variant: FontVariant::default(), selected: actual.clone(), others: vec![fallback.clone()] }, false, "East Asian font probe normal 400 for \"Brand, serif\" resolves to \"Actual\"; other glyphs use \"Fallback\"; per-glyph fallback fonts are not written to the pptx; PowerPoint will use the written family there"),
             (DiagnosticKind::FontVariant { css_family: "Brand, serif".into(), script: FontScript::Latin, variant: FontVariant { bold: true, italic: true }, actual, selected: fallback }, false, "Latin font variant italic 700 for \"Brand, serif\" draws \"Actual\"; this drawn font is not written to the pptx for this variant; PowerPoint will use the written family \"Fallback\" there"),
             (DiagnosticKind::CustomFont { family: "Custom".into() }, true, "font \"Custom\" is not embedded"),

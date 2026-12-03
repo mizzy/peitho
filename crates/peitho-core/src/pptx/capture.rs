@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    links::{classify_link, LinkTarget},
+    links::{classify_link, LinkTarget, PlainTextReason},
     measure::{
         fragment_location, FontResolution, FontResolvedMeasurement, InvalidMeasurement,
         MeasuredRunStyle, MeasurementLocation, Rect, ResolvedFont, ValidatedContent,
@@ -235,7 +235,7 @@ impl std::fmt::Display for FontVariant {
 }
 
 /// The first use supplies slide language and error context, including for unexpected result keys.
-/// There is one planned key per computed family, present script and used variant.
+/// There is one planned key per computed family, probed script and used variant.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct FontProbeId {
     pub css_family: String,
@@ -250,6 +250,7 @@ pub struct FontProbe {
     pub characters: String,
     /// Deck occurrences, including repeated characters, rather than unique glyphs.
     pub character_count: usize,
+    /// Only the first use is retained for language and diagnostic context.
     pub locations: Vec<MeasurementLocation>,
 }
 
@@ -297,6 +298,7 @@ pub enum DiagnosticKind {
     },
     PlainTextLink {
         href: String,
+        reason: PlainTextReason,
     },
     FontFallback {
         css_family: String,
@@ -427,15 +429,15 @@ impl<'a> CapturePlan<'a> {
         measurement: ValidatedMeasurement<'a>,
         device_scale: f64,
     ) -> Result<Self, InvalidMeasurement> {
-        if !device_scale.is_finite() || device_scale <= 0.0 {
-            return Err(
-                MeasurementLocation::Deck.error("capture device scale must be finite and positive")
-            );
+        if !device_scale.is_finite() || device_scale <= 0.0 || device_scale.fract() != 0.0 {
+            return Err(MeasurementLocation::Deck
+                .error("capture device scale must be a finite, positive integer"));
         }
         let mut characters = ProbeCharacters::new();
         let mut rasters = Vec::new();
         let mut backgrounds = Vec::new();
         let mut diagnostics = Vec::new();
+        let mut missing_page_number_warned = false;
         for page in measurement.pages() {
             let key = page.slide().key().as_str();
             backgrounds.push(BackgroundCapture {
@@ -499,7 +501,8 @@ impl<'a> CapturePlan<'a> {
             };
             if let Some(number) = page.page_number() {
                 collect_characters(&number.style, &number.text, &location, &mut characters);
-            } else if page.page_number_enabled() {
+            } else if page.page_number_enabled() && !missing_page_number_warned {
+                missing_page_number_warned = true;
                 diagnostics.push(CaptureDiagnostic {
                     location,
                     kind: DiagnosticKind::MissingPageNumber,
@@ -516,11 +519,8 @@ impl<'a> CapturePlan<'a> {
             for (_, script, variant) in keys {
                 if let Some(mut text) = characters.remove(&(family, script, variant)) {
                     if text.characters.is_empty() {
-                        if characters.contains_key(&(family, FontScript::EastAsian, variant)) {
-                            continue;
-                        }
-                        // Empty runs only size empty lines. Probe a single Latin
-                        // A so with_fonts still binds their family without guessing.
+                        // Every used variant needs a measured Latin family, even
+                        // with only East Asian text or empty runs. A has weight 0.
                         text.characters.insert('A');
                     }
                     probes.push(FontProbe {
@@ -528,11 +528,11 @@ impl<'a> CapturePlan<'a> {
                             css_family: family.into(),
                             script,
                             variant,
-                            location: text.locations[0].clone(),
+                            location: text.location.clone(),
                         },
                         characters: text.characters.into_iter().collect(),
                         character_count: text.count,
-                        locations: text.locations,
+                        locations: vec![text.location],
                     });
                 }
             }
@@ -577,7 +577,9 @@ impl<'a> CapturePlan<'a> {
             let location = background.id.location();
             captured.clip.validate(&location)?;
             if captured.clip.width != canvas.w || captured.clip.height != canvas.h {
-                return Err(location.error("background PNG clip differs from the logical canvas"));
+                return Err(location
+                    .error("background PNG clip differs from the logical canvas")
+                    .with_help("The theme must size .peitho-slide to the logical canvas with width: var(--peitho-canvas-width) and height: var(--peitho-canvas-height), as the base theme does."));
             }
             if (f64::from(captured.png.width()) - captured.clip.width * self.device_scale).abs()
                 > 1e-6
@@ -717,11 +719,20 @@ impl<'a> CapturePlan<'a> {
     }
 }
 
-#[derive(Default)]
 struct ProbeText {
     characters: BTreeSet<char>,
     count: usize,
-    locations: Vec<MeasurementLocation>,
+    location: MeasurementLocation,
+}
+
+impl ProbeText {
+    fn new(location: &MeasurementLocation) -> Self {
+        Self {
+            characters: BTreeSet::new(),
+            count: 0,
+            location: location.clone(),
+        }
+    }
 }
 
 type ProbeCharacters<'a> = BTreeMap<(&'a str, FontScript, FontVariant), ProbeText>;
@@ -734,28 +745,19 @@ fn collect_characters<'a>(
 ) {
     let family = style.font_family.as_str();
     let variant = FontVariant::from_style(style);
-    let mut has_characters = false;
+    characters
+        .entry((family, FontScript::Latin, variant))
+        .or_insert_with(|| ProbeText::new(location));
     for character in text.chars().filter(|ch| !matches!(ch, '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}' | '\u{200c}' | '\u{200d}')) {
-        has_characters = true;
         let script = if east_asian(character) {
             FontScript::EastAsian
         } else {
             FontScript::Latin
         };
-        let entry = characters.entry((family, script, variant)).or_default();
+        let entry = characters.entry((family, script, variant))
+            .or_insert_with(|| ProbeText::new(location));
         entry.characters.insert(character);
         entry.count += 1;
-        if !entry.locations.contains(location) {
-            entry.locations.push(location.clone());
-        }
-    }
-    if !has_characters {
-        let entry = characters
-            .entry((family, FontScript::Latin, variant))
-            .or_default();
-        if !entry.locations.contains(location) {
-            entry.locations.push(location.clone());
-        }
     }
 }
 
@@ -780,10 +782,13 @@ fn collect_paragraphs<'a>(
                     .map_err(|error| location.error(format!("invalid link {href:?}: {error}")))?
                 {
                     LinkTarget::External(_) => (),
-                    LinkTarget::PlainText => {
+                    LinkTarget::PlainText(reason) => {
                         let diagnostic = CaptureDiagnostic {
                             location: location.clone(),
-                            kind: DiagnosticKind::PlainTextLink { href: href.clone() },
+                            kind: DiagnosticKind::PlainTextLink {
+                                href: href.clone(),
+                                reason,
+                            },
                         };
                         if !diagnostics.contains(&diagnostic) {
                             diagnostics.push(diagnostic);
@@ -890,15 +895,12 @@ fn resolve_fonts(
     measurement
         .used_font_locations()
         .map(|(family, location)| {
-            let latin = selected.get(&(family, FontScript::Latin));
-            let east_asian = selected.get(&(family, FontScript::EastAsian));
-            // A family containing only CJK still needs DrawingML's required Latin
-            // entry. Reuse its actual CJK resolution without inventing probe text.
-            let latin = latin.or(east_asian).ok_or_else(|| {
+            let latin = selected.get(&(family, FontScript::Latin)).ok_or_else(|| {
                 location.error(format!(
-                    "used CSS family {family:?} has no deck characters to probe"
+                    "used CSS family {family:?} has no Latin font probe"
                 ))
             })?;
+            let east_asian = selected.get(&(family, FontScript::EastAsian));
             let resolution = FontResolution {
                 css_family: family.into(),
                 latin: latin.clone(),
@@ -937,7 +939,6 @@ fn deduplicate_diagnostics(diagnostics: &mut Vec<CaptureDiagnostic>) {
             diagnostic.kind,
             DiagnosticKind::RasterizedFragment
                 | DiagnosticKind::PlainTextLink { .. }
-                | DiagnosticKind::MissingPageNumber
                 | DiagnosticKind::Decoration { .. }
         ) {
             return true;

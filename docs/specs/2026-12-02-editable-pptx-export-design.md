@@ -611,9 +611,13 @@ underline; adding the `hlinkClr` extension
 (`a:hlinkClick/a:extLst/a:ext/ahyp:hlinkClr val="tx"`) keeps the run's own
 color (the underline stays).
 
-- Absolute URLs (`http:`, `https:`, `mailto:`, `tel:`, …) become external
-  relationships with `hlinkClr val="tx"` so link text keeps its measured
-  color.
+- Absolute URLs with the scheme `http`, `https`, `mailto` or `tel` become
+  external relationships with `hlinkClr val="tx"` so link text keeps its
+  measured color. The list is closed (review 2026-12-03): any other absolute
+  scheme (`javascript:`, `file:`, `data:`, a Windows path parsed as scheme
+  `c`, a custom scheme) is kept as plain text with a `note:` naming the
+  scheme reason, so a deck cannot plant a script or local-file link in the
+  file it hands to other people.
 - A fragment-only (`#…`) or relative href has no meaning inside a pptx. Its
   text is kept as ordinary text with its measured style, no hyperlink is
   written, and each such link is listed in a `note:` — never dropped
@@ -935,8 +939,11 @@ line breaks.
   drew.
 - Script classes: CJK, kana, Hangul and the halfwidth/fullwidth forms
   (including U+FF61–FF64) are East Asian; everything else is probed as Latin.
-  Variation selectors and joiners are not probed. A family used only by empty
-  runs is probed with `A` (it only sizes empty lines).
+  Variation selectors and joiners are not probed. `latin` is always measured:
+  a family variant with no Latin-class deck characters (East Asian text only,
+  or only empty runs) is probed with the single character `A`, with weight 0,
+  so it never outvotes real text and is never a copy of the East Asian
+  answer.
 - Planning diagnostics are reported once per logical slide and fragment, not
   once per reveal-step page.
 - Open measurement for Task 13: with `lang: ja`, Chrome draws the generic

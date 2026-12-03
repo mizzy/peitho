@@ -716,6 +716,7 @@ impl MeasurementLocation {
         InvalidMeasurement {
             location: self.clone(),
             message: message.into(),
+            help: None,
         }
     }
 }
@@ -751,6 +752,14 @@ impl fmt::Display for MeasurementLocation {
 pub struct InvalidMeasurement {
     pub location: MeasurementLocation,
     pub message: String,
+    pub help: Option<String>,
+}
+
+impl InvalidMeasurement {
+    pub(crate) fn with_help(mut self, help: impl Into<String>) -> Self {
+        self.help = Some(help.into());
+        self
+    }
 }
 
 impl fmt::Display for InvalidMeasurement {

@@ -142,7 +142,14 @@ impl std::error::Error for PptxMeasurementDiagnostic {
     }
 }
 
-impl miette::Diagnostic for PptxMeasurementDiagnostic {}
+impl miette::Diagnostic for PptxMeasurementDiagnostic {
+    fn help(&self) -> Option<Box<dyn std::fmt::Display + '_>> {
+        self.0
+            .help
+            .as_ref()
+            .map(|help| Box::new(help) as Box<dyn std::fmt::Display>)
+    }
+}
 
 pub fn measurement_error(error: InvalidMeasurement) -> miette::Report {
     miette::Report::new(PptxMeasurementDiagnostic(error))
@@ -343,6 +350,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn measurement_error_exposes_the_core_help_text() {
+        let invalid = InvalidMeasurement {
+            location: MeasurementLocation::Page {
+                key: "intro".into(),
+                step: 0,
+            },
+            message: "background PNG clip differs from the logical canvas".into(),
+            help: Some("size .peitho-slide to the logical canvas".into()),
+        };
+        let error = measurement_error(invalid);
+        assert_eq!(
+            error.help().unwrap().to_string(),
+            "size .peitho-slide to the logical canvas"
+        );
+    }
+
+    #[test]
     fn plan_error_keeps_the_structured_core_source_even_when_cleanup_fails() {
         let invalid = InvalidMeasurement {
             location: MeasurementLocation::Fragment {
@@ -353,6 +377,7 @@ mod tests {
                 line: Some(12),
             },
             message: "missing raster PNG".into(),
+            help: None,
         };
         for cleanup_fails in [false, true] {
             let result: miette::Result<()> = Err(measurement_error(invalid.clone()));
@@ -378,6 +403,7 @@ mod tests {
         let invalid = InvalidMeasurement {
             location: MeasurementLocation::Deck,
             message: "cleanup failed".into(),
+            help: None,
         };
         let error = finish_with_cleanup(
             Ok(()),

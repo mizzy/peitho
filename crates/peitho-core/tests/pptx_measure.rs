@@ -18,6 +18,7 @@ use peitho_core::pptx::capture::{
     DiagnosticSeverity, FontProbeReport, FontScript, FontUsage, FontVariant, PngImage,
     PptxCaptureClip, PptxDecorationDiagnostic, PptxDecorationKind, RasterPng,
 };
+use peitho_core::pptx::links::PlainTextReason;
 
 struct NoExternal;
 
@@ -2962,7 +2963,9 @@ fn pptx_capture_plan_accounts_for_backgrounds_rasters_and_diagnostics() {
         1
     );
     assert_eq!(
-        count(|kind| matches!(kind, DiagnosticKind::PlainTextLink { href } if href == "#local")),
+        count(
+            |kind| matches!(kind, DiagnosticKind::PlainTextLink { href, reason: PlainTextReason::Relative } if href == "#local")
+        ),
         1
     );
     assert_eq!(
@@ -3256,6 +3259,16 @@ fn pptx_capture_rejects_invalid_geometry_and_foreign_decoration_diagnostics() {
         let error = plan.complete(results).unwrap_err();
         assert!(error.message.contains(expected), "{case}: {error}");
         assert_ne!(error.location, MeasurementLocation::Deck, "{error}");
+        if case == "canvas" {
+            let help = error
+                .help
+                .as_deref()
+                .expect("canvas mismatch needs sizing help");
+            assert!(help.contains(".peitho-slide"), "{help}");
+            assert!(help.contains("var(--peitho-canvas-width)"), "{help}");
+            assert!(help.contains("var(--peitho-canvas-height)"), "{help}");
+            assert!(help.contains("base theme"), "{help}");
+        }
     }
 }
 
@@ -3283,7 +3296,7 @@ fn pptx_capture_preserves_distinct_decoration_details_and_locates_relative_links
         .diagnostics
         .iter()
         .filter(
-            |d| matches!(&d.kind, DiagnosticKind::PlainTextLink { href } if href == "../talk.md"),
+            |d| matches!(&d.kind, DiagnosticKind::PlainTextLink { href, reason: PlainTextReason::Relative } if href == "../talk.md"),
         )
         .collect::<Vec<_>>();
     assert_eq!(notes.len(), 1);
@@ -3306,7 +3319,40 @@ fn pptx_capture_preserves_distinct_decoration_details_and_locates_relative_links
 }
 
 #[test]
-fn pptx_capture_probes_cjk_only_without_inventing_latin_characters() {
+fn pptx_capture_locates_unsupported_scheme_links_as_plain_text() {
+    for href in [
+        "javascript:alert(1)",
+        "file:///tmp/deck.md",
+        "data:text/plain,deck",
+        "C:/path",
+        "custom:target",
+    ] {
+        let source = BASELINE.replace("Before.", &format!("[Before.](<{href}>)"));
+        let deck = render(&source);
+        let mut measured = baseline();
+        let MeasuredContent::Text { paragraphs } =
+            &mut measured.pages[0].slots[1].fragments[0].content
+        else {
+            panic!("text fixture")
+        };
+        paragraphs[0].runs[0].href = Some(href.into());
+        let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+        let results = capture_results(&plan);
+        let completed = plan.complete(results).unwrap();
+        let notes = completed.diagnostics.iter().filter(|diagnostic| matches!(
+            &diagnostic.kind, DiagnosticKind::PlainTextLink { href: target, reason: PlainTextReason::UnsupportedScheme } if target == href
+        )).collect::<Vec<_>>();
+        assert_eq!(notes.len(), 1, "{href}");
+        assert_eq!(notes[0].severity(), DiagnosticSeverity::Note);
+        assert_eq!(
+            notes[0].location,
+            at_fragment("intro", 0, "body", "body:0", Some(3))
+        );
+    }
+}
+
+#[test]
+fn pptx_capture_probes_latin_a_for_cjk_only_families() {
     let deck = render("# 日本語\n");
     let measured = measurement(vec![
         json!({"key":"slide-1", "step":0,"pageNumber":null,"slots":[
@@ -3324,8 +3370,13 @@ fn pptx_capture_probes_cjk_only_without_inventing_latin_characters() {
             }
         })
         .collect::<Vec<_>>();
-    assert_eq!(probes.len(), 1);
-    assert_eq!(probes[0].id.script, FontScript::EastAsian);
+    assert_eq!(probes.len(), 2);
+    assert_eq!(probes[0].id.script, FontScript::Latin);
+    assert_eq!(probes[0].characters, "A");
+    assert_eq!(probes[0].character_count, 0);
+    assert_eq!(probes[1].id.script, FontScript::EastAsian);
+    assert_eq!(probes[1].characters, "日本語");
+    assert_eq!(probes[1].character_count, 3);
     let mut results = capture_results(&plan);
     for background in results.backgrounds.values_mut() {
         background.diagnostics.clear();
@@ -3354,7 +3405,64 @@ fn pptx_capture_probes_cjk_only_without_inventing_latin_characters() {
         .next()
         .unwrap()
         .font();
-    assert_eq!(font.east_asian.as_ref(), Some(&font.latin));
+    assert_eq!(font.latin.family.as_str(), "Actual custom fallback");
+    assert_eq!(
+        font.east_asian.as_ref().unwrap().family.as_str(),
+        "Actual Japanese"
+    );
+}
+
+#[test]
+fn pptx_capture_synthetic_latin_probes_never_outvote_deck_characters() {
+    let deck = render("# a\n\n**漢漢漢**\n");
+    let mut body = paragraph("漢漢漢");
+    body["runs"][0]["style"]["bold"] = json!(true);
+    let measured = measurement(vec![page(
+        "a",
+        0,
+        vec![fragment(
+            "body:0",
+            json!({"kind":"text", "paragraphs":[body]}),
+        )],
+        vec![],
+    )]);
+    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let probe = plan
+        .operations()
+        .find_map(|op| match op {
+            CaptureOperation::Probe(probe)
+                if probe.id.script == FontScript::Latin && probe.id.variant.bold =>
+            {
+                Some(probe)
+            }
+            _ => None,
+        })
+        .expect("a CJK-only variant still needs a Latin probe");
+    assert_eq!(probe.characters, "A");
+    assert_eq!(probe.character_count, 0);
+    let mut results = capture_results(&plan);
+    for (id, report) in &mut results.fonts {
+        if id.script == FontScript::Latin {
+            report.fonts[0].font.family =
+                peitho_core::pptx::design::Typeface::new(if id.variant.bold {
+                    "A synthetic"
+                } else {
+                    "Z actual"
+                })
+                .unwrap();
+            report.fonts[0].glyph_count = if id.variant.bold { 100 } else { 1 };
+        }
+    }
+    for background in results.backgrounds.values_mut() {
+        background.diagnostics.clear();
+    }
+    let completed = plan.complete(results).unwrap();
+    assert!(completed.diagnostics.iter().any(|diagnostic| matches!(
+        &diagnostic.kind,
+        DiagnosticKind::FontVariant { script: FontScript::Latin, variant, actual, selected, .. }
+            if variant.bold && actual.family.as_str() == "A synthetic"
+                && selected.family.as_str() == "Z actual"
+    )));
 }
 
 #[test]
@@ -3394,6 +3502,7 @@ fn pptx_capture_locates_extra_native_picture_and_probes_empty_family_for_line_si
         at_fragment("empty", 0, "code", "code:0", Some(3))
     );
     assert_eq!(probe.characters, "A");
+    assert_eq!(probe.character_count, 0);
     let mut results = capture_results(&plan);
     for background in results.backgrounds.values_mut() {
         background.diagnostics.clear();
@@ -3590,6 +3699,28 @@ fn pptx_planning_diagnostics_keep_first_reveal_location() {
 }
 
 #[test]
+fn pptx_capture_warns_about_missing_page_numbers_once_per_deck() {
+    let deck = render(&format!("---\npage_numbers: current\n---\n{BASELINE}"));
+    let measured = baseline();
+    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let results = capture_results(&plan);
+    let completed = plan.complete(results).unwrap();
+    let warnings = completed
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| matches!(diagnostic.kind, DiagnosticKind::MissingPageNumber))
+        .collect::<Vec<_>>();
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(
+        warnings[0].location,
+        MeasurementLocation::PageNumber {
+            key: "intro".into(),
+            step: 0,
+        }
+    );
+}
+
+#[test]
 fn pptx_background_png_must_match_the_requested_scale_on_every_page() {
     let deck = render(BASELINE);
     let measured = baseline();
@@ -3618,6 +3749,12 @@ fn pptx_capture_uses_one_validated_device_scale_for_the_export() {
             CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), invalid).unwrap_err();
         assert_eq!(error.location, MeasurementLocation::Deck);
         assert!(error.message.contains("scale"));
+    }
+    for fractional in [0.5, 1.5, 2.5] {
+        let error = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), fractional)
+            .expect_err("whole CSS-pixel clips require an integer capture scale");
+        assert_eq!(error.location, MeasurementLocation::Deck);
+        assert!(error.message.contains("positive integer"), "{error}");
     }
     let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 2.0).unwrap();
     assert_eq!(plan.device_scale(), 2.0);
@@ -3660,6 +3797,9 @@ fn pptx_capture_font_probes_include_table_and_page_number_characters_per_family(
         })
         .collect::<Vec<_>>();
     assert_eq!(probes.len(), 4);
+    for probe in &probes {
+        assert_eq!(probe.locations, std::slice::from_ref(&probe.id.location));
+    }
     assert!(probes[2].id.variant.bold);
     assert!(probes[3].id.variant.italic);
     assert_eq!(
