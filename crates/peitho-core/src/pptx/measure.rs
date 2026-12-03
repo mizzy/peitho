@@ -19,7 +19,7 @@ use super::{
     design::{BulletStart, Typeface},
     links::{classify_link, LinkTarget},
     package::MediaKind,
-    pptx_kind, PptxImageKind,
+    pptx_kind, PptxImageKind, TEXT_END_TOLERANCE_PX,
 };
 
 /// The sole page-position authority for the private document and its validator.
@@ -162,12 +162,13 @@ pub struct MeasuredPage {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MeasuredSlot {
     pub name: String,
-    /// The slot's border box, or its nearest box-generating ancestor's content
-    /// box inside the slide when it generates no positive-size box (e.g.
-    /// display: contents, zero width or zero height). Skip ancestors without a
-    /// positive-size content box as well.
-    /// Inline slots always use their nearest box-generating block ancestor's
-    /// content box, regardless of the span's box. The slide is the last resort.
+    /// The content box of the slot element, or of its nearest ancestor that
+    /// generates a box with positive content extent (excluding border and
+    /// padding). Inline slots start at their block ancestor, regardless of the
+    /// span's box. Skip boxless and zero-extent candidates inside the slide.
+    /// For text-accepting slots (all accepts except image), also skip
+    /// content-sized candidates. The slide is the last resort and is never
+    /// content-sized for this purpose.
     /// Only IR-empty slots deleted by ordinary rendering have an explicit null;
     /// reveal-hidden fragments do not remove a slot's layout-determined frame.
     /// Non-null frames must be finite, with strictly positive width and height.
@@ -198,6 +199,8 @@ pub struct MeasuredFragment {
     /// Nested boundary comments and mid-line Ranges that wrap are rejected.
     /// A Range with no content text and no positive box has a null rect.
     /// A null rect requires an empty box: null fill/border, zero radius, shape ownership.
+    /// Its text content must have no paragraphs and textEndPx = 0; validation
+    /// retains the offset-free FramelessText state.
     #[serde(deserialize_with = "required_option")]
     pub rect: Option<Rect>,
     pub r#box: BoxStyle,
@@ -302,11 +305,19 @@ pub struct MeasuredBorder {
 /// a list or blockquote always contribute exactly one paragraph each, even when empty.
 pub enum MeasuredContent {
     Text {
-        /// A code block is exactly one paragraph (even when blank), with lines
+        /// Distance from the fragment rect's top to the last paragraph's last
+        /// line-box bottom, measured by the paragraph-end probe. Zero for no
+        /// paragraphs or no visible box. A frameless fragment must report no
+        /// paragraphs and textEndPx = 0; validation retains it as FramelessText,
+        /// which has no positions. Otherwise finite and at least the sum of gaps
+        /// and minimum text-bearing line extents, within one Chrome layout unit.
+        #[serde(rename = "textEndPx")]
+        text_end_px: f64,
+        /// A framed code block is exactly one paragraph (even when blank), with lines
         /// separated by runs using breakBefore, not newline characters in text.
         /// A code title adds exactly one preceding paragraph, title first.
-        /// Heading/Paragraph/Text fragments each report exactly one paragraph.
-        /// Empty list items report one zero-run paragraph; a bare blockquote
+        /// Framed Heading/Paragraph/Text fragments each report exactly one paragraph.
+        /// Framed empty list items report one zero-run paragraph; a bare blockquote
         /// has no inner paragraphs.
         /// Preserve visible content; omit future list items and footnotes.
         paragraphs: Vec<MeasuredParagraph>,
@@ -340,6 +351,10 @@ pub enum MeasuredContent {
 /// end of the previous paragraph's box, which for such a paragraph is its start.
 pub struct MeasuredParagraph {
     pub align: TextAlign,
+    /// True when Range text geometry has more distinct line positions than
+    /// one plus the runs' forced breakBefore total. Uncertain geometry is true.
+    /// Required on every paragraph, including table cells and empty paragraphs.
+    pub soft_wrapped: bool,
     /// Zero for non-list paragraphs; otherwise zero-based list nesting depth,
     /// retained even beyond DrawingML's nine levels.
     /// Each visible footnote entry starts a level-0, non-continuation list paragraph;
@@ -350,16 +365,19 @@ pub struct MeasuredParagraph {
     /// cannot be reported as continuations.
     #[serde(deserialize_with = "required_option")]
     pub list: Option<ListMarker>,
-    /// Finite and nonnegative, in CSS pixels. Distance from the fragment rect's
-    /// left edge (for a cell, rect.x + padding.l) to the paragraph's text start
-    /// edge: the line box's content left edge for LTR, excluding any list marker.
-    /// A cell's origin is its rect inset only by reported padding, so its border
-    /// appears in marginLeftPx/spaceBeforePx. Positions pass through unchanged;
-    /// negative wire values fail validation.
-    /// Lists carry their text indentation here; the list marker carries its
-    /// separate hanging offset.
-    /// CSS text-indent is not represented.
+    /// Finite signed CSS-pixel distance from the text body box's left edge to
+    /// the paragraph's block container content-left, excluding its list marker.
+    /// The body box is MeasuredSlot.frame for slot text, or the cell rect inset
+    /// only by its padding for a cell (so borders remain in paragraph margins).
+    /// Inline-slot ranges use their block container's actual content-left.
+    /// Blockquote/list padding is included. A negative margin extends the shared shape left;
+    /// list hanging is part of the same extension. CSS text-indent is not represented.
     pub margin_left_px: f64,
+    /// Finite signed CSS-pixel distance from the paragraph's block container
+    /// content-right to the text body box's right edge, measured unconditionally.
+    /// Negative values extend the shared shape right. Derivation widens unwrapped
+    /// columns without moving their alignment anchor; marL/marR use extended edges.
+    pub margin_right_px: f64,
     /// Finite and nonnegative, in CSS pixels. For the first paragraph, distance
     /// from the fragment rect's top (for a cell, rect.y + padding.t) to its
     /// first line-box top. Cells use the rect inset only by reported padding,
@@ -388,7 +406,8 @@ pub struct MeasuredParagraph {
     /// inverted extents, changes to content rect count/top/height (ignoring
     /// zero-size probe rects), root top/height or slide scrollHeight are errors.
     /// Kerning across inline-slot probe edges may shift glyphs horizontally;
-    /// horizontal geometry uses glyph rects captured before insertion.
+    /// the fragment's horizontal glyph bounds use rects captured before insertion.
+    /// Paragraph column margins always use the block container's content box.
     /// Empty element paragraphs use their content-box start/end, except the
     /// zero-height list parent described above. Only when subtracting a cell's
     /// padding-inset origin, offsets in (-1/32, 0) px are reported as zero:
@@ -575,9 +594,9 @@ pub struct ListMarker {
     /// visible entry. Numbering restarts after a background-owned/bullet item or style change
     /// with that next native item's actual ordinal. Other numbered items, bullet
     /// items, continuation paragraphs and style none carry explicit null.
-    /// Native starts must fit the marker's supported ordinal range. Out-of-range
-    /// items, reversed lists and items at or after li[value] retain their glyph
-    /// with style none.
+    /// The page retains unsupported ordinals as style none and keeps their
+    /// glyphs in the background. Every native ordinal, including later items,
+    /// must remain in the marker's supported range.
     #[serde(deserialize_with = "required_option")]
     #[cfg_attr(any(test, feature = "ts-bindings"), ts(type = "number | null"))]
     pub start: Option<u64>,
@@ -589,11 +608,13 @@ pub struct ListMarker {
     /// Finite and nonnegative, in CSS pixels. Used inline-start padding of the
     /// item's own ul/ol container; continuations repeat their owning item's
     /// value, and footnote entries use their list container.
-    /// This is not a measured marker position: margin-based list indents and
-    /// list-style-position: inside are approximated. Relative to the fragment
-    /// rect's left edge, the marker sits at marginLeftPx - hangingPx. The builder
-    /// extends a shape left of its rect by max(0, max over its list paragraphs
-    /// of hangingPx - marginLeftPx).
+    /// This is not a measured marker position: margin-based list indents are
+    /// approximated. Inside-positioned or non-left-aligned markers stay background-owned.
+    /// Relative to the text body
+    /// box's left edge, the marker sits at marginLeftPx - hangingPx. The builder
+    /// extends the shared shape left of that box by max(0, max of hangingPx -
+    /// marginLeftPx over paragraphs with native markers). Continuations and
+    /// marker-none paragraphs have zero indent and do not contribute hanging.
     pub hanging_px: f64,
     pub marker: ListMarkerKind,
 }
@@ -900,8 +921,12 @@ impl<'a> ValidatedFragment<'a> {
 #[derive(Debug)]
 pub enum ValidatedContent<'a> {
     Text {
+        rect: Rect,
+        text_end_px: f64,
         paragraphs: Vec<ValidatedParagraph<'a>>,
     },
+    /// Text-less IR with no visible box: no paragraphs, offsets or line end.
+    FramelessText,
     Table {
         columns: &'a [f64],
         rows: Vec<ValidatedRow<'a>>,
@@ -982,6 +1007,9 @@ impl<'a> ValidatedParagraph<'a> {
     pub fn align(&self) -> TextAlign {
         self.measured.align
     }
+    pub fn soft_wrapped(&self) -> bool {
+        self.measured.soft_wrapped
+    }
     pub fn level(&self) -> usize {
         self.measured.level
     }
@@ -990,6 +1018,9 @@ impl<'a> ValidatedParagraph<'a> {
     }
     pub fn margin_left_px(&self) -> f64 {
         self.measured.margin_left_px
+    }
+    pub fn margin_right_px(&self) -> f64 {
+        self.measured.margin_right_px
     }
     pub fn space_before_px(&self) -> f64 {
         self.measured.space_before_px
@@ -1236,10 +1267,17 @@ impl<'a> FontResolvedFragment<'a> {
     /// The stored, validated content decision, including its complete structure.
     pub fn content(&self) -> FontResolvedContent<'a> {
         match &self.fragment.content {
-            ValidatedContent::Text { paragraphs } => FontResolvedContent::Text(FontResolvedText {
+            ValidatedContent::Text {
+                rect,
+                paragraphs,
+                text_end_px,
+            } => FontResolvedContent::Text(FontResolvedText {
+                rect: *rect,
+                text_end_px: *text_end_px,
                 paragraphs,
                 fonts: self.fonts,
             }),
+            ValidatedContent::FramelessText => FontResolvedContent::FramelessText,
             ValidatedContent::Table { columns, rows } => {
                 FontResolvedContent::Table(FontResolvedTable {
                     columns,
@@ -1258,6 +1296,7 @@ impl<'a> FontResolvedFragment<'a> {
 #[derive(Clone, Copy, Debug)]
 pub enum FontResolvedContent<'a> {
     Text(FontResolvedText<'a>),
+    FramelessText,
     Table(FontResolvedTable<'a>),
     Picture {
         src: &'a ResolvedImagePath,
@@ -1268,11 +1307,20 @@ pub enum FontResolvedContent<'a> {
 
 #[derive(Clone, Copy, Debug)]
 pub struct FontResolvedText<'a> {
+    rect: Rect,
+    text_end_px: f64,
     paragraphs: &'a [ValidatedParagraph<'a>],
     fonts: &'a [FontResolution],
 }
 
 impl<'a> FontResolvedText<'a> {
+    pub fn rect(&self) -> Rect {
+        self.rect
+    }
+    pub fn text_end_px(&self) -> f64 {
+        self.text_end_px
+    }
+
     pub fn paragraphs(&self) -> impl ExactSizeIterator<Item = FontResolvedParagraph<'a>> + 'a {
         let fonts = self.fonts;
         self.paragraphs
@@ -1361,6 +1409,9 @@ impl<'a> FontResolvedParagraph<'a> {
     pub fn align(&self) -> TextAlign {
         self.paragraph.align()
     }
+    pub fn soft_wrapped(&self) -> bool {
+        self.paragraph.soft_wrapped()
+    }
     pub fn level(&self) -> usize {
         self.paragraph.level()
     }
@@ -1369,6 +1420,9 @@ impl<'a> FontResolvedParagraph<'a> {
     }
     pub fn margin_left_px(&self) -> f64 {
         self.paragraph.margin_left_px()
+    }
+    pub fn margin_right_px(&self) -> f64 {
+        self.paragraph.margin_right_px()
     }
     pub fn space_before_px(&self) -> f64 {
         self.paragraph.space_before_px()
@@ -1685,6 +1739,7 @@ fn validate_page<'a>(
             let content = validate_content(
                 source,
                 &measured.content,
+                measured.rect,
                 page.step,
                 mode,
                 &location,
@@ -1749,6 +1804,7 @@ fn validate_page<'a>(
 fn validate_content<'a>(
     source: &'a SourceFragment<ResolvedImagePath>,
     content: &'a MeasuredContent,
+    rect: Option<Rect>,
     step: usize,
     mode: PublicReveal,
     location: &MeasurementLocation,
@@ -1763,12 +1819,56 @@ fn validate_content<'a>(
     let kind = measurement_content_kind(source).map_err(|message| location.error(message))?;
     match kind {
         ContentKind::Text => {
-            let MeasuredContent::Text { paragraphs } = content else {
+            let MeasuredContent::Text {
+                paragraphs,
+                text_end_px,
+            } = content
+            else {
                 return Err(wrong_kind());
+            };
+            let Some(rect) = rect else {
+                if !paragraphs.is_empty() || *text_end_px != 0.0 {
+                    return Err(location.error(
+                        "frameless text must have no paragraph positions and a zero text end",
+                    ));
+                }
+                let (expected, _) = expected_paragraphs(source, step, mode, location)?;
+                if expected.iter().any(|p| p.text_bearing) {
+                    return Err(location.error("text-bearing fragment requires a rect"));
+                }
+                return Ok(ValidatedContent::FramelessText);
             };
             let expected = validate_paragraph_structure(source, paragraphs, step, mode, location)?;
             let paired = pair_paragraphs(paragraphs, &expected, location, families)?;
-            Ok(ValidatedContent::Text { paragraphs: paired })
+            nonnegative(*text_end_px, "text end", location)?;
+            // A text-bearing paragraph occupies at least one measured line.
+            // Empty paragraphs can occupy no line before a nested list; their
+            // element-box fallback can also be shorter than the line pitch.
+            // Do not guess soft wrapping. Overflow is a located error even
+            // when every input is individually finite.
+            let offsets: f64 = paragraphs
+                .iter()
+                .map(|p| {
+                    p.space_before_px
+                        + if p.runs.iter().any(|r| !r.text.is_empty()) {
+                            p.line_pitch_px
+                        } else {
+                            0.0
+                        }
+                })
+                .sum();
+            if !offsets.is_finite()
+                || offsets - *text_end_px > TEXT_END_TOLERANCE_PX
+                || (paragraphs.is_empty() && *text_end_px != 0.0)
+            {
+                return Err(location
+                    .error("text end must dominate paragraph offsets and minimum line extents"));
+            }
+            Ok(ValidatedContent::Text {
+                rect,
+                text_end_px: *text_end_px,
+                paragraphs: paired,
+            })
         }
         ContentKind::Table => {
             let MeasuredContent::Table { columns, rows } = content else {
@@ -2218,6 +2318,7 @@ fn validate_plan(
     }
     let mut native_lists = std::collections::HashMap::new();
     let mut item_markers = std::collections::HashMap::new();
+    let mut native_ordinals = std::collections::HashMap::<usize, u64>::new();
     for (expected, paragraph) in expected.iter().zip(paragraphs) {
         match (&expected.list, &paragraph.list) {
             (None, None) if paragraph.level == 0 => {}
@@ -2237,6 +2338,7 @@ fn validate_plan(
                 let numbered = marker.marker.numbered();
                 if !numbered {
                     native_lists.remove(&expected.id);
+                    native_ordinals.remove(&expected.id);
                 }
                 let scheme = std::mem::discriminant(&marker.marker);
                 let start_required = numbered
@@ -2257,6 +2359,26 @@ fn validate_plan(
                 };
                 if !reason.is_empty() {
                     return Err(location.error(format!("{label}: {reason}")));
+                }
+                if let Some(range) = marker.marker.ordinal_range() {
+                    let ordinal = match marker.start {
+                        Some(start) => start,
+                        None => native_ordinals
+                            .get(&expected.id)
+                            .copied()
+                            .and_then(|ordinal| {
+                                ordinal.checked_add(u64::from(!expected.continuation))
+                            })
+                            .ok_or_else(|| {
+                                location.error("native list ordinal overflow or missing start")
+                            })?,
+                    };
+                    if marker.start.is_none() && !range.contains(&ordinal) {
+                        return Err(
+                            location.error(format!("native list ordinal must be within {range:?}"))
+                        );
+                    }
+                    native_ordinals.insert(expected.id, ordinal);
                 }
             }
         }
@@ -2291,6 +2413,18 @@ fn validate_rect(
         return Err(location.error(format!("{label} size must be positive")));
     }
     Ok(())
+}
+
+fn finite(
+    value: f64,
+    label: &str,
+    location: &MeasurementLocation,
+) -> Result<(), InvalidMeasurement> {
+    if value.is_finite() {
+        Ok(())
+    } else {
+        Err(location.error(format!("{label} must be finite")))
+    }
 }
 
 fn nonnegative(
@@ -2342,7 +2476,12 @@ fn validate_paragraphs(
     location: &MeasurementLocation,
 ) -> Result<(), InvalidMeasurement> {
     for paragraph in paragraphs {
-        nonnegative(paragraph.margin_left_px, "paragraph margin left", location)?;
+        finite(paragraph.margin_left_px, "paragraph margin left", location)?;
+        finite(
+            paragraph.margin_right_px,
+            "paragraph margin right",
+            location,
+        )?;
         nonnegative(
             paragraph.space_before_px,
             "paragraph space before",
@@ -2350,6 +2489,11 @@ fn validate_paragraphs(
         )?;
         positive(paragraph.line_pitch_px, "paragraph line pitch", location)?;
         if let Some(marker) = &paragraph.list {
+            if !matches!(marker.marker, ListMarkerKind::None {})
+                && paragraph.align != TextAlign::Left
+            {
+                return Err(location.error("native list markers require left alignment"));
+            }
             nonnegative(marker.hanging_px, "list hanging indent", location)?;
             validate_color(marker.marker.color(), location)?;
             if let (Some(range), Some(start)) = (marker.marker.ordinal_range(), marker.start) {
@@ -2601,7 +2745,7 @@ mod tests {
         };
         let paragraph = |text, continuation| {
             serde_json::from_value::<MeasuredParagraph>(serde_json::json!({
-            "align":"left","level":0,"marginLeftPx":0,"spaceBeforePx":0,"linePitchPx":20,
+            "align":"left","softWrapped":false,"level":0,"marginLeftPx":0,"marginRightPx":0,"spaceBeforePx":0,"linePitchPx":20,
             "list":{"marker":{"style":"decimal","color":{"r":17,"g":34,"b":51,"a":1}},"start":if continuation { None } else { Some(4) },"continuation":continuation,"hangingPx":24},
             "runs":[{"text":text,"href":null,"breakBefore":0,"style":{
                 "fontFamily":"Inter","sizePx":16,"color":{"r":0,"g":0,"b":0,"a":1},
@@ -2611,30 +2755,43 @@ mod tests {
         })).unwrap()
         };
         let mut content = MeasuredContent::Text {
+            text_end_px: 40.0,
             paragraphs: vec![paragraph("First.", false), paragraph("Second.", true)],
         };
         let mut families = Vec::new();
         let paired = validate_content(
             &source,
             &content,
+            Some(Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 600.0,
+                h: 100.0,
+            }),
             0,
             PublicReveal::Final,
             &location,
             &mut families,
         )
         .unwrap();
-        let ValidatedContent::Text { paragraphs } = paired else {
+        let ValidatedContent::Text { paragraphs, .. } = paired else {
             panic!("footnote text")
         };
         assert_eq!(paragraphs.len(), 2);
         assert_eq!(paragraphs[1].runs().next().unwrap().text(), "Second.");
-        let MeasuredContent::Text { paragraphs } = &mut content else {
+        let MeasuredContent::Text { paragraphs, .. } = &mut content else {
             unreachable!()
         };
         paragraphs[1].list.as_mut().unwrap().continuation = false;
         let error = validate_content(
             &source,
             &content,
+            Some(Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 600.0,
+                h: 100.0,
+            }),
             0,
             PublicReveal::Final,
             &location,

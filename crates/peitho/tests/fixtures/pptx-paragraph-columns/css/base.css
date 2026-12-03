@@ -1,0 +1,75 @@
+/* No downloads. At 64px the system Arial/Liberation Sans advances are multiples
+   of 1/32px, keeping first-line centres exact at Chrome's 1/64px layout precision. */
+.peitho-slide {
+  box-sizing: border-box;
+  width: var(--peitho-canvas-width, 1280px);
+  height: var(--peitho-canvas-height, 720px);
+  padding: 0;
+  overflow: hidden;
+  background: white;
+  color: black;
+  font-family: Arial, sans-serif;
+  font-size: 64px;
+  line-height: 80px;
+  font-kerning: none;
+  text-align: center;
+}
+h1, p { margin: 0; font: inherit; }
+.flex-title h1, .flex-body h1, .narrow-column h1 {
+  position: absolute;
+  left: 110px;
+  top: 20px;
+  width: 1060px;
+}
+.flex-title h1 { display: flex; justify-content: center; }
+.flex-body main {
+  position: absolute;
+  left: 110px;
+  top: 180px;
+  width: 1060px;
+  height: 320px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+.flex-body .slot-body { text-align: center; }
+.max-wrapper { display: flex; align-items: center; justify-content: center; }
+.max-wrapper .inner { max-width: 880px; }
+.narrow-column main {
+  position: absolute;
+  left: 110px;
+  top: 120px;
+  width: 300px;
+}
+.narrow-column p + p { margin-top: 20px; }
+.grid-items {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 40px;
+  padding: 110px;
+  align-items: start;
+}
+.grid-items .slot-title { text-align: right; }
+.grid-items .slot-body { text-align: left; }
+.off-centre h1, .left-overflow h1, .mixed-alignments h1, .aligned-list h1, .justify h1 {
+  position: absolute;
+  left: 110px;
+  top: 20px;
+  width: 1060.5px;
+}
+.off-centre main, .left-overflow main, .mixed-alignments main, .aligned-list main, .justify main {
+  position: absolute;
+  left: 110px;
+  top: 180px;
+  width: 1060.5px;
+  height: 320px;
+}
+.off-centre main { display: flex; flex-direction: column; align-items: flex-start; }
+.off-centre .slot-body { margin-left: 140.375px; text-align: center; }
+.left-overflow p { margin-left: -180.375px; width: 800.25px; text-align: right; }
+.mixed-alignments p { width: 400.25px; text-align: left; }
+.mixed-alignments p + p { margin: 20px 0 0 430.375px; width: 360.25px; text-align: center; }
+.aligned-list ul, .aligned-list ol { margin: 0; padding-left: 80.25px; list-style-position: outside; }
+.aligned-list li { text-align: center; }
+.aligned-list[data-slide-key="right-list"] li { text-align: right; }
+.justify p { margin-left: 360.375px; width: 400.25px; text-align: justify; }

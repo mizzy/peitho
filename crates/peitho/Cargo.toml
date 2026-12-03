@@ -34,3 +34,5 @@ insta.workspace = true
 lol_html.workspace = true
 png.workspace = true
 predicates.workspace = true
+roxmltree.workspace = true
+zip.workspace = true

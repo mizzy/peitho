@@ -18,6 +18,8 @@ export type MeasuredFragment = { id: string,
  * Nested boundary comments and mid-line Ranges that wrap are rejected.
  * A Range with no content text and no positive box has a null rect.
  * A null rect requires an empty box: null fill/border, zero radius, shape ownership.
+ * Its text content must have no paragraphs and textEndPx = 0; validation
+ * retains the offset-free FramelessText state.
  */
 rect: Rect | null, box: BoxStyle, content: MeasuredContent, 
 /**

@@ -229,7 +229,7 @@ impl<'package> PartWriter<'_, 'package> {
         self.registry.relate(
             Some(self.owner),
             RelationshipKind::Hyperlink,
-            Target::External(target.as_str().to_owned()),
+            Target::External(target.clone()),
         )
     }
 }
@@ -767,7 +767,7 @@ impl RelationshipKind {
 #[derive(PartialEq, Eq)]
 enum Target {
     Internal(PartId),
-    External(String),
+    External(url::Url),
 }
 
 struct Relationship {
@@ -915,16 +915,23 @@ impl Registry {
         let mut xml = format!("{XML_DECLARATION}<Relationships xmlns=\"{OPC}\">");
         for relationship in relationships {
             let (target, mode) = match &relationship.target {
-                Target::Internal(target) => {
-                    (relative_target(source, &self.parts[target.0].name), "")
-                }
-                Target::External(target) => (target.clone(), " TargetMode=\"External\""),
+                Target::Internal(target) => (
+                    super::layout::xml_attribute(&InternalRelationshipPath::relative(
+                        source,
+                        &self.parts[target.0].name,
+                    )),
+                    "",
+                ),
+                Target::External(target) => (
+                    super::layout::xml_attribute(target),
+                    " TargetMode=\"External\"",
+                ),
             };
             xml.push_str(&format!(
                 "<Relationship Id=\"{}\" Type=\"{}\" Target=\"{}\"{mode}/>",
                 relationship.id,
                 relationship.kind.uri(),
-                html_escape::encode_double_quoted_attribute(&target)
+                target
             ));
         }
         xml.push_str("</Relationships>");
@@ -1018,6 +1025,19 @@ fn checked_id(count: usize, start: u32) -> u32 {
         .ok()
         .and_then(|count| start.checked_add(count))
         .expect("OPC identifier range exhausted")
+}
+
+/// Paths derived exclusively from the package's generated part names. Author
+/// text cannot construct an internal relationship or enter this escaping route.
+pub(super) struct InternalRelationshipPath(String);
+
+impl InternalRelationshipPath {
+    fn relative(source: &str, target: &str) -> Self {
+        Self(relative_target(source, target))
+    }
+    pub(super) fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 fn relative_target(source: &str, target: &str) -> String {

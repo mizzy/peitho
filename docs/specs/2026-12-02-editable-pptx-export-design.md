@@ -182,8 +182,8 @@ MeasuredFragment{ id, rect, box: BoxStyle, content: MeasuredContent, decorations
 BoxStyle        { fill: Option<MeasuredColor>, border: Option<MeasuredBorder>, radiusPx, ownership: Shape | Background }
 MeasuredBorder  { color: MeasuredColor, widthPx }
 MeasuredColor   { r, g, b, a }   // sRGB 8-bit channels, alpha 0..=1, normalized by the page script
-MeasuredContent = Text { paragraphs } | Table { columns, rows } | Picture { src } | Raster
-MeasuredParagraph { align: Left | Center | Right | Justify, level, list: Option<ListMarker>, marginLeftPx, spaceBeforePx, linePitchPx, runs }
+MeasuredContent = Text { paragraphs, textEndPx } | Table { columns, rows } | Picture { src } | Raster
+MeasuredParagraph { align: Left | Center | Right | Justify, level, list: Option<ListMarker>, marginLeftPx, marginRightPx, softWrapped, spaceBeforePx, linePitchPx, runs }
 MeasuredRun     { text, style: MeasuredRunStyle, href: Option<String>, breakBefore }
 MeasuredRunStyle{ fontFamily (CSS computed list), sizePx, color, bold, italic, underline, strike,
                   letterSpacingPx, baselineShift: None | Super | Sub, highlight: Option<MeasuredColor> }
@@ -211,13 +211,38 @@ Contract decisions fixed here because `bindings/` freezes them (design review
   CSS vertical alignment is already in the measured `y`. A vertically centered
   slot therefore shows up as a per-slide `y` difference, never as a silent
   shift.
-- **Text origin is on the wire, insets stay zero.** `marginLeftPx` is the distance from the fragment rect's left
-  edge (a table cell: the cell rect inset by its padding, so a border shows up here) to the paragraph's text
-  start; blockquote and list padding are therefore paragraph left margins (`marL`). `ListMarker.hangingPx` is
-  the list container's inline-start padding (not a measured marker position): the marker sits at
-  `marginLeftPx − hangingPx` from the rect's left (`indent` = −hangingPx), and a shape extends left of its rect
-  by the largest positive `hangingPx − marginLeftPx` among its paragraphs (a list whose roots are its own
-  items; footnotes and lists inside a blockquote already carry the padding in `marginLeftPx`). The first
+- **Text origin is on the wire, insets stay zero.** Horizontal extents are measured against the text body's
+  box — the slot frame for slot content, the cell rect inset by its padding for a table cell (so a border
+  shows up here) — never against the fragment rect, because an inline-slot fragment's rect is the union of
+  its glyph rects (ink, not a wrap box; review 2026-12-04). `marginLeftPx` is the distance from the body
+  box's left edge to the paragraph's text start (its block container's content-left); `marginRightPx` is the
+  distance from the block container's content-right to the body box's right edge. The page reports the
+  container as measured, plus one fact per paragraph, `softWrapped`: whether the browser broke at least one
+  of its lines at a soft wrap opportunity (more line boxes than its forced breaks account for; `true` when
+  undecidable). Derivation turns that into the paragraph's column without detecting anything (review
+  2026-12-04: four rounds each found another box as wide as its ink reported as a wrap column — a range
+  rect, an unstretched flex item, a content-sized slot element — and a probe that tried to detect
+  content-sized containers displaced centred text): a soft-wrapped or justified paragraph keeps the
+  container's edges, because the browser really wrapped there; an unwrapped one never needed the far edge,
+  so the column widens to the body box only on the side its alignment does not anchor — left-aligned (and
+  an unwrapped justified line, which the browser does not stretch) keeps its left edge, right-aligned its
+  right edge, and centred keeps its centre with the larger of its own half-width and the distance to the
+  nearer body edge. Export-time position is therefore exact for every alignment whatever the container is,
+  and an unwrapped line always reaches a body edge on each side its alignment does not anchor. A native
+  list marker exists only on a left-aligned item with an outside marker: the browser keeps an outside
+  marker at the item's edge whatever the alignment while PowerPoint draws a bullet next to the text, so the
+  page reports any other item as marker style `none` and its glyph stays in the background. Not measured,
+  and refused or documented rather than guessed: a non-`auto` `text-align-last` is a located error;
+  `text-indent` and horizontal padding on an inline ancestor move the first glyph away from the container's
+  content-left and are known limits. Blockquote and list padding
+  are therefore paragraph margins (`marL`/`marR`), and a plain title reports zero on both sides whatever its
+  alignment. Either value may be negative when a paragraph's column leaves the body box (negative margins, a
+  wide `pre`): the text shape is the body box extended left and right to include every paragraph's column,
+  and `marL`/`marR` are taken from the extended edges, so nothing is clamped or refused.
+  `ListMarker.hangingPx` is the list container's inline-start padding (not a measured marker position): a
+  native marker sits at `marginLeftPx − hangingPx` (`indent` = −hangingPx), and a native marker column left of the body box
+  (a list whose roots are its own items; footnotes and lists inside a blockquote already carry the padding
+  in `marginLeftPx`) is one instance of that left extension. The first
   paragraph's `spaceBeforePx` is the distance from the fragment rect's top (a cell: inset by its padding) to
   the paragraph's start; later paragraphs report the gap after the previous paragraph's end. Vertical positions
   are exact line-box extents, read from the static positions of two temporary out-of-flow probes placed at
@@ -366,9 +391,50 @@ common title length".
 
 - **What is measured (`MeasuredSlot.frame`)**: for an `inline` slot, the
   content box of its nearest block-level ancestor inside the slide (the
-  `<h1>`); for every other slot, the slot element's border box. The frame's
-  left edge, top edge, and width are layout-determined; only its height
-  depends on content.
+  `<h1>`); for every other slot, the slot element's content box (border and
+  padding excluded, so a padded slot's text shape wraps where the CSS does).
+  For a slot that accepts text, a candidate that is content-sized (an
+  unstretched flex item, for instance a body slot inside
+  `align-items: center`) is as wide as its ink, so the frame moves to its
+  parent, repeatedly, up to the slide root, which is never probed; measured
+  2026-12-04, three slides of one layout otherwise produced three frames.
+  Content-sized is measured, not inferred from CSS: a temporary zero-height
+  block probe as wide as the slide's content box is inserted, and a
+  candidate that grows is content-sized. A climbed frame takes the
+  ancestor's whole content box, height included. An image slot never climbs:
+  a picture placeholder's box sized by its image is the frame wanted. Known
+  limits, which only change how much room the placeholder has (rendering
+  stays exact because paragraph margins are signed and the shape extends):
+  an item of an intrinsic-minimum track (`1fr`, `flex: 1` with
+  `min-width: auto`) grows under the probe and climbs to its container; a
+  `max-width` on a content-sized candidate is not kept as the frame width;
+  and with such a `max-width` the frame can differ between slides of one
+  layout, depending on whether the text reaches the maximum (those slides
+  carry a per-slide `a:xfrm`).
+  The frame's left edge, top edge, and width are layout-determined; only its
+  height depends on content.
+- **Where a slot's text shape sits (one rule, computed once in derivation and
+  used by both the layout vote and the slide)**: `x` and width are the slot
+  frame's, extended to include every paragraph's column. `y` is the first text
+  fragment's rect top plus its first paragraph's `spaceBeforePx`, and the
+  height runs to the slot frame's bottom; a first line at or below that
+  bottom is a located error, never a zero-height shape. PowerPoint for Mac
+  ignores `a:spcBef` on a text body's first paragraph (measured 2026-12-03),
+  so that offset can only live in the shape's `y`: the first paragraph's
+  space-before is a real zero, it does not vote in the layout's space-before
+  mode, and a slide writes `spcPts val="0"` for it only when the inherited
+  level style is nonzero. Paragraph margins come from the wire's
+  `marginLeftPx`/`marginRightPx` (see "Text origin is on the wire"); `marR`
+  is written only when nonzero. The gap before the first paragraph of a
+  later fragment is `(rect.y + spaceBeforePx) − (previous rect.y +
+  previous textEndPx)`, where `textEndPx` is the wire's distance from a text
+  fragment's rect top to its last line box's bottom; the difference is taken
+  in px and converted once, and it is written as that paragraph's
+  `a:spcBef`. A frameless fragment has no positions and no extent, so it is
+  skipped without breaking the chain. A gap more than one layout unit
+  (1/64 px, the same tolerance the validator grants `textEndPx`) below zero means the fragments are not one
+  vertical flow (columns, absolute positioning) and cannot share a text
+  body: the mixed-slot split below gives the later fragment its own shape.
 - **Equality is "renders the same", not "same four numbers"**: because shapes
   are top-anchored with no autofit, two frames with equal `x`, `y`, and `w`
   render identically whatever their heights. The layout placeholder takes the
@@ -455,9 +521,16 @@ editable.
   character count, ties broken by first deck occurrence. Task 12 converts
   numeric properties to checked integers before selecting modes or comparing
   slide and layout styles. It classifies logical IR lists for fallback before
-  selecting modes and carries those decisions to Task 13; literal-number
-  paragraphs and paragraphs clamped to level nine are excluded from both
-  character-weighted style and bullet modes.
+  selecting modes and carries those decisions to Task 13; paragraphs clamped
+  to level nine are excluded from both character-weighted style and bullet
+  modes.
+- Letter spacing is a level-style property like the others (`spc` on the
+  level's `a:defRPr`), so a theme's heading tracking is inherited and a run
+  writes `spc` only when it differs, including `spc="0"` against a nonzero
+  level style.
+- Known limit: every text body is `wrap="square"`. A `pre` with
+  `white-space: pre` whose line overflows its box is not wrapped by the
+  browser but is by PowerPoint; the built-in theme uses `pre-wrap`.
 - Slides write a property only when it differs from that layout style — the
   same inherit-or-override rule as geometry. Syntax-highlight colors, bold
   spans, links, and footnote markers are therefore explicit; ordinary body
@@ -472,11 +545,31 @@ editable.
   1 pt); paragraph `space_before` uses `TextSpacing` and permits zero.
   `BulletCharacter` rejects whitespace and control characters.
 - Measured list bounds are `a:buAutoNum/@startAt` 1..=32767 and `lvl` 0..=8.
-  If any item's number would leave 1..=32767, Task 13 emits the whole list as
-  literal number text with an explicit `a:buNone`.
-  Deeper-than-nine nesting is emitted at level nine (`lvl="8"`).
-  Each fallback returns a structured page/slot emission `note:` in
-  `PptxOutput`, once per logical slide with no repeats from step copies.
+  The page is the only authority on an item the package cannot number: the
+  measurer reports it as marker style `none` and its glyph stays in the
+  background image (see "List markers"), so no number text is ever
+  synthesised and the Rust validator rejects an out-of-range native ordinal
+  on the wire. Such an item is emitted with `a:buNone`, keeping its level and
+  indent. Every natively numbered item of a list carries the same `startAt`,
+  the ordinal of the first item of its consecutive native run (the form
+  PowerPoint itself writes; a differing `startAt` starts a new sequence),
+  inherited when it equals the layout's level style. Any same-level
+  paragraph that is not natively numbered with the same scheme (a
+  continuation paragraph, a plain paragraph between two lists, a `none`
+  item) ends the run, and the next item starts a run at its own ordinal, so
+  `1., 2., continuation, 3.` writes `startAt` 1, 1, none, 3. Measured in
+  PowerPoint for Mac (2026-12-04, ten outlined text boxes): paragraphs with
+  the same `startAt` count on (3, 4, 5); a differing or omitted `startAt`
+  starts a new sequence at that value; a same-level `a:buNone` paragraph
+  interrupts the count (1, 2, plain, then 1 again), while a deeper-level
+  paragraph (bullet, number, or plain) does not; a scheme change starts a
+  new sequence. So a new list after a plain paragraph restarts by itself,
+  and the item after a continuation needs its own ordinal. Two same-scheme, same-start ordered lists with nothing
+  between them merge into one sequence in PowerPoint; that is a `warning:`
+  naming the slide and slot, never silent.
+  Deeper-than-nine nesting is emitted at level nine (`lvl="8"`) with a
+  structured page/slot emission `note:` in `PptxOutput`, once per logical
+  slide with no repeats from step copies.
   Fixtures cover start 0, start 32768, start 32767 with two items crossing the
   upper bound, and depth ten, including exclusion from style/bullet modes.
 - Measured Transitional run order supports `a:highlight` after fill/effect
@@ -489,8 +582,9 @@ For each page Chrome captures the slide twice-separated: the measurement pass,
 then a **background pass** in which everything reproduced as a shape is
 hidden. The rule for hiding is per element and principled:
 
-- an element that becomes its own shape (table, picture, raster, code block
-  box) is hidden entirely **iff** its box decoration is representable as shape
+- an element that becomes its own shape (table, picture, raster; a code
+  block's box becomes a separate rectangle below its text shape, Task 13
+  review decision) is hidden entirely **iff** its box decoration is representable as shape
   properties (solid background, solid uniform border, uniform radius); its
   fill/border then ride the shape's `spPr`. Otherwise (gradient, shadow,
   image background) only its content is hidden and the decoration stays in
@@ -564,7 +658,8 @@ hidden. The rule for hiding is per element and principled:
   `list-item` stays (measured: Chrome computes `none` for all three on plain
   lists); decimal numbers outside 1..=32767 (OOXML `startAt`), Roman outside
   1..=3999 and alphabetic outside 1..=26 stay (beyond `z` CSS continues `aa`,
-  `ab`; PowerPoint's scheme is unmeasured, Task 13 may widen the cap); a
+  `ab`; PowerPoint for Mac draws `aa.`, `bb.`, `cc.` there, measured
+  2026-12-03, so the cap is final); a
   `reversed` list or one with `li[value]` stays (native numbering cannot
   count down or jump); `lower-latin`/`upper-latin` are the
   alphabetic styles. A retained item hides `::first-letter`/`::first-line`
@@ -1013,9 +1108,18 @@ line breaks.
   answer.
 - Planning diagnostics are reported once per logical slide and fragment, not
   once per reveal-step page.
-- Open measurement for Task 13: with `lang: ja`, Chrome draws the generic
-  `monospace` with `Osaka` (Osaka-Mono's family name) on macOS; how
-  PowerPoint draws a typeface named `Osaka` is not measured yet.
+- With `lang: ja`, Chrome draws the generic `monospace` with `Osaka`
+  (Osaka-Mono's family name) on macOS. PowerPoint for Mac draws typefaces
+  named `Osaka` and `Osaka-Mono` with the real fonts (measured 2026-12-03
+  against a nonexistent face on the same slide), so the name is written
+  unchanged with no warning.
+
+- The measurement document lays out without scrollbars
+  (`html { scrollbar-width: none }`). A `captureBeyondViewport` screenshot
+  makes Chromium hide scrollbars; with Linux's classic 15px scrollbar the
+  `<html>` box was 1265px wide when measured and 1280px after the first
+  background capture, so the capture layout guard failed every multi-page
+  deck from its second page (measured in a Linux container, 2026-12-04).
 
 ## CLI
 

@@ -35,14 +35,24 @@ function lineGroups(rects: DOMRect[]): DOMRect[] {
   return lines;
 }
 
-function lineCount(rects: DOMRect[], excludedRects: DOMRect[]): number {
+/** Count visual lines, flagging asymmetric midpoint overlap as ambiguous. */
+export function textLineGeometry(rects: DOMRect[], excludedRects: DOMRect[]): { count: number; ambiguous: boolean } {
   const ordinary = lineGroups(rects);
   const separate = excludedRects.filter((rect) => {
     const midpoint = rect.top + rect.height / 2;
     return ordinary.every((line) => midpoint < line.top || midpoint > line.bottom);
   });
+  const glyphs = [...rects, ...excludedRects].filter((rect) => rect.height > 0);
+  const containsMidpoint = (rect: DOMRect, other: DOMRect): boolean => {
+    const midpoint = other.top + other.height / 2;
+    return midpoint >= rect.top && midpoint < rect.bottom;
+  };
+  // A tall inline can swallow another line's midpoint. Such geometry cannot
+  // prove that the paragraph is unwrapped, even when grouping finds one line.
+  const ambiguous = glyphs.some((rect, index) => glyphs.some((other, otherIndex) => otherIndex > index
+    && containsMidpoint(rect, other) !== containsMidpoint(other, rect)));
   // Excluded-only visual lines still count, including when all text is excluded.
-  return ordinary.length + lineGroups(separate).length;
+  return { count: ordinary.length + lineGroups(separate).length, ambiguous };
 }
 
 type ProbeRole = "start-top" | "start-bottom" | "end";
@@ -84,52 +94,65 @@ function segment({ source }: LineBoxInput, context: Context): { start: Node | nu
   return { start: nodes[0], end: nodes.at(-1)!.nextSibling, range };
 }
 
-export function measureLineBoxes(pending: LineBoxInput[], guards: Element[], context: Context): LineBox[] {
+/**
+ * Check vertical layout at read() return. Line-box probes are still present then;
+ * slot width probes have been removed, so only their persistent effects are seen.
+ */
+export function guardMeasurementProbes<T>(ranges: Range[], guards: Element[],
+  context: { slide: Element; inlineSlot: boolean }, read: () => T): T {
   const vertical = (rect: DOMRect): number[] => [rect.top, rect.height];
   const contentRects = (range: Range): number[][] => Array.from(range.getClientRects())
     .filter((rect) => rect.width !== 0 || rect.height !== 0) // Ignore the probes' zero-size rects.
     .map(vertical);
   const changed = (current: number[][], before: number[][]): boolean => current.length !== before.length
     || current.some((rect, index) => rect.some((value, side) => !Number.isFinite(value) || value !== before[index][side]));
-  const segments = pending.map((entry) => entry.hasText ? segment(entry, context) : undefined);
-  const empty = pending.map(({ source, noLine }, index) => segments[index]
-    ? undefined : context.emptyBox(source, noLine));
   // Chrome 158: probes at inline-slot edges can break kerning across adjacent text
   // shaping runs, shifting glyphs horizontally without changing their line structure.
   // Guard vertical geometry exactly; horizontal output uses glyphs captured before insertion.
-  const rangeRects = segments.map((entry) => entry && contentRects(entry.range));
+  const rangeRects = ranges.map(contentRects);
   const rootRects = guards.map((element) => vertical(element.getBoundingClientRect()));
   const scrollHeight = context.slide.scrollHeight;
+  const result = read();
+  if (guards.some((element, index) => vertical(element.getBoundingClientRect())
+    .some((value, side) => !Number.isFinite(value) || value !== rootRects[index][side]))
+    || ranges.some((range, index) => changed(contentRects(range), rangeRects[index]))
+    || context.slide.scrollHeight !== scrollHeight) {
+    throw new Error(context.inlineSlot
+      ? "measurement probe changed layout at an inline-slot fragment edge "
+        + "(a line that only just fits re-wrapped when the shaping run was split); "
+        + "give the slot a little more room or keep one fragment per inline slot"
+      : "measurement probe changed layout");
+  }
+  return result;
+}
+
+export function measureLineBoxes(pending: LineBoxInput[], guards: Element[], context: Context): LineBox[] {
+  const segments = pending.map((entry) => entry.hasText ? segment(entry, context) : undefined);
+  const empty = pending.map(({ source, noLine }, index) => segments[index]
+    ? undefined : context.emptyBox(source, noLine));
   const probes: HTMLSpanElement[] = [];
   try {
-    const pairs = segments.map((edge, index) => {
-      if (!edge) return undefined;
-      const top = probe(context, probes, "start-top");
-      const startBottom = probe(context, probes, "start-bottom");
-      const bottom = probe(context, probes, "end");
-      const container = pending[index].source.element;
-      container.insertBefore(top, edge.start);
-      container.insertBefore(startBottom, edge.start);
-      container.insertBefore(bottom, edge.end);
-      return { top, startBottom, bottom };
-    });
-    if (guards.some((element, index) => vertical(element.getBoundingClientRect())
-      .some((value, side) => !Number.isFinite(value) || value !== rootRects[index][side]))
-      || segments.some((edge, index) => edge && changed(contentRects(edge.range), rangeRects[index]!))
-      || context.slide.scrollHeight !== scrollHeight) {
-      throw new Error(pending.some(({ source }) => source.range)
-        ? "measurement probe changed layout at an inline-slot fragment edge "
-          + "(a line that only just fits re-wrapped when the shaping run was split); "
-          + "give the slot a little more room or keep one fragment per inline slot"
-        : "measurement probe changed layout");
-    }
+    const pairs = guardMeasurementProbes(segments.flatMap((entry) => entry ? [entry.range] : []), guards,
+      { slide: context.slide, inlineSlot: pending.some(({ source }) => source.range) }, () => {
+        return segments.map((edge, index) => {
+          if (!edge) return undefined;
+          const top = probe(context, probes, "start-top");
+          const startBottom = probe(context, probes, "start-bottom");
+          const bottom = probe(context, probes, "end");
+          const container = pending[index].source.element;
+          container.insertBefore(top, edge.start);
+          container.insertBefore(startBottom, edge.start);
+          container.insertBefore(bottom, edge.end);
+          return { top, startBottom, bottom };
+        });
+      });
     return pending.map(({ source, rects, excludedRects, glyphs }, index) => {
       const pair = pairs[index];
       if (!pair) return empty[index]!;
       if (Object.values(pair).some((element) => !element.getClientRects().length)) {
         throw new Error("measurement probe is not rendered");
       }
-      const count = lineCount(rects, excludedRects);
+      const { count } = textLineGeometry(rects, excludedRects);
       const ordinary = rects.find((rect) => rect.height > 0);
       const domFirst = glyphs.find((rect) => rect.height > 0);
       if (!count || !domFirst) throw new Error("measurement probe found no glyph lines");

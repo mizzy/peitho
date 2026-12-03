@@ -85,6 +85,12 @@ pub fn render_pptx_diagnostic(
         DiagnosticSeverity::Warning => style.warning(),
     };
     let message = match &diagnostic.kind {
+        DiagnosticKind::AdjacentOrderedLists => "adjacent ordered lists are numbered as one list in PowerPoint".into(),
+        DiagnosticKind::ListLevelClamped { .. } => "list nesting exceeds nine levels; nesting and numbering beyond level nine are flattened".into(),
+        DiagnosticKind::ForbiddenXmlCharacters { characters } => {
+            let characters = characters.iter().map(|c| format!("U+{:04X}", u32::from(*c))).collect::<Vec<_>>().join(", ");
+            format!("removed characters forbidden in XML 1.0: {characters}")
+        }
         DiagnosticKind::UnfilledSlot { layout, slot } => format!("layout {layout:?}, slot {slot:?}: no slide fills this slot; no placeholder is created"),
         DiagnosticKind::RasterizedFragment => "content is rasterized as a picture".into(),
         DiagnosticKind::Decoration { kind, detail } => {
@@ -321,6 +327,63 @@ mod tests {
             ] {
                 assert!(rendered.contains(text), "{rendered}");
             }
+        }
+    }
+
+    #[test]
+    fn pptx_emission_notes_use_the_existing_label_renderer() {
+        use peitho_core::pptx::{
+            capture::{CaptureDiagnostic, DiagnosticKind},
+            measure::MeasurementLocation,
+        };
+        for (kind, expected) in [
+            (
+                DiagnosticKind::ListLevelClamped { list: 9 },
+                "nesting and numbering beyond level nine are flattened",
+            ),
+            (
+                DiagnosticKind::ForbiddenXmlCharacters {
+                    characters: vec!['\u{b}', '\u{c}', '\u{fffe}'],
+                },
+                "U+000B, U+000C, U+FFFE",
+            ),
+        ] {
+            let diagnostic = CaptureDiagnostic {
+                location: MeasurementLocation::Slot {
+                    key: "slide".into(),
+                    step: 2,
+                    slot: "body".into(),
+                },
+                kind,
+            };
+            for style in [LabelStyle::PLAIN, LabelStyle::COLORED] {
+                let text = render_pptx_diagnostic(&diagnostic, style);
+                assert!(text.starts_with(style.note()));
+                assert!(text.contains("slide 'slide' step 2, slot 'body'"));
+                assert!(text.contains(expected), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn pptx_adjacent_ordered_lists_use_a_located_warning() {
+        use peitho_core::pptx::{
+            capture::{CaptureDiagnostic, DiagnosticKind},
+            measure::MeasurementLocation,
+        };
+        let diagnostic = CaptureDiagnostic {
+            location: MeasurementLocation::Slot {
+                key: "lists".into(),
+                step: 0,
+                slot: "body".into(),
+            },
+            kind: DiagnosticKind::AdjacentOrderedLists,
+        };
+        for style in [LabelStyle::PLAIN, LabelStyle::COLORED] {
+            assert_eq!(render_pptx_diagnostic(&diagnostic, style), format!(
+                "{}slide 'lists' step 0, slot 'body': adjacent ordered lists are numbered as one list in PowerPoint",
+                style.warning()
+            ));
         }
     }
 

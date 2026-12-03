@@ -831,13 +831,19 @@ var PeithoPptxMeasure = (() => {
     }
     return lines;
   }
-  function lineCount(rects, excludedRects) {
+  function textLineGeometry(rects, excludedRects) {
     const ordinary = lineGroups(rects);
     const separate = excludedRects.filter((rect) => {
       const midpoint = rect.top + rect.height / 2;
       return ordinary.every((line) => midpoint < line.top || midpoint > line.bottom);
     });
-    return ordinary.length + lineGroups(separate).length;
+    const glyphs = [...rects, ...excludedRects].filter((rect) => rect.height > 0);
+    const containsMidpoint = (rect, other) => {
+      const midpoint = other.top + other.height / 2;
+      return midpoint >= rect.top && midpoint < rect.bottom;
+    };
+    const ambiguous = glyphs.some((rect, index) => glyphs.some((other, otherIndex) => otherIndex > index && containsMidpoint(rect, other) !== containsMidpoint(other, rect)));
+    return { count: ordinary.length + lineGroups(separate).length, ambiguous };
   }
   function probe(context, probes, role) {
     const element = context.doc.createElement("span");
@@ -881,38 +887,49 @@ var PeithoPptxMeasure = (() => {
     range.setEndAfter(nodes.at(-1));
     return { start: nodes[0], end: nodes.at(-1).nextSibling, range };
   }
-  function measureLineBoxes(pending, guards, context) {
+  function guardMeasurementProbes(ranges, guards, context, read) {
     const vertical = (rect) => [rect.top, rect.height];
     const contentRects = (range) => Array.from(range.getClientRects()).filter((rect) => rect.width !== 0 || rect.height !== 0).map(vertical);
     const changed = (current, before) => current.length !== before.length || current.some((rect, index) => rect.some((value, side) => !Number.isFinite(value) || value !== before[index][side]));
-    const segments = pending.map((entry) => entry.hasText ? segment(entry, context) : void 0);
-    const empty = pending.map(({ source, noLine }, index) => segments[index] ? void 0 : context.emptyBox(source, noLine));
-    const rangeRects = segments.map((entry) => entry && contentRects(entry.range));
+    const rangeRects = ranges.map(contentRects);
     const rootRects = guards.map((element) => vertical(element.getBoundingClientRect()));
     const scrollHeight = context.slide.scrollHeight;
+    const result = read();
+    if (guards.some((element, index) => vertical(element.getBoundingClientRect()).some((value, side) => !Number.isFinite(value) || value !== rootRects[index][side])) || ranges.some((range, index) => changed(contentRects(range), rangeRects[index])) || context.slide.scrollHeight !== scrollHeight) {
+      throw new Error(context.inlineSlot ? "measurement probe changed layout at an inline-slot fragment edge (a line that only just fits re-wrapped when the shaping run was split); give the slot a little more room or keep one fragment per inline slot" : "measurement probe changed layout");
+    }
+    return result;
+  }
+  function measureLineBoxes(pending, guards, context) {
+    const segments = pending.map((entry) => entry.hasText ? segment(entry, context) : void 0);
+    const empty = pending.map(({ source, noLine }, index) => segments[index] ? void 0 : context.emptyBox(source, noLine));
     const probes = [];
     try {
-      const pairs = segments.map((edge, index) => {
-        if (!edge) return void 0;
-        const top = probe(context, probes, "start-top");
-        const startBottom = probe(context, probes, "start-bottom");
-        const bottom = probe(context, probes, "end");
-        const container = pending[index].source.element;
-        container.insertBefore(top, edge.start);
-        container.insertBefore(startBottom, edge.start);
-        container.insertBefore(bottom, edge.end);
-        return { top, startBottom, bottom };
-      });
-      if (guards.some((element, index) => vertical(element.getBoundingClientRect()).some((value, side) => !Number.isFinite(value) || value !== rootRects[index][side])) || segments.some((edge, index) => edge && changed(contentRects(edge.range), rangeRects[index])) || context.slide.scrollHeight !== scrollHeight) {
-        throw new Error(pending.some(({ source }) => source.range) ? "measurement probe changed layout at an inline-slot fragment edge (a line that only just fits re-wrapped when the shaping run was split); give the slot a little more room or keep one fragment per inline slot" : "measurement probe changed layout");
-      }
+      const pairs = guardMeasurementProbes(
+        segments.flatMap((entry) => entry ? [entry.range] : []),
+        guards,
+        { slide: context.slide, inlineSlot: pending.some(({ source }) => source.range) },
+        () => {
+          return segments.map((edge, index) => {
+            if (!edge) return void 0;
+            const top = probe(context, probes, "start-top");
+            const startBottom = probe(context, probes, "start-bottom");
+            const bottom = probe(context, probes, "end");
+            const container = pending[index].source.element;
+            container.insertBefore(top, edge.start);
+            container.insertBefore(startBottom, edge.start);
+            container.insertBefore(bottom, edge.end);
+            return { top, startBottom, bottom };
+          });
+        }
+      );
       return pending.map(({ source, rects, excludedRects, glyphs }, index) => {
         const pair = pairs[index];
         if (!pair) return empty[index];
         if (Object.values(pair).some((element) => !element.getClientRects().length)) {
           throw new Error("measurement probe is not rendered");
         }
-        const count = lineCount(rects, excludedRects);
+        const { count } = textLineGeometry(rects, excludedRects);
         const ordinary = rects.find((rect) => rect.height > 0);
         const domFirst = glyphs.find((rect) => rect.height > 0);
         if (!count || !domFirst) throw new Error("measurement probe found no glyph lines");
@@ -1072,7 +1089,7 @@ var PeithoPptxMeasure = (() => {
       const lateError = root.getAttribute(ERROR) ?? root.getAttribute("data-peitho-pptx-error");
       if (lateError !== null) stateError(`document failed: ${lateError}`);
       if (now.length !== guard.before.length || now.some((rect, index) => rect.some((value, side) => !Number.isFinite(value) || value !== guard.before[index][side]))) {
-        fail("PptxCaptureLayoutError", `${guard.label}: capture changed measured layout`);
+        fail("PptxCaptureLayoutError", `${guard.label}: capture changed measured layout; recorded=${JSON.stringify(guard.before)} current=${JSON.stringify(now)}`);
       }
     }
   }
@@ -1417,6 +1434,33 @@ ${rules.join("\n")}
   var BLOCK = `${PARAGRAPH},ul,ol,li,blockquote,table,thead,tbody,tfoot,tr,div,figure`;
   var CELL_PADDING_ROUNDING_PX = 1 / 32;
   var SIDES = ["Left", "Top", "Right", "Bottom"];
+  function isContentSized(container, actual, probeWidth, contentBox, cache) {
+    let contentSized = cache.get(container);
+    if (contentSized === void 0) {
+      const probe2 = container.ownerDocument.createElement("span");
+      probe2.setAttribute("data-peitho-measure-probe", "slot-frame");
+      probe2.style.setProperty("all", "initial", "important");
+      for (const [property, value] of Object.entries({
+        position: "static",
+        display: "block",
+        width: `${probeWidth}px`,
+        height: "0px",
+        margin: "0px",
+        padding: "0px",
+        border: "0px",
+        visibility: "hidden",
+        overflow: "hidden"
+      })) probe2.style.setProperty(property, value, "important");
+      container.append(probe2);
+      try {
+        contentSized = contentBox(container).w > actual.w;
+        cache.set(container, contentSized);
+      } finally {
+        probe2.remove();
+      }
+    }
+    return contentSized;
+  }
   var MeasurementError = class extends Error {
   };
   var PptxMarkerPaintError = class extends MeasurementError {
@@ -1551,6 +1595,7 @@ ${rules.join("\n")}
     doc;
     win;
     capturePages;
+    slotContentSized = /* @__PURE__ */ new WeakMap();
     styles = /* @__PURE__ */ new Map();
     colors = /* @__PURE__ */ new Map();
     normalLineHeights = /* @__PURE__ */ new Map();
@@ -1810,9 +1855,10 @@ ${rules.join("\n")}
             throw new Error("inline slots require boundary comments for fragment content");
           }
         }
-        const fragments = Array.from(sources.values(), (fragment) => this.fragment(fragment, accepts === "image"));
-        const frame = union(roots.map((root) => this.slotFrame(root, accepts === "inline")));
+        const imageSlot = accepts === "image";
+        const frame = union(roots.map((root) => this.slotFrame(root, accepts === "inline", imageSlot)));
         if (frame === null) throw new Error("Slot has no DOM frame roots");
+        const fragments = Array.from(sources.values(), (fragment) => this.fragment(fragment, imageSlot, frame));
         return { name, frame, fragments };
       });
     }
@@ -1829,18 +1875,42 @@ ${rules.join("\n")}
       const rect = this.rect(element);
       return rect.w > 0 && rect.h > 0;
     }
-    slotFrame(element, inline) {
-      if (!inline && this.generatesBox(element)) return this.rect(element);
-      let block = element.parentElement;
-      while (block && this.slide.contains(block)) {
-        if (this.generatesBox(block) && (!inline || !this.style(block).display.startsWith("inline"))) {
-          const frame = this.contentBox(block);
-          if (frame.w > 0 && frame.h > 0) return frame;
-        }
-        if (block === this.slide) break;
-        block = block.parentElement;
+    /**
+     * Text-frame heuristic with a definite slide-wide probe. An intrinsic-minimum
+     * track item (1fr, or flex: 1 with min-width: auto) can grow under the probe and
+     * climb to its container. A content-sized candidate's max-width is not kept as
+     * the frame width. These limits affect placeholder editing room only: signed
+     * paragraph margins and shape extension preserve rendered text positions.
+     * With max-width on a content-sized wrapper, the frame can differ between
+     * slides of one layout depending on whether the text reaches the maximum.
+     * Rendering stays exact; such slides carry a per-slide a:xfrm.
+     */
+    slotFrame(element, inline, imageSlot) {
+      const guards = [];
+      for (let ancestor = element; ancestor && this.slide.contains(ancestor); ancestor = ancestor.parentElement) {
+        guards.push(ancestor);
+        if (ancestor === this.slide) break;
       }
-      throw new Error("Slot has no frame ancestor inside its slide");
+      const range = this.doc.createRange();
+      range.selectNodeContents(element);
+      return guardMeasurementProbes([range], guards, { slide: this.slide, inlineSlot: inline }, () => {
+        let candidate = inline ? element.parentElement : element;
+        while (candidate && this.slide.contains(candidate)) {
+          if (this.generatesBox(candidate) && (!inline || !this.style(candidate).display.startsWith("inline"))) {
+            const frame = this.contentBox(candidate);
+            if (frame.w > 0 && frame.h > 0 && (candidate === this.slide || imageSlot || this.style(candidate).display === "table-cell" || !isContentSized(
+              candidate,
+              frame,
+              this.contentBox(this.slide).w,
+              (element2) => this.contentBox(element2),
+              this.slotContentSized
+            ))) return frame;
+          }
+          if (candidate === this.slide) break;
+          candidate = candidate.parentElement;
+        }
+        throw new Error("Slot has no frame ancestor inside its slide");
+      });
     }
     contentBox(element) {
       const rect = this.rect(element);
@@ -1853,7 +1923,7 @@ ${rules.join("\n")}
         h: Math.max(0, rect.h - inset[1] - inset[3])
       };
     }
-    fragment(source, imageSlot) {
+    fragment(source, imageSlot, body) {
       return this.within(`fragment ${source.id}`, () => {
         this.fragmentClipsText = false;
         const guards = source.roots.length ? source.roots : Array.from(new Set(source.ranges.map((range) => {
@@ -1861,7 +1931,7 @@ ${rules.join("\n")}
           const element2 = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
           return element2.closest("[data-peitho-slot]");
         })));
-        const walker = new TextMeasurement(this, guards, source);
+        const walker = new TextMeasurement(this, guards, source, body);
         const first = source.roots[0] ?? source.ranges[0]?.startContainer;
         const element = first.nodeType === Node.ELEMENT_NODE ? first : first.parentElement;
         const raster = source.roots.some((root) => root.hasAttribute("data-peitho-pptx-raster"));
@@ -1887,7 +1957,7 @@ ${rules.join("\n")}
           if (src === null) throw new Error("picture img is missing src");
           content = { kind: "picture", src };
         } else {
-          content = { kind: "text", paragraphs: walker.read(source) };
+          content = { kind: "text", paragraphs: walker.read(source), textEndPx: 0 };
         }
         const rects = source.roots.filter((root) => this.generatesBox(root)).map((root) => this.rect(root));
         for (const range of source.ranges) {
@@ -1900,7 +1970,10 @@ ${rules.join("\n")}
         const bounds = union(rects);
         const hidden = walker.unpainted || source.roots.some((root) => !this.painted(root));
         const rect = hidden || bounds === null || bounds.w <= 0 || bounds.h <= 0 ? null : bounds;
-        if (content.kind === "text" && rect !== null) walker.place(rect);
+        if (content.kind === "text") {
+          if (rect === null) content.paragraphs = [];
+          else content.textEndPx = walker.place(rect);
+        }
         const measured = {
           id: source.id,
           rect,
@@ -1989,7 +2062,7 @@ ${rules.join("\n")}
         const authoredType = style.listStyleType;
         const wireType = authoredType === "lower-latin" ? "lower-alpha" : authoredType === "upper-latin" ? "upper-alpha" : authoredType;
         const type = supported.find((type2) => type2 === wireType);
-        const paint = isListItem(element) && !image && normal && type && ["font-family", "font-size", "font-weight", "font-style"].every((property) => markerStyle.getPropertyValue(property) === style.getPropertyValue(property)) && (!numberedMarker(type) || !this.hasListCounterOverride(element) && supportedOrdinal(type, ordinal(element, element.parentElement))) && this.defaultCounterStyle(authoredType) ? { style: type, color: this.color(this.textFill(markerStyle), this.opacity(element) * Number(markerStyle.opacity || "1")) } : { style: "none" };
+        const paint = isListItem(element) && !image && normal && type && this.normalizedTextAlign(style) === "left" && style.listStylePosition === "outside" && ["font-family", "font-size", "font-weight", "font-style"].every((property) => markerStyle.getPropertyValue(property) === style.getPropertyValue(property)) && (!numberedMarker(type) || !this.hasListCounterOverride(element) && supportedOrdinal(type, ordinal(element, element.parentElement))) && this.defaultCounterStyle(authoredType) ? { style: type, color: this.color(this.textFill(markerStyle), this.opacity(element) * Number(markerStyle.opacity || "1")) } : { style: "none" };
         const glyph = normal && !image && !!style.listStyleType && style.listStyleType !== "none" || !normal && content !== "none" && (quotedContent(content)?.trim().length ?? 1) > 0;
         marker = { pseudo, paint, retainedGlyph: paint.style === "none" && glyph };
       }
@@ -2530,7 +2603,13 @@ ${rules.join("\n")}
       }
       throw new Error("paragraph has no block container");
     }
-    measureLines(pending, guards) {
+    measureLines(pending, guards, body) {
+      for (const entry of pending) {
+        const origin = entry.body ?? body;
+        const container = this.contentBox(this.blockContainer(entry.source.element));
+        entry.paragraph.marginLeftPx = container.x - origin.x;
+        entry.paragraph.marginRightPx = origin.x + origin.w - (container.x + container.w);
+      }
       return measureLineBoxes(pending.map((entry, index) => ({
         ...entry,
         hasText: entry.paragraph.runs.some((run) => run.text.length > 0),
@@ -2548,15 +2627,16 @@ ${rules.join("\n")}
         }
       });
     }
-    paragraph(source, runs, rects) {
+    paragraph(source, runs) {
       const style = this.style(source.element);
       const align = this.textAlign(style);
-      const left = source.range && rects.length ? Math.min(...rects.map((rect) => rect.left)) - this.origin.left : this.contentBox(source.element).x;
       return {
         align,
         level: 0,
         list: null,
-        marginLeftPx: left,
+        softWrapped: true,
+        marginLeftPx: 0,
+        marginRightPx: 0,
         spaceBeforePx: 0,
         linePitchPx: 0,
         runs
@@ -2647,7 +2727,6 @@ ${rules.join("\n")}
   var RunBuilder = class {
     runs = [];
     breaks = 0;
-    terminal = null;
     space = null;
     push(text, style, href) {
       if (!text) return;
@@ -2655,7 +2734,6 @@ ${rules.join("\n")}
       this.space = null;
       this.runs.push({ text, style, href, breakBefore: this.breaks });
       this.breaks = 0;
-      this.terminal = null;
     }
     collapse(text, style, href) {
       const collapsed = text.replace(/[\t\n\r\f ]+/g, " ");
@@ -2663,23 +2741,22 @@ ${rules.join("\n")}
       this.push(collapsed.replace(/^ | $/g, ""), style, href);
       if (collapsed.endsWith(" ")) this.space = { style, href };
     }
-    lineBreak(kind) {
+    lineBreak() {
       this.breaks += 1;
       this.space = null;
-      this.terminal = kind;
     }
     text(text, style, href, collapse, code) {
       if (code || ["preserve", "break-spaces", "preserve-breaks"].includes(collapse)) {
         text.split(/\r\n|[\n\r]/).forEach((part, index) => {
-          if (index) this.lineBreak("text");
+          if (index) this.lineBreak();
           if (collapse === "preserve-breaks" && !code) this.collapse(part, style, href);
           else this.push(part, style, href);
         });
       } else if (collapse === "preserve-spaces") this.push(text.replace(/\r\n|[\t\n\r\f]/g, " "), style, href);
       else this.collapse(text, style, href);
     }
-    finish(style, code, record) {
-      if (this.breaks && (this.terminal === "br" || code && this.terminal === "text")) this.breaks -= 1;
+    finish(style, record) {
+      if (this.breaks) this.breaks -= 1;
       if (this.breaks) this.runs.push({ text: "", style: style(), href: null, breakBefore: this.breaks });
       const merged = [];
       for (const run of this.runs) {
@@ -2692,17 +2769,20 @@ ${rules.join("\n")}
     }
   };
   var TextMeasurement = class {
-    constructor(measurement, guards, source) {
+    constructor(measurement, guards, source, body) {
       this.measurement = measurement;
       this.guards = guards;
       this.source = source;
+      this.body = body;
     }
     measurement;
     guards;
     source;
+    body;
     unpainted = false;
     rangeGeometry = /* @__PURE__ */ new Map();
     paragraphs = [];
+    textBottom;
     itemCounts = /* @__PURE__ */ new Map();
     startedLists = /* @__PURE__ */ new Map();
     pending = [];
@@ -2730,12 +2810,15 @@ ${rules.join("\n")}
       const style = this.measurement.style(element);
       const entries = this.pending.slice(start);
       const left = rect.x + px(style.paddingLeft, "cell padding-left");
-      for (const { paragraph } of entries) paragraph.marginLeftPx -= left;
+      const right = rect.x + rect.w - px(style.paddingRight, "cell padding-right");
+      for (const entry of entries) {
+        entry.body = { x: left, y: rect.y, w: right - left, h: rect.h };
+      }
       entries[0].cellTop = rect.y + px(style.paddingTop, "cell padding-top");
       return entries.map(({ paragraph }) => paragraph);
     }
     finish() {
-      const boxes = this.measurement.measureLines(this.pending, this.guards);
+      const boxes = this.measurement.measureLines(this.pending, this.guards, this.body);
       let previous;
       for (const [index, entry] of this.pending.entries()) {
         const { paragraph, cellTop, source } = entry;
@@ -2744,15 +2827,14 @@ ${rules.join("\n")}
         const gap = top - (cellTop ?? previous ?? 0);
         paragraph.spaceBeforePx = cellTop !== void 0 && gap < 0 && gap > -CELL_PADDING_ROUNDING_PX ? 0 : gap;
         previous = bottom;
+        this.textBottom = bottom;
         if (source.range) Object.assign(this.rangeGeometry.get(source.range), { top, bottom });
       }
     }
-    /** Apply the final fragment union after every probe has been removed. */
+    /** Vertical offsets use the fragment union; columns already use the body box. */
     place(origin) {
-      for (const [index, paragraph] of this.paragraphs.entries()) {
-        paragraph.marginLeftPx -= origin.x;
-        if (index === 0) paragraph.spaceBeforePx -= origin.y;
-      }
+      if (this.paragraphs[0]) this.paragraphs[0].spaceBeforePx -= origin.y;
+      return this.textBottom === void 0 ? 0 : this.textBottom - origin.y;
     }
     block(element, code = false, listOwnership = true) {
       if (element.closest(REVEAL_HIDDEN)) return;
@@ -2807,7 +2889,8 @@ ${rules.join("\n")}
         if (node.nodeType === Node.ELEMENT_NODE) {
           this.measurement.assertTextElement(element);
           if (element.matches("br")) {
-            builder.lineBreak("br");
+            if (!element.getClientRects().length) return;
+            builder.lineBreak();
             const range = element.ownerDocument.createRange();
             range.selectNode(element);
             const boxes = Array.from(range.getClientRects());
@@ -2840,7 +2923,6 @@ ${rules.join("\n")}
       return {
         runs: builder.finish(
           () => style(source.element),
-          source.code,
           (runStyle) => this.measurement.recordRunStyle(runStyle)
         ),
         rects,
@@ -2853,8 +2935,13 @@ ${rules.join("\n")}
       if (this.measurement.style(source.element).direction === "rtl") {
         throw new Error("right-to-left text is not supported by pptx export yet");
       }
+      if (this.measurement.style(source.element).textAlignLast !== "auto") throw new Error("text-align-last is not supported by pptx export yet");
       const { runs, rects, excludedRects, glyphs, revealSkipped } = this.readRuns(source);
-      const paragraph = this.measurement.paragraph(source, runs, glyphs);
+      const paragraph = this.measurement.paragraph(source, runs);
+      const forcedLines = 1 + runs.reduce((total, run) => total + run.breakBefore, 0);
+      const { count: lines, ambiguous } = textLineGeometry(rects, excludedRects);
+      const uncertain = ambiguous || glyphs.some((rect) => ![rect.top, rect.bottom, rect.height].every(Number.isFinite)) || runs.length > 0 && lines < forcedLines;
+      paragraph.softWrapped = uncertain || lines > forcedLines;
       if (source.range) this.rangeGeometry.set(source.range, {
         rects: revealSkipped ? glyphs : Array.from(source.range.getClientRects()),
         top: 0,
@@ -2981,6 +3068,7 @@ ${rules.join("\n")}
   <title>Peitho PPTX Measurement</title>
   <style>
     :root { --peitho-canvas-width: 1280px; --peitho-canvas-height: 720px; --peitho-canvas-aspect: 16 / 9; }
+    html { scrollbar-width: none; }
     html, body { margin: 0; padding: 0; }
     body, .peitho-slide-wrap { width: 1280px; }
     .peitho-slide-wrap { height: 720px; overflow: hidden; }

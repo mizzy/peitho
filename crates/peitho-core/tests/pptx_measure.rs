@@ -21,6 +21,33 @@ use peitho_core::pptx::capture::{
 use peitho_core::pptx::links::{LinkTarget, PlainTextReason};
 
 #[test]
+fn pptx_soft_wrapped_is_a_required_boolean_for_every_paragraph() {
+    use peitho_core::pptx::measure::MeasuredParagraph;
+
+    for value in [json!(false), json!(true)] {
+        let mut p = paragraph("Text");
+        p["softWrapped"] = value.clone();
+        assert_eq!(
+            serde_json::from_value::<MeasuredParagraph>(p)
+                .unwrap()
+                .soft_wrapped,
+            value.as_bool().unwrap()
+        );
+    }
+    let mut missing = paragraph("Text");
+    missing.as_object_mut().unwrap().remove("softWrapped");
+    assert!(serde_json::from_value::<MeasuredParagraph>(missing)
+        .unwrap_err()
+        .to_string()
+        .contains("softWrapped"));
+    for value in [Value::Null, json!(0), json!("false"), json!([]), json!({})] {
+        let mut p = paragraph("Text");
+        p["softWrapped"] = value;
+        assert!(serde_json::from_value::<MeasuredParagraph>(p).is_err());
+    }
+}
+
+#[test]
 fn pptx_only_ir_empty_slots_can_have_a_required_null_frame() {
     let deck = render(BASELINE);
     let mut value = serde_json::to_value(baseline()).unwrap();
@@ -44,7 +71,8 @@ fn pptx_boxless_empty_fragment_requires_explicit_null_and_never_zero_some() {
     let deck = render("# \n");
     let mut p = page("slide-1", 0, vec![], vec![]);
     p["slots"][0]["fragments"][0]["content"] = text("");
-    p["slots"][0]["fragments"][0]["content"]["paragraphs"][0]["runs"] = json!([]);
+    p["slots"][0]["fragments"][0]["content"]["paragraphs"] = json!([]);
+    p["slots"][0]["fragments"][0]["content"]["textEndPx"] = json!(0);
     let mut value = serde_json::to_value(measurement(vec![p])).unwrap();
     value["pages"][0]["slots"][0]["fragments"][0]["rect"] = Value::Null;
     let measured: PptxMeasurement = serde_json::from_value(value.clone()).unwrap();
@@ -130,7 +158,7 @@ fn pptx_null_rect_fragment_rejects_box_and_decoration_paint() {
     let fragment = &mut p["slots"][0]["fragments"][0];
     fragment["rect"] = Value::Null;
     fragment["content"] = text("");
-    fragment["content"]["paragraphs"][0]["runs"] = json!([]);
+    fragment["content"]["paragraphs"] = json!([]);
     let measured = measurement(vec![p]);
     validate_measurement(&deck, &measured).unwrap();
     for (field, paint) in [
@@ -318,6 +346,7 @@ fn pptx_paragraph_origins_are_on_the_wire() {
     let paragraph = &mut value["pages"][0]["slots"][1]["fragments"][0]["content"]["paragraphs"][0];
     paragraph["marginLeftPx"] = json!(18.5);
     paragraph["spaceBeforePx"] = json!(12.25);
+    value["pages"][0]["slots"][1]["fragments"][0]["content"]["textEndPx"] = json!(42.56);
     let measured: PptxMeasurement = serde_json::from_value(value.clone()).unwrap();
     validate_measurement(&deck, &measured).unwrap();
     assert_eq!(serde_json::to_value(measured).unwrap(), value);
@@ -327,13 +356,12 @@ fn pptx_paragraph_origins_are_on_the_wire() {
 fn pptx_paragraph_offsets_reject_even_subpixel_negatives() {
     let deck = render(BASELINE);
     for (margin, space, reason) in [
-        (-0.0125, 0.0, "paragraph margin left"),
         (0.0, -0.003125, "paragraph space before"),
-        (-1.0, 0.0, "paragraph margin left"),
         (0.0, -1.0, "paragraph space before"),
     ] {
         let mut bad = baseline();
-        let MeasuredContent::Text { paragraphs } = &mut bad.pages[0].slots[1].fragments[0].content
+        let MeasuredContent::Text { paragraphs, .. } =
+            &mut bad.pages[0].slots[1].fragments[0].content
         else {
             unreachable!("fixture contains text");
         };
@@ -391,7 +419,7 @@ fn pptx_list_hanging_offsets_reject_negative_and_nonfinite_values() {
     for index in [0, 1] {
         for hanging in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             let mut bad = measured.clone();
-            let MeasuredContent::Text { paragraphs } =
+            let MeasuredContent::Text { paragraphs, .. } =
                 &mut bad.pages[0].slots[1].fragments[0].content
             else {
                 unreachable!("fixture contains list text");
@@ -408,26 +436,32 @@ fn pptx_list_hanging_offsets_reject_negative_and_nonfinite_values() {
 }
 
 #[test]
-fn pptx_paragraph_left_margins_must_be_finite_and_nonnegative() {
+fn pptx_paragraph_margins_must_be_finite_and_may_be_negative() {
     let deck = render(RICH);
-    for (fragment, line) in [(0, 6), (2, 10)] {
-        for margin in [0.0, 18.5, -0.25, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let mut measured = rich();
-            let paragraph = match &mut measured.pages[0].slots[1].fragments[fragment].content {
-                MeasuredContent::Text { paragraphs } => &mut paragraphs[0],
-                MeasuredContent::Table { rows, .. } => &mut rows[0].cells[0].paragraphs[0],
-                _ => unreachable!("fixture contains text or a table"),
-            };
-            paragraph.margin_left_px = margin;
-            if margin.is_finite() && margin >= 0.0 {
-                validate_measurement(&deck, &measured).unwrap();
-            } else {
-                reject(
-                    &deck,
-                    &measured,
-                    at_fragment("rich", 0, "body", &format!("body:{fragment}"), Some(line)),
-                    "paragraph margin left must be finite and nonnegative",
-                );
+    for side in ["left", "right"] {
+        for (fragment, line) in [(0, 6), (2, 10)] {
+            for margin in [0.0, 18.5, -0.25, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                let mut measured = rich();
+                let paragraph = match &mut measured.pages[0].slots[1].fragments[fragment].content {
+                    MeasuredContent::Text { paragraphs, .. } => &mut paragraphs[0],
+                    MeasuredContent::Table { rows, .. } => &mut rows[0].cells[0].paragraphs[0],
+                    _ => unreachable!("fixture contains text or a table"),
+                };
+                match side {
+                    "left" => paragraph.margin_left_px = margin,
+                    "right" => paragraph.margin_right_px = margin,
+                    _ => unreachable!(),
+                }
+                if margin.is_finite() {
+                    validate_measurement(&deck, &measured).unwrap();
+                } else {
+                    reject(
+                        &deck,
+                        &measured,
+                        at_fragment("rich", 0, "body", &format!("body:{fragment}"), Some(line)),
+                        &format!("paragraph margin {side} must be finite"),
+                    );
+                }
             }
         }
     }
@@ -449,10 +483,11 @@ fn pptx_totality_rejects_missing_extra_duplicate_and_wrong_kind() {
     );
 
     let mut bad = m.clone();
-    bad.pages[0].slots.push(
-        serde_json::from_value(slot("unknown", vec![fragment("unknown:0", text("extra"))]))
-            .unwrap(),
-    );
+    let mut extra = slot("unknown", vec![fragment("unknown:0", text("extra"))]);
+    extra["fragments"][0]["content"]["textEndPx"] = json!(30.31);
+    bad.pages[0]
+        .slots
+        .push(serde_json::from_value(extra).unwrap());
     reject(&deck, &bad, at_slot("intro", 0, "unknown"), "unknown slot");
 
     let mut bad = m.clone();
@@ -789,6 +824,10 @@ fn pptx_totality_accepts_null_rect_for_boxless_empty_code_and_blank_code_lines()
             vec![fragment("code:0", text(""))],
         )]);
         m.pages[0].slots[2].fragments[0].rect = None;
+        m.pages[0].slots[2].fragments[0].content = MeasuredContent::Text {
+            text_end_px: 0.0,
+            paragraphs: vec![],
+        };
         assert!(
             validate_measurement(&deck, &m).is_ok(),
             "blank code {body:?}"
@@ -970,7 +1009,9 @@ fn pptx_totality_validates_tables_picture_sources_and_nested_payloads() {
     }
 
     let mut bad = m.clone();
-    if let MeasuredContent::Text { paragraphs } = &mut bad.pages[0].slots[1].fragments[0].content {
+    if let MeasuredContent::Text { paragraphs, .. } =
+        &mut bad.pages[0].slots[1].fragments[0].content
+    {
         paragraphs[0].runs[0].style.letter_spacing_px = f64::NAN;
     }
     reject(
@@ -1475,7 +1516,7 @@ fn pptx_marker_colours_are_validated_for_every_supported_style() {
         validate_measurement(&deck, &value).unwrap();
         for alpha in [-0.01, 1.01, f64::NAN, f64::INFINITY] {
             let mut bad = value.clone();
-            if let MeasuredContent::Text { paragraphs } =
+            if let MeasuredContent::Text { paragraphs, .. } =
                 &mut bad.pages[0].slots[1].fragments[0].content
             {
                 let marker = &mut paragraphs[0].list.as_mut().unwrap().marker;
@@ -1533,7 +1574,7 @@ fn pptx_alphabetic_list_starts_must_be_within_measured_powerpoint_range() {
 }
 
 #[test]
-fn pptx_decimal_list_starts_must_fit_ooxml_start_at() {
+fn pptx_decimal_list_starts_must_be_in_native_range() {
     let deck = render("# List\n\n- Item\n");
     for start in [0, 1, 32767, 32768, u64::MAX] {
         let paragraph = item("Item", 0, true, Some(start));
@@ -1649,6 +1690,42 @@ fn pptx_marker_ownership_is_required_and_closed() {
     assert!(
         serde_json::from_value::<peitho_core::pptx::measure::MeasuredParagraph>(value).is_err()
     );
+}
+
+#[test]
+fn pptx_native_list_markers_require_left_alignment() {
+    for ordered in [false, true] {
+        let deck = render(if ordered {
+            "# List\n\n1. Item\n"
+        } else {
+            "# List\n\n- Item\n"
+        });
+        for align in ["left", "center", "right", "justify"] {
+            for native in [false, true] {
+                let mut p = item("Item", 0, ordered, (native && ordered).then_some(1));
+                p["align"] = json!(align);
+                if !native {
+                    p["list"]["marker"] = json!({"style":"none"});
+                }
+                let measured = measurement(vec![page(
+                    "list",
+                    0,
+                    vec![fragment("body:0", json!({"kind":"text","paragraphs":[p]}))],
+                    vec![],
+                )]);
+                if native && align != "left" {
+                    reject(
+                        &deck,
+                        &measured,
+                        at_fragment("list", 0, "body", "body:0", Some(3)),
+                        "native list markers require left alignment",
+                    );
+                } else {
+                    validate_measurement(&deck, &measured).unwrap();
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -1790,7 +1867,7 @@ fn pptx_content_pairing_preserves_empty_structure_and_picture_policy() {
     assert_eq!(rows[1].cells().len(), 2);
     assert!(rows[1].cells().all(|cell| cell.paragraphs().len() == 0));
     assert_eq!(rows[1].cells().nth(1).unwrap().paragraphs().len(), 0);
-    let ValidatedContent::Text { paragraphs } = page
+    let ValidatedContent::Text { paragraphs, .. } = page
         .slots()
         .nth(2)
         .unwrap()
@@ -2013,7 +2090,7 @@ fn pptx_measured_colors_validate_every_site_without_css_parsing() {
     }
     for alpha in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         let mut bad = rich();
-        if let MeasuredContent::Text { paragraphs } =
+        if let MeasuredContent::Text { paragraphs, .. } =
             &mut bad.pages[0].slots[1].fragments[0].content
         {
             paragraphs[0].runs[0].style.color.a = alpha;
@@ -2410,6 +2487,10 @@ fn pptx_empty_list_item_preserves_a_zero_run_paragraph() {
     validate_measurement(&deck, &m).expect("the real empty item has one zero-run paragraph");
     let mut zero_height = m.clone();
     zero_height.pages[0].slots[1].fragments[0].rect = None;
+    zero_height.pages[0].slots[1].fragments[0].content = MeasuredContent::Text {
+        text_end_px: 0.0,
+        paragraphs: vec![],
+    };
     validate_measurement(&deck, &zero_height).expect("an empty item may have no box");
 }
 
@@ -2626,6 +2707,10 @@ fn pptx_text_presence_follows_visible_ir_and_inline_code() {
         ),
     ]);
     m.pages[1].slots[1].fragments[0].rect = None;
+    m.pages[1].slots[1].fragments[0].content = MeasuredContent::Text {
+        text_end_px: 0.0,
+        paragraphs: vec![],
+    };
     validate_measurement(&deck, &m)
         .expect("hidden text must not make the visible empty item text-bearing");
     let mut zero_height = m.clone();
@@ -2969,7 +3054,7 @@ fn pptx_font_reports_choose_majority_deterministically_and_warn_only_for_written
     let source = BASELINE.replace("Before.", "日本語");
     let deck = render(&source);
     let mut measured = baseline();
-    if let MeasuredContent::Text { paragraphs } =
+    if let MeasuredContent::Text { paragraphs, .. } =
         &mut measured.pages[0].slots[1].fragments[0].content
     {
         paragraphs[0].runs[0].text = "日本語".into();
@@ -3179,7 +3264,7 @@ fn pptx_capture_preserves_distinct_decoration_details_and_locates_relative_links
     let source = BASELINE.replace("Before.", "[Before.](../talk.md)");
     let deck = render(&source);
     let mut measured = baseline();
-    if let MeasuredContent::Text { paragraphs } =
+    if let MeasuredContent::Text { paragraphs, .. } =
         &mut measured.pages[0].slots[1].fragments[0].content
     {
         paragraphs[0].runs[0].href = Some("../talk.md".into());
@@ -3267,7 +3352,7 @@ fn pptx_run_validation_retains_classified_links_for_text_and_table_writers() {
         ),
     ] {
         let mut measured = rich();
-        let MeasuredContent::Text { paragraphs } =
+        let MeasuredContent::Text { paragraphs, .. } =
             &mut measured.pages[0].slots[1].fragments[0].content
         else {
             panic!("text fixture")
@@ -3282,7 +3367,8 @@ fn pptx_run_validation_retains_classified_links_for_text_and_table_writers() {
         let validated = validate_measurement(&deck, &measured).unwrap();
         let stored = {
             let body = validated.pages().next().unwrap().slots().nth(1).unwrap();
-            let ValidatedContent::Text { paragraphs } = body.fragments().next().unwrap().content()
+            let ValidatedContent::Text { paragraphs, .. } =
+                body.fragments().next().unwrap().content()
             else {
                 panic!("validated text")
             };
@@ -3390,7 +3476,7 @@ fn pptx_run_validation_rejects_malformed_absolute_links_with_source_locations() 
                     at_fragment("rich", 0, "body", "body:2", Some(10)),
                 )
             } else {
-                let MeasuredContent::Text { paragraphs } =
+                let MeasuredContent::Text { paragraphs, .. } =
                     &mut measured.pages[0].slots[1].fragments[0].content
                 else {
                     panic!("text fixture")
@@ -3425,7 +3511,7 @@ fn pptx_capture_locates_unsupported_scheme_links_as_plain_text() {
         let source = BASELINE.replace("Before.", &format!("[Before.](<{href}>)"));
         let deck = render(&source);
         let mut measured = baseline();
-        let MeasuredContent::Text { paragraphs } =
+        let MeasuredContent::Text { paragraphs, .. } =
             &mut measured.pages[0].slots[1].fragments[0].content
         else {
             panic!("text fixture")
@@ -4482,4 +4568,157 @@ fn pptx_font_notes_report_each_variant_once_at_its_first_location() {
         variants[0].location,
         at_fragment("notes", 0, "body", "body:0", Some(3))
     );
+}
+
+#[test]
+fn pptx_text_end_is_required_finite_and_dominates_all_paragraph_offsets() {
+    let deck = render("# End\n\n> First\n>\n> Second\n");
+    let make = || {
+        let mut first = paragraph("First");
+        first["spaceBeforePx"] = json!(10.0);
+        let mut second = paragraph("Second");
+        second["spaceBeforePx"] = json!(20.0);
+        measurement(vec![page(
+            "end",
+            0,
+            vec![fragment(
+                "body:0",
+                json!({"kind":"text","textEndPx":100.0,"paragraphs":[first,second]}),
+            )],
+            vec![],
+        )])
+    };
+    validate_measurement(&deck, &make()).unwrap();
+    for end in [
+        -1.0,
+        9.0,
+        29.99,
+        90.60,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ] {
+        let mut measured = make();
+        let MeasuredContent::Text { text_end_px, .. } =
+            &mut measured.pages[0].slots[1].fragments[0].content
+        else {
+            unreachable!()
+        };
+        *text_end_px = end;
+        reject(
+            &deck,
+            &measured,
+            at_fragment("end", 0, "body", "body:0", Some(3)),
+            "text end",
+        );
+    }
+    let mut measured = make();
+    let MeasuredContent::Text {
+        text_end_px,
+        paragraphs,
+    } = &mut measured.pages[0].slots[1].fragments[0].content
+    else {
+        unreachable!()
+    };
+    *text_end_px = f64::MAX;
+    for paragraph in paragraphs {
+        paragraph.space_before_px = f64::MAX;
+    }
+    reject(
+        &deck,
+        &measured,
+        at_fragment("end", 0, "body", "body:0", Some(3)),
+        "text end",
+    );
+    let mut json = serde_json::to_value(make()).unwrap();
+    json["pages"][0]["slots"][1]["fragments"][0]["content"]
+        .as_object_mut()
+        .unwrap()
+        .remove("textEndPx");
+    assert!(serde_json::from_value::<PptxMeasurement>(json)
+        .unwrap_err()
+        .to_string()
+        .contains("textEndPx"));
+}
+
+#[test]
+fn pptx_text_end_allows_one_chrome_layout_unit_of_rounding() {
+    let deck = render("# Transform\n\nText.\n");
+    for deficit in [f64::EPSILON * 64.0, 1.0 / 64.0, 1.0 / 32.0] {
+        let mut measured = measurement(vec![page(
+            "transform",
+            0,
+            vec![fragment("body:0", text("Text."))],
+            vec![],
+        )]);
+        let MeasuredContent::Text {
+            text_end_px,
+            paragraphs,
+        } = &mut measured.pages[0].slots[1].fragments[0].content
+        else {
+            unreachable!()
+        };
+        paragraphs[0].space_before_px = 0.1;
+        paragraphs[0].line_pitch_px = 30.0;
+        *text_end_px = 30.1 - deficit;
+        assert_eq!(
+            validate_measurement(&deck, &measured).is_ok(),
+            deficit <= 1.0 / 64.0
+        );
+    }
+}
+
+#[test]
+fn pptx_frameless_text_rejects_paragraph_positions_and_text_end() {
+    let deck = render("# \n");
+    let mut measured = measurement(vec![page("slide-1", 0, vec![], vec![])]);
+    let fragment = &mut measured.pages[0].slots[0].fragments[0];
+    fragment.rect = None;
+    let MeasuredContent::Text {
+        text_end_px,
+        paragraphs,
+    } = &mut fragment.content
+    else {
+        unreachable!()
+    };
+    paragraphs[0].runs.clear();
+    *text_end_px = 0.0;
+    assert!(validate_measurement(&deck, &measured)
+        .unwrap_err()
+        .message
+        .contains("frameless"));
+    let MeasuredContent::Text {
+        text_end_px,
+        paragraphs,
+    } = &mut measured.pages[0].slots[0].fragments[0].content
+    else {
+        unreachable!()
+    };
+    paragraphs.clear();
+    *text_end_px = 1.0;
+    assert!(validate_measurement(&deck, &measured)
+        .unwrap_err()
+        .message
+        .contains("frameless"));
+    let MeasuredContent::Text { text_end_px, .. } =
+        &mut measured.pages[0].slots[0].fragments[0].content
+    else {
+        unreachable!()
+    };
+    *text_end_px = 0.0;
+    let validated = validate_measurement(&deck, &measured).unwrap();
+    assert!(matches!(
+        validated
+            .pages()
+            .next()
+            .unwrap()
+            .slots()
+            .next()
+            .unwrap()
+            .fragments()
+            .next()
+            .unwrap()
+            .content(),
+        peitho_core::pptx::measure::ValidatedContent::FramelessText
+    ));
 }

@@ -7,6 +7,10 @@ pub mod links;
 mod master;
 pub mod measure;
 pub mod package;
+pub mod slide;
+
+/// One browser layout unit of tolerance for measured text ends and cross-fragment gaps.
+pub(super) const TEXT_END_TOLERANCE_PX: f64 = 1.0 / 64.0;
 
 /// Implements the design spec's "Mapping rules": the text-bearing slot named
 /// `title` is the title placeholder; other text slots are body placeholders.
@@ -108,4 +112,61 @@ mod tests {
             assert_eq!(pptx_kind(&unknown), None);
         }
     }
+}
+
+/// The text-only seed of the complete exporter: package bytes and emission notes.
+#[derive(Debug)]
+pub struct PptxOutput {
+    pub bytes: Vec<u8>,
+    pub diagnostics: Vec<capture::CaptureDiagnostic>,
+}
+
+#[derive(Debug)]
+pub enum TextPackageError {
+    Design(crate::BuildError),
+    Slide(slide::SlideEmissionError),
+    Package(zip::result::ZipError),
+}
+impl std::fmt::Display for TextPackageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Design(e) => e.fmt(f),
+            Self::Slide(e) => e.fmt(f),
+            Self::Package(e) => e.fmt(f),
+        }
+    }
+}
+impl std::error::Error for TextPackageError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(match self {
+            Self::Design(e) => e,
+            Self::Slide(e) => e,
+            Self::Package(e) => e,
+        })
+    }
+}
+
+/// Build design and text slides from one derivation within one package scope.
+/// Pages and inherited placeholders cannot be paired across separate designs.
+pub fn build_text(derived: &layout::DerivedLayouts) -> Result<PptxOutput, TextPackageError> {
+    design::build(derived.design(), |mut package, parts| {
+        let build = || {
+            let mut emitter = slide::SlideEmitter::default();
+            for page in derived.pages() {
+                let layout = parts
+                    .layouts()
+                    .nth(page.layout_index())
+                    .expect("derived layout index");
+                emitter
+                    .emit(&mut package, layout, page)
+                    .map_err(TextPackageError::Slide)?;
+            }
+            let bytes = package.finish().map_err(TextPackageError::Package)?;
+            let mut diagnostics = emitter.into_diagnostics();
+            capture::deduplicate_diagnostics(&mut diagnostics);
+            Ok(PptxOutput { bytes, diagnostics })
+        };
+        Ok(build())
+    })
+    .map_err(TextPackageError::Design)?
 }

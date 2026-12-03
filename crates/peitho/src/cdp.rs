@@ -1456,8 +1456,8 @@ mod tests {
                 "name":"title", "frame":{"x":0,"y":0,"w":600,"h":100}, "fragments":[{
                     "id":"title:0","rect":{"x":0,"y":0,"w":600,"h":100},"decorations":[],
                     "box":{"fill":null,"border":null,"radiusPx":0,"ownership":"shape"},
-                    "content":{"kind":"text","paragraphs":[{
-                        "align":"left","level":0,"list":null,"marginLeftPx":0,"spaceBeforePx":0,"linePitchPx":32,
+                    "content":{"kind":"text","textEndPx":32,"paragraphs":[{
+                        "align":"left","softWrapped":false,"level":0,"list":null,"marginLeftPx":0,"marginRightPx":0,"spaceBeforePx":0,"linePitchPx":32,
                         "runs":[{"text":"Title","href":null,"breakBefore":0,"style":{
                             "fontFamily":"Brand, sans-serif","sizePx":24,"color":{"r":0,"g":0,"b":0,"a":1},
                             "bold":false,"italic":false,"underline":false,"strike":false,

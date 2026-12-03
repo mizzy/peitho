@@ -10,9 +10,9 @@ export type ListMarker = {
  * visible entry. Numbering restarts after a background-owned/bullet item or style change
  * with that next native item's actual ordinal. Other numbered items, bullet
  * items, continuation paragraphs and style none carry explicit null.
- * Native starts must fit the marker's supported ordinal range. Out-of-range
- * items, reversed lists and items at or after li[value] retain their glyph
- * with style none.
+ * The page retains unsupported ordinals as style none and keeps their
+ * glyphs in the background. Every native ordinal, including later items,
+ * must remain in the marker's supported range.
  */
 start: number | null, 
 /**
@@ -26,10 +26,12 @@ continuation: boolean,
  * Finite and nonnegative, in CSS pixels. Used inline-start padding of the
  * item's own ul/ol container; continuations repeat their owning item's
  * value, and footnote entries use their list container.
- * This is not a measured marker position: margin-based list indents and
- * list-style-position: inside are approximated. Relative to the fragment
- * rect's left edge, the marker sits at marginLeftPx - hangingPx. The builder
- * extends a shape left of its rect by max(0, max over its list paragraphs
- * of hangingPx - marginLeftPx).
+ * This is not a measured marker position: margin-based list indents are
+ * approximated. Inside-positioned or non-left-aligned markers stay background-owned.
+ * Relative to the text body
+ * box's left edge, the marker sits at marginLeftPx - hangingPx. The builder
+ * extends the shared shape left of that box by max(0, max of hangingPx -
+ * marginLeftPx over paragraphs with native markers). Continuations and
+ * marker-none paragraphs have zero indent and do not contribute hanging.
  */
 hangingPx: number, marker: ListMarkerKind, };

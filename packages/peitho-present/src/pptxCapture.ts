@@ -174,7 +174,8 @@ export function checkCaptureGeometry(page: RecordedPage): void {
     if (lateError !== null) stateError(`document failed: ${lateError}`);
     if (now.length !== guard.before.length || now.some((rect, index) => rect.some((value, side) =>
       !Number.isFinite(value) || value !== guard.before[index][side]))) {
-      fail("PptxCaptureLayoutError", `${guard.label}: capture changed measured layout`);
+      fail("PptxCaptureLayoutError", `${guard.label}: capture changed measured layout; `
+        + `recorded=${JSON.stringify(guard.before)} current=${JSON.stringify(now)}`);
     }
   }
 }

@@ -289,6 +289,13 @@ pub enum DiagnosticSeverity {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DiagnosticKind {
+    AdjacentOrderedLists,
+    ListLevelClamped {
+        list: usize,
+    },
+    ForbiddenXmlCharacters {
+        characters: Vec<char>,
+    },
     UnfilledSlot {
         layout: String,
         slot: String,
@@ -342,8 +349,11 @@ impl CaptureDiagnostic {
             | DiagnosticKind::Decoration { .. }
             | DiagnosticKind::PlainTextLink { .. }
             | DiagnosticKind::FontFallback { .. }
-            | DiagnosticKind::FontVariant { .. } => DiagnosticSeverity::Note,
-            DiagnosticKind::CustomFont { .. }
+            | DiagnosticKind::FontVariant { .. }
+            | DiagnosticKind::ListLevelClamped { .. }
+            | DiagnosticKind::ForbiddenXmlCharacters { .. } => DiagnosticSeverity::Note,
+            DiagnosticKind::AdjacentOrderedLists
+            | DiagnosticKind::CustomFont { .. }
             | DiagnosticKind::PrivateSystemFont { .. }
             | DiagnosticKind::MissingPageNumber { .. } => DiagnosticSeverity::Warning,
         }
@@ -461,7 +471,7 @@ impl<'a> CapturePlan<'a> {
                         fragment.id(),
                     );
                     match fragment.content() {
-                        ValidatedContent::Text { paragraphs } => {
+                        ValidatedContent::Text { paragraphs, .. } => {
                             collect_paragraphs(
                                 paragraphs,
                                 &location,
@@ -483,7 +493,7 @@ impl<'a> CapturePlan<'a> {
                                 }
                             }
                         }
-                        ValidatedContent::Picture { .. } => (),
+                        ValidatedContent::FramelessText | ValidatedContent::Picture { .. } => (),
                         ValidatedContent::Raster => {
                             rasters.push(RasterCapture {
                                 id: PptxRasterIdentity {
@@ -957,16 +967,21 @@ fn resolve_fonts(
         .collect()
 }
 
-fn deduplicate_diagnostics(diagnostics: &mut Vec<CaptureDiagnostic>) {
-    let mut seen = BTreeMap::<MeasurementLocation, Vec<DiagnosticKind>>::new();
-    diagnostics.retain(|diagnostic| {
+pub(super) fn deduplicate_diagnostics(diagnostics: &mut Vec<CaptureDiagnostic>) {
+    let mut seen = BTreeMap::<MeasurementLocation, Vec<usize>>::new();
+    let mut unique: Vec<CaptureDiagnostic> = Vec::new();
+    for diagnostic in std::mem::take(diagnostics) {
         if !matches!(
             diagnostic.kind,
-            DiagnosticKind::RasterizedFragment
+            DiagnosticKind::AdjacentOrderedLists
+                | DiagnosticKind::RasterizedFragment
                 | DiagnosticKind::PlainTextLink { .. }
                 | DiagnosticKind::Decoration { .. }
+                | DiagnosticKind::ListLevelClamped { .. }
+                | DiagnosticKind::ForbiddenXmlCharacters { .. }
         ) {
-            return true;
+            unique.push(diagnostic);
+            continue;
         }
         let mut logical = diagnostic.location.clone();
         match &mut logical {
@@ -979,14 +994,34 @@ fn deduplicate_diagnostics(diagnostics: &mut Vec<CaptureDiagnostic>) {
                 *line = None;
             }
         }
-        let kinds = seen.entry(logical).or_default();
-        if kinds.contains(&diagnostic.kind) {
-            false
+        let indices = seen.entry(logical).or_default();
+        if let Some(previous) = indices.iter().copied().find(|&index| {
+            unique[index].kind == diagnostic.kind
+                || matches!(
+                    (&unique[index].kind, &diagnostic.kind),
+                    (
+                        DiagnosticKind::ForbiddenXmlCharacters { .. },
+                        DiagnosticKind::ForbiddenXmlCharacters { .. }
+                    )
+                )
+        }) {
+            if let (
+                DiagnosticKind::ForbiddenXmlCharacters {
+                    characters: existing,
+                },
+                DiagnosticKind::ForbiddenXmlCharacters { characters },
+            ) = (&mut unique[previous].kind, diagnostic.kind)
+            {
+                existing.extend(characters);
+                existing.sort_unstable();
+                existing.dedup();
+            }
         } else {
-            kinds.push(diagnostic.kind.clone());
-            true
+            indices.push(unique.len());
+            unique.push(diagnostic);
         }
-    });
+    }
+    *diagnostics = unique;
 }
 
 fn decoration_location(
@@ -1024,5 +1059,78 @@ fn decoration_location(
             }
             Ok(location)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adjacent_list_warnings_keep_first_context_once_per_logical_slide_and_slot() {
+        let mut values: Vec<_> = [
+            ("one", 0, "body"),
+            ("one", 1, "body"),
+            ("one", 1, "code"),
+            ("one", 2, "code"),
+            ("two", 0, "body"),
+        ]
+        .into_iter()
+        .map(|(key, step, slot)| CaptureDiagnostic {
+            location: MeasurementLocation::slot(key, step, slot),
+            kind: DiagnosticKind::AdjacentOrderedLists,
+        })
+        .collect();
+        deduplicate_diagnostics(&mut values);
+        assert_eq!(values.len(), 3);
+        assert_eq!(
+            values[0].location,
+            MeasurementLocation::slot("one", 0, "body")
+        );
+        assert_eq!(
+            values[1].location,
+            MeasurementLocation::slot("one", 1, "code")
+        );
+        assert_eq!(
+            values[2].location,
+            MeasurementLocation::slot("two", 0, "body")
+        );
+        assert_eq!(values[0].severity(), DiagnosticSeverity::Warning);
+    }
+
+    #[test]
+    fn emission_diagnostics_merge_characters_by_logical_fragment_and_preserve_first_context() {
+        let diagnostic = |step, character| CaptureDiagnostic {
+            location: MeasurementLocation::Fragment {
+                key: "slide".into(),
+                step,
+                slot: "body".into(),
+                fragment: "body:0".into(),
+                line: Some(3),
+            },
+            kind: DiagnosticKind::ForbiddenXmlCharacters {
+                characters: vec![character],
+            },
+        };
+        let mut values = vec![
+            diagnostic(1, '\u{b}'),
+            diagnostic(2, '\u{c}'),
+            diagnostic(3, '\u{b}'),
+        ];
+        deduplicate_diagnostics(&mut values);
+        assert_eq!(values.len(), 1);
+        assert_eq!(values[0].location, diagnostic(1, '\u{b}').location);
+        assert_eq!(
+            values[0].kind,
+            DiagnosticKind::ForbiddenXmlCharacters {
+                characters: vec!['\u{b}', '\u{c}']
+            }
+        );
+        assert_eq!(values[0].severity(), DiagnosticSeverity::Note);
+        let mut other = diagnostic(4, '\u{fffe}');
+        other.location = MeasurementLocation::slot("other", 4, "body");
+        values.push(other);
+        deduplicate_diagnostics(&mut values);
+        assert_eq!(values.len(), 2);
     }
 }

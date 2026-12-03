@@ -1,5 +1,570 @@
 use super::*;
 
+#[allow(dead_code)]
+#[path = "../../../peitho-core/tests/support/pptx_package.rs"]
+mod pptx_package_support;
+
+fn paragraph_columns_fixture_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pptx-paragraph-columns/deck.md")
+}
+
+#[test]
+fn pptx_paragraph_columns_fixture_builds_with_system_fonts() {
+    let artifacts =
+        build_cli_artifacts(&paragraph_columns_fixture_path(), BuildTarget::Public).unwrap();
+    let html = peitho_core::render_pptx_measure_document(&artifacts.rendered).unwrap();
+    assert_eq!(html.matches(" peitho-slide\"").count(), 14);
+    for layout in [
+        "flex-title",
+        "flex-body",
+        "max-wrapper",
+        "narrow-column",
+        "grid-items",
+        "off-centre",
+        "left-overflow",
+        "mixed-alignments",
+        "aligned-list",
+        "justify",
+    ] {
+        assert!(
+            html.contains(&format!("class=\"{layout} peitho-slide\"")),
+            "{layout}"
+        );
+    }
+}
+
+/// (alignment, first-line anchor in slide-relative EMU), in page/slot/paragraph order.
+fn chrome_paragraph_anchors(
+    client: &mut cdp::CdpClient,
+    deadline: Instant,
+) -> miette::Result<Vec<Vec<(String, i64)>>> {
+    client.evaluate_json(r#"(() => Array.from(document.querySelectorAll('section.peitho-slide'), slide => {
+        const origin = slide.getBoundingClientRect().left;
+        return Array.from(slide.querySelectorAll('[data-peitho-slot]')).flatMap(slot => {
+            const paragraphs = slot.dataset.peithoAccepts === 'inline' ? [slot] : Array.from(slot.querySelectorAll('p,li'));
+            return paragraphs.map(paragraph => {
+                const range = document.createRange();
+                range.selectNodeContents(paragraph);
+                const rects = Array.from(range.getClientRects()).filter(rect => rect.width > 0 && rect.height > 0);
+                if (!rects.length) throw new Error('Fixture paragraph has no text rects');
+                const firstLine = rects.filter(rect => rect.top === rects[0].top);
+                const left = Math.min(...firstLine.map(rect => rect.left));
+                const right = Math.max(...firstLine.map(rect => rect.right));
+                const computed = getComputedStyle(paragraph).textAlign;
+                const alignment = computed === 'start' ? 'left' : computed === 'end' ? 'right' : computed;
+                const anchor = alignment === 'right' ? right : alignment === 'center' ? (left + right) / 2 : left;
+                return [alignment, Math.round((anchor - origin) * 9525)];
+            });
+        });
+    }))()"#, deadline)
+}
+
+/// Resolve slide overrides and layout defaults before reading paragraph anchors.
+fn xml_paragraph_anchors(slide: &str, layout: &str) -> Vec<(String, i64)> {
+    use roxmltree::Document;
+    let slide = Document::parse(slide).unwrap();
+    let layout = Document::parse(layout).unwrap();
+    let mut anchors = Vec::new();
+    for shape in slide.descendants().filter(|n| n.has_tag_name("sp")) {
+        let Some(body) = shape.children().find(|n| n.has_tag_name("txBody")) else {
+            continue;
+        };
+        let index = shape
+            .descendants()
+            .find(|n| n.has_tag_name("ph"))
+            .unwrap()
+            .attribute("idx");
+        let inherited = layout
+            .descendants()
+            .find(|n| {
+                n.has_tag_name("sp")
+                    && n.descendants()
+                        .any(|p| p.has_tag_name("ph") && p.attribute("idx") == index)
+            })
+            .unwrap();
+        let frame = shape
+            .descendants()
+            .find(|n| n.has_tag_name("xfrm"))
+            .or_else(|| inherited.descendants().find(|n| n.has_tag_name("xfrm")))
+            .unwrap();
+        let x = frame
+            .children()
+            .find(|n| n.has_tag_name("off"))
+            .unwrap()
+            .attribute("x")
+            .unwrap()
+            .parse::<i64>()
+            .unwrap();
+        let width = frame
+            .children()
+            .find(|n| n.has_tag_name("ext"))
+            .unwrap()
+            .attribute("cx")
+            .unwrap()
+            .parse::<i64>()
+            .unwrap();
+        let defaults = inherited
+            .descendants()
+            .find(|n| n.has_tag_name("lvl1pPr"))
+            .unwrap();
+        for paragraph in body.children().filter(|n| n.has_tag_name("p")) {
+            let properties = paragraph.children().find(|n| n.has_tag_name("pPr"));
+            let property = |name| {
+                properties
+                    .and_then(|p| p.attribute(name))
+                    .or_else(|| defaults.attribute(name))
+            };
+            let left = x + property("marL").unwrap_or("0").parse::<i64>().unwrap();
+            let right = x + width - property("marR").unwrap_or("0").parse::<i64>().unwrap();
+            let (alignment, anchor) = match property("algn").unwrap_or("l") {
+                "l" => ("left", left),
+                "r" => ("right", right),
+                "ctr" => ("center", (left + right) / 2),
+                "just" => ("justify", left),
+                other => panic!("unexpected paragraph alignment {other}"),
+            };
+            anchors.push((alignment.into(), anchor));
+        }
+    }
+    anchors
+}
+
+#[test]
+#[ignore = "requires real Chrome; verifies paragraph anchors in intrinsic flex/grid containers"]
+fn pptx_paragraph_columns_preserve_chrome_anchors() {
+    // Rounding bounds: right <= 1.5 EMU, centre <= 1.25 EMU plus integer division.
+    const ANCHOR_TOLERANCE_EMU: i64 = 2;
+    use peitho_core::pptx::{
+        build_text,
+        capture::CapturePlan,
+        layout,
+        measure::{
+            validate_measurement, ListMarkerKind, MeasuredContent, PptxMeasurement, TextAlign,
+        },
+    };
+    use std::io::Read;
+
+    let chrome = chrome_test_util::test_chrome_path()
+        .expect("Chrome is required for the paragraph anchor test");
+    let artifacts =
+        build_cli_artifacts(&paragraph_columns_fixture_path(), BuildTarget::Public).unwrap();
+    let html = peitho_core::render_pptx_measure_document(&artifacts.rendered).unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    write_export_workspace(
+        &test_output_root(workspace.path(), &artifacts),
+        &artifacts,
+        "index.html",
+        &html,
+    )
+    .unwrap();
+    let url = file_url(&workspace.path().join("index.html")).unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    run_chrome_cdp_with_timeout(
+        &chrome,
+        profile.path(),
+        CHROME_ONE_SHOT_TIMEOUT,
+        CdpExportKind::Pptx,
+        |client, deadline| {
+            let ratio = artifacts.rendered.settings().aspect_ratio();
+            client.set_device_metrics(
+                cdp::DeviceMetrics::new(ratio.width(), ratio.height(), 1.0)?,
+                deadline,
+            )?;
+            client.page_enable(deadline)?;
+            client.page_navigate(&url, deadline)?;
+            client.wait_for_attribute_ready(
+                "data-peitho-pptx-ready",
+                "PPTX paragraph columns",
+                deadline,
+            )?;
+            let json: String = client.evaluate_json(
+                "document[Symbol.for('peitho.pptx.measure')]({timeoutMs:30000})",
+                deadline,
+            )?;
+            let measured: PptxMeasurement = serde_json::from_str(&json).into_diagnostic()?;
+            let chrome_anchors = chrome_paragraph_anchors(client, deadline)?;
+            assert_eq!(measured.pages.len(), 14);
+            assert_eq!(chrome_anchors.len(), measured.pages.len());
+            let mut wrapped = Vec::new();
+            for (page, expected) in measured.pages.iter().zip(&chrome_anchors) {
+                let mut facts = Vec::new();
+                for slot in &page.slots {
+                    let frame = slot.frame.unwrap();
+                    for fragment in &slot.fragments {
+                        let MeasuredContent::Text { paragraphs, .. } = &fragment.content else {
+                            panic!("fixture has text only")
+                        };
+                        for (index, p) in paragraphs.iter().enumerate() {
+                            if ["centred-list", "right-list"].contains(&page.key.as_str()) {
+                                if let Some(list) = &p.list {
+                                    assert!(matches!(list.marker, ListMarkerKind::None {}));
+                                    assert_eq!(list.start, None);
+                                }
+                            }
+                            if p.soft_wrapped {
+                                wrapped.push((page.key.as_str(), fragment.id.as_str(), index));
+                            }
+                            let l = frame.x + p.margin_left_px;
+                            let r = frame.x + frame.w - p.margin_right_px;
+                            let (align, anchor) = match p.align {
+                                TextAlign::Left => ("left", l),
+                                TextAlign::Right => ("right", r),
+                                TextAlign::Center => ("center", (l + r) / 2.0),
+                                TextAlign::Justify => ("justify", l),
+                            };
+                            facts.push((align.to_string(), (anchor * 9525.0).round() as i64));
+                        }
+                    }
+                }
+                assert_eq!(facts.len(), expected.len(), "{}", page.key);
+                for (fact, chrome) in facts.iter().zip(expected) {
+                    assert_eq!(fact.0, chrome.0, "{}", page.key);
+                    assert!(
+                        (fact.1 - chrome.1).abs() <= ANCHOR_TOLERANCE_EMU,
+                        "{} measurement: {fact:?} vs Chrome {chrome:?}",
+                        page.key
+                    );
+                }
+            }
+            assert_eq!(wrapped, [("narrow-column", "body:0", 0)]);
+            for pair in [(0, 1), (2, 3), (4, 5)] {
+                let frames = |index: usize| {
+                    measured.pages[index]
+                        .slots
+                        .iter()
+                        .map(|s| s.frame)
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(
+                    frames(pair.0),
+                    frames(pair.1),
+                    "content length changed slot frames for {pair:?}"
+                );
+            }
+            let plan = CapturePlan::new(
+                validate_measurement(&artifacts.rendered, &measured)
+                    .map_err(cdp::measurement_error)?,
+                1.0,
+            )
+            .map_err(cdp::measurement_error)?;
+            let captured = cdp::execute_pptx_capture(client, plan, deadline)?;
+            let (derived, _) =
+                layout::derive(&captured).map_err(|error| miette::miette!("{error}"))?;
+            let output = build_text(&derived).map_err(|error| miette::miette!("{error}"))?;
+            pptx_package_support::assert_package_structure(&output.bytes)
+                .map_err(|error| miette::miette!("{error}"))?;
+            let mut zip = zip::ZipArchive::new(io::Cursor::new(&output.bytes)).into_diagnostic()?;
+            let mut read_part = |name: &str| {
+                let mut text = String::new();
+                zip.by_name(name)
+                    .unwrap()
+                    .read_to_string(&mut text)
+                    .unwrap();
+                text
+            };
+            for (index, expected) in chrome_anchors.iter().enumerate() {
+                let slide = read_part(&format!("ppt/slides/slide{}.xml", index + 1));
+                let rels = read_part(&format!("ppt/slides/_rels/slide{}.xml.rels", index + 1));
+                let rels = roxmltree::Document::parse(&rels).unwrap();
+                let target = rels
+                    .descendants()
+                    .find(|n| {
+                        n.attribute("Type")
+                            .is_some_and(|t| t.ends_with("/slideLayout"))
+                    })
+                    .unwrap()
+                    .attribute("Target")
+                    .unwrap();
+                let layout = read_part(&format!("ppt/{}", target.strip_prefix("../").unwrap()));
+                let anchors = xml_paragraph_anchors(&slide, &layout);
+                assert_eq!(anchors.len(), expected.len(), "slide {}", index + 1);
+                for (xml, chrome) in anchors.iter().zip(expected) {
+                    assert_eq!(xml.0, chrome.0);
+                    assert!(
+                        (xml.1 - chrome.1).abs() <= ANCHOR_TOLERANCE_EMU,
+                        "slide {}: XML {xml:?} vs Chrome {chrome:?}",
+                        index + 1
+                    );
+                }
+                if index < 6 {
+                    let doc = roxmltree::Document::parse(&slide).unwrap();
+                    assert!(
+                        !doc.descendants().any(|n| n.has_tag_name("sp")
+                            && n.descendants().any(|n| n.has_tag_name("xfrm"))),
+                        "slide {} overrides a shared placeholder frame",
+                        index + 1
+                    );
+                }
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+}
+
+// Background page indexes follow measurement order, including reveal copies.
+// PEITHO_PPTX_MEASURE_DECK=/absolute/deck.md \
+// PEITHO_PPTX_MEASURE_OUT=/tmp/pptx-plan cargo test -p peitho \
+// --bin peitho tests::pptx_capture_tests::pptx_plan_dump -- --ignored --exact --nocapture
+#[test]
+#[ignore = "manual PPTX capture plan dump; requires PEITHO_PPTX_MEASURE_DECK and PEITHO_PPTX_MEASURE_OUT"]
+fn pptx_plan_dump() {
+    use peitho_core::pptx::{
+        capture::{CapturePlan, PngImage, PptxCaptureClip, PptxPageIdentity},
+        measure::{
+            validate_measurement, FontResolution, FontResolvedContent, PptxMeasurement,
+            ResolvedFont,
+        },
+    };
+
+    let (Some(deck), Some(out)) = (
+        std::env::var_os("PEITHO_PPTX_MEASURE_DECK"),
+        std::env::var_os("PEITHO_PPTX_MEASURE_OUT"),
+    ) else {
+        eprintln!(
+            "Skipping pptx_plan_dump: set PEITHO_PPTX_MEASURE_DECK and PEITHO_PPTX_MEASURE_OUT"
+        );
+        return;
+    };
+    let chrome =
+        chrome_test_util::test_chrome_path().expect("Chrome is required for pptx_plan_dump");
+    let (deck, out) = (PathBuf::from(deck), PathBuf::from(out));
+    let artifacts = build_cli_artifacts(&deck, BuildTarget::Public).unwrap();
+    let html = peitho_core::render_pptx_measure_document(&artifacts.rendered).unwrap();
+    write_export_workspace(
+        &test_output_root(&out, &artifacts),
+        &artifacts,
+        "index.html",
+        &html,
+    )
+    .unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    let url = file_url(&out.join("index.html")).unwrap();
+    run_chrome_cdp_with_timeout(
+        &chrome,
+        profile.path(),
+        CHROME_ONE_SHOT_TIMEOUT,
+        CdpExportKind::Pptx,
+        |client, deadline| {
+            let ratio = artifacts.rendered.settings().aspect_ratio();
+            let device_scale = 2.0;
+            client.set_device_metrics(
+                cdp::DeviceMetrics::new(ratio.width(), ratio.height(), device_scale)?,
+                deadline,
+            )?;
+            client.page_enable(deadline)?;
+            client.page_navigate(&url, deadline)?;
+            client.wait_for_attribute_ready(
+                "data-peitho-pptx-ready",
+                "PPTX measurement",
+                deadline,
+            )?;
+            client.ensure_status_succeeded(
+                "document.documentElement.getAttribute('data-peitho-pptx-error')",
+                "PPTX initialization",
+                deadline,
+            )?;
+            let json: String = client.evaluate_json(
+                "document[Symbol.for('peitho.pptx.measure')]({ timeoutMs: 30000 })",
+                deadline,
+            )?;
+            fs::write(out.join("measurement.json"), &json).into_diagnostic()?;
+            let measured: PptxMeasurement =
+                serde_json::from_str(&json).into_diagnostic()?;
+            let validated = validate_measurement(&artifacts.rendered, &measured)
+                .map_err(cdp::measurement_error)?;
+            let plan = CapturePlan::new(validated, device_scale)
+                .map_err(cdp::measurement_error)?;
+            let captured = cdp::execute_pptx_capture(client, plan, deadline)?;
+
+            let font_json = |font: &ResolvedFont| {
+                serde_json::json!({"family": font.family.as_str(), "custom": font.custom})
+            };
+            let mut fonts = BTreeMap::new();
+            let mut record_font = |font: &FontResolution| {
+                fonts.insert(
+                    font.css_family.clone(),
+                    serde_json::json!({
+                        "latin": font_json(&font.latin),
+                        "eastAsian": font.east_asian.as_ref().map(font_json),
+                    }),
+                );
+            };
+            for page in captured.measurement.pages() {
+                for slot in page.slots() {
+                    for fragment in slot.fragments() {
+                        let paragraphs: Vec<_> = match fragment.content() {
+                            FontResolvedContent::Text(text) => text.paragraphs().collect(),
+                            FontResolvedContent::Table(table) => table
+                                .rows()
+                                .flat_map(|row| row.cells())
+                                .flat_map(|cell| cell.paragraphs())
+                                .collect(),
+                            FontResolvedContent::FramelessText
+                            | FontResolvedContent::Picture { .. }
+                            | FontResolvedContent::Raster => Vec::new(),
+                        };
+                        for paragraph in paragraphs {
+                            for run in paragraph.runs() {
+                                record_font(run.font());
+                            }
+                        }
+                    }
+                }
+                if let Some(number) = page.page_number() {
+                    record_font(number.font());
+                }
+            }
+            fs::write(
+                out.join("fonts.json"),
+                serde_json::to_vec_pretty(&fonts).into_diagnostic()?,
+            )
+            .into_diagnostic()?;
+            let mut diagnostics = fs::File::create(out.join("diagnostics.txt"))
+                .into_diagnostic()?;
+            for diagnostic in &captured.diagnostics {
+                let line = peitho::labels::render_pptx_diagnostic(diagnostic, LabelStyle::PLAIN);
+                writeln!(diagnostics, "{}", line.replace('\r', "\\r").replace('\n', "\\n"))
+                    .into_diagnostic()?;
+            }
+
+            let mut images = Vec::new();
+            let mut write_png = |file: String,
+                                 identity: serde_json::Value,
+                                 clip: PptxCaptureClip,
+                                 png: &PngImage|
+             -> miette::Result<()> {
+                fs::write(out.join(&file), png.bytes()).into_diagnostic()?;
+                images.push(serde_json::json!({
+                    "file": file,
+                    "identity": identity,
+                    "clip": clip,
+                    "pixelHash": format!("{:?}", png.pixel_hash()),
+                    "width": png.width(),
+                    "height": png.height(),
+                }));
+                Ok(())
+            };
+            for (index, (identity, raster)) in captured.images.rasters().iter().enumerate() {
+                write_png(
+                    format!("raster-{index}.png"),
+                    serde_json::to_value(identity).into_diagnostic()?,
+                    raster.clip(),
+                    raster.png(),
+                )?;
+            }
+            for (page_index, page) in captured.measurement.pages().enumerate() {
+                let identity = PptxPageIdentity {
+                    key: page.slide().key().as_str().into(),
+                    step: page.step(),
+                };
+                let background = &captured.images.backgrounds()[&identity];
+                write_png(
+                    format!("background-{page_index}.png"),
+                    serde_json::to_value(&identity).into_diagnostic()?,
+                    background.clip,
+                    &background.png,
+                )?;
+            }
+            fs::write(
+                out.join("images.json"),
+                serde_json::to_vec_pretty(&images).into_diagnostic()?,
+            )
+            .into_diagnostic()?;
+            println!("Wrote PPTX capture plan artifacts to {}", out.display());
+            Ok(())
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+#[ignore = "manual editable PPTX text package; requires PEITHO_PPTX_MEASURE_DECK and PEITHO_PPTX_MEASURE_OUT"]
+fn pptx_text_package_dump() {
+    use peitho_core::pptx::{
+        build_text,
+        capture::CapturePlan,
+        layout,
+        measure::{validate_measurement, PptxMeasurement},
+    };
+
+    let (Some(deck), Some(out)) = (
+        std::env::var_os("PEITHO_PPTX_MEASURE_DECK"),
+        std::env::var_os("PEITHO_PPTX_MEASURE_OUT"),
+    ) else {
+        eprintln!("Skipping pptx_text_package_dump: set PEITHO_PPTX_MEASURE_DECK and PEITHO_PPTX_MEASURE_OUT");
+        return;
+    };
+    let chrome = chrome_test_util::test_chrome_path()
+        .expect("Chrome is required for pptx_text_package_dump");
+    let (deck, out) = (PathBuf::from(deck), PathBuf::from(out));
+    let artifacts = build_cli_artifacts(&deck, BuildTarget::Public).unwrap();
+    let html = peitho_core::render_pptx_measure_document(&artifacts.rendered).unwrap();
+    write_export_workspace(
+        &test_output_root(&out, &artifacts),
+        &artifacts,
+        "index.html",
+        &html,
+    )
+    .unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    let url = file_url(&out.join("index.html")).unwrap();
+    run_chrome_cdp_with_timeout(
+        &chrome,
+        profile.path(),
+        CHROME_ONE_SHOT_TIMEOUT,
+        CdpExportKind::Pptx,
+        |client, deadline| {
+            let ratio = artifacts.rendered.settings().aspect_ratio();
+            let scale = 2.0;
+            client.set_device_metrics(
+                cdp::DeviceMetrics::new(ratio.width(), ratio.height(), scale)?,
+                deadline,
+            )?;
+            client.page_enable(deadline)?;
+            client.page_navigate(&url, deadline)?;
+            client.wait_for_attribute_ready(
+                "data-peitho-pptx-ready",
+                "PPTX text package",
+                deadline,
+            )?;
+            client.ensure_status_succeeded(
+                "document.documentElement.getAttribute('data-peitho-pptx-error')",
+                "PPTX initialization",
+                deadline,
+            )?;
+            let json: String = client.evaluate_json(
+                "document[Symbol.for('peitho.pptx.measure')]({timeoutMs:30000})",
+                deadline,
+            )?;
+            let measured: PptxMeasurement = serde_json::from_str(&json).into_diagnostic()?;
+            let validated = validate_measurement(&artifacts.rendered, &measured)
+                .map_err(|error| miette::miette!("{error}"))?;
+            let plan =
+                CapturePlan::new(validated, scale).map_err(|error| miette::miette!("{error}"))?;
+            let captured = cdp::execute_pptx_capture(client, plan, deadline)?;
+            let (derived, derivation_diagnostics) =
+                layout::derive(&captured).map_err(|error| miette::miette!("{error}"))?;
+            let output = build_text(&derived).map_err(|error| miette::miette!("{error}"))?;
+            let (bytes, emission_diagnostics) = (output.bytes, output.diagnostics);
+            fs::write(out.join("deck.pptx"), bytes).into_diagnostic()?;
+            for diagnostic in captured
+                .diagnostics
+                .iter()
+                .chain(&derivation_diagnostics)
+                .chain(&emission_diagnostics)
+            {
+                eprintln!(
+                    "{}",
+                    peitho::labels::render_pptx_diagnostic(diagnostic, LabelStyle::PLAIN)
+                );
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
 struct PptxTestClip {
     x: f64,
@@ -421,20 +986,18 @@ fn capture_pixels(
         "non-list first-letter text and shadow",
     );
     for item in &geometry.lists {
-        let (fragment, paragraph) = page
+        let (slot, paragraph) = page
             .slots
             .iter()
-            .flat_map(|slot| &slot.fragments)
-            .filter_map(|fragment| match &fragment.content {
-                peitho_core::pptx::measure::MeasuredContent::Text { paragraphs } => {
-                    Some((fragment, paragraphs))
+            .flat_map(|slot| slot.fragments.iter().map(move |fragment| (slot, fragment)))
+            .filter_map(|(slot, fragment)| match &fragment.content {
+                peitho_core::pptx::measure::MeasuredContent::Text { paragraphs, .. } => {
+                    Some((slot, paragraphs))
                 }
                 _ => None,
             })
-            .flat_map(|(fragment, paragraphs)| {
-                paragraphs
-                    .iter()
-                    .map(move |paragraph| (fragment, paragraph))
+            .flat_map(|(slot, paragraphs)| {
+                paragraphs.iter().map(move |paragraph| (slot, paragraph))
             })
             .find(|(_, paragraph)| {
                 paragraph
@@ -476,10 +1039,12 @@ fn capture_pixels(
             );
         }
         assert_eq!(marker.start, (expected == "lower-alpha").then_some(1));
-        // The wire paragraph start and hanging indent bound the marker region.
+        // The wire paragraph start is relative to the text body box (the owning
+        // slot frame); the hanging indent bounds the marker region.
         // Its vertical extent comes from the item's text Range, never a guessed
         // glyph position or baseline tied to one platform's font metrics.
-        let start = geometry.clip.x + fragment.rect.unwrap().x + paragraph.margin_left_px;
+        let start =
+            geometry.clip.x + slot.frame.expect("list text body box").x + paragraph.margin_left_px;
         let marker_region = PptxTestClip {
             x: start - marker.hanging_px,
             y: item.rect.y,
