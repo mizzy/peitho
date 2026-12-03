@@ -9,4 +9,17 @@ Transition text and a **currentColor underline**.
 
 Gradient text stays searchable.
 
+[Underlined link](https://example.com)
+
+- Disc marker
+  - Nested circle marker
+    - Nested square marker
+- Coloured marker
+- Authored marker
+- Image marker
+- Hiragana marker
+- String marker
+
+1. Lower alpha marker
+
 ![Filtered SVG](circle.svg)

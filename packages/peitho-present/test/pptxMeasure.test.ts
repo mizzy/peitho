@@ -214,6 +214,165 @@ function pseudoRule(element: Element, selector: string): CSSStyleDeclaration | u
     .filter((rule) => rule.selectorText === `[data-peitho-pptx-keep="${key}"]${selector}`).at(-1)?.style;
 }
 
+function markerPaint(style: string) {
+  return style === "none" ? { style } : { style, color: { r: 17, g: 34, b: 51, a: 1 } };
+}
+
+it.each(["disc", "circle", "square", "decimal", "lower-alpha", "upper-alpha", "lower-roman", "upper-roman"])(
+  "records exact marker style %s and its own effective opacity", async (style) => {
+    const browser = layout();
+    const slide = fixture(`<ul data-peitho-slot="body" data-peitho-accepts="blocks"><li data-peitho-frag="body:0">Item</li></ul>`);
+    const item = slide.querySelector<HTMLElement>("li")!;
+    browser.styles.set(item, { listStyleType: style, opacity: "0.5" });
+    browser.pseudos.set(item, { "::marker": { color: "rgb(255, 255, 0)", opacity: "0.5" } });
+    const api = await captureApi();
+    const measurement: PptxMeasurement = JSON.parse(await api.measurePptx(document));
+    expect(paragraphs(measurement)[0].list).toEqual({ marker: { style, color: { r: 255, g: 255, b: 0, a: 0.25 } },
+      start: ["disc", "circle", "square"].includes(style) ? null : 1, continuation: false, hangingPx: 0 });
+    api.preparePptxBackground(document, { key: "intro", step: 3 });
+    const rule = pseudoRule(item, "::marker")!;
+    expect(rule.getPropertyValue("color")).toBe("transparent");
+    expect(rule.getPropertyValue("-webkit-text-fill-color")).toBe("");
+  });
+
+it.each(["hiragana", '"→ "', "authored"])("retained %s marker uses allowed color and leaves fill paintable", async (type) => {
+  const browser = layout();
+  const slide = fixture(`<ul data-peitho-slot="body" data-peitho-accepts="blocks"><li data-peitho-frag="body:0">
+    Item <strong>child</strong><ul><li>nested</li></ul></li></ul>`);
+  const item = slide.querySelector<HTMLElement>("li")!;
+  browser.styles.set(item, { listStyleType: type === "authored" ? "disc" : type,
+    backgroundColor: "rgb(255, 255, 0)", outlineStyle: "solid", outlineWidth: "1px", outlineColor: "rgb(17, 34, 51)" });
+  browser.pseudos.set(item, { "::marker": { content: type === "authored" ? '"> "' : "normal", color: "rgb(255, 255, 0)" },
+    "::after": { content: '"accent"', color: "rgb(17, 34, 51)", backgroundImage: "linear-gradient(currentcolor, currentcolor)" } });
+  const child = item.querySelector<HTMLElement>("strong")!;
+  browser.styles.set(child, { backgroundImage: "linear-gradient(currentcolor, currentcolor)" });
+  const api = await captureApi();
+  const result: PptxMeasurement = JSON.parse(await api.measurePptx(document));
+  expect(paragraphs(result)[0].list).toHaveProperty("marker", { style: "none" });
+  vi.mocked(window.getComputedStyle).mockClear();
+  api.preparePptxBackground(document, { key: "intro", step: 3 });
+  expect(window.getComputedStyle).not.toHaveBeenCalled();
+  expect(item.style.color).toBe("transparent");
+  expect(item.style.getPropertyValue("-webkit-text-fill-color")).toBe("currentcolor");
+  expect(item.style.outlineColor).toBe("rgb(17, 34, 51)");
+  expect(child.style.color).toBe("rgb(17, 34, 51)");
+  expect(child.style.getPropertyValue("-webkit-text-fill-color")).toBe("transparent");
+  expect(child.style.backgroundImage).toContain("currentcolor");
+  expect(pseudoRule(item, "::marker")!.getPropertyValue("color")).toBe("rgb(255, 255, 0)");
+  expect(pseudoRule(item, "::marker")!.getPropertyValue("-webkit-text-fill-color")).toBe("");
+  expect(pseudoRule(item, "::after")!.getPropertyValue("color")).toBe("rgb(17, 34, 51)");
+});
+
+it.each(["backgroundImage", "boxShadow", "filter"])("retained marker rejects unpinnable li %s", async (property) => {
+  const browser = layout();
+  const slide = fixture(`<ul data-peitho-slot="body" data-peitho-accepts="blocks"><li data-peitho-frag="body:0">Item</li></ul>`);
+  const item = slide.querySelector("li")!;
+  browser.styles.set(item, { listStyleType: "hiragana", [property]: property === "backgroundImage"
+    ? "linear-gradient(currentcolor, currentcolor)" : property === "filter" ? "drop-shadow(1px 1px currentcolor)" : "1px 1px 2px currentcolor" });
+  const api = await captureApi();
+  await expect(api.measurePptx(document)).rejects.toMatchObject({ name: "PptxMarkerPaintError",
+    message: expect.stringMatching(/page intro step 3 slot body fragment body:0.*li item 1.*currentcolor/i) });
+});
+
+it.each(['"> "', 'url("marker.svg") " > "'])("authored marker %s overrides an image fallback and keeps text-clipped paint", async (content) => {
+  const browser = layout();
+  const slide = fixture(`<ul data-peitho-slot="body" data-peitho-accepts="blocks"><li data-peitho-frag="body:0">Item</li></ul>`);
+  const item = slide.querySelector<HTMLElement>("li")!;
+  browser.styles.set(item, { listStyleImage: 'url("fallback.png")', backgroundClip: "text",
+    backgroundImage: "linear-gradient(rgb(17, 34, 51), rgb(255, 255, 0))" });
+  browser.pseudos.set(item, { "::marker": { content, color: "rgb(255, 255, 0)" } });
+  const api = await captureApi();
+  await api.measurePptx(document);
+  const background = JSON.parse(api.preparePptxBackground(document, { key: "intro", step: 3 }));
+  expect(item.style.color).toBe("transparent");
+  expect(item.style.getPropertyValue("-webkit-text-fill-color")).toBe("currentcolor");
+  expect(pseudoRule(item, "::marker")!.getPropertyValue("color")).toBe("rgb(255, 255, 0)");
+  expect(background.diagnostics).toContainEqual(expect.objectContaining({ kind: "clip-text" }));
+});
+
+it("retained marker text strokes fail by name instead of losing their inherited stroke", async () => {
+  const browser = layout();
+  const slide = fixture(`<ul data-peitho-slot="body" data-peitho-accepts="blocks"><li data-peitho-frag="body:0">Item</li></ul>`);
+  const item = slide.querySelector("li")!;
+  browser.pseudos.set(item, { "::marker": { content: '"> "', webkitTextStrokeWidth: "1px" } });
+  await expect(measurePptx(document)).rejects.toMatchObject({ name: "PptxMarkerPaintError",
+    message: expect.stringContaining("li item 1 retained marker cannot pin ::marker text stroke") });
+});
+
+it("custom definitions of built-in counter names stay background-owned", async () => {
+  const browser = layout();
+  const sheet = document.createElement("style");
+  sheet.textContent = '@counter-style lower-alpha { system: cyclic; symbols: "x"; suffix: ") "; }';
+  document.head.append(sheet);
+  try {
+    const slide = fixture(`<ol data-peitho-slot="body" data-peitho-accepts="blocks"><li data-peitho-frag="body:0">Item</li></ol>`);
+    browser.styles.set(slide.querySelector("li")!, { listStyleType: "lower-alpha" });
+    expect(paragraphs(await measured())[0].list).toMatchObject({ marker: { style: "none" }, start: null });
+  } finally { sheet.remove(); }
+});
+
+it.each([true, false])("classifies markers and retains glyphs with readable CSSOM: %s", async (readable) => {
+  const browser = layout();
+  const types = ["lower-alpha", "upper-alpha", "lower-roman", "upper-roman", "disc", "circle", "square", "decimal"];
+  const sheets = [document.createElement("style"), document.createElement("style")];
+  sheets.forEach((sheet) => { sheet.textContent = "li { list-style-position: outside; }"; });
+  document.head.append(...sheets);
+  const rules = sheets[1].sheet!.cssRules;
+  const readRules = vi.fn(() => {
+    if (!readable) throw new DOMException("Cannot access stylesheet rules", "SecurityError");
+    return rules;
+  });
+  Object.defineProperty(sheets[1].sheet!, "cssRules", { configurable: true, get: readRules });
+  try {
+    const slide = fixture(`<ol data-peitho-slot="body" data-peitho-accepts="blocks">${types.map((type) =>
+      `<li data-peitho-frag="body:0">${type}</li>`).join("")}</ol>`);
+    const items = Array.from(slide.querySelectorAll<HTMLElement>("li"));
+    items.forEach((item, index) => { browser.styles.set(item, { listStyleType: types[index] }); });
+    const expected = types.map((type) => !readable && /alpha|roman/.test(type) ? "none" : type);
+    const api = await captureApi();
+    const measurement: PptxMeasurement = JSON.parse(await api.measurePptx(document));
+    expect(paragraphs(measurement).map(({ list }) => list?.marker)).toEqual(expected.map(markerPaint));
+    expect(readRules).toHaveBeenCalled();
+    api.preparePptxBackground(document, { key: "intro", step: 3 });
+    items.forEach((item, index) => {
+      const retained = expected[index] === "none";
+      const marker = pseudoRule(item, "::marker")!;
+      expect(marker.getPropertyValue("color")).toBe(retained ? "rgb(17, 34, 51)" : "transparent");
+      expect(marker.getPropertyValue("-webkit-text-fill-color")).toBe("");
+      if (retained) expect(item.style.getPropertyValue("-webkit-text-fill-color")).toBe("currentcolor");
+    });
+  } finally { sheets.forEach((sheet) => sheet.remove()); }
+});
+
+it("numbering restarts on a computed counter style change, independent of the list tag", async () => {
+  const browser = layout();
+  const slide = fixture(`<ul data-peitho-slot="body" data-peitho-accepts="blocks"><li data-peitho-frag="body:0">First</li>
+    <li data-peitho-frag="body:0">Second</li><li data-peitho-frag="body:0">Third</li></ul>`);
+  const items = slide.querySelectorAll("li");
+  browser.styles.set(items[0], { listStyleType: "lower-alpha" });
+  browser.styles.set(items[1], { listStyleType: "upper-roman" });
+  browser.styles.set(items[2], { listStyleType: "upper-roman" });
+  expect(paragraphs(await measured()).map(({ list }) => list)).toMatchObject([
+    { marker: { style: "lower-alpha" }, start: 1 },
+    { marker: { style: "upper-roman" }, start: 2 },
+    { marker: { style: "upper-roman" }, start: null }
+  ]);
+});
+
+it("joining whitespace under an inline slot underline is diagnosed without treating it as static text", async () => {
+  const browser = layout();
+  const slide = fixture(`<h1><span data-peitho-slot="title" data-peitho-accepts="inline">`
+    + `<!--peitho-frag title:0-->First<!--peitho-frag--> <!--peitho-frag title:1-->Second<!--peitho-frag--></span></h1>`);
+  browser.styles.set(slide.querySelector("h1")!, { textDecorationLine: "underline" });
+  const api = await captureApi();
+  const measurement: PptxMeasurement = JSON.parse(await api.measurePptx(document));
+  expect(measurement.pages[0].slots[0].fragments).toHaveLength(2);
+  const background = JSON.parse(api.preparePptxBackground(document, { key: "intro", step: 3 }));
+  expect(background.diagnostics).toEqual(["title:0", "title:1"].map((fragment) => ({ key: "intro", step: 3,
+    slot: "title", fragment, kind: "joining-decoration" })));
+  expect(slide.querySelector<HTMLElement>("h1")!.style.textDecorationColor).toBe("transparent");
+});
+
 it.each([1, 2])("raster effects belong to the captured content with %s roots", async (count) => {
   const browser = layout();
   const slide = fixture(`<div data-peitho-slot="body" data-peitho-accepts="blocks">`
@@ -304,9 +463,9 @@ it.each(["self", "ancestor"])("generated link text keeps its paint with a report
 });
 
 it.each([
-  { type: "disc", image: "none", marker: "native" },
-  { type: "circle", image: "none", marker: "none" },
-  { type: "square", image: "none", marker: "none" },
+  { type: "disc", image: "none", marker: "disc" },
+  { type: "circle", image: "none", marker: "circle" },
+  { type: "square", image: "none", marker: "square" },
   { type: "none", image: "none", marker: "none" },
   { type: "disc", image: 'url("bullet.png")', marker: "none" },
   { type: "armenian", image: "none", marker: "none" }
@@ -318,11 +477,11 @@ it.each([
   if (type === "none") browser.pseudos.set(item, { "::before": { content: '"→"' } });
   const api = await captureApi();
   const measurement: PptxMeasurement = JSON.parse(await api.measurePptx(document));
-  expect(paragraphs(measurement)[0].list).toEqual({ ordered: false, start: null, continuation: false, hangingPx: 0, marker });
+  expect(paragraphs(measurement)[0].list).toEqual({ start: null, continuation: false, hangingPx: 0, marker: markerPaint(marker) });
   vi.mocked(window.getComputedStyle).mockClear();
   const background = JSON.parse(api.preparePptxBackground(document, { key: "intro", step: 3 }));
   expect(window.getComputedStyle).not.toHaveBeenCalled();
-  expect(pseudoRule(item, "::marker")!.getPropertyValue("color")).toBe(marker === "native" ? "transparent" : "");
+  expect(pseudoRule(item, "::marker")!.getPropertyValue("color")).toBe(marker !== "none" ? "transparent" : "rgb(17, 34, 51)");
   if (marker === "none" && image === "none") {
     expect(background.diagnostics).toEqual([{ key: "intro", step: 3, slot: "body", fragment: "body:0", kind: "generated" }]);
   }
@@ -338,12 +497,12 @@ it("ordered numbering starts and restarts after background-owned markers", async
   browser.styles.set(slide.querySelector(".custom")!, { listStyleType: "none" });
   const result = await measured();
   expect(paragraphs(result).map(({ list }) => list)).toEqual([
-    { ordered: true, start: null, continuation: false, hangingPx: 0, marker: "none" },
-    { ordered: true, start: 8, continuation: false, hangingPx: 0, marker: "native" },
-    { ordered: true, start: null, continuation: true, hangingPx: 0, marker: "native" },
-    { ordered: true, start: null, continuation: false, hangingPx: 0, marker: "native" },
-    { ordered: true, start: null, continuation: false, hangingPx: 0, marker: "none" },
-    { ordered: true, start: 11, continuation: false, hangingPx: 0, marker: "native" }
+    { start: null, continuation: false, hangingPx: 0, marker: markerPaint("none") },
+    { start: 8, continuation: false, hangingPx: 0, marker: markerPaint("decimal") },
+    { start: null, continuation: true, hangingPx: 0, marker: markerPaint("decimal") },
+    { start: null, continuation: false, hangingPx: 0, marker: markerPaint("decimal") },
+    { start: null, continuation: false, hangingPx: 0, marker: markerPaint("none") },
+    { start: 11, continuation: false, hangingPx: 0, marker: markerPaint("decimal") }
   ]);
 });
 
@@ -354,10 +513,10 @@ it("an authored ::marker is background-owned even with a standard list-style-typ
   browser.pseudos.set(item, { "::marker": { content: '"custom "' } });
   const api = await captureApi();
   const result: PptxMeasurement = JSON.parse(await api.measurePptx(document));
-  expect(paragraphs(result)[0].list).toHaveProperty("marker", "none");
+  expect(paragraphs(result)[0].list).toHaveProperty("marker", { style: "none" });
   const background = JSON.parse(api.preparePptxBackground(document, { key: "intro", step: 3 }));
   expect(background.diagnostics).toContainEqual(expect.objectContaining({ kind: "generated" }));
-  expect(pseudoRule(item, "::marker")!.getPropertyValue("-webkit-text-fill-color")).toBe("rgb(17, 34, 51)");
+  expect(pseudoRule(item, "::marker")!.getPropertyValue("color")).toBe("rgb(17, 34, 51)");
 });
 
 it.each(["root", "decoration", "cell"])("border images never transfer a %s border", async (scenario) => {
@@ -2183,13 +2342,13 @@ it("groups joined list roots without renumbering fragment identities or clamping
   const result = await measured();
   expect(result.pages[0].slots[0].fragments.map(({ id }) => id)).toEqual(["body:0", "body:2", "body:3"]);
   expect(paragraphs(result).map((paragraph) => ({ level: paragraph.level, list: paragraph.list }))).toEqual([
-    { level: 0, list: { marker: "native", ordered: true, start: 32768, continuation: false, hangingPx: 0 } },
-    { level: 0, list: { marker: "native", ordered: true, start: null, continuation: true, hangingPx: 0 } },
-    { level: 1, list: { marker: "native", ordered: false, start: null, continuation: false, hangingPx: 0 } },
-    { level: 0, list: { marker: "native", ordered: true, start: null, continuation: true, hangingPx: 0 } },
-    { level: 0, list: { marker: "native", ordered: true, start: null, continuation: false, hangingPx: 0 } }
+    { level: 0, list: { marker: markerPaint("decimal"), start: 32768, continuation: false, hangingPx: 0 } },
+    { level: 0, list: { marker: markerPaint("decimal"), start: null, continuation: true, hangingPx: 0 } },
+    { level: 1, list: { marker: markerPaint("disc"), start: null, continuation: false, hangingPx: 0 } },
+    { level: 0, list: { marker: markerPaint("decimal"), start: null, continuation: true, hangingPx: 0 } },
+    { level: 0, list: { marker: markerPaint("decimal"), start: null, continuation: false, hangingPx: 0 } }
   ]);
-  expect(paragraphs(result, 1)[0].list).toEqual({ marker: "native", ordered: true, start: 42, continuation: false, hangingPx: 0 });
+  expect(paragraphs(result, 1)[0].list).toEqual({ marker: markerPaint("decimal"), start: 42, continuation: false, hangingPx: 0 });
   expect(paragraphs(result, 2)).toMatchObject([{ linePitchPx: 30, runs: [], list: { continuation: false } }]);
 });
 
@@ -2234,9 +2393,9 @@ it("reports only shared revealed footnotes, with the first visible rendered ordi
   browser.styles.set(slide.querySelector("ol")!, { paddingInlineStart: "31.25px" });
   const result = await measured();
   expect(paragraphs(result).map(({ list }) => list)).toEqual([
-    { marker: "native", ordered: true, start: 2, continuation: false, hangingPx: 31.25 },
-    { marker: "native", ordered: true, start: null, continuation: true, hangingPx: 31.25 },
-    { marker: "native", ordered: true, start: null, continuation: false, hangingPx: 31.25 }
+    { marker: markerPaint("decimal"), start: 2, continuation: false, hangingPx: 31.25 },
+    { marker: markerPaint("decimal"), start: null, continuation: true, hangingPx: 31.25 },
+    { marker: markerPaint("decimal"), start: null, continuation: false, hangingPx: 31.25 }
   ]);
   expect(JSON.stringify(result)).not.toContain("Future.");
 });
@@ -2253,8 +2412,8 @@ it("counts joined-list levels from their fragment roots inside a layout list", a
   fixture(`<ul><li><div data-peitho-slot="body" data-peitho-accepts="blocks"><ol start="4">
     <li data-peitho-frag="body:0">Outer<ul><li>Inner</li></ul></li></ol></div></li></ul>`);
   expect(paragraphs(await measured()).map(({ level, list }) => ({ level, list }))).toEqual([
-    { level: 0, list: { marker: "native", ordered: true, start: 4, continuation: false, hangingPx: 0 } },
-    { level: 1, list: { marker: "native", ordered: false, start: null, continuation: false, hangingPx: 0 } }
+    { level: 0, list: { marker: markerPaint("decimal"), start: 4, continuation: false, hangingPx: 0 } },
+    { level: 1, list: { marker: markerPaint("disc"), start: null, continuation: false, hangingPx: 0 } }
   ]);
 });
 
@@ -2264,7 +2423,7 @@ it("does not let a layout li own block fragments or increase their list levels",
     <div data-peitho-frag="body:0"><p>Plain</p><ul><li>Item</li></ul></div></div></li></ol>`);
   expect(paragraphs(await measured()).map(({ level, list }) => ({ level, list }))).toEqual([
     { level: 0, list: null },
-    { level: 0, list: { marker: "native", ordered: false, start: null, continuation: false, hangingPx: 0 } }
+    { level: 0, list: { marker: markerPaint("disc"), start: null, continuation: false, hangingPx: 0 } }
   ]);
 });
 

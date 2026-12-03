@@ -3,17 +3,13 @@ import type { ListMarkerKind } from "./ListMarkerKind";
 
 export type ListMarker = { 
 /**
- * Structural IR list kind, even when marker is none. Footnotes report true.
- */
-ordered: boolean, 
-/**
- * Rendered ordinal (li.value), required on the first native item of every ordered
+ * Rendered ordinal (li.value), required on the first numbered item of every rendered
  * list, including each IR list fragment even when the renderer joined it
  * to the previous fragment's `<ol>`. No OOXML clamping; the ordinal is not
  * checked against the Markdown start, and footnotes may start at a later
- * visible entry. Native numbering restarts after a background-owned item
- * with that next native item's actual ordinal. Other native items, unordered
- * items, continuation paragraphs and marker none carry explicit null.
+ * visible entry. Numbering restarts after a background-owned/bullet item or style change
+ * with that next native item's actual ordinal. Other numbered items, bullet
+ * items, continuation paragraphs and style none carry explicit null.
  */
 start: number | null, 
 /**

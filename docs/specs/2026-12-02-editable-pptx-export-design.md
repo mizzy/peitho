@@ -474,13 +474,31 @@ hidden. The rule for hiding is per element and principled:
   `clip-text` diagnostic names the fragment. Editing that text in PowerPoint
   does not change what is seen; the note says so. A gradient text fill
   (`a:gradFill`) is a possible later extension.
-- **who draws a list marker is on the wire.** `ListMarker.marker` is
-  `native` when the browser draws a standard disc or decimal marker that the
-  shape re-creates (the hide pass hides `::marker`), and `none` when the
-  marker is absent, an image, another glyph, or generated content such as
-  `li::before` (it stays in the background; the paragraph keeps its level and
-  indent and the emitter writes no bullet). Both sides read one decision, so
-  a marker is never drawn twice.
+- **who draws a list marker is on the wire.** The list marker carries a
+  closed style: bullets `disc`, `circle`, `square`, numbering `decimal`,
+  `lower-alpha`, `upper-alpha`, `lower-roman`, `upper-roman`, each with the
+  marker's own colour (`li::marker { color }` is common in the examples), or
+  `none`. A styled marker is re-created by the shape and its `::marker` is
+  hidden; `none` means the marker is absent or is something the shape cannot
+  re-create (an image, authored `::marker` content, another counter style,
+  `li::before` generated content): it stays in the background, the paragraph
+  keeps its level and indent, and the emitter writes no bullet. Both sides
+  read one decision, so a marker is never drawn twice or zero times.
+  Measured 2026-12-03 (Chrome 158): the first version knew only disc and
+  decimal, and a nested bullet list on the default theme (`ul ul` is `circle`)
+  lost its bullets, because Chrome does not apply `-webkit-text-fill-color`
+  to `::marker` and the rule meant to keep the marker painted had no effect.
+  Alphabetic and Roman names can be redefined by an author `@counter-style`,
+  so they are re-created only when every stylesheet is readable and none
+  redefines the name. Measured the same day: a `file://` page cannot read
+  `cssRules` of a linked or `@import`ed `file://` stylesheet (`SecurityError`),
+  only of an inline `<style>`, so with `<link href="peitho.css">` every
+  alphabetic or Roman list became `none`. The measurement document therefore
+  embeds the theme CSS inline (`</style` escaped as `<\/style`); a deck whose
+  CSS `@import`s another sheet keeps those markers in the background.
+  A retained glyph marker is therefore kept by a mechanism that works for
+  `::marker` (its `color`), and the Chrome pixel test covers every marker
+  class.
 - a `border-image` is background-owned like a background image; a box that
   has one never transfers its border to the shape.
 - a raster keeps its compositing effects (`filter`, blend mode): isolation

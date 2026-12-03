@@ -365,8 +365,11 @@ var PeithoPptxMeasure = (() => {
     if (property === "mix-blend-mode") return "normal";
     return ["background-image", "border-image-source", "box-shadow", "filter", "backdrop-filter"].includes(property) ? "none" : "transparent";
   }
-  function hideText(page, element) {
-    for (const [property, value] of Object.entries(HIDDEN_TEXT_PAINT)) set(page, element, property, value);
+  function hideText(page, element, retainedMarker = false) {
+    for (const [property, value] of Object.entries(HIDDEN_TEXT_PAINT)) {
+      set(page, element, property, retainedMarker && property === "-webkit-text-fill-color" ? "currentcolor" : value);
+    }
+    if (retainedMarker) set(page, element, "color", "transparent");
   }
   function hideElement(page, record, label) {
     const { element, paint } = record;
@@ -383,7 +386,8 @@ var PeithoPptxMeasure = (() => {
           fail("PptxCaptureOwnershipError", `${label}: unknown decoration ownership ${String(owner)}`);
       }
     }
-    hideText(page, element);
+    if (record.pinColor) set(page, element, "color", record.color);
+    hideText(page, element, record.marker?.retainedGlyph && !record.rasterContent);
     set(page, element, "visibility", record.visibility === "collapse" ? "collapse" : record.rasterContent ? "hidden" : record.visibility);
     if (record.image) set(page, element, "object-position", "1000000000px 1000000000px");
   }
@@ -396,10 +400,10 @@ var PeithoPptxMeasure = (() => {
     return `[${CAPTURE_KEEP}="${key}"]`;
   }
   function pseudoRule(page, element, pseudo, mode) {
-    const values = mode === "keep" ? { ...pseudo.boxPaint, ...pseudo.textPaint } : {
-      ...HIDDEN_TEXT_PAINT,
-      ...pseudo.selector === "::marker" ? { color: "transparent" } : {}
-    };
+    if (pseudo.selector === "::marker") {
+      return `${mark(page, element)}::marker { transition: none !important; color: ${mode === "keep" ? pseudo.textPaint["-webkit-text-fill-color"] : "transparent"} !important; text-shadow: ${mode === "keep" ? pseudo.textPaint["text-shadow"] : "none"} !important; }`;
+    }
+    const values = mode === "keep" ? { color: pseudo.color, ...pseudo.boxPaint, ...pseudo.textPaint } : HIDDEN_TEXT_PAINT;
     const visibility = pseudo.visibility === "collapse" ? "collapse" : mode === "hide" ? "hidden" : pseudo.visibility;
     return `${mark(page, element)}${pseudo.selector} { transition: none !important; visibility: ${visibility} !important; ` + Object.entries(values).map(([property, value]) => `${property}: ${value} !important;`).join(" ") + " }";
   }
@@ -451,10 +455,10 @@ ${rules.join("\n")}
             pseudo.owner === "background" ? "keep" : "hide"
           ));
           if (record.marker) {
-            if (record.marker.kind === "none") rules.push(pseudoRule(page, record.element, record.marker.pseudo, "keep"));
-            else if (record.marker.kind === "native") {
+            if (record.marker.paint.style === "none") rules.push(pseudoRule(page, record.element, record.marker.pseudo, "keep"));
+            else {
               rules.push(pseudoRule(page, record.element, record.marker.pseudo, "text"));
-            } else fail("PptxCaptureOwnershipError", `${label}: unknown list marker ownership`);
+            }
           }
         }
       }
@@ -632,6 +636,12 @@ ${rules.join("\n")}
   var CELL_PADDING_ROUNDING_PX = 1 / 32;
   var SIDES = ["Left", "Top", "Right", "Bottom"];
   var MeasurementError = class extends Error {
+  };
+  var PptxMarkerPaintError = class extends MeasurementError {
+    constructor(context, detail) {
+      super(`PptxMarkerPaintError: ${context}: ${detail}`);
+      this.name = "PptxMarkerPaintError";
+    }
   };
   var PptxUnsupportedContentError = class extends MeasurementError {
     constructor(context, tag) {
@@ -1141,6 +1151,7 @@ ${rules.join("\n")}
       const decoration = style.backgroundImage !== "none" || style.boxShadow !== "none" || !!style.borderImageSource && style.borderImageSource !== "none" || this.color(style.backgroundColor).a > 0 || style.outlineStyle && !["none", "hidden"].includes(style.outlineStyle) && px(style.outlineWidth, "pseudo outline width") > 0 && this.color(style.outlineColor).a > 0 || SIDES.some((side) => px(style[`border${side}Width`], "pseudo border width") > 0 && !["none", "hidden"].includes(style[`border${side}Style`]) && this.color(style[`border${side}Color`]).a > 0);
       return {
         selector,
+        color: style.color,
         visibility: style.visibility,
         decoration: !!decoration,
         boxPaint: {
@@ -1178,11 +1189,35 @@ ${rules.join("\n")}
       if (style.display === "list-item") {
         const pseudo = this.pseudo(element, "::marker", true);
         const content = this.pseudoStyle(element, "::marker").content;
-        const supported = element.parentElement?.matches("ol") ? "decimal" : "disc";
-        marker = { pseudo, kind: supported === style.listStyleType && (!style.listStyleImage || style.listStyleImage === "none") && (!content || content === "normal") ? "native" : "none" };
+        const image = !!style.listStyleImage && style.listStyleImage !== "none";
+        const normal = !content || content === "normal";
+        const supported = ["disc", "circle", "square", "decimal", "lower-alpha", "upper-alpha", "lower-roman", "upper-roman"];
+        const type = supported.find((type2) => type2 === style.listStyleType);
+        const paint = !image && normal && type && this.defaultCounterStyle(type) ? { style: type, color: this.color(pseudo.color, this.opacity(element) * Number(this.pseudoStyle(element, "::marker").opacity || "1")) } : { style: "none" };
+        const glyph = normal && !image && !!style.listStyleType && style.listStyleType !== "none" || !normal && content !== "none" && (quotedContent(content)?.trim().length ?? 1) > 0;
+        marker = { pseudo, paint, retainedGlyph: paint.style === "none" && glyph };
       }
       this.listMarkers.set(element, marker);
       return marker;
+    }
+    defaultCounterStyle(type) {
+      if (["disc", "circle", "square", "decimal"].includes(type)) return true;
+      const seen = /* @__PURE__ */ new Set();
+      const standard = (sheet) => {
+        if (seen.has(sheet)) return true;
+        seen.add(sheet);
+        const visit = (rules) => Array.from(rules).every((rule) => {
+          if (new RegExp(`^@counter-style\\s+${type}\\s*\\{`, "i").test(rule.cssText)) return false;
+          if ("styleSheet" in rule && rule.styleSheet && !standard(rule.styleSheet)) return false;
+          return !("cssRules" in rule) || visit(rule.cssRules);
+        });
+        try {
+          return visit(sheet.cssRules);
+        } catch {
+          return false;
+        }
+      };
+      return Array.from(this.doc.styleSheets).every(standard);
     }
     textFill(style) {
       const fill = style.getPropertyValue("-webkit-text-fill-color").trim();
@@ -1262,11 +1297,15 @@ ${rules.join("\n")}
       for (const element of this.textDecorators) {
         const walker = this.doc.createTreeWalker(element, NodeFilter.SHOW_TEXT);
         let staticText = false;
+        let joiningText = false;
         for (let node = walker.nextNode(); node; node = walker.nextNode()) {
           if (node.nodeValue && !node.parentElement.closest(REVEAL_HIDDEN) && this.painted(node.parentElement) && !covered(node)) {
             const range = this.doc.createRange();
             range.selectNodeContents(node);
-            staticText ||= Array.from(range.getClientRects()).some((rect) => rect.width > 0 && rect.height > 0);
+            if (Array.from(range.getClientRects()).some((rect) => rect.width > 0 && rect.height > 0)) {
+              if (node.nodeValue.trim()) staticText = true;
+              else joiningText = true;
+            }
           }
         }
         const generatedText = [element, ...element.querySelectorAll("*")].some((node) => {
@@ -1283,6 +1322,7 @@ ${rules.join("\n")}
         } else {
           this.capturePage.textDecorators.push(element);
           if (generatedText) for (const fragment of fragments) this.note(fragment, "generated-decoration");
+          if (joiningText) for (const fragment of fragments) this.note(fragment, "joining-decoration");
         }
       }
     }
@@ -1350,6 +1390,18 @@ ${rules.join("\n")}
         }));
         const listImage = !!style.listStyleImage && style.listStyleImage !== "none";
         const marker = this.listMarker(element);
+        let pinColor = false;
+        for (let parent = element.parentElement; parent && this.slide.contains(parent); parent = parent.parentElement) {
+          pinColor ||= this.listMarker(parent)?.retainedGlyph ?? false;
+        }
+        if (marker?.retainedGlyph && !rasterContent) {
+          const unpinned = paint.find(({ value, owner }) => owner === "background" && /\bcurrentcolor\b/i.test(value.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, "")));
+          const stroke = px(marker.pseudo.textPaint["-webkit-text-stroke-width"], "marker text stroke width") > 0;
+          if (unpinned || stroke) {
+            const item = Array.from(element.parentElement.children).indexOf(element) + 1;
+            throw new PptxMarkerPaintError(`page ${this.capturePage.key} step ${this.capturePage.step} slot ${this.captureSlot} fragment ${source.id}`, `li item ${item} retained marker cannot pin ` + (unpinned ? `${unpinned.property}: ${unpinned.value}` : "::marker text stroke") + " while hiding item text");
+          }
+        }
         const kinds = /* @__PURE__ */ new Set();
         if (!rasterContent && this.painted(element)) {
           if (retained.some(({ property }) => property === "outline-color")) kinds.add("outline");
@@ -1377,7 +1429,7 @@ ${rules.join("\n")}
             ].some((radius) => radius !== "0px") ? "radius" : "fill");
           }
         }
-        if (!rasterContent && (pseudos.some((pseudo) => this.pseudoPaints(element, pseudo)) || marker?.kind === "none" && this.pseudoPaints(element, marker.pseudo))) kinds.add("generated");
+        if (!rasterContent && (pseudos.some((pseudo) => this.pseudoPaints(element, pseudo)) || marker?.paint.style === "none" && this.pseudoPaints(element, marker.pseudo))) kinds.add("generated");
         for (const kind of kinds) {
           this.note(fragment, kind, ["filter", "backdrop-filter", "mix-blend-mode"].includes(kind) ? `CSS ${kind} is not carried to editable shape properties.` : void 0);
         }
@@ -1388,7 +1440,9 @@ ${rules.join("\n")}
           image: element.matches("img"),
           rasterContent,
           pseudos,
-          marker
+          marker,
+          color: style.color,
+          pinColor
         });
       }
       this.capturePage.fragments.push(fragment);
@@ -1826,7 +1880,7 @@ ${rules.join("\n")}
     rangeGeometry = /* @__PURE__ */ new Map();
     paragraphs = [];
     itemCounts = /* @__PURE__ */ new Map();
-    startedLists = /* @__PURE__ */ new Set();
+    startedLists = /* @__PURE__ */ new Map();
     pending = [];
     root;
     read(source) {
@@ -1991,11 +2045,11 @@ ${rules.join("\n")}
       const list = item?.parentElement;
       if (!item || !list?.matches("ol,ul") || !this.root.contains(list) && item !== this.root) return;
       const count = this.itemCounts.get(item) ?? 0;
-      const ordered = list.matches("ol");
-      const marker = this.measurement.listMarker(item)?.kind ?? "none";
-      if (marker === "none") this.startedLists.delete(list);
-      const start = marker === "native" && ordered && !this.startedLists.has(list) ? ordinal(item, list) : null;
-      if (marker === "native") this.startedLists.add(list);
+      const marker = this.measurement.listMarker(item)?.paint ?? { style: "none" };
+      const numbered = ["decimal", "lower-alpha", "upper-alpha", "lower-roman", "upper-roman"].includes(marker.style);
+      if (!numbered) this.startedLists.delete(list);
+      const start = numbered && count === 0 && this.startedLists.get(list) !== marker.style ? ordinal(item, list) : null;
+      if (numbered) this.startedLists.set(list, marker.style);
       let level = 0;
       for (let parent = item === this.root ? null : item.parentElement; parent && this.root.contains(parent); parent = parent.parentElement) {
         if (parent.matches("li")) level += 1;
@@ -2003,7 +2057,6 @@ ${rules.join("\n")}
       }
       paragraph.level = level;
       paragraph.list = {
-        ordered,
         start,
         continuation: count > 0,
         marker,

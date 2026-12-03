@@ -15,7 +15,7 @@ export type PptxDecorationDiagnostic = PptxPageIdentity & {
   slot: string | null; fragment: string | null;
   kind: "gradient" | "shadow" | "image" | "border" | "radius" | "fill" | "generated" | "outline"
     | "filter" | "backdrop-filter" | "mix-blend-mode" | "list-image" | "page-number-decoration"
-    | "clip-text" | "generated-decoration" | "border-image";
+    | "clip-text" | "generated-decoration" | "joining-decoration" | "border-image";
   detail?: string;
 };
 export type PptxBackgroundPreparation = PptxPageIdentity & {
@@ -40,6 +40,7 @@ const HIDDEN_TEXT_PAINT = {
 export type RecordedPaint = { property: PaintProperty; value: string; owner: "shape" | "background" | "raster" };
 export type RecordedPseudo = {
   selector: "::before" | "::after" | "::marker";
+  color: string;
   textPaint: Record<string, string>; boxPaint: Record<string, string>;
   visibility: string; decoration: boolean; owner: "background" | "raster";
 };
@@ -47,7 +48,8 @@ export type IsolationElement = { element: Element; visibility: string; pseudos: 
 export type RecordedElement = {
   element: Element; paint: RecordedPaint[]; visibility: string; image: boolean;
   rasterContent: boolean; pseudos: RecordedPseudo[];
-  marker: { kind: ListMarkerKind; pseudo: RecordedPseudo } | null;
+  color: string; pinColor: boolean;
+  marker: { paint: ListMarkerKind; pseudo: RecordedPseudo; retainedGlyph: boolean } | null;
 };
 export type RecordedFragment = {
   slot: string; measured: MeasuredFragment; elements: RecordedElement[]; roots: Element[];
@@ -225,14 +227,20 @@ function cleared(property: PaintProperty): string {
   return ["background-image", "border-image-source", "box-shadow", "filter", "backdrop-filter"].includes(property) ? "none" : "transparent";
 }
 
-function hideText(page: RecordedPage, element: Element): void {
-  for (const [property, value] of Object.entries(HIDDEN_TEXT_PAINT)) set(page, element, property, value);
+function hideText(page: RecordedPage, element: Element, retainedMarker = false): void {
+  for (const [property, value] of Object.entries(HIDDEN_TEXT_PAINT)) {
+    // currentcolor remains relative to each inheriting pseudo's own color.
+    // A transparent fill on the li would also erase its retained ::marker;
+    // ::marker cannot override text-fill, but it can override color.
+    set(page, element, property, retainedMarker && property === "-webkit-text-fill-color" ? "currentcolor" : value);
+  }
+  if (retainedMarker) set(page, element, "color", "transparent");
 }
 
 function hideElement(page: RecordedPage, record: RecordedElement, label: string): void {
   const { element, paint } = record;
-  // color/currentColor never change. Restore recorded background paint without
-  // hiding the element's generated boxes, outlines or compositing context.
+  // Pin recorded paint before a retained-marker li changes color. Descendants
+  // pin their own original color so inherited currentColor paint stays intact.
   for (const { property, value, owner } of paint) {
     switch (owner) {
       case "shape": case "raster": set(page, element, property, cleared(property)); break;
@@ -242,7 +250,8 @@ function hideElement(page: RecordedPage, record: RecordedElement, label: string)
       default: fail("PptxCaptureOwnershipError", `${label}: unknown decoration ownership ${String(owner)}`);
     }
   }
-  hideText(page, element);
+  if (record.pinColor) set(page, element, "color", record.color);
+  hideText(page, element, record.marker?.retainedGlyph && !record.rasterContent);
   set(page, element, "visibility", record.visibility === "collapse" ? "collapse"
     : record.rasterContent ? "hidden" : record.visibility);
   // Replaced content can be hidden independently of its own retained background
@@ -261,9 +270,14 @@ function mark(page: RecordedPage, element: Element): string {
 
 function pseudoRule(page: RecordedPage, element: Element, pseudo: RecordedPseudo,
   mode: "keep" | "hide" | "text"): string {
-  const values = mode === "keep" ? { ...pseudo.boxPaint, ...pseudo.textPaint } : {
-    ...HIDDEN_TEXT_PAINT, ...(pseudo.selector === "::marker" ? { color: "transparent" } : {})
-  };
+  // ::marker ignores text-fill, visibility and box declarations. Its inherited
+  // fill is kept paintable on retained-glyph items; use only allowed properties.
+  if (pseudo.selector === "::marker") {
+    return `${mark(page, element)}::marker { transition: none !important; color: ${mode === "keep"
+      ? pseudo.textPaint["-webkit-text-fill-color"] : "transparent"} !important; `
+      + `text-shadow: ${mode === "keep" ? pseudo.textPaint["text-shadow"] : "none"} !important; }`;
+  }
+  const values = mode === "keep" ? { color: pseudo.color, ...pseudo.boxPaint, ...pseudo.textPaint } : HIDDEN_TEXT_PAINT;
   const visibility = pseudo.visibility === "collapse" ? "collapse" : mode === "hide" ? "hidden" : pseudo.visibility;
   return `${mark(page, element)}${pseudo.selector} { transition: none !important; visibility: ${visibility} !important; `
     + Object.entries(values).map(([property, value]) => `${property}: ${value} !important;`).join(" ") + " }";
@@ -315,12 +329,12 @@ export function preparePptxBackground(doc: Document, identity: PptxPageIdentity)
         for (const pseudo of record.pseudos) rules.push(pseudoRule(page, record.element, pseudo,
           pseudo.owner === "background" ? "keep" : "hide"));
         if (record.marker) {
-          if (record.marker.kind === "none") rules.push(pseudoRule(page, record.element, record.marker.pseudo, "keep"));
-          else if (record.marker.kind === "native") {
+          if (record.marker.paint.style === "none") rules.push(pseudoRule(page, record.element, record.marker.pseudo, "keep"));
+          else {
             // ::marker restricts supported properties; color is required for its
             // native glyph. Only marker color changes, never element currentColor.
             rules.push(pseudoRule(page, record.element, record.marker.pseudo, "text"));
-          } else fail("PptxCaptureOwnershipError", `${label}: unknown list marker ownership`);
+          }
         }
       }
     }

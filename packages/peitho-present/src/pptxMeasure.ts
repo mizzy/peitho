@@ -32,7 +32,7 @@
  *   Diagnostics are deduplicated per (fragment, kind): gradient, shadow, image,
  *   border, radius, fill, generated, outline, filter, backdrop-filter,
  *   mix-blend-mode, list-image, page-number-decoration, clip-text, border-image,
- *   generated-decoration. Empty generated boxes without paint get no diagnostic.
+ *   generated-decoration, joining-decoration. Empty generated boxes without paint get no diagnostic.
  *   Effect diagnostics apply to editable content, never rasters, and also
  *   say they are not carried to editable shape properties. Page-number decoration
  *   has null slot/fragment; other diagnostics name their content owner.
@@ -49,20 +49,33 @@
  *   and editable content is also an ownership error: keeping it doubles the
  *   editable underline; hiding it erases the static underline. Generated-only
  *   text stays painted with generated-decoration reporting any omitted segment
- *   of its propagated underline/strike. Horizontal AND vertical rects stay exactly
+ *   of its propagated underline/strike. Uncovered whitespace is not static layout
+ *   text; joining-decoration reports its omitted underline/strike segment.
+ *   Horizontal AND vertical rects stay exactly
  *   equal (non-finite values are changes), else PptxCaptureLayoutError names
  *   the page/slot/fragment. No in-flow nodes or text are removed or wrapped.
  * - Text is hidden with -webkit-text-fill-color, cleared shadow/stroke/decoration
- *   and text-emphasis paint. Element color/currentColor never change. Native
- *   ::marker glyphs need their own color rule. ListMarker.marker is required:
- *   native means disc bullets/decimal numbering transferred to the shape;
- *   none means no shape marker (CSS none, images, unsupported styles or authored
- *   ::marker content). Level, ordered and indent stay structural in either case.
- *   One cached marker decision supplies both the wire field and capture rule.
- *   Marker none always has start:null; a native ordered segment starts/restarts
- *   after a background-owned item at its actual browser ordinal. Continuation
+ *   and text-emphasis paint. ListMarker.marker is a closed tagged object:
+ *   {style:"disc"|"circle"|"square"|"decimal"|"lower-alpha"|"upper-alpha"|
+ *   "lower-roman"|"upper-roman",color:MeasuredColor}, or {style:"none"}.
+ *   The colour is ::marker's computed color with effective item/pseudo opacity.
+ *   A supported style requires display:list-item, no list-style-image, normal
+ *   ::marker content and the built-in suffix. Others stay background-owned.
+ *   Numbering is derived from style; there is no redundant ordered field.
+ *   Level and indent stay structural. One cached decision supplies wire and hide.
+ *   Marker none always has start:null; a numbered segment starts/restarts after
+ *   a background-owned/bullet item or style change at its actual browser ordinal. Continuation
  *   paragraphs never start numbering. Image markers stay with list-image notes.
  *   Other retained marker glyphs get generated notes, like authored ::marker text.
+ *   Only those glyph-owning li elements hide text via color:transparent and
+ *   text-fill:currentcolor, letting ::marker inherit a paintable fill and restore
+ *   its measured color using the allowed color property. Pin their box paint and
+ *   descendants' original color; before/after keep rules restore pseudo paint.
+ *   A retained li paint value still containing currentcolor raises a located
+ *   PptxMarkerPaintError rather than changing its pixels. A retained marker with
+ *   a text stroke also fails: ::marker cannot restore its inherited stroke width
+ *   independently of the item's hidden text. Other elements keep
+ *   the normal fill-based hiding and preserve color/currentColor.
  *   Run color is computed -webkit-text-fill-color, resolving currentcolor.
  *   Text-clipped backgrounds stay as glyph pixels with clip-text diagnostics
  *   at every affected fragment, even for slot/layout-ancestor owners. Transparent
@@ -190,6 +203,7 @@ import type { MeasuredSlot } from "../../../bindings/MeasuredSlot";
 import type { MeasuredFragment } from "../../../bindings/MeasuredFragment";
 import type { MeasuredContent } from "../../../bindings/MeasuredContent";
 import type { MeasuredParagraph } from "../../../bindings/MeasuredParagraph";
+import type { ListMarkerKind } from "../../../bindings/ListMarkerKind";
 import type { MeasuredRun } from "../../../bindings/MeasuredRun";
 import type { MeasuredRunStyle } from "../../../bindings/MeasuredRunStyle";
 import type { MeasuredColor } from "../../../bindings/MeasuredColor";
@@ -225,6 +239,12 @@ type PendingParagraph = {
 };
 type RangeGeometry = { rects: DOMRect[]; top: number; bottom: number };
 class MeasurementError extends Error {}
+class PptxMarkerPaintError extends MeasurementError {
+  constructor(context: string, detail: string) {
+    super(`PptxMarkerPaintError: ${context}: ${detail}`);
+    this.name = "PptxMarkerPaintError";
+  }
+}
 class PptxUnsupportedContentError extends MeasurementError {
   constructor(context: string, tag: string) {
     super(`PptxUnsupportedContentError: ${context}: non-text ${tag} inside editable text`);
@@ -761,7 +781,7 @@ class Measurement {
         && px(style.outlineWidth, "pseudo outline width") > 0 && this.color(style.outlineColor).a > 0)
       || SIDES.some((side) => px(style[`border${side}Width`], "pseudo border width") > 0
         && !["none", "hidden"].includes(style[`border${side}Style`]) && this.color(style[`border${side}Color`]).a > 0);
-    return { selector, visibility: style.visibility, decoration: !!decoration,
+    return { selector, color: style.color, visibility: style.visibility, decoration: !!decoration,
       boxPaint: {
         "background-color": style.backgroundColor, "background-image": style.backgroundImage, "box-shadow": style.boxShadow,
         "border-image-source": style.borderImageSource || "none",
@@ -797,15 +817,44 @@ class Measurement {
     if (style.display === "list-item") {
       const pseudo = this.pseudo(element, "::marker", true)!;
       const content = this.pseudoStyle(element, "::marker").content;
-      // The wire has no glyph/counter-style field. Other bullets/counters must
-      // stay painted by CSS rather than silently change to the emitter's disc/decimal.
-      const supported = element.parentElement?.matches("ol") ? "decimal" : "disc";
-      marker = { pseudo, kind: supported === style.listStyleType
-        && (!style.listStyleImage || style.listStyleImage === "none")
-        && (!content || content === "normal") ? "native" : "none" };
+      const image = !!style.listStyleImage && style.listStyleImage !== "none";
+      const normal = !content || content === "normal";
+      const supported = ["disc", "circle", "square", "decimal", "lower-alpha", "upper-alpha", "lower-roman", "upper-roman"] as const;
+      const type = supported.find((type) => type === style.listStyleType);
+      const paint: ListMarkerKind = !image && normal && type && this.defaultCounterStyle(type)
+        ? { style: type, color: this.color(pseudo.color, this.opacity(element)
+          * Number(this.pseudoStyle(element, "::marker").opacity || "1")) } : { style: "none" };
+      // Authored marker content replaces list-style-image, so it may still be a
+      // retained glyph even when the li also specifies an image fallback.
+      const glyph = (normal && !image && !!style.listStyleType && style.listStyleType !== "none")
+        || (!normal && content !== "none" && (quotedContent(content)?.trim().length ?? 1) > 0);
+      marker = { pseudo, paint, retainedGlyph: paint.style === "none" && glyph };
     }
     this.listMarkers.set(element, marker);
     return marker;
+  }
+
+  private defaultCounterStyle(type: string): boolean {
+    // CSS forbids redefining these built-ins. Alphabetic/Roman names can be
+    // overridden, including their suffix; custom definitions stay in CSS.
+    if (["disc", "circle", "square", "decimal"].includes(type)) return true;
+    const seen = new Set<CSSStyleSheet>();
+    const standard = (sheet: CSSStyleSheet): boolean => {
+      if (seen.has(sheet)) return true;
+      seen.add(sheet);
+      const visit = (rules: CSSRuleList): boolean => Array.from(rules).every((rule) => {
+        if (new RegExp(`^@counter-style\\s+${type}\\s*\\{`, "i").test(rule.cssText)) return false;
+        if ("styleSheet" in rule && (rule as CSSImportRule).styleSheet
+          && !standard((rule as CSSImportRule).styleSheet!)) return false;
+        return !("cssRules" in rule) || visit((rule as CSSGroupingRule).cssRules);
+      });
+      // Headless Chrome throws SecurityError for linked file:// CSS on a file://
+      // page, and for file:// @imports even from a readable inline <style>.
+      // The page is the only authority: unreadable remote/imported sheets may
+      // override these names, so keep alpha/Roman glyphs in the background.
+      try { return visit(sheet.cssRules); } catch { return false; }
+    };
+    return Array.from(this.doc.styleSheets).every(standard);
   }
 
   private textFill(style: CSSStyleDeclaration): string {
@@ -893,12 +942,16 @@ class Measurement {
     for (const element of this.textDecorators) {
       const walker = this.doc.createTreeWalker(element, NodeFilter.SHOW_TEXT);
       let staticText = false;
+      let joiningText = false;
       for (let node = walker.nextNode(); node; node = walker.nextNode()) {
         if (node.nodeValue && !node.parentElement!.closest(REVEAL_HIDDEN)
           && this.painted(node.parentElement!) && !covered(node)) {
           const range = this.doc.createRange();
           range.selectNodeContents(node);
-          staticText ||= Array.from(range.getClientRects()).some((rect) => rect.width > 0 && rect.height > 0);
+          if (Array.from(range.getClientRects()).some((rect) => rect.width > 0 && rect.height > 0)) {
+            if (node.nodeValue.trim()) staticText = true;
+            else joiningText = true;
+          }
         }
       }
       const generatedText = [element, ...element.querySelectorAll("*")].some((node) => {
@@ -920,6 +973,7 @@ class Measurement {
         // Clearing a propagated decoration can omit its segment under generated
         // glyphs. Retaining it would instead double the editable run's underline.
         if (generatedText) for (const fragment of fragments) this.note(fragment, "generated-decoration");
+        if (joiningText) for (const fragment of fragments) this.note(fragment, "joining-decoration");
       }
     }
   }
@@ -986,6 +1040,21 @@ class Measurement {
         owner: rasterContent ? "raster" : "background" }));
       const listImage = !!style.listStyleImage && style.listStyleImage !== "none";
       const marker = this.listMarker(element);
+      let pinColor = false;
+      for (let parent = element.parentElement; parent && this.slide.contains(parent); parent = parent.parentElement) {
+        pinColor ||= this.listMarker(parent)?.retainedGlyph ?? false;
+      }
+      if (marker?.retainedGlyph && !rasterContent) {
+        const unpinned = paint.find(({ value, owner }) => owner === "background"
+          && /\bcurrentcolor\b/i.test(value.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, "")));
+        const stroke = px(marker.pseudo.textPaint["-webkit-text-stroke-width"], "marker text stroke width") > 0;
+        if (unpinned || stroke) {
+          const item = Array.from(element.parentElement!.children).indexOf(element) + 1;
+          throw new PptxMarkerPaintError(`page ${this.capturePage.key} step ${this.capturePage.step} `
+            + `slot ${this.captureSlot} fragment ${source.id}`, `li item ${item} retained marker cannot pin `
+            + (unpinned ? `${unpinned.property}: ${unpinned.value}` : "::marker text stroke") + " while hiding item text");
+        }
+      }
       const kinds = new Set<PptxDecorationDiagnostic["kind"]>();
       if (!rasterContent && this.painted(element)) {
         if (retained.some(({ property }) => property === "outline-color")) kinds.add("outline");
@@ -1010,13 +1079,13 @@ class Measurement {
         }
       }
       if (!rasterContent && (pseudos.some((pseudo) => this.pseudoPaints(element, pseudo))
-        || (marker?.kind === "none" && this.pseudoPaints(element, marker.pseudo)))) kinds.add("generated");
+        || (marker?.paint.style === "none" && this.pseudoPaints(element, marker.pseudo)))) kinds.add("generated");
       for (const kind of kinds) {
         this.note(fragment, kind, ["filter", "backdrop-filter", "mix-blend-mode"].includes(kind)
           ? `CSS ${kind} is not carried to editable shape properties.` : undefined);
       }
       records.push({ element, paint, visibility: style.visibility, image: element.matches("img"), rasterContent,
-        pseudos, marker });
+        pseudos, marker, color: style.color, pinColor });
     }
     this.capturePage.fragments.push(fragment);
   }
@@ -1447,7 +1516,7 @@ class TextMeasurement {
   readonly rangeGeometry = new Map<Range, RangeGeometry>();
   private readonly paragraphs: MeasuredParagraph[] = [];
   private readonly itemCounts = new Map<Element, number>();
-  private readonly startedLists = new Set<Element>();
+  private readonly startedLists = new Map<Element, ListMarkerKind["style"]>();
   private readonly pending: PendingParagraph[] = [];
   private root!: Element;
   constructor(private readonly measurement: Measurement, private readonly guards: Element[], private readonly source: FragmentSource) {}
@@ -1607,12 +1676,12 @@ class TextMeasurement {
     const list = item?.parentElement;
     if (!item || !list?.matches("ol,ul") || (!this.root.contains(list) && item !== this.root)) return;
     const count = this.itemCounts.get(item) ?? 0;
-    const ordered = list.matches("ol");
-    const marker = this.measurement.listMarker(item)?.kind ?? "none";
-    if (marker === "none") this.startedLists.delete(list);
-    const start = marker === "native" && ordered && !this.startedLists.has(list)
+    const marker = this.measurement.listMarker(item)?.paint ?? { style: "none" as const };
+    const numbered = ["decimal", "lower-alpha", "upper-alpha", "lower-roman", "upper-roman"].includes(marker.style);
+    if (!numbered) this.startedLists.delete(list);
+    const start = numbered && count === 0 && this.startedLists.get(list) !== marker.style
       ? ordinal(item as HTMLLIElement, list as HTMLOListElement) : null;
-    if (marker === "native") this.startedLists.add(list);
+    if (numbered) this.startedLists.set(list, marker.style);
     let level = 0;
     for (let parent = item === this.root ? null : item.parentElement;
       parent && this.root.contains(parent); parent = parent.parentElement) {
@@ -1620,7 +1689,7 @@ class TextMeasurement {
       if (parent === this.root) break;
     }
     paragraph.level = level;
-    paragraph.list = { ordered, start, continuation: count > 0, marker,
+    paragraph.list = { start, continuation: count > 0, marker,
       hangingPx: px(this.measurement.style(list).paddingInlineStart, "list padding-inline-start") };
     this.itemCounts.set(item, count + 1);
   }

@@ -471,18 +471,54 @@ pub enum BaselineShift {
     Sub,
 }
 
-/// Who paints a list marker. Background-owned markers retain list structure
-/// and indent, but the editable paragraph must emit no bullet or numbering.
+/// Exact CSS marker style and its own measured colour. None is background-owned
+/// (or absent) and cannot carry a colour. Number styles use the default period suffix.
 #[cfg_attr(any(test, feature = "ts-bindings"), derive(ts_rs::TS))]
 #[cfg_attr(
     any(test, feature = "ts-bindings"),
     ts(export, export_to = "../../bindings/")
 )]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "style", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum ListMarkerKind {
-    Native,
-    None,
+    // An empty struct variant is intentional: serde ignores extra fields on
+    // internally tagged unit variants, even with deny_unknown_fields.
+    None {},
+    Disc { color: MeasuredColor },
+    Circle { color: MeasuredColor },
+    Square { color: MeasuredColor },
+    Decimal { color: MeasuredColor },
+    LowerAlpha { color: MeasuredColor },
+    UpperAlpha { color: MeasuredColor },
+    LowerRoman { color: MeasuredColor },
+    UpperRoman { color: MeasuredColor },
+}
+
+impl ListMarkerKind {
+    fn numbered(&self) -> bool {
+        matches!(
+            self,
+            Self::Decimal { .. }
+                | Self::LowerAlpha { .. }
+                | Self::UpperAlpha { .. }
+                | Self::LowerRoman { .. }
+                | Self::UpperRoman { .. }
+        )
+    }
+
+    fn color(&self) -> Option<&MeasuredColor> {
+        match self {
+            Self::None {} => None,
+            Self::Disc { color }
+            | Self::Circle { color }
+            | Self::Square { color }
+            | Self::Decimal { color }
+            | Self::LowerAlpha { color }
+            | Self::UpperAlpha { color }
+            | Self::LowerRoman { color }
+            | Self::UpperRoman { color } => Some(color),
+        }
+    }
 }
 
 #[cfg_attr(any(test, feature = "ts-bindings"), derive(ts_rs::TS))]
@@ -493,15 +529,13 @@ pub enum ListMarkerKind {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ListMarker {
-    /// Structural IR list kind, even when marker is none. Footnotes report true.
-    pub ordered: bool,
-    /// Rendered ordinal (li.value), required on the first native item of every ordered
+    /// Rendered ordinal (li.value), required on the first numbered item of every rendered
     /// list, including each IR list fragment even when the renderer joined it
     /// to the previous fragment's `<ol>`. No OOXML clamping; the ordinal is not
     /// checked against the Markdown start, and footnotes may start at a later
-    /// visible entry. Native numbering restarts after a background-owned item
-    /// with that next native item's actual ordinal. Other native items, unordered
-    /// items, continuation paragraphs and marker none carry explicit null.
+    /// visible entry. Numbering restarts after a background-owned/bullet item or style change
+    /// with that next native item's actual ordinal. Other numbered items, bullet
+    /// items, continuation paragraphs and style none carry explicit null.
     #[serde(deserialize_with = "required_option")]
     #[cfg_attr(any(test, feature = "ts-bindings"), ts(type = "number | null"))]
     pub start: Option<u64>,
@@ -1567,7 +1601,6 @@ fn validate_content<'a>(
 struct ExpectedList {
     id: usize,
     level: usize,
-    ordered: bool,
     continuation: bool,
 }
 
@@ -1584,12 +1617,10 @@ fn event_has_text(event: &Event<'_>) -> bool {
 
 struct ListScope {
     id: usize,
-    ordered: bool,
 }
 struct ItemScope {
     list_id: usize,
     level: usize,
-    ordered: bool,
     paragraphs: usize,
     visible: bool,
 }
@@ -1614,7 +1645,6 @@ impl ParagraphPlan {
                     list: Some(ExpectedList {
                         id: item.list_id,
                         level: item.level,
-                        ordered: item.ordered,
                         continuation: item.paragraphs > 0,
                     }),
                     code: false,
@@ -1640,14 +1670,13 @@ impl ParagraphPlan {
     ) -> Result<(), InvalidMeasurement> {
         let text_bearing = event_has_text(&event);
         match event {
-            Event::Start(Tag::List(kind)) => {
+            Event::Start(Tag::List(_)) => {
                 if self.items.last().is_some_and(|item| item.paragraphs == 0) {
                     self.paragraph();
                 }
                 self.active = false;
                 self.lists.push(ListScope {
                     id: self.next_list_id,
-                    ordered: kind.is_some(),
                 });
                 self.next_list_id += 1;
             }
@@ -1662,7 +1691,6 @@ impl ParagraphPlan {
                 let item = ItemScope {
                     list_id: list.id,
                     level,
-                    ordered: list.ordered,
                     paragraphs: 0,
                     visible: if top_level {
                         visible && inherited
@@ -1835,14 +1863,10 @@ fn expected_paragraphs(
                     next_list_id: plan.next_list_id,
                     ..ParagraphPlan::default()
                 };
-                entry_plan.lists.push(ListScope {
-                    id: list_id,
-                    ordered: true,
-                });
+                entry_plan.lists.push(ListScope { id: list_id });
                 entry_plan.items.push(ItemScope {
                     list_id,
                     level: 0,
-                    ordered: true,
                     paragraphs: 0,
                     visible: true,
                 });
@@ -1915,7 +1939,7 @@ fn validate_plan(
             paragraphs.len()
         )));
     }
-    let mut native_lists = std::collections::HashSet::new();
+    let mut native_lists = std::collections::HashMap::new();
     for (expected, paragraph) in expected.iter().zip(paragraphs) {
         match (&expected.list, &paragraph.list) {
             (None, None) if paragraph.level == 0 => {}
@@ -1927,19 +1951,18 @@ fn validate_plan(
                 return Err(location.error("list paragraph must carry a list marker"))
             }
             (Some(expected), Some(marker)) => {
-                if marker.marker == ListMarkerKind::None {
+                let numbered = marker.marker.numbered();
+                if !numbered {
                     native_lists.remove(&expected.id);
                 }
-                let start_required = marker.marker == ListMarkerKind::Native
-                    && expected.ordered
+                let scheme = std::mem::discriminant(&marker.marker);
+                let start_required = numbered
                     && !expected.continuation
-                    && native_lists.insert(expected.id);
+                    && native_lists.insert(expected.id, scheme) != Some(scheme);
                 let reason = if expected.level != paragraph.level {
                     "list level differs from its IR owner"
                 } else if expected.continuation != marker.continuation {
                     "list continuation differs from IR"
-                } else if expected.ordered != marker.ordered {
-                    "list marker kind differs from IR"
                 } else if start_required != marker.start.is_some() {
                     "list start differs from its IR paragraph role"
                 } else {
@@ -2045,6 +2068,7 @@ fn validate_paragraphs(
         positive(paragraph.line_pitch_px, "paragraph line pitch", location)?;
         if let Some(marker) = &paragraph.list {
             nonnegative(marker.hanging_px, "list hanging indent", location)?;
+            validate_color(marker.marker.color(), location)?;
         }
         for run in &paragraph.runs {
             validate_style(&run.style, location)?;
@@ -2191,7 +2215,7 @@ mod tests {
         let paragraph = |text, continuation| {
             serde_json::from_value::<MeasuredParagraph>(serde_json::json!({
             "align":"left","level":0,"marginLeftPx":0,"spaceBeforePx":0,"linePitchPx":20,
-            "list":{"marker":"native","ordered":true,"start":if continuation { None } else { Some(4) },"continuation":continuation,"hangingPx":24},
+            "list":{"marker":{"style":"decimal","color":{"r":17,"g":34,"b":51,"a":1}},"start":if continuation { None } else { Some(4) },"continuation":continuation,"hangingPx":24},
             "runs":[{"text":text,"href":null,"breakBefore":0,"style":{
                 "fontFamily":"Inter","sizePx":16,"color":{"r":0,"g":0,"b":0,"a":1},
                 "bold":false,"italic":false,"underline":false,"strike":false,
