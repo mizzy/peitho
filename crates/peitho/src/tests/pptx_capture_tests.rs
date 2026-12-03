@@ -145,9 +145,21 @@ fn capture_pixels(
         deadline,
     )?);
     let image_slot = page.slots.iter().find(|slot| slot.name == "image").unwrap();
-    let image_union = image_slot.fragments[0].rect;
-    assert!(image_union.w > 0.0 && image_union.h > 0.0);
-    assert_eq!(image_slot.frame, Some(image_union));
+    let image_rect = image_slot.fragments[0].rect.unwrap();
+    assert!(image_rect.w > 0.0 && image_rect.h > 0.0);
+    let wrapper_content: peitho_core::pptx::measure::Rect = client.evaluate_json(
+        r#"(() => {
+            const wrapper = document.querySelector('.slot-image').parentElement;
+            const r = wrapper.getBoundingClientRect();
+            const origin = document.querySelector('section.peitho-slide').getBoundingClientRect();
+            const s = getComputedStyle(wrapper);
+            const inset = side => parseFloat(s[`border${side}Width`]) + parseFloat(s[`padding${side}`]);
+            return {x:r.left-origin.left+inset('Left'), y:r.top-origin.top+inset('Top'),
+                w:r.width-inset('Left')-inset('Right'), h:r.height-inset('Top')-inset('Bottom')};
+        })()"#,
+        deadline,
+    )?;
+    assert_eq!(image_slot.frame, Some(wrapper_content));
     #[derive(serde::Deserialize)]
     struct Geometry {
         clip: PptxTestClip,
@@ -287,6 +299,7 @@ fn capture_pixels(
             .unwrap()
             .fragments[index]
             .rect
+            .unwrap()
     };
     let bg = [20, 30, 40, 255];
     for (label, rect) in [
@@ -466,7 +479,7 @@ fn capture_pixels(
         // The wire paragraph start and hanging indent bound the marker region.
         // Its vertical extent comes from the item's text Range, never a guessed
         // glyph position or baseline tied to one platform's font metrics.
-        let start = geometry.clip.x + fragment.rect.x + paragraph.margin_left_px;
+        let start = geometry.clip.x + fragment.rect.unwrap().x + paragraph.margin_left_px;
         let marker_region = PptxTestClip {
             x: start - marker.hanging_px,
             y: item.rect.y,

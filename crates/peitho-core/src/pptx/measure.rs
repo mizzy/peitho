@@ -162,10 +162,12 @@ pub struct MeasuredPage {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MeasuredSlot {
     pub name: String,
-    /// The slot's frame box (the block ancestor's content box for inline slots).
-    /// If the frame element generates no box, use the union of measured fragment
-    /// root rects. Explicit null when neither has a box, including IR-empty slots
-    /// deleted by ordinary rendering. A reveal-hidden slot may still have a box.
+    /// The slot's border box, or its nearest box-generating ancestor's content
+    /// box inside the slide when it generates no box (e.g. display: contents).
+    /// Inline slots always use their nearest box-generating block ancestor's
+    /// content box, regardless of the span's box. The slide is the last resort.
+    /// Only IR-empty slots deleted by ordinary rendering have an explicit null;
+    /// reveal-hidden fragments do not remove a slot's layout-determined frame.
     /// Non-null frames must be finite, with positive width and nonnegative height;
     /// a zero-size frame cannot represent a box.
     #[serde(deserialize_with = "required_option")]
@@ -183,17 +185,19 @@ pub struct MeasuredSlot {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MeasuredFragment {
     pub id: String,
-    /// Finite geometry with nonnegative width and height. Both must be strictly
-    /// positive if any expected IR paragraph/cell is text-bearing or the IR
-    /// requires Table, Picture or Raster content.
+    /// Explicit null for a fragment without a visible box. Non-null geometry
+    /// must be finite with strictly positive width and height. A visible fragment
+    /// requires a rect if any expected IR paragraph/cell is text-bearing or the
+    /// IR requires Table, Picture or Raster content.
     /// Element roots use the union of their border boxes. Range fragments keep
     /// glyph bounds horizontally and exact line-box extents vertically, measured
     /// by temporary out-of-flow START/END probes at direct-child segment edges
     /// inside the Range boundary comments. START selects its probe line's top
     /// or the next line's top by glyph membership, as defined on spaceBeforePx.
     /// Nested boundary comments and mid-line Ranges that wrap are rejected.
-    /// A Range with no content text keeps its empty geometry.
-    pub rect: Rect,
+    /// A Range with no content text and no positive box has a null rect.
+    #[serde(deserialize_with = "required_option")]
+    pub rect: Option<Rect>,
     pub r#box: BoxStyle,
     pub content: MeasuredContent,
     /// Each decoration belongs only to this fragment, never to its slot.
@@ -201,10 +205,9 @@ pub struct MeasuredFragment {
 }
 
 /// Finite CSS-pixel geometry relative to the slide. Offsets may be negative.
-/// Extents are nonnegative. Cell, decoration and page-number rectangles require
-/// strictly positive width and height; fragment rectangles follow their IR
-/// content requirements. Non-null slot frames require positive width and
-/// nonnegative height; absent slot boxes use null on MeasuredSlot.
+/// Cell, decoration, page-number and non-null fragment rectangles require
+/// strictly positive extents. Slot frames require positive width and nonnegative
+/// height. Absence is always explicit null, never a zero rectangle.
 #[cfg_attr(any(test, feature = "ts-bindings"), derive(ts_rs::TS))]
 #[cfg_attr(
     any(test, feature = "ts-bindings"),
@@ -877,7 +880,7 @@ impl<'a> ValidatedFragment<'a> {
     pub fn id(&self) -> &'a str {
         &self.measured.id
     }
-    pub fn rect(&self) -> Rect {
+    pub fn rect(&self) -> Option<Rect> {
         self.measured.rect
     }
     pub fn box_style(&self) -> &'a BoxStyle {
@@ -1218,7 +1221,7 @@ impl<'a> FontResolvedFragment<'a> {
     pub fn id(&self) -> &'a str {
         self.fragment.id()
     }
-    pub fn rect(&self) -> Rect {
+    pub fn rect(&self) -> Option<Rect> {
         self.fragment.rect()
     }
     pub fn box_style(&self) -> &'a BoxStyle {
@@ -1595,6 +1598,9 @@ fn validate_page<'a>(
         if empty && measured_slot.frame.is_some() {
             return Err(location.error("deleted empty slot must have a null frame"));
         }
+        if !empty && measured_slot.frame.is_none() {
+            return Err(location.error("nonempty slot requires a frame"));
+        }
         if let Some(frame) = measured_slot.frame {
             validate_rect(frame, false, "slot frame", &location)?;
             positive(frame.w, "slot frame width", &location)?;
@@ -1641,12 +1647,13 @@ fn validate_page<'a>(
                 | FragmentKind::GenericEmbedCard { .. }
                 | FragmentKind::SlotGroup { .. } => true,
             };
-            validate_rect(
-                measured.rect,
-                requires_positive_rect,
-                "fragment rect",
-                &location,
-            )?;
+            match measured.rect {
+                Some(rect) => validate_rect(rect, true, "fragment rect", &location)?,
+                None if requires_positive_rect => {
+                    return Err(location.error("visible fragment requires a positive rect"));
+                }
+                None => {}
+            }
             validate_color(measured.r#box.fill.as_ref(), &location)?;
             validate_border(measured.r#box.border.as_ref(), &location)?;
             nonnegative(measured.r#box.radius_px, "box radius", &location)?;

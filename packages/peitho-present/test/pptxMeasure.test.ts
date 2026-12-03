@@ -73,8 +73,9 @@ function layout() {
       const neighbor = role === "end" ? previous : next;
       probeReads.push({ align, parent: this.parentElement, previous, next, text: neighbor?.textContent ?? "" });
       let owner = this.parentElement!;
-      while (owner.parentElement && (styles.get(owner)?.display
-        ?? (owner.matches("span,a,b,strong,em,i,code,sup,sub") ? "inline" : "block")).startsWith("inline")) {
+      const displayOf = (element: Element): string => styles.get(element)?.display
+        ?? (element.matches("span,a,b,strong,em,i,code,sup,sub") ? "inline" : "block");
+      while (owner.parentElement && (displayOf(owner).startsWith("inline") || displayOf(owner) === "contents")) {
         owner = owner.parentElement;
       }
       let extent = neighbor ? probeBoxes.get(neighbor) : undefined;
@@ -2339,8 +2340,8 @@ it.each(["flex", "grid"])("line probes locate a %s-centered title inside a fixed
   browser.lines.set(slot.firstChild!, [rect(140, 320, 160, 66)]);
   browser.lines.set(slot.childNodes[1], [rect(140, 320, 160, 66)]);
   const fragment = (await measured()).pages[0].slots[0].fragments[0];
-  expect(fragment.rect.y).toBeCloseTo(118.6015, 8);
-  expect(fragment.rect.h).toBeCloseTo(58.797, 8);
+  expect(fragment.rect!.y).toBeCloseTo(118.6015, 8);
+  expect(fragment.rect!.h).toBeCloseTo(58.797, 8);
   expect(fragment.content).toMatchObject({ paragraphs: [{ spaceBeforePx: 0, linePitchPx: expect.closeTo(58.797,
     8) }] });
 });
@@ -2671,39 +2672,102 @@ it("picture errors include the fragment identity only once", async () => {
   );
 });
 
-it.each(["blocks", "inline"])("hidden empty %s slots have a null frame on later pages", async (accepts) => {
+it.each(["blocks", "inline"])("boxless %s slots retain their ancestor frame on later pages", async (accepts) => {
   const browser = layout();
   const slide = fixture(`<h1><span data-peitho-slot="footnotes" data-peitho-accepts="${accepts}"></span></h1>`);
   browser.boxes.set(slide, rect(0, 720, 1280, 720));
+  browser.boxes.set(slide.querySelector("h1")!, rect(20, 750, 1000, 60));
   const slot = slide.querySelector("span")!;
   browser.boxes.set(slot, rect(0, 0, 0, 0));
   browser.styles.set(slot, { display: "none" });
-  expect((await measured()).pages[0].slots[0].frame).toBeNull();
+  expect((await measured()).pages[0].slots[0].frame).toEqual({ x: 20, y: 30, w: 1000, h: 60 });
 });
 
-it("uses the fragment union for a filled display: contents slot", async () => {
+it("uses the slide content box for a non-inline contents slot independently of its fragments", async () => {
   const browser = layout();
   const slide = fixture('<div data-peitho-slot="body" data-peitho-accepts="blocks">'
     + '<p data-peitho-frag="body:0">First</p><p data-peitho-frag="body:1">Second</p></div>');
   browser.boxes.set(slide, rect(100, 200, 1280, 720));
+  browser.styles.set(slide, { borderLeftWidth: "2px", borderTopWidth: "3px", paddingLeft: "20px",
+    paddingRight: "40px", paddingTop: "30px", paddingBottom: "50px" });
   const root = slide.querySelector("div")!;
   browser.styles.set(root, { display: "contents" });
   browser.boxes.set(root, rect(0, 0, 0, 0));
   browser.boxes.set(root.children[0], rect(130, 240, 400, 30));
   browser.boxes.set(root.children[1], rect(150, 300, 500, 45));
   const slot = (await measured()).pages[0].slots[0];
-  expect(slot.frame).toEqual({ x: 30, y: 40, w: 520, h: 105 });
+  expect(slot.frame).toEqual({ x: 22, y: 33, w: 1218, h: 637 });
   expect(slot.fragments.map(({ rect }) => rect)).toEqual([
     { x: 30, y: 40, w: 400, h: 30 }, { x: 50, y: 100, w: 500, h: 45 }
   ]);
 });
 
-it("reports null when a display: contents slot has no fragment boxes", async () => {
+it("retains the layout frame when a contents slot has only reveal-hidden fragments", async () => {
   const browser = layout();
   const slide = fixture('<div data-peitho-slot="body" data-peitho-accepts="blocks">'
     + '<p data-peitho-frag="body:0" data-reveal-hidden>Future</p></div>');
   browser.styles.set(slide.querySelector("div")!, { display: "contents" });
-  expect((await measured()).pages[0].slots[0]).toMatchObject({ frame: null, fragments: [] });
+  browser.boxes.set(slide, rect(100, 200, 1280, 720));
+  expect((await measured()).pages[0].slots[0]).toMatchObject({ frame: { x: 0, y: 0, w: 1280, h: 720 }, fragments: [] });
+});
+
+it.each(["blocks", "inline"])("walks nested contents ancestors for a %s contents slot", async (accepts) => {
+  const browser = layout();
+  const content = accepts === "inline" ? "<!--peitho-frag body:0--><!--peitho-frag-->"
+    : '<p data-peitho-frag="body:0"></p>';
+  const slide = fixture(`<div class="wrapper"><h1><span class="contents"><span data-peitho-slot="body"
+    data-peitho-accepts="${accepts}">${content}</span></span></h1></div>`);
+  browser.boxes.set(slide, rect(100, 200, 1280, 720));
+  const wrapper = slide.querySelector(".wrapper")!;
+  browser.boxes.set(wrapper, rect(130, 240, 900, 200));
+  browser.styles.set(wrapper, { borderLeftWidth: "2px", paddingLeft: "10px", paddingTop: "15px",
+    paddingRight: "20px", paddingBottom: "25px" });
+  for (const element of slide.querySelectorAll("h1,span")) {
+    browser.styles.set(element, { display: "contents" });
+    browser.boxes.set(element, rect(0, 0, 0, 0));
+  }
+  expect((await measured()).pages[0].slots[0].frame).toEqual({ x: 42, y: 55, w: 868, h: 160 });
+});
+
+it("uses the block content box for an inline contents slot without testing the span's box", async () => {
+  const browser = layout();
+  const slide = fixture('<h1><span data-peitho-slot="title" data-peitho-accepts="inline">'
+    + '<!--peitho-frag title:0-->Title<!--peitho-frag--></span></h1>');
+  browser.boxes.set(slide, rect(100, 200, 1280, 720));
+  browser.boxes.set(slide.querySelector("h1")!, rect(120, 230, 1000, 60));
+  browser.styles.set(slide.querySelector("h1")!, { paddingLeft: "11px", paddingRight: "13px", paddingTop: "5px" });
+  const span = slide.querySelector("span")!;
+  browser.styles.set(span, { display: "contents" });
+  browser.boxes.set(span, rect(0, 0, 0, 0));
+  browser.lines.set(span.firstChild!, [rect(140, 235, 120, 30)]);
+  browser.lines.set(span.childNodes[1], [rect(140, 235, 120, 30)]);
+  browser.probeBoxes.set(span, { top: 235, bottom: 265 });
+  const slot = (await measured()).pages[0].slots[0];
+  expect(slot.frame).toEqual({ x: 31, y: 35, w: 976, h: 55 });
+  expect(slot.fragments[0].rect).toEqual({ x: 40, y: 35, w: 120, h: 30 });
+});
+
+it("uses null for a fragment root that generates no box", async () => {
+  const browser = layout();
+  const slide = fixture('<div data-peitho-slot="body" data-peitho-accepts="blocks">'
+    + '<blockquote data-peitho-frag="body:0"></blockquote></div>');
+  const quote = slide.querySelector("blockquote")!;
+  browser.styles.set(quote, { display: "contents" });
+  // A bounding-rect stub cannot stand in for the browser's box existence check.
+  browser.boxes.set(quote, rect(110, 220, 200, 30));
+  expect((await measured()).pages[0].slots[0].fragments[0].rect).toBeNull();
+});
+
+it("refuses raster isolation for a fragment without a measured box", async () => {
+  const browser = layout();
+  const slide = fixture('<div data-peitho-slot="body" data-peitho-accepts="blocks">'
+    + '<div data-peitho-frag="body:0" data-peitho-pptx-raster></div></div>');
+  browser.styles.set(slide.querySelector("[data-peitho-frag]")!, { display: "none" });
+  const api = await captureApi();
+  const result: PptxMeasurement = JSON.parse(await api.measurePptx(document));
+  expect(result.pages[0].slots[0].fragments[0].rect).toBeNull();
+  expect(() => api.isolatePptxRaster(document, { key: "intro", step: 3, fragment: "body:0" }))
+    .toThrow(/slot body fragment body:0: no measured box/);
 });
 
 it("reports an empty href verbatim", async () => {
@@ -2998,13 +3062,13 @@ it.each([{ pitch: 84, height: 66, count: 1 }, { pitch: 84, height: 66, count: 2 
   }
 );
 
-it("keeps an empty Range fragment's extents zero", async () => {
+it("uses null for an empty Range fragment without a box", async () => {
   const browser = layout();
   const slide = fixture(`<h1><span data-peitho-slot="title" `
     + `data-peitho-accepts="inline"><!--peitho-frag `
     + `title:0--><!--peitho-frag--></span></h1>`);
   browser.lines.set(slide.querySelector("span")!.firstChild!, []);
-  expect((await measured()).pages[0].slots[0].fragments[0].rect).toEqual({ x: 0, y: 0, w: 0, h: 0 });
+  expect((await measured()).pages[0].slots[0].fragments[0].rect).toBeNull();
 });
 
 it.each([
@@ -3387,7 +3451,11 @@ it.each([
   { translate: "10px" }, { rotate: "0deg" }, { scale: "1" },
   ...["flex", "grid", "inline-flex", "inline-grid", "table", "inline", "contents", "list-item"]
     .map((display) => ({ display })),
-  { direction: "rtl" }, { textAlign: "-webkit-center" }
+  { direction: "rtl" }, { textAlign: "-webkit-center" },
+  { width: "0px" }, { height: "0px" }, { width: "-1px" }, { height: "-1px" },
+  { lineHeight: "0px" }, { lineHeight: "-1px" },
+  { boxSizing: "border-box", width: "10px", paddingLeft: "10px" },
+  { boxSizing: "border-box", height: "10px", paddingTop: "11px" }
 ] as Array<Record<string, string>>)(
   "omits unmeasurable page-number pseudo-elements: %j", async (override) => {
     const browser = layout();
@@ -3398,7 +3466,8 @@ it.each([
   }
 );
 
-it.each([{ direction: "rtl" }, { textAlign: "-webkit-center" }, { display: "flex" }] as Array<Record<string, string>>)(
+it.each([{ direction: "rtl" }, { textAlign: "-webkit-center" }, { display: "flex" },
+  { width: "0px" }, { lineHeight: "0px" }] as Array<Record<string, string>>)(
   "an unsupported page-number candidate stays painted and does not prevent a supported candidate: %j", async (override) => {
     const browser = layout();
     const slide = fixture("");
@@ -3440,7 +3509,7 @@ it.each([{ display: "none" }, { visibility: "hidden" }, { opacity: "0" }] as Arr
       + `data-peitho-frag="body:1" data-reveal-hidden>Future.</p></div>`);
     browser.styles.set(slide.querySelector("p")!, style);
     const result = await measured();
-    expect(result.pages[0].slots[0].fragments).toMatchObject([{ id: "body:0", rect: { w: 0, h: 0 }, content: {
+    expect(result.pages[0].slots[0].fragments).toMatchObject([{ id: "body:0", rect: null, content: {
       paragraphs: [{ runs: [] }] } }]);
     expect(result.pages[0].slots[0].fragments).toHaveLength(1);
   }
@@ -3451,7 +3520,7 @@ it("marks a partial CSS-hidden paragraph as incomplete instead of emitting a pla
   const slide = fixture(`<div data-peitho-slot="body" data-peitho-accepts="blocks"><p `
     + `data-peitho-frag="body:0">Visible <span>hidden</span></p></div>`);
   browser.styles.set(slide.querySelector("span")!, { visibility: "hidden" });
-  expect((await measured()).pages[0].slots[0].fragments[0].rect).toMatchObject({ w: 0, h: 0 });
+  expect((await measured()).pages[0].slots[0].fragments[0].rect).toBeNull();
 });
 
 it("excludes reveal-hidden ranges from inline geometry and runs", async () => {
@@ -3759,7 +3828,7 @@ it("does not invent positive geometry for empty title, quote or code fragments",
     browser.boxes.set(element, rect(110, 220, element.matches("span") ? 0 : 500, 0));
   }
   const result = await measured();
-  expect(result.pages[0].slots.flatMap(({ fragments }) => fragments).every(({ rect }) => rect.h === 0)).toBe(true);
+  expect(result.pages[0].slots.flatMap(({ fragments }) => fragments).every(({ rect }) => rect === null)).toBe(true);
   expect(paragraphs({ ...result, pages: [{ ...result.pages[0], slots: [result.pages[0].slots[1]] }] }, 1))
     .toMatchObject([{ runs: [], linePitchPx: 30 }]);
 });

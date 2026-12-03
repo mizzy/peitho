@@ -170,9 +170,12 @@ fn pptx_layout_modes_inherit_and_override_deterministically() {
             height: 1905000
         }
     );
-    assert!(derived.pages()[0].slots()[0].transform().is_none());
-    assert!(derived.pages()[1].slots()[0].transform().is_none());
-    assert_eq!(derived.pages()[2].slots()[0].transform().unwrap().x, 476250);
+    assert!(derived.pages()[0].slots()[0].geometry() == layout::SlotGeometry::Inherited);
+    assert!(derived.pages()[1].slots()[0].geometry() == layout::SlotGeometry::Inherited);
+    assert!(matches!(
+        derived.pages()[2].slots()[0].geometry(),
+        layout::SlotGeometry::Override(Rect { x: 476250, .. })
+    ));
     assert!(derived.pages()[0].background().is_none());
     assert!(derived.pages()[1].background().is_none());
     assert!(derived.pages()[2].background().is_some());
@@ -425,7 +428,7 @@ fn assert_converted_mixed_content() {
     assert_eq!(placement.y, 304800);
     assert_ne!(
         *placement,
-        page.slots()[3].fragments()[1].frame(),
+        page.slots()[3].fragments()[1].frame().unwrap(),
         "ink clip survives separately from border box"
     );
 }
@@ -608,8 +611,8 @@ fn pptx_layout_conversion_range_errors_include_context() {
             "y" => {
                 measured.pages[0].slots[1].frame.as_mut().unwrap().y = 300000.0;
             }
-            "x" => fragment.rect.x = 300000.0,
-            "width" => fragment.rect.w = 500000.0,
+            "x" => fragment.rect.as_mut().unwrap().x = 300000.0,
+            "width" => fragment.rect.as_mut().unwrap().w = 500000.0,
             _ => unreachable!(),
         }
         let captured = planned_capture(&deck, &measured);
@@ -3821,6 +3824,42 @@ fn pptx_design_only_package_is_valid() {
         .any(|node| node.has_tag_name("sldId")));
     assert_layout_design(&parts);
     fixtures::save_artifact("design-only.pptx", &bytes);
+}
+
+#[test]
+fn pptx_design_rejects_zero_size_layout_placeholders_including_page_numbers() {
+    use peitho_core::pptx::design::LayoutInput;
+    let input = fixtures::design_input();
+    let layout = input.first_layout();
+    for zero_width in [false, true] {
+        let mut placeholders = layout.placeholders().to_vec();
+        if zero_width {
+            placeholders[0].frame.width = 0;
+        } else {
+            placeholders[0].frame.height = 0;
+        }
+        let error = LayoutInput::new(layout.name().clone(), None, placeholders, None).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("placeholder frame size must be positive"),
+            "{error}"
+        );
+        let mut number = layout.page_number().unwrap().clone();
+        if zero_width {
+            number.frame.width = 0;
+        } else {
+            number.frame.height = 0;
+        }
+        let error =
+            LayoutInput::new(layout.name().clone(), None, vec![], Some(number)).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("page-number frame size must be positive"),
+            "{error}"
+        );
+    }
 }
 
 #[test]

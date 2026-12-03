@@ -4,10 +4,12 @@ import type { Rect } from "./Rect";
 
 export type MeasuredSlot = { name: string, 
 /**
- * The slot's frame box (the block ancestor's content box for inline slots).
- * If the frame element generates no box, use the union of measured fragment
- * root rects. Explicit null when neither has a box, including IR-empty slots
- * deleted by ordinary rendering. A reveal-hidden slot may still have a box.
+ * The slot's border box, or its nearest box-generating ancestor's content
+ * box inside the slide when it generates no box (e.g. display: contents).
+ * Inline slots always use their nearest box-generating block ancestor's
+ * content box, regardless of the span's box. The slide is the last resort.
+ * Only IR-empty slots deleted by ordinary rendering have an explicit null;
+ * reveal-hidden fragments do not remove a slot's layout-determined frame.
  * Non-null frames must be finite, with positive width and nonnegative height;
  * a zero-size frame cannot represent a box.
  */

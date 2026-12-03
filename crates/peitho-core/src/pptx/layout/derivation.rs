@@ -6,7 +6,7 @@ use std::{
 };
 
 use crate::{
-    domain::{Accepts, ResolvedImagePath},
+    domain::ResolvedImagePath,
     pptx::{
         capture::{
             CaptureDiagnostic, DiagnosticKind, InvalidPng, PixelHash, PlannedCapture, PngImage,
@@ -171,9 +171,20 @@ pub struct PageNumberOverrides {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlotOverrides {
     name: Name,
-    /// Height alone never causes a transform override.
-    transform: Option<Rect>,
+    geometry: SlotGeometry,
     fragments: Vec<FragmentOverrides>,
+}
+
+/// Slot placement relative to its layout placeholder. Height alone never
+/// causes an override; absent page frames and absent placeholders are distinct.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotGeometry {
+    Inherited,
+    Override(Rect),
+    /// This IR-empty slot has no DOM frame on this page.
+    NoFrame,
+    /// No logical slide fills this slot, so its layout has no placeholder.
+    NoPlaceholder,
 }
 
 impl SlotOverrides {
@@ -184,11 +195,12 @@ impl SlotOverrides {
 
 /// Fragment geometry is retained even when its slot frame is inherited. Mixed
 /// slots, independent code boxes and raster ink clips need it at emission time.
+/// An absent frame has no box to place on this page; emitters must handle None.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FragmentOverrides<P = ParagraphOverrides> {
     id: String,
     location: MeasurementLocation,
-    frame: Rect,
+    frame: Option<Rect>,
     box_style: BoxInput,
     decorations: Vec<DecorationInput>,
     content: ContentOverrides<P>,
@@ -414,8 +426,8 @@ impl SlotOverrides {
     pub fn name(&self) -> &Name {
         &self.name
     }
-    pub fn transform(&self) -> Option<Rect> {
-        self.transform
+    pub fn geometry(&self) -> SlotGeometry {
+        self.geometry
     }
     pub fn fragments(&self) -> &[FragmentOverrides] {
         &self.fragments
@@ -429,7 +441,7 @@ impl<P> FragmentOverrides<P> {
     pub fn location(&self) -> &MeasurementLocation {
         &self.location
     }
-    pub fn frame(&self) -> Rect {
+    pub fn frame(&self) -> Option<Rect> {
         self.frame
     }
     pub fn box_style(&self) -> &BoxInput {
@@ -1077,16 +1089,7 @@ fn convert_slot(
 ) -> Result<SlotData> {
     let context = slot_context(page, slot);
     let frame = context.check(slot.frame().map(Rect::from_px).transpose())?;
-    let kind = match slot.source().contract().accepts {
-        Accepts::Image => PlaceholderKind::Picture,
-        Accepts::Inline | Accepts::Blocks | Accepts::Text | Accepts::Code | Accepts::List => {
-            if slot.name().as_str() == "title" {
-                PlaceholderKind::Title
-            } else {
-                PlaceholderKind::Body
-            }
-        }
-    };
+    let kind = crate::pptx::slot_placeholder_kind(slot.name(), slot.source().contract().accepts);
     let fragments = slot
         .fragments()
         .map(|fragment| {
@@ -1099,7 +1102,12 @@ fn convert_slot(
                     fragment.id(),
                 ),
             };
-            let frame = context.check(Rect::from_px(fragment.rect()))?;
+            let frame = context.check(
+                fragment
+                    .rect()
+                    .map(|rect| Rect::from_px(rect).and_then(Rect::require_positive_size))
+                    .transpose(),
+            )?;
             let box_style = fragment.box_style();
             let box_style = BoxInput {
                 fill: context.check(box_style.fill.map(RgbColor::from_measurement).transpose())?,
@@ -1112,7 +1120,9 @@ fn convert_slot(
                 .iter()
                 .map(|decoration| {
                     Ok(DecorationInput {
-                        frame: context.check(Rect::from_px(decoration.rect))?,
+                        frame: context.check(
+                            Rect::from_px(decoration.rect).and_then(Rect::require_positive_size),
+                        )?,
                         fill: context
                             .check(decoration.fill.map(RgbColor::from_measurement).transpose())?,
                         border: convert_border(decoration.border.as_ref(), &context)?,
@@ -1136,7 +1146,10 @@ fn convert_slot(
                             let cells = row
                                 .cells()
                                 .map(|cell| {
-                                    let frame = context.check(Rect::from_px(cell.rect()))?;
+                                    let frame = context.check(
+                                        Rect::from_px(cell.rect())
+                                            .and_then(Rect::require_positive_size),
+                                    )?;
                                     let padding = cell.padding();
                                     let padding = [padding.l, padding.t, padding.r, padding.b]
                                         .map(|px| context.check(CellMargin::from_px(px)));
@@ -1181,7 +1194,9 @@ fn convert_slot(
                     ContentOverrides::Raster {
                         id,
                         png: context.check(PngBytes::new(image.png().bytes()))?,
-                        placement: context.check(Rect::from_px(image.placement()))?,
+                        placement: context.check(
+                            Rect::from_px(image.placement()).and_then(Rect::require_positive_size),
+                        )?,
                     }
                 }
             };
@@ -1254,7 +1269,8 @@ fn convert_page<'a>(
             };
             let measured = number.measured();
             Ok(NumberData {
-                frame: context.check(Rect::from_px(measured.rect))?,
+                frame: context
+                    .check(Rect::from_px(measured.rect).and_then(Rect::require_positive_size))?,
                 paragraph: ParagraphData {
                     level: ListLevel::One,
                     list: None,
@@ -1728,13 +1744,17 @@ pub fn derive(capture: &PlannedCapture<'_>) -> Result<(DerivedLayouts, Vec<Captu
                         .collect();
                     SlotOverrides {
                         name: slot.name,
-                        transform: slot
-                            .frame
-                            .zip(placeholder)
-                            .and_then(|(frame, placeholder)| {
-                                (geometry_key(frame) != geometry_key(placeholder.frame))
-                                    .then_some(frame)
-                            }),
+                        geometry: match (slot.frame, placeholder) {
+                            (_, None) => SlotGeometry::NoPlaceholder,
+                            (None, Some(_)) => SlotGeometry::NoFrame,
+                            (Some(frame), Some(placeholder)) => {
+                                if geometry_key(frame) == geometry_key(placeholder.frame) {
+                                    SlotGeometry::Inherited
+                                } else {
+                                    SlotGeometry::Override(frame)
+                                }
+                            }
+                        },
                         fragments,
                     }
                 })

@@ -209,6 +209,17 @@ pub struct Rect {
 }
 
 impl Rect {
+    /// Positive pixel extents can round to zero EMU. Such a rectangle cannot
+    /// place visible content; absence must be represented separately.
+    pub(super) fn require_positive_size(self) -> std::result::Result<Self, InvalidDesignValue> {
+        if self.width == 0 || self.height == 0 {
+            return Err(InvalidDesignValue::new(
+                "rectangle size must be positive after EMU conversion".into(),
+            ));
+        }
+        Ok(self)
+    }
+
     pub fn from_px(rect: super::measure::Rect) -> std::result::Result<Self, InvalidDesignValue> {
         Ok(Self {
             x: EmuOffset::from_px(rect.x)
@@ -675,11 +686,26 @@ impl LayoutInput {
         page_number: Option<PageNumberInput>,
     ) -> std::result::Result<Self, InvalidDesignValue> {
         let mut names = BTreeSet::new();
+        if page_number
+            .as_ref()
+            .is_some_and(|number| number.frame.width == 0 || number.frame.height == 0)
+        {
+            return Err(InvalidDesignValue::new(
+                "page-number frame size must be positive".into(),
+            ));
+        }
         if page_number.is_some() {
             names.insert(SLIDE_NUMBER_NAME);
         }
         let mut first_title: Option<&str> = None;
         for placeholder in &placeholders {
+            if placeholder.frame.width == 0 || placeholder.frame.height == 0 {
+                return Err(InvalidDesignValue::new(format!(
+                    "placeholder frame size must be positive for {:?} in layout {:?}",
+                    placeholder.name.as_str(),
+                    name.as_str()
+                )));
+            }
             if !names.insert(placeholder.name.as_str()) {
                 if page_number.is_some() && placeholder.name.as_str() == SLIDE_NUMBER_NAME {
                     return Err(InvalidDesignValue::new(format!(

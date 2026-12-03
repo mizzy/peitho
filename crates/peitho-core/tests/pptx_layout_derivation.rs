@@ -22,45 +22,90 @@ fn design_xml(derived: &layout::DerivedLayouts, part: &str) -> String {
 }
 
 #[test]
-fn pptx_nonempty_null_frames_do_not_vote_or_create_transform_overrides() {
-    let deck = m::render("# One\n\nBody.\n\n---\n\n# Two\n\nBody.\n");
-    let mut pages: Vec<_> = ["one", "two"]
+fn pptx_slot_geometry_distinguishes_inheritance_override_no_frame_and_no_placeholder() {
+    use layout::SlotGeometry;
+    let deck = m::render("# One\n\nBody.\n\n---\n\n# Two\n\n---\n\n# Three\n\nBody.\n");
+    let mut pages: Vec<_> = ["one", "two", "three"]
         .into_iter()
         .map(|key| {
             m::page(
                 key,
                 0,
-                vec![m::fragment("body:0", m::text("Body."))],
+                if key == "two" {
+                    vec![]
+                } else {
+                    vec![m::fragment("body:0", m::text("Body."))]
+                },
                 vec![],
             )
         })
         .collect();
-    pages[0]["slots"][1]["frame"] = json!(null);
-    let measured = m::measurement(pages.clone());
-    let captured = capture(&deck, &measured);
-    let (derived, _) = layout::derive(&captured).unwrap();
-    let body = &derived.design().first_layout().placeholders()[1];
-    assert_eq!(body.name.as_str(), "body");
-    assert!(body.frame.width > 0);
-    assert!(derived.pages()[0].slots()[1].transform().is_none());
-
-    pages[1]["slots"][1]["frame"] = json!(null);
+    pages[2]["slots"][1]["frame"]["x"] = json!(100);
     let measured = m::measurement(pages);
     let captured = capture(&deck, &measured);
     let (derived, diagnostics) = layout::derive(&captured).unwrap();
-    assert!(!derived
-        .design()
-        .first_layout()
-        .placeholders()
+    assert_eq!(
+        derived.pages()[0].slots()[1].geometry(),
+        SlotGeometry::Inherited
+    );
+    assert_eq!(
+        derived.pages()[1].slots()[1].geometry(),
+        SlotGeometry::NoFrame
+    );
+    assert_eq!(
+        derived.pages()[2].slots()[1].geometry(),
+        SlotGeometry::Override(Rect::from_px(measured.pages[2].slots[1].frame.unwrap()).unwrap())
+    );
+    for page in derived.pages() {
+        assert_eq!(page.slots()[2].geometry(), SlotGeometry::NoPlaceholder);
+    }
+    let unfilled: Vec<_> = diagnostics
         .iter()
-        .any(|p| p.name.as_str() == "body"));
-    assert!(derived
-        .pages()
-        .iter()
-        .all(|p| p.slots()[1].transform().is_none()));
-    assert!(diagnostics.iter().any(|d| matches!(&d.kind,
-        peitho_core::pptx::capture::DiagnosticKind::UnfilledSlot { layout, slot }
-            if layout == "measurement" && slot == "body")));
+        .filter_map(|d| match &d.kind {
+            peitho_core::pptx::capture::DiagnosticKind::UnfilledSlot { layout, slot } => {
+                assert_eq!(layout, "measurement");
+                Some(slot.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(unfilled, ["code", "image"]);
+}
+
+#[test]
+fn pptx_boxless_fragment_frame_remains_absent_through_derivation() {
+    let deck = m::render("# \n");
+    let mut page = m::page("slide-1", 0, vec![], vec![]);
+    page["slots"][0]["fragments"][0]["rect"] = json!(null);
+    page["slots"][0]["fragments"][0]["content"] = m::text("");
+    page["slots"][0]["fragments"][0]["content"]["paragraphs"][0]["runs"] = json!([]);
+    let measured = m::measurement(vec![page]);
+    let captured = capture(&deck, &measured);
+    let derived = layout::derive(&captured).unwrap().0;
+    assert_eq!(derived.pages()[0].slots()[0].fragments()[0].frame(), None);
+}
+
+#[test]
+fn pptx_fragment_frame_cannot_round_to_zero_emu() {
+    let deck = m::render("# One\n\nBody.\n");
+    for dimension in ["w", "h"] {
+        let mut page = m::page(
+            "one",
+            0,
+            vec![m::fragment("body:0", m::text("Body."))],
+            vec![],
+        );
+        page["slots"][1]["fragments"][0]["rect"][dimension] = json!(0.000001);
+        let measured = m::measurement(vec![page]);
+        let captured = capture(&deck, &measured);
+        let error = layout::derive(&captured).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("rectangle size must be positive"),
+            "{error}"
+        );
+    }
 }
 
 #[test]
@@ -349,7 +394,7 @@ fn pptx_empty_slots_do_not_outvote_one_filled_body_on_four_pages() {
         .pages()
         .iter()
         .flat_map(|page| page.slots())
-        .all(|slot| slot.transform().is_none()));
+        .all(|slot| !matches!(slot.geometry(), layout::SlotGeometry::Override(_))));
     assert_eq!(
         placeholders
             .iter()
@@ -448,12 +493,16 @@ fn pptx_layout_modes_count_fully_revealed_slides_once_despite_nine_steps() {
         derived.design().theme().fonts.minor.latin.as_str(),
         "Resolved Plain Root"
     );
-    assert!(derived.pages()[..10]
-        .iter()
-        .all(|page| page.slots()[0].transform().is_some() && page.background().is_some()));
+    assert!(derived.pages()[..10].iter().all(|page| matches!(
+        page.slots()[0].geometry(),
+        layout::SlotGeometry::Override(_)
+    ) && page.background().is_some()));
     assert!(derived.pages()[10..]
         .iter()
-        .all(|page| page.slots()[0].transform().is_none() && page.background().is_none()));
+        .all(
+            |page| page.slots()[0].geometry() == layout::SlotGeometry::Inherited
+                && page.background().is_none()
+        ));
 }
 
 #[test]

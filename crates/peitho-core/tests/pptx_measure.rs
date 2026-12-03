@@ -21,26 +21,67 @@ use peitho_core::pptx::capture::{
 use peitho_core::pptx::links::{LinkTarget, PlainTextReason};
 
 #[test]
-fn pptx_nonempty_slot_can_have_a_required_null_frame() {
+fn pptx_only_ir_empty_slots_can_have_a_required_null_frame() {
     let deck = render(BASELINE);
     let mut value = serde_json::to_value(baseline()).unwrap();
     value["pages"][0]["slots"][0]["frame"] = Value::Null;
     let measured: PptxMeasurement = serde_json::from_value(value.clone()).unwrap();
-    let valid = validate_measurement(&deck, &measured).unwrap();
-    assert!(valid
-        .pages()
-        .next()
-        .unwrap()
-        .slots()
-        .next()
-        .unwrap()
-        .frame()
-        .is_none());
+    reject(
+        &deck,
+        &measured,
+        at_slot("intro", 0, "title"),
+        "nonempty slot requires a frame",
+    );
     value["pages"][0]["slots"][0]
         .as_object_mut()
         .unwrap()
         .remove("frame");
     assert!(serde_json::from_value::<PptxMeasurement>(value).is_err());
+}
+
+#[test]
+fn pptx_boxless_empty_fragment_requires_explicit_null_and_never_zero_some() {
+    let deck = render("# \n");
+    let mut p = page("slide-1", 0, vec![], vec![]);
+    p["slots"][0]["fragments"][0]["content"] = text("");
+    p["slots"][0]["fragments"][0]["content"]["paragraphs"][0]["runs"] = json!([]);
+    let mut value = serde_json::to_value(measurement(vec![p])).unwrap();
+    value["pages"][0]["slots"][0]["fragments"][0]["rect"] = Value::Null;
+    let measured: PptxMeasurement = serde_json::from_value(value.clone()).unwrap();
+    validate_measurement(&deck, &measured).expect("boxless empty heading has no rect");
+    for (w, h) in [(0, 100), (600, 0), (0, 0)] {
+        let mut bad = value.clone();
+        bad["pages"][0]["slots"][0]["fragments"][0]["rect"] = json!({"x":0,"y":0,"w":w,"h":h});
+        reject(
+            &deck,
+            &serde_json::from_value(bad).unwrap(),
+            at_fragment("slide-1", 0, "title", "title:0", Some(1)),
+            "fragment rect size must be positive",
+        );
+    }
+    value["pages"][0]["slots"][0]["fragments"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("rect");
+    reject_wire(value, "missing field `rect`");
+}
+
+#[test]
+fn pptx_visible_text_and_nontext_content_require_a_nonnull_fragment_rect() {
+    let deck = render(RICH);
+    let value = serde_json::to_value(rich()).unwrap();
+    for (slot_index, fragment_index) in [(0, 0), (1, 0), (1, 2), (1, 3), (2, 0), (3, 0), (3, 1)] {
+        let mut bad = value.clone();
+        bad["pages"][0]["slots"][slot_index]["fragments"][fragment_index]["rect"] = Value::Null;
+        let measured: PptxMeasurement = serde_json::from_value(bad).unwrap();
+        let error = validate_measurement(&deck, &measured).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("visible fragment requires a positive rect"),
+            "{error}"
+        );
+    }
 }
 
 #[test]
@@ -413,7 +454,7 @@ fn pptx_totality_rejects_missing_extra_duplicate_and_wrong_kind() {
     for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         for coordinate in 0..4 {
             let mut bad = m.clone();
-            let rect = &mut bad.pages[0].slots[2].fragments[0].rect;
+            let rect = bad.pages[0].slots[2].fragments[0].rect.as_mut().unwrap();
             match coordinate {
                 0 => rect.x = value,
                 1 => rect.y = value,
@@ -431,7 +472,7 @@ fn pptx_totality_rejects_missing_extra_duplicate_and_wrong_kind() {
     }
     for dimension in 0..2 {
         let mut bad = m.clone();
-        let rect = &mut bad.pages[0].slots[2].fragments[0].rect;
+        let rect = bad.pages[0].slots[2].fragments[0].rect.as_mut().unwrap();
         if dimension == 0 {
             rect.w = -1.0;
         } else {
@@ -467,10 +508,14 @@ fn pptx_totality_rejects_missing_extra_duplicate_and_wrong_kind() {
     reject(&deck, &bad, at_slot("intro", 0, "body"), "duplicate slot");
 
     let mut signed = m.clone();
-    signed.pages[0].slots[2].fragments[0].rect.x = -10.0;
+    signed.pages[0].slots[2].fragments[0]
+        .rect
+        .as_mut()
+        .unwrap()
+        .x = -10.0;
     assert!(validate_measurement(&deck, &signed).is_ok());
     let mut bad = m.clone();
-    bad.pages[0].slots[2].fragments[0].rect.w = 0.0;
+    bad.pages[0].slots[2].fragments[0].rect.as_mut().unwrap().w = 0.0;
     reject(
         &deck,
         &bad,
@@ -680,7 +725,7 @@ fn pptx_measurement_serde_is_closed_and_never_defaults_fields() {
 }
 
 #[test]
-fn pptx_totality_accepts_zero_height_empty_code_and_blank_code_lines() {
+fn pptx_totality_accepts_null_rect_for_boxless_empty_code_and_blank_code_lines() {
     for body in ["", "\n"] {
         let source = format!("# Empty\n\n```\n{body}```\n");
         let deck = render(&source);
@@ -690,7 +735,7 @@ fn pptx_totality_accepts_zero_height_empty_code_and_blank_code_lines() {
             vec![],
             vec![fragment("code:0", text(""))],
         )]);
-        m.pages[0].slots[2].fragments[0].rect.h = 0.0;
+        m.pages[0].slots[2].fragments[0].rect = None;
         assert!(
             validate_measurement(&deck, &m).is_ok(),
             "blank code {body:?}"
@@ -2311,8 +2356,8 @@ fn pptx_empty_list_item_preserves_a_zero_run_paragraph() {
     )]);
     validate_measurement(&deck, &m).expect("the real empty item has one zero-run paragraph");
     let mut zero_height = m.clone();
-    zero_height.pages[0].slots[1].fragments[0].rect.h = 0.0;
-    validate_measurement(&deck, &zero_height).expect("an empty item may have zero height");
+    zero_height.pages[0].slots[1].fragments[0].rect = None;
+    validate_measurement(&deck, &zero_height).expect("an empty item may have no box");
 }
 
 #[test]
@@ -2337,7 +2382,7 @@ fn pptx_bare_blockquote_preserves_its_empty_paragraph_plan() {
         vec![fragment("body:0", json!({"kind":"text","paragraphs":[]}))],
         vec![],
     )]);
-    m.pages[0].slots[1].fragments[0].rect.h = 0.0;
+    m.pages[0].slots[1].fragments[0].rect = None;
     validate_measurement(&deck, &m).expect("the bare blockquote has no inner paragraph");
 }
 
@@ -2359,7 +2404,10 @@ fn pptx_zero_size_rects_reject_text_bearing_ir_and_non_text_content() {
     ] {
         for (w, h) in [(0.0, 100.0), (600.0, 0.0), (0.0, 0.0)] {
             let mut bad = m.clone();
-            let rect = &mut bad.pages[0].slots[slot_index].fragments[fragment_index].rect;
+            let rect = bad.pages[0].slots[slot_index].fragments[fragment_index]
+                .rect
+                .as_mut()
+                .unwrap();
             rect.w = w;
             rect.h = h;
             reject(
@@ -2400,8 +2448,8 @@ fn pptx_zero_size_rects_reject_text_bearing_ir_and_non_text_content() {
         validate_measurement(&deck, &m).unwrap();
         for (w, h) in [(0.0, 100.0), (600.0, 0.0), (0.0, 0.0)] {
             let mut bad = m.clone();
-            bad.pages[0].slots[1].fragments[0].rect.w = w;
-            bad.pages[0].slots[1].fragments[0].rect.h = h;
+            bad.pages[0].slots[1].fragments[0].rect.as_mut().unwrap().w = w;
+            bad.pages[0].slots[1].fragments[0].rect.as_mut().unwrap().h = h;
             reject(
                 &deck,
                 &bad,
@@ -2524,11 +2572,15 @@ fn pptx_text_presence_follows_visible_ir_and_inline_code() {
             vec![],
         ),
     ]);
-    m.pages[1].slots[1].fragments[0].rect.h = 0.0;
+    m.pages[1].slots[1].fragments[0].rect = None;
     validate_measurement(&deck, &m)
         .expect("hidden text must not make the visible empty item text-bearing");
     let mut zero_height = m.clone();
-    zero_height.pages[2].slots[1].fragments[0].rect.h = 0.0;
+    zero_height.pages[2].slots[1].fragments[0]
+        .rect
+        .as_mut()
+        .unwrap()
+        .h = 0.0;
     reject(
         &deck,
         &zero_height,
@@ -2563,7 +2615,7 @@ fn pptx_whitespace_only_code_and_title_may_have_zero_runs() {
 }
 
 #[test]
-fn pptx_empty_heading_accepts_zero_extents_but_requires_finite_nonnegative_geometry() {
+fn pptx_empty_heading_rect_requires_finite_positive_extents() {
     let deck = render("# \n");
     let title = &deck.slides()[0]
         .slots()
@@ -2583,13 +2635,18 @@ fn pptx_empty_heading_accepts_zero_extents_but_requires_finite_nonnegative_geome
     p["slots"][0]["fragments"][0]["content"] = json!({"kind":"text","paragraphs":[blank]});
     let mut m = measurement(vec![p]);
     for (w, h) in [(0.0, 100.0), (600.0, 0.0), (0.0, 0.0)] {
-        m.pages[0].slots[0].fragments[0].rect.w = w;
-        m.pages[0].slots[0].fragments[0].rect.h = h;
-        validate_measurement(&deck, &m).expect("an empty inline heading may have zero extents");
+        m.pages[0].slots[0].fragments[0].rect.as_mut().unwrap().w = w;
+        m.pages[0].slots[0].fragments[0].rect.as_mut().unwrap().h = h;
+        reject(
+            &deck,
+            &m,
+            at_fragment("slide-1", 0, "title", "title:0", Some(1)),
+            "fragment rect size must be positive",
+        );
     }
     for (w, h, reason) in [
-        (-1.0, 0.0, "fragment rect size must be nonnegative"),
-        (0.0, -1.0, "fragment rect size must be nonnegative"),
+        (-1.0, 0.0, "fragment rect size must be positive"),
+        (0.0, -1.0, "fragment rect size must be positive"),
         (f64::NAN, 0.0, "fragment rect coordinates must be finite"),
         (0.0, f64::NAN, "fragment rect coordinates must be finite"),
         (
@@ -2603,8 +2660,8 @@ fn pptx_empty_heading_accepts_zero_extents_but_requires_finite_nonnegative_geome
             "fragment rect coordinates must be finite",
         ),
     ] {
-        m.pages[0].slots[0].fragments[0].rect.w = w;
-        m.pages[0].slots[0].fragments[0].rect.h = h;
+        m.pages[0].slots[0].fragments[0].rect.as_mut().unwrap().w = w;
+        m.pages[0].slots[0].fragments[0].rect.as_mut().unwrap().h = h;
         reject(
             &deck,
             &m,
@@ -2700,7 +2757,7 @@ fn pptx_capture_plan_accounts_for_backgrounds_rasters_and_diagnostics() {
         );
         assert_ne!(
             raster.placement(),
-            measured.pages[0].slots[1].fragments[3].rect
+            measured.pages[0].slots[1].fragments[3].rect.unwrap()
         );
     }
     let peitho_core::pptx::measure::FontResolvedContent::Text(text) = completed

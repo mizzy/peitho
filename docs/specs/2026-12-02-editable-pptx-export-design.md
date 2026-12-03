@@ -379,16 +379,22 @@ common title length".
 - Consequence checked by the Task 21 manual list: "Reset Slide" keeps a title
   on one line, and a new slide created from the layout has full-width
   placeholders.
-- **A slot without a box has no frame** (review 2026-12-03). The frame is an
-  option on the wire. A slot with no retained fragments has no DOM element,
-  and a filled slot can still generate no box (`display: contents`, as
-  `.slot-shot` in the peitho-tour theme): then the frame is the union of its
-  fragment rectangles, and when nothing has a box it is absent. An absent
-  frame is never a zero rectangle: it does not vote for the layout's
-  geometry and gets no transform override. Twice in review a zero frame
-  voted: first for slots with no fragments (the `code` placeholder of
-  `title-body-code` became 0×0 at the origin), then for the box-less filled
-  slot, because the first fix asked "has fragments?" instead of "has a box?".
+- **A frame is always layout-determined, and absence is never a rectangle**
+  (review 2026-12-03). When a slot element generates no box
+  (`display: contents`, as `.slot-shot` in the peitho-tour theme), its frame
+  is the content box of its nearest box-generating ancestor inside the
+  slide, the same idea as the inline rule; for an inline slot the question
+  "has a box?" is asked of the block ancestor only. A slot with no retained
+  fragments has no DOM element and its frame is absent (`null` on the wire),
+  never a zero rectangle: it does not vote for the layout's geometry and
+  gets no transform override. The same holds for a fragment that is hidden
+  by reveal on a page or generates no box: its rectangle is `null`. History:
+  a zero frame voted twice in review (slots with no fragments made the
+  `code` placeholder of `title-body-code` 0×0 at the origin; then the
+  box-less filled slot, because the first fix asked "has fragments?"
+  instead of "has a box?"), and a first box-less rule used the union of the
+  fragments, which made the frame content-dependent (measured: six
+  different frames for the six `shot` slides of peitho-tour).
 - A slot that no slide of the deck fills has no measurement at all. v1 writes
   no placeholder for it in that layout and says so with a `note:` naming the
   layout and slot (measuring empty layouts is the open theme-export question

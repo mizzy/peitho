@@ -384,8 +384,8 @@ function px(raw: string, property: string): number {
   return value;
 }
 
-function union(rects: readonly Rect[]): Rect {
-  if (!rects.length) return { x: 0, y: 0, w: 0, h: 0 };
+function union(rects: readonly Rect[]): Rect | null {
+  if (!rects.length) return null;
   const x = Math.min(...rects.map((rect) => rect.x));
   const y = Math.min(...rects.map((rect) => rect.y));
   return {
@@ -646,12 +646,9 @@ class Measurement {
         }
       }
       const fragments = Array.from(sources.values(), (fragment) => this.fragment(fragment, accepts === "image"));
-      const frames = roots.flatMap((root) => {
-        if (this.style(root).display === "contents" || !root.getClientRects().length) return [];
-        return [accepts === "inline" ? this.inlineFrame(root) : this.rect(root)];
-      });
-      const frame = union(frames.length ? frames : fragments.map(({ rect }) => rect).filter((rect) => rect.w > 0));
-      return { name, frame: frame.w > 0 ? frame : null, fragments };
+      const frame = union(roots.map((root) => this.slotFrame(root, accepts === "inline")));
+      if (frame === null) throw new Error("Slot has no DOM frame roots");
+      return { name, frame, fragments };
     });
   }
 
@@ -665,14 +662,22 @@ class Measurement {
     return { x: rect.left - this.origin.left, y: rect.top - this.origin.top, w: rect.width, h: rect.height };
   }
 
-  private inlineFrame(element: Element): Rect {
+  private generatesBox(element: Element): boolean {
+    return !["contents", "none"].includes(this.style(element).display) && element.getClientRects().length > 0;
+  }
+
+  private slotFrame(element: Element, inline: boolean): Rect {
+    // Slot geometry is layout-determined. Inline slots start at their block
+    // ancestor even when the span has no box; other slots use their border box
+    // or the nearest box-generating ancestor's content box, never fragment ink.
+    if (!inline && this.generatesBox(element)) return this.rect(element);
     let block = element.parentElement;
     while (block && block !== this.slide
-      && (this.style(block).display.startsWith("inline") || this.style(block).display === "contents")) {
+      && (!this.generatesBox(block) || (inline && this.style(block).display.startsWith("inline")))) {
       block = block.parentElement;
     }
     if (!block || !this.slide.contains(block)) {
-      throw new Error("Inline slot has no block ancestor inside its slide");
+      throw new Error("Slot has no frame ancestor inside its slide");
     }
     return this.contentBox(block);
   }
@@ -727,20 +732,21 @@ class Measurement {
       } else {
         content = { kind: "text", paragraphs: walker.read(source) };
       }
-      const rects = source.roots.map((root) => this.rect(root));
+      const rects = source.roots.filter((root) => this.generatesBox(root)).map((root) => this.rect(root));
       for (const range of source.ranges) {
         const geometry = walker.rangeGeometry.get(range)!;
         const boxes = geometry.rects;
         const bounds = union(boxes.map((rect) => this.relative(rect)));
+        if (bounds === null) continue;
         rects.push(boxes.some((rect) => rect.height > 0)
           ? { ...bounds, y: geometry.top, h: geometry.bottom - geometry.top }
           : bounds);
       }
       const rect = union(rects);
-      if (content.kind === "text") walker.place(rect);
+      if (content.kind === "text" && rect !== null) walker.place(rect);
       const hidden = walker.unpainted || source.roots.some((root) => !this.painted(root));
       const measured: MeasuredFragment = {
-        id: source.id, rect: hidden ? { x: 0, y: 0, w: 0, h: 0 } : rect,
+        id: source.id, rect: hidden || rect === null || rect.w <= 0 || rect.h <= 0 ? null : rect,
         box: source.ranges.length || source.roots.length !== 1 ? this.emptyBox() : this.box(element),
         content, decorations: raster ? [] : this.decorations(source)
       };
@@ -1460,6 +1466,10 @@ class Measurement {
       const [left, top, width, height] = values.map((value) => px(value, "page number geometry"));
       const extras = SIDES.map((side) => px(style[`padding${side}`], "page number padding")
         + px(style[`border${side}Width`], "page number border"));
+      const contentWidth = width - (style.boxSizing === "border-box" ? extras[0] + extras[2] : 0);
+      const contentHeight = height - (style.boxSizing === "border-box" ? extras[1] + extras[3] : 0);
+      const linePitchPx = this.lineHeight(this.slide, style);
+      if (contentWidth <= 0 || contentHeight <= 0 || linePitchPx <= 0) continue;
       const run = this.runStyle(this.slide, style);
       run.color = this.color(this.textFill(style), this.opacity(this.slide) * Number(style.opacity));
       candidates.push({ pseudo: this.pseudo(this.slide, pseudo)!, measured: {
@@ -1469,10 +1479,9 @@ class Measurement {
             + left + px(style.marginLeft, "page number margin-left") + extras[0],
           y: px(this.style(this.slide).borderTopWidth, "slide border-top")
             + top + px(style.marginTop, "page number margin-top") + extras[1],
-          w: width - (style.boxSizing === "border-box" ? extras[0] + extras[2] : 0),
-          h: height - (style.boxSizing === "border-box" ? extras[1] + extras[3] : 0)
+          w: contentWidth, h: contentHeight
         },
-        style: run, align, linePitchPx: this.lineHeight(this.slide, style)
+        style: run, align, linePitchPx
       } });
     }
     if (candidates.length !== 1) return null;

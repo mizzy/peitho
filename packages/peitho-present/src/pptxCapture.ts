@@ -465,6 +465,8 @@ export function isolatePptxRaster(doc: Document, identity: PptxRasterIdentity): 
   if (fragment.measured.content.kind !== "raster") {
     stateError(`${pageLabel(page)} slot ${fragment.slot} fragment ${identity.fragment}: not a measured raster`);
   }
+  const measured = fragment.measured.rect;
+  if (measured === null) stateError(`${pageLabel(page)} slot ${fragment.slot} fragment ${identity.fragment}: no measured box`);
   return mutation(doc, state, () => {
     checkCaptureGeometry(page);
     const label = `${pageLabel(page)} slot ${fragment.slot} fragment ${fragment.measured.id}`;
@@ -476,7 +478,6 @@ export function isolatePptxRaster(doc: Document, identity: PptxRasterIdentity): 
     };
     const rules: string[] = [];
     let injected: HTMLStyleElement | undefined;
-    const measured = fragment.measured.rect;
     const rect = { x: page.clip.x + measured.x, y: page.clip.y + measured.y, width: measured.w, height: measured.h };
     const clip = rasterClip(page, rect, originalOverflow, label);
     const outside = page.outside.filter(({ element }) => {

@@ -204,7 +204,36 @@ pub fn page(key: &str, step: usize, body: Vec<Value>, code: Vec<Value>) -> Value
     ]})
 }
 
-pub fn measurement(pages: Vec<Value>) -> PptxMeasurement {
+pub fn measurement(mut pages: Vec<Value>) -> PptxMeasurement {
+    // Ordinary rendering deletes only IR-empty slots, not reveal-hidden ones.
+    // A slot filled on any step of this logical slide therefore keeps its
+    // layout frame on every step, including pages with no visible fragments.
+    let retained: std::collections::BTreeSet<_> = pages
+        .iter()
+        .flat_map(|page| {
+            page["slots"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|slot| !slot["fragments"].as_array().unwrap().is_empty())
+                .map(|slot| {
+                    (
+                        page["key"].as_str().unwrap().to_owned(),
+                        slot["name"].as_str().unwrap().to_owned(),
+                    )
+                })
+        })
+        .collect();
+    for page in &mut pages {
+        let key = page["key"].as_str().unwrap().to_owned();
+        for slot in page["slots"].as_array_mut().unwrap() {
+            if slot["frame"].is_null()
+                && retained.contains(&(key.clone(), slot["name"].as_str().unwrap().to_owned()))
+            {
+                slot["frame"] = rect();
+            }
+        }
+    }
     serde_json::from_value(json!({"canvas": {"w": 1280, "h": 720}, "pages": pages})).unwrap()
 }
 

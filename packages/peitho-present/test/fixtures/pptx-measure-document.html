@@ -1325,6 +1325,8 @@ ${rules.join("\n")}
     if (fragment.measured.content.kind !== "raster") {
       stateError(`${pageLabel(page)} slot ${fragment.slot} fragment ${identity.fragment}: not a measured raster`);
     }
+    const measured = fragment.measured.rect;
+    if (measured === null) stateError(`${pageLabel(page)} slot ${fragment.slot} fragment ${identity.fragment}: no measured box`);
     return mutation(doc, state, () => {
       checkCaptureGeometry(page);
       const label = `${pageLabel(page)} slot ${fragment.slot} fragment ${fragment.measured.id}`;
@@ -1336,7 +1338,6 @@ ${rules.join("\n")}
       };
       const rules = [];
       let injected;
-      const measured = fragment.measured.rect;
       const rect = { x: page.clip.x + measured.x, y: page.clip.y + measured.y, width: measured.w, height: measured.h };
       const clip = rasterClip(page, rect, originalOverflow, label);
       const outside = page.outside.filter(({ element }) => {
@@ -1531,7 +1532,7 @@ ${rules.join("\n")}
     return value;
   }
   function union(rects) {
-    if (!rects.length) return { x: 0, y: 0, w: 0, h: 0 };
+    if (!rects.length) return null;
     const x = Math.min(...rects.map((rect) => rect.x));
     const y = Math.min(...rects.map((rect) => rect.y));
     return {
@@ -1810,12 +1811,9 @@ ${rules.join("\n")}
           }
         }
         const fragments = Array.from(sources.values(), (fragment) => this.fragment(fragment, accepts === "image"));
-        const frames = roots.flatMap((root) => {
-          if (this.style(root).display === "contents" || !root.getClientRects().length) return [];
-          return [accepts === "inline" ? this.inlineFrame(root) : this.rect(root)];
-        });
-        const frame = union(frames.length ? frames : fragments.map(({ rect }) => rect).filter((rect) => rect.w > 0));
-        return { name, frame: frame.w > 0 ? frame : null, fragments };
+        const frame = union(roots.map((root) => this.slotFrame(root, accepts === "inline")));
+        if (frame === null) throw new Error("Slot has no DOM frame roots");
+        return { name, frame, fragments };
       });
     }
     rect(element) {
@@ -1826,13 +1824,17 @@ ${rules.join("\n")}
       if (values.some((value) => !Number.isFinite(value))) throw new Error("Non-finite DOM rectangle");
       return { x: rect.left - this.origin.left, y: rect.top - this.origin.top, w: rect.width, h: rect.height };
     }
-    inlineFrame(element) {
+    generatesBox(element) {
+      return !["contents", "none"].includes(this.style(element).display) && element.getClientRects().length > 0;
+    }
+    slotFrame(element, inline) {
+      if (!inline && this.generatesBox(element)) return this.rect(element);
       let block = element.parentElement;
-      while (block && block !== this.slide && (this.style(block).display.startsWith("inline") || this.style(block).display === "contents")) {
+      while (block && block !== this.slide && (!this.generatesBox(block) || inline && this.style(block).display.startsWith("inline"))) {
         block = block.parentElement;
       }
       if (!block || !this.slide.contains(block)) {
-        throw new Error("Inline slot has no block ancestor inside its slide");
+        throw new Error("Slot has no frame ancestor inside its slide");
       }
       return this.contentBox(block);
     }
@@ -1883,19 +1885,20 @@ ${rules.join("\n")}
         } else {
           content = { kind: "text", paragraphs: walker.read(source) };
         }
-        const rects = source.roots.map((root) => this.rect(root));
+        const rects = source.roots.filter((root) => this.generatesBox(root)).map((root) => this.rect(root));
         for (const range of source.ranges) {
           const geometry = walker.rangeGeometry.get(range);
           const boxes = geometry.rects;
           const bounds = union(boxes.map((rect2) => this.relative(rect2)));
+          if (bounds === null) continue;
           rects.push(boxes.some((rect2) => rect2.height > 0) ? { ...bounds, y: geometry.top, h: geometry.bottom - geometry.top } : bounds);
         }
         const rect = union(rects);
-        if (content.kind === "text") walker.place(rect);
+        if (content.kind === "text" && rect !== null) walker.place(rect);
         const hidden = walker.unpainted || source.roots.some((root) => !this.painted(root));
         const measured = {
           id: source.id,
-          rect: hidden ? { x: 0, y: 0, w: 0, h: 0 } : rect,
+          rect: hidden || rect === null || rect.w <= 0 || rect.h <= 0 ? null : rect,
           box: source.ranges.length || source.roots.length !== 1 ? this.emptyBox() : this.box(element),
           content,
           decorations: raster ? [] : this.decorations(source)
@@ -2586,6 +2589,10 @@ ${rules.join("\n")}
         if (text === null || !hasNumericToken(text, number) || total !== null && !hasNumericToken(text, total)) continue;
         const [left, top, width, height] = values.map((value) => px(value, "page number geometry"));
         const extras = SIDES.map((side) => px(style[`padding${side}`], "page number padding") + px(style[`border${side}Width`], "page number border"));
+        const contentWidth = width - (style.boxSizing === "border-box" ? extras[0] + extras[2] : 0);
+        const contentHeight = height - (style.boxSizing === "border-box" ? extras[1] + extras[3] : 0);
+        const linePitchPx = this.lineHeight(this.slide, style);
+        if (contentWidth <= 0 || contentHeight <= 0 || linePitchPx <= 0) continue;
         const run = this.runStyle(this.slide, style);
         run.color = this.color(this.textFill(style), this.opacity(this.slide) * Number(style.opacity));
         candidates.push({ pseudo: this.pseudo(this.slide, pseudo), measured: {
@@ -2593,12 +2600,12 @@ ${rules.join("\n")}
           rect: {
             x: px(this.style(this.slide).borderLeftWidth, "slide border-left") + left + px(style.marginLeft, "page number margin-left") + extras[0],
             y: px(this.style(this.slide).borderTopWidth, "slide border-top") + top + px(style.marginTop, "page number margin-top") + extras[1],
-            w: width - (style.boxSizing === "border-box" ? extras[0] + extras[2] : 0),
-            h: height - (style.boxSizing === "border-box" ? extras[1] + extras[3] : 0)
+            w: contentWidth,
+            h: contentHeight
           },
           style: run,
           align,
-          linePitchPx: this.lineHeight(this.slide, style)
+          linePitchPx
         } });
       }
       if (candidates.length !== 1) return null;
