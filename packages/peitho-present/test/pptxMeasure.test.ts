@@ -1723,6 +1723,24 @@ const numberStyle = { position: "absolute", left: "1150.25px", top: "680.5px", w
   content: '"3" " / " "12"',
   fontSize: "18px", color: "oklch(0.5 0.1 250 / 0.5)" };
 
+it.each([
+  { position: "static", transform: "matrix(1, 0, 0, 1, 0, 0)", measurable: true },
+  { position: "static", transform: "none", measurable: false },
+  { position: "relative", transform: "none", measurable: true }
+])("page-number measurement requires the root to establish an absolute containing block: %j", async ({ position, transform, measurable }) => {
+  const browser = layout();
+  const slide = fixture("");
+  slide.setAttribute("data-peitho-page-number", "3");
+  browser.styles.set(slide, { position, transform });
+  browser.pseudos.set(slide, { "::after": numberStyle });
+  const number = (await measured()).pages[0].pageNumber;
+  if (measurable) {
+    expect(number).toMatchObject({ text: "3 / 12", rect: { x: 1150.25, y: 680.5, w: 80, h: 22.5 } });
+  } else {
+    expect(number).toBeNull();
+  }
+});
+
 it("measures only root page-number pseudo-elements in the supported used-pixel quoted-string shape", async () => {
   const browser = layout();
   const slide = fixture("");

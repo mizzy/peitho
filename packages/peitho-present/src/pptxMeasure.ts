@@ -83,7 +83,8 @@
  *   data-peitho-page-total when present. Exactly one is reported; zero or two
  *   means null. Only absolute, untransformed pseudos with
  *   used-px left/top/width/height and quoted-string content are supported. They use
- *   a positioned root's padding edge, including margins, border/padding and
+ *   the padding edge of a root that establishes an absolute containing block
+ *   through positioning or a transform, including margins, border/padding and
  *   box-sizing. Other shapes have no page-number measurement.
  * - The returned Promise<string> is the complete JSON payload. Success sets
  *   data-peitho-pptx-measured="true"; failure rejects and sets the first specific
@@ -819,12 +820,13 @@ class Measurement {
     const number = this.slide.getAttribute("data-peitho-page-number");
     if (number === null || !number.trim()) return null;
     const total = this.slide.getAttribute("data-peitho-page-total");
+    const rootStyle = this.style(this.slide);
     const candidates: MeasuredPageNumber[] = [];
     for (const pseudo of ["::before", "::after"]) {
       const style = this.win.getComputedStyle(this.slide, pseudo);
       if (style.position !== "absolute" || !this.painted(this.slide) || style.display === "none"
         || ["hidden", "collapse"].includes(style.visibility) || Number(style.opacity) === 0) continue;
-      if (this.style(this.slide).position === "static") continue;
+      if (rootStyle.position === "static" && rootStyle.transform === "none") continue;
       if ([style.transform, style.translate, style.rotate, style.scale]
         .some((value) => value && value !== "none")) continue;
       const values = [style.left, style.top, style.width, style.height];

@@ -880,11 +880,12 @@ var PeithoPptxMeasure = (() => {
       const number = this.slide.getAttribute("data-peitho-page-number");
       if (number === null || !number.trim()) return null;
       const total = this.slide.getAttribute("data-peitho-page-total");
+      const rootStyle = this.style(this.slide);
       const candidates = [];
       for (const pseudo of ["::before", "::after"]) {
         const style = this.win.getComputedStyle(this.slide, pseudo);
         if (style.position !== "absolute" || !this.painted(this.slide) || style.display === "none" || ["hidden", "collapse"].includes(style.visibility) || Number(style.opacity) === 0) continue;
-        if (this.style(this.slide).position === "static") continue;
+        if (rootStyle.position === "static" && rootStyle.transform === "none") continue;
         if ([style.transform, style.translate, style.rotate, style.scale].some((value) => value && value !== "none")) continue;
         const values = [style.left, style.top, style.width, style.height];
         if (values.some((value) => !/^-?(?:\d+(?:\.\d*)?|\.\d+)px$/.test(value))) continue;

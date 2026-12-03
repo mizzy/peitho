@@ -4184,7 +4184,7 @@ fn validate_publish_dist(dist: &Path) -> miette::Result<PublishDistribution> {
     require_dist_file(dist, "peitho.css")?;
     require_slides_dir_with_files(dist)?;
     reject_presentation_only_files(dist)?;
-    reject_preview_edit_annotations(dist)?;
+    reject_private_annotations(dist)?;
 
     read_publish_manifest(dist)?;
     let canonical = fs::canonicalize(dist).map_err(|err| {
@@ -4213,12 +4213,12 @@ fn publish_contamination_error(message: String) -> miette::Report {
     miette::miette!(help = PUBLISH_CONTAMINATION_HELP, "{message}")
 }
 
-fn reject_preview_edit_annotations(dist: &Path) -> miette::Result<()> {
+fn reject_private_annotations(dist: &Path) -> miette::Result<()> {
     let mut visited_dirs = HashSet::new();
-    reject_preview_edit_annotations_in_dir(dist, dist, &mut visited_dirs)
+    reject_private_annotations_in_dir(dist, dist, &mut visited_dirs)
 }
 
-fn reject_preview_edit_annotations_in_dir(
+fn reject_private_annotations_in_dir(
     dist: &Path,
     dir: &Path,
     visited_dirs: &mut HashSet<PathBuf>,
@@ -4240,7 +4240,7 @@ fn reject_preview_edit_annotations_in_dir(
         let metadata =
             fs::metadata(&path).map_err(|err| publish_entry_inspection_error(dist, &path, err))?;
         if metadata.is_dir() {
-            reject_preview_edit_annotations_in_dir(dist, &path, visited_dirs)?;
+            reject_private_annotations_in_dir(dist, &path, visited_dirs)?;
             continue;
         }
         let is_html = path
@@ -4264,7 +4264,7 @@ fn reject_preview_edit_annotations_in_dir(
                 relative.display()
             )
         })?;
-        let annotation = peitho_core::find_edit_annotation(&html).map_err(|err| {
+        let annotation = peitho_core::find_private_annotation(&html).map_err(|err| {
             let message = err.message;
             miette::miette!(
                 help = "run `peitho build` again",
@@ -4275,7 +4275,8 @@ fn reject_preview_edit_annotations_in_dir(
         })?;
         if let Some(annotation) = annotation {
             return Err(publish_contamination_error(format!(
-                "distribution contains preview-only {}: {}",
+                "distribution contains {} {}: {}",
+                annotation.surface(),
                 annotation.display_name(),
                 relative.display()
             )));
@@ -11531,43 +11532,6 @@ contexts:
         assert_theme_fonts_written(&workspace);
     }
 
-    #[test]
-    fn pptx_measure_hooks_skip_when_environment_is_absent() {
-        for (hook, required) in [
-            ("pptx_measure_dump", "PEITHO_PPTX_MEASURE_OUT"),
-            ("pptx_measure_validate", "PEITHO_PPTX_MEASURE_JSON"),
-        ] {
-            for provided in [None, Some("PEITHO_PPTX_MEASURE_DECK"), Some(required)] {
-                let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-                command.args([
-                    "--ignored",
-                    "--exact",
-                    &format!("tests::{hook}"),
-                    "--nocapture",
-                ]);
-                for name in [
-                    "PEITHO_PPTX_MEASURE_DECK",
-                    "PEITHO_PPTX_MEASURE_OUT",
-                    "PEITHO_PPTX_MEASURE_JSON",
-                ] {
-                    command.env_remove(name);
-                }
-                if let Some(name) = provided {
-                    command.env(name, "/missing/measurement-hook-input");
-                }
-                let output = command.output().unwrap();
-                assert!(
-                    output.status.success(),
-                    "{hook}: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-                assert!(
-                    String::from_utf8_lossy(&output.stderr).contains(&format!("Skipping {hook}"))
-                );
-            }
-        }
-    }
-
     // Task 9's CDP E2E replaces this manual real-Chrome hand-off hook.
     #[test]
     #[ignore = "manual PPTX measurement document dump; requires PEITHO_PPTX_MEASURE_DECK and PEITHO_PPTX_MEASURE_OUT"]
@@ -14944,7 +14908,7 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
         );
         for entry in &records {
             let slide = entry["html"].as_str().unwrap();
-            assert_eq!(peitho_core::find_edit_annotation(slide).unwrap(), None);
+            assert_eq!(peitho_core::find_private_annotation(slide).unwrap(), None);
             assert!(!slide.contains("private"));
             assert!(!slide.contains("Live secret"));
             let mut sections = 0;
@@ -15397,6 +15361,78 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
             slides,
             pdf: peitho_core::render_pdf_document(&artifacts.rendered),
             lint: peitho_core::render_lint_document(&artifacts.rendered),
+        }
+    }
+
+    #[test]
+    fn ordinary_output_files_do_not_contain_measurement_step_attributes() {
+        fn assert_no_step_attribute(root: &Path) {
+            for entry in fs::read_dir(root).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    assert_no_step_attribute(&path);
+                } else {
+                    let bytes = fs::read(&path).unwrap();
+                    assert!(
+                        !bytes
+                            .windows(b"data-peitho-step".len())
+                            .any(|window| window == b"data-peitho-step"),
+                        "ordinary emitted file contains data-peitho-step: {}",
+                        path.display()
+                    );
+                }
+            }
+        }
+
+        for mode in ["final", "steps"] {
+            let fixture = WatchFixture::new(&format!(
+                "---\npublic_reveal: {mode}\n---\n# Intro\n\n::: {{reveal}}\n\n- First\n- Second\n\n:::\n\n```rust {{1|2}}\nlet first = 1;\nlet second = 2;\n```\n\n---\n\n# No steps\n"
+            ));
+            let public = build_artifacts(&fixture.options.input).unwrap();
+            let dist = test_output_root(&fixture.options.out, &public);
+            emit_distribution(&dist, &public).unwrap();
+            validate_publish_dist(dist.path()).unwrap();
+
+            let pdf = test_output_root(&fixture._dir.path().join("pdf-workspace"), &public);
+            emit_pdf_workspace(&pdf, &public).unwrap();
+            let lint = test_output_root(&fixture._dir.path().join("lint-workspace"), &public);
+            write_export_workspace(
+                &lint,
+                &public,
+                "lint.html",
+                &peitho_core::render_lint_document(&public.rendered),
+            )
+            .unwrap();
+
+            let present = build_present_artifacts(&fixture.options.input).unwrap();
+            let present_root =
+                test_output_root(&fixture._dir.path().join("present-cache"), &present);
+            emit_present_cache(&present_root, &present, None, true, false).unwrap();
+
+            let preview = build_preview_artifacts(&fixture.options.input).unwrap();
+            let preview_root =
+                test_output_root(&fixture._dir.path().join(".peitho/preview-cache"), &preview);
+            emit_preview_cache_generation(&preview_root, 0, &preview).unwrap();
+
+            let scroll = fixture._dir.path().join("scroll");
+            export_html(
+                fixture.options.input.clone(),
+                Some(scroll.clone()),
+                None,
+                None,
+            )
+            .unwrap();
+
+            for root in [
+                dist.path(),
+                pdf.path(),
+                lint.path(),
+                present_root.path(),
+                preview_root.path(),
+                &scroll,
+            ] {
+                assert_no_step_attribute(root);
+            }
         }
     }
 

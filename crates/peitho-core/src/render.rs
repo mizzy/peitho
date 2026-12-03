@@ -66,23 +66,51 @@ struct EditCommentPayload<'a> {
     md: &'a str,
 }
 
-/// Preview-only metadata found in distribution HTML.
+/// Private preview or PPTX measurement metadata found in distribution HTML.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EditAnnotationHit {
-    SourceSpanAttribute,
-    MarkdownAttribute,
-    MarkerComment,
+pub enum PrivateAnnotationHit {
+    EditSourceSpanAttribute,
+    EditMarkdownAttribute,
+    EditMarkerComment,
+    MeasureFragmentAttribute,
+    MeasureSlotAttribute,
+    MeasureAcceptsAttribute,
+    MeasureRasterAttribute,
+    MeasureMarkerComment,
 }
 
-impl EditAnnotationHit {
+impl PrivateAnnotationHit {
+    fn html_token(self) -> (&'static str, &'static str) {
+        match self {
+            Self::EditSourceSpanAttribute => ("attribute", EDIT_SOURCE_SPAN_ATTRIBUTE),
+            Self::EditMarkdownAttribute => ("attribute", EDIT_MARKDOWN_ATTRIBUTE),
+            Self::EditMarkerComment => ("comment", EDIT_COMMENT_PREFIX.trim_end()),
+            Self::MeasureFragmentAttribute => ("attribute", "data-peitho-frag"),
+            Self::MeasureSlotAttribute => ("attribute", "data-peitho-slot"),
+            Self::MeasureAcceptsAttribute => ("attribute", "data-peitho-accepts"),
+            Self::MeasureRasterAttribute => ("attribute", "data-peitho-pptx-raster"),
+            Self::MeasureMarkerComment => ("comment", "peitho-frag"),
+        }
+    }
+
     /// Describe the real HTML attribute or comment for a publish diagnostic.
     pub fn display_name(self) -> String {
-        let (kind, name) = match self {
-            Self::SourceSpanAttribute => ("attribute", EDIT_SOURCE_SPAN_ATTRIBUTE),
-            Self::MarkdownAttribute => ("attribute", EDIT_MARKDOWN_ATTRIBUTE),
-            Self::MarkerComment => ("comment", EDIT_COMMENT_PREFIX.trim_end()),
-        };
+        let (kind, name) = self.html_token();
         format!("{kind} {name}")
+    }
+
+    /// Name the private surface without changing existing preview diagnostics.
+    pub fn surface(self) -> &'static str {
+        match self {
+            Self::EditSourceSpanAttribute
+            | Self::EditMarkdownAttribute
+            | Self::EditMarkerComment => "preview-only",
+            Self::MeasureFragmentAttribute
+            | Self::MeasureSlotAttribute
+            | Self::MeasureAcceptsAttribute
+            | Self::MeasureRasterAttribute
+            | Self::MeasureMarkerComment => "private PPTX measurement",
+        }
     }
 }
 
@@ -971,22 +999,6 @@ impl<'a> BodyMarkdownFragment<'a> {
             measure_fragment: MeasureAnnotations::Off,
         }
     }
-}
-
-#[cfg(test)]
-fn render_block_slot(
-    class_name: &str,
-    accepts: Accepts,
-    fragments: &[SourceFragment<ResolvedImagePath>],
-    context: BodyRenderContext<'_>,
-) -> Result<String> {
-    render_block_slot_with_annotations(
-        class_name,
-        accepts,
-        fragments,
-        context,
-        MeasureAnnotations::Off,
-    )
 }
 
 fn render_block_slot_with_annotations(
@@ -1891,48 +1903,57 @@ fn push_edit_annotation_comment(html: &mut String, annotation: Option<&EditAnnot
     write!(html, "<!--{EDIT_COMMENT_PREFIX}{json}-->").unwrap();
 }
 
-/// Finds preview-only metadata on real HTML attributes or marker comments.
-pub fn find_edit_annotation(html: &str) -> Result<Option<EditAnnotationHit>> {
-    let found: Cell<Option<EditAnnotationHit>> = Cell::new(None);
-    let source_span_selector = format!("[{EDIT_SOURCE_SPAN_ATTRIBUTE}]");
-    let markdown_selector = format!("[{EDIT_MARKDOWN_ATTRIBUTE}]");
+/// Finds the first private annotation on real HTML attributes or marker comments
+/// in one parser pass. Escaped examples and raw-text elements are not metadata;
+/// runtime-only `data-peitho-step` is not a private annotation hit.
+pub fn find_private_annotation(html: &str) -> Result<Option<PrivateAnnotationHit>> {
+    let found: Cell<Option<PrivateAnnotationHit>> = Cell::new(None);
 
     rewrite_str(
         html,
         RewriteStrSettings {
             document_content_handlers: vec![doc_comments!(|comment| {
-                if found.get().is_none() && comment.text().starts_with(EDIT_COMMENT_PREFIX) {
-                    found.set(Some(EditAnnotationHit::MarkerComment));
+                if found.get().is_none() {
+                    let text = comment.text();
+                    if text.starts_with(EDIT_COMMENT_PREFIX) {
+                        found.set(Some(PrivateAnnotationHit::EditMarkerComment));
+                    } else if text == "peitho-frag" || text.starts_with("peitho-frag ") {
+                        found.set(Some(PrivateAnnotationHit::MeasureMarkerComment));
+                    }
                 }
                 Ok(())
             })],
-            element_content_handlers: vec![
-                element!(source_span_selector.as_str(), |_| {
-                    if found.get().is_none() {
-                        found.set(Some(EditAnnotationHit::SourceSpanAttribute));
+            element_content_handlers: vec![element!("*", |element| {
+                if found.get().is_none() {
+                    for hit in [
+                        PrivateAnnotationHit::EditSourceSpanAttribute,
+                        PrivateAnnotationHit::EditMarkdownAttribute,
+                        PrivateAnnotationHit::MeasureFragmentAttribute,
+                        PrivateAnnotationHit::MeasureSlotAttribute,
+                        PrivateAnnotationHit::MeasureAcceptsAttribute,
+                        PrivateAnnotationHit::MeasureRasterAttribute,
+                    ] {
+                        if element.has_attribute(hit.html_token().1) {
+                            found.set(Some(hit));
+                            break;
+                        }
                     }
-                    Ok(())
-                }),
-                element!(markdown_selector.as_str(), |_| {
-                    if found.get().is_none() {
-                        found.set(Some(EditAnnotationHit::MarkdownAttribute));
-                    }
-                    Ok(())
-                }),
-            ],
+                }
+                Ok(())
+            })],
             ..RewriteStrSettings::new()
         },
     )
-    .map_err(edit_annotation_detection_error)?;
+    .map_err(private_annotation_detection_error)?;
 
     Ok(found.get())
 }
 
-fn edit_annotation_detection_error(err: RewritingError) -> BuildError {
+fn private_annotation_detection_error(err: RewritingError) -> BuildError {
     BuildError::new(
         ErrorKind::Layout,
         None,
-        format!("internal render error: edit annotation detection failed: {err}"),
+        format!("internal render error: private annotation detection failed: {err}"),
         "report this issue with the HTML that triggered it",
     )
 }
@@ -3856,7 +3877,6 @@ pub fn render_presenter_index(aspect_ratio: AspectRatio, lang: &DeckLang) -> Str
 
 #[cfg(test)]
 mod tests {
-    include!("render_pptx_review_tests.rs");
     use super::*;
     use crate::{
         check::check_deck,
@@ -5626,7 +5646,7 @@ Second **paragraph**.
         .with_reveal_span(RevealSpan { start: 1, len: 1 })]);
         let footnote_numbers = footnote_numbers_for_fragments(&fragments);
 
-        render_block_slot(
+        render_block_slot_with_annotations(
             "slot-body",
             Accepts::Blocks,
             &fragments,
@@ -5635,6 +5655,7 @@ Second **paragraph**.
                 &footnote_numbers,
                 &crate::highlight::Highlighter::defaults(),
             ),
+            MeasureAnnotations::Off,
         )
         .unwrap();
     }
@@ -5710,7 +5731,7 @@ Second **paragraph**.
         ]);
         let footnote_numbers = footnote_numbers_for_fragments(&fragments);
 
-        let html = render_block_slot(
+        let html = render_block_slot_with_annotations(
             "slot-body",
             Accepts::Blocks,
             &fragments,
@@ -5719,6 +5740,7 @@ Second **paragraph**.
                 &footnote_numbers,
                 &crate::highlight::Highlighter::defaults(),
             ),
+            MeasureAnnotations::Off,
         )
         .unwrap();
 
@@ -5738,11 +5760,12 @@ Second **paragraph**.
 
         for fragment in cases {
             let fragments = resolve_fragments(vec![fragment]);
-            let err = render_block_slot(
+            let err = render_block_slot_with_annotations(
                 "slot-body",
                 Accepts::Blocks,
                 &fragments,
                 off_body_render_context(false, &BTreeMap::new(), &Highlighter::defaults()),
+                MeasureAnnotations::Off,
             )
             .unwrap_err();
 
@@ -5767,11 +5790,12 @@ Second **paragraph**.
                 )]),
         ]);
 
-        let err = render_block_slot(
+        let err = render_block_slot_with_annotations(
             "slot-body",
             Accepts::Blocks,
             &fragments,
             off_body_render_context(false, &BTreeMap::new(), &Highlighter::defaults()),
+            MeasureAnnotations::Off,
         )
         .unwrap_err();
 
@@ -5793,7 +5817,7 @@ Second **paragraph**.
         ]);
         let footnote_numbers = footnote_numbers_for_fragments(&fragments);
 
-        let html = render_block_slot(
+        let html = render_block_slot_with_annotations(
             "slot-body",
             Accepts::Blocks,
             &fragments,
@@ -5802,6 +5826,7 @@ Second **paragraph**.
                 &footnote_numbers,
                 &crate::highlight::Highlighter::defaults(),
             ),
+            MeasureAnnotations::Off,
         )
         .unwrap();
 
@@ -5826,7 +5851,7 @@ Second **paragraph**.
         ]);
         let footnote_numbers = footnote_numbers_for_fragments(&fragments);
 
-        let html = render_block_slot(
+        let html = render_block_slot_with_annotations(
             "slot-body",
             Accepts::Blocks,
             &fragments,
@@ -5835,6 +5860,7 @@ Second **paragraph**.
                 &footnote_numbers,
                 &crate::highlight::Highlighter::defaults(),
             ),
+            MeasureAnnotations::Off,
         )
         .unwrap();
 
@@ -5859,7 +5885,7 @@ Second **paragraph**.
         )
         .with_reveal_span(RevealSpan { start: 3, len: 1 })]);
 
-        let html = render_block_slot(
+        let html = render_block_slot_with_annotations(
             "slot-body",
             Accepts::Blocks,
             &fragments,
@@ -5868,6 +5894,7 @@ Second **paragraph**.
                 &BTreeMap::new(),
                 &crate::highlight::Highlighter::defaults(),
             ),
+            MeasureAnnotations::Off,
         )
         .unwrap();
 
@@ -5888,7 +5915,7 @@ Second **paragraph**.
         ]);
         let footnote_numbers = footnote_numbers_for_fragments(&fragments);
 
-        let html = render_block_slot(
+        let html = render_block_slot_with_annotations(
             "slot-body",
             Accepts::Blocks,
             &fragments,
@@ -5897,6 +5924,7 @@ Second **paragraph**.
                 &footnote_numbers,
                 &crate::highlight::Highlighter::defaults(),
             ),
+            MeasureAnnotations::Off,
         )
         .unwrap();
 
@@ -5989,7 +6017,7 @@ Second **paragraph**.
         ]);
         let footnote_numbers = footnote_numbers_for_fragments(&fragments);
 
-        let html = render_block_slot(
+        let html = render_block_slot_with_annotations(
             "slot-body",
             Accepts::Blocks,
             &fragments,
@@ -5998,6 +6026,7 @@ Second **paragraph**.
                 &footnote_numbers,
                 &crate::highlight::Highlighter::defaults(),
             ),
+            MeasureAnnotations::Off,
         )
         .unwrap();
 
@@ -6441,11 +6470,12 @@ Second **paragraph**.
     fn render_generic_thumbnail_card_uses_only_resolved_src_and_author_permalink() {
         let fragment = resolved_generic_card(Some("assets/hashed-thumbnail.jpg"));
 
-        let html = render_block_slot(
+        let html = render_block_slot_with_annotations(
             "slot-body",
             Accepts::Blocks,
             &[fragment],
             off_body_render_context(false, &BTreeMap::new(), &Highlighter::defaults()),
+            MeasureAnnotations::Off,
         )
         .unwrap();
 
@@ -6492,11 +6522,12 @@ Second **paragraph**.
     fn render_generic_text_card_omits_img_but_keeps_caption_and_link() {
         let fragment = resolved_generic_card(None);
 
-        let html = render_block_slot(
+        let html = render_block_slot_with_annotations(
             "slot-body",
             Accepts::Blocks,
             &[fragment],
             off_body_render_context(false, &BTreeMap::new(), &Highlighter::defaults()),
+            MeasureAnnotations::Off,
         )
         .unwrap();
 
@@ -6520,11 +6551,12 @@ Second **paragraph**.
             None,
         );
 
-        let html = render_block_slot(
+        let html = render_block_slot_with_annotations(
             "slot-body",
             Accepts::Blocks,
             &[fragment],
             off_body_render_context(false, &BTreeMap::new(), &Highlighter::defaults()),
+            MeasureAnnotations::Off,
         )
         .unwrap();
 
@@ -6550,11 +6582,12 @@ Second **paragraph**.
             Some("Provider"),
         );
 
-        let html = render_block_slot(
+        let html = render_block_slot_with_annotations(
             "slot-body",
             Accepts::Blocks,
             &[fragment],
             off_body_render_context(false, &BTreeMap::new(), &Highlighter::defaults()),
+            MeasureAnnotations::Off,
         )
         .unwrap();
 
@@ -6584,11 +6617,12 @@ Second **paragraph**.
             SourceFragment::paragraph(7, "After."),
         ]);
 
-        let html = render_block_slot(
+        let html = render_block_slot_with_annotations(
             "slot-body",
             Accepts::Blocks,
             &fragments,
             off_body_render_context(false, &BTreeMap::new(), &Highlighter::defaults()),
+            MeasureAnnotations::Off,
         )
         .unwrap();
 
@@ -6617,11 +6651,12 @@ Second **paragraph**.
             })
             .unwrap();
 
-        let html = render_block_slot(
+        let html = render_block_slot_with_annotations(
             "slot-body",
             Accepts::Blocks,
             &[fragment],
             off_body_render_context(false, &BTreeMap::new(), &Highlighter::defaults()),
+            MeasureAnnotations::Off,
         )
         .unwrap();
 
@@ -8831,6 +8866,373 @@ Paragraph after heading.
         .unwrap()
     }
 
+    fn strip_pptx_measure_annotations(html: &str) -> String {
+        rewrite_str(
+            html,
+            RewriteStrSettings {
+                element_content_handlers: vec![element!("*", |element| {
+                    for attribute in [
+                        "data-peitho-slot",
+                        "data-peitho-accepts",
+                        "data-peitho-frag",
+                        "data-peitho-pptx-raster",
+                        "data-peitho-step",
+                    ] {
+                        element.remove_attribute(attribute);
+                    }
+                    Ok(())
+                })],
+                document_content_handlers: vec![doc_comments!(|comment| {
+                    if comment.text().starts_with("peitho-frag") {
+                        comment.remove();
+                    }
+                    Ok(())
+                })],
+                ..RewriteStrSettings::new()
+            },
+        )
+        .unwrap()
+    }
+
+    fn assert_pptx_measure_preserves_html(deck: &Deck<Rendered>) {
+        let document = render_pptx_measure_document(deck).unwrap();
+        let body = pptx_measure_slide_body(&document);
+        let measured = body
+            .strip_prefix("  <div class=\"peitho-slide-wrap\">")
+            .unwrap()
+            .strip_suffix("</div>\n")
+            .unwrap();
+        assert_eq!(
+            strip_pptx_measure_annotations(measured),
+            deck.slides()[0].html()
+        );
+    }
+
+    fn render_pptx_fragment_fixture(
+        accepts: Accepts,
+        fragments: Vec<SourceFragment>,
+    ) -> Deck<Rendered> {
+        let layout = parse_layout("fragments", &format!(r#"<section><h2><slot name="empty" accepts="inline" arity="0..*"></slot></h2><slot name="body" accepts="{accepts}" arity="0..*"></slot><footer>Static</footer></section>"#)).unwrap();
+        let fragments = fragments
+            .into_iter()
+            .map(|fragment| {
+                fragment
+                    .try_map_image_src::<ResolvedImagePath, (), _>(|_| {
+                        Ok(
+                            ResolvedImagePath::from_hashed_asset("0123456789abcdef", "image.png")
+                                .unwrap(),
+                        )
+                    })
+                    .unwrap()
+            })
+            .collect();
+        let checked = CheckedSlide::new(
+            0,
+            0,
+            SlideKey::new("fragments").unwrap(),
+            layout,
+            BTreeMap::from([(SlotName::new("body").unwrap(), fragments)]),
+            false,
+            3,
+            false,
+            None,
+        )
+        .unwrap();
+        render_deck(
+            Deck::checked(DeckSettings::default(), vec![checked]),
+            &Highlighter::defaults(),
+            ThemeCss::new(String::new()),
+            EditAnnotations::Off,
+            &LayoutAssets::default(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn pptx_measure_annotations_preserve_fragment_html() {
+        let inline = render_checked_deck_with_layout(
+            "::: {slot=title}\n\n# First\n\n## Second\n\n::: ",
+            multi_title_layout(),
+        );
+        assert_pptx_measure_preserves_html(&inline);
+        for (accepts, fragments) in [
+            (
+                Accepts::Text,
+                vec![SourceFragment::text_for_test(7, "Text **slot**.")],
+            ),
+            (
+                Accepts::List,
+                vec![SourceFragment::list(7, "- one\n- two\n")],
+            ),
+            (
+                Accepts::Image,
+                vec![SourceFragment::image(
+                    7,
+                    "Picture",
+                    RawImagePath::new("image.png", 7).unwrap(),
+                )],
+            ),
+            (
+                Accepts::Image,
+                vec![SourceFragment::image(
+                    7,
+                    "Revealed",
+                    RawImagePath::new("image.png", 7).unwrap(),
+                )
+                .with_reveal_span(RevealSpan { start: 1, len: 1 })],
+            ),
+            (
+                Accepts::Blocks,
+                vec![SourceFragment::math(7, "<span>math</span>", "x")],
+            ),
+            (
+                Accepts::Blocks,
+                vec![SourceFragment::math(7, "<span>math</span>", "x")
+                    .with_reveal_span(RevealSpan { start: 1, len: 1 })],
+            ),
+            (
+                Accepts::Blocks,
+                vec![SourceFragment::embed_card(
+                    7,
+                    "<article>Card</article>",
+                    "Card",
+                )],
+            ),
+            (
+                Accepts::Blocks,
+                vec![
+                    SourceFragment::embed_card(7, "<article>Card</article>", "Card")
+                        .with_reveal_span(RevealSpan { start: 1, len: 1 }),
+                ],
+            ),
+            (
+                Accepts::Blocks,
+                vec![SourceFragment::generic_embed_card(
+                    7,
+                    None::<RawImagePath>,
+                    "",
+                    Some("Generic".into()),
+                    None,
+                    None,
+                    "https://example.com",
+                    "Generic",
+                )],
+            ),
+            (
+                Accepts::Blocks,
+                vec![SourceFragment::generic_embed_card(
+                    7,
+                    None::<RawImagePath>,
+                    "",
+                    Some("Generic".into()),
+                    None,
+                    None,
+                    "https://example.com",
+                    "Generic",
+                )
+                .with_reveal_span(RevealSpan { start: 1, len: 1 })],
+            ),
+            (
+                Accepts::Blocks,
+                vec![SourceFragment::heading(7, 2, "## Revealed", "Revealed")
+                    .with_reveal_span(RevealSpan { start: 1, len: 1 })],
+            ),
+            (
+                Accepts::Blocks,
+                vec![SourceFragment::blockquote(
+                    7,
+                    "> | A | B |\n> | :- | -: |\n> | a | b |\n",
+                )],
+            ),
+        ] {
+            assert_pptx_measure_preserves_html(&render_pptx_fragment_fixture(accepts, fragments));
+        }
+        let breaks = render_checked_deck_with_layout(
+            "---\nbreaks: true\n---\n# T\n\nFirst line\nsecond line.\n\n> Quote line\n> next line.",
+            title_body_layout(),
+        );
+        assert!(breaks.slides()[0].html().contains("<br />"));
+        assert_pptx_measure_preserves_html(&breaks);
+    }
+
+    #[test]
+    fn pptx_measure_deleted_slots_preserve_structure_and_containing_block() {
+        let deck = render_checked_deck_with_layout("# T", title_body_layout());
+        let document = render_pptx_measure_document(&deck).unwrap();
+        assert!(document.contains(".peitho-slide { transform: scale(1); }"));
+        let records = pptx_page_records(&document);
+        assert_eq!(
+            records[0]["slots"],
+            serde_json::json!([
+                {"name":"title","empty":false},{"name":"body","empty":true}
+            ])
+        );
+        assert!(!pptx_measure_slide_body(&document).contains("<slot"));
+        assert_pptx_measure_preserves_html(&deck);
+    }
+
+    #[test]
+    fn pptx_measure_page_records_distinguish_deleted_and_reveal_hidden_slots() {
+        let deck = render_checked_deck_with_layout("---\npublic_reveal: steps\n---\n# Reveal\n\n::: {reveal}\n\nFuture.\n\n:::\n\n---\n# Plain\n\n---\n# Emphasis\n\n```rust {|1@2|2@1}\nlet a = 1;\nlet b = 2;\n```", title_body_code_layout());
+        let document = render_pptx_measure_document(&deck).unwrap();
+        let records = pptx_page_records(&document);
+        assert_eq!(
+            records
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|record| serde_json::json!([record["key"], record["step"]]))
+                .collect::<Vec<_>>(),
+            vec![
+                serde_json::json!(["reveal", 0]),
+                serde_json::json!(["reveal", 1]),
+                serde_json::json!(["plain", 0]),
+                serde_json::json!(["emphasis", 0]),
+                serde_json::json!(["emphasis", 1]),
+                serde_json::json!(["emphasis", 2])
+            ]
+        );
+        for (page, body_empty, code_empty) in [
+            (0, false, true),
+            (1, false, true),
+            (2, true, true),
+            (3, true, false),
+            (4, true, false),
+            (5, true, false),
+        ] {
+            assert_eq!(
+                records[page]["slots"],
+                serde_json::json!([
+                    {"name":"title","empty":false},{"name":"body","empty":body_empty},{"name":"code","empty":code_empty}
+                ])
+            );
+        }
+    }
+
+    #[test]
+    fn pptx_measure_slot_emission_requires_exact_fragment_ids() {
+        let deck = render_pptx_fragment_fixture(
+            Accepts::Blocks,
+            vec![SourceFragment::math(7, "<span>math</span>", "x")],
+        );
+        let name = SlotName::new("body").unwrap();
+        let slot = deck.slides()[0].slots().get(&name).unwrap();
+        for (html, id) in [
+            ("<div>unannotated math</div>", "body:0"),
+            (
+                r#"<div data-peitho-frag="body:0"></div><div data-peitho-frag="extra:9"></div>"#,
+                "extra:9",
+            ),
+        ] {
+            let error =
+                verify_measure_slot_annotations(html, "fragments", &name, slot).unwrap_err();
+            for expected in [
+                "slide 'fragments'",
+                "slot 'body'",
+                &format!("fragment '{id}'"),
+            ] {
+                assert!(error.message.contains(expected), "{error}");
+            }
+        }
+        verify_measure_slot_annotations(
+            r#"<div data-peitho-frag="body:0"></div>"#,
+            "fragments",
+            &name,
+            slot,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn pptx_measure_table_after_inline_output_preserves_pulldown_bytes() {
+        let source = SourceFragment::table(7, "| H |\n| - |\n| C |\n")
+            .try_map_image_src::<ResolvedImagePath, (), _>(|_| unreachable!())
+            .unwrap();
+        let annotation = MeasureFragment {
+            key: "table",
+            slot: "body",
+            id: "body:0".into(),
+            source: &source,
+            raster: false,
+        };
+        let events = || {
+            std::iter::once(BodyMarkdownEvent {
+                event: Event::Text("prefix".into()),
+                range: 0..0,
+                reveal_step: None,
+            })
+            .chain(
+                Parser::new_ext(source.markdown(), BODY_MARKDOWN_OPTIONS)
+                    .into_offset_iter()
+                    .map(|(event, range)| BodyMarkdownEvent {
+                        event,
+                        range,
+                        reveal_step: None,
+                    }),
+            )
+        };
+        let mut ordinary = String::new();
+        html::push_html(&mut ordinary, events().map(|event| event.event));
+        let sources = [BodyMarkdownSource {
+            range: 0..source.markdown().len(),
+            fragment: BodyMarkdownFragment {
+                measure_fragment: MeasureAnnotations::On(&annotation),
+                ..BodyMarkdownFragment::from_source(&source)
+            },
+        }];
+        let mut annotated = String::new();
+        render_body_markdown_events(
+            &mut annotated,
+            &sources,
+            events(),
+            off_body_render_context(false, &BTreeMap::new(), &Highlighter::defaults()),
+        )
+        .unwrap();
+        assert_eq!(strip_pptx_measure_annotations(&annotated), ordinary);
+    }
+
+    fn render_pptx_measure_document_fixture() -> String {
+        let layout = parse_layout("fixture", r#"<section><h2><slot name="subtitle" accepts="inline" arity="0..*"></slot></h2><slot name="body" accepts="blocks" arity="0..*"></slot><slot name="code" accepts="code" arity="0..*"></slot><img class="logo" src="assets/broken.png"><script>
+window.layoutRuns = (window.layoutRuns ?? 0) + 1;
+window.hadBacklog = Array.isArray(window.__peithoShadowRoots);
+window.addEventListener("peitho:shadow-mounted", (event) => {
+  window.announcements = (window.announcements ?? 0) + 1;
+  event.detail.root.setAttribute("data-announced", "true");
+});
+if (window.task7Scenario === "layout-error") {
+  window.dispatchEvent(new ErrorEvent("error", { message: "first layout failure" }));
+  window.dispatchEvent(new ErrorEvent("error", { message: "later layout failure" }));
+}
+if (window.task7Scenario === "resource-error") {
+  document.querySelector(".logo").dispatchEvent(new Event("error", { bubbles: false }));
+}
+if (window.task7Scenario === "canvas-error") {
+  const canvas = document.createElement("canvas");
+  document.querySelector("section").append(canvas);
+}
+</script></section>"#).unwrap();
+        let deck = render_checked_deck_with_layout("---\npublic_reveal: steps\npage_numbers: current\n---\n<!-- {\"key\":\"slide\"} -->\n::: {reveal}\n\nFirst.\n\nSecond.\n\n:::\n", layout);
+        render_pptx_measure_document(&deck).unwrap()
+    }
+
+    #[test]
+    fn pptx_measure_document_fixture_matches_rust_output() {
+        // Keep an independently runnable TS fixture, with Rust as the drift authority.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packages/peitho-present/test/fixtures/pptx-measure-document.html");
+        let rendered = render_pptx_measure_document_fixture();
+        if std::env::var_os("UPDATE_PPTX_MEASURE_FIXTURE").is_some() {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, &rendered).unwrap();
+        }
+        const REGENERATE: &str = "UPDATE_PPTX_MEASURE_FIXTURE=1 cargo test -p peitho-core --lib render::tests::pptx_measure_document_fixture_matches_rust_output -- --exact";
+        let fixture = std::fs::read_to_string(path).unwrap_or_else(|cause| {
+            panic!("Cannot read the PPTX measurement document fixture: {cause}. Regenerate after rebuilding the bundles:\n{REGENERATE}");
+        });
+        assert!(fixture == rendered,
+            "PPTX measurement document fixture drifted. Regenerate after rebuilding the bundles:\n{REGENERATE}");
+    }
+
     fn pptx_measure_slide_body(document: &str) -> &str {
         document
             .split_once("<body>\n")
@@ -8900,7 +9302,7 @@ Paragraph after heading.
         assert!(!html.contains("2560px"));
         assert!(!html.contains(PDF_FLATTEN_JS));
         assert!(!html.contains("speaker secret"));
-        assert!(find_edit_annotation(&html).unwrap().is_none());
+        assert_eq!(strip_edit_annotations(&html), html);
         let announce = html.find("PeithoViewer.announceParsedSlides(").unwrap();
         let expand = html.find("PeithoViewer.expandRevealStepPages(").unwrap();
         let measure = html.find("var PeithoPptxMeasure =").unwrap();
@@ -8945,19 +9347,7 @@ Paragraph after heading.
             let html = render_pptx_measure_document(&rendered).unwrap();
             let body = pptx_measure_slide_body(&html).strip_prefix("  <div class=\"peitho-slide-wrap\">").unwrap().strip_suffix("</div>\n").unwrap();
             let slide = &rendered.slides()[0];
-            let stripped = rewrite_str(body, RewriteStrSettings {
-                element_content_handlers: vec![element!("*", |element| {
-                    for attribute in ["data-peitho-slot", "data-peitho-accepts", "data-peitho-frag", "data-peitho-pptx-raster", "data-peitho-step"] {
-                        element.remove_attribute(attribute);
-                    }
-                    Ok(())
-                })],
-                document_content_handlers: vec![doc_comments!(|comment| {
-                    if comment.text().starts_with("peitho-frag") { comment.remove(); }
-                    Ok(())
-                })],
-                ..RewriteStrSettings::new()
-            }).unwrap();
+            let stripped = strip_pptx_measure_annotations(body);
             assert_eq!(stripped, slide.html(), "annotation removal must restore exact bytes for {source}");
         }
     }
@@ -9175,7 +9565,7 @@ Paragraph after heading.
             highlight_class_vocabulary(rendered.slides()[0].html())
         );
         assert!(body.contains("hl-measurecustom"));
-        assert!(find_edit_annotation(body).unwrap().is_none());
+        assert_eq!(strip_edit_annotations(body), body);
     }
 
     #[test]
@@ -9359,28 +9749,115 @@ Paragraph after heading.
     }
 
     #[test]
-    fn find_edit_annotation_returns_typed_hits() {
+    fn find_private_annotation_returns_typed_hits() {
         for (html, expected, display) in [
             (
                 r#"<p data-peitho-src="1-2">text</p>"#,
-                EditAnnotationHit::SourceSpanAttribute,
+                PrivateAnnotationHit::EditSourceSpanAttribute,
                 "attribute data-peitho-src",
             ),
             (
                 r#"<p data-peitho-md="text">text</p>"#,
-                EditAnnotationHit::MarkdownAttribute,
+                PrivateAnnotationHit::EditMarkdownAttribute,
                 "attribute data-peitho-md",
             ),
             (
                 "<!--peitho-edit null-->",
-                EditAnnotationHit::MarkerComment,
+                PrivateAnnotationHit::EditMarkerComment,
                 "comment peitho-edit",
             ),
         ] {
-            let hit = find_edit_annotation(html).unwrap().unwrap();
+            let hit = find_private_annotation(html).unwrap().unwrap();
             assert_eq!(hit, expected);
             assert_eq!(hit.display_name(), display);
+            assert_eq!(hit.surface(), "preview-only");
         }
+    }
+
+    #[test]
+    fn find_private_annotation_returns_typed_measurement_hits() {
+        for (html, expected, display) in [
+            (
+                r#"<p data-peitho-frag="body:0">text</p>"#,
+                PrivateAnnotationHit::MeasureFragmentAttribute,
+                "attribute data-peitho-frag",
+            ),
+            (
+                r#"<div data-peitho-slot="body">text</div>"#,
+                PrivateAnnotationHit::MeasureSlotAttribute,
+                "attribute data-peitho-slot",
+            ),
+            (
+                r#"<div DATA-PEITHO-ACCEPTS="blocks">text</div>"#,
+                PrivateAnnotationHit::MeasureAcceptsAttribute,
+                "attribute data-peitho-accepts",
+            ),
+            (
+                "<img data-peitho-pptx-raster>",
+                PrivateAnnotationHit::MeasureRasterAttribute,
+                "attribute data-peitho-pptx-raster",
+            ),
+            (
+                "<!--peitho-frag body:0-->",
+                PrivateAnnotationHit::MeasureMarkerComment,
+                "comment peitho-frag",
+            ),
+            (
+                "<!--peitho-frag-->",
+                PrivateAnnotationHit::MeasureMarkerComment,
+                "comment peitho-frag",
+            ),
+        ] {
+            let hit = find_private_annotation(html).unwrap().unwrap();
+            assert_eq!(hit, expected, "{html}");
+            assert_eq!(hit.display_name(), display);
+            assert_eq!(hit.surface(), "private PPTX measurement");
+        }
+    }
+
+    #[test]
+    fn find_private_annotation_returns_first_nested_edit_or_measurement_hit() {
+        for (html, expected) in [
+            (
+                "<section><div><p data-peitho-slot=body>first</p></div><!--peitho-frag--></section>",
+                PrivateAnnotationHit::MeasureSlotAttribute,
+            ),
+            (
+                "<section><span><!--peitho-frag body:0--></span><p data-peitho-md=raw>second</p></section>",
+                PrivateAnnotationHit::MeasureMarkerComment,
+            ),
+            (
+                "<section><!--peitho-edit null--><p data-peitho-frag=body:0>second</p></section>",
+                PrivateAnnotationHit::EditMarkerComment,
+            ),
+            (
+                "<section><p data-peitho-md=raw>first</p><div data-peitho-slot=body>second</div></section>",
+                PrivateAnnotationHit::EditMarkdownAttribute,
+            ),
+            (
+                "<p data-peitho-md=raw data-peitho-frag=body:0 data-peitho-src=1-4>body</p>",
+                PrivateAnnotationHit::EditSourceSpanAttribute,
+            ),
+        ] {
+            assert_eq!(find_private_annotation(html).unwrap(), Some(expected), "{html}");
+        }
+    }
+
+    #[test]
+    fn find_private_annotation_ignores_measurement_examples_and_step_attributes() {
+        let html = concat!(
+            "<p>data-peitho-frag data-peitho-slot data-peitho-accepts data-peitho-pptx-raster</p>",
+            "<pre><code>&lt;p data-peitho-frag=&quot;body:0&quot; ",
+            "data-peitho-slot=&quot;body&quot; data-peitho-accepts=&quot;blocks&quot; ",
+            "data-peitho-pptx-raster=&quot;true&quot;&gt;&lt;/p&gt;</code></pre>",
+            "<code>&lt;!--peitho-frag body:0--&gt;body&lt;!--peitho-frag--&gt;</code>",
+            "<script>const example = '<!--peitho-frag--><p data-peitho-frag=body:0>';</script>",
+            "<style>p::after { content: '<!--peitho-frag-->'; }</style>",
+            "<p title='<!--peitho-frag--> data-peitho-frag' data-peitho-slot-example=body data-peitho-step=1>text</p>",
+            "<!-- Example: peitho-frag body:0 --><!--peitho-fragment--><!--peitho-frag-example-->"
+        );
+
+        assert_eq!(find_private_annotation(html).unwrap(), None);
     }
 
     #[test]
@@ -9394,20 +9871,20 @@ Paragraph after heading.
     }
 
     #[test]
-    fn find_edit_annotation_detects_nested_attribute_and_returns_first_hit() {
+    fn find_private_annotation_detects_nested_attribute_and_returns_first_hit() {
         let html = concat!(
             "<section><div><p data-peitho-md=\"raw\">first</p></div>",
             "<p data-peitho-src=\"1-4\">second</p></section>"
         );
 
         assert_eq!(
-            find_edit_annotation(html).unwrap(),
-            Some(EditAnnotationHit::MarkdownAttribute)
+            find_private_annotation(html).unwrap(),
+            Some(PrivateAnnotationHit::EditMarkdownAttribute)
         );
     }
 
     #[test]
-    fn find_edit_annotation_ignores_names_in_text_and_escaped_content() {
+    fn find_private_annotation_ignores_names_in_text_and_escaped_content() {
         let html = concat!(
             "<p>Attributes data-peitho-src and data-peitho-md are preview-only.</p>",
             "<pre><code>&lt;p data-peitho-src=&quot;1-4&quot; ",
@@ -9417,30 +9894,30 @@ Paragraph after heading.
             "<!-- Example: peitho-edit null -->"
         );
 
-        assert_eq!(find_edit_annotation(html).unwrap(), None);
+        assert_eq!(find_private_annotation(html).unwrap(), None);
     }
 
     #[test]
-    fn find_edit_annotation_detects_marker_comments() {
+    fn find_private_annotation_detects_marker_comments() {
         for html in [
             "<!--peitho-edit null--><section>body</section>",
             "<section><span><!--peitho-edit {broken}-->body</span></section>",
         ] {
             assert_eq!(
-                find_edit_annotation(html).unwrap(),
-                Some(EditAnnotationHit::MarkerComment),
+                find_private_annotation(html).unwrap(),
+                Some(PrivateAnnotationHit::EditMarkerComment),
                 "{html}"
             );
         }
     }
 
     #[test]
-    fn find_edit_annotation_propagates_html_rewrite_failure() {
-        let err = find_edit_annotation("<select><xmp><script>").unwrap_err();
+    fn find_private_annotation_propagates_html_rewrite_failure() {
+        let err = find_private_annotation("<select><xmp><script>").unwrap_err();
 
         assert!(
             err.message
-                .starts_with("internal render error: edit annotation detection failed:"),
+                .starts_with("internal render error: private annotation detection failed:"),
             "{}",
             err.message
         );
