@@ -16,40 +16,61 @@
  *   await api({timeoutMs}); api.isolateRaster({key,step,fragment});
  *   api.restoreRaster(); api.prepareBackground({key,step}). The existing callable
  *   measure shape is unchanged. Isolation JSON is {key,step,fragment,clip,rect,overflow};
- *   background JSON is {key,step,clip,diagnostics:[{key,step,slot,fragment,kind}]}.
+ *   background JSON is {key,step,clip,diagnostics:[{key,step,slot,fragment,kind,detail?}]}.
+ *   Optional detail is an English explanation for Task 11's note output.
  *   clip is {x,y,width,height} in document CSS pixels (including scroll offsets).
- *   Raster rect is the original measured fragment border-box union translated
+ *   Raster rect is the original, unsnapped measured fragment border-box union translated
  *   into those same document coordinates; PptxMeasurement keeps its original
  *   slide-relative rect. The PNG belongs at clip, which may differ from rect.
  *   clip unions the root border boxes, descendant element boxes and individual
- *   text ranges, then intersects the slide. No outsets from root decoration
+ *   visible text ranges, excluding hidden descendants and reveal-hidden subtrees,
+ *   then snaps outward to whole CSS pixels (floor x/y, ceil right/bottom) before
+ *   intersecting the slide. No outsets from root decoration
  *   retained in the background are added. Keep rect for layout/root-decoration
  *   geometry; place the picture using clip minus the background page clip origin.
  *   An empty slide intersection or invalid bounds is a located PptxCaptureClipError.
  *   Diagnostics are deduplicated per (fragment, kind): gradient, shadow, image,
  *   border, radius, fill, generated, outline, filter, backdrop-filter,
- *   mix-blend-mode, list-image, page-number-decoration. Effect diagnostics also
+ *   mix-blend-mode, list-image, page-number-decoration, clip-text, border-image,
+ *   generated-decoration. Empty generated boxes without paint get no diagnostic.
+ *   Effect diagnostics apply to editable content, never rasters, and also
  *   say they are not carried to editable shape properties. Page-number decoration
  *   has null slot/fragment; other diagnostics name their content owner.
  *   overflow reports each raster root's rect, scrollWidth/Height, clientWidth/Height,
  *   and the union of descendant element/text-range rects (including direct root
- *   text), all geometry in document CSS pixels. The same union defines clip.
+ *   text), all geometry unsnapped in document CSS pixels. That union defines
+ *   clip before outward snapping and slide intersection.
  * - A successful measurement records node identities, paint transfers from the
  *   actual BoxStyle/MeasuredDecoration/highlight/cell decisions, retained paint,
  *   and full slot/fragment rects. Capture never classifies or reads computed CSS.
  *   Forging data-peitho-pptx-measured cannot replace this private state.
  *   A missing/changed measured node is PptxCaptureDomError; unknown ownership is
  *   PptxCaptureOwnershipError. An ancestor underline mixing static layout text
- *   or generated inline text and editable content is also an ownership error: hiding either would change
- *   the other's painting. Horizontal AND vertical rects stay exactly
+ *   and editable content is also an ownership error: keeping it doubles the
+ *   editable underline; hiding it erases the static underline. Generated-only
+ *   text stays painted with generated-decoration reporting any omitted segment
+ *   of its propagated underline/strike. Horizontal AND vertical rects stay exactly
  *   equal (non-finite values are changes), else PptxCaptureLayoutError names
  *   the page/slot/fragment. No in-flow nodes or text are removed or wrapped.
  * - Text is hidden with -webkit-text-fill-color, cleared shadow/stroke/decoration
  *   and text-emphasis paint. Element color/currentColor never change. Native
- *   ::marker glyphs need their own color rule; image markers stay with a note.
+ *   ::marker glyphs need their own color rule. ListMarker.marker is required:
+ *   native means disc bullets/decimal numbering transferred to the shape;
+ *   none means no shape marker (CSS none, images, unsupported styles or authored
+ *   ::marker content). Level, ordered and indent stay structural in either case.
+ *   One cached marker decision supplies both the wire field and capture rule.
+ *   Marker none always has start:null; a native ordered segment starts/restarts
+ *   after a background-owned item at its actual browser ordinal. Continuation
+ *   paragraphs never start numbering. Image markers stay with list-image notes.
+ *   Other retained marker glyphs get generated notes, like authored ::marker text.
+ *   Run color is computed -webkit-text-fill-color, resolving currentcolor.
+ *   Text-clipped backgrounds stay as glyph pixels with clip-text diagnostics
+ *   at every affected fragment, even for slot/layout-ancestor owners. Transparent
+ *   foreground fill preserves this background glyph mask; solid child foreground
+ *   is hidden here and recreated with its actual fill by the editable run.
  *   Every recorded generated ::before/::after gets an explicit rule restoring its
  *   measured text/box paint and visibility. Its private data-peitho-pptx-keep
- *   attribute, inline styles, and injected stylesheet (including CSSOM) are
+ *   attribute, inline styles, and injected stylesheet (inner rule count and CSSOM) are
  *   explicitly registered guard mutations; other attribute changes are errors.
  *   Inline highlight owners must belong to the fragment or inline slot container;
  *   layout ancestors never supply highlights. Non-text SVG/canvas/video/embedded
@@ -57,8 +78,9 @@
  *   PptxUnsupportedContentError, rather than disappear. Color emoji need Chrome
  *   verification; text fill alone is not evidence that a color-font glyph hid.
  * - Raster isolation is reversible and paint-only. It hides other content and
- *   excludes the fragment's own box paint (shape-owned and background-owned)
- *   while keeping raster descendants. A single root's generated content stays
+ *   excludes the fragment's own box paint (shape-owned and background-owned),
+ *   including border images, while keeping root compositing effects (filter,
+ *   backdrop-filter, mix-blend-mode) and raster descendants. A single root's generated content stays
  *   in the background; interior generated content stays in the raster. Multi-root
  *   groups carry their root box/generated paint in the raster too, since their
  *   wire BoxStyle is empty. Restyling is scoped to this page, its containing boxes, and overlapping
@@ -181,7 +203,7 @@ import { measureLineBoxes, hasDisplacedInlineAncestor } from "./pptxLineBoxes";
 import type { LineBox, ParagraphSource } from "./pptxLineBoxes";
 import { beginPptxMeasurement, completePptxMeasurement, failPptxMeasurement, recordCaptureGuard,
   ERROR, REVEAL_HIDDEN, CAPTURE_KEEP } from "./pptxCapture";
-import type { RecordedPage, RecordedElement, RecordedPaint, RecordedPseudo, PaintProperty, PptxDecorationDiagnostic } from "./pptxCapture";
+import type { RecordedPage, RecordedElement, RecordedPaint, RecordedPseudo, RecordedFragment, PaintProperty, PptxDecorationDiagnostic } from "./pptxCapture";
 export { preparePptxBackground, isolatePptxRaster, restorePptxRaster } from "./pptxCapture";
 export type { PptxPageIdentity, PptxRasterIdentity, PptxCaptureClip,
   PptxBackgroundPreparation, PptxRasterPreparation, PptxDecorationDiagnostic } from "./pptxCapture";
@@ -351,11 +373,14 @@ class Measurement {
   private readonly collectedFragments = new Set<Node>();
   private readonly boxes = new Map<Element, BoxStyle>();
   private readonly pseudoStyles = new Map<Element, Map<string, CSSStyleDeclaration>>();
+  private readonly listMarkers = new Map<Element, RecordedElement["marker"]>();
   private transfers = new Map<Element, Set<PaintProperty>>();
   private capturePage!: RecordedPage;
   private captureSlot = "";
   private textDecorators = new Set<Element>();
-  private readonly runPaint = new WeakMap<MeasuredRunStyle, { highlight?: Element; decorators: Element[] }>();
+  private readonly runPaint = new WeakMap<MeasuredRunStyle, { highlight?: Element; decorators: Element[]; clipText: boolean }>();
+  private readonly clipTextFragments = new WeakSet<MeasuredFragment>();
+  private fragmentClipsText = false;
   private pendingCaptures: Array<{ source: FragmentSource; measured: MeasuredFragment; slot: string }> = [];
   private colorContext?: CanvasRenderingContext2D;
   private slide!: Element;
@@ -636,6 +661,7 @@ class Measurement {
 
   private fragment(source: FragmentSource, imageSlot: boolean): MeasuredFragment {
     return this.within(`fragment ${source.id}`, () => {
+      this.fragmentClipsText = false;
       const guards = source.roots.length ? source.roots : Array.from(new Set(source.ranges.map((range) => {
         const node = range.commonAncestorContainer;
         const element = node.nodeType === Node.ELEMENT_NODE ? node as Element : node.parentElement!;
@@ -689,6 +715,7 @@ class Measurement {
         box: source.ranges.length || source.roots.length !== 1 ? this.emptyBox() : this.box(element),
         content, decorations: raster ? [] : this.decorations(source)
       };
+      if (this.fragmentClipsText) this.clipTextFragments.add(measured);
       if (source.roots.length === 1) {
         // This is the very BoxStyle serialized for Rust, not another predicate.
         if (measured.box.ownership === "shape") {
@@ -712,6 +739,7 @@ class Measurement {
     const paint = this.runPaint.get(style);
     if (paint?.highlight) this.transfer(paint.highlight, "background-color");
     paint?.decorators.forEach((element) => this.textDecorators.add(element));
+    this.fragmentClipsText ||= paint?.clipText ?? false;
   }
 
   private pseudoStyle(element: Element, selector: string): CSSStyleDeclaration {
@@ -726,28 +754,80 @@ class Measurement {
     const style = this.pseudoStyle(element, selector);
     if (!marker && (!style.content || ["none", "normal"].includes(style.content) || style.display === "none")) return null;
     const value = (property: string, fallback: string): string => style.getPropertyValue(property) || fallback;
-    const fill = value("-webkit-text-fill-color", style.color);
-    return { selector, content: style.content, color: style.color, visibility: style.visibility,
+    const decoration = style.backgroundImage !== "none" || style.boxShadow !== "none"
+      || (!!style.borderImageSource && style.borderImageSource !== "none")
+      || this.color(style.backgroundColor).a > 0
+      || (style.outlineStyle && !["none", "hidden"].includes(style.outlineStyle)
+        && px(style.outlineWidth, "pseudo outline width") > 0 && this.color(style.outlineColor).a > 0)
+      || SIDES.some((side) => px(style[`border${side}Width`], "pseudo border width") > 0
+        && !["none", "hidden"].includes(style[`border${side}Style`]) && this.color(style[`border${side}Color`]).a > 0);
+    return { selector, visibility: style.visibility, decoration: !!decoration,
       boxPaint: {
         "background-color": style.backgroundColor, "background-image": style.backgroundImage, "box-shadow": style.boxShadow,
+        "border-image-source": style.borderImageSource || "none",
         "object-position": value("object-position", "50% 50%"),
         "outline-color": style.outlineColor || style.color,
         ...Object.fromEntries(SIDES.map((side) => [`border-${side.toLowerCase()}-color`, style[`border${side}Color`]]))
       },
       owner: "background", textPaint: {
-        "-webkit-text-fill-color": /^currentcolor$/i.test(fill) ? style.color : fill,
+        "-webkit-text-fill-color": this.textFill(style),
         "text-shadow": style.textShadow || "none",
         "-webkit-text-stroke-width": value("-webkit-text-stroke-width", "0px"),
         "-webkit-text-stroke-color": value("-webkit-text-stroke-color", style.color),
         "text-decoration-color": style.textDecorationColor || style.color,
         "text-emphasis-color": value("text-emphasis-color", style.color),
         "-webkit-text-emphasis-color": value("-webkit-text-emphasis-color", style.color)
-      }, decoration: style.backgroundImage !== "none" || style.boxShadow !== "none"
-        || this.color(style.backgroundColor).a > 0
-        || (style.outlineStyle && !["none", "hidden"].includes(style.outlineStyle)
-          && px(style.outlineWidth, "pseudo outline width") > 0)
-        || SIDES.some((side) => px(style[`border${side}Width`], "pseudo border width") > 0
-          && !["none", "hidden"].includes(style[`border${side}Style`])) };
+      } };
+  }
+
+  private pseudoPaints(element: Element, pseudo: RecordedPseudo): boolean {
+    const content = this.pseudoStyle(element, pseudo.selector).content;
+    const style = this.style(element);
+    const counter = pseudo.selector === "::marker" && content === "normal"
+      && !!style.listStyleType && style.listStyleType !== "none" && (!style.listStyleImage || style.listStyleImage === "none");
+    return pseudo.visibility === "visible" && (pseudo.decoration || (quotedContent(content)?.trim().length ?? 0) > 0
+      || counter || /(?:url|image-set|counter|counters|attr)\(/i.test(content));
+  }
+
+  /** The wire marker and capture rule share this cached decision. */
+  listMarker(element: Element): RecordedElement["marker"] {
+    if (this.listMarkers.has(element)) return this.listMarkers.get(element)!;
+    const style = this.style(element);
+    let marker: RecordedElement["marker"] = null;
+    if (style.display === "list-item") {
+      const pseudo = this.pseudo(element, "::marker", true)!;
+      const content = this.pseudoStyle(element, "::marker").content;
+      // The wire has no glyph/counter-style field. Other bullets/counters must
+      // stay painted by CSS rather than silently change to the emitter's disc/decimal.
+      const supported = element.parentElement?.matches("ol") ? "decimal" : "disc";
+      marker = { pseudo, kind: supported === style.listStyleType
+        && (!style.listStyleImage || style.listStyleImage === "none")
+        && (!content || content === "normal") ? "native" : "none" };
+    }
+    this.listMarkers.set(element, marker);
+    return marker;
+  }
+
+  private textFill(style: CSSStyleDeclaration): string {
+    const fill = style.getPropertyValue("-webkit-text-fill-color").trim();
+    return !fill || /^currentcolor$/i.test(fill) ? style.color : fill;
+  }
+
+  private clipText(element: Element): boolean {
+    const style = this.style(element);
+    return [style.getPropertyValue("background-clip"), style.getPropertyValue("-webkit-background-clip")]
+      .some((value) => value.split(",").some((clip) => clip.trim() === "text"));
+  }
+
+  private borderImage(element: Element): boolean {
+    const source = this.style(element).borderImageSource;
+    return !!source && source !== "none";
+  }
+
+  private note(fragment: RecordedFragment, kind: PptxDecorationDiagnostic["kind"], detail?: string): void {
+    if (fragment.diagnostics.some((note) => note.kind === kind)) return;
+    fragment.diagnostics.push({ key: this.capturePage.key, step: this.capturePage.step,
+      slot: fragment.slot, fragment: fragment.measured.id, kind, ...(detail ? { detail } : {}) });
   }
 
   private pseudos(element: Element): RecordedPseudo[] {
@@ -829,12 +909,17 @@ class Measurement {
             && (quotedContent(style.content)?.length ?? 0) > 0;
         });
       });
-      if (!staticText && !generatedText) this.capturePage.textDecorators.push(element);
-      else {
-        const fragment = this.capturePage.fragments.find((entry) => entry.elements.some((record) => element.contains(record.element)));
+      const fragments = this.capturePage.fragments.filter((entry) => entry.elements.some((record) => element.contains(record.element)));
+      if (staticText) {
+        const fragment = fragments[0];
         if (fragment) throw new Error(`PptxCaptureOwnershipError: page ${this.capturePage.key} step ${this.capturePage.step} `
-          + `slot ${fragment.slot} fragment ${fragment.measured.id}: ancestor text decoration spans static/generated layout text `
+          + `slot ${fragment.slot} fragment ${fragment.measured.id}: ancestor text decoration spans static layout text `
           + "and editable content; its painting cannot be separated without changing the DOM");
+      } else {
+        this.capturePage.textDecorators.push(element);
+        // Clearing a propagated decoration can omit its segment under generated
+        // glyphs. Retaining it would instead double the editable run's underline.
+        if (generatedText) for (const fragment of fragments) this.note(fragment, "generated-decoration");
       }
     }
   }
@@ -864,20 +949,25 @@ class Measurement {
     const label = `PPTX page ${this.capturePage.key} step ${this.capturePage.step} slot ${this.captureSlot} fragment ${source.id}`;
     for (const root of source.roots) recordCaptureGuard(this.capturePage, label, root);
     for (const range of source.ranges) recordCaptureGuard(this.capturePage, label, range);
-    const diagnostics: PptxDecorationDiagnostic[] = [];
-    const reported = new Set<PptxDecorationDiagnostic["kind"]>();
     const records: RecordedElement[] = [];
+    const fragment: RecordedFragment = { slot: this.captureSlot, measured, roots: source.roots, elements: records,
+      diagnostics: [], rasterReady: false };
+    if (this.clipTextFragments.has(measured)) this.note(fragment, "clip-text");
+    const raster = measured.content.kind === "raster";
     for (const element of elements) {
       const style = this.style(element);
       const rasterContent = measured.content.kind === "raster"
         && (source.roots.length !== 1 || element !== source.roots[0]);
       const paint: RecordedPaint[] = [];
+      const activePaint = new Set<PaintProperty>();
       const add = (property: PaintProperty, value: string, active: boolean): void => {
-        paint.push({ property, value, active, owner: rasterContent ? "raster"
+        if (active) activePaint.add(property);
+        paint.push({ property, value, owner: rasterContent ? "raster"
           : this.transfers.get(element)?.has(property) ? "shape" : "background" });
       };
       add("background-color", style.backgroundColor, this.color(style.backgroundColor, this.opacity(element)).a > 0);
       add("background-image", style.backgroundImage, style.backgroundImage !== "none");
+      add("border-image-source", style.borderImageSource || "none", this.borderImage(element));
       add("box-shadow", style.boxShadow, style.boxShadow !== "none");
       add("outline-color", style.outlineColor, px(style.outlineWidth || "0px", "outline width") > 0
         && !["none", "hidden"].includes(style.outlineStyle) && this.color(style.outlineColor).a > 0);
@@ -891,46 +981,44 @@ class Measurement {
       // Inline slot containers are layout boxes. Preserve their untransferred
       // paint (including currentColor) without calling it in-content decoration.
       const inlineContainer = source.ranges.some((range) => range.commonAncestorContainer === element);
-      const retained = paint.filter(({ active, owner }) => active && owner === "background");
+      const retained = paint.filter(({ property, owner }) => activePaint.has(property) && owner === "background");
       const pseudos = this.pseudos(element).map((pseudo): RecordedPseudo => ({ ...pseudo,
         owner: rasterContent ? "raster" : "background" }));
       const listImage = !!style.listStyleImage && style.listStyleImage !== "none";
+      const marker = this.listMarker(element);
       const kinds = new Set<PptxDecorationDiagnostic["kind"]>();
       if (!rasterContent && this.painted(element)) {
         if (retained.some(({ property }) => property === "outline-color")) kinds.add("outline");
         for (let current: Element | null = element; current; current = current.parentElement) {
-          for (const kind of this.effects(current)) kinds.add(kind);
+          if (!raster) for (const kind of this.effects(current)) kinds.add(kind);
           if (current === this.slide) break;
         }
         if (listImage) kinds.add("list-image");
+        if (this.borderImage(element)) kinds.add("border-image");
       }
       if (!rasterContent && !inlineContainer && this.painted(element)) {
-        if (retained.some(({ property }) => property === "background-image")) {
+        if (!this.clipText(element) && retained.some(({ property }) => property === "background-image")) {
           const gradient = /gradient\(/i.test(style.backgroundImage);
           if (gradient) kinds.add("gradient");
           if (!gradient || /(?:url|image-set|cross-fade|paint)\(/i.test(style.backgroundImage)) kinds.add("image");
         }
         if (retained.some(({ property }) => property === "box-shadow")) kinds.add("shadow");
-        if (retained.some(({ property }) => property.startsWith("border-"))) kinds.add("border");
+        if (!this.borderImage(element) && retained.some(({ property }) => property.startsWith("border-"))) kinds.add("border");
         if (!kinds.size && retained.some(({ property }) => property === "background-color")) {
           kinds.add([style.borderTopLeftRadius, style.borderTopRightRadius, style.borderBottomLeftRadius,
             style.borderBottomRightRadius].some((radius) => radius !== "0px") ? "radius" : "fill");
         }
       }
-      if (!rasterContent && pseudos.length) kinds.add("generated");
+      if (!rasterContent && (pseudos.some((pseudo) => this.pseudoPaints(element, pseudo))
+        || (marker?.kind === "none" && this.pseudoPaints(element, marker.pseudo)))) kinds.add("generated");
       for (const kind of kinds) {
-        if (reported.has(kind)) continue;
-        reported.add(kind);
-        diagnostics.push({ key: this.capturePage.key, step: this.capturePage.step,
-          slot: this.captureSlot, fragment: source.id, kind,
-          ...(["filter", "backdrop-filter", "mix-blend-mode"].includes(kind)
-            ? { detail: `CSS ${kind} is not carried to editable shape properties.` } : {}) });
+        this.note(fragment, kind, ["filter", "backdrop-filter", "mix-blend-mode"].includes(kind)
+          ? `CSS ${kind} is not carried to editable shape properties.` : undefined);
       }
       records.push({ element, paint, visibility: style.visibility, image: element.matches("img"), rasterContent,
-        pseudos, listImage, marker: style.display === "list-item" ? this.pseudo(element, "::marker", true) : null });
+        pseudos, marker });
     }
-    this.capturePage.fragments.push({ slot: this.captureSlot, measured, roots: source.roots, elements: records,
-      diagnostics, rasterReady: false });
+    this.capturePage.fragments.push(fragment);
   }
 
   private emptyBox(): BoxStyle { return { fill: null, border: null, radiusPx: 0, ownership: "shape" }; }
@@ -1018,7 +1106,7 @@ class Measurement {
 
   fill(element: Element): MeasuredColor | null {
     const style = this.style(element);
-    if (style.backgroundImage !== "none" || this.affected(element)) return null;
+    if (style.backgroundImage !== "none" || this.clipText(element) || this.borderImage(element) || this.affected(element)) return null;
     const color = this.color(style.backgroundColor, this.opacity(element));
     return color.a > 0 ? color : null;
   }
@@ -1027,7 +1115,7 @@ class Measurement {
     MeasuredBorder | null, MeasuredBorder | null, MeasuredBorder | null, MeasuredBorder | null
   ] {
     const style = this.style(element);
-    if (this.affected(element)) return [null, null, null, null];
+    if (this.borderImage(element) || this.affected(element)) return [null, null, null, null];
     return SIDES.map((side) => {
       const width = px(style[`border${side}Width`], `border-${side} width`);
       if (width <= 0 || style[`border${side}Style`] !== "solid") return null;
@@ -1049,7 +1137,8 @@ class Measurement {
       || style[`border${side}Style`] === "solid");
     const box: BoxStyle = {
       fill: this.fill(element), border: uniform ? borders[0] : null, radiusPx: radius ?? 0,
-      ownership: !this.affected(element) && style.backgroundImage === "none" && style.boxShadow === "none" && radius !== null
+      ownership: !this.affected(element) && !this.borderImage(element) && !this.clipText(element)
+        && style.backgroundImage === "none" && style.boxShadow === "none" && radius !== null
         && radii.every((value) => value === radii[0]) && solidSides && (uniform || radius === 0)
         ? "shape" : "background"
     };
@@ -1061,7 +1150,8 @@ class Measurement {
   private codeMarker(element: Element): MeasuredDecoration | null {
     if (!element.matches(".code-line")) return null;
     const style = this.style(element);
-    if (style.backgroundImage !== "none" || [style.borderTopLeftRadius, style.borderTopRightRadius,
+    if (style.backgroundImage !== "none" || this.clipText(element) || this.borderImage(element)
+      || [style.borderTopLeftRadius, style.borderTopRightRadius,
       style.borderBottomLeftRadius, style.borderBottomRightRadius].some((radius) => radius !== "0px")) return null;
     const shadow = style.boxShadow.replace(/^inset\s+/, "").replace(/\s+inset$/, "");
     if (shadow === style.boxShadow) return null;
@@ -1128,9 +1218,11 @@ class Measurement {
     let baselineShift: MeasuredRunStyle["baselineShift"] = "none";
     let highlight: MeasuredColor | null = null;
     let highlightOwner: Element | undefined;
+    let clipText = false;
     const decorators: Element[] = [];
     for (let current: Element | null = element; current; current = current.parentElement) {
       const inherited = current === element ? style : this.style(current);
+      clipText ||= this.clipText(current);
       if (paragraph && /underline|line-through/.test(inherited.textDecorationLine)) decorators.push(current);
       underline ||= inherited.textDecorationLine.includes("underline");
       strike ||= inherited.textDecorationLine.includes("line-through");
@@ -1147,7 +1239,7 @@ class Measurement {
     }
     const run: MeasuredRunStyle = {
       fontFamily: style.fontFamily, sizePx: px(style.fontSize, "run font-size"),
-      color: this.color(style.color, this.opacity(element)),
+      color: this.color(this.textFill(style), this.opacity(element)),
       bold: style.fontWeight === "bold" || Number.parseFloat(style.fontWeight) >= 600,
       italic: /^(italic|oblique)/.test(style.fontStyle), underline, strike,
       letterSpacingPx: style.letterSpacing === "normal" ? 0 : px(style.letterSpacing, "letter-spacing"),
@@ -1155,7 +1247,7 @@ class Measurement {
     };
     // RunBuilder commits only styles that survive whitespace collapse, before
     // equal styles from different DOM nodes merge into one wire run.
-    this.runPaint.set(run, { highlight: highlightOwner, decorators });
+    this.runPaint.set(run, { highlight: highlightOwner, decorators, clipText });
     return run;
   }
 
@@ -1250,7 +1342,7 @@ class Measurement {
       const extras = SIDES.map((side) => px(style[`padding${side}`], "page number padding")
         + px(style[`border${side}Width`], "page number border"));
       const run = this.runStyle(this.slide, style);
-      run.color = this.color(style.color, this.opacity(this.slide) * Number(style.opacity));
+      run.color = this.color(this.textFill(style), this.opacity(this.slide) * Number(style.opacity));
       candidates.push({ pseudo: this.pseudo(this.slide, pseudo)!, measured: {
         text,
         rect: {
@@ -1516,9 +1608,11 @@ class TextMeasurement {
     if (!item || !list?.matches("ol,ul") || (!this.root.contains(list) && item !== this.root)) return;
     const count = this.itemCounts.get(item) ?? 0;
     const ordered = list.matches("ol");
-    const start = ordered && !this.startedLists.has(list)
+    const marker = this.measurement.listMarker(item)?.kind ?? "none";
+    if (marker === "none") this.startedLists.delete(list);
+    const start = marker === "native" && ordered && !this.startedLists.has(list)
       ? ordinal(item as HTMLLIElement, list as HTMLOListElement) : null;
-    this.startedLists.add(list);
+    if (marker === "native") this.startedLists.add(list);
     let level = 0;
     for (let parent = item === this.root ? null : item.parentElement;
       parent && this.root.contains(parent); parent = parent.parentElement) {
@@ -1526,7 +1620,7 @@ class TextMeasurement {
       if (parent === this.root) break;
     }
     paragraph.level = level;
-    paragraph.list = { ordered, start, continuation: count > 0,
+    paragraph.list = { ordered, start, continuation: count > 0, marker,
       hangingPx: px(this.measurement.style(list).paddingInlineStart, "list padding-inline-start") };
     this.itemCounts.set(item, count + 1);
   }

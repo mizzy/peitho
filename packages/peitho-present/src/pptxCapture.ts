@@ -1,6 +1,7 @@
 /** Capture consumes decisions recorded by Measurement; it never classifies CSS. */
 import type { MeasuredFragment } from "../../../bindings/MeasuredFragment";
 import type { MeasuredPage } from "../../../bindings/MeasuredPage";
+import type { ListMarkerKind } from "../../../bindings/ListMarkerKind";
 
 export const ERROR = "data-peitho-pptx-measure-error";
 // Owned by stepState.ts, never inferred from step numbers.
@@ -13,7 +14,8 @@ export type PptxCaptureClip = { x: number; y: number; width: number; height: num
 export type PptxDecorationDiagnostic = PptxPageIdentity & {
   slot: string | null; fragment: string | null;
   kind: "gradient" | "shadow" | "image" | "border" | "radius" | "fill" | "generated" | "outline"
-    | "filter" | "backdrop-filter" | "mix-blend-mode" | "list-image" | "page-number-decoration";
+    | "filter" | "backdrop-filter" | "mix-blend-mode" | "list-image" | "page-number-decoration"
+    | "clip-text" | "generated-decoration" | "border-image";
   detail?: string;
 };
 export type PptxBackgroundPreparation = PptxPageIdentity & {
@@ -27,18 +29,25 @@ export type PptxRasterPreparation = PptxRasterIdentity & {
 
 export type PaintProperty = "background-color" | "background-image" | "box-shadow"
   | "border-left-color" | "border-top-color" | "border-right-color" | "border-bottom-color" | "outline-color"
-  | "filter" | "backdrop-filter" | "mix-blend-mode";
-export type RecordedPaint = { property: PaintProperty; value: string; active: boolean; owner: "shape" | "background" | "raster" };
+  | "border-image-source" | "filter" | "backdrop-filter" | "mix-blend-mode";
+export const BOX_PAINT: readonly PaintProperty[] = ["background-color", "background-image", "box-shadow", "outline-color",
+  "border-image-source", "border-left-color", "border-top-color", "border-right-color", "border-bottom-color"];
+const HIDDEN_TEXT_PAINT = {
+  "-webkit-text-fill-color": "transparent", "text-shadow": "none", "-webkit-text-stroke-width": "0px",
+  "-webkit-text-stroke-color": "transparent", "text-decoration-color": "transparent",
+  "text-emphasis-color": "transparent", "-webkit-text-emphasis-color": "transparent"
+};
+export type RecordedPaint = { property: PaintProperty; value: string; owner: "shape" | "background" | "raster" };
 export type RecordedPseudo = {
-  selector: "::before" | "::after" | "::marker"; content: string; color: string;
+  selector: "::before" | "::after" | "::marker";
   textPaint: Record<string, string>; boxPaint: Record<string, string>;
   visibility: string; decoration: boolean; owner: "background" | "raster";
 };
 export type IsolationElement = { element: Element; visibility: string; pseudos: RecordedPseudo[] };
 export type RecordedElement = {
   element: Element; paint: RecordedPaint[]; visibility: string; image: boolean;
-  rasterContent: boolean; pseudos: RecordedPseudo[]; listImage: boolean;
-  marker: RecordedPseudo | null;
+  rasterContent: boolean; pseudos: RecordedPseudo[];
+  marker: { kind: ListMarkerKind; pseudo: RecordedPseudo } | null;
 };
 export type RecordedFragment = {
   slot: string; measured: MeasuredFragment; elements: RecordedElement[]; roots: Element[];
@@ -213,15 +222,11 @@ function set(page: RecordedPage, element: Element, property: string, value: stri
 
 function cleared(property: PaintProperty): string {
   if (property === "mix-blend-mode") return "normal";
-  return ["background-image", "box-shadow", "filter", "backdrop-filter"].includes(property) ? "none" : "transparent";
+  return ["background-image", "border-image-source", "box-shadow", "filter", "backdrop-filter"].includes(property) ? "none" : "transparent";
 }
 
 function hideText(page: RecordedPage, element: Element): void {
-  for (const [property, value] of Object.entries({
-    "text-shadow": "none", "-webkit-text-fill-color": "transparent", "-webkit-text-stroke-width": "0px",
-    "-webkit-text-stroke-color": "transparent", "text-decoration-color": "transparent",
-    "text-emphasis-color": "transparent", "-webkit-text-emphasis-color": "transparent"
-  })) set(page, element, property, value);
+  for (const [property, value] of Object.entries(HIDDEN_TEXT_PAINT)) set(page, element, property, value);
 }
 
 function hideElement(page: RecordedPage, record: RecordedElement, label: string): void {
@@ -257,9 +262,7 @@ function mark(page: RecordedPage, element: Element): string {
 function pseudoRule(page: RecordedPage, element: Element, pseudo: RecordedPseudo,
   mode: "keep" | "hide" | "text"): string {
   const values = mode === "keep" ? { ...pseudo.boxPaint, ...pseudo.textPaint } : {
-    "-webkit-text-fill-color": "transparent", "text-shadow": "none", "-webkit-text-stroke-width": "0px",
-    "-webkit-text-stroke-color": "transparent", "text-decoration-color": "transparent",
-    "text-emphasis-color": "transparent", "-webkit-text-emphasis-color": "transparent"
+    ...HIDDEN_TEXT_PAINT, ...(pseudo.selector === "::marker" ? { color: "transparent" } : {})
   };
   const visibility = pseudo.visibility === "collapse" ? "collapse" : mode === "hide" ? "hidden" : pseudo.visibility;
   return `${mark(page, element)}${pseudo.selector} { transition: none !important; visibility: ${visibility} !important; `
@@ -274,7 +277,11 @@ function stylesheet(page: RecordedPage, rules: string[]): HTMLStyleElement {
   node.textContent = `@layer peitho-pptx-capture {\n${rules.join("\n")}\n}`;
   const parent = page.slide.ownerDocument.head;
   parent.prepend(node);
-  if (!node.sheet?.cssRules.length) fail("PptxCaptureDomError", `${pageLabel(page)}: capture stylesheet did not parse or was blocked`);
+  const parsed = node.sheet?.cssRules;
+  if (parsed?.length !== 1 || !("cssRules" in parsed[0])
+    || (parsed[0] as CSSGroupingRule).cssRules.length !== rules.length) {
+    fail("PptxCaptureDomError", `${pageLabel(page)}: capture stylesheet rule count differs; a rule did not parse or was blocked`);
+  }
   page.styleNodes.set(node, { parent, next: node.nextSibling, text: node.textContent, rules: styleRules(node), present: true });
   return node;
 }
@@ -308,13 +315,12 @@ export function preparePptxBackground(doc: Document, identity: PptxPageIdentity)
         for (const pseudo of record.pseudos) rules.push(pseudoRule(page, record.element, pseudo,
           pseudo.owner === "background" ? "keep" : "hide"));
         if (record.marker) {
-          if (record.listImage) rules.push(pseudoRule(page, record.element, record.marker, "keep"));
-          else {
+          if (record.marker.kind === "none") rules.push(pseudoRule(page, record.element, record.marker.pseudo, "keep"));
+          else if (record.marker.kind === "native") {
             // ::marker restricts supported properties; color is required for its
             // native glyph. Only marker color changes, never element currentColor.
-            rules.push(`${mark(page, record.element)}::marker { transition: none !important; color: transparent !important; `
-              + "text-shadow: none !important; -webkit-text-fill-color: transparent !important; }");
-          }
+            rules.push(pseudoRule(page, record.element, record.marker.pseudo, "text"));
+          } else fail("PptxCaptureOwnershipError", `${label}: unknown list marker ownership`);
         }
       }
     }
@@ -357,13 +363,14 @@ function unionClips(rects: PptxCaptureClip[], label: string): PptxCaptureClip | 
     height: Math.max(...boxes.map((rect) => rect.y + rect.height)) - y };
 }
 
-function overflow(element: Element, label: string): PptxRasterPreparation["overflow"][number] {
-  const rects = Array.from(element.querySelectorAll("*"), captureClip);
+function overflow(element: Element, visible: Set<Element>, label: string): PptxRasterPreparation["overflow"][number] {
+  const rects = Array.from(element.querySelectorAll("*")).filter((node) => visible.has(node)).map(captureClip);
   // Inline glyphs can overhang their element boxes (notably KaTeX stretch
   // glyphs). Include each text range, including direct text in the root.
   const doc = element.ownerDocument;
   const walker = doc.createTreeWalker(element, NodeFilter.SHOW_TEXT);
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    if (!visible.has(node.parentElement!)) continue;
     const range = doc.createRange();
     range.selectNodeContents(node);
     rects.push(...Array.from(range.getClientRects(), (rect) => documentRect(rect, doc.defaultView!)));
@@ -379,10 +386,12 @@ function rasterClip(page: RecordedPage, rect: PptxCaptureClip, overflow: PptxRas
   const bounds = unionClips([rect, ...overflow.flatMap((entry) =>
     [entry.rect, ...(entry.descendantsRect ? [entry.descendantsRect] : [])])], label);
   if (!bounds) fail("PptxCaptureClipError", `${label}: raster has no capture area`);
-  const x = Math.max(bounds.x, page.clip.x);
-  const y = Math.max(bounds.y, page.clip.y);
-  const right = Math.min(bounds.x + bounds.width, page.clip.x + page.clip.width);
-  const bottom = Math.min(bounds.y + bounds.height, page.clip.y + page.clip.height);
+  // Whole CSS-pixel edges give exact device-pixel dimensions at integer scale
+  // factors. Isolation keeps the extra fraction free of foreign paint.
+  const x = Math.max(Math.floor(bounds.x), page.clip.x);
+  const y = Math.max(Math.floor(bounds.y), page.clip.y);
+  const right = Math.min(Math.ceil(bounds.x + bounds.width), page.clip.x + page.clip.width);
+  const bottom = Math.min(Math.ceil(bounds.y + bounds.height), page.clip.y + page.clip.height);
   if (right <= x || bottom <= y) fail("PptxCaptureClipError", `${label}: raster bounds lie outside the measured slide`);
   return { x, y, width: right - x, height: bottom - y };
 }
@@ -400,7 +409,8 @@ export function isolatePptxRaster(doc: Document, identity: PptxRasterIdentity): 
   return mutation(doc, state, () => {
     checkCaptureGeometry(page);
     const label = `${pageLabel(page)} slot ${fragment.slot} fragment ${fragment.measured.id}`;
-    const originalOverflow = fragment.roots.map((root) => overflow(root, label));
+    const visible = new Set(page.isolation.filter(({ visibility }) => visibility === "visible").map(({ element }) => element));
+    const originalOverflow = fragment.roots.map((root) => overflow(root, visible, label));
     const originals = new Map<Element, { style: string | null; keep: string | null }>();
     const remember = (element: Element): void => {
       if (!originals.has(element)) originals.set(element, { style: element.getAttribute("style"), keep: element.getAttribute(CAPTURE_KEEP) });
@@ -442,8 +452,7 @@ export function isolatePptxRaster(doc: Document, identity: PptxRasterIdentity): 
     // their own box paint, leaving unrelated page subtrees alone.
     for (const element of page.ancestors) {
       remember(element);
-      for (const property of ["background-color", "background-image", "box-shadow", "outline-color",
-        "border-left-color", "border-top-color", "border-right-color", "border-bottom-color"] as PaintProperty[]) {
+      for (const property of BOX_PAINT) {
         set(page, element, property, cleared(property));
       }
     }
@@ -457,6 +466,7 @@ export function isolatePptxRaster(doc: Document, identity: PptxRasterIdentity): 
       const record = fragment.elements.find(({ element }) => element === root);
       if (!record) fail("PptxCaptureDomError", `${pageLabel(page)} slot ${fragment.slot} fragment ${identity.fragment}: missing raster root`);
       for (const { property, owner } of record.paint) {
+        if (!BOX_PAINT.includes(property)) continue;
         if (owner !== "shape" && owner !== "background") {
           fail("PptxCaptureOwnershipError", `${pageLabel(page)} slot ${fragment.slot} fragment ${identity.fragment}: unknown raster box ownership`);
         }

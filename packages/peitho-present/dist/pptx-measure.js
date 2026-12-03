@@ -201,6 +201,26 @@ var PeithoPptxMeasure = (() => {
   var ERROR = "data-peitho-pptx-measure-error";
   var REVEAL_HIDDEN = "[data-reveal-hidden]";
   var CAPTURE_KEEP = "data-peitho-pptx-keep";
+  var BOX_PAINT = [
+    "background-color",
+    "background-image",
+    "box-shadow",
+    "outline-color",
+    "border-image-source",
+    "border-left-color",
+    "border-top-color",
+    "border-right-color",
+    "border-bottom-color"
+  ];
+  var HIDDEN_TEXT_PAINT = {
+    "-webkit-text-fill-color": "transparent",
+    "text-shadow": "none",
+    "-webkit-text-stroke-width": "0px",
+    "-webkit-text-stroke-color": "transparent",
+    "text-decoration-color": "transparent",
+    "text-emphasis-color": "transparent",
+    "-webkit-text-emphasis-color": "transparent"
+  };
   var states = /* @__PURE__ */ new WeakMap();
   function fail(name, detail) {
     const error = new Error(`${name}: ${detail}`);
@@ -343,18 +363,10 @@ var PeithoPptxMeasure = (() => {
   }
   function cleared(property) {
     if (property === "mix-blend-mode") return "normal";
-    return ["background-image", "box-shadow", "filter", "backdrop-filter"].includes(property) ? "none" : "transparent";
+    return ["background-image", "border-image-source", "box-shadow", "filter", "backdrop-filter"].includes(property) ? "none" : "transparent";
   }
   function hideText(page, element) {
-    for (const [property, value] of Object.entries({
-      "text-shadow": "none",
-      "-webkit-text-fill-color": "transparent",
-      "-webkit-text-stroke-width": "0px",
-      "-webkit-text-stroke-color": "transparent",
-      "text-decoration-color": "transparent",
-      "text-emphasis-color": "transparent",
-      "-webkit-text-emphasis-color": "transparent"
-    })) set(page, element, property, value);
+    for (const [property, value] of Object.entries(HIDDEN_TEXT_PAINT)) set(page, element, property, value);
   }
   function hideElement(page, record, label) {
     const { element, paint } = record;
@@ -385,13 +397,8 @@ var PeithoPptxMeasure = (() => {
   }
   function pseudoRule(page, element, pseudo, mode) {
     const values = mode === "keep" ? { ...pseudo.boxPaint, ...pseudo.textPaint } : {
-      "-webkit-text-fill-color": "transparent",
-      "text-shadow": "none",
-      "-webkit-text-stroke-width": "0px",
-      "-webkit-text-stroke-color": "transparent",
-      "text-decoration-color": "transparent",
-      "text-emphasis-color": "transparent",
-      "-webkit-text-emphasis-color": "transparent"
+      ...HIDDEN_TEXT_PAINT,
+      ...pseudo.selector === "::marker" ? { color: "transparent" } : {}
     };
     const visibility = pseudo.visibility === "collapse" ? "collapse" : mode === "hide" ? "hidden" : pseudo.visibility;
     return `${mark(page, element)}${pseudo.selector} { transition: none !important; visibility: ${visibility} !important; ` + Object.entries(values).map(([property, value]) => `${property}: ${value} !important;`).join(" ") + " }";
@@ -404,7 +411,10 @@ ${rules.join("\n")}
 }`;
     const parent = page.slide.ownerDocument.head;
     parent.prepend(node);
-    if (!node.sheet?.cssRules.length) fail("PptxCaptureDomError", `${pageLabel(page)}: capture stylesheet did not parse or was blocked`);
+    const parsed = node.sheet?.cssRules;
+    if (parsed?.length !== 1 || !("cssRules" in parsed[0]) || parsed[0].cssRules.length !== rules.length) {
+      fail("PptxCaptureDomError", `${pageLabel(page)}: capture stylesheet rule count differs; a rule did not parse or was blocked`);
+    }
     page.styleNodes.set(node, { parent, next: node.nextSibling, text: node.textContent, rules: styleRules(node), present: true });
     return node;
   }
@@ -441,10 +451,10 @@ ${rules.join("\n")}
             pseudo.owner === "background" ? "keep" : "hide"
           ));
           if (record.marker) {
-            if (record.listImage) rules.push(pseudoRule(page, record.element, record.marker, "keep"));
-            else {
-              rules.push(`${mark(page, record.element)}::marker { transition: none !important; color: transparent !important; text-shadow: none !important; -webkit-text-fill-color: transparent !important; }`);
-            }
+            if (record.marker.kind === "none") rules.push(pseudoRule(page, record.element, record.marker.pseudo, "keep"));
+            else if (record.marker.kind === "native") {
+              rules.push(pseudoRule(page, record.element, record.marker.pseudo, "text"));
+            } else fail("PptxCaptureOwnershipError", `${label}: unknown list marker ownership`);
           }
         }
       }
@@ -492,11 +502,12 @@ ${rules.join("\n")}
       height: Math.max(...boxes.map((rect) => rect.y + rect.height)) - y
     };
   }
-  function overflow(element, label) {
-    const rects = Array.from(element.querySelectorAll("*"), captureClip);
+  function overflow(element, visible, label) {
+    const rects = Array.from(element.querySelectorAll("*")).filter((node) => visible.has(node)).map(captureClip);
     const doc = element.ownerDocument;
     const walker = doc.createTreeWalker(element, NodeFilter.SHOW_TEXT);
     for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      if (!visible.has(node.parentElement)) continue;
       const range = doc.createRange();
       range.selectNodeContents(node);
       rects.push(...Array.from(range.getClientRects(), (rect) => documentRect(rect, doc.defaultView)));
@@ -513,10 +524,10 @@ ${rules.join("\n")}
   function rasterClip(page, rect, overflow2, label) {
     const bounds = unionClips([rect, ...overflow2.flatMap((entry) => [entry.rect, ...entry.descendantsRect ? [entry.descendantsRect] : []])], label);
     if (!bounds) fail("PptxCaptureClipError", `${label}: raster has no capture area`);
-    const x = Math.max(bounds.x, page.clip.x);
-    const y = Math.max(bounds.y, page.clip.y);
-    const right = Math.min(bounds.x + bounds.width, page.clip.x + page.clip.width);
-    const bottom = Math.min(bounds.y + bounds.height, page.clip.y + page.clip.height);
+    const x = Math.max(Math.floor(bounds.x), page.clip.x);
+    const y = Math.max(Math.floor(bounds.y), page.clip.y);
+    const right = Math.min(Math.ceil(bounds.x + bounds.width), page.clip.x + page.clip.width);
+    const bottom = Math.min(Math.ceil(bounds.y + bounds.height), page.clip.y + page.clip.height);
     if (right <= x || bottom <= y) fail("PptxCaptureClipError", `${label}: raster bounds lie outside the measured slide`);
     return { x, y, width: right - x, height: bottom - y };
   }
@@ -532,7 +543,8 @@ ${rules.join("\n")}
     return mutation(doc, state, () => {
       checkCaptureGeometry(page);
       const label = `${pageLabel(page)} slot ${fragment.slot} fragment ${fragment.measured.id}`;
-      const originalOverflow = fragment.roots.map((root) => overflow(root, label));
+      const visible = new Set(page.isolation.filter(({ visibility }) => visibility === "visible").map(({ element }) => element));
+      const originalOverflow = fragment.roots.map((root) => overflow(root, visible, label));
       const originals = /* @__PURE__ */ new Map();
       const remember = (element) => {
         if (!originals.has(element)) originals.set(element, { style: element.getAttribute("style"), keep: element.getAttribute(CAPTURE_KEEP) });
@@ -567,16 +579,7 @@ ${rules.join("\n")}
       }
       for (const element of page.ancestors) {
         remember(element);
-        for (const property of [
-          "background-color",
-          "background-image",
-          "box-shadow",
-          "outline-color",
-          "border-left-color",
-          "border-top-color",
-          "border-right-color",
-          "border-bottom-color"
-        ]) {
+        for (const property of BOX_PAINT) {
           set(page, element, property, cleared(property));
         }
       }
@@ -594,6 +597,7 @@ ${rules.join("\n")}
         const record = fragment.elements.find(({ element }) => element === root);
         if (!record) fail("PptxCaptureDomError", `${pageLabel(page)} slot ${fragment.slot} fragment ${identity.fragment}: missing raster root`);
         for (const { property, owner } of record.paint) {
+          if (!BOX_PAINT.includes(property)) continue;
           if (owner !== "shape" && owner !== "background") {
             fail("PptxCaptureOwnershipError", `${pageLabel(page)} slot ${fragment.slot} fragment ${identity.fragment}: unknown raster box ownership`);
           }
@@ -761,11 +765,14 @@ ${rules.join("\n")}
     collectedFragments = /* @__PURE__ */ new Set();
     boxes = /* @__PURE__ */ new Map();
     pseudoStyles = /* @__PURE__ */ new Map();
+    listMarkers = /* @__PURE__ */ new Map();
     transfers = /* @__PURE__ */ new Map();
     capturePage;
     captureSlot = "";
     textDecorators = /* @__PURE__ */ new Set();
     runPaint = /* @__PURE__ */ new WeakMap();
+    clipTextFragments = /* @__PURE__ */ new WeakSet();
+    fragmentClipsText = false;
     pendingCaptures = [];
     colorContext;
     slide;
@@ -1047,6 +1054,7 @@ ${rules.join("\n")}
     }
     fragment(source, imageSlot) {
       return this.within(`fragment ${source.id}`, () => {
+        this.fragmentClipsText = false;
         const guards = source.roots.length ? source.roots : Array.from(new Set(source.ranges.map((range) => {
           const node = range.commonAncestorContainer;
           const element2 = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
@@ -1097,6 +1105,7 @@ ${rules.join("\n")}
           content,
           decorations: raster ? [] : this.decorations(source)
         };
+        if (this.fragmentClipsText) this.clipTextFragments.add(measured);
         if (source.roots.length === 1) {
           if (measured.box.ownership === "shape") {
             if (measured.box.fill) this.transfer(element, "background-color");
@@ -1116,6 +1125,7 @@ ${rules.join("\n")}
       const paint = this.runPaint.get(style);
       if (paint?.highlight) this.transfer(paint.highlight, "background-color");
       paint?.decorators.forEach((element) => this.textDecorators.add(element));
+      this.fragmentClipsText ||= paint?.clipText ?? false;
     }
     pseudoStyle(element, selector) {
       let entries = this.pseudoStyles.get(element);
@@ -1128,32 +1138,74 @@ ${rules.join("\n")}
       const style = this.pseudoStyle(element, selector);
       if (!marker && (!style.content || ["none", "normal"].includes(style.content) || style.display === "none")) return null;
       const value = (property, fallback) => style.getPropertyValue(property) || fallback;
-      const fill = value("-webkit-text-fill-color", style.color);
+      const decoration = style.backgroundImage !== "none" || style.boxShadow !== "none" || !!style.borderImageSource && style.borderImageSource !== "none" || this.color(style.backgroundColor).a > 0 || style.outlineStyle && !["none", "hidden"].includes(style.outlineStyle) && px(style.outlineWidth, "pseudo outline width") > 0 && this.color(style.outlineColor).a > 0 || SIDES.some((side) => px(style[`border${side}Width`], "pseudo border width") > 0 && !["none", "hidden"].includes(style[`border${side}Style`]) && this.color(style[`border${side}Color`]).a > 0);
       return {
         selector,
-        content: style.content,
-        color: style.color,
         visibility: style.visibility,
+        decoration: !!decoration,
         boxPaint: {
           "background-color": style.backgroundColor,
           "background-image": style.backgroundImage,
           "box-shadow": style.boxShadow,
+          "border-image-source": style.borderImageSource || "none",
           "object-position": value("object-position", "50% 50%"),
           "outline-color": style.outlineColor || style.color,
           ...Object.fromEntries(SIDES.map((side) => [`border-${side.toLowerCase()}-color`, style[`border${side}Color`]]))
         },
         owner: "background",
         textPaint: {
-          "-webkit-text-fill-color": /^currentcolor$/i.test(fill) ? style.color : fill,
+          "-webkit-text-fill-color": this.textFill(style),
           "text-shadow": style.textShadow || "none",
           "-webkit-text-stroke-width": value("-webkit-text-stroke-width", "0px"),
           "-webkit-text-stroke-color": value("-webkit-text-stroke-color", style.color),
           "text-decoration-color": style.textDecorationColor || style.color,
           "text-emphasis-color": value("text-emphasis-color", style.color),
           "-webkit-text-emphasis-color": value("-webkit-text-emphasis-color", style.color)
-        },
-        decoration: style.backgroundImage !== "none" || style.boxShadow !== "none" || this.color(style.backgroundColor).a > 0 || style.outlineStyle && !["none", "hidden"].includes(style.outlineStyle) && px(style.outlineWidth, "pseudo outline width") > 0 || SIDES.some((side) => px(style[`border${side}Width`], "pseudo border width") > 0 && !["none", "hidden"].includes(style[`border${side}Style`]))
+        }
       };
+    }
+    pseudoPaints(element, pseudo) {
+      const content = this.pseudoStyle(element, pseudo.selector).content;
+      const style = this.style(element);
+      const counter = pseudo.selector === "::marker" && content === "normal" && !!style.listStyleType && style.listStyleType !== "none" && (!style.listStyleImage || style.listStyleImage === "none");
+      return pseudo.visibility === "visible" && (pseudo.decoration || (quotedContent(content)?.trim().length ?? 0) > 0 || counter || /(?:url|image-set|counter|counters|attr)\(/i.test(content));
+    }
+    /** The wire marker and capture rule share this cached decision. */
+    listMarker(element) {
+      if (this.listMarkers.has(element)) return this.listMarkers.get(element);
+      const style = this.style(element);
+      let marker = null;
+      if (style.display === "list-item") {
+        const pseudo = this.pseudo(element, "::marker", true);
+        const content = this.pseudoStyle(element, "::marker").content;
+        const supported = element.parentElement?.matches("ol") ? "decimal" : "disc";
+        marker = { pseudo, kind: supported === style.listStyleType && (!style.listStyleImage || style.listStyleImage === "none") && (!content || content === "normal") ? "native" : "none" };
+      }
+      this.listMarkers.set(element, marker);
+      return marker;
+    }
+    textFill(style) {
+      const fill = style.getPropertyValue("-webkit-text-fill-color").trim();
+      return !fill || /^currentcolor$/i.test(fill) ? style.color : fill;
+    }
+    clipText(element) {
+      const style = this.style(element);
+      return [style.getPropertyValue("background-clip"), style.getPropertyValue("-webkit-background-clip")].some((value) => value.split(",").some((clip) => clip.trim() === "text"));
+    }
+    borderImage(element) {
+      const source = this.style(element).borderImageSource;
+      return !!source && source !== "none";
+    }
+    note(fragment, kind, detail) {
+      if (fragment.diagnostics.some((note) => note.kind === kind)) return;
+      fragment.diagnostics.push({
+        key: this.capturePage.key,
+        step: this.capturePage.step,
+        slot: fragment.slot,
+        fragment: fragment.measured.id,
+        kind,
+        ...detail ? { detail } : {}
+      });
     }
     pseudos(element) {
       return ["::before", "::after"].flatMap((selector) => {
@@ -1224,10 +1276,13 @@ ${rules.join("\n")}
             return style.display === "inline" && !["absolute", "fixed"].includes(style.position) && (quotedContent(style.content)?.length ?? 0) > 0;
           });
         });
-        if (!staticText && !generatedText) this.capturePage.textDecorators.push(element);
-        else {
-          const fragment = this.capturePage.fragments.find((entry) => entry.elements.some((record) => element.contains(record.element)));
-          if (fragment) throw new Error(`PptxCaptureOwnershipError: page ${this.capturePage.key} step ${this.capturePage.step} slot ${fragment.slot} fragment ${fragment.measured.id}: ancestor text decoration spans static/generated layout text and editable content; its painting cannot be separated without changing the DOM`);
+        const fragments = this.capturePage.fragments.filter((entry) => entry.elements.some((record) => element.contains(record.element)));
+        if (staticText) {
+          const fragment = fragments[0];
+          if (fragment) throw new Error(`PptxCaptureOwnershipError: page ${this.capturePage.key} step ${this.capturePage.step} slot ${fragment.slot} fragment ${fragment.measured.id}: ancestor text decoration spans static layout text and editable content; its painting cannot be separated without changing the DOM`);
+        } else {
+          this.capturePage.textDecorators.push(element);
+          if (generatedText) for (const fragment of fragments) this.note(fragment, "generated-decoration");
         }
       }
     }
@@ -1254,18 +1309,29 @@ ${rules.join("\n")}
       const label = `PPTX page ${this.capturePage.key} step ${this.capturePage.step} slot ${this.captureSlot} fragment ${source.id}`;
       for (const root of source.roots) recordCaptureGuard(this.capturePage, label, root);
       for (const range of source.ranges) recordCaptureGuard(this.capturePage, label, range);
-      const diagnostics = [];
-      const reported = /* @__PURE__ */ new Set();
       const records = [];
+      const fragment = {
+        slot: this.captureSlot,
+        measured,
+        roots: source.roots,
+        elements: records,
+        diagnostics: [],
+        rasterReady: false
+      };
+      if (this.clipTextFragments.has(measured)) this.note(fragment, "clip-text");
+      const raster = measured.content.kind === "raster";
       for (const element of elements) {
         const style = this.style(element);
         const rasterContent = measured.content.kind === "raster" && (source.roots.length !== 1 || element !== source.roots[0]);
         const paint = [];
+        const activePaint = /* @__PURE__ */ new Set();
         const add = (property, value, active) => {
-          paint.push({ property, value, active, owner: rasterContent ? "raster" : this.transfers.get(element)?.has(property) ? "shape" : "background" });
+          if (active) activePaint.add(property);
+          paint.push({ property, value, owner: rasterContent ? "raster" : this.transfers.get(element)?.has(property) ? "shape" : "background" });
         };
         add("background-color", style.backgroundColor, this.color(style.backgroundColor, this.opacity(element)).a > 0);
         add("background-image", style.backgroundImage, style.backgroundImage !== "none");
+        add("border-image-source", style.borderImageSource || "none", this.borderImage(element));
         add("box-shadow", style.boxShadow, style.boxShadow !== "none");
         add("outline-color", style.outlineColor, px(style.outlineWidth || "0px", "outline width") > 0 && !["none", "hidden"].includes(style.outlineStyle) && this.color(style.outlineColor).a > 0);
         add("filter", style.filter || "none", !!style.filter && style.filter !== "none");
@@ -1277,29 +1343,31 @@ ${rules.join("\n")}
           px(style[`border${side}Width`], "capture border width") > 0 && !["none", "hidden"].includes(style[`border${side}Style`]) && this.color(style[`border${side}Color`], this.opacity(element)).a > 0
         );
         const inlineContainer = source.ranges.some((range) => range.commonAncestorContainer === element);
-        const retained = paint.filter(({ active, owner }) => active && owner === "background");
+        const retained = paint.filter(({ property, owner }) => activePaint.has(property) && owner === "background");
         const pseudos = this.pseudos(element).map((pseudo) => ({
           ...pseudo,
           owner: rasterContent ? "raster" : "background"
         }));
         const listImage = !!style.listStyleImage && style.listStyleImage !== "none";
+        const marker = this.listMarker(element);
         const kinds = /* @__PURE__ */ new Set();
         if (!rasterContent && this.painted(element)) {
           if (retained.some(({ property }) => property === "outline-color")) kinds.add("outline");
           for (let current = element; current; current = current.parentElement) {
-            for (const kind of this.effects(current)) kinds.add(kind);
+            if (!raster) for (const kind of this.effects(current)) kinds.add(kind);
             if (current === this.slide) break;
           }
           if (listImage) kinds.add("list-image");
+          if (this.borderImage(element)) kinds.add("border-image");
         }
         if (!rasterContent && !inlineContainer && this.painted(element)) {
-          if (retained.some(({ property }) => property === "background-image")) {
+          if (!this.clipText(element) && retained.some(({ property }) => property === "background-image")) {
             const gradient = /gradient\(/i.test(style.backgroundImage);
             if (gradient) kinds.add("gradient");
             if (!gradient || /(?:url|image-set|cross-fade|paint)\(/i.test(style.backgroundImage)) kinds.add("image");
           }
           if (retained.some(({ property }) => property === "box-shadow")) kinds.add("shadow");
-          if (retained.some(({ property }) => property.startsWith("border-"))) kinds.add("border");
+          if (!this.borderImage(element) && retained.some(({ property }) => property.startsWith("border-"))) kinds.add("border");
           if (!kinds.size && retained.some(({ property }) => property === "background-color")) {
             kinds.add([
               style.borderTopLeftRadius,
@@ -1309,18 +1377,9 @@ ${rules.join("\n")}
             ].some((radius) => radius !== "0px") ? "radius" : "fill");
           }
         }
-        if (!rasterContent && pseudos.length) kinds.add("generated");
+        if (!rasterContent && (pseudos.some((pseudo) => this.pseudoPaints(element, pseudo)) || marker?.kind === "none" && this.pseudoPaints(element, marker.pseudo))) kinds.add("generated");
         for (const kind of kinds) {
-          if (reported.has(kind)) continue;
-          reported.add(kind);
-          diagnostics.push({
-            key: this.capturePage.key,
-            step: this.capturePage.step,
-            slot: this.captureSlot,
-            fragment: source.id,
-            kind,
-            ...["filter", "backdrop-filter", "mix-blend-mode"].includes(kind) ? { detail: `CSS ${kind} is not carried to editable shape properties.` } : {}
-          });
+          this.note(fragment, kind, ["filter", "backdrop-filter", "mix-blend-mode"].includes(kind) ? `CSS ${kind} is not carried to editable shape properties.` : void 0);
         }
         records.push({
           element,
@@ -1329,18 +1388,10 @@ ${rules.join("\n")}
           image: element.matches("img"),
           rasterContent,
           pseudos,
-          listImage,
-          marker: style.display === "list-item" ? this.pseudo(element, "::marker", true) : null
+          marker
         });
       }
-      this.capturePage.fragments.push({
-        slot: this.captureSlot,
-        measured,
-        roots: source.roots,
-        elements: records,
-        diagnostics,
-        rasterReady: false
-      });
+      this.capturePage.fragments.push(fragment);
     }
     emptyBox() {
       return { fill: null, border: null, radiusPx: 0, ownership: "shape" };
@@ -1427,13 +1478,13 @@ ${rules.join("\n")}
     }
     fill(element) {
       const style = this.style(element);
-      if (style.backgroundImage !== "none" || this.affected(element)) return null;
+      if (style.backgroundImage !== "none" || this.clipText(element) || this.borderImage(element) || this.affected(element)) return null;
       const color = this.color(style.backgroundColor, this.opacity(element));
       return color.a > 0 ? color : null;
     }
     borders(element) {
       const style = this.style(element);
-      if (this.affected(element)) return [null, null, null, null];
+      if (this.borderImage(element) || this.affected(element)) return [null, null, null, null];
       return SIDES.map((side) => {
         const width = px(style[`border${side}Width`], `border-${side} width`);
         if (width <= 0 || style[`border${side}Style`] !== "solid") return null;
@@ -1458,7 +1509,7 @@ ${rules.join("\n")}
         fill: this.fill(element),
         border: uniform ? borders[0] : null,
         radiusPx: radius ?? 0,
-        ownership: !this.affected(element) && style.backgroundImage === "none" && style.boxShadow === "none" && radius !== null && radii.every((value) => value === radii[0]) && solidSides && (uniform || radius === 0) ? "shape" : "background"
+        ownership: !this.affected(element) && !this.borderImage(element) && !this.clipText(element) && style.backgroundImage === "none" && style.boxShadow === "none" && radius !== null && radii.every((value) => value === radii[0]) && solidSides && (uniform || radius === 0) ? "shape" : "background"
       };
       this.boxes.set(element, box);
       return box;
@@ -1467,7 +1518,7 @@ ${rules.join("\n")}
     codeMarker(element) {
       if (!element.matches(".code-line")) return null;
       const style = this.style(element);
-      if (style.backgroundImage !== "none" || [
+      if (style.backgroundImage !== "none" || this.clipText(element) || this.borderImage(element) || [
         style.borderTopLeftRadius,
         style.borderTopRightRadius,
         style.borderBottomLeftRadius,
@@ -1539,9 +1590,11 @@ ${rules.join("\n")}
       let baselineShift = "none";
       let highlight = null;
       let highlightOwner;
+      let clipText = false;
       const decorators = [];
       for (let current = element; current; current = current.parentElement) {
         const inherited = current === element ? style : this.style(current);
+        clipText ||= this.clipText(current);
         if (paragraph && /underline|line-through/.test(inherited.textDecorationLine)) decorators.push(current);
         underline ||= inherited.textDecorationLine.includes("underline");
         strike ||= inherited.textDecorationLine.includes("line-through");
@@ -1557,7 +1610,7 @@ ${rules.join("\n")}
       const run = {
         fontFamily: style.fontFamily,
         sizePx: px(style.fontSize, "run font-size"),
-        color: this.color(style.color, this.opacity(element)),
+        color: this.color(this.textFill(style), this.opacity(element)),
         bold: style.fontWeight === "bold" || Number.parseFloat(style.fontWeight) >= 600,
         italic: /^(italic|oblique)/.test(style.fontStyle),
         underline,
@@ -1566,7 +1619,7 @@ ${rules.join("\n")}
         baselineShift,
         highlight
       };
-      this.runPaint.set(run, { highlight: highlightOwner, decorators });
+      this.runPaint.set(run, { highlight: highlightOwner, decorators, clipText });
       return run;
     }
     lineHeight(element) {
@@ -1670,7 +1723,7 @@ ${rules.join("\n")}
         const [left, top, width, height] = values.map((value) => px(value, "page number geometry"));
         const extras = SIDES.map((side) => px(style[`padding${side}`], "page number padding") + px(style[`border${side}Width`], "page number border"));
         const run = this.runStyle(this.slide, style);
-        run.color = this.color(style.color, this.opacity(this.slide) * Number(style.opacity));
+        run.color = this.color(this.textFill(style), this.opacity(this.slide) * Number(style.opacity));
         candidates.push({ pseudo: this.pseudo(this.slide, pseudo), measured: {
           text,
           rect: {
@@ -1939,8 +1992,10 @@ ${rules.join("\n")}
       if (!item || !list?.matches("ol,ul") || !this.root.contains(list) && item !== this.root) return;
       const count = this.itemCounts.get(item) ?? 0;
       const ordered = list.matches("ol");
-      const start = ordered && !this.startedLists.has(list) ? ordinal(item, list) : null;
-      this.startedLists.add(list);
+      const marker = this.measurement.listMarker(item)?.kind ?? "none";
+      if (marker === "none") this.startedLists.delete(list);
+      const start = marker === "native" && ordered && !this.startedLists.has(list) ? ordinal(item, list) : null;
+      if (marker === "native") this.startedLists.add(list);
       let level = 0;
       for (let parent = item === this.root ? null : item.parentElement; parent && this.root.contains(parent); parent = parent.parentElement) {
         if (parent.matches("li")) level += 1;
@@ -1951,6 +2006,7 @@ ${rules.join("\n")}
         ordered,
         start,
         continuation: count > 0,
+        marker,
         hangingPx: px(this.measurement.style(list).paddingInlineStart, "list padding-inline-start")
       };
       this.itemCounts.set(item, count + 1);

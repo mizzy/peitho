@@ -139,8 +139,7 @@ fn paragraph(text: &str) -> Value {
 fn item(text: &str, level: usize, ordered: bool, start: Option<u64>) -> Value {
     let mut result = paragraph(text);
     result["level"] = json!(level);
-    result["list"] =
-        json!({"ordered": ordered, "start": start, "continuation": false, "hangingPx": 24.5});
+    result["list"] = json!({"marker":"native","ordered": ordered, "start": start, "continuation": false, "hangingPx": 24.5});
     result
 }
 
@@ -724,8 +723,7 @@ fn pptx_measurement_serde_is_closed_and_never_defaults_fields() {
         let paragraph =
             &mut value["pages"][0]["slots"][0]["fragments"][0]["content"]["paragraphs"][0];
         paragraph["level"] = json!(9);
-        paragraph["list"] =
-            json!({"ordered": true, "start": start, "continuation": false, "hangingPx": 24.5});
+        paragraph["list"] = json!({"marker":"native","ordered": true, "start": start, "continuation": false, "hangingPx": 24.5});
         paragraph["runs"][0]["breakBefore"] = json!(3);
         paragraph["runs"][0]["style"]["baselineShift"] = json!("super");
         let decoded: PptxMeasurement = serde_json::from_value(value.clone()).unwrap();
@@ -1418,8 +1416,7 @@ fn pptx_list_paragraphs_cannot_smuggle_future_items() {
         let mut value = serde_json::to_value(&m).unwrap();
         let mut extra = paragraph("Future.");
         if continuation {
-            extra["list"] =
-                json!({"ordered":false,"start":null,"continuation":true,"hangingPx":24.5});
+            extra["list"] = json!({"marker":"native","ordered":false,"start":null,"continuation":true,"hangingPx":24.5});
         }
         value["pages"][1]["slots"][1]["fragments"][0]["content"]["paragraphs"]
             .as_array_mut()
@@ -1454,11 +1451,70 @@ fn pptx_list_paragraphs_cannot_smuggle_future_items() {
 }
 
 #[test]
+fn pptx_marker_ownership_is_required_and_closed() {
+    let mut value = item("Item", 0, false, None);
+    value["list"]["marker"] = json!("native");
+    assert!(
+        serde_json::from_value::<peitho_core::pptx::measure::MeasuredParagraph>(value.clone())
+            .is_ok()
+    );
+    value["list"].as_object_mut().unwrap().remove("marker");
+    assert!(
+        serde_json::from_value::<peitho_core::pptx::measure::MeasuredParagraph>(value.clone())
+            .is_err()
+    );
+    value["list"]["marker"] = json!("custom");
+    assert!(
+        serde_json::from_value::<peitho_core::pptx::measure::MeasuredParagraph>(value).is_err()
+    );
+}
+
+#[test]
+fn pptx_background_markers_keep_structure_without_numbering() {
+    let deck = render("# List\n\n7. Custom.\n8. Native.\n9. Custom again.\n10. Next.\n");
+    let mut custom = item("Custom.", 0, true, None);
+    custom["list"]["marker"] = json!("none");
+    let mut native = item("Native.", 0, true, Some(8));
+    native["list"]["marker"] = json!("native");
+    let mut custom_again = item("Custom again.", 0, true, None);
+    custom_again["list"]["marker"] = json!("none");
+    let mut next = item("Next.", 0, true, Some(10));
+    next["list"]["marker"] = json!("native");
+    let m = measurement(vec![page(
+        "list",
+        0,
+        vec![fragment(
+            "body:0",
+            json!({"kind":"text",
+        "paragraphs":[custom, native, custom_again, next]}),
+        )],
+        vec![],
+    )]);
+    assert!(validate_measurement(&deck, &m).is_ok());
+    let value = serde_json::to_value(&m).unwrap();
+    for (index, start) in [
+        (0, json!(7)),
+        (1, Value::Null),
+        (2, json!(9)),
+        (3, Value::Null),
+    ] {
+        let mut bad = value.clone();
+        bad["pages"][0]["slots"][1]["fragments"][0]["content"]["paragraphs"][index]["list"]
+            ["start"] = start;
+        reject(
+            &deck,
+            &serde_json::from_value(bad).unwrap(),
+            at_fragment("list", 0, "body", "body:0", Some(3)),
+            "list start differs from its IR paragraph role",
+        );
+    }
+}
+
+#[test]
 fn pptx_list_markers_follow_the_ir_and_ordered_starts_are_required() {
     let deck = render(BASELINE);
     let mut value = serde_json::to_value(baseline()).unwrap();
-    value["pages"][0]["slots"][0]["fragments"][0]["content"]["paragraphs"][0]["list"] =
-        json!({"ordered":false,"start":null,"continuation":false,"hangingPx":24.5});
+    value["pages"][0]["slots"][0]["fragments"][0]["content"]["paragraphs"][0]["list"] = json!({"marker":"native","ordered":false,"start":null,"continuation":false,"hangingPx":24.5});
     reject(
         &deck,
         &serde_json::from_value(value).unwrap(),

@@ -11541,6 +11541,8 @@ contexts:
         assert_theme_fonts_written(&workspace);
     }
 
+    include!("pptx_capture_tests.rs");
+
     // Manual hand-off for inspecting the private document in a browser.
     #[test]
     #[ignore = "manual PPTX measurement document dump; requires PEITHO_PPTX_MEASURE_DECK and PEITHO_PPTX_MEASURE_OUT"]
@@ -11568,26 +11570,8 @@ contexts:
 
     // Test-only decoding of actual PNG pixels, not the PNG encoder's metadata.
     fn pptx_raster_png_metadata(bytes: &[u8]) -> miette::Result<serde_json::Value> {
-        let mut decoder = png::Decoder::new(io::Cursor::new(bytes));
-        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-        let mut reader = decoder.read_info().into_diagnostic()?;
-        let size = reader
-            .output_buffer_size()
-            .ok_or_else(|| miette::miette!("raster PNG is too large to decode"))?;
-        let mut pixels = vec![0; size];
-        let info = reader.next_frame(&mut pixels).into_diagnostic()?;
-        let (width, height) = (info.width, info.height);
-        if width == 0 || height == 0 {
-            return Err(miette::miette!("raster PNG has empty dimensions"));
-        }
-        let alpha_channel = match info.color_type {
-            png::ColorType::Rgba => Some(3),
-            png::ColorType::GrayscaleAlpha => Some(1),
-            png::ColorType::Rgb | png::ColorType::Grayscale => None,
-            png::ColorType::Indexed => {
-                return Err(miette::miette!("raster PNG palette was not expanded"))
-            }
-        };
+        let pixels = PptxTestPixels::decode(bytes)?;
+        let (width, height) = (pixels.width, pixels.height);
         let samples = [
             ("top-left", 0, 0),
             ("top-right", width - 1, 0),
@@ -11596,8 +11580,7 @@ contexts:
             ("centre", width / 2, height / 2),
         ]
         .map(|(name, x, y)| {
-            let index = y as usize * info.line_size + x as usize * info.color_type.samples();
-            let alpha = alpha_channel.map_or(255, |channel| pixels[index + channel]);
+            let alpha = pixels.pixel(x, y)[3];
             serde_json::json!({"name": name, "x": x, "y": y, "alpha": alpha})
         });
         Ok(serde_json::json!({"width": width, "height": height, "alphaSamples": samples}))

@@ -459,9 +459,35 @@ hidden. The rule for hiding is per element and principled:
   prefixes, and `li::before` custom bullets are background pixels, like
   static layout text. An outline is kept the same way; a `filter`, blend
   mode, or `list-style-image` cannot be carried to a shape and is reported.
-- a highlight owner is always inside the fragment. A layout element that
-  wraps the slot and has a background is layout decoration: it is not a run
-  highlight and is never hidden.
+- a highlight owner is inside the fragment or is the inline slot's own
+  element. A layout element that wraps the slot and has a background is
+  layout decoration: it is not a run highlight and is never hidden.
+- **a run's colour is its text fill** (decided 2026-12-03, Task 10): the
+  measured run colour is the computed `-webkit-text-fill-color`, which
+  defaults to `color`. Reading `color` drew white text over gradient text
+  for `color: #fff; -webkit-text-fill-color: transparent`.
+- **gradient text stays in the background** (`background-clip: text`,
+  measured on `examples/peitho-tour`'s closing title): v1 has no gradient
+  text fill, so the clipped background keeps painting the glyphs in the
+  background image, the editable run keeps its measured (transparent) fill —
+  selectable and searchable, but its ink is the background's — and a
+  `clip-text` diagnostic names the fragment. Editing that text in PowerPoint
+  does not change what is seen; the note says so. A gradient text fill
+  (`a:gradFill`) is a possible later extension.
+- **who draws a list marker is on the wire.** `ListMarker.marker` is
+  `native` when the browser draws a standard disc or decimal marker that the
+  shape re-creates (the hide pass hides `::marker`), and `none` when the
+  marker is absent, an image, another glyph, or generated content such as
+  `li::before` (it stays in the background; the paragraph keeps its level and
+  indent and the emitter writes no bullet). Both sides read one decision, so
+  a marker is never drawn twice.
+- a `border-image` is background-owned like a background image; a box that
+  has one never transfers its border to the shape.
+- a raster keeps its compositing effects (`filter`, blend mode): isolation
+  clears only the root's box paint.
+- known limit: `::first-letter`/`::first-line` paint of their own
+  (`text-shadow`, stroke, background) is not recorded and stays in the
+  background unreported.
 
 - **decoration inside slot content never rides the background when it is
   representable** (design review 2026-12-02: `blockquote { border-left }`,
@@ -490,8 +516,15 @@ hidden. The rule for hiding is per element and principled:
   and 4 px below the display block, and a clip equal to the block cut them).
   The capture clip is the union of the fragment root and its descendants,
   inside the slide; the capture result reports both that clip and the
-  measured fragment rect, and the picture is placed at the clip. Raster
-  captures have a transparent background (measured: alpha 0 at the corners).
+  measured fragment rect, and the picture is placed at the clip. The clip is
+  snapped outward to whole CSS pixels (measured: Chrome rounds a 64.25 px
+  clip up to a 129 px PNG at scale 2), so the PNG is exactly clip × scale
+  and the picture is not resampled. Raster captures have a transparent
+  background (measured: alpha 0 at the corners).
+- **regression net:** `pptx_capture_pixels` runs in the CI `e2e` job against
+  real Chrome and asserts decoded pixels (hidden text equals the background
+  colour, generated bar and `currentColor` underline unchanged, raster
+  corners transparent, PNG size). jsdom cannot evaluate the cascade or paint.
 
 The background pass is the **last** thing done to the page, and the page is
 thrown away afterwards, so nothing has to be restored.

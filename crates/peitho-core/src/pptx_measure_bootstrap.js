@@ -34,16 +34,22 @@ __PEITHO_MEASURE_JS__
         // capture PNG with a transparent CDP canvas, then api.restoreRaster() -> null.
         // api.prepareBackground({ key, step }) -> {key,step,clip,diagnostics} JSON.
         // Clips use document CSS pixels: {x,y,width,height}. Capture at scale 2.
-        // Raster rect is the measured fragment border box in document coordinates.
+        // Raster rect is the unsnapped measured fragment border box in document coordinates.
         // Capture/place the PNG at clip: root + descendant element/text-range bounds,
-        // intersected with the slide. Retained root decoration adds no outsets.
+        // snapped outward to whole CSS pixels (floor x/y, ceil right/bottom),
+        // then intersected with the slide. Retained root decoration adds no outsets.
         // clip may differ from rect; subtract the background page clip origin for
         // slide-relative picture placement, and keep rect for root-decoration/layout.
-        // overflow reports the same descendant union and each root's scroll/client size.
+        // overflow reports the unsnapped visible descendant union (hidden and reveal-hidden
+        // content excluded) and each root's scroll/client size. Root compositing
+        // effects stay in the raster; only its box decoration stays in the background.
         // Raster-root generated content belongs to the background; descendant
         // generated content belongs to the raster. Number attributes remain intact;
         // only a measured page-number pseudo transfers. Transitions stay disabled
         // after restore; animations remain unchanged.
+        // Diagnostics are per fragment/kind; optional detail explains the note.
+        // clip-text keeps background glyph pixels; generated-decoration reports
+        // omitted propagated underline/strike segments under retained generated text.
         // All raster captures/restores precede any background preparation. Once
         // background preparation starts, measure/isolate/restore refuse forever.
         // Other pages may still prepare backgrounds; discard this document last.

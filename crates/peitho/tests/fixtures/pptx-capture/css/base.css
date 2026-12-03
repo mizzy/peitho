@@ -1,0 +1,82 @@
+/* Minimal default-theme geometry, with system fonts and no font downloads. */
+.peitho-slide {
+  box-sizing: border-box;
+  width: var(--peitho-canvas-width, 1280px);
+  height: var(--peitho-canvas-height, 720px);
+  overflow: hidden;
+  padding: 0;
+  background: rgb(20, 30, 40);
+  color: rgb(230, 235, 240);
+  font-family: Arial, sans-serif;
+}
+.capture-pixels h1 {
+  position: absolute;
+  left: 80px;
+  top: 60px;
+  width: 1000px;
+  margin: 0;
+  font-size: 40px;
+  line-height: 60px;
+}
+.capture-pixels .slot-title {
+  display: block;
+  position: relative;
+  height: 60px;
+}
+.capture-pixels .slot-title::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 64px;
+  width: 80px;
+  height: 6px;
+  background: rgb(220, 50, 70);
+}
+.capture-pixels main {
+  position: absolute;
+  left: 80px;
+  top: 180px;
+  width: 1000px;
+}
+.capture-pixels p {
+  margin: 0 0 24px;
+  font-size: 24px;
+  line-height: 36px;
+}
+.capture-pixels strong {
+  color: rgb(90, 180, 220);
+  background: linear-gradient(currentColor, currentColor) no-repeat left bottom / 100% 3px;
+  padding-bottom: 4px;
+}
+.capture-pixels p:nth-of-type(2) {
+  color: rgb(255, 255, 255);
+  -webkit-text-fill-color: transparent;
+  background: linear-gradient(rgb(220, 140, 30), rgb(180, 80, 230));
+  background-clip: text;
+  -webkit-background-clip: text;
+}
+.capture-pixels aside {
+  position: absolute;
+  left: 300.25px;
+  top: 400.125px;
+}
+.capture-pixels .slot-image,
+.capture-pixels figure {
+  display: block;
+  width: 64.25px;
+  height: 64.25px;
+  margin: 0;
+  padding: 0;
+}
+.capture-pixels img {
+  display: block;
+  width: 64.25px;
+  height: 64.25px;
+  filter: invert(1);
+}
+.capture-pixels .slot-title,
+.capture-pixels p,
+.capture-pixels strong,
+.capture-pixels img {
+  transition: all .6s;
+}

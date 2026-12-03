@@ -444,7 +444,7 @@ pub struct MeasuredRunStyle {
     pub font_family: String,
     /// Finite and strictly positive, in CSS pixels.
     pub size_px: f64,
-    /// Measured sRGB color.
+    /// Computed -webkit-text-fill-color (resolving currentcolor), normalized to sRGB.
     pub color: MeasuredColor,
     pub bold: bool,
     pub italic: bool,
@@ -471,6 +471,20 @@ pub enum BaselineShift {
     Sub,
 }
 
+/// Who paints a list marker. Background-owned markers retain list structure
+/// and indent, but the editable paragraph must emit no bullet or numbering.
+#[cfg_attr(any(test, feature = "ts-bindings"), derive(ts_rs::TS))]
+#[cfg_attr(
+    any(test, feature = "ts-bindings"),
+    ts(export, export_to = "../../bindings/")
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub enum ListMarkerKind {
+    Native,
+    None,
+}
+
 #[cfg_attr(any(test, feature = "ts-bindings"), derive(ts_rs::TS))]
 #[cfg_attr(
     any(test, feature = "ts-bindings"),
@@ -479,14 +493,15 @@ pub enum BaselineShift {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ListMarker {
-    /// Footnote entries report true, with start on the first VISIBLE entry.
+    /// Structural IR list kind, even when marker is none. Footnotes report true.
     pub ordered: bool,
-    /// Rendered ordinal (li.value), required on the first item of every ordered
+    /// Rendered ordinal (li.value), required on the first native item of every ordered
     /// list, including each IR list fragment even when the renderer joined it
     /// to the previous fragment's `<ol>`. No OOXML clamping; the ordinal is not
     /// checked against the Markdown start, and footnotes may start at a later
-    /// visible entry. Later items, unordered items and continuation paragraphs
-    /// carry explicit null.
+    /// visible entry. Native numbering restarts after a background-owned item
+    /// with that next native item's actual ordinal. Other native items, unordered
+    /// items, continuation paragraphs and marker none carry explicit null.
     #[serde(deserialize_with = "required_option")]
     #[cfg_attr(any(test, feature = "ts-bindings"), ts(type = "number | null"))]
     pub start: Option<u64>,
@@ -504,6 +519,7 @@ pub struct ListMarker {
     /// extends a shape left of its rect by max(0, max over its list paragraphs
     /// of hangingPx - marginLeftPx).
     pub hanging_px: f64,
+    pub marker: ListMarkerKind,
 }
 
 #[cfg_attr(any(test, feature = "ts-bindings"), derive(ts_rs::TS))]
@@ -1549,10 +1565,10 @@ fn validate_content<'a>(
 }
 
 struct ExpectedList {
+    id: usize,
     level: usize,
     ordered: bool,
     continuation: bool,
-    start_required: bool,
 }
 
 struct ExpectedParagraph {
@@ -1567,13 +1583,13 @@ fn event_has_text(event: &Event<'_>) -> bool {
 }
 
 struct ListScope {
+    id: usize,
     ordered: bool,
-    first: bool,
 }
 struct ItemScope {
+    list_id: usize,
     level: usize,
     ordered: bool,
-    start: bool,
     paragraphs: usize,
     visible: bool,
 }
@@ -1587,6 +1603,7 @@ struct ParagraphPlan {
     lists: Vec<ListScope>,
     items: Vec<ItemScope>,
     active: bool,
+    next_list_id: usize,
 }
 
 impl ParagraphPlan {
@@ -1595,10 +1612,10 @@ impl ParagraphPlan {
             if item.visible {
                 self.expected.push(ExpectedParagraph {
                     list: Some(ExpectedList {
+                        id: item.list_id,
                         level: item.level,
                         ordered: item.ordered,
                         continuation: item.paragraphs > 0,
-                        start_required: item.start && item.paragraphs == 0,
                     }),
                     code: false,
                     text_bearing: false,
@@ -1629,9 +1646,10 @@ impl ParagraphPlan {
                 }
                 self.active = false;
                 self.lists.push(ListScope {
+                    id: self.next_list_id,
                     ordered: kind.is_some(),
-                    first: true,
                 });
+                self.next_list_id += 1;
             }
             Event::End(TagEnd::List(_)) => {
                 self.lists.pop();
@@ -1642,9 +1660,9 @@ impl ParagraphPlan {
                 let level = self.lists.len() - 1;
                 let list = self.lists.last_mut().expect("IR list item has a list");
                 let item = ItemScope {
+                    list_id: list.id,
                     level,
                     ordered: list.ordered,
-                    start: list.ordered && list.first,
                     paragraphs: 0,
                     visible: if top_level {
                         visible && inherited
@@ -1652,7 +1670,6 @@ impl ParagraphPlan {
                         inherited
                     },
                 };
-                list.first = false;
                 self.items.push(item);
                 self.active = false;
             }
@@ -1808,20 +1825,24 @@ fn expected_paragraphs(
             "blockquote paragraphs"
         }
         FragmentKind::Footnotes { entries } => {
-            for (index, entry) in entries
+            let list_id = plan.next_list_id;
+            plan.next_list_id += 1;
+            for entry in entries
                 .iter()
                 .filter(|entry| entry_visible(entry, step, mode))
-                .enumerate()
             {
-                let mut entry_plan = ParagraphPlan::default();
+                let mut entry_plan = ParagraphPlan {
+                    next_list_id: plan.next_list_id,
+                    ..ParagraphPlan::default()
+                };
                 entry_plan.lists.push(ListScope {
+                    id: list_id,
                     ordered: true,
-                    first: false,
                 });
                 entry_plan.items.push(ItemScope {
+                    list_id,
                     level: 0,
                     ordered: true,
-                    start: index == 0,
                     paragraphs: 0,
                     visible: true,
                 });
@@ -1829,6 +1850,7 @@ fn expected_paragraphs(
                 if entry_plan.items[0].paragraphs == 0 {
                     entry_plan.paragraph();
                 }
+                plan.next_list_id = entry_plan.next_list_id;
                 plan.expected.extend(entry_plan.expected);
             }
             "visible footnotes"
@@ -1893,6 +1915,7 @@ fn validate_plan(
             paragraphs.len()
         )));
     }
+    let mut native_lists = std::collections::HashSet::new();
     for (expected, paragraph) in expected.iter().zip(paragraphs) {
         match (&expected.list, &paragraph.list) {
             (None, None) if paragraph.level == 0 => {}
@@ -1904,13 +1927,20 @@ fn validate_plan(
                 return Err(location.error("list paragraph must carry a list marker"))
             }
             (Some(expected), Some(marker)) => {
+                if marker.marker == ListMarkerKind::None {
+                    native_lists.remove(&expected.id);
+                }
+                let start_required = marker.marker == ListMarkerKind::Native
+                    && expected.ordered
+                    && !expected.continuation
+                    && native_lists.insert(expected.id);
                 let reason = if expected.level != paragraph.level {
                     "list level differs from its IR owner"
                 } else if expected.continuation != marker.continuation {
                     "list continuation differs from IR"
                 } else if expected.ordered != marker.ordered {
                     "list marker kind differs from IR"
-                } else if expected.start_required != marker.start.is_some() {
+                } else if start_required != marker.start.is_some() {
                     "list start differs from its IR paragraph role"
                 } else {
                     ""
@@ -2161,7 +2191,7 @@ mod tests {
         let paragraph = |text, continuation| {
             serde_json::from_value::<MeasuredParagraph>(serde_json::json!({
             "align":"left","level":0,"marginLeftPx":0,"spaceBeforePx":0,"linePitchPx":20,
-            "list":{"ordered":true,"start":if continuation { None } else { Some(4) },"continuation":continuation,"hangingPx":24},
+            "list":{"marker":"native","ordered":true,"start":if continuation { None } else { Some(4) },"continuation":continuation,"hangingPx":24},
             "runs":[{"text":text,"href":null,"breakBefore":0,"style":{
                 "fontFamily":"Inter","sizePx":16,"color":{"r":0,"g":0,"b":0,"a":1},
                 "bold":false,"italic":false,"underline":false,"strike":false,
