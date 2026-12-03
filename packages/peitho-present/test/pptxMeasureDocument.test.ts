@@ -1,0 +1,133 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { JSDOM, VirtualConsole } from "jsdom";
+import { expect, it } from "vitest";
+
+// Rust's drift assertion owns this complete document, including both bundles
+// and the actual expansion call. Do not reconstruct its bootstrap here.
+const rustDocument = readFileSync(resolve("test/fixtures/pptx-measure-document.html"), "utf8");
+
+async function documentWith(scenario = "", setup?: (win: JSDOM["window"]) => void): Promise<JSDOM> {
+  const dom = new JSDOM(rustDocument, {
+    runScripts: "dangerously", virtualConsole: new VirtualConsole(),
+    beforeParse(win) {
+      win.task7Scenario = scenario;
+      win.PeithoViewer = "layout viewer";
+      win.PeithoPptxMeasure = "layout measure";
+      Object.defineProperty(win.document, "fonts", { configurable: true, value: { ready: new Promise(() => {}) } });
+      setup?.(win);
+    }
+  });
+  await new Promise<void>((resolve) => dom.window.addEventListener("load", () => resolve(), { once: true }));
+  return dom;
+}
+
+it("executes Rust's document: announces once, expands without rerunning scripts, and scopes both bundles", async () => {
+  const dom = await documentWith();
+  try {
+    const win = dom.window;
+    const root = win.document.documentElement;
+    expect(root.getAttribute("data-peitho-pptx-ready")).toBe("true");
+    expect(root.hasAttribute("data-peitho-pptx-error")).toBe(false);
+    expect(win.hadBacklog).toBe(true);
+    expect(win.layoutRuns).toBe(1);
+    expect(win.announcements).toBe(1);
+    expect(root.hasAttribute("data-peitho-pptx-measure-error")).toBe(false);
+    expect(win.PeithoViewer).toBe("layout viewer");
+    expect(win.PeithoPptxMeasure).toBe("layout measure");
+    const pages = Array.from(win.document.querySelectorAll<HTMLElement>("section.peitho-slide"));
+    expect(pages.map((page) => page.dataset.peithoStep)).toEqual(["0", "1", "2"]);
+    expect(pages.every((page) => page.dataset.announced === "true" && page.dataset.peithoPageNumber === "1")).toBe(true);
+    expect(pages.map((page) => page.querySelectorAll("[data-reveal-hidden]").length)).toEqual([2, 1, 0]);
+    expect(pages.every((page) => page.querySelector("h2:empty + .slot-body") !== null)).toBe(true);
+    expect(win.document.querySelector("slot")).toBeNull();
+    const measure = Reflect.get(win.document, Symbol.for("peitho.pptx.measure")) as (options: { timeoutMs: number }) => Promise<string>;
+    // Invoke the real embedded measurer; its font timeout also proves option forwarding.
+    await expect(measure({ timeoutMs: 1 })).rejects.toThrow(/font/i);
+    expect(root.hasAttribute("data-peitho-pptx-measure-error")).toBe(true);
+  } finally {
+    dom.window.close();
+  }
+});
+
+it("Rust's ready signal precedes load completion while its measurement entry point waits before fonts", async () => {
+  const fontStates: DocumentReadyState[] = [];
+  let atReady: { state: DocumentReadyState; ready: string | null; fontReads: number } | undefined;
+  let result: Promise<unknown> | undefined;
+  const dom = await documentWith("", (win) => {
+    Object.defineProperty(win.document, "fonts", { configurable: true, value: {
+      get ready() {
+        fontStates.push(win.document.readyState);
+        return new Promise(() => {});
+      }
+    } });
+    win.addEventListener("DOMContentLoaded", () => {
+      const measure = Reflect.get(win.document, Symbol.for("peitho.pptx.measure")) as
+        (options: { timeoutMs: number }) => Promise<string>;
+      result = measure({ timeoutMs: 20 }).catch((error: unknown) => error);
+      atReady = { state: win.document.readyState,
+        ready: win.document.documentElement.getAttribute("data-peitho-pptx-ready"), fontReads: fontStates.length };
+    }, { once: true });
+  });
+  try {
+    expect(await result).toMatchObject({ message: "document.fonts.ready timed out after 20ms" });
+    expect(atReady).toEqual({ state: "interactive", ready: "true", fontReads: 0 });
+    expect(fontStates).toEqual(["complete"]);
+    expect(dom.window.document.documentElement.getAttribute("data-peitho-pptx-ready")).toBe("true");
+  } finally {
+    dom.window.close();
+  }
+});
+
+it("keeps the first layout error terminal and never publishes ready", async () => {
+  const dom = await documentWith("layout-error");
+  try {
+    const root = dom.window.document.documentElement;
+    expect(root.getAttribute("data-peitho-pptx-error")).toBe("first layout failure");
+    expect(root.hasAttribute("data-peitho-pptx-ready")).toBe(false);
+    expect(dom.window.announcements).toBeUndefined();
+  } finally {
+    dom.window.close();
+  }
+});
+
+it("propagates the shared expander's canvas error without publishing ready", async () => {
+  const dom = await documentWith("canvas-error");
+  try {
+    const root = dom.window.document.documentElement;
+    expect(dom.window.announcements).toBe(1);
+    expect(root.getAttribute("data-peitho-pptx-error")).toMatch(/Unable to copy canvas 1 for slide "slide"/);
+    expect(root.hasAttribute("data-peitho-pptx-ready")).toBe(false);
+  } finally {
+    dom.window.close();
+  }
+});
+
+it("a nonbubbling resource error on a broken img is terminal through the capture listener", async () => {
+  const dom = await documentWith("resource-error");
+  try {
+    const root = dom.window.document.documentElement;
+    expect(root.getAttribute("data-peitho-pptx-error")).toMatch(/Unable to load.*broken\.png/);
+    expect(root.hasAttribute("data-peitho-pptx-ready")).toBe(false);
+    expect(dom.window.announcements).toBeUndefined();
+  } finally {
+    dom.window.close();
+  }
+});
+
+it("handles late unhandled rejections as terminal even after readiness", async () => {
+  const dom = await documentWith();
+  try {
+    const win = dom.window;
+    const measure = Reflect.get(win.document, Symbol.for("peitho.pptx.measure")) as () => Promise<string>;
+    const rejection = new win.Event("unhandledrejection");
+    Object.defineProperty(rejection, "reason", { value: new win.Error("async layout failed") });
+    win.dispatchEvent(rejection);
+    win.dispatchEvent(new win.ErrorEvent("error", { message: "secondary failure" }));
+    expect(win.document.documentElement.getAttribute("data-peitho-pptx-error")).toBe("async layout failed");
+    expect(win.document.documentElement.hasAttribute("data-peitho-pptx-ready")).toBe(false);
+    await expect(measure()).rejects.toThrow("async layout failed");
+  } finally {
+    dom.window.close();
+  }
+});

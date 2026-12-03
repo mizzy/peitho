@@ -69,11 +69,11 @@ pub use rehearsal::{
     RehearsalSection, RehearsalSlideEntry, RehearsalSnapshot,
 };
 pub use render::{
-    find_edit_annotation, render_deck, render_distribution_index, render_lint_document,
-    render_pdf_document, render_present_index, render_presenter_index, render_preview_error_index,
-    render_preview_index, render_remote_index, render_scroll_document,
-    render_slide_capture_document, EditAnnotationHit, EditAnnotations, ScrollOg,
-    EDIT_COMMENT_PREFIX,
+    find_private_annotation, render_deck, render_distribution_index, render_lint_document,
+    render_pdf_document, render_pptx_measure_document, render_present_index,
+    render_presenter_index, render_preview_error_index, render_preview_index, render_remote_index,
+    render_scroll_document, render_slide_capture_document, EditAnnotations, PrivateAnnotationHit,
+    ScrollOg, EDIT_COMMENT_PREFIX,
 };
 pub use slide_source::{slide_sources_json, SlideSources};
 pub use theme::{build_theme_css, theme_fonts, CssFile, OverrideKeys, ThemeCss, ThemeFontAsset};

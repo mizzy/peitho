@@ -163,8 +163,16 @@ function unchangedProbeText(root: Node): () => void {
   };
 }
 
-function fixture(html: string, pages = [{ key: "intro", step: 3 }]): HTMLElement {
-  document.body.innerHTML = `<script id="peitho-pptx-pages" type="application/json">${JSON.stringify(pages)}</script>
+type TestPageRecord = { key: string; step: number; slots?: Array<{ name: string; empty: boolean }> };
+function fixture(html: string, pages: TestPageRecord[] = [{ key: "intro", step: 3 }]): HTMLElement {
+  const template = document.createElement("template");
+  template.innerHTML = html;
+  // Component fixtures default to their explicit roots; contract tests below
+  // supply independent Rust-shaped records, including deleted slot declarations.
+  const slots = Array.from(new Set(Array.from(template.content.querySelectorAll("[data-peitho-slot]"),
+    (root) => root.getAttribute("data-peitho-slot")!)), (name) => ({ name, empty: false }));
+  const records = pages.map((page) => ({ ...page, slots: page.slots ?? slots }));
+  document.body.innerHTML = `<script id="peitho-pptx-pages" type="application/json">${JSON.stringify(records)}</script>
     <section class="peitho-slide" data-slide-key="intro" data-peitho-step="3">${html}</section>`;
   return document.querySelector("section")!;
 }
@@ -1715,6 +1723,24 @@ const numberStyle = { position: "absolute", left: "1150.25px", top: "680.5px", w
   content: '"3" " / " "12"',
   fontSize: "18px", color: "oklch(0.5 0.1 250 / 0.5)" };
 
+it.each([
+  { position: "static", transform: "matrix(1, 0, 0, 1, 0, 0)", measurable: true },
+  { position: "static", transform: "none", measurable: false },
+  { position: "relative", transform: "none", measurable: true }
+])("page-number measurement requires the root to establish an absolute containing block: %j", async ({ position, transform, measurable }) => {
+  const browser = layout();
+  const slide = fixture("");
+  slide.setAttribute("data-peitho-page-number", "3");
+  browser.styles.set(slide, { position, transform });
+  browser.pseudos.set(slide, { "::after": numberStyle });
+  const number = (await measured()).pages[0].pageNumber;
+  if (measurable) {
+    expect(number).toMatchObject({ text: "3 / 12", rect: { x: 1150.25, y: 680.5, w: 80, h: 22.5 } });
+  } else {
+    expect(number).toBeNull();
+  }
+});
+
 it("measures only root page-number pseudo-elements in the supported used-pixel quoted-string shape", async () => {
   const browser = layout();
   const slide = fixture("");
@@ -1866,6 +1892,81 @@ it("excludes reveal-hidden ranges from inline geometry and runs", async () => {
   browser.lines.set(slot.childNodes[1], [rect(110, 220, 100, 24)]);
   expect((await measured()).pages[0].slots[0].fragments[0]).toMatchObject({ rect: { x: 10, y: 20, w: 100,
     h: 30 }, content: { paragraphs: [{ runs: [{ text: "visible" }] }] } });
+});
+
+it.each(["loading", "interactive"] as const)(
+  "waits for the document to finish loading before fonts and geometry (%s)", async (initialState) => {
+    vi.useFakeTimers();
+    layout(); fixture("");
+    const state = vi.spyOn(document, "readyState", "get").mockReturnValue(initialState);
+    const fontReady = vi.fn(() => Promise.resolve());
+    Object.defineProperty(document, "fonts", { configurable: true, value: { get ready() { return fontReady(); } } });
+    const remove = vi.spyOn(window, "removeEventListener");
+    const bounds = vi.mocked(Element.prototype.getBoundingClientRect);
+    const result = measured();
+    await vi.advanceTimersByTimeAsync(0);
+    // A load event alone must not admit a document that is still incomplete.
+    window.dispatchEvent(new Event("load"));
+    await vi.advanceTimersByTimeAsync(0);
+    const beforeLoad = {
+      fonts: fontReady.mock.calls.length,
+      geometry: bounds.mock.calls.length,
+      measured: document.documentElement.hasAttribute("data-peitho-pptx-measured")
+    };
+    state.mockReturnValue("complete");
+    window.dispatchEvent(new Event("load"));
+    await result;
+
+    expect(beforeLoad).toEqual({ fonts: 0, geometry: 0, measured: false });
+    expect(fontReady).toHaveBeenCalledOnce();
+    expect(document.documentElement.getAttribute("data-peitho-pptx-measured")).toBe("true");
+    expect(remove).toHaveBeenCalledWith("load", expect.any(Function));
+    expect(vi.getTimerCount()).toBe(0);
+  }
+);
+
+it("does not wait for another load event when the document is already complete", async () => {
+  vi.useFakeTimers();
+  layout(); fixture("");
+  vi.spyOn(document, "readyState", "get").mockReturnValue("complete");
+  const add = vi.spyOn(window, "addEventListener");
+  await measured();
+  expect(add.mock.calls.some(([event]) => event === "load")).toBe(false);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it("rechecks document completion after installing the load listener", async () => {
+  vi.useFakeTimers();
+  layout(); fixture("");
+  const state = vi.spyOn(document, "readyState", "get").mockReturnValue("interactive");
+  const add = window.addEventListener.bind(window);
+  vi.spyOn(window, "addEventListener").mockImplementation((...args) => {
+    add(...args);
+    if (args[0] === "load") state.mockReturnValue("complete");
+  });
+  await measured();
+  expect(state).toHaveReturnedWith("complete");
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it.each([undefined, 42])("times out document loading with the configured deadline (%s)", async (timeoutMs) => {
+  vi.useFakeTimers();
+  layout(); fixture("");
+  const state = vi.spyOn(document, "readyState", "get").mockReturnValue("interactive");
+  const remove = vi.spyOn(window, "removeEventListener");
+  const result = measurePptx(document, { timeoutMs }).then(() => null, (error: unknown) => error);
+  const error = "PPTX measurement timed out waiting for the document to finish loading";
+  await vi.advanceTimersByTimeAsync((timeoutMs ?? 30000) - 1);
+  expect(document.documentElement.hasAttribute("data-peitho-pptx-measure-error")).toBe(false);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(await result).toMatchObject({ message: error });
+  expect(document.documentElement.getAttribute("data-peitho-pptx-measure-error")).toBe(error);
+  expect(document.documentElement.hasAttribute("data-peitho-pptx-measured")).toBe(false);
+  expect(remove).toHaveBeenCalledWith("load", expect.any(Function));
+  expect(vi.getTimerCount()).toBe(0);
+  state.mockReturnValue("complete");
+  window.dispatchEvent(new Event("load"));
+  await fails(error);
 });
 
 it("awaits document.fonts.ready and image load events, with no "
@@ -2087,4 +2188,70 @@ it("does not invent positive geometry for empty title, quote or code fragments",
   expect(result.pages[0].slots.flatMap(({ fragments }) => fragments).every(({ rect }) => rect.h === 0)).toBe(true);
   expect(paragraphs({ ...result, pages: [{ ...result.pages[0], slots: [result.pages[0].slots[1]] }] }, 1))
     .toMatchObject([{ runs: [], linePitchPx: 30 }]);
+});
+
+
+it("uses Rust slot order and zero records for deleted slots without adding DOM", async () => {
+  layout();
+  const slide = fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">Body</p>'
+    + '<p data-peitho-slot="title" data-peitho-accepts="blocks" data-peitho-frag="title:0">Title</p>',
+    [{ key: "intro", step: 3, slots: [
+      { name: "subtitle", empty: true }, { name: "title", empty: false },
+      { name: "image", empty: true }, { name: "body", empty: false }
+    ] }]);
+  const html = slide.innerHTML;
+  const slots = (await measured()).pages[0].slots;
+  expect(slots.map(({ name }) => name)).toEqual(["subtitle", "title", "image", "body"]);
+  for (const index of [0, 2]) expect(slots[index]).toEqual({
+    name: index === 0 ? "subtitle" : "image", frame: { x: 0, y: 0, w: 0, h: 0 }, fragments: []
+  });
+  expect(slide.innerHTML).toBe(html);
+});
+
+it("rejects a DOM root for a slot Rust declares deleted", async () => {
+  layout();
+  fixture('<div data-peitho-slot="body" data-peitho-accepts="blocks"></div>',
+    [{ key: "intro", step: 3, slots: [{ name: "body", empty: true }] }]);
+  await fails(/page intro step 3 slot body: .*empty.*DOM element/);
+});
+
+it("rejects a missing DOM root for a nonempty declared slot", async () => {
+  layout(); fixture("", [{ key: "intro", step: 3, slots: [{ name: "body", empty: false }] }]);
+  await fails(/page intro step 3 slot body: .*missing.*element/);
+});
+
+it("rejects roots whose slot name Rust did not declare", async () => {
+  layout(); fixture('<div data-peitho-slot="unknown" data-peitho-accepts="blocks"></div>',
+    [{ key: "intro", step: 3, slots: [] }]);
+  await fails(/page intro step 3 slot unknown: .*undeclared/);
+});
+
+it("rejects duplicate Rust slot declarations", async () => {
+  layout(); fixture("", [{ key: "intro", step: 3, slots: [{ name: "body", empty: true }, { name: "body", empty: true }] }]);
+  await fails(/page intro step 3 slot body: .*duplicate/);
+});
+
+it("retains a nonempty slot root when all its fragments are reveal-hidden", async () => {
+  layout(); fixture('<div data-peitho-slot="body" data-peitho-accepts="blocks"><p data-peitho-frag="body:0" data-reveal-hidden>Future</p></div>',
+    [{ key: "intro", step: 3, slots: [{ name: "body", empty: false }] }]);
+  const slot = (await measured()).pages[0].slots[0];
+  expect(slot.fragments).toEqual([]);
+  expect(slot.frame.w).toBeGreaterThan(0);
+});
+
+it("permits the identity transform on the slide root for line-box measurement", async () => {
+  const browser = layout();
+  const slide = fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">Text</p>');
+  browser.styles.set(slide, { transform: "matrix(1, 0, 0, 1, 0, 0)" });
+  expect((await measured()).pages[0].slots[0].fragments[0].content.kind).toBe("text");
+});
+
+it.each([
+  '[{"key":"intro","step":3}]',
+  '[{"key":"intro","step":3,"slots":[{"name":"body"}]}]',
+  '[{"key":"intro","step":3,"slots":[{"name":"body","empty":"false"}]}]'
+])("rejects missing or invalid Rust slot metadata: %s", async (record) => {
+  layout(); fixture("");
+  document.getElementById("peitho-pptx-pages")!.textContent = record;
+  await fails(/Invalid Rust PPTX page records/);
 });

@@ -707,6 +707,7 @@ pub struct Rendered {
     css: String,
     font_scope_css: String,
     math_assets: Option<MathAssets>,
+    render_resources: crate::render::RenderResources,
 }
 
 impl<P> Deck<P> {
@@ -1074,6 +1075,7 @@ impl Deck<Rendered> {
         css: String,
         font_scope_css: String,
         math_assets: Option<MathAssets>,
+        render_resources: crate::render::RenderResources,
     ) -> Self {
         Self {
             settings,
@@ -1082,6 +1084,7 @@ impl Deck<Rendered> {
                 css,
                 font_scope_css,
                 math_assets,
+                render_resources,
             },
         }
     }
@@ -1105,6 +1108,10 @@ impl Deck<Rendered> {
 
     pub fn math_assets(&self) -> Option<MathAssets> {
         self.phase.math_assets
+    }
+
+    pub(crate) fn render_resources(&self) -> &crate::render::RenderResources {
+        &self.phase.render_resources
     }
 }
 

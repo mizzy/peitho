@@ -1027,6 +1027,14 @@ pub struct SourceFragment<S = RawImagePath> {
 }
 
 impl SourceFragment<RawImagePath> {
+    #[cfg(test)]
+    pub(crate) fn text_for_test(line: usize, markdown: impl Into<String>) -> Self {
+        // Text is retained IR vocabulary but has no current parser constructor.
+        let mut fragment = Self::paragraph(line, markdown);
+        fragment.kind = FragmentKind::Text;
+        fragment
+    }
+
     pub fn heading(
         line: usize,
         level: u8,
@@ -1501,6 +1509,10 @@ pub struct RenderedSlide {
 }
 
 impl RenderedSlide {
+    pub(crate) fn checked(&self) -> &CheckedSlide<ResolvedImagePath> {
+        &self.checked
+    }
+
     pub(crate) fn new(checked: CheckedSlide<ResolvedImagePath>, html: String) -> Self {
         Self { checked, html }
     }

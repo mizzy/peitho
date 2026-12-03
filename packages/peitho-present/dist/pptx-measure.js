@@ -225,6 +225,7 @@ var PeithoPptxMeasure = (() => {
       for (const slide of slides) {
         for (const image of slide.querySelectorAll("img")) image.setAttribute("loading", "eager");
       }
+      if (doc.readyState !== "complete") await waitForPptxDocument(doc, win, timeoutMs, cleanups);
       doc.documentElement.getBoundingClientRect();
       await Promise.all([
         waitForPptxFonts(doc, win, timeoutMs, cleanups),
@@ -245,6 +246,27 @@ var PeithoPptxMeasure = (() => {
     } finally {
       for (const cleanup of cleanups) cleanup();
     }
+  }
+  function waitForPptxDocument(doc, win, timeoutMs, cleanups) {
+    return new Promise((resolve, reject) => {
+      let timer;
+      const cleanup = () => {
+        win.clearTimeout(timer);
+        win.removeEventListener("load", loaded);
+      };
+      const loaded = () => {
+        if (doc.readyState !== "complete") return;
+        cleanup();
+        resolve();
+      };
+      cleanups.push(cleanup);
+      timer = win.setTimeout(() => {
+        cleanup();
+        reject(new Error("PPTX measurement timed out waiting for the document to finish loading"));
+      }, timeoutMs);
+      win.addEventListener("load", loaded);
+      loaded();
+    });
   }
   async function waitForPptxFonts(doc, win, timeoutMs, cleanups) {
     if (!doc.fonts) throw new Error("PPTX measurement requires document.fonts");
@@ -334,8 +356,12 @@ var PeithoPptxMeasure = (() => {
       } catch (error) {
         throw new Error(`Unable to parse Rust PPTX page records: ${message(error)}`);
       }
-      if (!Array.isArray(records) || records.some((record) => !record || typeof record !== "object" || typeof record.key !== "string" || !record.key.trim() || !Number.isSafeInteger(record.step) || record.step < 0)) {
-        throw new Error("Invalid Rust PPTX page records: expected an array of {key: string, step: non-negative safe integer}");
+      if (!Array.isArray(records) || records.some((record) => !record || typeof record !== "object" || typeof record.key !== "string" || !record.key.trim() || !Number.isSafeInteger(record.step) || record.step < 0 || !Array.isArray(record.slots) || record.slots.some((slot) => {
+        if (!slot || typeof slot !== "object") return true;
+        const declaration = slot;
+        return typeof declaration.name !== "string" || !declaration.name.trim() || typeof declaration.empty !== "boolean";
+      }))) {
+        throw new Error("Invalid Rust PPTX page records: expected an array of {key: string, step: non-negative safe integer, slots: [{name: string, empty: boolean}]}");
       }
       const sections = Array.from(this.doc.querySelectorAll("section.peitho-slide"));
       if (sections.length !== records.length) {
@@ -374,9 +400,26 @@ var PeithoPptxMeasure = (() => {
           roots.push(element);
           slots.set(name, roots);
         }
-        const measuredSlots = Array.from(slots, ([name, roots]) => this.slot(name, roots));
+        const declared = /* @__PURE__ */ new Set();
+        const measuredSlots = record.slots.map(({ name, empty }) => this.within(`slot ${name}`, () => {
+          if (declared.has(name)) throw new Error("duplicate Rust slot declaration");
+          declared.add(name);
+          const roots = slots.get(name) ?? [];
+          if (empty) {
+            if (roots.length) throw new Error("empty slot must have no DOM element");
+            return { name, frame: { x: 0, y: 0, w: 0, h: 0 }, fragments: [] };
+          }
+          if (!roots.length) throw new Error("missing DOM element for nonempty slot");
+          return roots;
+        }));
+        for (const name of slots.keys()) {
+          if (!declared.has(name)) this.within(`slot ${name}`, () => {
+            throw new Error("undeclared slot DOM element");
+          });
+        }
+        const orderedSlots = measuredSlots.map((slot, index) => Array.isArray(slot) ? this.slot(record.slots[index].name, slot) : slot);
         this.checkFragmentsCollected();
-        return { key: record.key, step: record.step, slots: measuredSlots, pageNumber: this.pageNumber() };
+        return { key: record.key, step: record.step, slots: orderedSlots, pageNumber: this.pageNumber() };
       });
     }
     checkFragmentsCollected() {
@@ -859,11 +902,12 @@ var PeithoPptxMeasure = (() => {
       const number = this.slide.getAttribute("data-peitho-page-number");
       if (number === null || !number.trim()) return null;
       const total = this.slide.getAttribute("data-peitho-page-total");
+      const rootStyle = this.style(this.slide);
       const candidates = [];
       for (const pseudo of ["::before", "::after"]) {
         const style = this.win.getComputedStyle(this.slide, pseudo);
         if (style.position !== "absolute" || !this.painted(this.slide) || style.display === "none" || ["hidden", "collapse"].includes(style.visibility) || Number(style.opacity) === 0) continue;
-        if (this.style(this.slide).position === "static") continue;
+        if (rootStyle.position === "static" && rootStyle.transform === "none") continue;
         if ([style.transform, style.translate, style.rotate, style.scale].some((value) => value && value !== "none")) continue;
         const values = [style.left, style.top, style.width, style.height];
         if (values.some((value) => !/^-?(?:\d+(?:\.\d*)?|\.\d+)px$/.test(value))) continue;

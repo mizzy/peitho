@@ -3,7 +3,7 @@ use std::{
     fs,
     ops::Range,
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 #[cfg(test)]
@@ -57,14 +57,16 @@ fn base_syntax_set() -> &'static SyntaxSet {
     })
 }
 
+/// Clones share the exact loaded syntax set, including user-defined syntaxes.
+#[derive(Clone)]
 pub struct Highlighter {
-    syntax_set: SyntaxSet,
+    syntax_set: Arc<SyntaxSet>,
 }
 
 impl Highlighter {
     pub fn defaults() -> Self {
         Self {
-            syntax_set: base_syntax_set().clone(),
+            syntax_set: Arc::new(base_syntax_set().clone()),
         }
     }
 
@@ -83,7 +85,7 @@ impl Highlighter {
     ) -> Result<Self> {
         let (key, syntaxes) = load_user_syntax_files(files, error_style)?;
         Ok(Self {
-            syntax_set: cached_user_syntax_set(key, syntaxes),
+            syntax_set: Arc::new(cached_user_syntax_set(key, syntaxes)),
         })
     }
 
@@ -561,13 +563,16 @@ impl Default for Highlighter {
 }
 
 #[cfg(test)]
+pub(crate) use tests::lock_user_syntax_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::{fs, sync::MutexGuard};
 
     static USER_SYNTAX_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-    fn lock_user_syntax_tests() -> MutexGuard<'static, ()> {
+    pub(crate) fn lock_user_syntax_tests() -> MutexGuard<'static, ()> {
         USER_SYNTAX_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())

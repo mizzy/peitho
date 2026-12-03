@@ -144,6 +144,30 @@ fragment — the Rust side is the totality authority, the browser only supplies
 geometry and computed style. This is the single seam that makes "a code block
 silently disappeared" unrepresentable.
 
+The measurement DOM is structurally identical to ordinary output apart from
+those attributes and comments (decided 2026-12-03 during Task 7 review). A slot
+the ordinary render deletes because it has no fragments has no element here
+either: a retained empty `<slot>` would change `:empty`, `:last-child`, and
+sibling selector matching, and the measured geometry would differ from every
+real surface. Each page record therefore carries the ordered slot list,
+`{key, step, slots: [{name, empty}]}`, from the same Rust function the
+validator uses; the page script reports a zero frame for an empty slot and
+fails if one has an element. A slot whose fragments are only reveal-hidden at
+a step is not empty. The slide rule is `transform: scale(1)`, as in lint, so
+the slide remains the containing block for absolute descendants. The renderer
+audits the fragment ids it emitted for each slot against the shared fragment
+walker, so a fragment kind that renders without an annotation is a located
+render error before Chrome starts.
+
+Any window error in the measurement document is terminal, uncaught layout
+script errors included. One consequence differs from PDF: measurement slides
+are parsed, not scope-wrapped (#647), so a top-level `let`/`const` shared by
+two slides exports to PDF but fails pptx export with that `SyntaxError`; the
+guide's "keep declarations inside a block" rule avoids it. A layout script
+that replaces a slot's content with its own rendering (measured 2026-12-03:
+`examples/vue`, `examples/live-showcase`) leaves the IR fragment without a
+box, and the export fails naming the slide, slot, and fragment.
+
 ### Measurement contract (ts-rs, `bindings/`)
 
 Defined once in peitho-core, generated to `bindings/`, imported by

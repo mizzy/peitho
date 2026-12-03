@@ -56,7 +56,7 @@ export function expandRevealStepPages(
   );
   if (wraps.length !== slides.length) {
     throw new Error(
-      `PDF slide wrap count ${wraps.length} does not match Rust slide metadata count ${slides.length}`
+      `Slide wrap count ${wraps.length} does not match Rust slide metadata count ${slides.length}`
     );
   }
 
@@ -64,7 +64,7 @@ export function expandRevealStepPages(
     const slide = wrap.querySelector<HTMLElement>("section.peitho-slide");
     if (slide === null) {
       throw new Error(
-        `PDF slide wrap ${index + 1} does not contain section.peitho-slide`
+        `Slide wrap ${index + 1} does not contain section.peitho-slide`
       );
     }
 
@@ -72,15 +72,17 @@ export function expandRevealStepPages(
     const actualKey = slide.dataset.slideKey;
     if (actualKey !== metadata.key) {
       throw new Error(
-        `PDF slide wrap ${index + 1} has data-slide-key ${JSON.stringify(actualKey ?? "<missing>")}; Rust metadata expects ${JSON.stringify(metadata.key)}`
+        `Slide wrap ${index + 1} has data-slide-key ${JSON.stringify(actualKey ?? "<missing>")}; Rust metadata expects ${JSON.stringify(metadata.key)}`
       );
     }
 
     const stepCount = validatedRevealStepCount(metadata);
+    slide.dataset.peithoStep = String(stepCount);
     if (stepCount === 0) continue;
 
     for (let step = 0; step < stepCount; step += 1) {
       const copy = wrap.cloneNode(true) as HTMLElement;
+      copy.querySelector<HTMLElement>("section.peitho-slide")!.dataset.peithoStep = String(step);
       copyCanvasBitmaps(wrap, copy, metadata.key);
       // Other script-set property values and later async changes reach only the final page.
       applyStepState(copy, step);

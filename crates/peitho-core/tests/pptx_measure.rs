@@ -154,7 +154,12 @@ fn fragment(id: &str, content: Value) -> Value {
 }
 
 fn slot(name: &str, fragments: Vec<Value>) -> Value {
-    json!({"name": name, "frame": rect(), "fragments": fragments})
+    let frame = if fragments.is_empty() {
+        json!({"x":0,"y":0,"w":0,"h":0})
+    } else {
+        rect()
+    };
+    json!({"name": name, "frame": frame, "fragments": fragments})
 }
 
 fn page(key: &str, step: usize, body: Vec<Value>, code: Vec<Value>) -> Value {
@@ -189,6 +194,35 @@ fn baseline() -> PptxMeasurement {
             vec![],
         ),
     ])
+}
+
+#[test]
+fn pptx_empty_slot_frames_match_ordinary_render_deletion() {
+    let deck = render(BASELINE);
+    let mut measured = baseline();
+    measured.pages[0].slots[3].frame.w = 100.0;
+    reject(
+        &deck,
+        &measured,
+        at_slot("intro", 0, "image"),
+        "deleted empty slot must have a zero frame",
+    );
+
+    let deck =
+        render("---\npublic_reveal: steps\n---\n# Intro\n\n::: {reveal}\n\nFuture.\n\n:::\n");
+    let mut measured = measurement(vec![
+        page("intro", 0, vec![], vec![]),
+        page(
+            "intro",
+            1,
+            vec![fragment("body:0", text("Future."))],
+            vec![],
+        ),
+    ]);
+    // An existing slot with reveal-hidden fragments may keep a positive frame.
+    measured.pages[0].slots[1].frame.w = 100.0;
+    measured.pages[0].slots[1].frame.h = 100.0;
+    validate_measurement(&deck, &measured).unwrap();
 }
 
 fn at_fragment(

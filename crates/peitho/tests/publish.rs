@@ -194,7 +194,54 @@ fn publish_rejects_preview_edit_marker() {
     )
     .unwrap();
 
-    assert_publish_rejects_annotation_at(&dist, "peitho-edit", slide);
+    assert_publish_rejects_annotation_at(
+        &dist,
+        "distribution contains preview-only comment peitho-edit:",
+        slide,
+    );
+}
+
+#[test]
+fn publish_rejects_measurement_annotations_anywhere_under_dist() {
+    for (html, diagnostic) in [
+        (
+            r#"<p data-peitho-frag="body:0">body</p>"#,
+            "attribute data-peitho-frag",
+        ),
+        (
+            r#"<div data-peitho-slot="body">body</div>"#,
+            "attribute data-peitho-slot",
+        ),
+        (
+            r#"<div data-peitho-accepts="blocks">body</div>"#,
+            "attribute data-peitho-accepts",
+        ),
+        (
+            r#"<img data-peitho-pptx-raster src="image.svg">"#,
+            "attribute data-peitho-pptx-raster",
+        ),
+        ("<!--peitho-frag body:0-->body", "comment peitho-frag"),
+        ("body<!--peitho-frag-->", "comment peitho-frag"),
+    ] {
+        for relative in [
+            "index.html",
+            "slides/000-arch-1.html",
+            "extra/nested/page.HTM",
+        ] {
+            let dir = tempdir().unwrap();
+            let dist = dir.path().join("dist");
+            write_valid_dist(&dist);
+            let path = dist.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, format!("<section><div>{html}</div></section>")).unwrap();
+
+            assert_publish_rejects_annotation_at(
+                &dist,
+                &format!("distribution contains private PPTX measurement {diagnostic}:"),
+                relative,
+            );
+        }
+    }
 }
 
 fn assert_publish_rejects_preview_edit_annotation(attribute: &str, value: &str) {
@@ -208,7 +255,11 @@ fn assert_publish_rejects_preview_edit_annotation(attribute: &str, value: &str) 
     )
     .unwrap();
 
-    assert_publish_rejects_annotation_at(&dist, attribute, slide);
+    assert_publish_rejects_annotation_at(
+        &dist,
+        &format!("distribution contains preview-only attribute {attribute}:"),
+        slide,
+    );
 }
 
 fn assert_publish_rejects_annotation_at(dist: &Path, attribute: &str, relative: &str) {
@@ -322,6 +373,34 @@ fn publish_accepts_slide_text_mentioning_preview_edit_attribute_names() {
             "<pre><code>&lt;p data-peitho-src=&quot;1-4&quot; ",
             "data-peitho-md=&quot;raw&quot;&gt;&lt;/p&gt;</code></pre>",
             "<code>&lt;!--peitho-edit null--&gt;</code>",
+            "</section>"
+        ),
+    )
+    .unwrap();
+
+    Command::cargo_bin("peitho")
+        .unwrap()
+        .args(["publish", "--dist"])
+        .arg(&dist)
+        .args(["--", "true"])
+        .assert()
+        .success();
+}
+
+#[test]
+fn publish_accepts_measurement_source_examples_and_step_attributes() {
+    let dir = tempdir().unwrap();
+    let dist = dir.path().join("dist");
+    write_valid_dist(&dist);
+    fs::write(
+        dist.join("slides/000-arch-1.html"),
+        concat!(
+            r#"<section data-slide-key="arch-1" data-peitho-step="0">"#,
+            "<p>data-peitho-frag data-peitho-slot data-peitho-accepts data-peitho-pptx-raster</p>",
+            "<pre><code>&lt;p data-peitho-frag=&quot;body:0&quot; ",
+            "data-peitho-slot=&quot;body&quot; data-peitho-accepts=&quot;blocks&quot; ",
+            "data-peitho-pptx-raster=&quot;true&quot;&gt;&lt;/p&gt;</code></pre>",
+            "<code>&lt;!--peitho-frag body:0--&gt;body&lt;!--peitho-frag--&gt;</code>",
             "</section>"
         ),
     )
