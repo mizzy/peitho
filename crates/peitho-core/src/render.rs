@@ -2884,13 +2884,16 @@ fn pdf_step_pages_script_from_entries<'a>(
 /// IR, using the original syntax set and resolved layout assets. Public render
 /// entry points cannot select measurement annotations.
 ///
-/// Task 9's CDP entry point is
+/// The callable CDP entry point is
 /// `document[Symbol.for("peitho.pptx.measure")]({ timeoutMs: 30000 })`.
 /// It returns a Promise of the complete measurement JSON string. Poll
 /// `data-peitho-pptx-ready` first and reject terminal `data-peitho-pptx-error`;
 /// ready covers parsed-slide announcement and reveal expansion only. The
-/// measurer itself waits for fonts and images. Bundle names stay inside the
-/// bootstrap IIFE, away from layout-script globals.
+/// measurer itself waits for fonts and images. The same callable object exposes
+/// `isolateRaster({key, step, fragment})` / `restoreRaster()` before terminal
+/// `prepareBackground({key, step})`; preparation returns JSON with a document
+/// CSS-pixel clip and background decoration diagnostics. Bundle names stay
+/// inside the bootstrap IIFE, away from layout-script globals.
 ///
 /// ```compile_fail
 /// // Public build/render callers cannot request private measurement annotations.

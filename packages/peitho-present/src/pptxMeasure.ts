@@ -8,6 +8,39 @@
  *   and reveal expansion are done and measurePptx may be called. This module
  *   does not mount or reveal slides; measurePptx itself waits for document load,
  *   fonts, and images.
+ * - Capture entry points on the same scoped bundle (no window globals):
+ *   PeithoPptxMeasure.isolatePptxRaster(document, {key, step, fragment}) -> string;
+ *   PeithoPptxMeasure.restorePptxRaster(document) -> null;
+ *   PeithoPptxMeasure.preparePptxBackground(document, {key, step}) -> string.
+ *   CDP uses the callable document[Symbol.for("peitho.pptx.measure")] object:
+ *   await api({timeoutMs}); api.isolateRaster({key,step,fragment});
+ *   api.restoreRaster(); api.prepareBackground({key,step}). The existing callable
+ *   measure shape is unchanged. Isolation JSON is {key,step,fragment,clip};
+ *   background JSON is {key,step,clip,diagnostics:[{key,step,slot,fragment,kind}]}.
+ *   clip is {x,y,width,height} in document CSS pixels (including scroll offsets).
+ *   Kinds: gradient, shadow, image, border, radius, fill. Diagnostics name each
+ *   retained in-content decoration; layout-owned paint has no diagnostic.
+ * - A successful measurement records node identities, paint transfers from the
+ *   actual BoxStyle/MeasuredDecoration/highlight/cell decisions, retained paint,
+ *   and full slot/fragment rects. Capture never classifies or reads computed CSS.
+ *   Forging data-peitho-pptx-measured cannot replace this private state.
+ *   A missing/changed measured node is PptxCaptureDomError; unknown ownership is
+ *   PptxCaptureOwnershipError. An ancestor underline mixing static layout text
+ *   and content with retained paint is also an ownership error: hiding either
+ *   would change the other's painting. Horizontal AND vertical rects stay exactly
+ *   equal (the probe guard's epsilon is zero), else PptxCaptureLayoutError names
+ *   the page/slot/fragment. No in-flow nodes or text are removed or wrapped.
+ * - Raster isolation is reversible and paint-only. It hides other content and
+ *   excludes the fragment's own box paint (shape-owned and background-owned)
+ *   while keeping raster descendants. The CDP caller captures its clip at scale
+ *   factor 2 with a transparent canvas before restoreRaster(). Each page's
+ *   rasters must complete isolation/capture/restore before prepareBackground().
+ *   Background preparation is terminal for the DOCUMENT, even on mutation/guard
+ *   failure: measure/isolate/restore subsequently throw PptxCaptureStateError.
+ *   All needed rasters across pages therefore precede any background preparation.
+ *   Further pages may prepare backgrounds, once each; discard the document last.
+ *   Capture/state failures never publish a partial result. Reveal-hidden subtrees
+ *   stay under stepState's control; only the selected background page is changed.
  * - Document-load, font, and image readiness each use timeoutMs (default 30000).
  *   Wait for readyState === "complete" (window load), including stylesheets and
  *   their @imports, before forcing layout and reading fonts.ready. Measured slide
@@ -110,6 +143,11 @@ import type { Rect } from "../../../bindings/Rect";
 import { waitForImages } from "./imagesReady";
 import { measureLineBoxes, hasDisplacedInlineAncestor } from "./pptxLineBoxes";
 import type { LineBox, ParagraphSource } from "./pptxLineBoxes";
+import { beginPptxMeasurement, completePptxMeasurement, failPptxMeasurement, recordCaptureGuard } from "./pptxCapture";
+import type { RecordedPage, RecordedElement, RecordedPaint, PaintProperty, PptxDecorationDiagnostic } from "./pptxCapture";
+export { preparePptxBackground, isolatePptxRaster, restorePptxRaster } from "./pptxCapture";
+export type { PptxPageIdentity, PptxRasterIdentity, PptxCaptureClip,
+  PptxBackgroundPreparation, PptxRasterPreparation, PptxDecorationDiagnostic } from "./pptxCapture";
 
 const MEASURED = "data-peitho-pptx-measured";
 const ERROR = "data-peitho-pptx-measure-error";
@@ -150,6 +188,7 @@ export async function measurePptx(
   const cleanups: Array<() => void> = [];
   doc.documentElement.removeAttribute(MEASURED);
   try {
+    const capturePages = beginPptxMeasurement(doc);
     const prior = terminalError(doc);
     if (prior !== null) throw new Error(prior);
     if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
@@ -171,13 +210,15 @@ export async function measurePptx(
         timeout: { ms: timeoutMs, errorMessage: (src) => `Image ${src} timed out after ${timeoutMs}ms` }
       }))
     ]);
-    const measurement = new Measurement(doc, win).read();
+    const measurement = new Measurement(doc, win, capturePages).read();
     const error = terminalError(doc);
     if (error !== null) throw new Error(error);
     const json = JSON.stringify(measurement);
+    completePptxMeasurement(doc);
     doc.documentElement.setAttribute(MEASURED, "true");
     return json;
   } catch (error) {
+    failPptxMeasurement(doc);
     if (!doc.documentElement.hasAttribute(ERROR)) doc.documentElement.setAttribute(ERROR, message(error));
     throw error;
   } finally {
@@ -268,12 +309,19 @@ class Measurement {
   private readonly colors = new Map<string, MeasuredColor>();
   private readonly normalLineHeights = new Map<string, number>();
   private readonly collectedFragments = new Set<Node>();
+  private readonly boxes = new Map<Element, BoxStyle>();
+  private transfers = new Map<Element, Set<PaintProperty>>();
+  private capturePage!: RecordedPage;
+  private captureSlot = "";
+  private textDecorators = new Set<Element>();
+  private readonly runPaint = new WeakMap<MeasuredRunStyle, { highlight?: Element; decorators: Element[] }>();
+  private pendingCaptures: Array<{ source: FragmentSource; measured: MeasuredFragment; slot: string }> = [];
   private colorContext?: CanvasRenderingContext2D;
   private slide!: Element;
   private origin!: DOMRect;
   private context = "PPTX";
 
-  constructor(private readonly doc: Document, private readonly win: Window) {}
+  constructor(private readonly doc: Document, private readonly win: Window, private readonly capturePages: RecordedPage[]) {}
 
   private within<T>(label: string, read: () => T): T {
     const parent = this.context;
@@ -346,6 +394,15 @@ class Measurement {
       }
       this.slide = matches[0];
       this.origin = this.slide.getBoundingClientRect();
+      this.capturePage = { key: record.key, step: record.step, slide: this.slide, fragments: [], guards: [], textDecorators: [],
+        backgroundPrepared: false, clip: {
+          x: this.origin.left + this.win.scrollX, y: this.origin.top + this.win.scrollY,
+          width: this.origin.width, height: this.origin.height
+        } };
+      this.capturePages.push(this.capturePage);
+      this.transfers = new Map();
+      this.textDecorators = new Set();
+      this.pendingCaptures = [];
       this.collectedFragments.clear();
       const slots = new Map<string, Element[]>();
       for (const element of this.slide.querySelectorAll("[data-peitho-slot]")) {
@@ -372,6 +429,19 @@ class Measurement {
       const orderedSlots = measuredSlots.map((slot, index) => Array.isArray(slot)
         ? this.slot(record.slots[index].name, slot) : slot);
       this.checkFragmentsCollected();
+      // A single inline slot can belong to several fragment Ranges. Finish all
+      // run/decoration decisions before recording its shared-node paint actions.
+      for (const { source, measured, slot } of this.pendingCaptures) {
+        this.captureSlot = slot;
+        this.recordFragmentCapture(source, measured);
+      }
+      this.recordTextDecorators();
+      // Fragment guards run first so a changed fragment carries its full identity.
+      for (const [index, slot] of measuredSlots.entries()) {
+        if (Array.isArray(slot)) for (const root of slot) recordCaptureGuard(this.capturePage,
+          `PPTX page ${record.key} step ${record.step} slot ${record.slots[index].name}`, root);
+      }
+      recordCaptureGuard(this.capturePage, `PPTX page ${record.key} step ${record.step}`, this.slide);
       return { key: record.key, step: record.step, slots: orderedSlots, pageNumber: this.pageNumber() };
     });
   }
@@ -403,6 +473,7 @@ class Measurement {
 
   private slot(name: string, roots: Element[]): MeasuredSlot {
     return this.within(`slot ${name}`, () => {
+      this.captureSlot = name;
       const accepts = roots[0].getAttribute("data-peitho-accepts");
       if (!accepts || roots.some((root) => root.getAttribute("data-peitho-accepts") !== accepts)) {
         throw new Error("missing or inconsistent data-peitho-accepts");
@@ -568,12 +639,128 @@ class Measurement {
       const rect = union(rects);
       if (content.kind === "text") walker.place(rect);
       const hidden = walker.unpainted || source.roots.some((root) => !this.painted(root));
-      return {
+      const measured: MeasuredFragment = {
         id: source.id, rect: hidden ? { x: 0, y: 0, w: 0, h: 0 } : rect,
         box: source.ranges.length || source.roots.length !== 1 ? this.emptyBox() : this.box(element),
         content, decorations: raster ? [] : this.decorations(source)
       };
+      if (source.roots.length === 1) {
+        // This is the very BoxStyle serialized for Rust, not another predicate.
+        if (measured.box.ownership === "shape") {
+          if (measured.box.fill) this.transfer(element, "background-color");
+          if (measured.box.border) this.transfer(element, ...SIDES.map((side) =>
+            `border-${side.toLowerCase()}-color` as PaintProperty));
+        }
+      }
+      this.pendingCaptures.push({ source, measured, slot: this.captureSlot });
+      return measured;
     });
+  }
+
+  private transfer(element: Element, ...properties: PaintProperty[]): void {
+    let decision = this.transfers.get(element);
+    if (!decision) this.transfers.set(element, decision = new Set());
+    properties.forEach((property) => decision.add(property));
+  }
+
+  recordRunStyle(style: MeasuredRunStyle): void {
+    const paint = this.runPaint.get(style);
+    if (paint?.highlight) this.transfer(paint.highlight, "background-color");
+    paint?.decorators.forEach((element) => this.textDecorators.add(element));
+  }
+
+  private recordTextDecorators(): void {
+    const covered = (node: Node): boolean => this.pendingCaptures.some(({ source }) =>
+      source.roots.some((root) => root.contains(node)) || source.ranges.some((range) => range.intersectsNode(node)));
+    for (const element of this.textDecorators) {
+      const walker = this.doc.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+      let staticText = false;
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        if (node.nodeValue && !node.parentElement!.closest(REVEAL_HIDDEN)
+          && this.painted(node.parentElement!) && !covered(node)) {
+          const range = this.doc.createRange();
+          range.selectNodeContents(node);
+          staticText ||= Array.from(range.getClientRects()).some((rect) => rect.width > 0 && rect.height > 0);
+        }
+      }
+      if (!staticText) this.capturePage.textDecorators.push(element);
+      else {
+        const retained = this.capturePage.fragments.find((fragment) => fragment.elements.some((record) =>
+          element.contains(record.element) && record.paint.some(({ active, owner }) => active && owner === "background")));
+        if (retained) throw new Error(`PptxCaptureOwnershipError: page ${this.capturePage.key} step ${this.capturePage.step} `
+          + `slot ${retained.slot} fragment ${retained.measured.id}: ancestor text decoration spans static layout text `
+          + "and content with retained decoration; its painting cannot be separated without changing the DOM");
+      }
+    }
+  }
+
+  /** Record paint ownership at the same seam that emits boxes/decorations/highlights. */
+  private recordFragmentCapture(source: FragmentSource, measured: MeasuredFragment): void {
+    const elements = new Set<Element>();
+    const visit = (element: Element, range?: Range): void => {
+      if (element.closest(REVEAL_HIDDEN) || (range && !range.intersectsNode(element))) return;
+      elements.add(element);
+      for (const child of element.children) visit(child, range);
+    };
+    source.roots.forEach((element) => visit(element));
+    for (const range of source.ranges) {
+      const container = range.commonAncestorContainer;
+      const element = container.nodeType === Node.ELEMENT_NODE ? container as Element : container.parentElement!;
+      // The containing inline slot owns text styles, but its layout decoration
+      // stays unless runStyle actually emitted it as a highlight.
+      for (const child of element.children) visit(child, range);
+      elements.add(element);
+    }
+    for (const element of this.transfers.keys()) {
+      if (source.roots.some((root) => root.contains(element)) || source.ranges.some((range) => range.intersectsNode(element))) {
+        elements.add(element);
+      }
+    }
+    const label = `PPTX page ${this.capturePage.key} step ${this.capturePage.step} slot ${this.captureSlot} fragment ${source.id}`;
+    for (const root of source.roots) recordCaptureGuard(this.capturePage, label, root);
+    for (const range of source.ranges) recordCaptureGuard(this.capturePage, label, range);
+    const diagnostics: PptxDecorationDiagnostic[] = [];
+    const records: RecordedElement[] = [];
+    for (const element of elements) {
+      const style = this.style(element);
+      const rasterContent = measured.content.kind === "raster"
+        && (source.roots.length !== 1 || element !== source.roots[0]);
+      const paint: RecordedPaint[] = [];
+      const add = (property: PaintProperty, value: string, active: boolean): void => {
+        paint.push({ property, value, active, owner: rasterContent ? "raster"
+          : this.transfers.get(element)?.has(property) ? "shape" : "background" });
+      };
+      add("background-color", style.backgroundColor, this.color(style.backgroundColor, this.opacity(element)).a > 0);
+      add("background-image", style.backgroundImage, style.backgroundImage !== "none");
+      add("box-shadow", style.boxShadow, style.boxShadow !== "none");
+      for (const side of SIDES) add(`border-${side.toLowerCase()}-color` as PaintProperty,
+        style[`border${side}Color`], px(style[`border${side}Width`], "capture border width") > 0
+          && !["none", "hidden"].includes(style[`border${side}Style`])
+          && this.color(style[`border${side}Color`], this.opacity(element)).a > 0);
+      // Inline slot containers are layout boxes. Preserve their untransferred
+      // paint (including currentColor) without calling it in-content decoration.
+      const inlineContainer = source.ranges.some((range) => range.commonAncestorContainer === element);
+      const retained = paint.filter(({ active, owner }) => active && owner === "background");
+      const kinds = new Set<PptxDecorationDiagnostic["kind"]>();
+      if (!rasterContent && !inlineContainer && this.painted(element)) {
+        if (retained.some(({ property }) => property === "background-image")) {
+          const gradient = /gradient\(/i.test(style.backgroundImage);
+          if (gradient) kinds.add("gradient");
+          if (!gradient || /(?:url|image-set|cross-fade|paint)\(/i.test(style.backgroundImage)) kinds.add("image");
+        }
+        if (retained.some(({ property }) => property === "box-shadow")) kinds.add("shadow");
+        if (retained.some(({ property }) => property.startsWith("border-"))) kinds.add("border");
+        if (!kinds.size && retained.some(({ property }) => property === "background-color")) {
+          kinds.add([style.borderTopLeftRadius, style.borderTopRightRadius, style.borderBottomLeftRadius,
+            style.borderBottomRightRadius].some((radius) => radius !== "0px") ? "radius" : "fill");
+        }
+      }
+      for (const kind of kinds) diagnostics.push({ key: this.capturePage.key, step: this.capturePage.step,
+        slot: this.captureSlot, fragment: source.id, kind });
+      records.push({ element, paint, visibility: style.visibility, image: element.matches("img") });
+    }
+    this.capturePage.fragments.push({ slot: this.captureSlot, measured, roots: source.roots, elements: records,
+      diagnostics, rasterReady: false });
   }
 
   private emptyBox(): BoxStyle { return { fill: null, border: null, radiusPx: 0, ownership: "shape" }; }
@@ -586,13 +773,19 @@ class Measurement {
         heightPx: row.getBoundingClientRect().height,
         cells: Array.from(row.cells, (cell) => {
           const style = this.style(cell);
+          const fill = this.fill(cell);
+          const borders = this.borders(cell);
+          if (fill) this.transfer(cell, "background-color");
+          borders.forEach((border, index) => {
+            if (border) this.transfer(cell, `border-${SIDES[index].toLowerCase()}-color` as PaintProperty);
+          });
           return {
             rect: this.rect(cell),
             padding: {
               l: px(style.paddingLeft, "cell padding-left"), t: px(style.paddingTop, "cell padding-top"),
               r: px(style.paddingRight, "cell padding-right"), b: px(style.paddingBottom, "cell padding-bottom")
             },
-            fill: this.fill(cell), borders: this.borders(cell), paragraphs: walker.cell(cell)
+            fill, borders, paragraphs: walker.cell(cell)
           };
         })
       }))
@@ -672,6 +865,8 @@ class Measurement {
   }
 
   private box(element: Element): BoxStyle {
+    const cached = this.boxes.get(element);
+    if (cached) return cached;
     const style = this.style(element);
     const borders = this.borders(element);
     const uniform = borders.every((border) => JSON.stringify(border) === JSON.stringify(borders[0]));
@@ -681,12 +876,14 @@ class Measurement {
     const radius = /^\d+(?:\.\d+)?px$/.test(radii[0]) ? px(radii[0], "box radius") : null;
     const solidSides = SIDES.every((side) => px(style[`border${side}Width`], "box border width") === 0
       || style[`border${side}Style`] === "solid");
-    return {
+    const box: BoxStyle = {
       fill: this.fill(element), border: uniform ? borders[0] : null, radiusPx: radius ?? 0,
       ownership: style.backgroundImage === "none" && style.boxShadow === "none" && radius !== null
         && radii.every((value) => value === radii[0]) && solidSides && (uniform || radius === 0)
         ? "shape" : "background"
     };
+    this.boxes.set(element, box);
+    return box;
   }
 
   /** stepState's zero-blur inset emphasis marker is itself a solid rectangle. */
@@ -710,9 +907,10 @@ class Measurement {
 
   private decorations(source: FragmentSource): MeasuredDecoration[] {
     const decorations: MeasuredDecoration[] = [];
-    const push = (decoration: MeasuredDecoration): void => {
+    const push = (decoration: MeasuredDecoration, element: Element, ...properties: PaintProperty[]): void => {
       if (decoration.rect.w <= 0 || decoration.rect.h <= 0) return;
       decorations.push(decoration);
+      this.transfer(element, ...properties);
     };
     const seen = new Set<Element>();
     const ownRoot = source.roots.length === 1 ? source.roots[0] : null;
@@ -727,8 +925,10 @@ class Measurement {
       // Inline backgrounds are run highlights; native table cells own their styling.
       if (!inline && !element.matches("td,th")
         && ((box.ownership === "shape" && box.radiusPx === 0) || marker !== null)) {
-        if (element !== ownRoot && (box.fill || box.border)) push({ rect, fill: box.fill, border: box.border });
-        if (marker) push(marker);
+        if (element !== ownRoot && (box.fill || box.border)) push({ rect, fill: box.fill, border: box.border }, element,
+          ...(box.fill ? ["background-color" as const] : []),
+          ...(box.border ? SIDES.map((side) => `border-${side.toLowerCase()}-color` as PaintProperty) : []));
+        if (marker) push(marker, element, "box-shadow");
         const borders = this.borders(element);
         if (!box.border) borders.forEach((border, index) => {
           if (!border) return;
@@ -740,7 +940,7 @@ class Measurement {
               w: vertical ? border.widthPx : rect.w, h: vertical ? rect.h : border.widthPx
             },
             fill: border.color, border: null
-          });
+          }, element, `border-${SIDES[index].toLowerCase()}-color` as PaintProperty);
         });
       }
       for (const child of element.children) visit(child);
@@ -755,8 +955,11 @@ class Measurement {
     let strike = false;
     let baselineShift: MeasuredRunStyle["baselineShift"] = "none";
     let highlight: MeasuredColor | null = null;
+    let highlightOwner: Element | undefined;
+    const decorators: Element[] = [];
     for (let current: Element | null = element; current; current = current.parentElement) {
       const inherited = current === element ? style : this.style(current);
+      if (paragraph && /underline|line-through/.test(inherited.textDecorationLine)) decorators.push(current);
       underline ||= inherited.textDecorationLine.includes("underline");
       strike ||= inherited.textDecorationLine.includes("line-through");
       if (baselineShift === "none" && ["super", "sub"].includes(inherited.verticalAlign)) {
@@ -765,10 +968,11 @@ class Measurement {
       if (!highlight && paragraph && current !== paragraph && paragraph.contains(current)
         && ["inline", "inline-block"].includes(inherited.display) && !current.matches(".code-line")) {
         highlight = this.fill(current);
+        if (highlight) highlightOwner = current;
       }
       if (current === this.slide) break;
     }
-    return {
+    const run: MeasuredRunStyle = {
       fontFamily: style.fontFamily, sizePx: px(style.fontSize, "run font-size"),
       color: this.color(style.color, this.opacity(element)),
       bold: style.fontWeight === "bold" || Number.parseFloat(style.fontWeight) >= 600,
@@ -776,6 +980,10 @@ class Measurement {
       letterSpacingPx: style.letterSpacing === "normal" ? 0 : px(style.letterSpacing, "letter-spacing"),
       baselineShift, highlight
     };
+    // RunBuilder commits only styles that survive whitespace collapse, before
+    // equal styles from different DOM nodes merge into one wire run.
+    this.runPaint.set(run, { highlight: highlightOwner, decorators });
+    return run;
   }
 
   lineHeight(element: Element): number {
@@ -947,12 +1155,13 @@ class RunBuilder {
     else this.collapse(text, style, href);
   }
 
-  finish(style: () => MeasuredRunStyle, code: boolean): MeasuredRun[] {
+  finish(style: () => MeasuredRunStyle, code: boolean, record: (style: MeasuredRunStyle) => void): MeasuredRun[] {
     // One terminal br/pre newline is inert in Chrome, even in a syntax span.
     if (this.breaks && (this.terminal === "br" || (code && this.terminal === "text"))) this.breaks -= 1;
     if (this.breaks) this.runs.push({ text: "", style: style(), href: null, breakBefore: this.breaks });
     const merged: MeasuredRun[] = [];
     for (const run of this.runs) {
+      record(run.style);
       const previous = merged.at(-1);
       if (previous && run.breakBefore === 0 && run.href === previous.href
         && JSON.stringify(run.style) === JSON.stringify(previous.style)) previous.text += run.text;
@@ -1097,7 +1306,8 @@ class TextMeasurement {
       }
     };
     source.nodes.forEach(visit);
-    return { runs: builder.finish(() => style(source.element), source.code), rects, excludedRects, glyphs,
+    return { runs: builder.finish(() => style(source.element), source.code,
+      (runStyle) => this.measurement.recordRunStyle(runStyle)), rects, excludedRects, glyphs,
       revealSkipped };
   }
 
