@@ -11552,6 +11552,12 @@ contexts:
     }
 
     #[test]
+    #[ignore = "requires Chrome; checks unloaded font fallback, locale and terminal document listener"]
+    fn pptx_font_probe_unloadable_face_falls_back() {
+        pptx_capture_tests::run_unloadable_font_probe();
+    }
+
+    #[test]
     #[ignore = "requires real Chrome; verifies PPTX capture cascade and pixels"]
     fn pptx_capture_pixels() {
         pptx_capture_tests::run_pixels();
@@ -11729,8 +11735,9 @@ contexts:
             CdpExportKind::Pptx,
             |client, deadline| {
                 let ratio = artifacts.rendered.settings().aspect_ratio();
+                let device_scale = 2.0;
                 client.set_device_metrics(
-                    cdp::DeviceMetrics::new(ratio.width(), ratio.height(), 2.0)?,
+                    cdp::DeviceMetrics::new(ratio.width(), ratio.height(), device_scale)?,
                     deadline,
                 )?;
                 client.page_enable(deadline)?;
@@ -11753,9 +11760,9 @@ contexts:
                 let measured: PptxMeasurement =
                     serde_json::from_str(&json).into_diagnostic()?;
                 let validated = validate_measurement(&artifacts.rendered, &measured)
-                    .map_err(|error| miette::miette!("{error}"))?;
-                let plan = CapturePlan::new(validated)
-                    .map_err(|error| miette::miette!("{error}"))?;
+                    .map_err(cdp::measurement_error)?;
+                let plan = CapturePlan::new(validated, device_scale)
+                    .map_err(cdp::measurement_error)?;
                 let captured = cdp::execute_pptx_capture(client, plan, deadline)?;
 
                 let font_json = |font: &ResolvedFont| {

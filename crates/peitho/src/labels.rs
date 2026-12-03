@@ -94,7 +94,13 @@ pub fn render_pptx_diagnostic(
             };
             if let Some(detail) = detail {
                 message.push_str(": ");
-                message.push_str(detail);
+                for character in detail.chars() {
+                    if character.is_control() {
+                        message.extend(character.escape_default());
+                    } else {
+                        message.push(character);
+                    }
+                }
             }
             message
         }
@@ -103,6 +109,10 @@ pub fn render_pptx_diagnostic(
             let script = match script { FontScript::Latin => "Latin", FontScript::EastAsian => "East Asian" };
             let others = others.iter().map(|font| format!("{:?}", font.family.as_str())).collect::<Vec<_>>().join(", ");
             format!("{script} font probe for {css_family:?} resolves to {:?}; other glyphs use {others}", selected.family.as_str())
+        }
+        DiagnosticKind::FontVariant { css_family, script, variant, actual, selected } => {
+            let script = match script { FontScript::Latin => "Latin", FontScript::EastAsian => "East Asian" };
+            format!("{script} font variant {variant} for {css_family:?} draws {:?}; the family resolution uses {:?}", actual.family.as_str(), selected.family.as_str())
         }
         DiagnosticKind::CustomFont { family } => format!("font {family:?} is not embedded; recipients without it will see substitution and different line breaks"),
         DiagnosticKind::PrivateSystemFont { family } => format!("PowerPoint cannot use the system UI font {family:?}; it will substitute it with different widths and line breaks; naming a real font in the theme's font-family avoids this"),
@@ -137,6 +147,79 @@ fn decoration_name(kind: peitho_core::pptx::capture::PptxDecorationKind) -> &'st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pptx_decoration_details_escape_terminal_controls() {
+        use peitho_core::pptx::{
+            capture::{CaptureDiagnostic, DiagnosticKind, PptxDecorationKind},
+            measure::MeasurementLocation,
+        };
+        let diagnostic = CaptureDiagnostic {
+            location: MeasurementLocation::Deck,
+            kind: DiagnosticKind::Decoration {
+                kind: PptxDecorationKind::Gradient,
+                detail: Some("page\n\r\t\0\x1b[31m\u{7f}\u{85}".into()),
+            },
+        };
+        let rendered = render_pptx_diagnostic(&diagnostic, LabelStyle::PLAIN);
+        assert!(!rendered.chars().any(char::is_control), "{rendered:?}");
+        assert!(
+            rendered.contains(r"page\n\r\t\u{0}\u{1b}[31m\u{7f}\u{85}"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn pptx_renderer_covers_every_diagnostic_kind() {
+        use peitho_core::pptx::{
+            capture::{
+                CaptureDiagnostic, DiagnosticKind, FontScript, FontVariant, PptxDecorationKind,
+            },
+            design::Typeface,
+            measure::{MeasurementLocation, ResolvedFont},
+        };
+        let actual = ResolvedFont {
+            family: Typeface::new("Actual").unwrap(),
+            custom: false,
+        };
+        let fallback = ResolvedFont {
+            family: Typeface::new("Fallback").unwrap(),
+            custom: true,
+        };
+        let cases = [
+            (DiagnosticKind::RasterizedFragment, false, "rasterized"),
+            (DiagnosticKind::Decoration { kind: PptxDecorationKind::Shadow, detail: Some("paint detail".into()) }, false, "shadow remains in the background: paint detail"),
+            (DiagnosticKind::Decoration { kind: PptxDecorationKind::ClipText, detail: None }, false, "editing the text in PowerPoint"),
+            (DiagnosticKind::PlainTextLink { href: "#local".into() }, false, "link \"#local\" is kept as plain text"),
+            (DiagnosticKind::FontFallback { css_family: "Brand, serif".into(), script: FontScript::EastAsian, selected: actual.clone(), others: vec![fallback.clone()] }, false, "East Asian font probe for \"Brand, serif\" resolves to \"Actual\"; other glyphs use \"Fallback\""),
+            (DiagnosticKind::FontVariant { css_family: "Brand, serif".into(), script: FontScript::Latin, variant: FontVariant { bold: true, italic: true }, actual, selected: fallback }, false, "Latin font variant italic 700 for \"Brand, serif\" draws \"Actual\"; the family resolution uses \"Fallback\""),
+            (DiagnosticKind::CustomFont { family: "Custom".into() }, true, "font \"Custom\" is not embedded"),
+            (DiagnosticKind::PrivateSystemFont { family: ".Private".into() }, true, "PowerPoint cannot use the system UI font \".Private\""),
+            (DiagnosticKind::MissingPageNumber, true, "no editable page number is emitted"),
+        ];
+        for (kind, warning, expected) in cases {
+            let diagnostic = CaptureDiagnostic {
+                location: MeasurementLocation::Page {
+                    key: "intro".into(),
+                    step: 1,
+                },
+                kind,
+            };
+            for style in [LabelStyle::PLAIN, LabelStyle::COLORED] {
+                let rendered = render_pptx_diagnostic(&diagnostic, style);
+                assert!(
+                    rendered.starts_with(if warning {
+                        style.warning()
+                    } else {
+                        style.note()
+                    }),
+                    "{rendered}"
+                );
+                assert!(rendered.contains(expected), "{rendered}");
+                assert_eq!(rendered.matches("slide 'intro' step 1").count(), 1);
+            }
+        }
+    }
 
     #[test]
     fn pptx_diagnostics_render_severity_through_label_style() {

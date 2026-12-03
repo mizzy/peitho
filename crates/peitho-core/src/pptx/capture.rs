@@ -8,8 +8,8 @@ use super::{
     links::{classify_link, LinkTarget},
     measure::{
         fragment_location, FontResolution, FontResolvedMeasurement, InvalidMeasurement,
-        MeasurementLocation, Rect, ResolvedFont, ValidatedContent, ValidatedMeasurement,
-        ValidatedPage, ValidatedParagraph,
+        MeasuredRunStyle, MeasurementLocation, Rect, ResolvedFont, ValidatedContent,
+        ValidatedMeasurement, ValidatedPage, ValidatedParagraph,
     },
 };
 
@@ -207,12 +207,40 @@ pub enum FontScript {
     EastAsian,
 }
 
-/// The first use supplies error context, including for unexpected result keys.
-/// There is exactly one planned key per computed family and present script.
+/// The measurement wire records bold/italic, rather than numeric CSS weights.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct FontVariant {
+    pub bold: bool,
+    pub italic: bool,
+}
+
+impl FontVariant {
+    fn from_style(style: &MeasuredRunStyle) -> Self {
+        Self {
+            bold: style.bold,
+            italic: style.italic,
+        }
+    }
+}
+
+impl std::fmt::Display for FontVariant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} {}",
+            if self.italic { "italic" } else { "normal" },
+            if self.bold { 700 } else { 400 }
+        )
+    }
+}
+
+/// The first use supplies slide language and error context, including for unexpected result keys.
+/// There is one planned key per computed family, present script and used variant.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct FontProbeId {
     pub css_family: String,
     pub script: FontScript,
+    pub variant: FontVariant,
     pub location: MeasurementLocation,
 }
 
@@ -220,6 +248,9 @@ pub struct FontProbeId {
 pub struct FontProbe {
     pub id: FontProbeId,
     pub characters: String,
+    /// Deck occurrences, including repeated characters, rather than unique glyphs.
+    pub character_count: usize,
+    pub locations: Vec<MeasurementLocation>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -273,6 +304,13 @@ pub enum DiagnosticKind {
         selected: ResolvedFont,
         others: Vec<ResolvedFont>,
     },
+    FontVariant {
+        css_family: String,
+        script: FontScript,
+        variant: FontVariant,
+        actual: ResolvedFont,
+        selected: ResolvedFont,
+    },
     CustomFont {
         family: String,
     },
@@ -294,7 +332,8 @@ impl CaptureDiagnostic {
             DiagnosticKind::RasterizedFragment
             | DiagnosticKind::Decoration { .. }
             | DiagnosticKind::PlainTextLink { .. }
-            | DiagnosticKind::FontFallback { .. } => DiagnosticSeverity::Note,
+            | DiagnosticKind::FontFallback { .. }
+            | DiagnosticKind::FontVariant { .. } => DiagnosticSeverity::Note,
             DiagnosticKind::CustomFont { .. }
             | DiagnosticKind::PrivateSystemFont { .. }
             | DiagnosticKind::MissingPageNumber => DiagnosticSeverity::Warning,
@@ -379,12 +418,20 @@ pub struct CapturePlan<'a> {
     rasters: Vec<RasterCapture>,
     backgrounds: Vec<BackgroundCapture>,
     diagnostics: Vec<CaptureDiagnostic>,
+    device_scale: f64,
 }
 
 impl<'a> CapturePlan<'a> {
-    pub fn new(measurement: ValidatedMeasurement<'a>) -> Result<Self, InvalidMeasurement> {
-        let mut characters =
-            BTreeMap::<(&str, FontScript), (BTreeSet<char>, MeasurementLocation)>::new();
+    pub fn new(
+        measurement: ValidatedMeasurement<'a>,
+        device_scale: f64,
+    ) -> Result<Self, InvalidMeasurement> {
+        if !device_scale.is_finite() || device_scale <= 0.0 {
+            return Err(
+                MeasurementLocation::Deck.error("capture device scale must be finite and positive")
+            );
+        }
+        let mut characters = ProbeCharacters::new();
         let mut rasters = Vec::new();
         let mut backgrounds = Vec::new();
         let mut diagnostics = Vec::new();
@@ -450,12 +497,7 @@ impl<'a> CapturePlan<'a> {
                 step: page.step(),
             };
             if let Some(number) = page.page_number() {
-                collect_characters(
-                    &number.style.font_family,
-                    &number.text,
-                    &location,
-                    &mut characters,
-                );
+                collect_characters(&number.style, &number.text, &location, &mut characters);
             } else if page.page_number_enabled() {
                 diagnostics.push(CaptureDiagnostic {
                     location,
@@ -464,23 +506,32 @@ impl<'a> CapturePlan<'a> {
             }
         }
         let mut probes = Vec::new();
-        for (family, location) in measurement.used_font_locations() {
-            if !characters.contains_key(&(family, FontScript::Latin))
-                && !characters.contains_key(&(family, FontScript::EastAsian))
-            {
-                return Err(location.error(format!(
-                    "used CSS family {family:?} has no deck characters to probe"
-                )));
-            }
-            for script in [FontScript::Latin, FontScript::EastAsian] {
-                if let Some((text, location)) = characters.remove(&(family, script)) {
+        for (family, _) in measurement.used_font_locations() {
+            let keys = characters
+                .keys()
+                .filter(|(name, _, _)| *name == family)
+                .copied()
+                .collect::<Vec<_>>();
+            for (_, script, variant) in keys {
+                if let Some(mut text) = characters.remove(&(family, script, variant)) {
+                    if text.characters.is_empty() {
+                        if characters.contains_key(&(family, FontScript::EastAsian, variant)) {
+                            continue;
+                        }
+                        // Empty runs only size empty lines. Probe a single Latin
+                        // A so with_fonts still binds their family without guessing.
+                        text.characters.insert('A');
+                    }
                     probes.push(FontProbe {
                         id: FontProbeId {
                             css_family: family.into(),
                             script,
-                            location,
+                            variant,
+                            location: text.locations[0].clone(),
                         },
-                        characters: text.into_iter().collect(),
+                        characters: text.characters.into_iter().collect(),
+                        character_count: text.count,
+                        locations: text.locations,
                     });
                 }
             }
@@ -491,7 +542,12 @@ impl<'a> CapturePlan<'a> {
             rasters,
             backgrounds,
             diagnostics,
+            device_scale,
         })
+    }
+
+    pub fn device_scale(&self) -> f64 {
+        self.device_scale
     }
 
     pub fn operations(&self) -> impl Iterator<Item = CaptureOperation<'_>> {
@@ -522,12 +578,14 @@ impl<'a> CapturePlan<'a> {
             if captured.clip.width != canvas.w || captured.clip.height != canvas.h {
                 return Err(location.error("background PNG clip differs from the logical canvas"));
             }
-            let scale_x = f64::from(captured.png.width()) / captured.clip.width;
-            let scale_y = f64::from(captured.png.height()) / captured.clip.height;
-            if (scale_x - scale_y).abs() > 1e-6 {
-                return Err(
-                    location.error("background PNG dimensions have inconsistent capture scales")
-                );
+            if (f64::from(captured.png.width()) - captured.clip.width * self.device_scale).abs()
+                > 1e-6
+                || (f64::from(captured.png.height()) - captured.clip.height * self.device_scale)
+                    .abs()
+                    > 1e-6
+            {
+                return Err(location
+                    .error("background PNG dimensions differ from the requested device scale"));
             }
             let page = self
                 .measurement
@@ -537,18 +595,15 @@ impl<'a> CapturePlan<'a> {
                         && page.step() == background.id.step
                 })
                 .expect("background plan comes from the validated pages");
-            let mut seen = BTreeSet::new();
             for decoration in &captured.diagnostics {
                 let location = decoration_location(page, decoration)?;
-                if seen.insert((location.clone(), decoration.kind)) {
-                    diagnostics.push(CaptureDiagnostic {
-                        location,
-                        kind: DiagnosticKind::Decoration {
-                            kind: decoration.kind,
-                            detail: decoration.detail.clone(),
-                        },
-                    });
-                }
+                diagnostics.push(CaptureDiagnostic {
+                    location,
+                    kind: DiagnosticKind::Decoration {
+                        kind: decoration.kind,
+                        detail: decoration.detail.clone(),
+                    },
+                });
             }
         }
         let mut rasters = BTreeMap::new();
@@ -595,6 +650,7 @@ impl<'a> CapturePlan<'a> {
                 },
             );
         }
+        deduplicate_diagnostics(&mut diagnostics);
         Ok(PlannedCapture {
             measurement: self.measurement.with_fonts(fonts)?,
             images: CapturedImages {
@@ -609,16 +665,16 @@ impl<'a> CapturePlan<'a> {
         for id in results.fonts.keys() {
             if !self.probes.iter().any(|probe| probe.id == *id) {
                 return Err(id.location.error(format!(
-                    "extra font probe result for {:?} {:?}",
-                    id.css_family, id.script
+                    "extra font probe result for {:?} {:?} {}",
+                    id.css_family, id.script, id.variant
                 )));
             }
         }
         for probe in &self.probes {
             if !results.fonts.contains_key(&probe.id) {
                 return Err(probe.id.location.error(format!(
-                    "missing font probe result for {:?} {:?}",
-                    probe.id.css_family, probe.id.script
+                    "missing font probe result for {:?} {:?} {}",
+                    probe.id.css_family, probe.id.script, probe.id.variant
                 )));
             }
         }
@@ -660,42 +716,64 @@ impl<'a> CapturePlan<'a> {
     }
 }
 
+#[derive(Default)]
+struct ProbeText {
+    characters: BTreeSet<char>,
+    count: usize,
+    locations: Vec<MeasurementLocation>,
+}
+
+type ProbeCharacters<'a> = BTreeMap<(&'a str, FontScript, FontVariant), ProbeText>;
+
 fn collect_characters<'a>(
-    family: &'a str,
+    style: &'a MeasuredRunStyle,
     text: &str,
     location: &MeasurementLocation,
-    characters: &mut BTreeMap<(&'a str, FontScript), (BTreeSet<char>, MeasurementLocation)>,
+    characters: &mut ProbeCharacters<'a>,
 ) {
-    for character in text.chars() {
+    let family = style.font_family.as_str();
+    let variant = FontVariant::from_style(style);
+    let mut has_characters = false;
+    for character in text.chars().filter(|ch| !matches!(ch, '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}' | '\u{200c}' | '\u{200d}')) {
+        has_characters = true;
         let script = if east_asian(character) {
             FontScript::EastAsian
         } else {
             FontScript::Latin
         };
-        characters
-            .entry((family, script))
-            .or_insert_with(|| (BTreeSet::new(), location.clone()))
-            .0
-            .insert(character);
+        let entry = characters.entry((family, script, variant)).or_default();
+        entry.characters.insert(character);
+        entry.count += 1;
+        if !entry.locations.contains(location) {
+            entry.locations.push(location.clone());
+        }
+    }
+    if !has_characters {
+        let entry = characters
+            .entry((family, FontScript::Latin, variant))
+            .or_default();
+        if !entry.locations.contains(location) {
+            entry.locations.push(location.clone());
+        }
     }
 }
 
 fn east_asian(character: char) -> bool {
     matches!(character, '\u{1100}'..='\u{11ff}' | '\u{2e80}'..='\u{a4cf}' | '\u{a960}'..='\u{a97f}'
         | '\u{ac00}'..='\u{d7ff}' | '\u{f900}'..='\u{faff}' | '\u{fe30}'..='\u{fe4f}'
-        | '\u{ff01}'..='\u{ff60}' | '\u{ff65}'..='\u{ffef}' | '\u{16fe0}'..='\u{18dff}'
+        | '\u{ff01}'..='\u{ffef}' | '\u{16fe0}'..='\u{18dff}'
         | '\u{1aff0}'..='\u{1b2ff}' | '\u{1f200}'..='\u{1f2ff}' | '\u{20000}'..='\u{323af}')
 }
 
 fn collect_paragraphs<'a>(
     paragraphs: &[ValidatedParagraph<'a>],
     location: &MeasurementLocation,
-    characters: &mut BTreeMap<(&'a str, FontScript), (BTreeSet<char>, MeasurementLocation)>,
+    characters: &mut ProbeCharacters<'a>,
     diagnostics: &mut Vec<CaptureDiagnostic>,
 ) -> Result<(), InvalidMeasurement> {
     for paragraph in paragraphs {
         for run in paragraph.runs() {
-            collect_characters(&run.style.font_family, &run.text, location, characters);
+            collect_characters(&run.style, &run.text, location, characters);
             if let Some(href) = &run.href {
                 match classify_link(href)
                     .map_err(|error| location.error(format!("invalid link {href:?}: {error}")))?
@@ -723,7 +801,8 @@ fn resolve_fonts(
     reports: &FontProbeResults,
     diagnostics: &mut Vec<CaptureDiagnostic>,
 ) -> Result<Vec<FontResolution>, InvalidMeasurement> {
-    let mut selected = BTreeMap::new();
+    let mut selected = BTreeMap::<(&str, FontScript), (usize, ResolvedFont)>::new();
+    let mut resolved = Vec::new();
     let mut custom_warned = BTreeSet::new();
     let mut private_warned = BTreeSet::new();
     for probe in probes {
@@ -747,8 +826,8 @@ fn resolve_fonts(
             .collect::<Vec<_>>();
         let Some(font) = fonts.first() else {
             return Err(location.error(format!(
-                "font probe {:?} {:?} reported no drawn glyphs",
-                probe.id.css_family, probe.id.script
+                "font probe {:?} {:?} {} reported no drawn glyphs",
+                probe.id.css_family, probe.id.script, probe.id.variant
             )));
         };
         if fonts.len() > 1 {
@@ -781,16 +860,44 @@ fn resolve_fonts(
                 });
             }
         }
-        selected.insert(
-            (probe.id.css_family.as_str(), probe.id.script),
-            font.clone(),
-        );
+        let choice = selected
+            .entry((probe.id.css_family.as_str(), probe.id.script))
+            .or_insert_with(|| (probe.character_count, font.clone()));
+        // CDP chooses the actual font within each variant/script. When the
+        // family-wide contract needs one answer, prefer the variant used for
+        // the most deck characters (not the most distinct probe characters).
+        // Equal coverage retains the first planned variant deterministically.
+        if probe.character_count > choice.0 {
+            *choice = (probe.character_count, font.clone());
+        }
+        resolved.push((probe, font.clone()));
+    }
+    for (probe, actual) in resolved {
+        let chosen = &selected[&(probe.id.css_family.as_str(), probe.id.script)].1;
+        if actual.family != chosen.family {
+            for location in &probe.locations {
+                diagnostics.push(CaptureDiagnostic {
+                    location: location.clone(),
+                    kind: DiagnosticKind::FontVariant {
+                        css_family: probe.id.css_family.clone(),
+                        script: probe.id.script,
+                        variant: probe.id.variant,
+                        actual: actual.clone(),
+                        selected: chosen.clone(),
+                    },
+                });
+            }
+        }
     }
     measurement
         .used_font_locations()
         .map(|(family, location)| {
-            let latin = selected.get(&(family, FontScript::Latin));
-            let east_asian = selected.get(&(family, FontScript::EastAsian));
+            let latin = selected
+                .get(&(family, FontScript::Latin))
+                .map(|(_, font)| font);
+            let east_asian = selected
+                .get(&(family, FontScript::EastAsian))
+                .map(|(_, font)| font);
             // A family containing only CJK still needs DrawingML's required Latin
             // entry. Reuse its actual CJK resolution without inventing probe text.
             let latin = latin.or(east_asian).ok_or_else(|| {
@@ -805,6 +912,40 @@ fn resolve_fonts(
             })
         })
         .collect()
+}
+
+fn deduplicate_diagnostics(diagnostics: &mut Vec<CaptureDiagnostic>) {
+    let mut seen = BTreeMap::<MeasurementLocation, Vec<DiagnosticKind>>::new();
+    diagnostics.retain(|diagnostic| {
+        if !matches!(
+            diagnostic.kind,
+            DiagnosticKind::RasterizedFragment
+                | DiagnosticKind::PlainTextLink { .. }
+                | DiagnosticKind::MissingPageNumber
+                | DiagnosticKind::Decoration { .. }
+                | DiagnosticKind::FontVariant { .. }
+        ) {
+            return true;
+        }
+        let mut logical = diagnostic.location.clone();
+        match &mut logical {
+            MeasurementLocation::Deck => (),
+            MeasurementLocation::Page { step, .. }
+            | MeasurementLocation::PageNumber { step, .. }
+            | MeasurementLocation::Slot { step, .. } => *step = 0,
+            MeasurementLocation::Fragment { step, line, .. } => {
+                *step = 0;
+                *line = None;
+            }
+        }
+        let kinds = seen.entry(logical).or_default();
+        if kinds.contains(&diagnostic.kind) {
+            false
+        } else {
+            kinds.push(diagnostic.kind.clone());
+            true
+        }
+    });
 }
 
 fn decoration_location(

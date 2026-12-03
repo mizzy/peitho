@@ -909,6 +909,32 @@ line breaks.
   back), the font that drew the most glyphs is the resolution and a `note:`
   names the others; a tie is broken by the reported order being unusable
   (not document order), so by family name, and the note still lists all.
+- **A probe is drawn exactly as the text it stands for.** Measured
+  2026-12-03 (Chrome 158, `<html lang="zh-CN">`): a probe styled
+  `all: initial` computes `-webkit-locale: auto` while the paragraph beside it
+  computes `"zh-CN"`, even with a `lang` attribute on the probe itself, and
+  Chrome picks the Han fallback and the generic families by locale. The probe
+  therefore sits under `<body>`, inherits the deck language, and sets only
+  the `font` shorthand (style, weight, size, family list) and its own
+  positioning. Its identity is (CSS family, script class, bold, italic) for
+  every combination the deck uses; one `FontResolution` per CSS family is the
+  answer that covers the most deck characters, and a `note:` names any
+  variant that resolved to a different actual family.
+- Measured the same day: `document.fonts.load()` rejects (`NetworkError`)
+  when a matching `@font-face` cannot load, while the page simply draws the
+  fallback and the measurement document's terminal error listener is not
+  tripped. The probe ignores that rejection; the platform-font report is the
+  only authority, so an unloadable web font resolves to the fallback Chrome
+  drew.
+- Script classes: CJK, kana, Hangul and the halfwidth/fullwidth forms
+  (including U+FF61–FF64) are East Asian; everything else is probed as Latin.
+  Variation selectors and joiners are not probed. A family used only by empty
+  runs is probed with `A` (it only sizes empty lines).
+- Planning diagnostics are reported once per logical slide and fragment, not
+  once per reveal-step page.
+- Open measurement for Task 13: with `lang: ja`, Chrome draws the generic
+  `monospace` with `Osaka` (Osaka-Mono's family name) on macOS; how
+  PowerPoint draws a typeface named `Osaka` is not measured yet.
 
 ## CLI
 

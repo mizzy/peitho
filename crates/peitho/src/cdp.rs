@@ -14,7 +14,10 @@ use serde_json::{json, Value};
 use tungstenite::{protocol::WebSocketConfig, Message, WebSocket};
 
 mod pptx;
-pub use pptx::execute_pptx_capture;
+pub use pptx::{
+    execute_pptx_capture, measurement_error, probe_font as probe_pptx_font,
+    PptxMeasurementDiagnostic,
+};
 
 pub const DEVTOOLS_PORT_FILE: &str = "DevToolsActivePort";
 const HTTP_RESPONSE_LIMIT: usize = 1024 * 1024;
@@ -1163,6 +1166,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pptx_font_probe_preserves_language_and_waits_for_failed_faces() {
+        use peitho_core::pptx::{
+            capture::{FontProbe, FontProbeId, FontScript},
+            measure::MeasurementLocation,
+        };
+        let probe = FontProbe {
+            id: FontProbeId {
+                css_family: "Brand, sans-serif".into(),
+                script: FontScript::EastAsian,
+                variant: Default::default(),
+                location: MeasurementLocation::PageNumber {
+                    key: "zh".into(),
+                    step: 1,
+                },
+            },
+            characters: "漢".into(),
+            character_count: 1,
+            locations: vec![],
+        };
+        let expression = pptx::font_probe_expression(&probe);
+        assert!(!expression.contains("all:"), "{expression}");
+        assert!(expression.contains("setProperty('font',"), "{expression}");
+        assert!(
+            expression.contains("normal 400 32px Brand, sans-serif"),
+            "{expression}"
+        );
+        assert!(expression.contains("document.body.append(node)"));
+        assert!(expression.contains("closest('[lang]')"));
+        assert!(expression.contains("catch"));
+        assert!(expression.contains("await document.fonts.ready"));
+        assert!(
+            !expression.contains("node.remove()"),
+            "Rust owns probe removal"
+        );
+    }
+
+    #[test]
     fn pptx_font_probes_query_exact_text_subtrees_and_preserve_custom() {
         use peitho_core::pptx::{
             capture::{FontProbe, FontProbeId, FontScript},
@@ -1178,6 +1218,7 @@ mod tests {
                     id: FontProbeId {
                         css_family: "Missing, Custom, sans-serif".into(),
                         script,
+                        variant: Default::default(),
                         location: MeasurementLocation::Slot {
                             key: "probe".into(),
                             step: 0,
@@ -1185,6 +1226,8 @@ mod tests {
                         },
                     },
                     characters: characters.into(),
+                    character_count: characters.chars().count(),
+                    locations: vec![],
                 },
                 family,
                 custom,
@@ -1230,6 +1273,308 @@ mod tests {
             assert_eq!(reports[1].fonts[0].font.family.as_str(), "Actual Japanese");
             assert!(!reports[1].fonts[0].font.custom);
         });
+    }
+
+    #[test]
+    fn pptx_font_probe_failure_always_uses_one_rust_cleanup() {
+        use peitho_core::pptx::{
+            capture::{FontProbe, FontProbeId, FontScript, FontVariant},
+            measure::MeasurementLocation,
+        };
+        let probe = FontProbe {
+            id: FontProbeId {
+                css_family: "Brand, sans-serif".into(),
+                script: FontScript::Latin,
+                variant: FontVariant {
+                    bold: true,
+                    italic: true,
+                },
+                location: MeasurementLocation::Page {
+                    key: "intro".into(),
+                    step: 1,
+                },
+            },
+            characters: "Text".into(),
+            character_count: 4,
+            locations: vec![],
+        };
+        for evaluation_fails in [true, false] {
+            let mut steps = vec![CdpStep::evaluation(
+                &pptx::font_probe_expression(&probe),
+                if evaluation_fails {
+                    json!({"result":{"exceptionDetails":{"text":"probe creation failed"}}})
+                } else {
+                    json!({"result":{"result":{"type":"boolean","value":true}}})
+                },
+            )];
+            if !evaluation_fails {
+                steps.extend([
+                    CdpStep::result(
+                        "DOM.querySelector",
+                        json!({"nodeId":1,"selector":pptx::FONT_PROBE_SELECTOR}),
+                        json!({"nodeId":2}),
+                    ),
+                    CdpStep::result(
+                        "CSS.getPlatformFontsForNode",
+                        json!({"nodeId":2}),
+                        json!({"fonts":[]}),
+                    ),
+                ]);
+            }
+            steps.push(CdpStep::evaluation(
+                pptx::REMOVE_FONT_PROBE,
+                json!({"result":{"result":{"type":"object","subtype":"null","value":null}}}),
+            ));
+            with_cdp_peer(steps, |client, deadline| {
+                let error = pptx::probe_font(
+                    client,
+                    NodeId(NonZeroU32::new(1).unwrap()),
+                    &probe,
+                    deadline,
+                )
+                .unwrap_err();
+                let message = error.to_string();
+                assert!(
+                    message.contains(if evaluation_fails {
+                        "probe creation failed"
+                    } else {
+                        "no platform fonts"
+                    }),
+                    "{message}"
+                );
+                assert!(!message.contains("disappeared"), "{message}");
+                assert!(
+                    !message.contains("removing the PPTX font probe"),
+                    "{message}"
+                );
+            });
+        }
+    }
+
+    // The image resolver's required callback returns the core BuildError type.
+    #[allow(clippy::result_large_err)]
+    fn pptx_executor_test_deck() -> peitho_core::Deck<peitho_core::Rendered> {
+        use peitho_core::{
+            code_images::{EmbedRenderParams, EmbedRenderer, OEmbedFetcher, SvgRunner},
+            domain::CodeImageCommand,
+        };
+        struct Unused;
+        impl SvgRunner for Unused {
+            fn run(&self, _: &CodeImageCommand, _: &str) -> peitho_core::Result<Vec<u8>> {
+                unreachable!()
+            }
+        }
+        impl EmbedRenderer for Unused {
+            fn render(&self, _: &str, _: EmbedRenderParams) -> peitho_core::Result<Vec<u8>> {
+                unreachable!()
+            }
+        }
+        impl OEmbedFetcher for Unused {
+            fn fetch(&self, _: &str) -> peitho_core::Result<String> {
+                unreachable!()
+            }
+            fn fetch_discovery_page(&self, _: &str) -> peitho_core::Result<Vec<u8>> {
+                unreachable!()
+            }
+            fn fetch_discovered_oembed(&self, _: &str) -> peitho_core::Result<Vec<u8>> {
+                unreachable!()
+            }
+            fn fetch_thumbnail(&self, _: &str) -> peitho_core::Result<Vec<u8>> {
+                unreachable!()
+            }
+        }
+        let source = "# Title\n";
+        let highlighter = peitho_core::highlight::Highlighter::defaults();
+        let temp = tempfile::tempdir().unwrap();
+        let parsed = peitho_core::parse_deck_and_transform(
+            source,
+            peitho_core::parse_frontmatter(source).unwrap(),
+            &highlighter,
+            peitho_core::Audience::Public,
+            &Unused,
+            &Unused,
+            &Unused,
+            &temp.path().join("code"),
+            &temp.path().join("embeds"),
+        )
+        .unwrap();
+        let layout = peitho_core::parse_layout(
+            "test",
+            r#"<section><h1><slot name="title" accepts="inline" arity="1"></slot></h1></section>"#,
+        )
+        .unwrap();
+        let checked =
+            peitho_core::check_deck(peitho_core::map_by_convention(parsed, &layout).unwrap())
+                .unwrap();
+        let (resolved, _) = peitho_core::resolve_image_paths(checked, |_| unreachable!()).unwrap();
+        peitho_core::render_deck(
+            resolved,
+            &highlighter,
+            peitho_core::ThemeCss::new(String::new()),
+            peitho_core::EditAnnotations::Off,
+            &peitho_core::LayoutAssets::default(),
+        )
+        .unwrap()
+    }
+
+    fn pptx_executor_test_measurement() -> peitho_core::pptx::measure::PptxMeasurement {
+        serde_json::from_str(r#"{
+            "canvas":{"w":1280,"h":720}, "pages":[{"key":"title","step":0,"pageNumber":null,"slots":[{
+                "name":"title", "frame":{"x":0,"y":0,"w":600,"h":100}, "fragments":[{
+                    "id":"title:0","rect":{"x":0,"y":0,"w":600,"h":100},"decorations":[],
+                    "box":{"fill":null,"border":null,"radiusPx":0,"ownership":"shape"},
+                    "content":{"kind":"text","paragraphs":[{
+                        "align":"left","level":0,"list":null,"marginLeftPx":0,"spaceBeforePx":0,"linePitchPx":32,
+                        "runs":[{"text":"Title","href":null,"breakBefore":0,"style":{
+                            "fontFamily":"Brand, sans-serif","sizePx":24,"color":{"r":0,"g":0,"b":0,"a":1},
+                            "bold":false,"italic":false,"underline":false,"strike":false,
+                            "letterSpacingPx":0,"baselineShift":"none","highlight":null
+                        }}]
+                    }]}
+                }]
+            }]}]
+        }"#).unwrap()
+    }
+
+    #[test]
+    fn pptx_executor_fixture_has_one_probe_and_one_background() {
+        use peitho_core::pptx::{
+            capture::{CaptureOperation, CapturePlan},
+            measure::validate_measurement,
+        };
+        let deck = pptx_executor_test_deck();
+        let measured = pptx_executor_test_measurement();
+        let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 2.0).unwrap();
+        let phases = plan
+            .operations()
+            .map(|operation| match operation {
+                CaptureOperation::Probe(_) => "probe",
+                CaptureOperation::Background(_) => "background",
+                CaptureOperation::Raster(_) => panic!("fixture has no rasters"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(phases, ["probe", "background"]);
+    }
+
+    #[test]
+    fn pptx_executor_prefixes_locations_once_and_keeps_plan_error_sources() {
+        use peitho_core::pptx::{
+            capture::{CaptureOperation, CapturePlan},
+            measure::{validate_measurement, InvalidMeasurement, MeasurementLocation},
+        };
+        let deck = pptx_executor_test_deck();
+        let measured = pptx_executor_test_measurement();
+        for failure in ["probe", "background JSON", "plan"] {
+            let plan =
+                CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 2.0).unwrap();
+            let probe = plan
+                .operations()
+                .find_map(|operation| match operation {
+                    CaptureOperation::Probe(probe) => Some(probe),
+                    _ => None,
+                })
+                .unwrap();
+            let mut steps = vec![
+                CdpStep::result("DOM.enable", json!({}), json!({})),
+                CdpStep::result("CSS.enable", json!({}), json!({})),
+                CdpStep::result("DOM.getDocument", json!({}), json!({"root":{"nodeId":1}})),
+                CdpStep::attribute(
+                    pptx::ERROR_EXPRESSION,
+                    json!({"result":{"result":{"type":"object","subtype":"null","value":null}}}),
+                ),
+                CdpStep::evaluation(
+                    &pptx::font_probe_expression(probe),
+                    if failure == "probe" {
+                        json!({"result":{"exceptionDetails":{"text":"probe creation failed"}}})
+                    } else {
+                        json!({"result":{"result":{"type":"boolean","value":true}}})
+                    },
+                ),
+            ];
+            if failure != "probe" {
+                steps.extend([
+                    CdpStep::result("DOM.querySelector", json!({"nodeId":1,"selector":pptx::FONT_PROBE_SELECTOR}), json!({"nodeId":2})),
+                    CdpStep::result("CSS.getPlatformFontsForNode", json!({"nodeId":2}), json!({"fonts":[{"familyName":"Actual","isCustomFont":false,"glyphCount":5}]})),
+                ]);
+            }
+            steps.push(CdpStep::evaluation(
+                pptx::REMOVE_FONT_PROBE,
+                json!({"result":{"result":{"type":"object","subtype":"null","value":null}}}),
+            ));
+            if failure != "probe" {
+                for _ in 0..2 {
+                    steps.push(CdpStep::attribute(pptx::ERROR_EXPRESSION, json!({"result":{"result":{"type":"object","subtype":"null","value":null}}})));
+                }
+                let background = plan
+                    .operations()
+                    .find_map(|operation| match operation {
+                        CaptureOperation::Background(background) => Some(background),
+                        _ => None,
+                    })
+                    .unwrap();
+                let identity = serde_json::to_string(&background.id).unwrap();
+                let value = if failure == "background JSON" {
+                    "not JSON".into()
+                } else {
+                    json!({"key":"title","step":0,"clip":{"x":0,"y":0,"width":1280,"height":720},"diagnostics":[]}).to_string()
+                };
+                steps.push(CdpStep::evaluation(
+                    &format!(
+                        "document[Symbol.for('peitho.pptx.measure')].prepareBackground({identity})"
+                    ),
+                    json!({"result":{"result":{"type":"string","value":value}}}),
+                ));
+                if failure == "plan" {
+                    steps.extend([
+                        CdpStep::result(
+                            "Page.captureScreenshot",
+                            PngCaptureRequest::new(
+                                ScreenshotClip::new(0.0, 0.0, 1280.0, 720.0).unwrap(),
+                            )
+                            .parameters(),
+                            json!({"data":base64::engine::general_purpose::STANDARD.encode(test_png())}),
+                        ),
+                        CdpStep::attribute(pptx::ERROR_EXPRESSION, json!({"result":{"result":{"type":"object","subtype":"null","value":null}}})),
+                    ]);
+                }
+            }
+            steps.extend([
+                CdpStep::result("Page.navigate", json!({"url":"about:blank"}), json!({"frameId":"discarded"})),
+                CdpStep::attribute("location.href === 'about:blank' && document.readyState === 'complete' ? '' : null", json!({"result":{"result":{"type":"string","value":""}}})),
+            ]);
+            with_cdp_peer(steps, |client, deadline| {
+                let error = execute_pptx_capture(client, plan, deadline).unwrap_err();
+                let message = error.to_string();
+                assert_eq!(
+                    message.matches("slide 'title' step 0").count(),
+                    1,
+                    "{message}"
+                );
+                if failure == "plan" {
+                    let source = error
+                        .chain()
+                        .find_map(|source| source.downcast_ref::<InvalidMeasurement>())
+                        .unwrap();
+                    assert_eq!(
+                        source.location,
+                        MeasurementLocation::Page {
+                            key: "title".into(),
+                            step: 0
+                        }
+                    );
+                    assert!(source.message.contains("scale"), "{source}");
+                } else {
+                    assert!(
+                        message.contains(if failure == "probe" {
+                            "probe creation failed"
+                        } else {
+                            "invalid PPTX capture JSON"
+                        }),
+                        "{message}"
+                    );
+                }
+            });
+        }
     }
 
     #[test]
