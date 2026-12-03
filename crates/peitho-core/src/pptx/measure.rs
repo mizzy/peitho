@@ -162,11 +162,14 @@ pub struct MeasuredPage {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MeasuredSlot {
     pub name: String,
-    /// Finite geometry with nonnegative extents; any slot may have a zero-sized frame.
-    /// Slots deleted by ordinary rendering (no retained IR fragments) must use
-    /// {x:0,y:0,w:0,h:0}; a merely reveal-hidden slot is not deleted.
-    /// A zero-size frame carries no position and is reported as {x:0,y:0,w:0,h:0}.
-    pub frame: Rect,
+    /// The slot's frame box (the block ancestor's content box for inline slots).
+    /// If the frame element generates no box, use the union of measured fragment
+    /// root rects. Explicit null when neither has a box, including IR-empty slots
+    /// deleted by ordinary rendering. A reveal-hidden slot may still have a box.
+    /// Non-null frames must be finite, with positive width and nonnegative height;
+    /// a zero-size frame cannot represent a box.
+    #[serde(deserialize_with = "required_option")]
+    pub frame: Option<Rect>,
     /// Exactly the visible IR fragments in IR order, with stable `<slot>:<n>` ids.
     pub fragments: Vec<MeasuredFragment>,
 }
@@ -200,7 +203,8 @@ pub struct MeasuredFragment {
 /// Finite CSS-pixel geometry relative to the slide. Offsets may be negative.
 /// Extents are nonnegative. Cell, decoration and page-number rectangles require
 /// strictly positive width and height; fragment rectangles follow their IR
-/// content requirements. Any slot frame may be zero-sized.
+/// content requirements. Non-null slot frames require positive width and
+/// nonnegative height; absent slot boxes use null on MeasuredSlot.
 #[cfg_attr(any(test, feature = "ts-bindings"), derive(ts_rs::TS))]
 #[cfg_attr(
     any(test, feature = "ts-bindings"),
@@ -1588,17 +1592,12 @@ fn validate_page<'a>(
         if measured_slot.name != name {
             return Err(location.error("slot order differs from layout declaration order"));
         }
-        validate_rect(measured_slot.frame, false, "slot frame", &location)?;
-        if empty
-            && measured_slot.frame
-                != (Rect {
-                    x: 0.0,
-                    y: 0.0,
-                    w: 0.0,
-                    h: 0.0,
-                })
-        {
-            return Err(location.error("deleted empty slot must have a zero frame"));
+        if empty && measured_slot.frame.is_some() {
+            return Err(location.error("deleted empty slot must have a null frame"));
+        }
+        if let Some(frame) = measured_slot.frame {
+            validate_rect(frame, false, "slot frame", &location)?;
+            positive(frame.w, "slot frame width", &location)?;
         }
         let expected: Vec<_> = measurement_fragments(ir_name, source_slot)
             .filter(|(_, fragment)| visible(fragment, page.step, mode))
@@ -1676,7 +1675,7 @@ fn validate_page<'a>(
         slots.push(ValidatedSlot {
             name: ir_name,
             source: source_slot,
-            frame: (!empty).then_some(measured_slot.frame),
+            frame: measured_slot.frame,
             fragments,
         });
     }
@@ -2375,7 +2374,18 @@ fn register_family<'a>(
     location: &MeasurementLocation,
     families: &mut Vec<UsedFamily<'a>>,
 ) -> usize {
-    if let Some(index) = families.iter().position(|family| family.name == name) {
+    if let Some((index, family)) = families
+        .iter_mut()
+        .enumerate()
+        .find(|(_, family)| family.name == name)
+    {
+        // Page locations are root-only uses. If content later uses the same CSS
+        // family, diagnostics must name that content rather than an earlier root.
+        if matches!(family.location, MeasurementLocation::Page { .. })
+            && !matches!(location, MeasurementLocation::Page { .. })
+        {
+            family.location = location.clone();
+        }
         return index;
     }
     let index = families.len();

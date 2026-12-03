@@ -140,6 +140,14 @@ fn capture_pixels(
         .map_err(|error| miette::miette!("{error}"))?;
     assert_eq!(measurement.pages.len(), 1);
     let page = &measurement.pages[0];
+    assert!(client.evaluate_json::<bool>(
+        "(() => { const slot = document.querySelector('.slot-image'); return getComputedStyle(slot).display === 'contents' && slot.getClientRects().length === 0; })()",
+        deadline,
+    )?);
+    let image_slot = page.slots.iter().find(|slot| slot.name == "image").unwrap();
+    let image_union = image_slot.fragments[0].rect;
+    assert!(image_union.w > 0.0 && image_union.h > 0.0);
+    assert_eq!(image_slot.frame, Some(image_union));
     #[derive(serde::Deserialize)]
     struct Geometry {
         clip: PptxTestClip,

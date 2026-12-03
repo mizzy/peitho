@@ -21,15 +21,60 @@ use peitho_core::pptx::capture::{
 use peitho_core::pptx::links::{LinkTarget, PlainTextReason};
 
 #[test]
+fn pptx_nonempty_slot_can_have_a_required_null_frame() {
+    let deck = render(BASELINE);
+    let mut value = serde_json::to_value(baseline()).unwrap();
+    value["pages"][0]["slots"][0]["frame"] = Value::Null;
+    let measured: PptxMeasurement = serde_json::from_value(value.clone()).unwrap();
+    let valid = validate_measurement(&deck, &measured).unwrap();
+    assert!(valid
+        .pages()
+        .next()
+        .unwrap()
+        .slots()
+        .next()
+        .unwrap()
+        .frame()
+        .is_none());
+    value["pages"][0]["slots"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("frame");
+    assert!(serde_json::from_value::<PptxMeasurement>(value).is_err());
+}
+
+#[test]
+fn pptx_non_null_slot_frame_requires_positive_width_and_nonnegative_height() {
+    let deck = render(BASELINE);
+    for (width, height, valid) in [
+        (0.0, 10.0, false),
+        (0.0, 0.0, false),
+        (1.0, 0.0, true),
+        (1.0, -1.0, false),
+    ] {
+        let mut value = serde_json::to_value(baseline()).unwrap();
+        value["pages"][0]["slots"][0]["frame"]["w"] = json!(width);
+        value["pages"][0]["slots"][0]["frame"]["h"] = json!(height);
+        let measured: PptxMeasurement = serde_json::from_value(value).unwrap();
+        let result = validate_measurement(&deck, &measured);
+        assert_eq!(
+            result.is_ok(),
+            valid,
+            "width {width}, height {height}: {result:?}"
+        );
+    }
+}
+
+#[test]
 fn pptx_empty_slot_frames_match_ordinary_render_deletion() {
     let deck = render(BASELINE);
     let mut measured = baseline();
-    measured.pages[0].slots[3].frame.w = 100.0;
+    measured.pages[0].slots[3].frame = Some(serde_json::from_value(rect()).unwrap());
     reject(
         &deck,
         &measured,
         at_slot("intro", 0, "image"),
-        "deleted empty slot must have a zero frame",
+        "deleted empty slot must have a null frame",
     );
 
     let deck =
@@ -44,8 +89,7 @@ fn pptx_empty_slot_frames_match_ordinary_render_deletion() {
         ),
     ]);
     // An existing slot with reveal-hidden fragments may keep a positive frame.
-    measured.pages[0].slots[1].frame.w = 100.0;
-    measured.pages[0].slots[1].frame.h = 100.0;
+    measured.pages[0].slots[1].frame = Some(serde_json::from_value(rect()).unwrap());
     validate_measurement(&deck, &measured).unwrap();
 }
 
@@ -1013,11 +1057,7 @@ fn pptx_validated_pairing_keeps_page_slot_and_ir_order() {
             ["title", "body", "code", "image"]
         );
         for (slot_index, slot) in page.slots().enumerate() {
-            assert_eq!(
-                slot.frame(),
-                (!slot.source().fragments().is_empty())
-                    .then_some(m.pages[step].slots[slot_index].frame)
-            );
+            assert_eq!(slot.frame(), m.pages[step].slots[slot_index].frame);
         }
         let body = page.slots().nth(1).unwrap();
         let source = deck.slides()[0]

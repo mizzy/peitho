@@ -4,12 +4,14 @@ import type { Rect } from "./Rect";
 
 export type MeasuredSlot = { name: string, 
 /**
- * Finite geometry with nonnegative extents; any slot may have a zero-sized frame.
- * Slots deleted by ordinary rendering (no retained IR fragments) must use
- * {x:0,y:0,w:0,h:0}; a merely reveal-hidden slot is not deleted.
- * A zero-size frame carries no position and is reported as {x:0,y:0,w:0,h:0}.
+ * The slot's frame box (the block ancestor's content box for inline slots).
+ * If the frame element generates no box, use the union of measured fragment
+ * root rects. Explicit null when neither has a box, including IR-empty slots
+ * deleted by ordinary rendering. A reveal-hidden slot may still have a box.
+ * Non-null frames must be finite, with positive width and nonnegative height;
+ * a zero-size frame cannot represent a box.
  */
-frame: Rect, 
+frame: Rect | null, 
 /**
  * Exactly the visible IR fragments in IR order, with stable `<slot>:<n>` ids.
  */

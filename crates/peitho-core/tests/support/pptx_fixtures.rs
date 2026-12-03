@@ -107,6 +107,8 @@ pub fn design_input() -> DesignInput {
                 followed_hyperlink: OpaqueColor::new(0x7c, 0x3a, 0xed),
             },
         },
+        text_style(),
+        title.content.text_styles().unwrap().first().clone(),
         LayoutInput::new(
             Name::new("Title & Body").unwrap(),
             Some(PngBytes::new(BACKGROUND).unwrap()),

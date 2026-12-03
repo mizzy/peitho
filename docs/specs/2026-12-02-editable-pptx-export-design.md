@@ -379,13 +379,16 @@ common title length".
 - Consequence checked by the Task 21 manual list: "Reset Slide" keeps a title
   on one line, and a new slide created from the layout has full-width
   placeholders.
-- **An empty slot has no frame** (review 2026-12-03). A slot with no retained
-  fragments has no DOM element, so its measurement is the absence of a frame,
-  not a zero rectangle: the validated slot exposes the frame as an option,
-  empty slots do not vote for the layout's geometry, and no transform
-  override is written for them. In the first implementation the zero frames
-  of the slides without code made the `code` placeholder of
-  `title-body-code` 0×0 at the origin.
+- **A slot without a box has no frame** (review 2026-12-03). The frame is an
+  option on the wire. A slot with no retained fragments has no DOM element,
+  and a filled slot can still generate no box (`display: contents`, as
+  `.slot-shot` in the peitho-tour theme): then the frame is the union of its
+  fragment rectangles, and when nothing has a box it is absent. An absent
+  frame is never a zero rectangle: it does not vote for the layout's
+  geometry and gets no transform override. Twice in review a zero frame
+  voted: first for slots with no fragments (the `code` placeholder of
+  `title-body-code` became 0×0 at the origin), then for the box-less filled
+  slot, because the first fix asked "has fragments?" instead of "has a box?".
 - A slot that no slide of the deck fills has no measurement at all. v1 writes
   no placeholder for it in that layout and says so with a `note:` naming the
   layout and slot (measuring empty layouts is the open theme-export question
@@ -400,7 +403,10 @@ common title length".
   alignment). Its CSS family is a used family and is probed like any other.
   The modal root style supplies the theme's minor font and the default text
   style of a placeholder level no slide uses, so a deck with no text (or no
-  body text) exports without an invented 24pt default.
+  body text) exports without an invented 24pt default. The master's body and
+  other text styles come from the same root style and its title style from
+  the modal title text (the root style when no slide has a title); only the
+  notes master keeps PowerPoint's notes default, which is not slide content.
 - **Theme colours are derived, never invented** (the 12 slots are required by
   the format): `dk1` is the modal text colour, `lt1` the most frequent pixel
   of the modal background of the most used layout, `dk2`/`lt2` repeat them,
@@ -636,7 +642,11 @@ position on open.
   insets, so padding must not offset the text), the run style, the text
   alignment and the line pitch. None of these has a default; the first
   implementation wrote a fixed left alignment and 30pt line spacing for the
-  base theme's 18px number. A theme that draws the number some other way gives
+  base theme's 18px number. A pseudo-element is measured only when
+  it is a block-flow box, where `text-align` says where the text is; a flex
+  or grid pseudo (`justify-content: center`) or an unsupported direction is
+  "not measured" and takes the warning path below. Its transform override
+  follows the slot rule: `(x, y, w)` compared, height the maximum. A theme that draws the number some other way gives
   no measurement; export then emits no page number and says so with a
   `warning:` (never silently).
 - A slide with `page_number: false` has no `sldNum` shape.

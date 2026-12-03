@@ -10,7 +10,7 @@ use super::package::SplitXml;
 const COLOR_MAP: &str = "<p:clrMap bg1=\"lt1\" tx1=\"dk1\" bg2=\"lt2\" tx2=\"dk2\" accent1=\"accent1\" accent2=\"accent2\" accent3=\"accent3\" accent4=\"accent4\" accent5=\"accent5\" accent6=\"accent6\" hlink=\"hlink\" folHlink=\"folHlink\"/>";
 
 pub(super) fn presentation(input: &DesignInput) -> String {
-    format!("<p:sldSz cx=\"{}\" cy=\"{}\"/><p:notesSz cx=\"6858000\" cy=\"9144000\"/><p:defaultTextStyle>{}</p:defaultTextStyle>", input.slide_size().width(), input.slide_size().height(), text_styles(&default_styles(input, false, 2400)))
+    format!("<p:sldSz cx=\"{}\" cy=\"{}\"/><p:notesSz cx=\"6858000\" cy=\"9144000\"/><p:defaultTextStyle>{}</p:defaultTextStyle>", input.slide_size().width(), input.slide_size().height(), text_styles(&default_styles(input, input.root_style())))
 }
 
 pub(super) fn slide_master(input: &DesignInput) -> SplitXml {
@@ -19,14 +19,14 @@ pub(super) fn slide_master(input: &DesignInput) -> SplitXml {
         background(input)
     );
     let mut after_ids = String::from("<p:txStyles>");
-    for (tag, heading, size) in [
-        ("titleStyle", true, 4400),
-        ("bodyStyle", false, 2400),
-        ("otherStyle", false, 2400),
+    for (tag, style) in [
+        ("titleStyle", input.title_style()),
+        ("bodyStyle", input.root_style()),
+        ("otherStyle", input.root_style()),
     ] {
         after_ids.push_str(&format!(
             "<p:{tag}>{}</p:{tag}>",
-            text_styles(&default_styles(input, heading, size))
+            text_styles(&default_styles(input, style))
         ));
     }
     after_ids.push_str("</p:txStyles>");
@@ -34,7 +34,7 @@ pub(super) fn slide_master(input: &DesignInput) -> SplitXml {
 }
 
 pub(super) fn notes_master(input: &DesignInput) -> String {
-    let styles = default_styles(input, false, 1200);
+    let styles = default_styles(input, &notes_default_style(input));
     let mut shapes = String::new();
     // Notes pages use a fixed portrait size and the shared notes-body identity.
     for (index, kind, label, frame, text_styles) in [
@@ -87,25 +87,27 @@ fn background(input: &DesignInput) -> String {
     )
 }
 
-fn default_styles(input: &DesignInput, heading: bool, size: u32) -> TextStyles {
-    let fonts = if heading {
-        &input.theme().fonts.major
-    } else {
-        &input.theme().fonts.minor
-    };
-    let style = TextStyle {
-        font_size: FontSize::new(size).expect("constant font size is in range"),
+fn notes_default_style(input: &DesignInput) -> TextStyle {
+    // PowerPoint's notes default is 12 pt. Notes are not slide content, so their
+    // sizing does not derive from measured slide-root or placeholder text.
+    const POWERPOINT_NOTES_FONT_SIZE: u32 = 1200;
+    TextStyle {
+        font_size: FontSize::new(POWERPOINT_NOTES_FONT_SIZE).expect("notes default is in range"),
         color: input.theme().colors.dark1.into(),
-        bold: heading,
+        bold: false,
         italic: false,
-        fonts: fonts.clone(),
+        fonts: input.theme().fonts.minor.clone(),
         alignment: TextAlignment::Left,
-        line_spacing: LineSpacing::new(size * 5 / 4).expect("constant line spacing is in range"),
+        line_spacing: LineSpacing::new(POWERPOINT_NOTES_FONT_SIZE * 5 / 4)
+            .expect("notes spacing is in range"),
         space_before: TextSpacing::new(0).expect("zero paragraph spacing is in range"),
         indent: ParagraphIndent::default(),
         bullet: Bullet::None,
         bullet_color: None,
-    };
+    }
+}
+
+fn default_styles(input: &DesignInput, style: &TextStyle) -> TextStyles {
     let max_depth = input
         .layouts()
         .flat_map(|layout| layout.placeholders())
@@ -113,7 +115,7 @@ fn default_styles(input: &DesignInput, heading: bool, size: u32) -> TextStyles {
         .map(|styles| styles.deeper().len())
         .max()
         .unwrap_or(0);
-    TextStyles::new(style.clone(), vec![style; max_depth])
+    TextStyles::new(style.clone(), vec![style.clone(); max_depth])
         .expect("validated layout styles have at most eight deeper levels")
 }
 

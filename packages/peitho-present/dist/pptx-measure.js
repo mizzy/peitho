@@ -937,7 +937,7 @@ ${rules.join("\n")}
           const roots = slots.get(name) ?? [];
           if (empty) {
             if (roots.length) throw new Error("empty slot must have no DOM element");
-            return { name, frame: { x: 0, y: 0, w: 0, h: 0 }, fragments: [] };
+            return { name, frame: null, fragments: [] };
           }
           if (!roots.length) throw new Error("missing DOM element for nonempty slot");
           return roots;
@@ -958,7 +958,7 @@ ${rules.join("\n")}
         const rootStyle = {
           style: this.runStyle(this.slide),
           linePitchPx: this.lineHeight(this.slide),
-          align: this.textAlign(this.style(this.slide))
+          align: this.textAlign(this.style(this.slide), true)
         };
         for (const [index, slot] of measuredSlots.entries()) {
           if (Array.isArray(slot)) for (const root of slot) recordCaptureGuard(
@@ -1068,15 +1068,13 @@ ${rules.join("\n")}
             throw new Error("inline slots require boundary comments for fragment content");
           }
         }
-        return {
-          name,
-          frame: union(roots.flatMap((root) => {
-            if (!root.getClientRects().length) return [];
-            const rect = accepts === "inline" ? this.inlineFrame(root) : this.rect(root);
-            return rect.w === 0 || rect.h === 0 ? [] : [rect];
-          })),
-          fragments: Array.from(sources.values(), (fragment) => this.fragment(fragment, accepts === "image"))
-        };
+        const fragments = Array.from(sources.values(), (fragment) => this.fragment(fragment, accepts === "image"));
+        const frames = roots.flatMap((root) => {
+          if (this.style(root).display === "contents" || !root.getClientRects().length) return [];
+          return [accepts === "inline" ? this.inlineFrame(root) : this.rect(root)];
+        });
+        const frame = union(frames.length ? frames : fragments.map(({ rect }) => rect).filter((rect) => rect.w > 0));
+        return { name, frame: frame.w > 0 ? frame : null, fragments };
       });
     }
     rect(element) {
@@ -1815,10 +1813,15 @@ ${rules.join("\n")}
         runs
       };
     }
-    textAlign(style) {
-      if (style.direction === "rtl") throw new Error("right-to-left text is not supported");
-      const align = style.textAlign === "start" ? "left" : style.textAlign === "end" ? "right" : style.textAlign;
-      if (!["left", "right", "center", "justify"].includes(align)) {
+    normalizedTextAlign(style) {
+      const rtl = style.direction === "rtl";
+      const align = style.textAlign === "start" ? rtl ? "right" : "left" : style.textAlign === "end" ? rtl ? "left" : "right" : style.textAlign;
+      return ["left", "right", "center", "justify"].includes(align) ? align : null;
+    }
+    textAlign(style, root = false) {
+      if (!root && style.direction === "rtl") throw new Error("right-to-left text is not supported");
+      const align = this.normalizedTextAlign(style);
+      if (align === null) {
         throw new Error(`Unsupported computed text-align: ${JSON.stringify(style.textAlign)}`);
       }
       return align;
@@ -1831,7 +1834,9 @@ ${rules.join("\n")}
       const candidates = [];
       for (const pseudo of ["::before", "::after"]) {
         const style = this.pseudoStyle(this.slide, pseudo);
-        if (style.position !== "absolute" || !this.painted(this.slide) || style.display === "none" || ["hidden", "collapse"].includes(style.visibility) || Number(style.opacity) === 0) continue;
+        if (style.position !== "absolute" || !this.painted(this.slide) || !["block", "flow-root", "block flow", "block flow-root"].includes(style.display) || ["hidden", "collapse"].includes(style.visibility) || Number(style.opacity) === 0) continue;
+        const align = style.direction === "rtl" ? null : this.normalizedTextAlign(style);
+        if (align === null) continue;
         if (rootStyle.position === "static" && rootStyle.transform === "none") continue;
         if ([style.transform, style.translate, style.rotate, style.scale].some((value) => value && value !== "none")) continue;
         const values = [style.left, style.top, style.width, style.height];
@@ -1851,7 +1856,7 @@ ${rules.join("\n")}
             h: height - (style.boxSizing === "border-box" ? extras[1] + extras[3] : 0)
           },
           style: run,
-          align: this.textAlign(style),
+          align,
           linePitchPx: this.lineHeight(this.slide, style)
         } });
       }

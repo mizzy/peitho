@@ -145,13 +145,13 @@ fn pptx_layout_modes_inherit_and_override_deterministically() {
     assert_eq!(derived, layout::derive(&captured).unwrap().0);
     assert_eq!(
         derived
-            .design
+            .design()
             .layouts()
             .map(|l| l.name().as_str())
             .collect::<Vec<_>>(),
         ["measurement", "other"]
     );
-    let first = derived.design.first_layout();
+    let first = derived.design().first_layout();
     assert_eq!(
         first
             .placeholders()
@@ -170,12 +170,12 @@ fn pptx_layout_modes_inherit_and_override_deterministically() {
             height: 1905000
         }
     );
-    assert!(derived.pages[0].slots[0].transform.is_none());
-    assert!(derived.pages[1].slots[0].transform.is_none());
-    assert_eq!(derived.pages[2].slots[0].transform.unwrap().x, 476250);
-    assert!(derived.pages[0].background.is_none());
-    assert!(derived.pages[1].background.is_none());
-    assert!(derived.pages[2].background.is_some());
+    assert!(derived.pages()[0].slots()[0].transform().is_none());
+    assert!(derived.pages()[1].slots()[0].transform().is_none());
+    assert_eq!(derived.pages()[2].slots()[0].transform().unwrap().x, 476250);
+    assert!(derived.pages()[0].background().is_none());
+    assert!(derived.pages()[1].background().is_none());
+    assert!(derived.pages()[2].background().is_some());
     let title = first.placeholders()[0]
         .content
         .text_styles()
@@ -184,12 +184,12 @@ fn pptx_layout_modes_inherit_and_override_deterministically() {
     assert_eq!(title.font_size.get(), 1838);
     assert_eq!(title.line_spacing.get(), 2273);
     assert!(
-        derived.pages[1].slots[0]
+        derived.pages()[1].slots()[0]
             .paragraphs()
             .next()
             .unwrap()
-            .style
-            .line_spacing
+            .style()
+            .line_spacing()
             .is_none(),
         "30.3 and 30.31 px convert to the same line spacing"
     );
@@ -208,31 +208,29 @@ fn pptx_layout_modes_inherit_and_override_deterministically() {
     assert_eq!(body.line_spacing.get(), 2273);
     assert_eq!(body.space_before.get(), 188);
     assert_eq!(body.indent.margin_left(), 100013);
-    assert!(
-        derived.pages[1].slots[0].paragraphs().next().unwrap().runs[0]
-            .style
-            .font_size
-            .is_none()
-    );
-    let run = &derived.pages[1].slots[1].paragraphs().next().unwrap().runs[0];
-    assert!(run.style.font_size.is_none());
-    assert_eq!(run.style.letter_spacing.unwrap().get(), -38);
-    assert!(run.style.underline && run.style.strike);
-    assert_eq!(run.style.highlight.unwrap().alpha().get(), 25000);
-    assert!(run.link.is_some());
+    assert!(derived.pages()[1].slots()[0]
+        .paragraphs()
+        .next()
+        .unwrap()
+        .runs()[0]
+        .style()
+        .font_size()
+        .is_none());
+    let run = &derived.pages()[1].slots()[1]
+        .paragraphs()
+        .next()
+        .unwrap()
+        .runs()[0];
+    assert!(run.style().font_size().is_none());
+    assert_eq!(run.style().letter_spacing().unwrap().get(), -38);
+    assert!(run.style().underline() && run.style().strike());
+    assert_eq!(run.style().highlight().unwrap().alpha().get(), 25000);
+    assert!(run.link().is_some());
     assert_eq!(first.page_number().unwrap().frame.height, 200025);
-    assert_eq!(
-        derived.pages[0]
-            .page_number
-            .as_ref()
-            .unwrap()
-            .transform
-            .unwrap()
-            .height,
-        190500
-    );
-    assert!(derived.pages[2].page_number.is_none());
-    let bytes = design::build(&derived.design, |package, _| Ok(package.finish().unwrap())).unwrap();
+    assert_eq!(derived.pages()[0].page_number().unwrap().transform(), None);
+    assert!(derived.pages()[2].page_number().is_none());
+    let bytes =
+        design::build(derived.design(), |package, _| Ok(package.finish().unwrap())).unwrap();
     support::assert_package_valid(&bytes).unwrap();
     let layout_xml = xml(&entries(&bytes), "ppt/slideLayouts/slideLayout1.xml");
     assert!(layout_xml.contains("sz=\"1838\""));
@@ -262,7 +260,7 @@ fn assert_list_continuation_indents() {
     )]);
     let captured = planned_capture(&deck, &measured);
     let derived = layout::derive(&captured).unwrap().0;
-    let style = derived.design.first_layout().placeholders()[1]
+    let style = derived.design().first_layout().placeholders()[1]
         .content
         .text_styles()
         .unwrap()
@@ -273,13 +271,13 @@ fn assert_list_continuation_indents() {
         "a continuation has no bullet to hang"
     );
     assert_eq!(style.bullet, Bullet::None);
-    let paragraphs: Vec<_> = derived.pages[0].slots[1].paragraphs().collect();
-    assert!(paragraphs[1].style.first_line.is_none());
-    assert_eq!(paragraphs[0].style.first_line.unwrap().get(), -233363);
-    assert_eq!(paragraphs[1].list.as_ref().unwrap().hanging.get(), 233363);
-    assert_eq!(paragraphs[0].list.as_ref().unwrap().start.unwrap().get(), 1);
-    assert!(paragraphs[1].list.as_ref().unwrap().start.is_none());
-    assert!(paragraphs[2].list.as_ref().unwrap().start.is_none());
+    let paragraphs: Vec<_> = derived.pages()[0].slots()[1].paragraphs().collect();
+    assert!(paragraphs[1].style().first_line().is_none());
+    assert_eq!(paragraphs[0].style().first_line().unwrap().get(), -233363);
+    assert_eq!(paragraphs[1].list().unwrap().hanging().get(), 233363);
+    assert_eq!(paragraphs[0].list().unwrap().start().unwrap().get(), 1);
+    assert!(paragraphs[1].list().unwrap().start().is_none());
+    assert!(paragraphs[2].list().unwrap().start().is_none());
     for start in [0, 32768] {
         let deck = m::render(&format!("# Background\n\n{start}. kept as pixels\n"));
         let mut paragraph = m::item("kept as pixels", 0, false, None);
@@ -295,19 +293,19 @@ fn assert_list_continuation_indents() {
         )]);
         let captured = planned_capture(&deck, &measured);
         let derived = layout::derive(&captured).unwrap().0;
-        let style = derived.design.first_layout().placeholders()[1]
+        let style = derived.design().first_layout().placeholders()[1]
             .content
             .text_styles()
             .unwrap()
             .first();
         assert_eq!(style.indent.first_line(), 0);
         assert_eq!(style.bullet, Bullet::None);
-        let paragraph = derived.pages[0].slots[1].paragraphs().next().unwrap();
+        let paragraph = derived.pages()[0].slots()[1].paragraphs().next().unwrap();
         assert!(matches!(
-            paragraph.list.as_ref().unwrap().numbering,
+            paragraph.list().unwrap().numbering(),
             layout::ListNumbering::Background
         ));
-        assert_eq!(paragraph.list.as_ref().unwrap().hanging.get(), 233363);
+        assert_eq!(paragraph.list().unwrap().hanging().get(), 233363);
     }
 }
 
@@ -336,17 +334,17 @@ fn assert_independent_indent_modes() {
     )]);
     let captured = planned_capture(&deck, &measured);
     let derived = layout::derive(&captured).unwrap().0;
-    let style = derived.design.first_layout().placeholders()[1]
+    let style = derived.design().first_layout().placeholders()[1]
         .content
         .text_styles()
         .unwrap()
         .first();
     assert_eq!(style.indent, ParagraphIndent::new(95250, -19050).unwrap());
-    let paragraphs: Vec<_> = derived.pages[0].slots[1].paragraphs().collect();
-    assert!(paragraphs[0].style.margin_left.is_none());
-    assert_eq!(paragraphs[0].style.first_line.unwrap().get(), -9525);
-    assert!(paragraphs[1].style.first_line.is_none());
-    assert_eq!(paragraphs[2].style.margin_left.unwrap().get(), 190500);
+    let paragraphs: Vec<_> = derived.pages()[0].slots()[1].paragraphs().collect();
+    assert!(paragraphs[0].style().margin_left().is_none());
+    assert_eq!(paragraphs[0].style().first_line().unwrap().get(), -9525);
+    assert!(paragraphs[1].style().first_line().is_none());
+    assert_eq!(paragraphs[2].style().margin_left().unwrap().get(), 190500);
 }
 
 fn assert_reveal_list_fallback() {
@@ -374,16 +372,15 @@ fn assert_reveal_list_fallback() {
     ]);
     let captured = planned_capture(&deck, &measured);
     let derived = layout::derive(&captured).unwrap().0;
-    for page in &derived.pages[1..] {
+    for page in &derived.pages()[1..] {
         assert!(matches!(
-            page.slots[1]
+            page.slots()[1]
                 .paragraphs()
                 .next()
                 .unwrap()
-                .list
-                .as_ref()
+                .list()
                 .unwrap()
-                .numbering,
+                .numbering(),
             ListNumbering::Literal { ordinal: 32767, .. }
         ));
     }
@@ -396,34 +393,39 @@ fn assert_converted_mixed_content() {
     let measured = m::rich();
     let captured = planned_capture(&deck, &measured);
     let derived = layout::derive(&captured).unwrap().0;
-    let page = &derived.pages[0];
-    let ContentOverrides::Table(table) = &page.slots[1].fragments[2].content else {
+    let page = &derived.pages()[0];
+    let ContentOverrides::Table(table) = &page.slots()[1].fragments()[2].content() else {
         panic!("table retained")
     };
-    assert_eq!(table.columns[0].get(), 2859881);
-    assert_eq!(table.rows[0].height.get(), 347663);
-    assert_eq!(table.rows[0].cells[0].padding[0].get(), 11906);
+    assert_eq!(table.columns()[0].get(), 2859881);
+    assert_eq!(table.rows()[0].height().get(), 347663);
+    assert_eq!(table.rows()[0].cells()[0].padding()[0].get(), 11906);
     assert_eq!(
-        table.rows[0].cells[0].borders[1]
+        table.rows()[0].cells()[0].borders()[1]
             .as_ref()
             .unwrap()
-            .width
+            .width()
             .get(),
         14288
     );
-    assert_eq!(page.slots[2].fragments[0].box_style.radius.get(), 42863);
-    assert_eq!(page.slots[1].fragments[1].decorations.len(), 1);
+    assert_eq!(
+        page.slots()[2].fragments()[0].box_style().radius().get(),
+        42863
+    );
+    assert_eq!(page.slots()[1].fragments()[1].decorations().len(), 1);
     assert!(matches!(
-        page.slots[3].fragments[0].content,
+        page.slots()[3].fragments()[0].content(),
         ContentOverrides::Picture { .. }
     ));
-    let ContentOverrides::Raster { placement, .. } = &page.slots[3].fragments[1].content else {
+    let ContentOverrides::Raster { placement, .. } = &page.slots()[3].fragments()[1].content()
+    else {
         panic!("raster retained")
     };
     assert_eq!(placement.x, 152400);
     assert_eq!(placement.y, 304800);
     assert_ne!(
-        *placement, page.slots[3].fragments[1].frame,
+        *placement,
+        page.slots()[3].fragments()[1].frame(),
         "ink clip survives separately from border box"
     );
 }
@@ -477,7 +479,7 @@ fn assert_list_layout_modes() {
     )]);
     let captured = planned_capture(&deck, &measured);
     let derived = layout::derive(&captured).unwrap().0;
-    let body = &derived.design.first_layout().placeholders()[1];
+    let body = &derived.design().first_layout().placeholders()[1];
     let styles = body.content.text_styles().unwrap();
     assert_eq!(styles.levels().count(), 9);
     assert_eq!(styles.first().font_size.get(), 1838);
@@ -514,26 +516,27 @@ fn assert_list_layout_modes() {
         styles.deeper()[0].bullet,
         Bullet::Character(BulletCharacter::new('◦').unwrap())
     );
-    let paragraphs: Vec<_> = derived.pages[0].slots[1].paragraphs().collect();
+    let paragraphs: Vec<_> = derived.pages()[0].slots()[1].paragraphs().collect();
     assert!(matches!(
-        paragraphs[4].list.as_ref().unwrap().numbering,
+        paragraphs[4].list().unwrap().numbering(),
         ListNumbering::Literal { ordinal: 32767, .. }
     ));
     assert!(matches!(
-        paragraphs[5].list.as_ref().unwrap().numbering,
+        paragraphs[5].list().unwrap().numbering(),
         ListNumbering::Literal { ordinal: 32768, .. }
     ));
-    assert_eq!(paragraphs[4].style.bullet, Some(Bullet::None));
+    assert_eq!(paragraphs[4].style().bullet(), Some(Bullet::None));
     let last = paragraphs.last().unwrap();
-    assert_eq!(last.level, ListLevel::Nine);
-    assert!(last.list.as_ref().unwrap().clamped);
-    assert_eq!(last.list.as_ref().unwrap().original_level, 9);
-    assert_eq!(last.runs[0].style.font_size.unwrap().get(), 6750);
+    assert_eq!(last.level(), ListLevel::Nine);
+    assert!(last.list().unwrap().clamped());
+    assert_eq!(last.list().unwrap().original_level(), 9);
+    assert_eq!(last.runs()[0].style().font_size().unwrap().get(), 6750);
     assert_eq!(
-        last.style.bullet,
+        last.style().bullet(),
         Some(Bullet::Character(BulletCharacter::new('▪').unwrap()))
     );
-    let bytes = design::build(&derived.design, |package, _| Ok(package.finish().unwrap())).unwrap();
+    let bytes =
+        design::build(derived.design(), |package, _| Ok(package.finish().unwrap())).unwrap();
     support::assert_package_valid(&bytes).unwrap();
     assert!(
         xml(&entries(&bytes), "ppt/slideLayouts/slideLayout1.xml").contains(
@@ -603,7 +606,7 @@ fn pptx_layout_conversion_range_errors_include_context() {
             "before" => paragraphs[0].space_before_px = 3000.0,
             "margin" => paragraphs[0].margin_left_px = 6000.0,
             "y" => {
-                measured.pages[0].slots[1].frame.y = 300000.0;
+                measured.pages[0].slots[1].frame.as_mut().unwrap().y = 300000.0;
             }
             "x" => fragment.rect.x = 300000.0,
             "width" => fragment.rect.w = 500000.0,
@@ -620,7 +623,7 @@ fn pptx_layout_conversion_range_errors_include_context() {
             "{field}: {error}"
         );
         assert!(
-            error.to_string().contains("source line 3"),
+            (field == "y" || error.to_string().contains("source line 3")),
             "{field}: {error}"
         );
     }
@@ -2822,9 +2825,15 @@ fn pptx_master_text_styles_use_major_titles_and_minor_body_fonts() {
         east_asian: Typeface::new("Minor East Asian").unwrap(),
     };
     theme.colors.light1 = peitho_core::pptx::design::OpaqueColor::new(0xaa, 0xbb, 0xcc);
+    let mut root_style = input.root_style().clone();
+    root_style.fonts = theme.fonts.minor.clone();
+    let mut title_style = input.title_style().clone();
+    title_style.fonts = theme.fonts.major.clone();
     let input = DesignInput::new(
         input.slide_size(),
         theme,
+        root_style,
+        title_style,
         input.first_layout().clone(),
         input.remaining_layouts().to_vec(),
     )
@@ -2842,6 +2851,22 @@ fn pptx_master_text_styles_use_major_titles_and_minor_body_fonts() {
             .descendants()
             .find(|node| node.has_tag_name(tag))
             .unwrap();
+        // These are the fixture's supplied metrics, including the title's
+        // 30 pt line spacing and 6 pt paragraph gap, rather than size ratios.
+        for (spacing, expected) in [("lnSpc", "3000"), ("spcBef", "600")] {
+            let values: Vec<_> = style
+                .descendants()
+                .filter(|node| node.has_tag_name(spacing))
+                .map(|node| {
+                    node.children()
+                        .find(|child| child.has_tag_name("spcPts"))
+                        .unwrap()
+                        .attribute("val")
+                        .unwrap()
+                })
+                .collect();
+            assert_eq!(values, [expected; 3], "{tag}/{spacing}");
+        }
         let runs: Vec<_> = style
             .descendants()
             .filter(|node| node.has_tag_name("defRPr"))
@@ -2944,8 +2969,15 @@ fn pptx_bullet_styles_emit_none_and_all_numbering_schemes() {
     let mut body = input.first_layout().placeholders()[1].clone();
     body.content = PlaceholderContent::Body(TextStyles::new(first, deeper).unwrap());
     let layout = LayoutInput::new(Name::new("Bullets").unwrap(), None, vec![body], None).unwrap();
-    let input =
-        DesignInput::new(input.slide_size(), input.theme().clone(), layout, vec![]).unwrap();
+    let input = DesignInput::new(
+        input.slide_size(),
+        input.theme().clone(),
+        input.root_style().clone(),
+        input.title_style().clone(),
+        layout,
+        vec![],
+    )
+    .unwrap();
     let bytes = design::build(&input, |package, _| Ok(package.finish().unwrap())).unwrap();
     let parts = entries(&bytes);
     let layout = xml(&parts, "ppt/slideLayouts/slideLayout1.xml");
@@ -3326,6 +3358,8 @@ fn pptx_design_errors_identify_rejected_values_and_names() {
         DesignInput::new(
             input.slide_size(),
             input.theme().clone(),
+            input.root_style().clone(),
+            input.title_style().clone(),
             layout.clone(),
             vec![layout]
         )
@@ -3353,6 +3387,8 @@ fn pptx_design_input_rejects_duplicate_layout_names() {
     assert!(DesignInput::new(
         input.slide_size(),
         input.theme().clone(),
+        input.root_style().clone(),
+        input.title_style().clone(),
         input.first_layout().clone(),
         vec![input.first_layout().clone()]
     )
@@ -3360,6 +3396,8 @@ fn pptx_design_input_rejects_duplicate_layout_names() {
     assert!(DesignInput::new(
         input.slide_size(),
         input.theme().clone(),
+        input.root_style().clone(),
+        input.title_style().clone(),
         input.first_layout().clone(),
         vec![
             input.remaining_layouts()[0].clone(),
@@ -3370,6 +3408,8 @@ fn pptx_design_input_rejects_duplicate_layout_names() {
     let valid = DesignInput::new(
         input.slide_size(),
         input.theme().clone(),
+        input.root_style().clone(),
+        input.title_style().clone(),
         input.first_layout().clone(),
         input.remaining_layouts().to_vec(),
     )
@@ -3410,8 +3450,15 @@ fn pptx_indices_reserve_zero_for_title_and_number_other_slots_from_one() {
             input.first_layout().page_number().cloned(),
         )
         .unwrap();
-        let design =
-            DesignInput::new(input.slide_size(), input.theme().clone(), layout, vec![]).unwrap();
+        let design = DesignInput::new(
+            input.slide_size(),
+            input.theme().clone(),
+            input.root_style().clone(),
+            input.title_style().clone(),
+            layout,
+            vec![],
+        )
+        .unwrap();
         let bytes = design::build(&design, |package, parts| {
             let layout = parts.first_layout();
             assert_eq!(
@@ -3835,6 +3882,8 @@ fn pptx_design_parts_keep_layout_scoped_placeholder_identities() {
     let single = DesignInput::new(
         input.slide_size(),
         input.theme().clone(),
+        input.root_style().clone(),
+        input.title_style().clone(),
         input.first_layout().clone(),
         vec![],
     )
@@ -3973,6 +4022,8 @@ fn pptx_master_styles_include_depth_from_remaining_layouts() {
     let input = DesignInput::new(
         input.slide_size(),
         input.theme().clone(),
+        input.root_style().clone(),
+        input.title_style().clone(),
         first_layout,
         input.remaining_layouts().to_vec(),
     )
@@ -4030,6 +4081,8 @@ fn pptx_design_serializes_theme_fonts_colors_and_all_supplied_list_levels() {
     let input = DesignInput::new(
         input.slide_size(),
         theme,
+        input.root_style().clone(),
+        input.title_style().clone(),
         first_layout,
         input.remaining_layouts().to_vec(),
     )

@@ -15,15 +15,42 @@ pub(super) const NOTES_BODY_INDEX: u32 = 1;
 
 /// A rejected value at the boundary into the typed design model.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct InvalidDesignValue(String);
+pub struct InvalidDesignValue {
+    message: String,
+    source: Option<Box<Self>>,
+}
 
-impl fmt::Display for InvalidDesignValue {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
+impl InvalidDesignValue {
+    fn new(message: String) -> Self {
+        Self {
+            message,
+            source: None,
+        }
+    }
+
+    fn context(self, message: &str) -> Self {
+        Self {
+            message: message.into(),
+            source: Some(Box::new(self)),
+        }
     }
 }
 
-impl std::error::Error for InvalidDesignValue {}
+impl fmt::Display for InvalidDesignValue {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)?;
+        if let Some(source) = &self.source {
+            write!(formatter, ": {source}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for InvalidDesignValue {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source.as_deref().map(|source| source as _)
+    }
+}
 
 fn is_xml_character(character: char) -> bool {
     matches!(character, '\t' | '\n' | '\r' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}')
@@ -34,7 +61,7 @@ fn check_nonempty_xml_text(
     label: &str,
 ) -> std::result::Result<(), InvalidDesignValue> {
     if value.trim().is_empty() || !value.chars().all(is_xml_character) {
-        return Err(InvalidDesignValue(format!(
+        return Err(InvalidDesignValue::new(format!(
             "{label} {value:?} must be non-empty XML text"
         )));
     }
@@ -66,7 +93,7 @@ impl Typeface {
         let value = value.into();
         check_nonempty_xml_text(&value, "typeface")?;
         if value.starts_with('+') {
-            return Err(InvalidDesignValue(format!(
+            return Err(InvalidDesignValue::new(format!(
                 "typeface {value:?} is a DrawingML theme-font reference; use a resolved typeface"
             )));
         }
@@ -157,7 +184,7 @@ impl SlideSize {
 
     pub fn new(width: u32, height: u32) -> std::result::Result<Self, InvalidDesignValue> {
         if !(914400..=51206400).contains(&width) || !(914400..=51206400).contains(&height) {
-            return Err(InvalidDesignValue(format!(
+            return Err(InvalidDesignValue::new(format!(
                 "slide width {width} and height {height} must each be in 914400..=51206400 EMU"
             )));
         }
@@ -185,16 +212,16 @@ impl Rect {
     pub fn from_px(rect: super::measure::Rect) -> std::result::Result<Self, InvalidDesignValue> {
         Ok(Self {
             x: EmuOffset::from_px(rect.x)
-                .map_err(|error| InvalidDesignValue(format!("rectangle x: {error}")))?
+                .map_err(|error| error.context("rectangle x"))?
                 .get(),
             y: EmuOffset::from_px(rect.y)
-                .map_err(|error| InvalidDesignValue(format!("rectangle y: {error}")))?
+                .map_err(|error| error.context("rectangle y"))?
                 .get(),
             width: EmuExtent::from_px(rect.w)
-                .map_err(|error| InvalidDesignValue(format!("rectangle width: {error}")))?
+                .map_err(|error| error.context("rectangle width"))?
                 .get(),
             height: EmuExtent::from_px(rect.h)
-                .map_err(|error| InvalidDesignValue(format!("rectangle height: {error}")))?
+                .map_err(|error| error.context("rectangle height"))?
                 .get(),
         })
     }
@@ -209,13 +236,13 @@ fn measurement_integer(
     field: &str,
 ) -> std::result::Result<i64, InvalidDesignValue> {
     if !value.is_finite() {
-        return Err(InvalidDesignValue(format!(
+        return Err(InvalidDesignValue::new(format!(
             "{field} measurement {value} must be finite"
         )));
     }
     let rounded = (value * scale).round();
     if !rounded.is_finite() || rounded < *range.start() as f64 || rounded > *range.end() as f64 {
-        return Err(InvalidDesignValue(format!(
+        return Err(InvalidDesignValue::new(format!(
             "{field} measurement {value} converts to {rounded}, outside {range:?}"
         )));
     }
@@ -235,7 +262,7 @@ macro_rules! bounded_value {
 
             pub fn new(value: $storage) -> std::result::Result<Self, InvalidDesignValue> {
                 if !Self::range().contains(&value) {
-                    return Err(InvalidDesignValue(format!($error, value)));
+                    return Err(InvalidDesignValue::new(format!($error, value)));
                 }
                 Ok(Self(value))
             }
@@ -365,7 +392,7 @@ measurement_constructor!(Alpha, u32, from_fraction, 100000.0, "alpha");
 impl BulletStart {
     pub fn from_measurement(value: u64) -> std::result::Result<Self, InvalidDesignValue> {
         let integer = u16::try_from(value).map_err(|_| {
-            InvalidDesignValue(format!("bullet start {value} is outside 1..=32767"))
+            InvalidDesignValue::new(format!("bullet start {value} is outside 1..=32767"))
         })?;
         Self::new(integer)
     }
@@ -439,7 +466,7 @@ pub struct ParagraphIndent {
 impl ParagraphIndent {
     pub fn new(margin_left: u32, first_line: i32) -> std::result::Result<Self, InvalidDesignValue> {
         if margin_left > 51206400 || !(-51206400..=51206400).contains(&first_line) {
-            return Err(InvalidDesignValue(format!(
+            return Err(InvalidDesignValue::new(format!(
                 "paragraph left margin {margin_left} must be in 0..=51206400 EMU; first-line indent {first_line} must be in -51206400..=51206400 EMU"
             )));
         }
@@ -464,7 +491,7 @@ pub struct BulletCharacter(char);
 impl BulletCharacter {
     pub fn new(character: char) -> std::result::Result<Self, InvalidDesignValue> {
         if !is_xml_character(character) || character.is_whitespace() || character.is_control() {
-            return Err(InvalidDesignValue(format!(
+            return Err(InvalidDesignValue::new(format!(
                 "bullet character {character:?} must be XML text without whitespace or controls"
             )));
         }
@@ -546,7 +573,7 @@ impl TextStyles {
         deeper: Vec<TextStyle>,
     ) -> std::result::Result<Self, InvalidDesignValue> {
         if deeper.len() > 8 {
-            return Err(InvalidDesignValue(format!(
+            return Err(InvalidDesignValue::new(format!(
                 "text styles have {} deeper levels; at most 8 are supported",
                 deeper.len()
             )));
@@ -606,7 +633,7 @@ impl PngBytes {
     pub fn new(bytes: impl Into<Vec<u8>>) -> std::result::Result<Self, InvalidDesignValue> {
         let bytes = bytes.into();
         if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-            return Err(InvalidDesignValue(format!(
+            return Err(InvalidDesignValue::new(format!(
                 "PNG signature {:02X?} from {} bytes does not match [89, 50, 4E, 47, 0D, 0A, 1A, 0A]",
                 &bytes[..bytes.len().min(8)], bytes.len()
             )));
@@ -655,19 +682,19 @@ impl LayoutInput {
         for placeholder in &placeholders {
             if !names.insert(placeholder.name.as_str()) {
                 if page_number.is_some() && placeholder.name.as_str() == SLIDE_NUMBER_NAME {
-                    return Err(InvalidDesignValue(format!(
+                    return Err(InvalidDesignValue::new(format!(
                         "placeholder name {SLIDE_NUMBER_NAME:?} is reserved for the page-number placeholder in layout {:?}",
                         name.as_str()
                     )));
                 }
-                return Err(InvalidDesignValue(format!(
+                return Err(InvalidDesignValue::new(format!(
                     "duplicate placeholder name {:?}",
                     placeholder.name.as_str()
                 )));
             }
             if matches!(placeholder.content, PlaceholderContent::Title(_)) {
                 if let Some(previous) = first_title {
-                    return Err(InvalidDesignValue(format!(
+                    return Err(InvalidDesignValue::new(format!(
                         "multiple title placeholders {previous:?} and {:?} in layout {:?}",
                         placeholder.name.as_str(),
                         name.as_str()
@@ -741,6 +768,8 @@ pub struct ThemeInput {
 pub struct DesignInput {
     slide_size: SlideSize,
     theme: ThemeInput,
+    root_style: TextStyle,
+    title_style: TextStyle,
     first_layout: LayoutInput,
     remaining_layouts: Vec<LayoutInput>,
 }
@@ -749,13 +778,15 @@ impl DesignInput {
     pub fn new(
         slide_size: SlideSize,
         theme: ThemeInput,
+        root_style: TextStyle,
+        title_style: TextStyle,
         first_layout: LayoutInput,
         remaining_layouts: Vec<LayoutInput>,
     ) -> std::result::Result<Self, InvalidDesignValue> {
         let mut names = BTreeSet::from([first_layout.name().as_str()]);
         for layout in &remaining_layouts {
             if !names.insert(layout.name().as_str()) {
-                return Err(InvalidDesignValue(format!(
+                return Err(InvalidDesignValue::new(format!(
                     "duplicate layout name {:?}",
                     layout.name().as_str()
                 )));
@@ -764,6 +795,8 @@ impl DesignInput {
         Ok(Self {
             slide_size,
             theme,
+            root_style,
+            title_style,
             first_layout,
             remaining_layouts,
         })
@@ -774,6 +807,14 @@ impl DesignInput {
     }
     pub fn theme(&self) -> &ThemeInput {
         &self.theme
+    }
+    /// Modal, converted slide-root metrics used by presentation and body defaults.
+    pub fn root_style(&self) -> &TextStyle {
+        &self.root_style
+    }
+    /// Modal level-one title text, falling back to the modal root style.
+    pub fn title_style(&self) -> &TextStyle {
+        &self.title_style
     }
     pub fn first_layout(&self) -> &LayoutInput {
         &self.first_layout

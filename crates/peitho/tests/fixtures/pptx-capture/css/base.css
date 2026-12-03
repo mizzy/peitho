@@ -129,6 +129,7 @@
   margin: 0;
   padding: 0;
 }
+.capture-pixels .slot-image { display: contents; }
 .capture-pixels img {
   display: block;
   width: 64.25px;

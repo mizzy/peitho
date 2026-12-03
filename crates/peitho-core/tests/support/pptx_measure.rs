@@ -190,7 +190,7 @@ pub fn fragment(id: &str, content: Value) -> Value {
 
 pub fn slot(name: &str, fragments: Vec<Value>) -> Value {
     let frame = if fragments.is_empty() {
-        json!({"x":0,"y":0,"w":0,"h":0})
+        Value::Null
     } else {
         rect()
     };

@@ -94,7 +94,7 @@ function layout() {
   });
   vi.spyOn(Element.prototype, "getClientRects").mockImplementation(function (this: Element) {
     if (isProbe(this)) return [rect(0, 0, 0, 0)] as unknown as DOMRectList;
-    return (styles.get(this)?.display === "none" ? [] : [this.getBoundingClientRect()]) as unknown as DOMRectList;
+    return (["none", "contents"].includes(styles.get(this)?.display ?? "") ? [] : [this.getBoundingClientRect()]) as unknown as DOMRectList;
   });
   const rangeRects = vi.fn(function (this: Range) {
     const previous = this.startContainer.childNodes[this.startOffset - 1];
@@ -2671,14 +2671,39 @@ it("picture errors include the fragment identity only once", async () => {
   );
 });
 
-it.each(["blocks", "inline"])("hidden empty %s slots have a fixed zero frame on later pages", async (accepts) => {
+it.each(["blocks", "inline"])("hidden empty %s slots have a null frame on later pages", async (accepts) => {
   const browser = layout();
   const slide = fixture(`<h1><span data-peitho-slot="footnotes" data-peitho-accepts="${accepts}"></span></h1>`);
   browser.boxes.set(slide, rect(0, 720, 1280, 720));
   const slot = slide.querySelector("span")!;
   browser.boxes.set(slot, rect(0, 0, 0, 0));
   browser.styles.set(slot, { display: "none" });
-  expect((await measured()).pages[0].slots[0].frame).toEqual({ x: 0, y: 0, w: 0, h: 0 });
+  expect((await measured()).pages[0].slots[0].frame).toBeNull();
+});
+
+it("uses the fragment union for a filled display: contents slot", async () => {
+  const browser = layout();
+  const slide = fixture('<div data-peitho-slot="body" data-peitho-accepts="blocks">'
+    + '<p data-peitho-frag="body:0">First</p><p data-peitho-frag="body:1">Second</p></div>');
+  browser.boxes.set(slide, rect(100, 200, 1280, 720));
+  const root = slide.querySelector("div")!;
+  browser.styles.set(root, { display: "contents" });
+  browser.boxes.set(root, rect(0, 0, 0, 0));
+  browser.boxes.set(root.children[0], rect(130, 240, 400, 30));
+  browser.boxes.set(root.children[1], rect(150, 300, 500, 45));
+  const slot = (await measured()).pages[0].slots[0];
+  expect(slot.frame).toEqual({ x: 30, y: 40, w: 520, h: 105 });
+  expect(slot.fragments.map(({ rect }) => rect)).toEqual([
+    { x: 30, y: 40, w: 400, h: 30 }, { x: 50, y: 100, w: 500, h: 45 }
+  ]);
+});
+
+it("reports null when a display: contents slot has no fragment boxes", async () => {
+  const browser = layout();
+  const slide = fixture('<div data-peitho-slot="body" data-peitho-accepts="blocks">'
+    + '<p data-peitho-frag="body:0" data-reveal-hidden>Future</p></div>');
+  browser.styles.set(slide.querySelector("div")!, { display: "contents" });
+  expect((await measured()).pages[0].slots[0]).toMatchObject({ frame: null, fragments: [] });
 });
 
 it("reports an empty href verbatim", async () => {
@@ -3359,7 +3384,10 @@ it("includes only measurable matching pseudos in the page-number ambiguity check
 it.each([
   { content: "counter(page)" }, { content: "none" }, { content: '"Other text"' },
   { left: "auto" }, { position: "relative" }, { transform: "matrix(1, 0, 0, 1, 10, 0)" },
-  { translate: "10px" }, { rotate: "0deg" }, { scale: "1" }
+  { translate: "10px" }, { rotate: "0deg" }, { scale: "1" },
+  ...["flex", "grid", "inline-flex", "inline-grid", "table", "inline", "contents", "list-item"]
+    .map((display) => ({ display })),
+  { direction: "rtl" }, { textAlign: "-webkit-center" }
 ] as Array<Record<string, string>>)(
   "omits unmeasurable page-number pseudo-elements: %j", async (override) => {
     const browser = layout();
@@ -3369,6 +3397,28 @@ it.each([
     expect((await measured()).pages[0].pageNumber).toBeNull();
   }
 );
+
+it.each([{ direction: "rtl" }, { textAlign: "-webkit-center" }, { display: "flex" }] as Array<Record<string, string>>)(
+  "an unsupported page-number candidate stays painted and does not prevent a supported candidate: %j", async (override) => {
+    const browser = layout();
+    const slide = fixture("");
+    slide.setAttribute("data-peitho-page-number", "3");
+    browser.pseudos.set(slide, { "::before": { ...numberStyle, ...override }, "::after": numberStyle });
+    const api = await captureApi();
+    expect(JSON.parse(await api.measurePptx(document)).pages[0].pageNumber.text).toBe("3 / 12");
+    api.preparePptxBackground(document, { key: "intro", step: 3 });
+    expect(captureRules()).not.toMatch(/::before\s*\{/);
+    expect(captureRules()).toMatch(/::after\s*\{/);
+  }
+);
+
+it("allows an rtl root on an image-only page", async () => {
+  const browser = layout();
+  const slide = fixture('<img src="assets/image.png" data-peitho-slot="image" data-peitho-accepts="image" data-peitho-frag="image:0">');
+  browser.styles.set(slide, { direction: "rtl", textAlign: "start" });
+  browser.image(slide.querySelector("img")!, true);
+  expect((await measured()).pages[0].slots[0].fragments[0].content.kind).toBe("picture");
+});
 
 it("uses embedded record order and exact steps even when sections have a different DOM order", async () => {
   layout();
@@ -3715,7 +3765,7 @@ it("does not invent positive geometry for empty title, quote or code fragments",
 });
 
 
-it("uses Rust slot order and zero records for deleted slots without adding DOM", async () => {
+it("uses Rust slot order and null frames for deleted slots without adding DOM", async () => {
   layout();
   const slide = fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">Body</p>'
     + '<p data-peitho-slot="title" data-peitho-accepts="blocks" data-peitho-frag="title:0">Title</p>',
@@ -3727,7 +3777,7 @@ it("uses Rust slot order and zero records for deleted slots without adding DOM",
   const slots = (await measured()).pages[0].slots;
   expect(slots.map(({ name }) => name)).toEqual(["subtitle", "title", "image", "body"]);
   for (const index of [0, 2]) expect(slots[index]).toEqual({
-    name: index === 0 ? "subtitle" : "image", frame: { x: 0, y: 0, w: 0, h: 0 }, fragments: []
+    name: index === 0 ? "subtitle" : "image", frame: null, fragments: []
   });
   expect(slide.innerHTML).toBe(html);
 });
@@ -3760,7 +3810,7 @@ it("retains a nonempty slot root when all its fragments are reveal-hidden", asyn
     [{ key: "intro", step: 3, slots: [{ name: "body", empty: false }] }]);
   const slot = (await measured()).pages[0].slots[0];
   expect(slot.fragments).toEqual([]);
-  expect(slot.frame.w).toBeGreaterThan(0);
+  expect(slot.frame?.w).toBeGreaterThan(0);
 });
 
 it("permits the identity transform on the slide root for line-box measurement", async () => {

@@ -929,6 +929,11 @@ fn resolve_fonts(
             // Warnings describe the families named in DrawingML. Fonts used
             // only by fallback glyphs or losing variants are covered by notes.
             for font in std::iter::once(&resolution.latin).chain(&resolution.east_asian) {
+                // Root-only families may lose the root-style mode. Derivation
+                // warns for those only after it knows which families reach PPTX.
+                if matches!(location, MeasurementLocation::Page { .. }) {
+                    continue;
+                }
                 let family = font.family.as_str();
                 if font.custom && custom_warned.insert(family.to_owned()) {
                     diagnostics.push(CaptureDiagnostic {

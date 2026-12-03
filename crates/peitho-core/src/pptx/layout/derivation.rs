@@ -1,7 +1,7 @@
 //! Checked design derivation. No package parts or relationship handles live here.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fmt,
 };
 
@@ -9,7 +9,7 @@ use crate::{
     domain::{Accepts, ResolvedImagePath},
     pptx::{
         capture::{
-            CaptureDiagnostic, DiagnosticKind, PixelHash, PlannedCapture, PngImage,
+            CaptureDiagnostic, DiagnosticKind, InvalidPng, PixelHash, PlannedCapture, PngImage,
             PptxPageIdentity, PptxRasterIdentity,
         },
         design::*,
@@ -24,13 +24,18 @@ use crate::{
 };
 
 /// Every rejected conversion retains the existing measurement location and the
-/// retained layout identity. A source line is present wherever the IR has one.
+/// retained layout identity. Fragment conversions retain their IR source line.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LayoutDerivationError {
     Conversion {
         layout: String,
         location: MeasurementLocation,
         value: InvalidDesignValue,
+    },
+    BackgroundPixels {
+        layout: String,
+        location: MeasurementLocation,
+        source: InvalidPng,
     },
     NoUsedLayout,
     Invariant {
@@ -43,6 +48,8 @@ pub enum LayoutDerivationError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LayoutInvariant {
     MissingBackgroundCapture,
+    NonOpaqueBackground,
+    MissingPageNumberDefaults,
     MissingRasterCapture,
     MissingListStart,
     ListSchemeChanged,
@@ -53,6 +60,8 @@ impl fmt::Display for LayoutInvariant {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::MissingBackgroundCapture => "missing planned background capture",
+            Self::NonOpaqueBackground => "dominant background pixel must be opaque",
+            Self::MissingPageNumberDefaults => "page number has no layout defaults",
             Self::MissingRasterCapture => "missing planned raster capture",
             Self::MissingListStart => "native numbering lost its validated list start",
             Self::ListSchemeChanged => "native numbering changed scheme without a restart",
@@ -80,6 +89,11 @@ impl fmt::Display for LayoutDerivationError {
                 location,
                 kind,
             } => write!(f, "layout '{layout}', {location}: {kind}"),
+            Self::BackgroundPixels {
+                layout,
+                location,
+                source,
+            } => write!(f, "layout '{layout}', {location}: {source}"),
         }
     }
 }
@@ -87,6 +101,7 @@ impl std::error::Error for LayoutDerivationError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Conversion { value, .. } => Some(value),
+            Self::BackgroundPixels { source, .. } => Some(source),
             Self::NoUsedLayout | Self::Invariant { .. } => None,
         }
     }
@@ -117,36 +132,48 @@ impl Context {
 }
 
 /// A layout-only design plus page-ordered, fully converted emission inputs.
+/// Only `derive` constructs these inputs; callers cannot replace checked pages.
+///
+/// ```compile_fail
+/// use peitho_core::pptx::layout::DerivedLayouts;
+/// fn discard_pages(mut derived: DerivedLayouts) { derived.pages.clear(); }
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DerivedLayouts {
-    pub design: DesignInput,
-    pub pages: Vec<PageOverrides>,
+    design: DesignInput,
+    pages: Vec<PageOverrides>,
 }
 
+/// Page overrides cannot be changed independently of their derived layout.
+///
+/// ```compile_fail
+/// use peitho_core::pptx::layout::PageOverrides;
+/// fn discard_slots(mut page: PageOverrides) { page.slots.clear(); }
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PageOverrides {
-    pub page: PptxPageIdentity,
-    pub layout: Name,
+    page: PptxPageIdentity,
+    layout: Name,
     /// A PNG only when its decoded pixels differ from the layout background.
-    pub background: Option<PngBytes>,
-    pub slots: Vec<SlotOverrides>,
+    background: Option<PngBytes>,
+    slots: Vec<SlotOverrides>,
     /// Absence explicitly suppresses the number on this page.
-    pub page_number: Option<PageNumberOverrides>,
+    page_number: Option<PageNumberOverrides>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PageNumberOverrides {
-    pub transform: Option<Rect>,
-    pub style: ParagraphStyleOverrides,
-    pub run: RunOverrides,
+    transform: Option<Rect>,
+    style: ParagraphStyleOverrides,
+    run: RunOverrides,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlotOverrides {
-    pub name: Name,
+    name: Name,
     /// Height alone never causes a transform override.
-    pub transform: Option<Rect>,
-    pub fragments: Vec<FragmentOverrides>,
+    transform: Option<Rect>,
+    fragments: Vec<FragmentOverrides>,
 }
 
 impl SlotOverrides {
@@ -159,33 +186,33 @@ impl SlotOverrides {
 /// slots, independent code boxes and raster ink clips need it at emission time.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FragmentOverrides<P = ParagraphOverrides> {
-    pub id: String,
-    pub location: MeasurementLocation,
-    pub frame: Rect,
-    pub box_style: BoxInput,
-    pub decorations: Vec<DecorationInput>,
-    pub content: ContentOverrides<P>,
+    id: String,
+    location: MeasurementLocation,
+    frame: Rect,
+    box_style: BoxInput,
+    decorations: Vec<DecorationInput>,
+    content: ContentOverrides<P>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BorderInput {
-    pub color: RgbColor,
-    pub width: LineWidth,
+    color: RgbColor,
+    width: LineWidth,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BoxInput {
-    pub fill: Option<RgbColor>,
-    pub border: Option<BorderInput>,
-    pub radius: EmuExtent,
-    pub ownership: DecorationOwnership,
+    fill: Option<RgbColor>,
+    border: Option<BorderInput>,
+    radius: EmuExtent,
+    ownership: DecorationOwnership,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecorationInput {
-    pub frame: Rect,
-    pub fill: Option<RgbColor>,
-    pub border: Option<BorderInput>,
+    frame: Rect,
+    fill: Option<RgbColor>,
+    border: Option<BorderInput>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -250,83 +277,83 @@ impl<P> ContentOverrides<P> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TableOverrides<P = ParagraphOverrides> {
-    pub columns: Vec<EmuExtent>,
-    pub rows: Vec<RowOverrides<P>>,
+    columns: Vec<EmuExtent>,
+    rows: Vec<RowOverrides<P>>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RowOverrides<P = ParagraphOverrides> {
-    pub height: EmuExtent,
-    pub cells: Vec<CellOverrides<P>>,
+    height: EmuExtent,
+    cells: Vec<CellOverrides<P>>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CellOverrides<P = ParagraphOverrides> {
-    pub frame: Rect,
+    frame: Rect,
     /// Left, top, right, bottom, like the measurement contract.
-    pub padding: [CellMargin; 4],
-    pub fill: Option<RgbColor>,
-    pub borders: [Option<BorderInput>; 4],
-    pub paragraphs: Vec<P>,
+    padding: [CellMargin; 4],
+    fill: Option<RgbColor>,
+    borders: [Option<BorderInput>; 4],
+    paragraphs: Vec<P>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParagraphOverrides {
-    pub level: ListLevel,
-    pub list: Option<ListDecision>,
-    pub style: ParagraphStyleOverrides,
-    pub runs: Vec<RunOverrides>,
+    level: ListLevel,
+    list: Option<ListDecision>,
+    style: ParagraphStyleOverrides,
+    runs: Vec<RunOverrides>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParagraphStyleOverrides {
-    pub alignment: Option<TextAlignment>,
-    pub line_spacing: Option<LineSpacing>,
-    pub space_before: Option<TextSpacing>,
-    pub margin_left: Option<ParagraphMargin>,
-    pub first_line: Option<FirstLineIndent>,
-    pub bullet: Option<Bullet>,
+    alignment: Option<TextAlignment>,
+    line_spacing: Option<LineSpacing>,
+    space_before: Option<TextSpacing>,
+    margin_left: Option<ParagraphMargin>,
+    first_line: Option<FirstLineIndent>,
+    bullet: Option<Bullet>,
     /// Outer None inherits; Some(None) restores run-color inheritance.
-    pub bullet_color: Option<Option<RgbColor>>,
+    bullet_color: Option<Option<RgbColor>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunOverrides {
-    pub text: String,
-    pub break_before: usize,
-    pub link: Option<LinkTarget>,
-    pub style: RunStyleOverrides,
+    text: String,
+    break_before: usize,
+    link: Option<LinkTarget>,
+    style: RunStyleOverrides,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunStyleOverrides {
-    pub font_size: Option<FontSize>,
-    pub color: Option<RgbColor>,
-    pub bold: Option<bool>,
-    pub italic: Option<bool>,
-    pub latin: Option<Typeface>,
-    pub east_asian: Option<Typeface>,
+    font_size: Option<FontSize>,
+    color: Option<RgbColor>,
+    bold: Option<bool>,
+    italic: Option<bool>,
+    latin: Option<Typeface>,
+    east_asian: Option<Typeface>,
     // These properties have no layout default in v1. Their neutral value
     // inherits; every non-neutral measured value survives explicitly.
-    pub underline: bool,
-    pub strike: bool,
-    pub letter_spacing: Option<LetterSpacing>,
-    pub baseline_shift: Option<BaselineShift>,
-    pub highlight: Option<RgbColor>,
+    underline: bool,
+    strike: bool,
+    letter_spacing: Option<LetterSpacing>,
+    baseline_shift: Option<BaselineShift>,
+    highlight: Option<RgbColor>,
 }
 
 /// IR scope identity is local to a fragment, stable across its reveal pages.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListDecision {
-    pub id: usize,
-    pub continuation: bool,
+    id: usize,
+    continuation: bool,
     /// An explicit measured numbering restart, distinct from an inherited bullet.
-    pub start: Option<BulletStart>,
+    start: Option<BulletStart>,
     /// Zero-based depth, including depths beyond DrawingML's ninth level.
-    pub original_level: usize,
+    original_level: usize,
     /// Retained even for buNone paragraphs; shape expansion uses the original
     /// measured list padding, independently of the first-line text indent.
-    pub hanging: EmuExtent,
-    pub clamped: bool,
-    pub numbering: ListNumbering,
+    hanging: EmuExtent,
+    clamped: bool,
+    numbering: ListNumbering,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -342,6 +369,264 @@ pub enum ListNumbering {
         scheme: NumberingScheme,
         ordinal: u64,
     },
+}
+
+impl DerivedLayouts {
+    pub fn design(&self) -> &DesignInput {
+        &self.design
+    }
+    pub fn pages(&self) -> &[PageOverrides] {
+        &self.pages
+    }
+}
+
+impl PageOverrides {
+    pub fn page(&self) -> &PptxPageIdentity {
+        &self.page
+    }
+    pub fn layout(&self) -> &Name {
+        &self.layout
+    }
+    pub fn background(&self) -> Option<&PngBytes> {
+        self.background.as_ref()
+    }
+    pub fn slots(&self) -> &[SlotOverrides] {
+        &self.slots
+    }
+    pub fn page_number(&self) -> Option<&PageNumberOverrides> {
+        self.page_number.as_ref()
+    }
+}
+
+impl PageNumberOverrides {
+    pub fn transform(&self) -> Option<Rect> {
+        self.transform
+    }
+    pub fn style(&self) -> &ParagraphStyleOverrides {
+        &self.style
+    }
+    pub fn run(&self) -> &RunOverrides {
+        &self.run
+    }
+}
+
+impl SlotOverrides {
+    pub fn name(&self) -> &Name {
+        &self.name
+    }
+    pub fn transform(&self) -> Option<Rect> {
+        self.transform
+    }
+    pub fn fragments(&self) -> &[FragmentOverrides] {
+        &self.fragments
+    }
+}
+
+impl<P> FragmentOverrides<P> {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+    pub fn location(&self) -> &MeasurementLocation {
+        &self.location
+    }
+    pub fn frame(&self) -> Rect {
+        self.frame
+    }
+    pub fn box_style(&self) -> &BoxInput {
+        &self.box_style
+    }
+    pub fn decorations(&self) -> &[DecorationInput] {
+        &self.decorations
+    }
+    pub fn content(&self) -> &ContentOverrides<P> {
+        &self.content
+    }
+}
+
+impl BorderInput {
+    pub fn color(&self) -> RgbColor {
+        self.color
+    }
+    pub fn width(&self) -> LineWidth {
+        self.width
+    }
+}
+
+impl BoxInput {
+    pub fn fill(&self) -> Option<RgbColor> {
+        self.fill
+    }
+    pub fn border(&self) -> Option<&BorderInput> {
+        self.border.as_ref()
+    }
+    pub fn radius(&self) -> EmuExtent {
+        self.radius
+    }
+    pub fn ownership(&self) -> DecorationOwnership {
+        self.ownership
+    }
+}
+
+impl DecorationInput {
+    pub fn frame(&self) -> Rect {
+        self.frame
+    }
+    pub fn fill(&self) -> Option<RgbColor> {
+        self.fill
+    }
+    pub fn border(&self) -> Option<&BorderInput> {
+        self.border.as_ref()
+    }
+}
+
+impl<P> TableOverrides<P> {
+    pub fn columns(&self) -> &[EmuExtent] {
+        &self.columns
+    }
+    pub fn rows(&self) -> &[RowOverrides<P>] {
+        &self.rows
+    }
+}
+
+impl<P> RowOverrides<P> {
+    pub fn height(&self) -> EmuExtent {
+        self.height
+    }
+    pub fn cells(&self) -> &[CellOverrides<P>] {
+        &self.cells
+    }
+}
+
+impl<P> CellOverrides<P> {
+    pub fn frame(&self) -> Rect {
+        self.frame
+    }
+    pub fn padding(&self) -> [CellMargin; 4] {
+        self.padding
+    }
+    pub fn fill(&self) -> Option<RgbColor> {
+        self.fill
+    }
+    pub fn borders(&self) -> &[Option<BorderInput>; 4] {
+        &self.borders
+    }
+    pub fn paragraphs(&self) -> &[P] {
+        &self.paragraphs
+    }
+}
+
+impl ParagraphOverrides {
+    pub fn level(&self) -> ListLevel {
+        self.level
+    }
+    pub fn list(&self) -> Option<&ListDecision> {
+        self.list.as_ref()
+    }
+    pub fn style(&self) -> &ParagraphStyleOverrides {
+        &self.style
+    }
+    pub fn runs(&self) -> &[RunOverrides] {
+        &self.runs
+    }
+}
+
+impl RunOverrides {
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+    pub fn break_before(&self) -> usize {
+        self.break_before
+    }
+    pub fn link(&self) -> Option<&LinkTarget> {
+        self.link.as_ref()
+    }
+    pub fn style(&self) -> &RunStyleOverrides {
+        &self.style
+    }
+}
+
+impl ListDecision {
+    pub fn id(&self) -> usize {
+        self.id
+    }
+    pub fn continuation(&self) -> bool {
+        self.continuation
+    }
+    pub fn start(&self) -> Option<BulletStart> {
+        self.start
+    }
+    pub fn original_level(&self) -> usize {
+        self.original_level
+    }
+    pub fn hanging(&self) -> EmuExtent {
+        self.hanging
+    }
+    pub fn clamped(&self) -> bool {
+        self.clamped
+    }
+    pub fn numbering(&self) -> &ListNumbering {
+        &self.numbering
+    }
+}
+
+impl ParagraphStyleOverrides {
+    pub fn alignment(&self) -> Option<TextAlignment> {
+        self.alignment
+    }
+    pub fn line_spacing(&self) -> Option<LineSpacing> {
+        self.line_spacing
+    }
+    pub fn space_before(&self) -> Option<TextSpacing> {
+        self.space_before
+    }
+    pub fn margin_left(&self) -> Option<ParagraphMargin> {
+        self.margin_left
+    }
+    pub fn first_line(&self) -> Option<FirstLineIndent> {
+        self.first_line
+    }
+    pub fn bullet(&self) -> Option<Bullet> {
+        self.bullet
+    }
+    pub fn bullet_color(&self) -> Option<Option<RgbColor>> {
+        self.bullet_color
+    }
+}
+
+impl RunStyleOverrides {
+    pub fn font_size(&self) -> Option<FontSize> {
+        self.font_size
+    }
+    pub fn color(&self) -> Option<RgbColor> {
+        self.color
+    }
+    pub fn bold(&self) -> Option<bool> {
+        self.bold
+    }
+    pub fn italic(&self) -> Option<bool> {
+        self.italic
+    }
+    pub fn latin(&self) -> Option<&Typeface> {
+        self.latin.as_ref()
+    }
+    pub fn east_asian(&self) -> Option<&Typeface> {
+        self.east_asian.as_ref()
+    }
+    pub fn underline(&self) -> bool {
+        self.underline
+    }
+    pub fn strike(&self) -> bool {
+        self.strike
+    }
+    pub fn letter_spacing(&self) -> Option<LetterSpacing> {
+        self.letter_spacing
+    }
+    pub fn baseline_shift(&self) -> Option<BaselineShift> {
+        self.baseline_shift
+    }
+    pub fn highlight(&self) -> Option<RgbColor> {
+        self.highlight
+    }
 }
 
 #[derive(Clone)]
@@ -435,6 +720,31 @@ fn ranked<T: Eq>(values: impl IntoIterator<Item = (T, usize)>) -> Vec<(T, u128)>
 
 fn mode<T: Eq>(values: impl IntoIterator<Item = (T, usize)>) -> Option<T> {
     ranked(values).into_iter().next().map(|(value, _)| value)
+}
+
+/// Run once, after selecting the modal background of the most used layout.
+/// Ties keep raster scan order and alpha is checked before entering the theme.
+fn background_color(
+    pixels: impl Iterator<Item = [u16; 4]>,
+    context: &Context,
+) -> Result<OpaqueColor> {
+    let mut frequencies = HashMap::<[u16; 4], (usize, usize)>::new();
+    for (position, pixel) in pixels.enumerate() {
+        frequencies.entry(pixel).or_insert((0, position)).0 += 1;
+    }
+    let (pixel, _) = frequencies
+        .into_iter()
+        .max_by_key(|(_, (count, first))| (*count, std::cmp::Reverse(*first)))
+        .expect("decoded PNG dimensions are positive");
+    if pixel[3] != u16::MAX {
+        return Err(context.invariant(LayoutInvariant::NonOpaqueBackground));
+    }
+    let channel = |sample: u16| ((u32::from(sample) + 128) / 257) as u8;
+    Ok(OpaqueColor::new(
+        channel(pixel[0]),
+        channel(pixel[1]),
+        channel(pixel[2]),
+    ))
 }
 
 fn geometry_key(frame: Rect) -> (i32, i32, u32) {
@@ -749,16 +1059,11 @@ fn convert_paragraphs<'a>(
 }
 
 fn slot_context(page: FontResolvedPage<'_>, slot: FontResolvedSlot<'_>) -> Context {
-    let location =
-        if let Some((id, _)) = measure::measurement_fragments(slot.name(), slot.source()).next() {
-            measure::fragment_location(page.slide(), page.step(), slot.name().as_str(), &id)
-        } else {
-            MeasurementLocation::slot(
-                page.slide().key().as_str(),
-                page.step(),
-                slot.name().as_str(),
-            )
-        };
+    let location = MeasurementLocation::slot(
+        page.slide().key().as_str(),
+        page.step(),
+        slot.name().as_str(),
+    );
     Context {
         layout: page.slide().layout().name().into(),
         location,
@@ -1108,12 +1413,22 @@ fn paragraph_style_overrides(
     }
 }
 
-fn paragraph_overrides(paragraph: ParagraphData, inherited: &TextStyles) -> ParagraphOverrides {
+fn paragraph_overrides(
+    paragraph: ParagraphData,
+    inherited: Option<&TextStyles>,
+    root: &TextStyle,
+) -> ParagraphOverrides {
+    // A slot without a box on any voting page has no placeholder. Its measured
+    // fragments still retain their content, relative to the root defaults.
     let defaults = inherited
-        .levels()
-        .find(|(level, _)| *level == paragraph.level)
-        .map(|(_, style)| style)
-        .expect("all used levels have defaults");
+        .map(|styles| {
+            styles
+                .levels()
+                .find(|(level, _)| *level == paragraph.level)
+                .map(|(_, style)| style)
+                .expect("all used levels have defaults")
+        })
+        .unwrap_or(root);
     let literal = paragraph
         .list
         .as_ref()
@@ -1127,6 +1442,53 @@ fn paragraph_overrides(paragraph: ParagraphData, inherited: &TextStyles) -> Para
             .into_iter()
             .map(|run| run_overrides(run, defaults))
             .collect(),
+    }
+}
+
+// Root-only fonts are warned about only after choosing the emitted defaults.
+fn root_font_diagnostics(
+    capture: &PlannedCapture<'_>,
+    root: &TextStyle,
+    diagnostics: &mut Vec<CaptureDiagnostic>,
+) {
+    let mut custom_warned = BTreeSet::new();
+    let mut private_warned = BTreeSet::new();
+    for diagnostic in &capture.diagnostics {
+        match &diagnostic.kind {
+            DiagnosticKind::CustomFont { family } => {
+                custom_warned.insert(family.clone());
+            }
+            DiagnosticKind::PrivateSystemFont { family } => {
+                private_warned.insert(family.clone());
+            }
+            _ => (),
+        }
+    }
+    for page in capture.measurement.pages() {
+        let font = page.root_style().font();
+        for font in std::iter::once(&font.latin).chain(&font.east_asian) {
+            if font.family != root.fonts.latin && font.family != root.fonts.east_asian {
+                continue;
+            }
+            let family = font.family.as_str();
+            let location = || MeasurementLocation::page(page.slide().key().as_str(), page.step());
+            if font.custom && custom_warned.insert(family.to_owned()) {
+                diagnostics.push(CaptureDiagnostic {
+                    location: location(),
+                    kind: DiagnosticKind::CustomFont {
+                        family: family.into(),
+                    },
+                });
+            }
+            if family.starts_with('.') && private_warned.insert(family.to_owned()) {
+                diagnostics.push(CaptureDiagnostic {
+                    location: location(),
+                    kind: DiagnosticKind::PrivateSystemFont {
+                        family: family.into(),
+                    },
+                });
+            }
+        }
     }
 }
 
@@ -1154,19 +1516,10 @@ pub fn derive(capture: &PlannedCapture<'_>) -> Result<(DerivedLayouts, Vec<Captu
     // pages are converted and emitted too, but never multiply mode weights.
     let voting: Vec<_> = pages.iter().filter(|page| page.fully_revealed).collect();
     let root = modal_root_style(&voting);
-    let major = modal_style(
-        voting.iter().flat_map(|page| {
-            page.slots
-                .iter()
-                .filter(|slot| slot.kind == PlaceholderKind::Title)
-                .flat_map(SlotData::paragraphs)
-        }),
-        &root,
-    );
     let mut diagnostics = Vec::new();
     let mut layouts: Vec<LayoutInput> = Vec::new();
     let mut hashes = Vec::new();
-    let mut background_colors = Vec::new();
+    let mut backgrounds = Vec::new();
     for page in &voting {
         if layouts.iter().any(|layout| layout.name() == &page.layout) {
             continue;
@@ -1177,11 +1530,11 @@ pub fn derive(capture: &PlannedCapture<'_>) -> Result<(DerivedLayouts, Vec<Captu
             .filter(|p| p.layout == page.layout)
             .collect();
         let hash = mode(matching.iter().map(|p| (p.hash, 1))).expect("used layout has backgrounds");
-        let background = matching
+        let background_page = *matching
             .iter()
             .find(|p| p.hash == hash)
-            .expect("modal background exists")
-            .background;
+            .expect("modal background exists");
+        let background = background_page.background;
         let mut placeholders = Vec::new();
         for (index, slot) in page.slots.iter().enumerate() {
             let Some(frame) = modal_frame(matching.iter().filter_map(|p| p.slots[index].frame))
@@ -1256,14 +1609,40 @@ pub fn derive(capture: &PlannedCapture<'_>) -> Result<(DerivedLayouts, Vec<Captu
             number,
         ))?);
         hashes.push(hash);
-        background_colors.push(background.most_frequent_color());
+        backgrounds.push(background_page);
     }
     let most_used_layout = mode(voting.iter().map(|page| (&page.layout, 1))).expect("used layouts");
     let index = layouts
         .iter()
         .position(|layout| layout.name() == most_used_layout)
         .expect("used layout registered");
-    let light1 = background_colors[index];
+    let background = backgrounds[index];
+    let pixels = background.background.decoded_pixels().map_err(|source| {
+        LayoutDerivationError::BackgroundPixels {
+            layout: background.context.layout.clone(),
+            location: background.context.location.clone(),
+            source,
+        }
+    })?;
+    let light1 = background_color(pixels.rgba(), &background.context)?;
+    let title = modal_style(
+        voting.iter().flat_map(|page| {
+            page.slots
+                .iter()
+                .filter(|slot| {
+                    slot.kind == PlaceholderKind::Title
+                        && layouts
+                            .iter()
+                            .find(|layout| layout.name() == &page.layout)
+                            .is_some_and(|layout| {
+                                layout.placeholders().iter().any(|p| p.name == slot.name)
+                            })
+                })
+                .flat_map(SlotData::paragraphs)
+                .filter(|p| p.level == ListLevel::One)
+        }),
+        &root,
+    );
     let runs: Vec<_> = voting
         .iter()
         .flat_map(|p| {
@@ -1273,6 +1652,7 @@ pub fn derive(capture: &PlannedCapture<'_>) -> Result<(DerivedLayouts, Vec<Captu
                 .chain(p.number.iter().map(|n| &n.paragraph))
         })
         .flat_map(|p| &p.runs)
+        .filter(|run| run.style.color.alpha().get() != 0)
         .map(|run| (run, run.style.color.over(light1), run.text.chars().count()))
         .collect();
     let colors = ranked(runs.iter().map(|(_, color, weight)| (*color, *weight)));
@@ -1282,7 +1662,7 @@ pub fn derive(capture: &PlannedCapture<'_>) -> Result<(DerivedLayouts, Vec<Captu
     let other_colors: Vec<_> = colors
         .iter()
         .map(|(color, _)| *color)
-        .filter(|color| *color != dark1)
+        .filter(|color| *color != dark1 && *color != light1)
         .collect();
     let hyperlink = mode(
         runs.iter()
@@ -1292,7 +1672,7 @@ pub fn derive(capture: &PlannedCapture<'_>) -> Result<(DerivedLayouts, Vec<Captu
     .unwrap_or(dark1);
     let theme = ThemeInput {
         fonts: ThemeFonts {
-            major: major.fonts,
+            major: title.fonts.clone(),
             minor: root.fonts.clone(),
         },
         colors: ThemeColors {
@@ -1305,10 +1685,13 @@ pub fn derive(capture: &PlannedCapture<'_>) -> Result<(DerivedLayouts, Vec<Captu
             followed_hyperlink: hyperlink,
         },
     };
+    root_font_diagnostics(capture, &root, &mut diagnostics);
     let mut remaining = layouts.into_iter();
     let design = deck_context.check(DesignInput::new(
         slide_size,
         theme,
+        root,
+        title,
         remaining.next().expect("at least one used layout"),
         remaining.collect(),
     ))?;
@@ -1337,9 +1720,8 @@ pub fn derive(capture: &PlannedCapture<'_>) -> Result<(DerivedLayouts, Vec<Captu
                             content: fragment.content.map(|p| {
                                 paragraph_overrides(
                                     p,
-                                    placeholder
-                                        .and_then(|p| p.content.text_styles())
-                                        .expect("text paragraphs require a text placeholder"),
+                                    placeholder.and_then(|p| p.content.text_styles()),
+                                    design.root_style(),
                                 )
                             }),
                         })
@@ -1357,28 +1739,39 @@ pub fn derive(capture: &PlannedCapture<'_>) -> Result<(DerivedLayouts, Vec<Captu
                     }
                 })
                 .collect();
-            let page_number = page.number.map(|number| {
-                let defaults = layout
-                    .page_number()
-                    .expect("measured number has layout defaults");
-                PageNumberOverrides {
-                    transform: difference(&number.frame, &defaults.frame),
-                    style: paragraph_style_overrides(
-                        &number.paragraph.properties,
-                        &defaults.style,
-                        false,
-                    ),
-                    run: run_overrides(
-                        number
-                            .paragraph
-                            .runs
-                            .into_iter()
-                            .next()
-                            .expect("number run"),
-                        &defaults.style,
-                    ),
-                }
-            });
+            let page_number = page
+                .number
+                .map(|number| {
+                    let context = Context {
+                        layout: page.context.layout.clone(),
+                        location: MeasurementLocation::PageNumber {
+                            key: page.id.key.clone(),
+                            step: page.id.step,
+                        },
+                    };
+                    let defaults = layout.page_number().ok_or_else(|| {
+                        context.invariant(LayoutInvariant::MissingPageNumberDefaults)
+                    })?;
+                    Ok(PageNumberOverrides {
+                        transform: (geometry_key(number.frame) != geometry_key(defaults.frame))
+                            .then_some(number.frame),
+                        style: paragraph_style_overrides(
+                            &number.paragraph.properties,
+                            &defaults.style,
+                            false,
+                        ),
+                        run: run_overrides(
+                            number
+                                .paragraph
+                                .runs
+                                .into_iter()
+                                .next()
+                                .expect("number run"),
+                            &defaults.style,
+                        ),
+                    })
+                })
+                .transpose()?;
             Ok(PageOverrides {
                 page: page.id,
                 layout: page.layout,
@@ -1399,4 +1792,40 @@ pub fn derive(capture: &PlannedCapture<'_>) -> Result<(DerivedLayouts, Vec<Captu
         },
         diagnostics,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pptx_background_colour_uses_frequency_scan_order_and_preserves_alpha() {
+        let context = Context {
+            layout: "pixels".into(),
+            location: MeasurementLocation::Deck,
+        };
+        for (pixels, expected) in [
+            (
+                vec![[9, 8, 7, 255], [1, 2, 3, 255], [1, 2, 3, 255]],
+                OpaqueColor::new(1, 2, 3),
+            ),
+            (
+                vec![[9, 8, 7, 255], [1, 2, 3, 255], [4, 5, 6, 255]],
+                OpaqueColor::new(9, 8, 7),
+            ),
+        ] {
+            let pixels = pixels
+                .into_iter()
+                .map(|pixel| pixel.map(|sample: u8| u16::from(sample) * 257));
+            assert_eq!(background_color(pixels, &context).unwrap(), expected);
+        }
+        let error = background_color([[0, 0, 0, u16::MAX - 1]].into_iter(), &context).unwrap_err();
+        assert!(matches!(
+            error,
+            LayoutDerivationError::Invariant {
+                kind: LayoutInvariant::NonOpaqueBackground,
+                ..
+            }
+        ));
+    }
 }
