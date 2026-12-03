@@ -340,20 +340,62 @@ impl ScreenshotClip {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub enum CaptureExtent {
+enum CaptureExtent {
     /// Retain Chrome's default viewport limit and omit captureBeyondViewport,
     /// preserving the original OG request.
     ViewportOnly,
     BeyondViewport,
 }
 
+/// Public construction always captures beyond the viewport. Viewport-only
+/// requests belong to the OG path and cannot be assembled by callers.
+///
+/// ```
+/// use peitho::cdp::{PngCaptureRequest, ScreenshotClip};
+/// let clip = ScreenshotClip::new(1600.0, 2000.0, 800.0, 600.0).unwrap();
+/// let _request = PngCaptureRequest::new(clip);
+/// ```
+///
+/// ```compile_fail
+/// use peitho::cdp::{CaptureExtent, PngCaptureRequest, ScreenshotClip};
+/// let clip = ScreenshotClip::new(1600.0, 2000.0, 800.0, 600.0).unwrap();
+/// let _ = PngCaptureRequest { clip, extent: CaptureExtent::ViewportOnly };
+/// ```
+///
+/// ```compile_fail
+/// use peitho::cdp::{PngCaptureRequest, ScreenshotClip};
+/// fn replace_clip(request: &mut PngCaptureRequest, clip: ScreenshotClip) {
+///     request.clip = clip;
+/// }
+/// ```
 #[derive(Clone, Copy, Debug)]
 pub struct PngCaptureRequest {
-    pub clip: ScreenshotClip,
-    pub extent: CaptureExtent,
+    clip: ScreenshotClip,
+    extent: CaptureExtent,
 }
 
 impl PngCaptureRequest {
+    pub fn new(clip: ScreenshotClip) -> Self {
+        Self {
+            clip,
+            extent: CaptureExtent::BeyondViewport,
+        }
+    }
+
+    fn for_og(metrics: DeviceMetrics) -> Self {
+        // The same validated metrics are applied to Chrome by capture_og_png,
+        // so this private clip is exactly the viewport, at device scale 1.
+        Self {
+            clip: ScreenshotClip {
+                x: 0.0,
+                y: 0.0,
+                width: f64::from(metrics.width),
+                height: f64::from(metrics.height),
+            },
+            extent: CaptureExtent::ViewportOnly,
+        }
+    }
+
     fn parameters(self) -> Value {
         let clip = self.clip;
         let mut params = json!({"format": "png"});
@@ -386,6 +428,21 @@ pub struct CapturedPng(Vec<u8>);
 impl AsRef<[u8]> for CapturedPng {
     fn as_ref(&self) -> &[u8] {
         &self.0
+    }
+}
+
+enum EvaluationMode {
+    Immediate,
+    AwaitPromise,
+}
+
+impl EvaluationMode {
+    fn parameters(self, expression: &str) -> Value {
+        let mut params = json!({"expression": expression, "returnByValue": true});
+        if matches!(self, Self::AwaitPromise) {
+            params["awaitPromise"] = json!(true);
+        }
+        params
     }
 }
 
@@ -473,20 +530,26 @@ impl CdpClient {
             })
     }
 
+    /// Evaluate once by value, awaiting a promise before deserializing its JSON result.
     pub fn evaluate_json<T: DeserializeOwned>(
         &mut self,
         expression: &str,
         deadline: Instant,
     ) -> miette::Result<T> {
-        decode_evaluation(&self.runtime_evaluate(expression, deadline)?)
+        decode_evaluation(&self.runtime_evaluate(
+            expression,
+            EvaluationMode::AwaitPromise,
+            deadline,
+        )?)
     }
 
-    fn runtime_evaluate(&mut self, expression: &str, deadline: Instant) -> miette::Result<Value> {
-        self.call(
-            "Runtime.evaluate",
-            json!({"expression": expression, "returnByValue": true, "awaitPromise": true}),
-            deadline,
-        )
+    fn runtime_evaluate(
+        &mut self,
+        expression: &str,
+        mode: EvaluationMode,
+        deadline: Instant,
+    ) -> miette::Result<Value> {
+        self.call("Runtime.evaluate", mode.parameters(expression), deadline)
     }
 
     pub fn page_navigate(&mut self, url: &str, deadline: Instant) -> miette::Result<()> {
@@ -515,7 +578,7 @@ impl CdpClient {
         label: &str,
         deadline: Instant,
     ) -> miette::Result<bool> {
-        let result = self.runtime_evaluate(expression, deadline)?;
+        let result = self.runtime_evaluate(expression, EvaluationMode::Immediate, deadline)?;
         decode_attribute_evaluation(&result, label, AttributePurpose::Readiness)
             .map(|value| value.is_some())
     }
@@ -542,7 +605,7 @@ impl CdpClient {
         label: &str,
         deadline: Instant,
     ) -> miette::Result<()> {
-        let result = self.runtime_evaluate(expression, deadline)?;
+        let result = self.runtime_evaluate(expression, EvaluationMode::Immediate, deadline)?;
         validate_status_evaluation(&result, label)
     }
 
@@ -571,18 +634,13 @@ impl CdpClient {
         height: u32,
         deadline: Instant,
     ) -> miette::Result<CapturedPng> {
-        self.set_device_metrics(DeviceMetrics::new(width, height, 1.0)?, deadline)?;
+        let metrics = DeviceMetrics::new(width, height, 1.0)?;
+        self.set_device_metrics(metrics, deadline)?;
         self.page_enable(deadline)?;
         self.navigate_to(url, "OG capture page", deadline)?;
         wait_for_og_ready(self, deadline)?;
         self.ensure_status_succeeded(OG_ERROR_EXPRESSION, "OG slide initialization", deadline)?;
-        self.page_capture_screenshot(
-            PngCaptureRequest {
-                clip: ScreenshotClip::new(0.0, 0.0, f64::from(width), f64::from(height))?,
-                extent: CaptureExtent::ViewportOnly,
-            },
-            deadline,
-        )
+        self.page_capture_screenshot(PngCaptureRequest::for_og(metrics), deadline)
     }
 
     pub fn set_device_metrics(
@@ -1103,6 +1161,14 @@ mod tests {
                 response: Some(response),
             }
         }
+
+        fn attribute(expression: &str, response: Value) -> Self {
+            Self {
+                method: "Runtime.evaluate",
+                params: json!({"expression": expression, "returnByValue": true}),
+                response: Some(response),
+            }
+        }
     }
 
     fn with_cdp_peer(steps: Vec<CdpStep>, exercise: impl FnOnce(&mut CdpClient, Instant)) {
@@ -1163,15 +1229,30 @@ mod tests {
             }
             assert!(socket.read().is_err(), "unexpected extra CDP request");
         });
-        let mut client = CdpClient::connect(
-            port,
-            &format!("ws://localhost:{port}/devtools/page/probe"),
-            deadline,
-        )
-        .unwrap();
-        exercise(&mut client, deadline);
-        drop(client);
-        peer.join().unwrap();
+        let client_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut client = CdpClient::connect(
+                port,
+                &format!("ws://localhost:{port}/devtools/page/probe"),
+                deadline,
+            )
+            .unwrap();
+            exercise(&mut client, deadline);
+            // Dropping the client, including during unwinding, releases a
+            // peer waiting for EOF before we join its thread.
+        }));
+        finish_cdp_peer(client_result, peer.join());
+    }
+
+    fn finish_cdp_peer(client_result: thread::Result<()>, peer_result: thread::Result<()>) {
+        // A peer mismatch closes the socket and can cause a secondary client
+        // panic. Preserve the original assertion payload instead of that
+        // secondary error or JoinHandle::join's opaque Any wrapper.
+        if let Err(payload) = peer_result {
+            std::panic::resume_unwind(payload);
+        }
+        if let Err(payload) = client_result {
+            std::panic::resume_unwind(payload);
+        }
     }
 
     #[test]
@@ -1346,10 +1427,7 @@ mod tests {
 
         let png = test_png();
         let clip = ScreenshotClip::new(1600.25, 2000.5, 256.5, 128.25).unwrap();
-        let request = PngCaptureRequest {
-            clip,
-            extent: CaptureExtent::BeyondViewport,
-        };
+        let request = PngCaptureRequest::new(clip);
         let capture_params = json!({"format": "png", "captureBeyondViewport": true,
             "clip": {"x": 1600.25, "y": 2000.5, "width": 256.5, "height": 128.25, "scale": 1}});
         let mut steps = vec![
@@ -1444,13 +1522,13 @@ mod tests {
         // shares the original deadline if the response never arrives.
         with_cdp_peer(
             vec![
-                CdpStep::evaluation(
+                CdpStep::attribute(
                     PDF_FLATTENED_EXPRESSION,
                     json!({"error": {"code": -32000, "message": "Execution context was destroyed"}}),
                 ),
                 CdpStep {
                     method: "Runtime.evaluate",
-                    params: json!({"expression": PDF_FLATTENED_EXPRESSION, "returnByValue": true, "awaitPromise": true}),
+                    params: json!({"expression": PDF_FLATTENED_EXPRESSION, "returnByValue": true}),
                     response: None,
                 },
             ],
@@ -1496,20 +1574,147 @@ mod tests {
     }
 
     #[test]
-    fn pptx_cdp_capture_request_makes_viewport_choice_explicit() {
+    fn pptx_cdp_evaluation_modes_preserve_wire_shapes() {
+        assert_eq!(
+            EvaluationMode::Immediate
+                .parameters("readStatus()")
+                .to_string(),
+            r#"{"expression":"readStatus()","returnByValue":true}"#
+        );
+        assert_eq!(
+            EvaluationMode::AwaitPromise
+                .parameters("measure()")
+                .to_string(),
+            r#"{"expression":"measure()","returnByValue":true,"awaitPromise":true}"#
+        );
+    }
+
+    #[test]
+    fn pptx_cdp_only_json_evaluations_await_promises_on_wire() {
+        with_cdp_peer(
+            vec![
+                CdpStep::evaluation(
+                    "Promise.resolve({answer: 42})",
+                    json!({"result": {"result": {"type": "object", "value": {"answer": 42}}}}),
+                ),
+                CdpStep::attribute(
+                    PDF_FLATTENED_EXPRESSION,
+                    json!({"result": {"result": {"type": "string", "value": ""}}}),
+                ),
+                CdpStep::attribute(
+                    SHADOW_MOUNTED_ERROR_EXPRESSION,
+                    json!({"result": {"result": {"type": "object", "subtype": "null", "value": null}}}),
+                ),
+                CdpStep::attribute(
+                    OG_READY_EXPRESSION,
+                    json!({"result": {"result": {"type": "string", "value": ""}}}),
+                ),
+                CdpStep::attribute(
+                    OG_ERROR_EXPRESSION,
+                    json!({"result": {"result": {"type": "object", "subtype": "null", "value": null}}}),
+                ),
+            ],
+            |client, deadline| {
+                let measurement: Value = client
+                    .evaluate_json("Promise.resolve({answer: 42})", deadline)
+                    .unwrap();
+                assert_eq!(measurement, json!({"answer": 42}));
+                wait_for_pdf_flattening(client, deadline).unwrap();
+                client
+                    .ensure_status_succeeded(
+                        SHADOW_MOUNTED_ERROR_EXPRESSION,
+                        "PDF slide initialization",
+                        deadline,
+                    )
+                    .unwrap();
+                wait_for_og_ready(client, deadline).unwrap();
+                client
+                    .ensure_status_succeeded(
+                        OG_ERROR_EXPRESSION,
+                        "OG slide initialization",
+                        deadline,
+                    )
+                    .unwrap();
+            },
+        );
+    }
+
+    fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
+        if let Some(message) = payload.downcast_ref::<String>() {
+            message
+        } else if let Some(message) = payload.downcast_ref::<&str>() {
+            message
+        } else {
+            panic!("expected a string panic payload");
+        }
+    }
+
+    #[test]
+    fn pptx_cdp_peer_panic_takes_priority_over_client_panic() {
+        let peer_result = thread::spawn(|| {
+            assert_eq!("Page.enable", "DOM.enable", "command 0");
+        })
+        .join();
+        let client_result =
+            std::panic::catch_unwind(|| panic!("client unwrap after dropped socket"));
+        let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            finish_cdp_peer(client_result, peer_result);
+        }))
+        .unwrap_err();
+        let message = panic_message(failure.as_ref());
+        assert!(message.contains("command 0"), "{message}");
+        assert!(message.contains("Page.enable"), "{message}");
+        assert!(message.contains("DOM.enable"), "{message}");
+        assert!(!message.contains("client unwrap"), "{message}");
+
+        let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            finish_cdp_peer(Err(Box::new("client assertion")), Ok(()));
+        }))
+        .unwrap_err();
+        assert_eq!(panic_message(failure.as_ref()), "client assertion");
+    }
+
+    #[test]
+    fn pptx_cdp_fake_peer_surfaces_method_and_parameter_mismatches() {
+        for (method, params, expected) in [
+            ("DOM.enable", json!({}), "command 0"),
+            (
+                "Page.enable",
+                json!({"unexpected": true}),
+                "Page.enable parameters",
+            ),
+        ] {
+            let failure = std::panic::catch_unwind(|| {
+                with_cdp_peer(
+                    vec![CdpStep::result(method, params, json!({}))],
+                    |client, deadline| {
+                        client.page_enable(deadline).unwrap();
+                    },
+                );
+            })
+            .unwrap_err();
+            let message = panic_message(failure.as_ref());
+            assert!(
+                message.contains(expected),
+                "expected the peer mismatch; got: {message}"
+            );
+            assert!(message.contains("left:"), "{message}");
+            assert!(message.contains("right:"), "{message}");
+        }
+    }
+
+    #[test]
+    fn pptx_cdp_public_capture_requests_always_go_beyond_viewport() {
         let clip = ScreenshotClip::new(0.0, 0.0, 800.0, 600.0).unwrap();
-        let viewport = PngCaptureRequest {
-            clip,
-            extent: CaptureExtent::ViewportOnly,
-        };
+        let viewport = PngCaptureRequest::for_og(DeviceMetrics::new(800, 600, 1.0).unwrap());
         assert_eq!(
             viewport.parameters().to_string(),
             r#"{"format":"png","clip":{"x":0,"y":0,"width":800,"height":600,"scale":1}}"#
         );
-        let beyond = PngCaptureRequest {
-            clip: ScreenshotClip::new(1600.25, 2000.5, 256.5, 128.25).unwrap(),
-            extent: CaptureExtent::BeyondViewport,
-        };
+        let within = PngCaptureRequest::new(clip);
+        assert_eq!(within.parameters()["captureBeyondViewport"], true);
+        let beyond =
+            PngCaptureRequest::new(ScreenshotClip::new(1600.25, 2000.5, 256.5, 128.25).unwrap());
         assert_eq!(
             beyond.parameters(),
             json!({"format": "png", "captureBeyondViewport": true,
@@ -1541,15 +1746,15 @@ mod tests {
 
             with_cdp_peer(
                 vec![
-                    CdpStep::evaluation(
+                    CdpStep::attribute(
                         PDF_FLATTENED_EXPRESSION,
                         json!({"error": {"code": -32000, "message": message}}),
                     ),
-                    CdpStep::evaluation(
+                    CdpStep::attribute(
                         PDF_FLATTENED_EXPRESSION,
                         json!({"result": {"result": {"type": "string", "value": ""}}}),
                     ),
-                    CdpStep::evaluation(
+                    CdpStep::attribute(
                         SHADOW_MOUNTED_ERROR_EXPRESSION,
                         json!({"error": {"code": -32000, "message": message}}),
                     ),
@@ -1653,7 +1858,7 @@ mod tests {
             ),
         ] {
             with_cdp_peer(
-                vec![CdpStep::evaluation(
+                vec![CdpStep::attribute(
                     PDF_FLATTENED_EXPRESSION,
                     json!({"result": response}),
                 )],
@@ -1703,19 +1908,19 @@ mod tests {
                     json!({"url": "file:///og.html"}),
                     json!({"frameId": "og"}),
                 ),
-                CdpStep::evaluation(
+                CdpStep::attribute(
                     OG_READY_EXPRESSION,
                     json!({"result": {"result": {"type": "object", "subtype": "null", "value": null}}}),
                 ),
-                CdpStep::evaluation(
+                CdpStep::attribute(
                     OG_READY_EXPRESSION,
                     json!({"error": {"code": -32000, "message": "Cannot find default execution context"}}),
                 ),
-                CdpStep::evaluation(
+                CdpStep::attribute(
                     OG_READY_EXPRESSION,
                     json!({"result": {"result": {"type": "string", "value": ""}}}),
                 ),
-                CdpStep::evaluation(OG_ERROR_EXPRESSION, json!({"result": {"result": status}})),
+                CdpStep::attribute(OG_ERROR_EXPRESSION, json!({"result": {"result": status}})),
             ];
             if initialization_error.is_none() {
                 steps.push(CdpStep::result(

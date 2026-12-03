@@ -774,9 +774,13 @@ line breaks.
   `isCustomFont: false`); a Japanese probe whose first declared family does not
   exist reports `Hiragino Kaku Gothic ProN` (`HiraKakuProN-W3`), never the
   missing family; an `@font-face` probe reports `Playfair Display` with
-  `isCustomFont: true`. The Linux result comes from the CI `e2e` job, which
-  installs `fonts-noto-cjk` so the Japanese probe is a real gate there.
-- **A report covers the node's whole subtree** (same measurement): querying
+  `isCustomFont: true`.
+- **Measured 2026-12-03, Chrome 158.0.8127.36, Linux (x86_64, the CI `e2e`
+  job, which installs `fonts-noto-cjk` so the Japanese probe is a real gate):**
+  the same three probes report `DejaVu Sans`, `Noto Sans CJK JP`
+  (`NotoSansCJKjp-Regular`, all 9 glyphs), and `Playfair Display` with
+  `isCustomFont: true`. The gate holds on both platforms.
+- **A report covers the node's whole subtree** (both platforms): querying
   `<p>plain <code>mono</code> <strong>Custom</strong></p>` returns three
   platform fonts with 7, 4, and 6 glyphs, aggregated per font and not in
   document order, while `<code>` and `<strong>` alone return their own font.
