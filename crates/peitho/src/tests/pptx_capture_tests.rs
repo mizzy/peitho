@@ -146,6 +146,7 @@ fn capture_pixels(
         underline: PptxTestClip,
         link: PptxTestClip,
         generated: PptxTestClip,
+        first_letter: PptxTestClip,
         lists: Vec<ListGeometry>,
     }
     #[derive(serde::Deserialize)]
@@ -177,7 +178,8 @@ fn capture_pixels(
                 return {text:node.textContent.trim(),rect:textRect(node)};
             });
             return {clip:rect(document.querySelector('section.peitho-slide')),
-                underline:rect(document.querySelector('strong')),link,generated,lists};
+                underline:rect(document.querySelector('strong')),link,generated,lists,
+                first_letter:rect(document.querySelector('p:nth-of-type(4)'))};
         })()"#,
         deadline,
     )?;
@@ -374,6 +376,28 @@ fn capture_pixels(
         geometry.clip,
         true,
         "link generated glyphs",
+    );
+    assert_region_contains_colour(
+        &before,
+        geometry.first_letter,
+        geometry.clip,
+        [204, 0, 0, 255],
+        "non-list first-letter color",
+    );
+    assert_region_contains_colour(
+        &before,
+        geometry.first_letter,
+        geometry.clip,
+        [255, 0, 0, 255],
+        "non-list first-letter shadow",
+    );
+    assert_region(
+        &before,
+        &after,
+        geometry.first_letter,
+        geometry.clip,
+        false,
+        "non-list first-letter text and shadow",
     );
     for item in &geometry.lists {
         let (fragment, paragraph) = page

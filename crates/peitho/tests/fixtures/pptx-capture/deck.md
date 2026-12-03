@@ -11,6 +11,8 @@ Gradient text stays searchable.
 
 [Underlined link](https://example.com)
 
+Paragraph first letter paint.
+
 - Disc marker
   - Nested circle marker
     - Nested square marker

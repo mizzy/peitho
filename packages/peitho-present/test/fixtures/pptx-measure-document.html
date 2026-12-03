@@ -1118,6 +1118,39 @@ var PeithoPptxMeasure = (() => {
     }
     if (retainedMarker) set(page, element, "color", "transparent");
   }
+  function hideTextPseudos(page, element) {
+    const inline = element.style;
+    const originalColor = inline.getPropertyValue("color");
+    const originalPriority = inline.getPropertyPriority("color");
+    const probes = [];
+    set(page, element, "color", "transparent");
+    try {
+      for (const selector of ["::first-letter", "::first-line"]) {
+        const style = element.ownerDocument.defaultView.getComputedStyle(element, selector);
+        probes.push({ selector, style, ownColor: paintsColor(style.color) });
+      }
+    } finally {
+      if (originalColor) inline.setProperty("color", originalColor, originalPriority);
+      else inline.removeProperty("color");
+      allowAttribute(page, element, "style");
+    }
+    const rules = [];
+    for (const { selector, style, ownColor } of probes) {
+      const color = (property) => {
+        const value = style.getPropertyValue(property).trim();
+        return paintsColor(value.toLowerCase() === "currentcolor" ? style.color : value);
+      };
+      const stroke = Number.parseFloat(style.getPropertyValue("-webkit-text-stroke-width")) > 0 && color("-webkit-text-stroke-color");
+      const decoration = !!style.textDecorationLine && style.textDecorationLine !== "none" && color("text-decoration-color");
+      const emphasis = ["text-emphasis", "-webkit-text-emphasis"].some((property) => {
+        const value = style.getPropertyValue(`${property}-style`);
+        return !!value && value !== "none" && color(`${property}-color`);
+      });
+      if (!ownColor && !color("-webkit-text-fill-color") && (!style.textShadow || style.textShadow === "none") && !stroke && !decoration && !emphasis) continue;
+      rules.push(`${mark(page, element)}${selector} { transition: none !important; ` + Object.entries({ color: "transparent", ...HIDDEN_TEXT_PAINT }).map(([property, value]) => `${property}: ${value} !important;`).join(" ") + " }");
+    }
+    return rules;
+  }
   function hideElement(page, record, label) {
     const { element, paint } = record;
     for (const { property, value, owner } of paint) {
@@ -1201,15 +1234,8 @@ ${rules.join("\n")}
             pseudo,
             pseudo.owner === "background" ? "keep" : "hide"
           ));
+          if (!record.rasterContent) rules.push(...hideTextPseudos(page, record.element));
           if (record.marker) {
-            if (record.marker.retainedGlyph && !record.rasterContent) {
-              for (const selector of ["::first-letter", "::first-line"]) {
-                const style = doc.defaultView.getComputedStyle(record.element, selector);
-                const fill = style.getPropertyValue("-webkit-text-fill-color").trim();
-                if (!paintsColor(style.color) && !paintsColor(fill.toLowerCase() === "currentcolor" ? style.color : fill)) continue;
-                rules.push(`${mark(page, record.element)}${selector} { transition: none !important; color: transparent !important; -webkit-text-fill-color: transparent !important; }`);
-              }
-            }
             if (record.marker.paint.style === "none") rules.push(pseudoRule(page, record.element, record.marker.pseudo, "keep"));
             else {
               rules.push(pseudoRule(page, record.element, record.marker.pseudo, "text"));
@@ -1961,9 +1987,9 @@ ${rules.join("\n")}
     }
     hasListCounterOverride(item) {
       const touchesListItem = (element) => ["counter-reset", "counter-increment", "counter-set"].some((property) => /(^|[^\w-])list-item(?=$|[^\w-])/.test(this.style(element).getPropertyValue(property)));
-      if (touchesListItem(item.parentElement)) return true;
+      if (item.parentElement.matches("ol[reversed]") || touchesListItem(item.parentElement)) return true;
       for (let sibling = item; sibling; sibling = sibling.previousElementSibling) {
-        if (isListItem(sibling) && touchesListItem(sibling)) return true;
+        if (isListItem(sibling) && (sibling.hasAttribute("value") || touchesListItem(sibling))) return true;
       }
       return false;
     }
@@ -2850,20 +2876,13 @@ ${rules.join("\n")}
     return ["decimal", "lower-alpha", "upper-alpha", "lower-roman", "upper-roman"].includes(style);
   }
   function supportedOrdinal(style, value) {
-    if (["lower-alpha", "upper-alpha"].includes(style)) return value >= 1;
-    if (["lower-roman", "upper-roman"].includes(style)) return value >= 1 && value <= 3999;
-    return true;
+    const max = ["lower-alpha", "upper-alpha"].includes(style) ? 26 : ["lower-roman", "upper-roman"].includes(style) ? 3999 : 32767;
+    return Number.isInteger(value) && value >= 1 && value <= max;
   }
   function ordinal(item, list) {
-    const items = Array.from(list.children).filter((element) => element.matches("li"));
-    const increment = list.reversed ? -1 : 1;
-    let value = list.hasAttribute("start") ? list.start : list.reversed ? items.length : 1;
-    for (const sibling of items) {
-      if (sibling.hasAttribute("value")) value = sibling.value;
-      if (sibling === item) return value;
-      value += increment;
-    }
-    throw new Error("Unable to measure list ordinal: item is absent from its list");
+    const index = Array.from(list.children).filter(isListItem).indexOf(item);
+    if (index < 0) throw new Error("Unable to measure list ordinal: item is absent from its list");
+    return (list.matches("ol") ? list.start : 1) + index;
   }
   return __toCommonJS(pptxMeasure_exports);
 })();

@@ -505,10 +505,13 @@ hidden. The rule for hiding is per element and principled:
   size, weight or style differs from its item stays; a numbered item whose
   list or items set `counter-reset`, `counter-increment` or `counter-set` on
   `list-item` stays (measured: Chrome computes `none` for all three on plain
-  lists); alphabetic numbers below 1 and Roman numbers outside 1..=3999 stay
-  (Chrome falls back to decimal); `lower-latin`/`upper-latin` are the
+  lists); decimal numbers outside 1..=32767 (OOXML `startAt`), Roman outside
+  1..=3999 and alphabetic outside 1..=26 stay (beyond `z` CSS continues `aa`,
+  `ab`; PowerPoint's scheme is unmeasured, Task 13 may widen the cap); a
+  `reversed` list or one with `li[value]` stays (native numbering cannot
+  count down or jump); `lower-latin`/`upper-latin` are the
   alphabetic styles. A retained item hides `::first-letter`/`::first-line`
-  only when that pseudo paints its own colour: measured, adding a
+  only when that pseudo has text paint of its own: measured, adding a
   `::first-letter` rule to an item that had none splits shaping at the first
   letter and shifts the line by sub-pixels, which the layout guard rejects.
   A retained glyph marker is therefore kept by a mechanism that works for
@@ -518,9 +521,12 @@ hidden. The rule for hiding is per element and principled:
   has one never transfers its border to the shape.
 - a raster keeps its compositing effects (`filter`, blend mode): isolation
   clears only the root's box paint.
-- known limit: `::first-letter`/`::first-line` paint of their own
-  (`text-shadow`, stroke, background) is not recorded and stays in the
-  background unreported.
+- a `::first-letter`/`::first-line` that paints its own text (colour, fill,
+  shadow, stroke, decoration, emphasis) is hidden with the same text-paint
+  set as its element, by one helper for list and non-list text; inline
+  declarations on the element cannot override an authored pseudo rule
+  (measured). Known limit: a background on those pseudos is not recorded and
+  stays in the background unreported.
 
 - **decoration inside slot content never rides the background when it is
   representable** (design review 2026-12-02: `blockquote { border-left }`,

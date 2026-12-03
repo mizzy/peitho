@@ -831,7 +831,7 @@ class Measurement {
         && ["font-family", "font-size", "font-weight", "font-style"].every((property) =>
           markerStyle.getPropertyValue(property) === style.getPropertyValue(property))
         && (!numberedMarker(type) || (!this.hasListCounterOverride(element)
-          && supportedOrdinal(type, ordinal(element, element.parentElement as HTMLOListElement))))
+          && supportedOrdinal(type, ordinal(element, element.parentElement!))))
         && this.defaultCounterStyle(authoredType)
         ? { style: type, color: this.color(this.textFill(markerStyle), this.opacity(element)
           * Number(markerStyle.opacity || "1")) } : { style: "none" };
@@ -846,13 +846,13 @@ class Measurement {
   }
 
   private hasListCounterOverride(item: HTMLLIElement): boolean {
-    // Until UA defaults are verified, conservatively retain any marker whose
-    // ordinal could depend on CSS's list-item counter rather than HTML attributes.
+    // Native numbering cannot count down or jump. CSS list-item counter
+    // overrides also stay retained until their UA behavior is verified.
     const touchesListItem = (element: Element): boolean => ["counter-reset", "counter-increment", "counter-set"]
       .some((property) => /(^|[^\w-])list-item(?=$|[^\w-])/.test(this.style(element).getPropertyValue(property)));
-    if (touchesListItem(item.parentElement!)) return true;
+    if (item.parentElement!.matches("ol[reversed]") || touchesListItem(item.parentElement!)) return true;
     for (let sibling: Element | null = item; sibling; sibling = sibling.previousElementSibling) {
-      if (isListItem(sibling) && touchesListItem(sibling)) return true;
+      if (isListItem(sibling) && (sibling.hasAttribute("value") || touchesListItem(sibling))) return true;
     }
     return false;
   }
@@ -1708,7 +1708,7 @@ class TextMeasurement {
     const numbered = numberedMarker(marker.style);
     if (!numbered) this.startedLists.delete(list);
     const start = numbered && count === 0 && this.startedLists.get(list) !== marker.style
-      ? ordinal(item, list as HTMLOListElement) : null;
+      ? ordinal(item, list) : null;
     if (numbered) this.startedLists.set(list, marker.style);
     let level = 0;
     for (let parent = item === this.root ? null : item.parentElement;
@@ -1741,19 +1741,16 @@ function numberedMarker(style: ListMarkerKind["style"]): boolean {
 }
 
 function supportedOrdinal(style: ListMarkerKind["style"], value: number): boolean {
-  if (["lower-alpha", "upper-alpha"].includes(style)) return value >= 1;
-  if (["lower-roman", "upper-roman"].includes(style)) return value >= 1 && value <= 3999;
-  return true;
+  // CSS continues aa, ab beyond z; this cap is conservative until the alpha
+  // scheme beyond z has been measured in PowerPoint.
+  const max = ["lower-alpha", "upper-alpha"].includes(style) ? 26
+    : ["lower-roman", "upper-roman"].includes(style) ? 3999 : 32767;
+  return Number.isInteger(value) && value >= 1 && value <= max;
 }
 
-function ordinal(item: HTMLLIElement, list: HTMLOListElement): number {
-  const items = Array.from(list.children).filter((element) => element.matches("li")) as HTMLLIElement[];
-  const increment = list.reversed ? -1 : 1;
-  let value = list.hasAttribute("start") ? list.start : list.reversed ? items.length : 1;
-  for (const sibling of items) {
-    if (sibling.hasAttribute("value")) value = sibling.value;
-    if (sibling === item) return value;
-    value += increment;
-  }
-  throw new Error("Unable to measure list ordinal: item is absent from its list");
+function ordinal(item: HTMLLIElement, list: Element): number {
+  const index = Array.from(list.children).filter(isListItem).indexOf(item);
+  if (index < 0) throw new Error("Unable to measure list ordinal: item is absent from its list");
+  // Only ol defines start; an authored start on ul has no numbering semantics.
+  return (list.matches("ol") ? (list as HTMLOListElement).start : 1) + index;
 }

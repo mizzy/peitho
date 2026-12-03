@@ -246,6 +246,52 @@ function hideText(page: RecordedPage, element: Element, retainedMarker = false):
   if (retainedMarker) set(page, element, "color", "transparent");
 }
 
+function hideTextPseudos(page: RecordedPage, element: Element): string[] {
+  const inline = (element as HTMLElement | SVGElement).style;
+  const originalColor = inline.getPropertyValue("color");
+  const originalPriority = inline.getPropertyPriority("color");
+  const probes: Array<{ selector: string; style: CSSStyleDeclaration; ownColor: boolean }> = [];
+  // Probe after hiding text. Temporarily clear ordinary elements' color too,
+  // so inherited color cannot look like authored pseudo paint; restore it for
+  // retained currentColor box paint before capture.
+  set(page, element, "color", "transparent");
+  try {
+    for (const selector of ["::first-letter", "::first-line"]) {
+      const style = element.ownerDocument.defaultView!.getComputedStyle(element, selector);
+      probes.push({ selector, style, ownColor: paintsColor(style.color) });
+    }
+  } finally {
+    if (originalColor) inline.setProperty("color", originalColor, originalPriority);
+    else inline.removeProperty("color");
+    allowAttribute(page, element, "style");
+  }
+  const rules: string[] = [];
+  for (const { selector, style, ownColor } of probes) {
+    // Computed styles are live: inspect other paint after restoring color, so
+    // an authored currentColor fill/stroke/decoration remains detectable.
+    const color = (property: string): boolean => {
+      const value = style.getPropertyValue(property).trim();
+      return paintsColor(value.toLowerCase() === "currentcolor" ? style.color : value);
+    };
+    const stroke = Number.parseFloat(style.getPropertyValue("-webkit-text-stroke-width")) > 0
+      && color("-webkit-text-stroke-color");
+    const decoration = !!style.textDecorationLine && style.textDecorationLine !== "none"
+      && color("text-decoration-color");
+    const emphasis = ["text-emphasis", "-webkit-text-emphasis"].some((property) => {
+      const value = style.getPropertyValue(`${property}-style`);
+      return !!value && value !== "none" && color(`${property}-color`);
+    });
+    // Adding a rule to a pseudo with no own paint can create a first-letter
+    // box, split text shaping, and shift layout by sub-pixels.
+    if (!ownColor && !color("-webkit-text-fill-color")
+      && (!style.textShadow || style.textShadow === "none") && !stroke && !decoration && !emphasis) continue;
+    rules.push(`${mark(page, element)}${selector} { transition: none !important; `
+      + Object.entries({ color: "transparent", ...HIDDEN_TEXT_PAINT })
+        .map(([property, value]) => `${property}: ${value} !important;`).join(" ") + " }");
+  }
+  return rules;
+}
+
 function hideElement(page: RecordedPage, record: RecordedElement, label: string): void {
   const { element, paint } = record;
   // Pin recorded paint before a retained-marker li changes color. Descendants
@@ -337,18 +383,8 @@ export function preparePptxBackground(doc: Document, identity: PptxPageIdentity)
         hideElement(page, record, label);
         for (const pseudo of record.pseudos) rules.push(pseudoRule(page, record.element, pseudo,
           pseudo.owner === "background" ? "keep" : "hide"));
+        if (!record.rasterContent) rules.push(...hideTextPseudos(page, record.element));
         if (record.marker) {
-          if (record.marker.retainedGlyph && !record.rasterContent) {
-            // After hiding the item, only authored pseudo paint stays visible.
-            // Creating new pseudo boxes could change text shaping and layout.
-            for (const selector of ["::first-letter", "::first-line"]) {
-              const style = doc.defaultView!.getComputedStyle(record.element, selector);
-              const fill = style.getPropertyValue("-webkit-text-fill-color").trim();
-              if (!paintsColor(style.color) && !paintsColor(fill.toLowerCase() === "currentcolor" ? style.color : fill)) continue;
-              rules.push(`${mark(page, record.element)}${selector} { transition: none !important; `
-                + "color: transparent !important; -webkit-text-fill-color: transparent !important; }");
-            }
-          }
           if (record.marker.paint.style === "none") rules.push(pseudoRule(page, record.element, record.marker.pseudo, "keep"));
           else {
             // ::marker restricts supported properties; color is required for its

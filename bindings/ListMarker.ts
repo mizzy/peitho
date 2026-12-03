@@ -3,15 +3,16 @@ import type { ListMarkerKind } from "./ListMarkerKind";
 
 export type ListMarker = { 
 /**
- * Rendered ordinal (li.value), required on the first numbered item of every rendered
+ * Rendered ordinal, required on the first numbered item of every rendered
  * list, including each IR list fragment even when the renderer joined it
  * to the previous fragment's `<ol>`. No OOXML clamping; the ordinal is not
  * checked against the Markdown start, and footnotes may start at a later
  * visible entry. Numbering restarts after a background-owned/bullet item or style change
  * with that next native item's actual ordinal. Other numbered items, bullet
  * items, continuation paragraphs and style none carry explicit null.
- * Alphabetic starts must be at least 1; Roman starts must be within 1..=3999.
- * Items outside those styles' ranges retain their glyph with style none.
+ * Native starts must fit the marker's supported ordinal range. Out-of-range
+ * items, reversed lists and items at or after li[value] retain their glyph
+ * with style none.
  */
 start: number | null, 
 /**

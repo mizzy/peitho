@@ -14,7 +14,11 @@ use crate::{
     render::{drop_html_comment_event, walk_body_markdown_list_items, BODY_MARKDOWN_OPTIONS},
 };
 
-use super::{design::Typeface, package::MediaKind, pptx_kind, PptxImageKind};
+use super::{
+    design::{BulletStart, Typeface},
+    package::MediaKind,
+    pptx_kind, PptxImageKind,
+};
 
 /// The sole page-position authority for the private document and its validator.
 pub(crate) fn measurement_pages(
@@ -497,14 +501,21 @@ pub enum ListMarkerKind {
 
 impl ListMarkerKind {
     fn numbered(&self) -> bool {
-        matches!(
-            self,
-            Self::Decimal { .. }
-                | Self::LowerAlpha { .. }
-                | Self::UpperAlpha { .. }
-                | Self::LowerRoman { .. }
-                | Self::UpperRoman { .. }
-        )
+        self.ordinal_range().is_some()
+    }
+
+    fn ordinal_range(&self) -> Option<std::ops::RangeInclusive<u64>> {
+        match self {
+            Self::Decimal { .. } => {
+                let range = BulletStart::range();
+                Some(u64::from(*range.start())..=u64::from(*range.end()))
+            }
+            // CSS continues aa, ab beyond z. This cap is conservative until
+            // the alpha scheme beyond z has been measured in PowerPoint.
+            Self::LowerAlpha { .. } | Self::UpperAlpha { .. } => Some(1..=26),
+            Self::LowerRoman { .. } | Self::UpperRoman { .. } => Some(1..=3999),
+            Self::None {} | Self::Disc { .. } | Self::Circle { .. } | Self::Square { .. } => None,
+        }
     }
 
     fn color(&self) -> Option<&MeasuredColor> {
@@ -530,15 +541,16 @@ impl ListMarkerKind {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ListMarker {
-    /// Rendered ordinal (li.value), required on the first numbered item of every rendered
+    /// Rendered ordinal, required on the first numbered item of every rendered
     /// list, including each IR list fragment even when the renderer joined it
     /// to the previous fragment's `<ol>`. No OOXML clamping; the ordinal is not
     /// checked against the Markdown start, and footnotes may start at a later
     /// visible entry. Numbering restarts after a background-owned/bullet item or style change
     /// with that next native item's actual ordinal. Other numbered items, bullet
     /// items, continuation paragraphs and style none carry explicit null.
-    /// Alphabetic starts must be at least 1; Roman starts must be within 1..=3999.
-    /// Items outside those styles' ranges retain their glyph with style none.
+    /// Native starts must fit the marker's supported ordinal range. Out-of-range
+    /// items, reversed lists and items at or after li[value] retain their glyph
+    /// with style none.
     #[serde(deserialize_with = "required_option")]
     #[cfg_attr(any(test, feature = "ts-bindings"), ts(type = "number | null"))]
     pub start: Option<u64>,
@@ -2082,20 +2094,21 @@ fn validate_paragraphs(
         if let Some(marker) = &paragraph.list {
             nonnegative(marker.hanging_px, "list hanging indent", location)?;
             validate_color(marker.marker.color(), location)?;
-            match (&marker.marker, marker.start) {
-                (
-                    ListMarkerKind::LowerAlpha { .. } | ListMarkerKind::UpperAlpha { .. },
-                    Some(0),
-                ) => {
-                    return Err(location.error("alphabetic list start must be at least 1"));
+            if let (Some(range), Some(start)) = (marker.marker.ordinal_range(), marker.start) {
+                if !range.contains(&start) {
+                    let label =
+                        match &marker.marker {
+                            ListMarkerKind::Decimal { .. } => "decimal",
+                            ListMarkerKind::LowerAlpha { .. }
+                            | ListMarkerKind::UpperAlpha { .. } => "alphabetic",
+                            ListMarkerKind::LowerRoman { .. }
+                            | ListMarkerKind::UpperRoman { .. } => "Roman",
+                            _ => unreachable!("only numbered markers have an ordinal range"),
+                        };
+                    return Err(
+                        location.error(format!("{label} list start must be within {range:?}"))
+                    );
                 }
-                (
-                    ListMarkerKind::LowerRoman { .. } | ListMarkerKind::UpperRoman { .. },
-                    Some(start),
-                ) if !(1..=3999).contains(&start) => {
-                    return Err(location.error("Roman list start must be within 1..=3999"));
-                }
-                _ => {}
             }
         }
         for run in &paragraph.runs {

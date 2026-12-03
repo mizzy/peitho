@@ -114,12 +114,6 @@ function layout() {
     const display = element.matches("span,a,b,strong,em,i,code,br,sup,sub") ? "inline"
       : element.matches("li") ? "list-item" : element.matches("td,th") ? "table-cell" : "block";
     const inherited = { ...styles.get(element) };
-    if (pseudo === "::first-letter" || pseudo === "::first-line") {
-      const inline = (element as HTMLElement).style;
-      if (inline.color) inherited.color = inline.color === "transparent" ? "rgba(0, 0, 0, 0)" : inline.color;
-      const fill = inline.getPropertyValue("-webkit-text-fill-color");
-      if (fill) inherited.webkitTextFillColor = fill;
-    }
     const values: Record<string, string> = {
       ...defaults, display, listStyleType: element.parentElement?.matches("ol") ? "decimal" : "disc", position: element.matches("section.peitho-slide") ? "relative" : "static",
       ...(pseudo ? { ...Object.fromEntries(
@@ -127,10 +121,19 @@ function layout() {
           [property, inherited[property] ?? defaults[property]])),
         content: pseudo === "::marker" ? "normal" : "none", ...pseudos.get(element)?.[pseudo] } : styles.get(element))
     };
-    return new Proxy(values, { get(target, key: string) {
-      if (key === "getPropertyValue") return (property: string) => target[property] ?? target[property.replace(
-        /-([a-z])/g, (_, c: string) => c.toUpperCase()).replace(/^Webkit/, "webkit")] ?? "";
-      return target[key] ?? "";
+    const read = (property: string): string => {
+      // Chrome's computed styles are live across the capture color probe.
+      if ((pseudo === "::first-letter" || pseudo === "::first-line")
+        && (property === "color" || property === "webkitTextFillColor")) {
+        const inline = (element as HTMLElement).style.getPropertyValue(property === "color" ? "color" : "-webkit-text-fill-color");
+        return pseudos.get(element)?.[pseudo]?.[property] ?? (inline || styles.get(element)?.[property] || defaults[property]);
+      }
+      return values[property] ?? "";
+    };
+    return new Proxy(values, { get(_target, key: string) {
+      if (key === "getPropertyValue") return (property: string) => read(property in values ? property : property.replace(
+        /-([a-z])/g, (_, c: string) => c.toUpperCase()).replace(/^Webkit/, "webkit"));
+      return read(key);
     } }) as unknown as CSSStyleDeclaration;
   });
   const colors: Record<string, number[]> = {
@@ -262,6 +265,7 @@ it("wire marker colour uses the same text fill as a retained glyph", async () =>
   vi.mocked(window.getComputedStyle).mockClear();
   api.preparePptxBackground(document, { key: "intro", step: 3 });
   expect(vi.mocked(window.getComputedStyle).mock.calls).toEqual([
+    [items[0], "::first-letter"], [items[0], "::first-line"],
     [items[1], "::first-letter"], [items[1], "::first-line"]
   ]);
   expect(pseudoRule(items[0], "::marker")!.getPropertyValue("color")).toBe("transparent");
@@ -335,14 +339,28 @@ it("list-item counter overrides do not affect bullet ownership", async () => {
   expect(paragraphs(await measured()).map(({ list }) => list?.marker)).toEqual(types.map(markerPaint));
 });
 
-it.each(["::first-letter", "::first-line"].flatMap((selector) =>
-  ["color", "webkitTextFillColor"].map((property) => ({ selector, property }))))(
-  "retained markers hide only $selector with its own $property", async ({ selector, property }) => {
+const textPseudoPaints: Array<{ property: string; paint: Record<string, string> }> = [
+  { property: "color", paint: { color: "rgb(204, 0, 0)" } },
+  { property: "fill", paint: { webkitTextFillColor: "rgb(204, 0, 0)" } },
+  { property: "shadow", paint: { textShadow: "rgb(204, 0, 0) 3px 3px" } },
+  { property: "stroke", paint: { webkitTextStrokeWidth: "1px", webkitTextStrokeColor: "rgb(204, 0, 0)" } },
+  { property: "decoration", paint: { textDecorationLine: "underline", textDecorationColor: "rgb(204, 0, 0)" } },
+  { property: "emphasis", paint: { textEmphasisStyle: "filled circle", textEmphasisColor: "rgb(204, 0, 0)" } },
+  { property: "webkit emphasis", paint: { webkitTextEmphasisStyle: "filled circle", webkitTextEmphasisColor: "rgb(204, 0, 0)" } }
+];
+it.each(["retained marker", "paragraph"].flatMap((kind) => ["::first-letter", "::first-line"].flatMap((selector) =>
+  textPseudoPaints.map((paint) => ({ kind, selector, ...paint })))))(
+  "$kind hides only $selector with its own $property", async ({ kind, selector, paint }) => {
     const browser = layout();
-    const slide = fixture(`<ul data-peitho-slot="body" data-peitho-accepts="blocks"><li data-peitho-frag="body:0">Item</li></ul>`);
-    const item = slide.querySelector("li")!;
-    browser.styles.set(item, { listStyleType: "hiragana" });
-    browser.pseudos.set(item, { [selector]: { [property]: "rgb(204, 0, 0)" } });
+    const retained = kind === "retained marker";
+    const slide = fixture(retained
+      ? `<ul data-peitho-slot="body" data-peitho-accepts="blocks"><li data-peitho-frag="body:0">Item</li></ul>`
+      : `<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">Paragraph</p>`);
+    const item = slide.querySelector<HTMLElement>(retained ? "li" : "p")!;
+    if (retained) browser.styles.set(item, { listStyleType: "hiragana" });
+    // Isolate the paint being tested: shadow/stroke/decoration/emphasis can
+    // survive even when both the pseudo's foreground colors are transparent.
+    browser.pseudos.set(item, { [selector]: { color: "transparent", webkitTextFillColor: "transparent", ...paint } });
     const api = await captureApi();
     await api.measurePptx(document);
     vi.mocked(window.getComputedStyle).mockClear();
@@ -350,28 +368,55 @@ it.each(["::first-letter", "::first-line"].flatMap((selector) =>
     expect(vi.mocked(window.getComputedStyle).mock.calls).toEqual([[item, "::first-letter"], [item, "::first-line"]]);
     const rule = pseudoRule(item, selector);
     expect(rule).toBeDefined();
-    for (const property of ["color", "-webkit-text-fill-color"]) {
-      expect(rule!.getPropertyValue(property)).toBe("transparent");
+    for (const [property, value] of Object.entries({ color: "transparent", "-webkit-text-fill-color": "transparent",
+      "text-shadow": "none", "-webkit-text-stroke-width": "0px", "-webkit-text-stroke-color": "transparent",
+      "text-decoration-color": "transparent", "text-emphasis-color": "transparent" })) {
+      expect(rule!.getPropertyValue(property)).toBe(value);
       expect(rule!.getPropertyPriority(property)).toBe("important");
     }
+    // jsdom drops the WebKit emphasis alias from parsed CSSStyleDeclaration.
+    expect(captureRules()).toContain("-webkit-text-emphasis-color: transparent !important;");
     expect(pseudoRule(item, selector === "::first-letter" ? "::first-line" : "::first-letter")).toBeUndefined();
-    expect(pseudoRule(item, "::marker")!.getPropertyValue("color")).toBe("rgb(17, 34, 51)");
+    if (retained) expect(pseudoRule(item, "::marker")!.getPropertyValue("color")).toBe("rgb(17, 34, 51)");
+    else expect(item.style.color).toBe("");
   });
 
-it("plain retained-marker items do not create first-letter or first-line boxes", async () => {
+it.each(["retained marker", "paragraph"])("plain %s text does not create first-letter or first-line boxes", async (kind) => {
   const browser = layout();
-  const slide = fixture(`<ul data-peitho-slot="body" data-peitho-accepts="blocks"><li data-peitho-frag="body:0">AV Item</li></ul>`);
-  const item = slide.querySelector<HTMLElement>("li")!;
-  browser.styles.set(item, { listStyleType: "hiragana" });
+  const retained = kind === "retained marker";
+  const slide = fixture(retained
+    ? `<ul data-peitho-slot="body" data-peitho-accepts="blocks"><li data-peitho-frag="body:0">AV Item</li></ul>`
+    : `<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">AV Paragraph</p>`);
+  const item = slide.querySelector<HTMLElement>(retained ? "li" : "p")!;
+  if (retained) browser.styles.set(item, { listStyleType: "hiragana" });
   const api = await captureApi();
   await api.measurePptx(document);
   api.preparePptxBackground(document, { key: "intro", step: 3 });
-  expect(item.style.color).toBe("transparent");
-  expect(item.style.getPropertyValue("-webkit-text-fill-color")).toBe("currentcolor");
+  expect(item.style.color).toBe(retained ? "transparent" : "");
+  expect(item.style.getPropertyValue("-webkit-text-fill-color")).toBe(retained ? "currentcolor" : "transparent");
   expect(pseudoRule(item, "::first-letter")).toBeUndefined();
   expect(pseudoRule(item, "::first-line")).toBeUndefined();
-  expect(pseudoRule(item, "::marker")!.getPropertyValue("color")).toBe("rgb(17, 34, 51)");
+  if (retained) expect(pseudoRule(item, "::marker")!.getPropertyValue("color")).toBe("rgb(17, 34, 51)");
 });
+
+const currentColorPseudoPaints: Array<Record<string, string>> = [
+  { webkitTextFillColor: "currentcolor" },
+  { textDecorationLine: "underline", textDecorationColor: "currentcolor" }
+];
+it.each(["::first-letter", "::first-line"].flatMap((selector) => currentColorPseudoPaints.map((paint) => ({ selector, paint }))))(
+  "ordinary $selector hides its own currentcolor paint and preserves inline color", async ({ selector, paint }) => {
+    const browser = layout();
+    const slide = fixture(`<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0"
+      style="color: rgb(17, 34, 51) !important">Paragraph</p>`);
+    const element = slide.querySelector<HTMLElement>("p")!;
+    browser.pseudos.set(element, { [selector]: paint });
+    const api = await captureApi();
+    await api.measurePptx(document);
+    api.preparePptxBackground(document, { key: "intro", step: 3 });
+    expect(pseudoRule(element, selector)).toBeDefined();
+    expect(element.style.color).toBe("rgb(17, 34, 51)");
+    expect(element.style.getPropertyPriority("color")).toBe("important");
+  });
 
 it.each(["transparent", "rgba(17, 34, 51, 0)", "rgb(17 34 51 / 0)", "color(display-p3 1 0 0 / 0)"])(
   "retained markers need no pseudo hiding rules for fully transparent %s paint", async (color) => {
@@ -406,15 +451,15 @@ it.each([
     expect(pseudoRule(item, "::marker")!.getPropertyValue("color")).toBe(inherited ? "transparent" : "rgb(17, 34, 51)");
   });
 
-it.each(["lower-alpha", "upper-alpha", "lower-roman", "upper-roman", "lower-latin", "upper-latin"].flatMap((style) =>
-  [-1, 0, 1, 3999, 4000].map((value) => ({ style, value }))))(
+it.each(["decimal", "lower-alpha", "upper-alpha", "lower-roman", "upper-roman", "lower-latin", "upper-latin"].flatMap((style) =>
+  [-1, 0, 1, 26, 27, 3999, 4000, 32767, 32768].map((value) => ({ style, value }))))(
   "$style at ordinal $value only transfers a representable marker", async ({ style, value }) => {
     const browser = layout();
-    const slide = fixture(`<ol data-peitho-slot="body" data-peitho-accepts="blocks">
-      <li value="${value}" data-peitho-frag="body:0">Item</li></ol>`);
+    const slide = fixture(`<ol start="${value}" data-peitho-slot="body" data-peitho-accepts="blocks">
+      <li data-peitho-frag="body:0">Item</li></ol>`);
     const item = slide.querySelector("li")!;
     browser.styles.set(item, { listStyleType: style });
-    const supported = value >= 1 && (!style.includes("roman") || value <= 3999);
+    const supported = value >= 1 && value <= (style === "decimal" ? 32767 : style.includes("roman") ? 3999 : 26);
     const wire = style.replace("latin", "alpha");
     const api = await captureApi();
     const result: PptxMeasurement = JSON.parse(await api.measurePptx(document));
@@ -425,9 +470,13 @@ it.each(["lower-alpha", "upper-alpha", "lower-roman", "upper-roman", "lower-lati
 
 it.each([
   { style: "lower-alpha", attributes: 'start="0"', expected: ["none", "lower-alpha", "lower-alpha"], starts: [null, 1, null] },
-  { style: "upper-alpha", attributes: 'reversed start="1"', expected: ["upper-alpha", "none", "none"], starts: [1, null, null] },
+  { style: "upper-alpha", attributes: 'start="25"', expected: ["upper-alpha", "upper-alpha", "none"], starts: [25, null, null] },
+  { style: "lower-latin", attributes: 'start="26"', expected: ["lower-alpha", "none", "none"], starts: [26, null, null] },
   { style: "lower-roman", attributes: 'start="3999"', expected: ["lower-roman", "none", "none"], starts: [3999, null, null] },
-  { style: "upper-roman", attributes: 'reversed start="4000"', expected: ["none", "upper-roman", "upper-roman"], starts: [null, 3999, null] }
+  { style: "decimal", attributes: 'start="32766"', expected: ["decimal", "decimal", "none"], starts: [32766, null, null] },
+  { style: "decimal", attributes: 'start="0"', expected: ["none", "decimal", "decimal"], starts: [null, 1, null] },
+  { style: "upper-alpha", attributes: 'reversed start="1"', expected: ["none", "none", "none"], starts: [null, null, null] },
+  { style: "upper-roman", attributes: 'reversed start="4000"', expected: ["none", "none", "none"], starts: [null, null, null] }
 ])("$style checks every item's ordinal at the style's boundary", async ({ style, attributes, expected, starts }) => {
   const browser = layout();
   const slide = fixture(`<ol ${attributes} data-peitho-slot="body" data-peitho-accepts="blocks">
@@ -439,6 +488,39 @@ it.each([
     { marker: markerPaint(expected[0]), start: null, continuation: true },
     { marker: markerPaint(expected[1]), start: starts[1], continuation: false },
     { marker: markerPaint(expected[2]), start: starts[2], continuation: false }
+  ]);
+});
+
+it.each(["decimal", "lower-alpha", "upper-alpha", "lower-roman", "upper-roman"].flatMap((style) => [
+  { attributes: "reversed", valueIndex: -1, firstNative: false },
+  { attributes: 'start="7"', valueIndex: 0, firstNative: false },
+  { attributes: 'start="7"', valueIndex: 1, firstNative: true }
+].map((scenario) => ({ style, ...scenario }))))(
+  "$style retains reversed numbering and all items at or after li[value] ($attributes, $valueIndex)",
+  async ({ style, attributes, valueIndex, firstNative }) => {
+    const browser = layout();
+    const slide = fixture(`<ol ${attributes} data-peitho-slot="body" data-peitho-accepts="blocks">
+      ${[0, 1, 2].map((index) => `<li ${index === valueIndex ? 'value="12"' : ""}
+        data-peitho-frag="body:0">Item ${index}</li>`).join("")}</ol>`);
+    const items = Array.from(slide.querySelectorAll("li"));
+    items.forEach((item) => browser.styles.set(item, { listStyleType: style }));
+    const api = await captureApi();
+    const result: PptxMeasurement = JSON.parse(await api.measurePptx(document));
+    expect(paragraphs(result).map(({ list }) => list)).toMatchObject(items.map((_, index) => ({
+      marker: markerPaint(firstNative && index === 0 ? style : "none"), start: firstNative && index === 0 ? 7 : null
+    })));
+    api.preparePptxBackground(document, { key: "intro", step: 3 });
+    items.forEach((item, index) => expect(pseudoRule(item, "::marker")!.getPropertyValue("color"))
+      .toBe(firstNative && index === 0 ? "transparent" : "rgb(17, 34, 51)"));
+  });
+
+it.each(["decimal", "lower-alpha", "upper-roman"])("a ul start attribute cannot supply an undefined %s ordinal", async (style) => {
+  const browser = layout();
+  const slide = fixture(`<ul start="7" data-peitho-slot="body" data-peitho-accepts="blocks">
+    <li data-peitho-frag="body:0">First</li><li data-peitho-frag="body:0">Second</li></ul>`);
+  slide.querySelectorAll("li").forEach((item) => browser.styles.set(item, { listStyleType: style }));
+  expect(paragraphs(await measured()).map(({ list }) => list)).toMatchObject([
+    { marker: markerPaint(style), start: 1 }, { marker: markerPaint(style), start: null }
   ]);
 });
 
@@ -458,7 +540,8 @@ it.each(["hiragana", '"→ "', "authored"])("retained %s marker uses allowed col
   expect(paragraphs(result)[0].list).toHaveProperty("marker", { style: "none" });
   vi.mocked(window.getComputedStyle).mockClear();
   api.preparePptxBackground(document, { key: "intro", step: 3 });
-  expect(vi.mocked(window.getComputedStyle).mock.calls).toEqual([[item, "::first-letter"], [item, "::first-line"]]);
+  expect(vi.mocked(window.getComputedStyle).mock.calls).toEqual([item, ...item.querySelectorAll("*")]
+    .flatMap((element) => [[element, "::first-letter"], [element, "::first-line"]]));
   expect(item.style.color).toBe("transparent");
   expect(item.style.getPropertyValue("-webkit-text-fill-color")).toBe("currentcolor");
   expect(item.style.outlineColor).toBe("rgb(17, 34, 51)");
@@ -730,8 +813,7 @@ it.each([
   expect(paragraphs(measurement)[0].list).toEqual({ start: null, continuation: false, hangingPx: 0, marker: markerPaint(marker) });
   vi.mocked(window.getComputedStyle).mockClear();
   const background = JSON.parse(api.preparePptxBackground(document, { key: "intro", step: 3 }));
-  expect(vi.mocked(window.getComputedStyle).mock.calls).toEqual(type === "armenian"
-    ? [[item, "::first-letter"], [item, "::first-line"]] : []);
+  expect(vi.mocked(window.getComputedStyle).mock.calls).toEqual([[item, "::first-letter"], [item, "::first-line"]]);
   expect(pseudoRule(item, "::marker")!.getPropertyValue("color")).toBe(marker !== "none" ? "transparent" : "rgb(17, 34, 51)");
   if (marker === "none" && image === "none") {
     expect(background.diagnostics).toEqual([{ key: "intro", step: 3, slot: "body", fragment: "body:0", kind: "generated" }]);
@@ -1135,7 +1217,7 @@ it.each(["root", "inline", "bullet"])("generated paint is retained and reported 
   await api.measurePptx(document);
   vi.mocked(window.getComputedStyle).mockClear();
   const result = JSON.parse(api.preparePptxBackground(document, { key: "intro", step: 3 }));
-  expect(window.getComputedStyle).not.toHaveBeenCalled();
+  expect(vi.mocked(window.getComputedStyle).mock.calls).toEqual([[element, "::first-letter"], [element, "::first-line"]]);
   expect(element.style.color).toBe("");
   expect(element.style.visibility).toBe("visible");
   expect(element.style.getPropertyValue("-webkit-text-fill-color")).toBe("transparent");
@@ -1325,7 +1407,7 @@ it("pptx background pass hides content according to decoration ownership", async
     nodes.every((node) => node.style.display !== "none"));
 });
 
-it("background reuses recorded decisions without reading or reclassifying computed styles", async () => {
+it("background probes only hidden-text pseudos and reuses recorded ownership decisions", async () => {
   const browser = layout();
   const slide = fixture(`<div data-peitho-slot="body" data-peitho-accepts="blocks">
     <p data-peitho-frag="body:0">Solid <code>highlight</code></p>
@@ -1341,7 +1423,8 @@ it("background reuses recorded decisions without reading or reclassifying comput
   browser.styles.set(solid.querySelector("code")!, { backgroundImage: "url(changed.png)" });
   vi.mocked(window.getComputedStyle).mockClear();
   const result = JSON.parse(api.preparePptxBackground(document, { key: "intro", step: 3 }));
-  expect(window.getComputedStyle).not.toHaveBeenCalled();
+  expect(vi.mocked(window.getComputedStyle).mock.calls).toEqual([solid, solid.querySelector("code")!, gradient]
+    .flatMap((element) => [[element, "::first-letter"], [element, "::first-line"]]));
   expect(solid.style.visibility).toBe("visible");
   expect(gradient.style.backgroundImage).toBe("linear-gradient(red, blue)");
   expect(solid.querySelector<HTMLElement>("code")!.style.backgroundColor).toBe("transparent");
@@ -2583,7 +2666,7 @@ it("bounds inline highlight backgrounds at the paragraph block", async () => {
     g: 255, b: 0, a: 1 }]);
 });
 
-it("groups joined list roots without renumbering fragment identities or clamping ordinals", async () => {
+it("groups joined list roots without renumbering identities and retains unsupported ordinals and jumps", async () => {
   layout();
   fixture(`<div data-peitho-slot="body" data-peitho-accepts="blocks"><ol start="32768">
     <li data-peitho-frag="body:0"><p>First.</p><p>More.</p><ul><li>Nested.</li></ul><p>After child.</p></li>
@@ -2593,13 +2676,13 @@ it("groups joined list roots without renumbering fragment identities or clamping
   const result = await measured();
   expect(result.pages[0].slots[0].fragments.map(({ id }) => id)).toEqual(["body:0", "body:2", "body:3"]);
   expect(paragraphs(result).map((paragraph) => ({ level: paragraph.level, list: paragraph.list }))).toEqual([
-    { level: 0, list: { marker: markerPaint("decimal"), start: 32768, continuation: false, hangingPx: 0 } },
-    { level: 0, list: { marker: markerPaint("decimal"), start: null, continuation: true, hangingPx: 0 } },
+    { level: 0, list: { marker: markerPaint("none"), start: null, continuation: false, hangingPx: 0 } },
+    { level: 0, list: { marker: markerPaint("none"), start: null, continuation: true, hangingPx: 0 } },
     { level: 1, list: { marker: markerPaint("disc"), start: null, continuation: false, hangingPx: 0 } },
-    { level: 0, list: { marker: markerPaint("decimal"), start: null, continuation: true, hangingPx: 0 } },
-    { level: 0, list: { marker: markerPaint("decimal"), start: null, continuation: false, hangingPx: 0 } }
+    { level: 0, list: { marker: markerPaint("none"), start: null, continuation: true, hangingPx: 0 } },
+    { level: 0, list: { marker: markerPaint("none"), start: null, continuation: false, hangingPx: 0 } }
   ]);
-  expect(paragraphs(result, 1)[0].list).toEqual({ marker: markerPaint("decimal"), start: 42, continuation: false, hangingPx: 0 });
+  expect(paragraphs(result, 1)[0].list).toEqual({ marker: markerPaint("none"), start: null, continuation: false, hangingPx: 0 });
   expect(paragraphs(result, 2)).toMatchObject([{ linePitchPx: 30, runs: [], list: { continuation: false } }]);
 });
 

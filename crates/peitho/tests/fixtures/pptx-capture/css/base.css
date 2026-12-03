@@ -64,6 +64,16 @@
   display: inline-block;
   color: rgb(240, 180, 60);
 }
+.capture-pixels p:nth-of-type(4) {
+  position: absolute;
+  left: 500px;
+  top: 220px;
+  width: 450px;
+}
+.capture-pixels p:nth-of-type(4)::first-letter {
+  color: rgb(204, 0, 0);
+  text-shadow: rgb(255, 0, 0) 3px 3px;
+}
 .capture-pixels ul,
 .capture-pixels ol {
   margin: 0;

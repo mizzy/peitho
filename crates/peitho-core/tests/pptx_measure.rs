@@ -716,8 +716,8 @@ fn pptx_measurement_serde_is_closed_and_never_defaults_fields() {
         reject_wire(bad, &format!("missing field `{field}`"));
     }
 
-    // The raw contract retains values that later OOXML conversion must handle.
-    // In particular, starts and nesting must not be clamped during measurement.
+    // Deserialization preserves untrusted values; validation rejects unsupported
+    // native starts rather than silently clamping them during OOXML conversion.
     for start in [0, 32768] {
         let mut value = value.clone();
         let paragraph =
@@ -1541,10 +1541,10 @@ fn pptx_marker_colours_are_validated_for_every_supported_style() {
 }
 
 #[test]
-fn pptx_alphabetic_list_starts_must_be_positive() {
+fn pptx_alphabetic_list_starts_must_be_within_measured_powerpoint_range() {
     let deck = render("# List\n\n- Item\n");
     for style in ["lower-alpha", "upper-alpha"] {
-        for start in [0, 1, 3999, 4000, u64::MAX] {
+        for start in [0, 1, 26, 27, 3999, 4000, u64::MAX] {
             let mut paragraph = item("Item", 0, true, Some(start));
             paragraph["list"]["marker"]["style"] = json!(style);
             let measured = measurement(vec![page(
@@ -1556,16 +1556,43 @@ fn pptx_alphabetic_list_starts_must_be_positive() {
                 )],
                 vec![],
             )]);
-            if start == 0 {
+            if !(1..=26).contains(&start) {
                 reject(
                     &deck,
                     &measured,
                     at_fragment("list", 0, "body", "body:0", Some(3)),
-                    "alphabetic list start must be at least 1",
+                    "alphabetic list start must be within 1..=26",
                 );
             } else {
                 validate_measurement(&deck, &measured).unwrap();
             }
+        }
+    }
+}
+
+#[test]
+fn pptx_decimal_list_starts_must_fit_ooxml_start_at() {
+    let deck = render("# List\n\n- Item\n");
+    for start in [0, 1, 32767, 32768, u64::MAX] {
+        let paragraph = item("Item", 0, true, Some(start));
+        let measured = measurement(vec![page(
+            "list",
+            0,
+            vec![fragment(
+                "body:0",
+                json!({"kind":"text","paragraphs":[paragraph]}),
+            )],
+            vec![],
+        )]);
+        if (1..=32767).contains(&start) {
+            validate_measurement(&deck, &measured).unwrap();
+        } else {
+            reject(
+                &deck,
+                &measured,
+                at_fragment("list", 0, "body", "body:0", Some(3)),
+                "decimal list start must be within 1..=32767",
+            );
         }
     }
 }

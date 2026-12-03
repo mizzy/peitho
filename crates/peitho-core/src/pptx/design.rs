@@ -133,8 +133,12 @@ macro_rules! bounded_value {
         pub struct $name($storage);
 
         impl $name {
+            pub(super) fn range() -> std::ops::RangeInclusive<$storage> {
+                $range
+            }
+
             pub fn new(value: $storage) -> std::result::Result<Self, InvalidDesignValue> {
-                if !($range).contains(&value) {
+                if !Self::range().contains(&value) {
                     return Err(InvalidDesignValue(format!($error, value)));
                 }
                 Ok(Self(value))
