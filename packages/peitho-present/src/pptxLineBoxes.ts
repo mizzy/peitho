@@ -90,7 +90,7 @@ export function measureLineBoxes(pending: LineBoxInput[], guards: Element[], con
     .filter((rect) => rect.width !== 0 || rect.height !== 0) // Ignore the probes' zero-size rects.
     .map(vertical);
   const changed = (current: number[][], before: number[][]): boolean => current.length !== before.length
-    || current.some((rect, index) => rect.some((value, side) => value !== before[index][side]));
+    || current.some((rect, index) => rect.some((value, side) => !Number.isFinite(value) || value !== before[index][side]));
   const segments = pending.map((entry) => entry.hasText ? segment(entry, context) : undefined);
   const empty = pending.map(({ source, noLine }, index) => segments[index]
     ? undefined : context.emptyBox(source, noLine));
@@ -114,7 +114,7 @@ export function measureLineBoxes(pending: LineBoxInput[], guards: Element[], con
       return { top, startBottom, bottom };
     });
     if (guards.some((element, index) => vertical(element.getBoundingClientRect())
-      .some((value, side) => value !== rootRects[index][side]))
+      .some((value, side) => !Number.isFinite(value) || value !== rootRects[index][side]))
       || segments.some((edge, index) => edge && changed(contentRects(edge.range), rangeRects[index]!))
       || context.slide.scrollHeight !== scrollHeight) {
       throw new Error(pending.some(({ source }) => source.range)

@@ -6,6 +6,11 @@ import { expect, it } from "vitest";
 // Rust's drift assertion owns this complete document, including both bundles
 // and the actual expansion call. Do not reconstruct its bootstrap here.
 const rustDocument = readFileSync(resolve("test/fixtures/pptx-measure-document.html"), "utf8");
+type CaptureApi = ((options?: { timeoutMs: number }) => Promise<string>) & {
+  isolateRaster(identity: { key: string; step: number; fragment: string }): string;
+  restoreRaster(): null;
+  prepareBackground(identity: { key: string; step: number }): string;
+};
 
 async function documentWith(scenario = "", setup?: (win: JSDOM["window"]) => void): Promise<JSDOM> {
   const dom = new JSDOM(rustDocument, {
@@ -42,6 +47,11 @@ it("executes Rust's document: announces once, expands without rerunning scripts,
     expect(pages.every((page) => page.querySelector("h2:empty + .slot-body") !== null)).toBe(true);
     expect(win.document.querySelector("slot")).toBeNull();
     const measure = Reflect.get(win.document, Symbol.for("peitho.pptx.measure")) as (options: { timeoutMs: number }) => Promise<string>;
+    const capture = measure as CaptureApi;
+    expect(() => capture.prepareBackground({ key: "slide", step: 0 })).toThrow(/PptxCaptureStateError.*measurement/i);
+    expect(() => capture.isolateRaster({ key: "slide", step: 0, fragment: "body:0" }))
+      .toThrow(/PptxCaptureStateError.*measurement/i);
+    expect(() => capture.restoreRaster()).toThrow(/PptxCaptureStateError.*measurement/i);
     // Invoke the real embedded measurer; its font timeout also proves option forwarding.
     await expect(measure({ timeoutMs: 1 })).rejects.toThrow(/font/i);
     expect(root.hasAttribute("data-peitho-pptx-measure-error")).toBe(true);
@@ -127,6 +137,10 @@ it("handles late unhandled rejections as terminal even after readiness", async (
     expect(win.document.documentElement.getAttribute("data-peitho-pptx-error")).toBe("async layout failed");
     expect(win.document.documentElement.hasAttribute("data-peitho-pptx-ready")).toBe(false);
     await expect(measure()).rejects.toThrow("async layout failed");
+    const capture = measure as CaptureApi;
+    expect(() => capture.prepareBackground({ key: "slide", step: 0 })).toThrow("async layout failed");
+    expect(() => capture.isolateRaster({ key: "slide", step: 0, fragment: "body:0" })).toThrow("async layout failed");
+    expect(() => capture.restoreRaster()).toThrow("async layout failed");
   } finally {
     dom.window.close();
   }

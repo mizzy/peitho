@@ -1,0 +1,563 @@
+use super::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
+struct PptxTestClip {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+pub(super) struct PptxTestPixels {
+    pub(super) width: u32,
+    pub(super) height: u32,
+    rgba: Vec<[u8; 4]>,
+}
+
+impl PptxTestPixels {
+    pub(super) fn decode(bytes: &[u8]) -> miette::Result<Self> {
+        let mut decoder = png::Decoder::new(io::Cursor::new(bytes));
+        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+        let mut reader = decoder.read_info().into_diagnostic()?;
+        let mut pixels = vec![
+            0;
+            reader
+                .output_buffer_size()
+                .ok_or_else(|| miette::miette!("PNG is too large"))?
+        ];
+        let info = reader.next_frame(&mut pixels).into_diagnostic()?;
+        let rgba = pixels[..info.buffer_size()]
+            .chunks_exact(info.color_type.samples())
+            .map(|pixel| match info.color_type {
+                png::ColorType::Rgba => [pixel[0], pixel[1], pixel[2], pixel[3]],
+                png::ColorType::Rgb => [pixel[0], pixel[1], pixel[2], 255],
+                png::ColorType::GrayscaleAlpha => [pixel[0], pixel[0], pixel[0], pixel[1]],
+                png::ColorType::Grayscale => [pixel[0], pixel[0], pixel[0], 255],
+                png::ColorType::Indexed => unreachable!("EXPAND removes indexed colour"),
+            })
+            .collect();
+        Ok(Self {
+            width: info.width,
+            height: info.height,
+            rgba,
+        })
+    }
+
+    pub(super) fn pixel(&self, x: u32, y: u32) -> [u8; 4] {
+        assert!(
+            x < self.width && y < self.height,
+            "pixel {x},{y} outside {}x{}",
+            self.width,
+            self.height
+        );
+        self.rgba[(y * self.width + x) as usize]
+    }
+
+    fn at_css(&self, x: f64, y: f64, clip: PptxTestClip) -> [u8; 4] {
+        self.pixel(
+            ((x - clip.x) * 2.0).floor() as u32,
+            ((y - clip.y) * 2.0).floor() as u32,
+        )
+    }
+}
+
+fn pptx_capture_fixture_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pptx-capture/deck.md")
+}
+
+#[test]
+fn pptx_capture_pixel_fixture_builds_with_system_fonts() {
+    let artifacts = build_cli_artifacts(&pptx_capture_fixture_path(), BuildTarget::Public).unwrap();
+    let html = peitho_core::render_pptx_measure_document(&artifacts.rendered).unwrap();
+    assert!(html.contains("data-slide-key=\"pixels\""));
+    assert!(html.contains("data-peitho-pptx-raster"));
+    assert!(html.contains("peitho-frag title:0"));
+    assert!(html.contains("data-peitho-frag=\"body:1\""));
+    let css = fs::read_to_string(
+        pptx_capture_fixture_path()
+            .parent()
+            .unwrap()
+            .join("css/base.css"),
+    )
+    .unwrap();
+    assert!(!css.contains("@font-face"));
+}
+
+// CI's e2e job runs all ignored Chrome tests. No server or network is required.
+pub(super) fn run_pixels() {
+    let Some(chrome) = chrome_test_util::test_chrome_path() else {
+        eprintln!("Skipping pptx_capture_pixels: Chrome is unavailable");
+        return;
+    };
+    let artifacts = build_cli_artifacts(&pptx_capture_fixture_path(), BuildTarget::Public).unwrap();
+    let html = peitho_core::render_pptx_measure_document(&artifacts.rendered).unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    write_export_workspace(
+        &test_output_root(workspace.path(), &artifacts),
+        &artifacts,
+        "index.html",
+        &html,
+    )
+    .unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    let url = file_url(&workspace.path().join("index.html")).unwrap();
+    run_chrome_cdp_with_timeout(
+        &chrome,
+        profile.path(),
+        CHROME_ONE_SHOT_TIMEOUT,
+        CdpExportKind::Pptx,
+        |client, deadline| capture_pixels(client, deadline, &artifacts, &url),
+    )
+    .unwrap();
+}
+
+fn capture_pixels(
+    client: &mut cdp::CdpClient,
+    deadline: Instant,
+    artifacts: &BuildArtifacts,
+    url: &str,
+) -> miette::Result<()> {
+    let ratio = artifacts.rendered.settings().aspect_ratio();
+    client.set_device_metrics(
+        cdp::DeviceMetrics::new(ratio.width(), ratio.height(), 2.0)?,
+        deadline,
+    )?;
+    client.page_enable(deadline)?;
+    client.page_navigate(url, deadline)?;
+    client.wait_for_attribute_ready("data-peitho-pptx-ready", "PPTX pixel regression", deadline)?;
+    client.ensure_status_succeeded(
+        "document.documentElement.getAttribute('data-peitho-pptx-error')",
+        "PPTX initialization",
+        deadline,
+    )?;
+    let json: String = client.evaluate_json(
+        "document[Symbol.for('peitho.pptx.measure')]({timeoutMs:30000})",
+        deadline,
+    )?;
+    let measurement: peitho_core::pptx::measure::PptxMeasurement =
+        serde_json::from_str(&json).into_diagnostic()?;
+    peitho_core::pptx::measure::validate_measurement(&artifacts.rendered, &measurement)
+        .map_err(|error| miette::miette!("{error}"))?;
+    assert_eq!(measurement.pages.len(), 1);
+    let page = &measurement.pages[0];
+    #[derive(serde::Deserialize)]
+    struct Geometry {
+        clip: PptxTestClip,
+        underline: PptxTestClip,
+        link: PptxTestClip,
+        generated: PptxTestClip,
+        first_letter: PptxTestClip,
+        lists: Vec<ListGeometry>,
+    }
+    #[derive(serde::Deserialize)]
+    struct ListGeometry {
+        text: String,
+        rect: PptxTestClip,
+    }
+    let geometry: Geometry = client.evaluate_json(
+        r#"(() => {
+            const rect = node => { const r = node.getBoundingClientRect();
+                return {x:r.left+scrollX,y:r.top+scrollY,width:r.width,height:r.height}; };
+            const textRect = node => {
+                const range = document.createRange();
+                range.selectNodeContents(node);
+                return rect(range);
+            };
+            const anchor = document.querySelector('a');
+            const link = textRect(anchor.firstChild);
+            const whole = rect(anchor);
+            const generated = {x:link.x+link.width,y:link.y,
+                width:whole.x+whole.width-link.x-link.width,height:link.height};
+            const lists = Array.from(document.querySelectorAll('li'), item => {
+                const walker = document.createTreeWalker(item, NodeFilter.SHOW_TEXT);
+                let node;
+                while ((node = walker.nextNode())) {
+                    if (node.textContent.trim() && node.parentElement.closest('li') === item) break;
+                }
+                if (!node) throw new Error('List pixel fixture has no item text');
+                return {text:node.textContent.trim(),rect:textRect(node)};
+            });
+            return {clip:rect(document.querySelector('section.peitho-slide')),
+                underline:rect(document.querySelector('strong')),link,generated,lists,
+                first_letter:rect(document.querySelector('p:nth-of-type(4)'))};
+        })()"#,
+        deadline,
+    )?;
+    assert_eq!(geometry.lists.len(), 12);
+    let identity = serde_json::json!({"key":page.key,"step":page.step});
+    let rasters: Vec<_> = page
+        .slots
+        .iter()
+        .flat_map(|slot| &slot.fragments)
+        .filter(|fragment| {
+            matches!(
+                fragment.content,
+                peitho_core::pptx::measure::MeasuredContent::Raster {}
+            )
+        })
+        .collect();
+    assert_eq!(rasters.len(), 1);
+    let raster_identity =
+        serde_json::json!({"key":page.key,"step":page.step,"fragment":rasters[0].id});
+    let raster_json: String = client.evaluate_json(
+        &format!("document[Symbol.for('peitho.pptx.measure')].isolateRaster({raster_identity})"),
+        deadline,
+    )?;
+    let raster: GeometryClip = serde_json::from_str(&raster_json).into_diagnostic()?;
+    client.set_transparent_capture_background(true, deadline)?;
+    let png = client.page_capture_screenshot(
+        cdp::PngCaptureRequest::new(cdp::ScreenshotClip::new(
+            raster.clip.x,
+            raster.clip.y,
+            raster.clip.width,
+            raster.clip.height,
+        )?),
+        deadline,
+    )?;
+    let pixels = PptxTestPixels::decode(png.as_ref())?;
+    println!(
+        "Raster PNG: {}x{}; clip: {:?}; clip × 2: {}x{}",
+        pixels.width,
+        pixels.height,
+        raster.clip,
+        raster.clip.width * 2.0,
+        raster.clip.height * 2.0
+    );
+    for (actual, css) in [
+        (pixels.width, raster.clip.width),
+        (pixels.height, raster.clip.height),
+    ] {
+        assert_eq!(
+            f64::from(actual),
+            css * 2.0,
+            "PNG size {actual}, CSS size {css} at scale 2"
+        );
+    }
+    for (x, y) in [
+        (0, 0),
+        (pixels.width - 1, 0),
+        (0, pixels.height - 1),
+        (pixels.width - 1, pixels.height - 1),
+    ] {
+        assert_eq!(
+            pixels.pixel(x, y)[3],
+            0,
+            "raster corner {x},{y} must be transparent"
+        );
+    }
+    assert_eq!(
+        pixels.pixel(pixels.width / 2, pixels.height / 2),
+        [255, 255, 255, 255],
+        "SVG inversion belongs to its raster"
+    );
+    client.evaluate_json::<serde_json::Value>(
+        "document[Symbol.for('peitho.pptx.measure')].restoreRaster()",
+        deadline,
+    )?;
+    client.set_transparent_capture_background(false, deadline)?;
+    let request = cdp::PngCaptureRequest::new(cdp::ScreenshotClip::new(
+        geometry.clip.x,
+        geometry.clip.y,
+        geometry.clip.width,
+        geometry.clip.height,
+    )?);
+    let before =
+        PptxTestPixels::decode(client.page_capture_screenshot(request, deadline)?.as_ref())?;
+    let background_json: String = client.evaluate_json(
+        &format!("document[Symbol.for('peitho.pptx.measure')].prepareBackground({identity})"),
+        deadline,
+    )?;
+    let background: GeometryClip = serde_json::from_str(&background_json).into_diagnostic()?;
+    assert_eq!(background.clip, geometry.clip);
+    let after =
+        PptxTestPixels::decode(client.page_capture_screenshot(request, deadline)?.as_ref())?;
+    assert_eq!((before.width, before.height), (after.width, after.height));
+    let fragment = |slot: &str, index: usize| {
+        page.slots
+            .iter()
+            .find(|entry| entry.name == slot)
+            .unwrap()
+            .fragments[index]
+            .rect
+    };
+    let bg = [20, 30, 40, 255];
+    for (label, rect) in [
+        ("title", fragment("title", 0)),
+        ("paragraph", fragment("body", 0)),
+    ] {
+        let mut ink_before = 0;
+        let mut checked = 0;
+        for y in
+            ((rect.y + 1.0) * 2.0).ceil() as u32..((rect.y + rect.h - 1.0) * 2.0).floor() as u32
+        {
+            for x in
+                ((rect.x + 1.0) * 2.0).ceil() as u32..((rect.x + rect.w - 1.0) * 2.0).floor() as u32
+            {
+                let (doc_x, doc_y) = (
+                    geometry.clip.x + f64::from(x) / 2.0,
+                    geometry.clip.y + f64::from(y) / 2.0,
+                );
+                // The known 3px gradient strip is retained; exclude its boundary pixels too.
+                let underline = geometry.underline;
+                if doc_x >= underline.x - 1.0
+                    && doc_x <= underline.x + underline.width + 1.0
+                    && doc_y >= underline.y + underline.height - 4.0
+                    && doc_y <= underline.y + underline.height + 1.0
+                {
+                    continue;
+                }
+                checked += 1;
+                ink_before += usize::from(before.pixel(x, y) != bg);
+                assert_eq!(
+                    after.pixel(x, y),
+                    bg,
+                    "{label} ink survived at device pixel {x},{y}"
+                );
+            }
+        }
+        assert!(
+            checked > 0 && ink_before > 0,
+            "{label} assertion must cover text ink before hiding"
+        );
+    }
+    let bar = (geometry.clip.x + 120.0, geometry.clip.y + 127.0);
+    for image in [&before, &after] {
+        assert_eq!(
+            image.at_css(bar.0, bar.1, geometry.clip),
+            [220, 50, 70, 255],
+            "generated bar"
+        );
+    }
+    let underline = geometry.underline;
+    let point = (
+        underline.x + underline.width / 2.0,
+        underline.y + underline.height - 1.5,
+    );
+    assert_eq!(
+        before.at_css(point.0, point.1, geometry.clip),
+        [90, 180, 220, 255]
+    );
+    assert_eq!(
+        after.at_css(point.0, point.1, geometry.clip),
+        before.at_css(point.0, point.1, geometry.clip),
+        "currentColor gradient"
+    );
+    // The glyph mask survives transparent foreground fill, unlike ordinary ink.
+    let gradient = fragment("body", 1);
+    let mut gradient_ink = 0;
+    for y in ((gradient.y + 1.0) * 2.0).ceil() as u32
+        ..((gradient.y + gradient.h - 1.0) * 2.0).floor() as u32
+    {
+        for x in ((gradient.x + 1.0) * 2.0).ceil() as u32
+            ..((gradient.x + gradient.w - 1.0) * 2.0).floor() as u32
+        {
+            gradient_ink += usize::from(before.pixel(x, y) != bg);
+            assert_eq!(
+                after.pixel(x, y),
+                before.pixel(x, y),
+                "clip-text glyph changed at {x},{y}"
+            );
+        }
+    }
+    assert!(gradient_ink > 0);
+    assert!(background_json.contains("clip-text"));
+    assert_region(
+        &before,
+        &after,
+        geometry.link,
+        geometry.clip,
+        false,
+        "link text",
+    );
+    assert_region(
+        &before,
+        &after,
+        geometry.generated,
+        geometry.clip,
+        true,
+        "link generated glyphs",
+    );
+    assert_region_contains_colour(
+        &before,
+        geometry.first_letter,
+        geometry.clip,
+        [204, 0, 0, 255],
+        "non-list first-letter color",
+    );
+    assert_region_contains_colour(
+        &before,
+        geometry.first_letter,
+        geometry.clip,
+        [255, 0, 0, 255],
+        "non-list first-letter shadow",
+    );
+    assert_region(
+        &before,
+        &after,
+        geometry.first_letter,
+        geometry.clip,
+        false,
+        "non-list first-letter text and shadow",
+    );
+    for item in &geometry.lists {
+        let (fragment, paragraph) = page
+            .slots
+            .iter()
+            .flat_map(|slot| &slot.fragments)
+            .filter_map(|fragment| match &fragment.content {
+                peitho_core::pptx::measure::MeasuredContent::Text { paragraphs } => {
+                    Some((fragment, paragraphs))
+                }
+                _ => None,
+            })
+            .flat_map(|(fragment, paragraphs)| {
+                paragraphs
+                    .iter()
+                    .map(move |paragraph| (fragment, paragraph))
+            })
+            .find(|(_, paragraph)| {
+                paragraph
+                    .runs
+                    .iter()
+                    .map(|run| run.text.as_str())
+                    .collect::<String>()
+                    .trim()
+                    == item.text
+            })
+            .unwrap_or_else(|| panic!("no measured list paragraph for {}", item.text));
+        let marker = paragraph.list.as_ref().expect("list paragraph marker");
+        let expected = match item.text.as_str() {
+            "Disc marker" | "Coloured marker" | "Text fill marker" => "disc",
+            "Nested circle marker" => "circle",
+            "Nested square marker" => "square",
+            "Lower alpha marker" => "lower-alpha",
+            "Authored marker"
+            | "Image marker"
+            | "Hiragana marker"
+            | "String marker"
+            | "First letter colour"
+            | "First line colour" => "none",
+            text => panic!("unknown list pixel fixture item {text}"),
+        };
+        let wire = serde_json::to_value(&marker.marker).into_diagnostic()?;
+        assert_eq!(wire["style"], expected, "{}", item.text);
+        if item.text == "Coloured marker" {
+            assert_eq!(
+                wire["color"],
+                serde_json::json!({"r":70,"g":220,"b":130,"a":1.0})
+            );
+        }
+        if item.text == "Text fill marker" {
+            assert_eq!(
+                wire["color"],
+                serde_json::json!({"r":204,"g":0,"b":0,"a":1.0}),
+                "the wire colour must be marker text fill, not computed color"
+            );
+        }
+        assert_eq!(marker.start, (expected == "lower-alpha").then_some(1));
+        // The wire paragraph start and hanging indent bound the marker region.
+        // Its vertical extent comes from the item's text Range, never a guessed
+        // glyph position or baseline tied to one platform's font metrics.
+        let start = geometry.clip.x + fragment.rect.x + paragraph.margin_left_px;
+        let marker_region = PptxTestClip {
+            x: start - marker.hanging_px,
+            y: item.rect.y,
+            width: marker.hanging_px - 0.5,
+            height: item.rect.height,
+        };
+        if item.text == "Text fill marker" {
+            assert_region_contains_colour(
+                &before,
+                marker_region,
+                geometry.clip,
+                [204, 0, 0, 255],
+                "text-fill marker",
+            );
+        }
+        if matches!(
+            item.text.as_str(),
+            "First letter colour" | "First line colour"
+        ) {
+            assert_region_contains_colour(
+                &before,
+                item.rect,
+                geometry.clip,
+                [204, 0, 0, 255],
+                &item.text,
+            );
+        }
+        assert_region(
+            &before,
+            &after,
+            marker_region,
+            geometry.clip,
+            expected == "none",
+            &item.text,
+        );
+        assert_region(
+            &before,
+            &after,
+            item.rect,
+            geometry.clip,
+            false,
+            &format!("{} text", item.text),
+        );
+    }
+    assert!(background_json.contains("list-image"));
+    Ok(())
+}
+
+fn assert_region_contains_colour(
+    image: &PptxTestPixels,
+    region: PptxTestClip,
+    clip: PptxTestClip,
+    colour: [u8; 4],
+    label: &str,
+) {
+    assert!(
+        (((region.y - clip.y) * 2.0).ceil() as u32
+            ..((region.y + region.height - clip.y) * 2.0).floor() as u32)
+            .any(|y| {
+                (((region.x - clip.x) * 2.0).ceil() as u32
+                    ..((region.x + region.width - clip.x) * 2.0).floor() as u32)
+                    .any(|x| image.pixel(x, y) == colour)
+            }),
+        "{label} must paint {colour:?} before hiding: {region:?}"
+    );
+}
+
+fn assert_region(
+    before: &PptxTestPixels,
+    after: &PptxTestPixels,
+    region: PptxTestClip,
+    clip: PptxTestClip,
+    retained: bool,
+    label: &str,
+) {
+    let bg = [20, 30, 40, 255];
+    let mut ink = 0;
+    for y in ((region.y - clip.y) * 2.0).ceil() as u32
+        ..((region.y + region.height - clip.y) * 2.0).floor() as u32
+    {
+        for x in ((region.x - clip.x) * 2.0).ceil() as u32
+            ..((region.x + region.width - clip.x) * 2.0).floor() as u32
+        {
+            let original = before.pixel(x, y);
+            ink += usize::from(original != bg);
+            assert_eq!(
+                after.pixel(x, y),
+                if retained { original } else { bg },
+                "{label} at {x},{y}"
+            );
+        }
+    }
+    assert!(
+        ink > 0,
+        "{label} region must contain ink before hiding: {region:?}"
+    );
+}
+
+#[derive(serde::Deserialize)]
+struct GeometryClip {
+    clip: PptxTestClip,
+}

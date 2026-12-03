@@ -668,6 +668,26 @@ impl CdpClient {
         decode_png_capture(&result)
     }
 
+    /// Raster isolation needs alpha outside the fragment, rather than Chrome's
+    /// default white canvas. Reset the override before capturing backgrounds.
+    pub fn set_transparent_capture_background(
+        &mut self,
+        transparent: bool,
+        deadline: Instant,
+    ) -> miette::Result<()> {
+        let params = if transparent {
+            json!({"color": {"r": 0, "g": 0, "b": 0, "a": 0}})
+        } else {
+            json!({})
+        };
+        self.call(
+            "Emulation.setDefaultBackgroundColorOverride",
+            params,
+            deadline,
+        )
+        .map(|_| ())
+    }
+
     /// Fullscreen the window holding this page target, first moving it to
     /// `position` (Chrome's top-left screen coordinates) so the fullscreen
     /// lands on the display containing that point. Chrome 155 ignores
@@ -1138,6 +1158,32 @@ fn websocket_error(method: &str, err: tungstenite::Error) -> miette::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pptx_raster_canvas_transparency_is_explicit_and_resettable() {
+        with_cdp_peer(
+            vec![
+                CdpStep::result(
+                    "Emulation.setDefaultBackgroundColorOverride",
+                    json!({"color": {"r": 0, "g": 0, "b": 0, "a": 0}}),
+                    json!({}),
+                ),
+                CdpStep::result(
+                    "Emulation.setDefaultBackgroundColorOverride",
+                    json!({}),
+                    json!({}),
+                ),
+            ],
+            |client, deadline| {
+                client
+                    .set_transparent_capture_background(true, deadline)
+                    .unwrap();
+                client
+                    .set_transparent_capture_background(false, deadline)
+                    .unwrap();
+            },
+        );
+    }
 
     struct CdpStep {
         method: &'static str,

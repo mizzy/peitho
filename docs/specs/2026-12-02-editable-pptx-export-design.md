@@ -438,9 +438,95 @@ hidden. The rule for hiding is per element and principled:
   fill/border then ride the shape's `spPr`. Otherwise (gradient, shadow,
   image background) only its content is hidden and the decoration stays in
   the background image;
-- text in placeholders is hidden with `color: transparent` (plus
-  `text-shadow`/`-webkit-text-stroke`/decoration color), so slot boxes and
-  layout ornaments stay.
+- text is hidden with `-webkit-text-fill-color: transparent` (plus
+  `text-shadow`, `-webkit-text-stroke`, decoration and emphasis color), so slot
+  boxes and layout ornaments stay. `color` itself is never changed (decided
+  2026-12-03, Task 10): a border, gradient, or pseudo-element that uses
+  `currentColor` would vanish with it, while its diagnostic said it was kept.
+  Transitions on restyled elements are disabled in the same mutation; a
+  running `transition: color` outranks the hide and the text would still be
+  painted when the capture is taken.
+- **the hide pass has no classifier of its own.** Ownership is recorded
+  against the DOM nodes while the page is measured, and hiding only consumes
+  those records, so what disappears from the background is exactly what the
+  measurement reports as a shape, a decoration rectangle, or a highlight. A
+  guard fails the export when hiding moves any measured rect on either axis.
+- **generated content stays in the background** (measured 2026-12-03,
+  `examples/peitho-tour`: the title's `::after` gradient bar disappeared with
+  the hidden title and was reported nowhere). `::before`/`::after` boxes of a
+  hidden element are not re-created by any shape, so they remain painted and
+  are listed as a `generated` diagnostic: accent bars, `content: "// "`
+  prefixes, and `li::before` custom bullets are background pixels, like
+  static layout text. An outline is kept the same way; a `filter`, blend
+  mode, or `list-style-image` cannot be carried to a shape and is reported.
+- a highlight owner is inside the fragment or is the inline slot's own
+  element. A layout element that wraps the slot and has a background is
+  layout decoration: it is not a run highlight and is never hidden.
+- **a run's colour is its text fill** (decided 2026-12-03, Task 10): the
+  measured run colour is the computed `-webkit-text-fill-color`, which
+  defaults to `color`. Reading `color` drew white text over gradient text
+  for `color: #fff; -webkit-text-fill-color: transparent`.
+- **gradient text stays in the background** (`background-clip: text`,
+  measured on `examples/peitho-tour`'s closing title): v1 has no gradient
+  text fill, so the clipped background keeps painting the glyphs in the
+  background image, the editable run keeps its measured (transparent) fill —
+  selectable and searchable, but its ink is the background's — and a
+  `clip-text` diagnostic names the fragment. Editing that text in PowerPoint
+  does not change what is seen; the note says so. A gradient text fill
+  (`a:gradFill`) is a possible later extension.
+- **who draws a list marker is on the wire.** The list marker carries a
+  closed style: bullets `disc`, `circle`, `square`, numbering `decimal`,
+  `lower-alpha`, `upper-alpha`, `lower-roman`, `upper-roman`, each with the
+  marker's own colour (`li::marker { color }` is common in the examples), or
+  `none`. A styled marker is re-created by the shape and its `::marker` is
+  hidden; `none` means the marker is absent or is something the shape cannot
+  re-create (an image, authored `::marker` content, another counter style,
+  `li::before` generated content): it stays in the background, the paragraph
+  keeps its level and indent, and the emitter writes no bullet. Both sides
+  read one decision, so a marker is never drawn twice or zero times.
+  Measured 2026-12-03 (Chrome 158): the first version knew only disc and
+  decimal, and a nested bullet list on the default theme (`ul ul` is `circle`)
+  lost its bullets, because Chrome does not apply `-webkit-text-fill-color`
+  to `::marker` and the rule meant to keep the marker painted had no effect.
+  Alphabetic and Roman names can be redefined by an author `@counter-style`,
+  so they are re-created only when every stylesheet is readable and none
+  redefines the name. Measured the same day: a `file://` page cannot read
+  `cssRules` of a linked or `@import`ed `file://` stylesheet (`SecurityError`),
+  only of an inline `<style>`, so with `<link href="peitho.css">` every
+  alphabetic or Roman list became `none`. The measurement document therefore
+  embeds the theme CSS inline (`</style` escaped as `<\/style`); a deck whose
+  CSS `@import`s another sheet keeps those markers in the background.
+  The rule behind every case: a marker is re-created only when the page can
+  prove the shape reproduces it, otherwise the glyph stays in the background.
+  So a style is reported only for an `li` in `ol`/`ul` (another
+  `display: list-item` element keeps its marker as pixels); the colour is the
+  marker's text fill, not `color` (measured: an inherited
+  `-webkit-text-fill-color` paints the bullet); a marker whose font family,
+  size, weight or style differs from its item stays; a numbered item whose
+  list or items set `counter-reset`, `counter-increment` or `counter-set` on
+  `list-item` stays (measured: Chrome computes `none` for all three on plain
+  lists); decimal numbers outside 1..=32767 (OOXML `startAt`), Roman outside
+  1..=3999 and alphabetic outside 1..=26 stay (beyond `z` CSS continues `aa`,
+  `ab`; PowerPoint's scheme is unmeasured, Task 13 may widen the cap); a
+  `reversed` list or one with `li[value]` stays (native numbering cannot
+  count down or jump); `lower-latin`/`upper-latin` are the
+  alphabetic styles. A retained item hides `::first-letter`/`::first-line`
+  only when that pseudo has text paint of its own: measured, adding a
+  `::first-letter` rule to an item that had none splits shaping at the first
+  letter and shifts the line by sub-pixels, which the layout guard rejects.
+  A retained glyph marker is therefore kept by a mechanism that works for
+  `::marker` (its `color`), and the Chrome pixel test covers every marker
+  class.
+- a `border-image` is background-owned like a background image; a box that
+  has one never transfers its border to the shape.
+- a raster keeps its compositing effects (`filter`, blend mode): isolation
+  clears only the root's box paint.
+- a `::first-letter`/`::first-line` that paints its own text (colour, fill,
+  shadow, stroke, decoration, emphasis) is hidden with the same text-paint
+  set as its element, by one helper for list and non-list text; inline
+  declarations on the element cannot override an authored pseudo rule
+  (measured). Known limit: a background on those pseudos is not recorded and
+  stays in the background unreported.
 
 - **decoration inside slot content never rides the background when it is
   representable** (design review 2026-12-02: `blockquote { border-left }`,
@@ -454,11 +540,30 @@ hidden. The rule for hiding is per element and principled:
   no paragraph border, so the bar is a shape, not a paragraph property.
   In-content decoration that is not a solid box (gradient, shadow, image)
   stays in that slide's background and is listed in a `note:`.
-- **the page number is never in the background**: it is drawn by the slide
-  root's pseudo-element from `data-peitho-page-number` (`themes/base.css`),
-  so the background pass removes the `data-peitho-page-number` /
-  `data-peitho-page-total` attributes before capturing. Otherwise every
-  slide's background would differ and the number would be drawn twice.
+- **a measured page number is never in the background**: it is drawn by the
+  slide root's pseudo-element from `data-peitho-page-number`
+  (`themes/base.css`), so the background pass hides that pseudo-element's
+  text. Otherwise every slide's background would differ and the number would
+  be drawn twice. The attributes are not removed (decided 2026-12-03, Task
+  10, replacing the earlier rule): removing them reflows a theme that draws
+  the number in flow, and when the number could not be measured (no shape is
+  emitted and the export warns) removal would draw it zero times. An
+  unmeasured page number therefore stays in the background as pixels, and a
+  measured number's own box decoration stays with a diagnostic.
+- **a raster capture covers the fragment's ink, not its box** (measured
+  2026-12-03, `examples/math`: KaTeX's large delimiters extend 6.6 px above
+  and 4 px below the display block, and a clip equal to the block cut them).
+  The capture clip is the union of the fragment root and its descendants,
+  inside the slide; the capture result reports both that clip and the
+  measured fragment rect, and the picture is placed at the clip. The clip is
+  snapped outward to whole CSS pixels (measured: Chrome rounds a 64.25 px
+  clip up to a 129 px PNG at scale 2), so the PNG is exactly clip × scale
+  and the picture is not resampled. Raster captures have a transparent
+  background (measured: alpha 0 at the corners).
+- **regression net:** `pptx_capture_pixels` runs in the CI `e2e` job against
+  real Chrome and asserts decoded pixels (hidden text equals the background
+  colour, generated bar and `currentColor` underline unchanged, raster
+  corners transparent, PNG size). jsdom cannot evaluate the cascade or paint.
 
 The background pass is the **last** thing done to the page, and the page is
 thrown away afterwards, so nothing has to be restored.

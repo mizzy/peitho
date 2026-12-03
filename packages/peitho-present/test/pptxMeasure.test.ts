@@ -1,6 +1,11 @@
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { PptxMeasurement } from "../../../bindings/PptxMeasurement";
-import { measurePptx } from "../src/pptxMeasure";
+let measurePptx: typeof import("../src/pptxMeasure")["measurePptx"];
+
+beforeEach(async () => {
+  vi.resetModules();
+  ({ measurePptx } = await import("../src/pptxMeasure"));
+});
 
 const fontsDescriptor = Object.getOwnPropertyDescriptor(document, "fonts");
 const rangeDescriptor = Object.getOwnPropertyDescriptor(Range.prototype, "getClientRects");
@@ -9,6 +14,7 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.useRealTimers();
   document.body.replaceChildren();
+  document.head.querySelectorAll("style[data-peitho-pptx-capture]").forEach((style) => style.remove());
   for (const name of Array.from(document.documentElement.attributes, (attribute) => attribute.name)) {
     document.documentElement.removeAttribute(name);
   }
@@ -39,6 +45,13 @@ function layout() {
     translate: "none", rotate: "none", scale: "none",
     columnCount: "auto", columnWidth: "auto",
     backgroundColor: "rgba(0, 0, 0, 0)", backgroundImage: "none", boxShadow: "none",
+    backgroundClip: "border-box", webkitBackgroundClip: "border-box", borderImageSource: "none",
+    outlineStyle: "none", outlineWidth: "0px", outlineColor: "rgb(0, 0, 0)",
+    filter: "none", backdropFilter: "none", mixBlendMode: "normal", listStyleImage: "none",
+    counterReset: "none", counterIncrement: "none", counterSet: "none",
+    textShadow: "none", textDecorationColor: "rgb(17, 34, 51)",
+    webkitTextFillColor: "currentcolor", webkitTextStrokeWidth: "0px", webkitTextStrokeColor: "rgb(17, 34, 51)",
+    textEmphasisColor: "rgb(17, 34, 51)", transition: "all 0s ease 0s",
     borderLeftStyle: "none", borderTopStyle: "none", borderRightStyle: "none", borderBottomStyle: "none",
     borderLeftWidth: "0px", borderTopWidth: "0px", borderRightWidth: "0px", borderBottomWidth: "0px",
     borderLeftColor: "rgb(0, 0, 0)", borderTopColor: "rgb(0, 0, 0)",
@@ -100,21 +113,35 @@ function layout() {
   vi.spyOn(window, "getComputedStyle").mockImplementation((element, pseudo) => {
     const display = element.matches("span,a,b,strong,em,i,code,br,sup,sub") ? "inline"
       : element.matches("li") ? "list-item" : element.matches("td,th") ? "table-cell" : "block";
+    const inherited = { ...styles.get(element) };
     const values: Record<string, string> = {
-      ...defaults, display, position: element.matches("section.peitho-slide") ? "relative" : "static",
-      ...(pseudo ? { content: "none", ...pseudos.get(element)?.[pseudo] } : styles.get(element))
+      ...defaults, display, listStyleType: element.parentElement?.matches("ol") ? "decimal" : "disc", position: element.matches("section.peitho-slide") ? "relative" : "static",
+      ...(pseudo ? { ...Object.fromEntries(
+        ["fontFamily", "fontSize", "fontWeight", "fontStyle", "color", "webkitTextFillColor"].map((property) =>
+          [property, inherited[property] ?? defaults[property]])),
+        content: pseudo === "::marker" ? "normal" : "none", ...pseudos.get(element)?.[pseudo] } : styles.get(element))
     };
-    return new Proxy(values, { get(target, key: string) {
-      if (key === "getPropertyValue") return (property: string) => target[property] ?? target[property.replace(
-        /-([a-z])/g, (_, c: string) => c.toUpperCase())] ?? "";
-      return target[key] ?? "";
+    const read = (property: string): string => {
+      // Chrome's computed styles are live across the capture color probe.
+      if ((pseudo === "::first-letter" || pseudo === "::first-line")
+        && (property === "color" || property === "webkitTextFillColor")) {
+        const inline = (element as HTMLElement).style.getPropertyValue(property === "color" ? "color" : "-webkit-text-fill-color");
+        return pseudos.get(element)?.[pseudo]?.[property] ?? (inline || styles.get(element)?.[property] || defaults[property]);
+      }
+      return values[property] ?? "";
+    };
+    return new Proxy(values, { get(_target, key: string) {
+      if (key === "getPropertyValue") return (property: string) => read(property in values ? property : property.replace(
+        /-([a-z])/g, (_, c: string) => c.toUpperCase()).replace(/^Webkit/, "webkit"));
+      return read(key);
     } }) as unknown as CSSStyleDeclaration;
   });
   const colors: Record<string, number[]> = {
     "rgb(17, 34, 51)": [17, 34, 51, 255], "rgb(0, 0, 0)": [0, 0, 0, 255],
     "rgba(0, 0, 0, 0)": [0, 0, 0, 0], "oklch(0.5 0.1 250 / 0.5)": [49, 102, 154, 128],
     "color(display-p3 1 0 0)": [255, 0, 0, 255], "rgb(255, 255, 0)": [255, 255, 0, 255],
-    "rgb(17 34 51 / 0.01)": [17, 34, 51, 3], "rgb(17 34 51 / 0)": [17, 34, 51, 0]
+    "rgb(17 34 51 / 0.01)": [17, 34, 51, 3], "rgb(17 34 51 / 0)": [17, 34, 51, 0],
+    "rgb(51, 51, 51)": [51, 51, 51, 255], "rgb(204, 0, 0)": [204, 0, 0, 255]
   };
   let paint = "#000000";
   const pixels = (value: string): number[] | undefined => {
@@ -181,6 +208,1470 @@ async function measured(options?: { timeoutMs?: number }): Promise<PptxMeasureme
   return JSON.parse(await measurePptx(document, options));
 }
 
+// Each capture test gets a new module state: terminal documents cannot be reset
+// by clearing attributes, even though vitest reuses its jsdom document.
+async function captureApi() {
+  vi.resetModules();
+  return import("../src/pptxMeasure");
+}
+
+function captureRules(): string {
+  return Array.from(document.head.querySelectorAll("style[data-peitho-pptx-capture]"), (node) => node.textContent).join("\n");
+}
+
+function pseudoRule(element: Element, selector: string): CSSStyleDeclaration | undefined {
+  const key = element.getAttribute("data-peitho-pptx-keep");
+  const flatten = (rules: CSSRule[]): CSSStyleRule[] => rules.flatMap((rule) =>
+    "selectorText" in rule ? [rule as CSSStyleRule]
+      : "cssRules" in rule ? flatten(Array.from((rule as CSSGroupingRule).cssRules)) : []);
+  return Array.from(document.head.querySelectorAll<HTMLStyleElement>("style[data-peitho-pptx-capture]"))
+    .flatMap((node) => flatten(Array.from(node.sheet?.cssRules ?? [])))
+    .filter((rule) => rule.selectorText === `[data-peitho-pptx-keep="${key}"]${selector}`).at(-1)?.style;
+}
+
+function markerPaint(style: string) {
+  return style === "none" ? { style } : { style, color: { r: 17, g: 34, b: 51, a: 1 } };
+}
+
+it.each(["disc", "circle", "square", "decimal", "lower-alpha", "upper-alpha", "lower-roman", "upper-roman"])(
+  "records exact marker style %s and its own effective opacity", async (style) => {
+    const browser = layout();
+    const slide = fixture(`<ul data-peitho-slot="body" data-peitho-accepts="blocks"><li data-peitho-frag="body:0">Item</li></ul>`);
+    const item = slide.querySelector<HTMLElement>("li")!;
+    browser.styles.set(item, { listStyleType: style, opacity: "0.5" });
+    browser.pseudos.set(item, { "::marker": { color: "rgb(255, 255, 0)", opacity: "0.5" } });
+    const api = await captureApi();
+    const measurement: PptxMeasurement = JSON.parse(await api.measurePptx(document));
+    expect(paragraphs(measurement)[0].list).toEqual({ marker: { style, color: { r: 255, g: 255, b: 0, a: 0.25 } },
+      start: ["disc", "circle", "square"].includes(style) ? null : 1, continuation: false, hangingPx: 0 });
+    api.preparePptxBackground(document, { key: "intro", step: 3 });
+    const rule = pseudoRule(item, "::marker")!;
+    expect(rule.getPropertyValue("color")).toBe("transparent");
+    expect(rule.getPropertyValue("-webkit-text-fill-color")).toBe("");
+  });
+
+it("wire marker colour uses the same text fill as a retained glyph", async () => {
+  const browser = layout();
+  const slide = fixture(`<ul data-peitho-slot="body" data-peitho-accepts="blocks">
+    <li data-peitho-frag="body:0">Wire</li><li data-peitho-frag="body:0">Retained</li></ul>`);
+  const items = Array.from(slide.querySelectorAll<HTMLElement>("li"));
+  items.forEach((item) => browser.styles.set(item, { color: "rgb(51, 51, 51)", webkitTextFillColor: "rgb(204, 0, 0)" }));
+  browser.pseudos.set(items[1], { "::marker": { content: '"> "' } });
+  const api = await captureApi();
+  const result: PptxMeasurement = JSON.parse(await api.measurePptx(document));
+  expect(paragraphs(result).map(({ list }) => list?.marker)).toEqual([
+    { style: "disc", color: { r: 204, g: 0, b: 0, a: 1 } }, { style: "none" }
+  ]);
+  vi.mocked(window.getComputedStyle).mockClear();
+  api.preparePptxBackground(document, { key: "intro", step: 3 });
+  expect(vi.mocked(window.getComputedStyle).mock.calls).toEqual([
+    [items[0], "::first-letter"], [items[0], "::first-line"],
+    [items[1], "::first-letter"], [items[1], "::first-line"]
+  ]);
+  expect(pseudoRule(items[0], "::marker")!.getPropertyValue("color")).toBe("transparent");
+  expect(pseudoRule(items[1], "::marker")!.getPropertyValue("color")).toBe("rgb(204, 0, 0)");
+});
+
+it.each(["p", "div", "li"])("a %s list-item outside an ol/ul retains its marker", async (tag) => {
+  const browser = layout();
+  const slide = fixture(`<div data-peitho-slot="body" data-peitho-accepts="blocks">
+    <${tag} data-peitho-frag="body:0">Item</${tag}></div>`);
+  const item = slide.querySelector<HTMLElement>("[data-peitho-frag]")!;
+  browser.styles.set(item, { display: "list-item", listStyleType: "disc" });
+  const api = await captureApi();
+  const result: PptxMeasurement = JSON.parse(await api.measurePptx(document));
+  expect(paragraphs(result).every(({ list }) => list === null)).toBe(true);
+  const background = JSON.parse(api.preparePptxBackground(document, { key: "intro", step: 3 }));
+  expect(pseudoRule(item, "::marker")!.getPropertyValue("color")).toBe("rgb(17, 34, 51)");
+  expect(item.style.color).toBe("transparent");
+  expect(item.style.getPropertyValue("-webkit-text-fill-color")).toBe("currentcolor");
+  expect(background.diagnostics).toContainEqual(expect.objectContaining({ kind: "generated" }));
+});
+
+it.each(["counterReset", "counterIncrement", "counterSet"].flatMap((property) =>
+  ["list", "preceding", "item"].map((target) => ({ property, target }))))(
+  "$property touching list-item on the $target retains numbered markers downstream", async ({ property, target }) => {
+    const browser = layout();
+    const slide = fixture(`<ol data-peitho-slot="body" data-peitho-accepts="blocks">
+      <li data-peitho-frag="body:0">First</li><li data-peitho-frag="body:0">Second</li>
+      <li data-peitho-frag="body:0">Third</li></ol>`);
+    const items = Array.from(slide.querySelectorAll("li"));
+    browser.styles.set(target === "list" ? slide.querySelector("ol")! : items[target === "preceding" ? 0 : 1],
+      { [property]: "chapter 2 list-item 7" });
+    const api = await captureApi();
+    const result: PptxMeasurement = JSON.parse(await api.measurePptx(document));
+    expect(paragraphs(result).map(({ list }) => ({ marker: list?.marker, start: list?.start }))).toEqual(
+      items.map((_, index) => ({ marker: markerPaint(target === "item" && index === 0 ? "decimal" : "none"),
+        start: target === "item" && index === 0 ? 1 : null })));
+    api.preparePptxBackground(document, { key: "intro", step: 3 });
+    expect(pseudoRule(items[1], "::marker")!.getPropertyValue("color")).toBe("rgb(17, 34, 51)");
+  });
+
+it.each(["none", "chapter 1", "other-list-item 2", "list-item-extra 3"])(
+  "counter properties %s do not change HTML ordinals", async (value) => {
+    const browser = layout();
+    const slide = fixture(`<ol start="7" data-peitho-slot="body" data-peitho-accepts="blocks">
+      <li data-peitho-frag="body:0">First</li><li data-peitho-frag="body:0">Second</li></ol>`);
+    browser.styles.set(slide.querySelector("ol")!, { counterReset: value });
+    browser.styles.set(slide.querySelector("li")!, { counterIncrement: value, counterSet: value });
+    expect(paragraphs(await measured()).map(({ list }) => list)).toMatchObject([
+      { marker: { style: "decimal" }, start: 7 }, { marker: { style: "decimal" }, start: null }
+    ]);
+  });
+
+it("a reversed(list-item) counter reset is also background-owned", async () => {
+  const browser = layout();
+  const slide = fixture(`<ol data-peitho-slot="body" data-peitho-accepts="blocks">
+    <li data-peitho-frag="body:0">Item</li></ol>`);
+  browser.styles.set(slide.querySelector("ol")!, { counterReset: "reversed(list-item)" });
+  expect(paragraphs(await measured())[0].list).toMatchObject({ marker: { style: "none" }, start: null });
+});
+
+it("list-item counter overrides do not affect bullet ownership", async () => {
+  const browser = layout();
+  const slide = fixture(`<ul data-peitho-slot="body" data-peitho-accepts="blocks">
+    <li data-peitho-frag="body:0">Disc</li><li data-peitho-frag="body:0">Circle</li>
+    <li data-peitho-frag="body:0">Square</li></ul>`);
+  const types = ["disc", "circle", "square"];
+  browser.styles.set(slide.querySelector("ul")!, { counterReset: "list-item 5" });
+  slide.querySelectorAll("li").forEach((item, index) => browser.styles.set(item,
+    { listStyleType: types[index], counterIncrement: "list-item 2", counterSet: "list-item 7" }));
+  expect(paragraphs(await measured()).map(({ list }) => list?.marker)).toEqual(types.map(markerPaint));
+});
+
+const textPseudoPaints: Array<{ property: string; paint: Record<string, string> }> = [
+  { property: "color", paint: { color: "rgb(204, 0, 0)" } },
+  { property: "fill", paint: { webkitTextFillColor: "rgb(204, 0, 0)" } },
+  { property: "shadow", paint: { textShadow: "rgb(204, 0, 0) 3px 3px" } },
+  { property: "stroke", paint: { webkitTextStrokeWidth: "1px", webkitTextStrokeColor: "rgb(204, 0, 0)" } },
+  { property: "decoration", paint: { textDecorationLine: "underline", textDecorationColor: "rgb(204, 0, 0)" } },
+  { property: "emphasis", paint: { textEmphasisStyle: "filled circle", textEmphasisColor: "rgb(204, 0, 0)" } },
+  { property: "webkit emphasis", paint: { webkitTextEmphasisStyle: "filled circle", webkitTextEmphasisColor: "rgb(204, 0, 0)" } }
+];
+it.each(["retained marker", "paragraph"].flatMap((kind) => ["::first-letter", "::first-line"].flatMap((selector) =>
+  textPseudoPaints.map((paint) => ({ kind, selector, ...paint })))))(
+  "$kind hides only $selector with its own $property", async ({ kind, selector, paint }) => {
+    const browser = layout();
+    const retained = kind === "retained marker";
+    const slide = fixture(retained
+      ? `<ul data-peitho-slot="body" data-peitho-accepts="blocks"><li data-peitho-frag="body:0">Item</li></ul>`
+      : `<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">Paragraph</p>`);
+    const item = slide.querySelector<HTMLElement>(retained ? "li" : "p")!;
+    if (retained) browser.styles.set(item, { listStyleType: "hiragana" });
+    // Isolate the paint being tested: shadow/stroke/decoration/emphasis can
+    // survive even when both the pseudo's foreground colors are transparent.
+    browser.pseudos.set(item, { [selector]: { color: "transparent", webkitTextFillColor: "transparent", ...paint } });
+    const api = await captureApi();
+    await api.measurePptx(document);
+    vi.mocked(window.getComputedStyle).mockClear();
+    api.preparePptxBackground(document, { key: "intro", step: 3 });
+    expect(vi.mocked(window.getComputedStyle).mock.calls).toEqual([[item, "::first-letter"], [item, "::first-line"]]);
+    const rule = pseudoRule(item, selector);
+    expect(rule).toBeDefined();
+    for (const [property, value] of Object.entries({ color: "transparent", "-webkit-text-fill-color": "transparent",
+      "text-shadow": "none", "-webkit-text-stroke-width": "0px", "-webkit-text-stroke-color": "transparent",
+      "text-decoration-color": "transparent", "text-emphasis-color": "transparent" })) {
+      expect(rule!.getPropertyValue(property)).toBe(value);
+      expect(rule!.getPropertyPriority(property)).toBe("important");
+    }
+    // jsdom drops the WebKit emphasis alias from parsed CSSStyleDeclaration.
+    expect(captureRules()).toContain("-webkit-text-emphasis-color: transparent !important;");
+    expect(pseudoRule(item, selector === "::first-letter" ? "::first-line" : "::first-letter")).toBeUndefined();
+    if (retained) expect(pseudoRule(item, "::marker")!.getPropertyValue("color")).toBe("rgb(17, 34, 51)");
+    else expect(item.style.color).toBe("");
+  });
+
+it.each(["retained marker", "paragraph"])("plain %s text does not create first-letter or first-line boxes", async (kind) => {
+  const browser = layout();
+  const retained = kind === "retained marker";
+  const slide = fixture(retained
+    ? `<ul data-peitho-slot="body" data-peitho-accepts="blocks"><li data-peitho-frag="body:0">AV Item</li></ul>`
+    : `<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">AV Paragraph</p>`);
+  const item = slide.querySelector<HTMLElement>(retained ? "li" : "p")!;
+  if (retained) browser.styles.set(item, { listStyleType: "hiragana" });
+  const api = await captureApi();
+  await api.measurePptx(document);
+  api.preparePptxBackground(document, { key: "intro", step: 3 });
+  expect(item.style.color).toBe(retained ? "transparent" : "");
+  expect(item.style.getPropertyValue("-webkit-text-fill-color")).toBe(retained ? "currentcolor" : "transparent");
+  expect(pseudoRule(item, "::first-letter")).toBeUndefined();
+  expect(pseudoRule(item, "::first-line")).toBeUndefined();
+  if (retained) expect(pseudoRule(item, "::marker")!.getPropertyValue("color")).toBe("rgb(17, 34, 51)");
+});
+
+const currentColorPseudoPaints: Array<Record<string, string>> = [
+  { webkitTextFillColor: "currentcolor" },
+  { textDecorationLine: "underline", textDecorationColor: "currentcolor" }
+];
+it.each(["::first-letter", "::first-line"].flatMap((selector) => currentColorPseudoPaints.map((paint) => ({ selector, paint }))))(
+  "ordinary $selector hides its own currentcolor paint and preserves inline color", async ({ selector, paint }) => {
+    const browser = layout();
+    const slide = fixture(`<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0"
+      style="color: rgb(17, 34, 51) !important">Paragraph</p>`);
+    const element = slide.querySelector<HTMLElement>("p")!;
+    browser.pseudos.set(element, { [selector]: paint });
+    const api = await captureApi();
+    await api.measurePptx(document);
+    api.preparePptxBackground(document, { key: "intro", step: 3 });
+    expect(pseudoRule(element, selector)).toBeDefined();
+    expect(element.style.color).toBe("rgb(17, 34, 51)");
+    expect(element.style.getPropertyPriority("color")).toBe("important");
+  });
+
+it.each(["transparent", "rgba(17, 34, 51, 0)", "rgb(17 34 51 / 0)", "color(display-p3 1 0 0 / 0)"])(
+  "retained markers need no pseudo hiding rules for fully transparent %s paint", async (color) => {
+    const browser = layout();
+    const slide = fixture(`<ul data-peitho-slot="body" data-peitho-accepts="blocks"><li data-peitho-frag="body:0">Item</li></ul>`);
+    const item = slide.querySelector("li")!;
+    browser.styles.set(item, { listStyleType: "hiragana" });
+    browser.pseudos.set(item, Object.fromEntries(["::first-letter", "::first-line"].map((selector) =>
+      [selector, { color, webkitTextFillColor: color }])));
+    const api = await captureApi();
+    await api.measurePptx(document);
+    api.preparePptxBackground(document, { key: "intro", step: 3 });
+    expect(pseudoRule(item, "::first-letter")).toBeUndefined();
+    expect(pseudoRule(item, "::first-line")).toBeUndefined();
+  });
+
+it.each([
+  { property: "fontFamily", value: "serif" }, { property: "fontSize", value: "32px" },
+  { property: "fontWeight", value: "700" }, { property: "fontStyle", value: "italic" }
+].flatMap((font) => [true, false].map((inherited) => ({ ...font, inherited }))))(
+  "marker $property must match its paragraph font (inherited: $inherited)", async ({ property, value, inherited }) => {
+    const browser = layout();
+    const slide = fixture(`<ol data-peitho-slot="body" data-peitho-accepts="blocks"><li data-peitho-frag="body:0">Item</li></ol>`);
+    const item = slide.querySelector("li")!;
+    if (inherited) browser.styles.set(item, { [property]: value });
+    else browser.pseudos.set(item, { "::marker": { [property]: value } });
+    const api = await captureApi();
+    const result: PptxMeasurement = JSON.parse(await api.measurePptx(document));
+    expect(paragraphs(result)[0].list).toMatchObject({ marker: markerPaint(inherited ? "decimal" : "none"),
+      start: inherited ? 1 : null });
+    api.preparePptxBackground(document, { key: "intro", step: 3 });
+    expect(pseudoRule(item, "::marker")!.getPropertyValue("color")).toBe(inherited ? "transparent" : "rgb(17, 34, 51)");
+  });
+
+it.each(["decimal", "lower-alpha", "upper-alpha", "lower-roman", "upper-roman", "lower-latin", "upper-latin"].flatMap((style) =>
+  [-1, 0, 1, 26, 27, 3999, 4000, 32767, 32768].map((value) => ({ style, value }))))(
+  "$style at ordinal $value only transfers a representable marker", async ({ style, value }) => {
+    const browser = layout();
+    const slide = fixture(`<ol start="${value}" data-peitho-slot="body" data-peitho-accepts="blocks">
+      <li data-peitho-frag="body:0">Item</li></ol>`);
+    const item = slide.querySelector("li")!;
+    browser.styles.set(item, { listStyleType: style });
+    const supported = value >= 1 && value <= (style === "decimal" ? 32767 : style.includes("roman") ? 3999 : 26);
+    const wire = style.replace("latin", "alpha");
+    const api = await captureApi();
+    const result: PptxMeasurement = JSON.parse(await api.measurePptx(document));
+    expect(paragraphs(result)[0].list).toMatchObject({ marker: markerPaint(supported ? wire : "none"), start: supported ? value : null });
+    api.preparePptxBackground(document, { key: "intro", step: 3 });
+    expect(pseudoRule(item, "::marker")!.getPropertyValue("color")).toBe(supported ? "transparent" : "rgb(17, 34, 51)");
+  });
+
+it.each([
+  { style: "lower-alpha", attributes: 'start="0"', expected: ["none", "lower-alpha", "lower-alpha"], starts: [null, 1, null] },
+  { style: "upper-alpha", attributes: 'start="25"', expected: ["upper-alpha", "upper-alpha", "none"], starts: [25, null, null] },
+  { style: "lower-latin", attributes: 'start="26"', expected: ["lower-alpha", "none", "none"], starts: [26, null, null] },
+  { style: "lower-roman", attributes: 'start="3999"', expected: ["lower-roman", "none", "none"], starts: [3999, null, null] },
+  { style: "decimal", attributes: 'start="32766"', expected: ["decimal", "decimal", "none"], starts: [32766, null, null] },
+  { style: "decimal", attributes: 'start="0"', expected: ["none", "decimal", "decimal"], starts: [null, 1, null] },
+  { style: "upper-alpha", attributes: 'reversed start="1"', expected: ["none", "none", "none"], starts: [null, null, null] },
+  { style: "upper-roman", attributes: 'reversed start="4000"', expected: ["none", "none", "none"], starts: [null, null, null] }
+])("$style checks every item's ordinal at the style's boundary", async ({ style, attributes, expected, starts }) => {
+  const browser = layout();
+  const slide = fixture(`<ol ${attributes} data-peitho-slot="body" data-peitho-accepts="blocks">
+    <li data-peitho-frag="body:0"><p>First</p><p>Continued</p></li>
+    <li data-peitho-frag="body:0">Second</li><li data-peitho-frag="body:0">Third</li></ol>`);
+  slide.querySelectorAll("li").forEach((item) => browser.styles.set(item, { listStyleType: style }));
+  expect(paragraphs(await measured()).map(({ list }) => list)).toMatchObject([
+    { marker: markerPaint(expected[0]), start: starts[0], continuation: false },
+    { marker: markerPaint(expected[0]), start: null, continuation: true },
+    { marker: markerPaint(expected[1]), start: starts[1], continuation: false },
+    { marker: markerPaint(expected[2]), start: starts[2], continuation: false }
+  ]);
+});
+
+it.each(["decimal", "lower-alpha", "upper-alpha", "lower-roman", "upper-roman"].flatMap((style) => [
+  { attributes: "reversed", valueIndex: -1, firstNative: false },
+  { attributes: 'start="7"', valueIndex: 0, firstNative: false },
+  { attributes: 'start="7"', valueIndex: 1, firstNative: true }
+].map((scenario) => ({ style, ...scenario }))))(
+  "$style retains reversed numbering and all items at or after li[value] ($attributes, $valueIndex)",
+  async ({ style, attributes, valueIndex, firstNative }) => {
+    const browser = layout();
+    const slide = fixture(`<ol ${attributes} data-peitho-slot="body" data-peitho-accepts="blocks">
+      ${[0, 1, 2].map((index) => `<li ${index === valueIndex ? 'value="12"' : ""}
+        data-peitho-frag="body:0">Item ${index}</li>`).join("")}</ol>`);
+    const items = Array.from(slide.querySelectorAll("li"));
+    items.forEach((item) => browser.styles.set(item, { listStyleType: style }));
+    const api = await captureApi();
+    const result: PptxMeasurement = JSON.parse(await api.measurePptx(document));
+    expect(paragraphs(result).map(({ list }) => list)).toMatchObject(items.map((_, index) => ({
+      marker: markerPaint(firstNative && index === 0 ? style : "none"), start: firstNative && index === 0 ? 7 : null
+    })));
+    api.preparePptxBackground(document, { key: "intro", step: 3 });
+    items.forEach((item, index) => expect(pseudoRule(item, "::marker")!.getPropertyValue("color"))
+      .toBe(firstNative && index === 0 ? "transparent" : "rgb(17, 34, 51)"));
+  });
+
+it.each(["decimal", "lower-alpha", "upper-roman"])("a ul start attribute cannot supply an undefined %s ordinal", async (style) => {
+  const browser = layout();
+  const slide = fixture(`<ul start="7" data-peitho-slot="body" data-peitho-accepts="blocks">
+    <li data-peitho-frag="body:0">First</li><li data-peitho-frag="body:0">Second</li></ul>`);
+  slide.querySelectorAll("li").forEach((item) => browser.styles.set(item, { listStyleType: style }));
+  expect(paragraphs(await measured()).map(({ list }) => list)).toMatchObject([
+    { marker: markerPaint(style), start: 1 }, { marker: markerPaint(style), start: null }
+  ]);
+});
+
+it.each(["hiragana", '"→ "', "authored"])("retained %s marker uses allowed color and leaves fill paintable", async (type) => {
+  const browser = layout();
+  const slide = fixture(`<ul data-peitho-slot="body" data-peitho-accepts="blocks"><li data-peitho-frag="body:0">
+    Item <strong>child</strong><ul><li>nested</li></ul></li></ul>`);
+  const item = slide.querySelector<HTMLElement>("li")!;
+  browser.styles.set(item, { listStyleType: type === "authored" ? "disc" : type,
+    backgroundColor: "rgb(255, 255, 0)", outlineStyle: "solid", outlineWidth: "1px", outlineColor: "rgb(17, 34, 51)" });
+  browser.pseudos.set(item, { "::marker": { content: type === "authored" ? '"> "' : "normal", color: "rgb(255, 255, 0)" },
+    "::after": { content: '"accent"', color: "rgb(17, 34, 51)", backgroundImage: "linear-gradient(currentcolor, currentcolor)" } });
+  const child = item.querySelector<HTMLElement>("strong")!;
+  browser.styles.set(child, { backgroundImage: "linear-gradient(currentcolor, currentcolor)" });
+  const api = await captureApi();
+  const result: PptxMeasurement = JSON.parse(await api.measurePptx(document));
+  expect(paragraphs(result)[0].list).toHaveProperty("marker", { style: "none" });
+  vi.mocked(window.getComputedStyle).mockClear();
+  api.preparePptxBackground(document, { key: "intro", step: 3 });
+  expect(vi.mocked(window.getComputedStyle).mock.calls).toEqual([item, ...item.querySelectorAll("*")]
+    .flatMap((element) => [[element, "::first-letter"], [element, "::first-line"]]));
+  expect(item.style.color).toBe("transparent");
+  expect(item.style.getPropertyValue("-webkit-text-fill-color")).toBe("currentcolor");
+  expect(item.style.outlineColor).toBe("rgb(17, 34, 51)");
+  expect(child.style.color).toBe("rgb(17, 34, 51)");
+  expect(child.style.getPropertyValue("-webkit-text-fill-color")).toBe("transparent");
+  expect(child.style.backgroundImage).toContain("currentcolor");
+  expect(pseudoRule(item, "::marker")!.getPropertyValue("color")).toBe("rgb(255, 255, 0)");
+  expect(pseudoRule(item, "::marker")!.getPropertyValue("-webkit-text-fill-color")).toBe("");
+  expect(pseudoRule(item, "::after")!.getPropertyValue("color")).toBe("rgb(17, 34, 51)");
+});
+
+it.each(["backgroundImage", "boxShadow", "filter"])("retained marker rejects unpinnable li %s", async (property) => {
+  const browser = layout();
+  const slide = fixture(`<ul data-peitho-slot="body" data-peitho-accepts="blocks"><li data-peitho-frag="body:0">Item</li></ul>`);
+  const item = slide.querySelector("li")!;
+  browser.styles.set(item, { listStyleType: "hiragana", [property]: property === "backgroundImage"
+    ? "linear-gradient(currentcolor, currentcolor)" : property === "filter" ? "drop-shadow(1px 1px currentcolor)" : "1px 1px 2px currentcolor" });
+  const api = await captureApi();
+  await expect(api.measurePptx(document)).rejects.toMatchObject({ name: "PptxMarkerPaintError",
+    message: expect.stringMatching(/page intro step 3 slot body fragment body:0.*li item 1.*currentcolor/i) });
+});
+
+it.each(['"> "', 'url("marker.svg") " > "'])("authored marker %s overrides an image fallback and keeps text-clipped paint", async (content) => {
+  const browser = layout();
+  const slide = fixture(`<ul data-peitho-slot="body" data-peitho-accepts="blocks"><li data-peitho-frag="body:0">Item</li></ul>`);
+  const item = slide.querySelector<HTMLElement>("li")!;
+  browser.styles.set(item, { listStyleImage: 'url("fallback.png")', backgroundClip: "text",
+    backgroundImage: "linear-gradient(rgb(17, 34, 51), rgb(255, 255, 0))" });
+  browser.pseudos.set(item, { "::marker": { content, color: "rgb(255, 255, 0)" } });
+  const api = await captureApi();
+  await api.measurePptx(document);
+  const background = JSON.parse(api.preparePptxBackground(document, { key: "intro", step: 3 }));
+  expect(item.style.color).toBe("transparent");
+  expect(item.style.getPropertyValue("-webkit-text-fill-color")).toBe("currentcolor");
+  expect(pseudoRule(item, "::marker")!.getPropertyValue("color")).toBe("rgb(255, 255, 0)");
+  expect(background.diagnostics).toContainEqual(expect.objectContaining({ kind: "clip-text" }));
+});
+
+it("retained marker text strokes fail by name instead of losing their inherited stroke", async () => {
+  const browser = layout();
+  const slide = fixture(`<ul data-peitho-slot="body" data-peitho-accepts="blocks"><li data-peitho-frag="body:0">Item</li></ul>`);
+  const item = slide.querySelector("li")!;
+  browser.pseudos.set(item, { "::marker": { content: '"> "', webkitTextStrokeWidth: "1px" } });
+  await expect(measurePptx(document)).rejects.toMatchObject({ name: "PptxMarkerPaintError",
+    message: expect.stringContaining("li item 1 retained marker cannot pin ::marker text stroke") });
+});
+
+it("custom definitions of built-in counter names stay background-owned", async () => {
+  const browser = layout();
+  const sheet = document.createElement("style");
+  sheet.textContent = '@counter-style lower-alpha { system: cyclic; symbols: "x"; suffix: ") "; }';
+  document.head.append(sheet);
+  try {
+    const slide = fixture(`<ol data-peitho-slot="body" data-peitho-accepts="blocks"><li data-peitho-frag="body:0">Item</li></ol>`);
+    browser.styles.set(slide.querySelector("li")!, { listStyleType: "lower-alpha" });
+    expect(paragraphs(await measured())[0].list).toMatchObject({ marker: { style: "none" }, start: null });
+  } finally { sheet.remove(); }
+});
+
+it.each(["lower", "upper"].flatMap((letterCase) =>
+  ["none", "latin", "alpha"].map((override) => ({ letterCase, override }))))(
+  "$letterCase-latin maps to alpha and checks the authored counter name (override: $override)", async ({ letterCase, override }) => {
+    const browser = layout();
+    const sheet = document.createElement("style");
+    sheet.textContent = override === "none" ? "li { list-style-position: outside; }"
+      : `@counter-style ${letterCase}-${override} { system: cyclic; symbols: "x"; suffix: ") "; }`;
+    document.head.append(sheet);
+    try {
+      const slide = fixture(`<ol data-peitho-slot="body" data-peitho-accepts="blocks"><li data-peitho-frag="body:0">Item</li></ol>`);
+      browser.styles.set(slide.querySelector("li")!, { listStyleType: `${letterCase}-latin` });
+      expect(paragraphs(await measured())[0].list).toMatchObject({
+        marker: markerPaint(override === "latin" ? "none" : `${letterCase}-alpha`), start: override === "latin" ? null : 1
+      });
+    } finally { sheet.remove(); }
+  });
+
+it.each([true, false])("counter-style scans are cached per authored type for one measurement (readable: %s)", async (readable) => {
+  const browser = layout();
+  const sheet = document.createElement("style");
+  sheet.textContent = "li { list-style-position: outside; }";
+  document.head.append(sheet);
+  const rules = sheet.sheet!.cssRules;
+  const readRules = vi.fn(() => {
+    if (!readable) throw new DOMException("Cannot access stylesheet rules", "SecurityError");
+    return rules;
+  });
+  Object.defineProperty(sheet.sheet!, "cssRules", { configurable: true, get: readRules });
+  try {
+    const types = ["lower-alpha", "upper-alpha", "lower-latin", "lower-alpha", "upper-alpha", "lower-latin"];
+    const slide = fixture(`<ol data-peitho-slot="body" data-peitho-accepts="blocks">${types.map((type, index) =>
+      `<li data-peitho-frag="body:${index}">${type}</li>`).join("")}</ol>`);
+    slide.querySelectorAll("li").forEach((item, index) => browser.styles.set(item, { listStyleType: types[index] }));
+    const expected = types.map((type) => markerPaint(readable ? type.replace("latin", "alpha") : "none"));
+    for (const scans of [3, 6]) {
+      const result = await measured();
+      expect(result.pages[0].slots[0].fragments.flatMap((_, index) => paragraphs(result, index).map(({ list }) => list?.marker)))
+        .toEqual(expected);
+      expect(readRules).toHaveBeenCalledTimes(scans);
+    }
+  } finally { sheet.remove(); }
+});
+
+it.each([true, false])("classifies markers and retains glyphs with readable CSSOM: %s", async (readable) => {
+  const browser = layout();
+  const types = ["lower-alpha", "upper-alpha", "lower-roman", "upper-roman", "disc", "circle", "square", "decimal"];
+  const sheets = [document.createElement("style"), document.createElement("style")];
+  sheets.forEach((sheet) => { sheet.textContent = "li { list-style-position: outside; }"; });
+  document.head.append(...sheets);
+  const rules = sheets[1].sheet!.cssRules;
+  const readRules = vi.fn(() => {
+    if (!readable) throw new DOMException("Cannot access stylesheet rules", "SecurityError");
+    return rules;
+  });
+  Object.defineProperty(sheets[1].sheet!, "cssRules", { configurable: true, get: readRules });
+  try {
+    const slide = fixture(`<ol data-peitho-slot="body" data-peitho-accepts="blocks">${types.map((type) =>
+      `<li data-peitho-frag="body:0">${type}</li>`).join("")}</ol>`);
+    const items = Array.from(slide.querySelectorAll<HTMLElement>("li"));
+    items.forEach((item, index) => { browser.styles.set(item, { listStyleType: types[index] }); });
+    const expected = types.map((type) => !readable && /alpha|roman/.test(type) ? "none" : type);
+    const api = await captureApi();
+    const measurement: PptxMeasurement = JSON.parse(await api.measurePptx(document));
+    expect(paragraphs(measurement).map(({ list }) => list?.marker)).toEqual(expected.map(markerPaint));
+    expect(readRules).toHaveBeenCalled();
+    api.preparePptxBackground(document, { key: "intro", step: 3 });
+    items.forEach((item, index) => {
+      const retained = expected[index] === "none";
+      const marker = pseudoRule(item, "::marker")!;
+      expect(marker.getPropertyValue("color")).toBe(retained ? "rgb(17, 34, 51)" : "transparent");
+      expect(marker.getPropertyValue("-webkit-text-fill-color")).toBe("");
+      if (retained) expect(item.style.getPropertyValue("-webkit-text-fill-color")).toBe("currentcolor");
+    });
+  } finally { sheets.forEach((sheet) => sheet.remove()); }
+});
+
+it("numbering restarts on a computed counter style change, independent of the list tag", async () => {
+  const browser = layout();
+  const slide = fixture(`<ul data-peitho-slot="body" data-peitho-accepts="blocks"><li data-peitho-frag="body:0">First</li>
+    <li data-peitho-frag="body:0">Second</li><li data-peitho-frag="body:0">Third</li></ul>`);
+  const items = slide.querySelectorAll("li");
+  browser.styles.set(items[0], { listStyleType: "lower-alpha" });
+  browser.styles.set(items[1], { listStyleType: "upper-roman" });
+  browser.styles.set(items[2], { listStyleType: "upper-roman" });
+  expect(paragraphs(await measured()).map(({ list }) => list)).toMatchObject([
+    { marker: { style: "lower-alpha" }, start: 1 },
+    { marker: { style: "upper-roman" }, start: 2 },
+    { marker: { style: "upper-roman" }, start: null }
+  ]);
+});
+
+it("joining whitespace under an inline slot underline is diagnosed without treating it as static text", async () => {
+  const browser = layout();
+  const slide = fixture(`<h1><span data-peitho-slot="title" data-peitho-accepts="inline">`
+    + `<!--peitho-frag title:0-->First<!--peitho-frag--> <!--peitho-frag title:1-->Second<!--peitho-frag--></span></h1>`);
+  browser.styles.set(slide.querySelector("h1")!, { textDecorationLine: "underline" });
+  const api = await captureApi();
+  const measurement: PptxMeasurement = JSON.parse(await api.measurePptx(document));
+  expect(measurement.pages[0].slots[0].fragments).toHaveLength(2);
+  const background = JSON.parse(api.preparePptxBackground(document, { key: "intro", step: 3 }));
+  expect(background.diagnostics).toEqual(["title:0", "title:1"].map((fragment) => ({ key: "intro", step: 3,
+    slot: "title", fragment, kind: "joining-decoration" })));
+  expect(slide.querySelector<HTMLElement>("h1")!.style.textDecorationColor).toBe("transparent");
+});
+
+it.each([1, 2])("raster effects belong to the captured content with %s roots", async (count) => {
+  const browser = layout();
+  const slide = fixture(`<div data-peitho-slot="body" data-peitho-accepts="blocks">`
+    + Array.from({ length: count }, () => `<div data-peitho-frag="body:0" data-peitho-pptx-raster
+      style="filter: invert(1); backdrop-filter: blur(2px); mix-blend-mode: screen">SVG</div>`).join("") + `</div>`);
+  const roots = Array.from(slide.querySelectorAll<HTMLElement>("[data-peitho-pptx-raster]"));
+  for (const root of roots) browser.styles.set(root, { filter: "invert(1)", backdropFilter: "blur(2px)", mixBlendMode: "screen" });
+  const api = await captureApi();
+  await api.measurePptx(document);
+  api.isolatePptxRaster(document, { key: "intro", step: 3, fragment: "body:0" });
+  for (const root of roots) {
+    expect(root.style.filter).toBe("invert(1)");
+    expect(root.style.backdropFilter).toBe("blur(2px)");
+    expect(root.style.mixBlendMode).toBe("screen");
+  }
+  api.restorePptxRaster(document);
+  const background = JSON.parse(api.preparePptxBackground(document, { key: "intro", step: 3 }));
+  expect(background.diagnostics).toEqual([]);
+});
+
+it.each(["root", "slot", "ancestor"])("clip-text at the %s retains its glyph background and reports every fragment", async (owner) => {
+  const browser = layout();
+  const slide = fixture(owner === "root"
+    ? `<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">Gradient <b>solid</b></p>`
+    : `<h1><span data-peitho-slot="body" data-peitho-accepts="inline"><!--peitho-frag body:0-->Gradient <b>solid</b>`
+      + `<!--peitho-frag body:1-->next<!--peitho-frag--></span></h1>`);
+  const element = slide.querySelector<HTMLElement>(owner === "root" ? "p" : owner === "slot" ? "span" : "h1")!;
+  browser.styles.set(element, { backgroundImage: "linear-gradient(currentcolor, currentcolor)",
+    backgroundClip: "text", webkitBackgroundClip: "text", color: "rgb(255, 255, 0)", webkitTextFillColor: "rgba(0, 0, 0, 0)" });
+  // The stub models inherited text fill explicitly; real inheritance/paint has a Chrome regression below.
+  for (const child of slide.querySelectorAll("span,p")) browser.styles.set(child, {
+    ...browser.styles.get(child), color: "rgb(255, 255, 0)", webkitTextFillColor: "rgba(0, 0, 0, 0)" });
+  browser.styles.set(slide.querySelector("b")!, { webkitTextFillColor: "rgb(17, 34, 51)" });
+  const api = await captureApi();
+  const measurement: PptxMeasurement = JSON.parse(await api.measurePptx(document));
+  const fragments = measurement.pages[0].slots[0].fragments;
+  const content = fragments[0].content;
+  if (content.kind !== "text") throw new Error("expected text");
+  expect(content.paragraphs[0].runs.map((run) => run.style.color.a)).toEqual([0, 1]);
+  const background = JSON.parse(api.preparePptxBackground(document, { key: "intro", step: 3 }));
+  expect(background.diagnostics).toEqual(fragments.map((fragment) => ({ key: "intro", step: 3,
+    slot: "body", fragment: fragment.id, kind: "clip-text" })));
+  expect(element.style.visibility).not.toBe("hidden");
+  expect(element.style.backgroundImage).not.toBe("none");
+  expect(element.style.color).toBe("");
+  expect(slide.querySelector<HTMLElement>("b")!.style.getPropertyValue("-webkit-text-fill-color")).toBe("transparent");
+});
+
+it.each([
+  { color: "rgba(0, 0, 0, 0)", webkitTextFillColor: "currentcolor" },
+  { color: "rgb(255, 255, 0)", webkitTextFillColor: "rgba(0, 0, 0, 0)" }
+])("every run uses effective text fill rather than color: %j", async (style) => {
+  const browser = layout();
+  const slide = fixture(`<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">Text</p>`);
+  browser.styles.set(slide.querySelector("p")!, style);
+  const result = await measured();
+  expect(paragraphs(result)[0].runs[0].style.color.a).toBe(0);
+});
+
+it("clip-text notes belong only to fragments with text inside the owner's glyph mask", async () => {
+  const browser = layout();
+  const slide = fixture(`<div data-peitho-slot="body" data-peitho-accepts="blocks">
+    <figure data-peitho-frag="body:0"><img src="native.png"></figure>
+    <p data-peitho-frag="body:1">Text<i></i></p></div>`);
+  browser.image(slide.querySelector("img")!, true);
+  browser.styles.set(slide.querySelector("figure")!, { backgroundClip: "text", backgroundImage: "linear-gradient(red, blue)" });
+  browser.styles.set(slide.querySelector("i")!, { backgroundClip: "text", backgroundImage: "linear-gradient(red, blue)" });
+  const api = await captureApi();
+  await api.measurePptx(document);
+  const background = JSON.parse(api.preparePptxBackground(document, { key: "intro", step: 3 }));
+  expect(background.diagnostics.filter((note: { kind: string }) => note.kind === "clip-text")).toEqual([]);
+});
+
+it.each(["self", "ancestor"])("generated link text keeps its paint with a reported %s decorator", async (owner) => {
+  const browser = layout();
+  const slide = fixture(`<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0"><a href="/">Link</a></p>`);
+  const link = slide.querySelector<HTMLElement>("a")!;
+  const decorator = owner === "self" ? link : slide.querySelector<HTMLElement>("p")!;
+  browser.styles.set(decorator, { textDecorationLine: "underline" });
+  browser.pseudos.set(link, { "::after": { content: '" ↗"', display: "inline" } });
+  const api = await captureApi();
+  const measurement: PptxMeasurement = JSON.parse(await api.measurePptx(document));
+  expect(paragraphs(measurement)[0].runs[0].style.underline).toBe(true);
+  const result = JSON.parse(api.preparePptxBackground(document, { key: "intro", step: 3 }));
+  expect(result.diagnostics).toContainEqual({ key: "intro", step: 3, slot: "body", fragment: "body:0", kind: "generated-decoration" });
+  expect(decorator.style.textDecorationColor).toBe("transparent");
+  expect(pseudoRule(link, "::after")!.getPropertyValue("-webkit-text-fill-color")).toBe("rgb(17, 34, 51)");
+});
+
+it.each([
+  { type: "disc", image: "none", marker: "disc" },
+  { type: "circle", image: "none", marker: "circle" },
+  { type: "square", image: "none", marker: "square" },
+  { type: "none", image: "none", marker: "none" },
+  { type: "disc", image: 'url("bullet.png")', marker: "none" },
+  { type: "armenian", image: "none", marker: "none" }
+])("list ownership $type / $image is one measurement decision", async ({ type, image, marker }) => {
+  const browser = layout();
+  const slide = fixture(`<ul data-peitho-slot="body" data-peitho-accepts="blocks"><li data-peitho-frag="body:0">Item</li></ul>`);
+  const item = slide.querySelector<HTMLElement>("li")!;
+  browser.styles.set(item, { listStyleType: type, listStyleImage: image });
+  if (type === "none") browser.pseudos.set(item, { "::before": { content: '"→"' } });
+  const api = await captureApi();
+  const measurement: PptxMeasurement = JSON.parse(await api.measurePptx(document));
+  expect(paragraphs(measurement)[0].list).toEqual({ start: null, continuation: false, hangingPx: 0, marker: markerPaint(marker) });
+  vi.mocked(window.getComputedStyle).mockClear();
+  const background = JSON.parse(api.preparePptxBackground(document, { key: "intro", step: 3 }));
+  expect(vi.mocked(window.getComputedStyle).mock.calls).toEqual([[item, "::first-letter"], [item, "::first-line"]]);
+  expect(pseudoRule(item, "::marker")!.getPropertyValue("color")).toBe(marker !== "none" ? "transparent" : "rgb(17, 34, 51)");
+  if (marker === "none" && image === "none") {
+    expect(background.diagnostics).toEqual([{ key: "intro", step: 3, slot: "body", fragment: "body:0", kind: "generated" }]);
+  }
+});
+
+it("ordered numbering starts and restarts after background-owned markers", async () => {
+  const browser = layout();
+  const slide = fixture(`<ol start="7" data-peitho-slot="body" data-peitho-accepts="blocks">
+    <li data-peitho-frag="body:0">custom</li><li data-peitho-frag="body:0"><p>native</p><p>continuation</p></li>
+    <li data-peitho-frag="body:0">native next</li><li class="custom" data-peitho-frag="body:0">custom again</li>
+    <li data-peitho-frag="body:0">native restart</li></ol>`);
+  browser.styles.set(slide.querySelector("li")!, { listStyleType: "none" });
+  browser.styles.set(slide.querySelector(".custom")!, { listStyleType: "none" });
+  const result = await measured();
+  expect(paragraphs(result).map(({ list }) => list)).toEqual([
+    { start: null, continuation: false, hangingPx: 0, marker: markerPaint("none") },
+    { start: 8, continuation: false, hangingPx: 0, marker: markerPaint("decimal") },
+    { start: null, continuation: true, hangingPx: 0, marker: markerPaint("decimal") },
+    { start: null, continuation: false, hangingPx: 0, marker: markerPaint("decimal") },
+    { start: null, continuation: false, hangingPx: 0, marker: markerPaint("none") },
+    { start: 11, continuation: false, hangingPx: 0, marker: markerPaint("decimal") }
+  ]);
+});
+
+it("an authored ::marker is background-owned even with a standard list-style-type", async () => {
+  const browser = layout();
+  const slide = fixture(`<ul data-peitho-slot="body" data-peitho-accepts="blocks"><li data-peitho-frag="body:0">Item</li></ul>`);
+  const item = slide.querySelector<HTMLElement>("li")!;
+  browser.pseudos.set(item, { "::marker": { content: '"custom "' } });
+  const api = await captureApi();
+  const result: PptxMeasurement = JSON.parse(await api.measurePptx(document));
+  expect(paragraphs(result)[0].list).toHaveProperty("marker", { style: "none" });
+  const background = JSON.parse(api.preparePptxBackground(document, { key: "intro", step: 3 }));
+  expect(background.diagnostics).toContainEqual(expect.objectContaining({ kind: "generated" }));
+  expect(pseudoRule(item, "::marker")!.getPropertyValue("color")).toBe("rgb(17, 34, 51)");
+});
+
+it.each(["root", "decoration", "cell"])("border images never transfer a %s border", async (scenario) => {
+  const browser = layout();
+  const slide = fixture(scenario === "cell"
+    ? `<table data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0"><tr><td>Cell</td></tr></table>`
+    : `<div data-peitho-slot="body" data-peitho-accepts="blocks"><blockquote data-peitho-frag="body:0">`
+      + (scenario === "root" ? `Text` : `<p>Text</p>`) + `</blockquote></div>`);
+  const element = slide.querySelector<HTMLElement>(scenario === "cell" ? "td" : scenario === "root" ? "blockquote" : "p")!;
+  browser.styles.set(element, { borderImageSource: 'url("border.png")', backgroundColor: "rgb(255, 255, 0)",
+    ...Object.fromEntries(["Left", "Top", "Right", "Bottom"].flatMap((side) =>
+      [[`border${side}Style`, "solid"], [`border${side}Width`, "3px"]])) });
+  const api = await captureApi();
+  const measurement: PptxMeasurement = JSON.parse(await api.measurePptx(document));
+  const fragment = measurement.pages[0].slots[0].fragments[0];
+  if (scenario === "root") expect(fragment.box.ownership).toBe("background");
+  expect(fragment.decorations).toEqual([]);
+  if (fragment.content.kind === "table") expect(fragment.content.rows[0].cells[0].borders).toEqual([null, null, null, null]);
+  const result = JSON.parse(api.preparePptxBackground(document, { key: "intro", step: 3 }));
+  expect(result.diagnostics).toContainEqual({ key: "intro", step: 3, slot: "body", fragment: "body:0", kind: "border-image" });
+  expect(element.style.borderLeftColor).toBe("rgb(0, 0, 0)");
+});
+
+it("a dropped inner capture rule is a located error", async () => {
+  const browser = layout();
+  const slide = fixture(`<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">Text</p>`);
+  browser.pseudos.set(slide.querySelector("p")!, { "::after": { content: '"keep"' } });
+  const api = await captureApi();
+  await api.measurePptx(document);
+  const prepend = document.head.prepend.bind(document.head);
+  vi.spyOn(document.head, "prepend").mockImplementation((...nodes) => {
+    prepend(...nodes);
+    const style = nodes[0] as HTMLStyleElement;
+    const layer = style.sheet!.cssRules[0] as CSSGroupingRule;
+    layer.deleteRule(0);
+  });
+  expect(() => api.preparePptxBackground(document, { key: "intro", step: 3 }))
+    .toThrow(/PptxCaptureDomError.*page intro step 3.*stylesheet.*rule/i);
+});
+
+it("raster bounds exclude hidden descendants, their text and reveal-hidden subtrees", async () => {
+  const browser = layout();
+  const slide = fixture(`<div data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0" data-peitho-pptx-raster>
+    <b>visible</b><i>hidden</i><span data-reveal-hidden><em>future</em></span></div>`);
+  browser.boxes.set(slide, rect(0, 0, 1280, 720));
+  const root = slide.querySelector("div")!;
+  browser.boxes.set(root, rect(100, 100, 200, 40));
+  browser.boxes.set(slide.querySelector("b")!, rect(90, 90, 220, 60));
+  browser.styles.set(slide.querySelector("i")!, { visibility: "hidden" });
+  for (const node of slide.querySelectorAll("i,span,em")) {
+    browser.boxes.set(node, rect(0, 0, 1000, 700));
+    browser.lines.set(node.firstChild!, [rect(0, 0, 1100, 710)]);
+  }
+  const api = await captureApi();
+  await api.measurePptx(document);
+  const result = JSON.parse(api.isolatePptxRaster(document, { key: "intro", step: 3, fragment: "body:0" }));
+  expect(result.clip).toEqual({ x: 90, y: 90, width: 220, height: 60 });
+});
+
+it.each([false, true])("an empty generated box is kept but only reported when it paints: %s", async (paint) => {
+  const browser = layout();
+  const slide = fixture(`<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">Text</p>`);
+  const element = slide.querySelector("p")!;
+  browser.pseudos.set(element, { "::after": { content: '""', ...(paint ? { backgroundColor: "rgb(255, 255, 0)" } : {}) } });
+  const api = await captureApi();
+  await api.measurePptx(document);
+  const result = JSON.parse(api.preparePptxBackground(document, { key: "intro", step: 3 }));
+  expect(result.diagnostics.map((note: { kind: string }) => note.kind)).toEqual(paint ? ["generated"] : []);
+  expect(pseudoRule(element, "::after")!.getPropertyValue("visibility")).toBe("visible");
+});
+
+it.each([false, true])("page numbers transfer only the measured pseudo (decoration: %s)", async (decoration) => {
+  const browser = layout();
+  const slide = fixture("");
+  slide.setAttribute("data-peitho-page-number", "3");
+  slide.setAttribute("data-peitho-page-total", "12");
+  browser.pseudos.set(slide, { "::before": { content: '"ornament"' }, "::after": {
+    content: '"3 / 12"', position: "absolute", left: "0px", top: "0px", width: "80px", height: "20px",
+    backgroundColor: decoration ? "rgb(255, 255, 0)" : "rgba(0, 0, 0, 0)"
+  } });
+  const api = await captureApi();
+  const measurement: PptxMeasurement = JSON.parse(await api.measurePptx(document));
+  expect(measurement.pages[0].pageNumber?.text).toBe("3 / 12");
+  const result = JSON.parse(api.preparePptxBackground(document, { key: "intro", step: 3 }));
+  expect(slide.getAttribute("data-peitho-page-number")).toBe("3");
+  expect(slide.getAttribute("data-peitho-page-total")).toBe("12");
+  expect(pseudoRule(slide, "::before")).toBeUndefined();
+  const rule = pseudoRule(slide, "::after")!;
+  expect(rule.getPropertyValue("visibility")).toBe(decoration ? "visible" : "hidden");
+  expect(rule.getPropertyValue("-webkit-text-fill-color")).toBe("transparent");
+  expect(rule.getPropertyValue("background-color")).toBe("");
+  expect(result.diagnostics).toEqual(decoration ? [{ key: "intro", step: 3,
+    slot: null, fragment: null, kind: "page-number-decoration" }] : []);
+});
+
+it("unmeasurable in-flow page numbers keep their attributes, layout and paint", async () => {
+  const browser = layout();
+  const slide = fixture("");
+  slide.setAttribute("data-peitho-page-number", "1");
+  slide.setAttribute("data-peitho-page-total", "2");
+  browser.pseudos.set(slide, { "::after": { content: '"1 / 2"', position: "static", display: "block" } });
+  const api = await captureApi();
+  const measurement: PptxMeasurement = JSON.parse(await api.measurePptx(document));
+  expect(measurement.pages[0].pageNumber).toBeNull();
+  const original = slide.outerHTML;
+  api.preparePptxBackground(document, { key: "intro", step: 3 });
+  expect(slide.outerHTML).toBe(original);
+  expect(captureRules()).toBe("");
+});
+
+it("raster root generated paint stays in the background; descendant generated paint stays in the raster", async () => {
+  const browser = layout();
+  const slide = fixture(`<div data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0" data-peitho-pptx-raster><span>Math</span></div>`);
+  browser.boxes.set(slide, rect(0, 0, 1280, 720));
+  const root = slide.querySelector<HTMLElement>("div")!;
+  const child = root.querySelector<HTMLElement>("span")!;
+  browser.boxes.set(root, rect(100, 100, 200, 40));
+  browser.boxes.set(child, rect(80, 100, 350, 50));
+  Object.defineProperties(root, { scrollWidth: { configurable: true, value: 350 }, scrollHeight: { configurable: true, value: 50 },
+    clientWidth: { configurable: true, value: 200 }, clientHeight: { configurable: true, value: 40 } });
+  browser.styles.set(root, { backgroundImage: "linear-gradient(currentcolor, currentcolor)" });
+  browser.pseudos.set(root, { "::after": { content: '"root"' } });
+  browser.pseudos.set(child, { "::before": { content: '"child"' } });
+  const api = await captureApi();
+  await api.measurePptx(document);
+  const result = JSON.parse(api.isolatePptxRaster(document, { key: "intro", step: 3, fragment: "body:0" }));
+  expect(result.rect).toEqual({ x: 100, y: 100, width: 200, height: 40 });
+  expect(result.clip).toEqual({ x: 80, y: 100, width: 350, height: 50 });
+  expect(result.overflow).toEqual([{ rect: { x: 100, y: 100, width: 200, height: 40 },
+    scrollWidth: 350, scrollHeight: 50, clientWidth: 200, clientHeight: 40,
+    descendantsRect: { x: 80, y: 100, width: 350, height: 50 } }]);
+  expect(pseudoRule(root, "::after")!.getPropertyValue("visibility")).toBe("hidden");
+  expect(pseudoRule(child, "::before")!.getPropertyValue("visibility")).toBe("visible");
+  api.restorePptxRaster(document);
+  expect(root.hasAttribute("data-peitho-pptx-keep")).toBe(false);
+  expect(captureRules()).toBe("");
+  const background = JSON.parse(api.preparePptxBackground(document, { key: "intro", step: 3 }));
+  expect(pseudoRule(root, "::after")!.getPropertyValue("visibility")).toBe("visible");
+  expect(pseudoRule(child, "::before")!.getPropertyValue("visibility")).toBe("hidden");
+  expect(background.diagnostics.map((note: { kind: string }) => note.kind)).toEqual(["gradient", "generated"]);
+});
+
+it("raster clips snap fractional glyph overflow outward without changing measured geometry", async () => {
+  const browser = layout();
+  const slide = fixture(`<div data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0" data-peitho-pptx-raster><span>(math)</span> root text</div>`);
+  browser.boxes.set(slide, rect(0, 720, 1280, 720));
+  const root = slide.querySelector<HTMLElement>("div")!;
+  const child = root.querySelector("span")!;
+  browser.boxes.set(root, rect(100, 945.296875, 200, 94.515625));
+  browser.boxes.set(child, rect(100, 945.296875, 200, 94.515625));
+  browser.lines.set(child.firstChild!, [rect(98.5, 938.65625, 204, 105.125)]);
+  browser.lines.set(root.lastChild!, [rect(90, 960, 220, 30)]);
+  browser.styles.set(root, { boxShadow: "rgb(0, 0, 0) 0px 0px 100px 50px",
+    borderTopStyle: "solid", borderTopWidth: "20px" });
+  const api = await captureApi();
+  const measurement: PptxMeasurement = JSON.parse(await api.measurePptx(document));
+  const measuredRect = { ...measurement.pages[0].slots[0].fragments[0].rect };
+  vi.mocked(window.getComputedStyle).mockClear();
+  const result = JSON.parse(api.isolatePptxRaster(document, { key: "intro", step: 3, fragment: "body:0" }));
+  expect(window.getComputedStyle).not.toHaveBeenCalled();
+  expect(result.rect).toEqual({ x: 100, y: 945.296875, width: 200, height: 94.515625 });
+  expect(result.clip).toEqual({ x: 90, y: 938, width: 220, height: 106 });
+  expect(result.overflow[0].descendantsRect).toEqual({ x: 90, y: 938.65625, width: 220, height: 105.125 });
+  expect(measurement.pages[0].slots[0].fragments[0].rect).toEqual(measuredRect);
+  expect(root.style.boxShadow).toBe("none");
+  expect(root.style.borderTopColor).toBe("transparent");
+  api.restorePptxRaster(document);
+});
+
+it.each([
+  { name: "fractional root", bounds: [300.25, 400.125, 64.25, 64.25], clip: [300, 400, 65, 65] },
+  { name: "subpixel root", bounds: [300.75, 400.75, 0.125, 0.125], clip: [300, 400, 1, 1] },
+  { name: "slide edge", bounds: [1279.75, 719.75, 1, 1], clip: [1279, 719, 1, 1] }
+])("raster clips snap all root edges outward before slide intersection: $name", async ({ bounds, clip }) => {
+  const browser = layout();
+  const slide = fixture(`<div data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0" data-peitho-pptx-raster>SVG</div>`);
+  browser.boxes.set(slide, rect(0, 0, 1280, 720));
+  browser.boxes.set(slide.querySelector("div")!, rect(...bounds as [number, number, number, number]));
+  const api = await captureApi();
+  await api.measurePptx(document);
+  const result = JSON.parse(api.isolatePptxRaster(document, { key: "intro", step: 3, fragment: "body:0" }));
+  const [x, y, width, height] = clip;
+  expect(result.clip).toEqual({ x, y, width, height });
+  expect(result.rect).toEqual({ x: bounds[0], y: bounds[1], width: bounds[2], height: bounds[3] });
+  api.restorePptxRaster(document);
+});
+
+it.each([
+  { name: "top and left", descendant: [-20, 710, 150, 60], clip: [0, 720, 300, 120] },
+  { name: "bottom and right", descendant: [1200, 1380, 180, 100], clip: [100, 800, 1180, 640] },
+  { name: "all edges", descendant: [-20, 700, 1400, 800], clip: [0, 720, 1280, 720] },
+  { name: "no overflow", descendant: [120, 810, 20, 20], clip: [100, 800, 200, 40] }
+])("raster clips intersect the slide at $name", async ({ descendant, clip }) => {
+  const browser = layout();
+  const slide = fixture(`<div data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0" data-peitho-pptx-raster><span>math</span></div>`);
+  browser.boxes.set(slide, rect(0, 720, 1280, 720));
+  const root = slide.querySelector("div")!;
+  browser.boxes.set(root, rect(100, 800, 200, 40));
+  browser.boxes.set(root.querySelector("span")!, rect(...descendant as [number, number, number, number]));
+  const api = await captureApi();
+  await api.measurePptx(document);
+  const result = JSON.parse(api.isolatePptxRaster(document, { key: "intro", step: 3, fragment: "body:0" }));
+  const [x, y, width, height] = clip;
+  expect(result.clip).toEqual({ x, y, width, height });
+  expect(result.rect).toEqual({ x: 100, y: 800, width: 200, height: 40 });
+  api.restorePptxRaster(document);
+});
+
+it("a snapped raster clip excludes sibling and outside paint in its extra transparent padding", async () => {
+  const browser = layout();
+  const slide = fixture(`<div data-peitho-slot="body" data-peitho-accepts="blocks">
+    <div data-peitho-frag="body:0" data-peitho-pptx-raster><span>math</span></div>
+    <p data-peitho-frag="body:1">Foreign sibling</p></div>`);
+  browser.boxes.set(slide, rect(0, 0, 1280, 720));
+  const root = slide.querySelector("[data-peitho-pptx-raster]")!;
+  const child = root.querySelector("span")!;
+  const sibling = slide.querySelector<HTMLElement>("p")!;
+  const outside = document.createElement("aside");
+  slide.after(outside);
+  browser.boxes.set(root, rect(100, 100, 200, 40));
+  browser.boxes.set(child, rect(90.25, 80.25, 219.5, 79.5));
+  browser.boxes.set(sibling, rect(120, 80, 20, 0.25));
+  browser.boxes.set(outside, rect(89.75, 100, 0.5, 10));
+  for (const foreign of [sibling, outside]) {
+    browser.styles.set(foreign, { visibility: "visible" });
+    browser.pseudos.set(foreign, { "::before": { content: '"foreign"', visibility: "visible" } });
+  }
+  const api = await captureApi();
+  await api.measurePptx(document);
+  const result = JSON.parse(api.isolatePptxRaster(document, { key: "intro", step: 3, fragment: "body:0" }));
+  expect(result.clip).toEqual({ x: 90, y: 80, width: 220, height: 80 });
+  expect(result.rect).toEqual({ x: 100, y: 100, width: 200, height: 40 });
+  for (const foreign of [sibling, outside]) {
+    expect(foreign.style.visibility).toBe("hidden");
+    expect(pseudoRule(foreign, "::before")!.getPropertyValue("visibility")).toBe("hidden");
+  }
+  api.restorePptxRaster(document);
+});
+
+it("raster union spans every root in a multi-root fragment", async () => {
+  const browser = layout();
+  const slide = fixture(`<div data-peitho-slot="body" data-peitho-accepts="blocks">
+    <div data-peitho-frag="body:0" data-peitho-pptx-raster><span>one</span></div>
+    <div data-peitho-frag="body:0" data-peitho-pptx-raster><span>two</span></div></div>`);
+  browser.boxes.set(slide, rect(0, 720, 1280, 720));
+  const [first, second] = slide.querySelectorAll("[data-peitho-pptx-raster]");
+  browser.boxes.set(first, rect(100, 800, 100, 40));
+  browser.boxes.set(second, rect(300, 900, 100, 40));
+  browser.boxes.set(first.querySelector("span")!, rect(80, 790, 150, 60));
+  browser.boxes.set(second.querySelector("span")!, rect(280.5, 890.25, 140.25, 70.25));
+  const api = await captureApi();
+  await api.measurePptx(document);
+  const result = JSON.parse(api.isolatePptxRaster(document, { key: "intro", step: 3, fragment: "body:0" }));
+  expect(result.clip).toEqual({ x: 80, y: 790, width: 341, height: 171 });
+  expect(result.rect).toEqual({ x: 100, y: 800, width: 300, height: 140 });
+  expect(result.overflow).toHaveLength(2);
+  api.restorePptxRaster(document);
+});
+
+it("a raster wholly outside the slide fails with page, slot and fragment context", async () => {
+  const browser = layout();
+  const slide = fixture(`<div data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0" data-peitho-pptx-raster>math</div>`);
+  browser.boxes.set(slide, rect(0, 720, 1280, 720));
+  browser.boxes.set(slide.querySelector("div")!, rect(1500, 800, 100, 40));
+  const api = await captureApi();
+  await api.measurePptx(document);
+  expect(() => api.isolatePptxRaster(document, { key: "intro", step: 3, fragment: "body:0" }))
+    .toThrow(/PptxCaptureClipError.*page intro step 3 slot body fragment body:0/);
+});
+
+it.each(["private attribute", "inline style", "stylesheet", "CSSOM", "foreign attribute"])(
+  "capture rejects unrecorded changes to its %s", async (target) => {
+    const browser = layout();
+    const slide = fixture(`<div data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0" data-peitho-pptx-raster>Card</div>`);
+    const root = slide.querySelector<HTMLElement>("div")!;
+    browser.pseudos.set(root, { "::after": { content: '"root"' } });
+    const api = await captureApi();
+    await api.measurePptx(document);
+    api.isolatePptxRaster(document, { key: "intro", step: 3, fragment: "body:0" });
+    const style = document.head.querySelector<HTMLStyleElement>("style[data-peitho-pptx-capture]")!;
+    if (target === "private attribute") root.setAttribute("data-peitho-pptx-keep", "foreign");
+    if (target === "inline style") root.style.paddingLeft = "20px";
+    if (target === "foreign attribute") root.setAttribute("data-foreign", "true");
+    if (target === "stylesheet") style.textContent += "p { color: red }";
+    if (target === "CSSOM") style.sheet!.insertRule("p { color: red }", 0);
+    expect(() => api.restorePptxRaster(document)).toThrow(/PptxCaptureDomError/);
+  });
+
+it("capture disables transitions during hiding, isolation and restore, while preserving animation and collapse", async () => {
+  const browser = layout();
+  const slide = fixture(`<div data-peitho-slot="body" data-peitho-accepts="blocks">
+    <div data-peitho-frag="body:0" data-peitho-pptx-raster style="transition: all .3s; animation: pulse 1s">Card</div>
+    <p data-peitho-frag="body:1" style="transition: color .3s; animation: pulse 1s">Text</p><p data-peitho-frag="body:2"></p></div>`);
+  const card = slide.querySelector<HTMLElement>("[data-peitho-pptx-raster]")!;
+  const text = slide.querySelector<HTMLElement>("p")!;
+  const collapsed = slide.querySelectorAll<HTMLElement>("p")[1];
+  browser.styles.set(collapsed, { visibility: "collapse" });
+  const api = await captureApi();
+  await api.measurePptx(document);
+  api.isolatePptxRaster(document, { key: "intro", step: 3, fragment: "body:0" });
+  for (const element of [card, text]) expect(element.style.getPropertyPriority("transition")).toBe("important");
+  expect(collapsed.style.visibility).toBe("collapse");
+  api.restorePptxRaster(document);
+  for (const element of [card, text]) {
+    expect(element.style.transition).toBe("none");
+    expect(element.style.animation).toBe("pulse 1s");
+  }
+  api.preparePptxBackground(document, { key: "intro", step: 3 });
+  expect(text.style.transition).toBe("none");
+  expect(text.style.getPropertyValue("-webkit-text-fill-color")).toBe("transparent");
+  expect(text.style.color).toBe("");
+  expect(collapsed.style.visibility).toBe("collapse");
+});
+
+it("raster isolation leaves non-overlapping pages untouched", async () => {
+  const browser = layout();
+  const slide = fixture(`<div data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0" data-peitho-pptx-raster>Card</div>`,
+    [{ key: "intro", step: 3 }, { key: "intro", step: 4 }]);
+  browser.boxes.set(slide, rect(0, 0, 1280, 720));
+  const other = slide.cloneNode(true) as HTMLElement;
+  other.setAttribute("data-peitho-step", "4");
+  slide.after(other);
+  for (const element of [other, ...other.querySelectorAll("*")]) browser.boxes.set(element, rect(0, 1440, 1280, 720));
+  const api = await captureApi();
+  await api.measurePptx(document);
+  const original = other.outerHTML;
+  api.isolatePptxRaster(document, { key: "intro", step: 3, fragment: "body:0" });
+  expect(other.outerHTML).toBe(original);
+  api.restorePptxRaster(document);
+  expect(other.outerHTML).toBe(original);
+});
+
+it("raster isolation restyles outside elements only when they overlap its fragment clip", async () => {
+  const browser = layout();
+  const slide = fixture(`<div data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0" data-peitho-pptx-raster>Card</div>`);
+  browser.boxes.set(slide, rect(0, 0, 1280, 720));
+  browser.boxes.set(slide.querySelector("div")!, rect(100, 100, 200, 40));
+  const far = document.createElement("aside");
+  const overlap = document.createElement("aside");
+  slide.after(far, overlap);
+  browser.boxes.set(far, rect(700, 700, 20, 20));
+  browser.boxes.set(overlap, rect(120, 100, 20, 20));
+  const api = await captureApi();
+  await api.measurePptx(document);
+  api.isolatePptxRaster(document, { key: "intro", step: 3, fragment: "body:0" });
+  expect(far.getAttribute("style")).toBeNull();
+  expect(overlap.style.visibility).toBe("hidden");
+  api.restorePptxRaster(document);
+  expect(far.getAttribute("style")).toBeNull();
+});
+
+it.each(["root", "inline", "bullet"])("generated paint is retained and reported for a %s", async (scenario) => {
+  const browser = layout();
+  const slide = fixture(scenario === "inline"
+    ? `<h1><span data-peitho-slot="body" data-peitho-accepts="inline"><!--peitho-frag body:0-->Title<!--peitho-frag--></span></h1>`
+    : `<div data-peitho-slot="body" data-peitho-accepts="blocks">${scenario === "bullet"
+      ? '<ul><li data-peitho-frag="body:0">Item</li></ul>' : '<p data-peitho-frag="body:0">Text</p>'}</div>`);
+  const element = slide.querySelector<HTMLElement>(scenario === "inline" ? "span" : scenario === "bullet" ? "li" : "p")!;
+  browser.styles.set(element, { color: "rgb(255, 255, 0)", listStyleType: "none" });
+  browser.pseudos.set(element, { "::after": { content: '"accent"', color: "rgb(255, 255, 0)",
+    webkitTextFillColor: "currentcolor", backgroundImage: "linear-gradient(currentcolor, currentcolor)",
+    textShadow: "currentcolor 1px 1px 1px" }, "::before": { content: '"// "',
+    color: "rgb(0, 0, 0)", webkitTextFillColor: "rgb(0, 0, 0)" } });
+  const api = await captureApi();
+  await api.measurePptx(document);
+  vi.mocked(window.getComputedStyle).mockClear();
+  const result = JSON.parse(api.preparePptxBackground(document, { key: "intro", step: 3 }));
+  expect(vi.mocked(window.getComputedStyle).mock.calls).toEqual([[element, "::first-letter"], [element, "::first-line"]]);
+  expect(element.style.color).toBe("");
+  expect(element.style.visibility).toBe("visible");
+  expect(element.style.getPropertyValue("-webkit-text-fill-color")).toBe("transparent");
+  expect(element.getAttribute("data-peitho-pptx-keep")).toBeTruthy();
+  expect(captureRules()).toContain("::after");
+  expect(captureRules()).toContain("-webkit-text-fill-color: rgb(255, 255, 0) !important");
+  expect(captureRules()).toContain("-webkit-text-fill-color: rgb(0, 0, 0) !important");
+  expect(captureRules()).toContain("text-shadow: currentcolor 1px 1px 1px !important");
+  expect(result.diagnostics).toEqual([{ key: "intro", step: 3, slot: "body", fragment: "body:0", kind: "generated" }]);
+});
+
+it("generated paint restores inherited box paint after its host fill transfers", async () => {
+  const browser = layout();
+  const slide = fixture(`<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">Text</p>`);
+  const element = slide.querySelector<HTMLElement>("p")!;
+  browser.styles.set(element, { backgroundColor: "rgb(255, 255, 0)" });
+  browser.pseudos.set(element, { "::after": { content: '""', backgroundColor: "rgb(255, 255, 0)",
+    backgroundImage: "linear-gradient(currentcolor, currentcolor)" } });
+  const api = await captureApi();
+  await api.measurePptx(document);
+  api.preparePptxBackground(document, { key: "intro", step: 3 });
+  expect(element.style.backgroundColor).toBe("transparent");
+  expect(pseudoRule(element, "::after")!.getPropertyValue("background-color")).toBe("rgb(255, 255, 0)");
+  expect(pseudoRule(element, "::after")!.getPropertyValue("background-image")).toContain("currentcolor");
+  expect(element.style.color).toBe("");
+});
+
+it("many identical retained code-line decorations produce one diagnostic per kind", async () => {
+  const browser = layout();
+  const slide = fixture(`<pre data-peitho-slot="body" data-peitho-accepts="code" data-peitho-frag="body:0"><code>`
+    + Array.from({ length: 20 }, () => '<span class="code-line">code</span>').join("\n") + `</code></pre>`);
+  for (const line of slide.querySelectorAll(".code-line")) {
+    browser.styles.set(line, { display: "inline-block", backgroundImage: "linear-gradient(red, blue)" });
+    browser.pseudos.set(line, { "::before": { content: '""' } });
+  }
+  const api = await captureApi();
+  await api.measurePptx(document);
+  const result = JSON.parse(api.preparePptxBackground(document, { key: "intro", step: 3 }));
+  expect(result.diagnostics.map((note: { kind: string }) => note.kind)).toEqual(["gradient"]);
+});
+
+it("retains currentColor gradients, outlines and image markers and deduplicates diagnostics", async () => {
+  const browser = layout();
+  const slide = fixture(`<ul data-peitho-slot="body" data-peitho-accepts="blocks"><li data-peitho-frag="body:0">`
+    + `<p>One</p><p>Two</p></li></ul>`);
+  const item = slide.querySelector<HTMLElement>("li")!;
+  browser.styles.set(item, { outlineStyle: "solid", outlineWidth: "2px", listStyleImage: 'url("bullet.png")' });
+  for (const child of item.querySelectorAll("p")) {
+    browser.styles.set(child, { backgroundImage: "linear-gradient(currentcolor, currentcolor)" });
+    browser.pseudos.set(child, { "::after": { content: '""' } });
+  }
+  const api = await captureApi();
+  await api.measurePptx(document);
+  const result = JSON.parse(api.preparePptxBackground(document, { key: "intro", step: 3 }));
+  expect(result.diagnostics.map((entry: { kind: string }) => entry.kind)).toEqual(["outline", "list-image", "gradient"]);
+  expect(item.style.visibility).toBe("visible");
+  expect(item.style.listStyleImage).toBe("");
+  expect(item.style.outlineColor).toBe("rgb(0, 0, 0)");
+  expect(item.querySelector<HTMLElement>("p")!.style.color).toBe("");
+  expect(item.querySelector<HTMLElement>("p")!.style.backgroundImage).toContain("currentcolor");
+});
+
+it.each(["filter", "backdropFilter", "mixBlendMode"])("%s prevents paint transfers at measurement", async (property) => {
+  const browser = layout();
+  const slide = fixture(`<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0"><code>Text</code></p>`);
+  const element = slide.querySelector<HTMLElement>("p")!;
+  browser.styles.set(element, { backgroundColor: "rgb(255, 255, 0)",
+    [property]: property === "mixBlendMode" ? "multiply" : "blur(2px)" });
+  browser.styles.set(element.querySelector("code")!, { backgroundColor: "rgb(255, 255, 0)" });
+  const api = await captureApi();
+  const measured: PptxMeasurement = JSON.parse(await api.measurePptx(document));
+  const fragment = measured.pages[0].slots[0].fragments[0];
+  expect(fragment.box.ownership).toBe("background");
+  expect(fragment.decorations).toEqual([]);
+  if (fragment.content.kind !== "text") throw new Error("expected text");
+  expect(fragment.content.paragraphs[0].runs[0].style.highlight).toBeNull();
+  const result = JSON.parse(api.preparePptxBackground(document, { key: "intro", step: 3 }));
+  const kind = property.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`);
+  expect(result.diagnostics).toContainEqual(expect.objectContaining({ kind, detail: expect.stringContaining("not carried") }));
+  expect(element.style.backgroundColor).toBe("rgb(255, 255, 0)");
+  expect(element.style.color).toBe("");
+});
+
+it.each(["<svg><text>vector</text></svg>", "<canvas></canvas>", "<video></video>", "<input>", "<select></select>"])(
+  "text measurement rejects non-text content %s with a located error", async (embedded) => {
+    layout();
+    fixture(`<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">Text ${embedded}</p>`);
+    const api = await captureApi();
+    await expect(api.measurePptx(document)).rejects.toThrow(/PptxUnsupportedContentError.*page intro step 3 slot body fragment body:0/);
+  });
+
+it("highlight ownership stops at the inline slot while its inner highlight still transfers", async () => {
+  const browser = layout();
+  const slide = fixture(`<h1><em>Chapter: <span data-peitho-slot="title" data-peitho-accepts="inline">`
+    + `<!--peitho-frag title:0-->Plain <code>inner</code><!--peitho-frag--></span></em></h1>`);
+  const ancestor = slide.querySelector<HTMLElement>("em")!;
+  browser.styles.set(ancestor, { backgroundColor: "rgb(255, 255, 0)" });
+  browser.styles.set(slide.querySelector("code")!, { backgroundColor: "rgb(255, 255, 0)" });
+  const api = await captureApi();
+  const measurement: PptxMeasurement = JSON.parse(await api.measurePptx(document));
+  const content = measurement.pages[0].slots[0].fragments[0].content;
+  if (content.kind !== "text") throw new Error("expected text");
+  expect(content.paragraphs[0].runs.map(({ style }) => style.highlight !== null)).toEqual([false, true]);
+  api.preparePptxBackground(document, { key: "intro", step: 3 });
+  expect(ancestor.getAttribute("style")).toBeNull();
+  expect(ancestor.firstChild!.nodeValue).toBe("Chapter: ");
+  expect(slide.querySelector<HTMLElement>("code")!.style.backgroundColor).toBe("transparent");
+});
+
+it("duplicate background preparation leaves the document usable for another page", async () => {
+  layout();
+  const slide = fixture(`<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">Text</p>`,
+    [{ key: "intro", step: 3 }, { key: "intro", step: 4 }]);
+  const next = slide.cloneNode(true) as HTMLElement;
+  next.setAttribute("data-peitho-step", "4");
+  slide.after(next);
+  const api = await captureApi();
+  await api.measurePptx(document);
+  api.preparePptxBackground(document, { key: "intro", step: 3 });
+  expect(() => api.preparePptxBackground(document, { key: "intro", step: 3 })).toThrow(/already prepared/);
+  expect(document.documentElement.hasAttribute("data-peitho-pptx-measure-error")).toBe(false);
+  expect(() => api.preparePptxBackground(document, { key: "intro", step: 4 })).not.toThrow();
+});
+
+it("pptx background pass hides content according to decoration ownership", async () => {
+  const browser = layout();
+  const slide = fixture(`<aside>Static layout text</aside><div data-peitho-slot="body" data-peitho-accepts="blocks">
+    <pre data-peitho-frag="body:0"><code><span class="code-line">code</span></code></pre>
+    <blockquote data-peitho-frag="body:1"><p>Quote <code>inline</code></p></blockquote>
+    <table data-peitho-frag="body:2"><tbody><tr><td>cell</td></tr></tbody></table>
+    <figure data-peitho-frag="body:3"><img src="assets/native.png"></figure>
+    <div data-peitho-frag="body:4" data-peitho-pptx-raster><b>Card</b></div>
+    <p data-peitho-frag="body:5">Placeholder</p>
+    <p data-peitho-frag="body:6" data-reveal-hidden>Future</p></div>`);
+  browser.boxes.set(slide, rect(100, 900, 1280, 720));
+  const slot = slide.querySelector<HTMLElement>("[data-peitho-slot]")!;
+  const [code, quote, table, picture, card, placeholder, future] = Array.from(
+    slide.querySelectorAll<HTMLElement>("[data-peitho-frag]"));
+  const line = code.querySelector<HTMLElement>(".code-line")!;
+  const inline = quote.querySelector<HTMLElement>("code")!;
+  browser.boxes.set(card, rect(110, 950, 200, 30));
+  browser.boxes.set(card.querySelector("b")!, rect(110, 950, 200, 30));
+  browser.styles.set(slot, { backgroundImage: "linear-gradient(red, blue)" });
+  browser.styles.set(code, { backgroundColor: "rgb(255, 255, 0)" });
+  browser.styles.set(quote, { borderLeftWidth: "4px", borderLeftStyle: "solid" });
+  browser.styles.set(inline, { backgroundColor: "rgb(255, 255, 0)" });
+  browser.styles.set(line, { display: "inline-block", backgroundColor: "rgb(255, 255, 0)",
+    boxShadow: "rgb(0, 0, 0) 3px 0px 0px 0px inset" });
+  browser.styles.set(table.querySelector("td")!, { backgroundColor: "rgb(255, 255, 0)" });
+  browser.styles.set(card, { backgroundImage: "linear-gradient(red, blue)" });
+  browser.image(picture.querySelector("img")!, true);
+  slide.setAttribute("data-peitho-page-number", "1");
+  slide.setAttribute("data-peitho-page-total", "2");
+  const api = await captureApi();
+  const measurement: PptxMeasurement = JSON.parse(await api.measurePptx(document));
+  expect(measurement.pages[0].slots[0].fragments[0].decorations).toHaveLength(2);
+  expect(measurement.pages[0].slots[0].fragments[1].decorations).toHaveLength(1);
+  const beforeText = textNodes(slide);
+  expect(() => api.preparePptxBackground(document, { key: "intro", step: 3 }))
+    .toThrow(/PptxCaptureStateError.*body:4.*raster/i);
+  api.isolatePptxRaster(document, { key: "intro", step: 3, fragment: "body:4" });
+  api.restorePptxRaster(document);
+  const result = JSON.parse(api.preparePptxBackground(document, { key: "intro", step: 3 }));
+  expect(result).toEqual({ key: "intro", step: 3, clip: { x: 100, y: 900, width: 1280, height: 720 },
+    diagnostics: [{ key: "intro", step: 3, slot: "body", fragment: "body:4", kind: "gradient" }] });
+  expect(slide.getAttribute("data-peitho-page-number")).toBe("1");
+  expect(slide.getAttribute("data-peitho-page-total")).toBe("2");
+  expect(code.style.visibility).toBe("visible");
+  expect(line.style.backgroundColor).toBe("transparent");
+  expect(line.style.boxShadow).toBe("none");
+  expect(quote.style.borderLeftColor).toBe("transparent");
+  expect(inline.style.backgroundColor).toBe("transparent");
+  expect(table.querySelector<HTMLElement>("td")!.style.backgroundColor).toBe("transparent");
+  expect(picture.style.visibility).toBe("visible");
+  expect(card.style.visibility).toBe("visible");
+  expect(card.style.backgroundImage).toBe("linear-gradient(red, blue)");
+  expect(card.querySelector<HTMLElement>("b")!.style.visibility).toBe("hidden");
+  expect(placeholder.style.color).toBe("");
+  expect(placeholder.style.textShadow).toBe("none");
+  expect(placeholder.style.getPropertyValue("-webkit-text-stroke-color")).toBe("transparent");
+  expect(placeholder.style.textDecorationColor).toBe("transparent");
+  expect(slot.style.cssText).toBe("transition: none !important;");
+  expect(slide.querySelector<HTMLElement>("aside")!.style.cssText).toBe("transition: none !important;");
+  expect(future.getAttribute("style")).toBeNull();
+  expect(textNodes(slide)).toEqual(beforeText);
+  expect(Array.from(slide.querySelectorAll<HTMLElement>("*"))).toSatisfy((nodes: HTMLElement[]) =>
+    nodes.every((node) => node.style.display !== "none"));
+});
+
+it("background probes only hidden-text pseudos and reuses recorded ownership decisions", async () => {
+  const browser = layout();
+  const slide = fixture(`<div data-peitho-slot="body" data-peitho-accepts="blocks">
+    <p data-peitho-frag="body:0">Solid <code>highlight</code></p>
+    <p data-peitho-frag="body:1">Gradient</p></div>`);
+  const [solid, gradient] = Array.from(slide.querySelectorAll<HTMLElement>("p"));
+  browser.styles.set(solid, { backgroundColor: "rgb(255, 255, 0)" });
+  browser.styles.set(gradient, { backgroundImage: "linear-gradient(red, blue)" });
+  browser.styles.set(solid.querySelector("code")!, { backgroundColor: "rgb(255, 255, 0)" });
+  const api = await captureApi();
+  await api.measurePptx(document);
+  browser.styles.set(solid, { backgroundImage: "url(changed.png)", boxShadow: "0px 0px 4px black" });
+  browser.styles.set(gradient, { backgroundColor: "rgb(255, 255, 0)" });
+  browser.styles.set(solid.querySelector("code")!, { backgroundImage: "url(changed.png)" });
+  vi.mocked(window.getComputedStyle).mockClear();
+  const result = JSON.parse(api.preparePptxBackground(document, { key: "intro", step: 3 }));
+  expect(vi.mocked(window.getComputedStyle).mock.calls).toEqual([solid, solid.querySelector("code")!, gradient]
+    .flatMap((element) => [[element, "::first-letter"], [element, "::first-line"]]));
+  expect(solid.style.visibility).toBe("visible");
+  expect(gradient.style.backgroundImage).toBe("linear-gradient(red, blue)");
+  expect(solid.querySelector<HTMLElement>("code")!.style.backgroundColor).toBe("transparent");
+  expect(result.diagnostics.map((entry: { kind: string }) => entry.kind)).toEqual(["gradient"]);
+});
+
+it.each([false, true])("highlight ownership follows emitted runs through whitespace collapse and merging (separator: %s)", async (separator) => {
+  const browser = layout();
+  const slide = fixture(`<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">`
+    + `${separator ? "prefix" : ""}<code class="space"> </code><code class="first">one</code><code class="second">two</code></p>`);
+  for (const code of slide.querySelectorAll("code")) browser.styles.set(code, { backgroundColor: "rgb(255, 255, 0)" });
+  const api = await captureApi();
+  const measurement: PptxMeasurement = JSON.parse(await api.measurePptx(document));
+  const content = measurement.pages[0].slots[0].fragments[0].content;
+  expect(content.kind).toBe("text");
+  if (content.kind !== "text") throw new Error("expected text");
+  expect(content.paragraphs[0].runs.filter(({ style }) => style.highlight).map(({ text }) => text))
+    .toEqual([separator ? " onetwo" : "onetwo"]);
+  api.preparePptxBackground(document, { key: "intro", step: 3 });
+  expect(slide.querySelector<HTMLElement>(".first")!.style.backgroundColor).toBe("transparent");
+  expect(slide.querySelector<HTMLElement>(".second")!.style.backgroundColor).toBe("transparent");
+  expect(slide.querySelector<HTMLElement>(".space")!.style.backgroundColor)
+    .toBe(separator ? "transparent" : "rgb(255, 255, 0)");
+});
+
+it("inline-slot ranges share recorded highlights, preserve layout paint, and keep their boundary nodes", async () => {
+  const browser = layout();
+  const slide = fixture(`<h1><span data-peitho-slot="title" data-peitho-accepts="inline">
+    <!--peitho-frag title:0--><code>first</code><!--peitho-frag title:1-->second<!--peitho-frag--></span></h1>`);
+  const slot = slide.querySelector<HTMLElement>("span")!;
+  browser.styles.set(slot, { backgroundColor: "rgb(255, 255, 0)", boxShadow: "0px 0px 4px black" });
+  browser.styles.set(slot.querySelector("code")!, { backgroundColor: "rgb(255, 255, 0)" });
+  const api = await captureApi();
+  await api.measurePptx(document);
+  const children = Array.from(slot.childNodes);
+  api.preparePptxBackground(document, { key: "intro", step: 3 });
+  expect(Array.from(slot.childNodes)).toEqual(children);
+  expect(slot.style.color).toBe("");
+  expect(slot.style.backgroundColor).toBe("transparent");
+  expect(slot.style.visibility).toBe("visible");
+  expect(slot.style.boxShadow).toBe("0px 0px 4px black");
+  expect(slot.querySelector<HTMLElement>("code")!.style.backgroundColor).toBe("transparent");
+});
+
+it("hides text decoration originating above an inline slot while preserving the slot's layout paint", async () => {
+  const browser = layout();
+  const slide = fixture(`<aside>Static</aside><h1><span data-peitho-slot="title" data-peitho-accepts="inline">`
+    + `<!--peitho-frag title:0-->Title<!--peitho-frag--></span></h1>`);
+  const slot = slide.querySelector<HTMLElement>("span")!;
+  browser.styles.set(slide.querySelector("h1")!, { textDecorationLine: "underline" });
+  browser.styles.set(slot, { backgroundImage: "linear-gradient(red, blue)" });
+  const api = await captureApi();
+  await api.measurePptx(document);
+  api.preparePptxBackground(document, { key: "intro", step: 3 });
+  expect(slide.querySelector<HTMLElement>("h1")!.style.textDecorationColor).toBe("transparent");
+  expect(slot.style.visibility).toBe("visible");
+  expect(slot.style.backgroundImage).toBe("linear-gradient(red, blue)");
+  expect(slide.querySelector("aside")!.getAttribute("style")).toBeNull();
+});
+
+it("refuses ambiguous text decoration shared by static layout text and visible retained content paint", async () => {
+  const browser = layout();
+  const slide = fixture(`<h1>Static <span data-peitho-slot="title" data-peitho-accepts="inline">`
+    + `<!--peitho-frag title:0-->Title<!--peitho-frag--></span></h1>`);
+  browser.styles.set(slide.querySelector("h1")!, { textDecorationLine: "underline" });
+  browser.styles.set(slide.querySelector("span")!, { backgroundImage: "linear-gradient(red, blue)" });
+  const api = await captureApi();
+  await expect(api.measurePptx(document)).rejects.toThrow(/PptxCaptureOwnershipError.*slot title fragment title:0/);
+});
+
+it("reports propagated underline segments omitted under generated text", async () => {
+  const browser = layout();
+  const slide = fixture(`<h1><span data-peitho-slot="title" data-peitho-accepts="inline">`
+    + `<!--peitho-frag title:0-->Title<!--peitho-frag--></span></h1>`);
+  browser.styles.set(slide.querySelector("h1")!, { textDecorationLine: "underline" });
+  browser.pseudos.set(slide.querySelector("span")!, { "::before": { content: '"// "', display: "inline" } });
+  const api = await captureApi();
+  await api.measurePptx(document);
+  const background = JSON.parse(api.preparePptxBackground(document, { key: "intro", step: 3 }));
+  expect(background.diagnostics).toContainEqual({ key: "intro", step: 3, slot: "title", fragment: "title:0", kind: "generated-decoration" });
+});
+
+it("background reports retained in-content paint and keeps it visible below transferred ancestors", async () => {
+  const browser = layout();
+  const slide = fixture(`<div data-peitho-slot="body" data-peitho-accepts="blocks"><blockquote
+    data-peitho-frag="body:0"><p class="gradient">Gradient</p><p class="shadow">Shadow</p>
+    <p class="image">Image</p></blockquote></div>`);
+  browser.styles.set(slide.querySelector(".gradient")!, { backgroundImage: "linear-gradient(red, blue)" });
+  browser.styles.set(slide.querySelector(".shadow")!, { backgroundColor: "rgb(255, 255, 0)",
+    boxShadow: "rgb(0, 0, 0) 0px 0px 4px 0px" });
+  browser.styles.set(slide.querySelector(".image")!, { backgroundImage: 'url("design.png")' });
+  const api = await captureApi();
+  await api.measurePptx(document);
+  const result = JSON.parse(api.preparePptxBackground(document, { key: "intro", step: 3 }));
+  expect(result.diagnostics).toEqual(["gradient", "shadow", "image"].map((kind) => ({
+    key: "intro", step: 3, slot: "body", fragment: "body:0", kind })));
+  for (const node of slide.querySelectorAll<HTMLElement>("p")) {
+    expect(node.style.visibility).toBe("visible");
+    expect(node.style.color).toBe("");
+  }
+});
+
+it("background touches one page, preserves reveal state, and is terminal despite attribute removal", async () => {
+  layout();
+  const slide = fixture(`<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">Text</p>`,
+    [{ key: "intro", step: 3 }, { key: "intro", step: 4 }]);
+  const other = slide.cloneNode(true) as HTMLElement;
+  other.setAttribute("data-peitho-step", "4");
+  other.setAttribute("data-peitho-page-number", "2");
+  slide.after(other);
+  const original = other.outerHTML;
+  const api = await captureApi();
+  await api.measurePptx(document);
+  api.preparePptxBackground(document, { key: "intro", step: 3 });
+  expect(other.outerHTML).toBe(original);
+  for (const attribute of Array.from(document.documentElement.attributes)) {
+    document.documentElement.removeAttribute(attribute.name);
+  }
+  await expect(api.measurePptx(document)).rejects.toThrow(/PptxCaptureStateError.*background/i);
+  expect(() => api.isolatePptxRaster(document, { key: "intro", step: 4, fragment: "body:0" }))
+    .toThrow(/PptxCaptureStateError.*background/i);
+});
+
+it("capture refuses missing measurement and missing measured DOM with located errors", async () => {
+  layout();
+  const slide = fixture(`<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">Text</p>`);
+  let api = await captureApi();
+  document.documentElement.setAttribute("data-peitho-pptx-measured", "true");
+  expect(() => api.preparePptxBackground(document, { key: "intro", step: 3 }))
+    .toThrow(/PptxCaptureStateError.*measurement/i);
+  document.documentElement.removeAttribute("data-peitho-pptx-measure-error");
+  api = await captureApi();
+  await api.measurePptx(document);
+  slide.querySelector("p")!.replaceWith(slide.querySelector("p")!.cloneNode(true));
+  expect(() => api.preparePptxBackground(document, { key: "intro", step: 3 }))
+    .toThrow(/PptxCaptureDomError.*page intro step 3 slot body fragment body:0/);
+});
+
+it("capture fails with fragment context if an inline boundary was removed", async () => {
+  layout();
+  const slide = fixture(`<h1><span data-peitho-slot="title" data-peitho-accepts="inline">`
+    + `<!--peitho-frag title:0-->Title<!--peitho-frag--></span></h1>`);
+  const api = await captureApi();
+  await api.measurePptx(document);
+  slide.querySelector("span")!.firstChild!.remove();
+  expect(() => api.preparePptxBackground(document, { key: "intro", step: 3 }))
+    .toThrow(/PptxCaptureDomError.*page intro step 3 slot title fragment title:0/);
+  await expect(api.measurePptx(document)).rejects.toThrow(/PptxCaptureStateError.*background/i);
+});
+
+it("native table cells retain unsupported decoration while removing their measured fill and borders", async () => {
+  const browser = layout();
+  const slide = fixture(`<table data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">`
+    + `<tbody><tr><td>Cell</td></tr></tbody></table>`);
+  const cell = slide.querySelector<HTMLElement>("td")!;
+  browser.styles.set(cell, { backgroundColor: "rgb(255, 255, 0)", boxShadow: "0px 0px 4px black",
+    borderLeftStyle: "dashed", borderLeftWidth: "2px", borderRightStyle: "solid", borderRightWidth: "3px" });
+  const api = await captureApi();
+  await api.measurePptx(document);
+  const result = JSON.parse(api.preparePptxBackground(document, { key: "intro", step: 3 }));
+  expect(cell.style.visibility).toBe("visible");
+  expect(cell.style.color).toBe("");
+  expect(cell.style.backgroundColor).toBe("transparent");
+  expect(cell.style.borderRightColor).toBe("transparent");
+  expect(cell.style.borderLeftColor).toBe("rgb(0, 0, 0)");
+  expect(cell.style.borderLeftWidth).toBe("");
+  expect(cell.style.boxShadow).toBe("0px 0px 4px black");
+  expect(result.diagnostics).toContainEqual({ key: "intro", step: 3, slot: "body", fragment: "body:0", kind: "shadow" });
+  expect(result.diagnostics.map((entry: { kind: string }) => entry.kind)).toEqual(["shadow", "border"]);
+});
+
+it.each(["x", "y", "width", "height"])("capture guards %s against the measured geometry", async (side) => {
+  layout();
+  const slide = fixture(`<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">Text</p>`);
+  const paragraph = slide.querySelector<HTMLElement>("p")!;
+  const api = await captureApi();
+  await api.measurePptx(document);
+  const original = vi.mocked(Element.prototype.getBoundingClientRect).getMockImplementation()!;
+  vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
+    const box = original.call(this);
+    if (this === paragraph && paragraph.style.getPropertyValue("-webkit-text-fill-color") === "transparent") {
+      const shifted = DOMRect.fromRect(box);
+      Reflect.set(shifted, side, Reflect.get(shifted, side) + 1 / 64);
+      return shifted;
+    }
+    return box;
+  });
+  expect(() => api.preparePptxBackground(document, { key: "intro", step: 3 }))
+    .toThrow(/PptxCaptureLayoutError.*page intro step 3 slot body fragment body:0/);
+});
+
+it("capture preserves a terminal document error raised during hiding", async () => {
+  layout();
+  const slide = fixture(`<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">Text</p>`);
+  const paragraph = slide.querySelector<HTMLElement>("p")!;
+  const api = await captureApi();
+  await api.measurePptx(document);
+  const original = vi.mocked(Element.prototype.getBoundingClientRect).getMockImplementation()!;
+  vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
+    if (paragraph.style.getPropertyValue("-webkit-text-fill-color") === "transparent") document.documentElement.setAttribute("data-peitho-pptx-error", "layout failed during hide");
+    return original.call(this);
+  });
+  expect(() => api.preparePptxBackground(document, { key: "intro", step: 3 })).toThrow("layout failed during hide");
+  expect(document.documentElement.getAttribute("data-peitho-pptx-error")).toBe("layout failed during hide");
+});
+
+it("raster isolation strips the own box, preserves raster content, restores exactly, and precedes background", async () => {
+  const browser = layout();
+  const slide = fixture(`<aside style="color: red">Static</aside><div data-peitho-slot="body" data-peitho-accepts="blocks">
+    <div data-peitho-frag="body:0" data-peitho-pptx-raster style="padding: 8px"><b>Card</b></div>
+    <p data-peitho-frag="body:1">Text</p></div>`);
+  browser.boxes.set(slide, rect(0, 720, 1280, 720));
+  const card = slide.querySelector<HTMLElement>("[data-peitho-pptx-raster]")!;
+  browser.boxes.set(card, rect(20, 750, 300, 120));
+  browser.boxes.set(card.querySelector("b")!, rect(30, 760, 280, 30));
+  browser.styles.set(card, { backgroundImage: "linear-gradient(red, blue)", boxShadow: "0px 0px 4px black" });
+  browser.styles.set(card.querySelector("b")!, { backgroundColor: "rgb(255, 255, 0)" });
+  const api = await captureApi();
+  await api.measurePptx(document);
+  const original = new Map(Array.from(document.body.querySelectorAll<HTMLElement>("*"), (node) => [node, node.getAttribute("style")]));
+  const result = JSON.parse(api.isolatePptxRaster(document, { key: "intro", step: 3, fragment: "body:0" }));
+  expect(result).toMatchObject({ key: "intro", step: 3, fragment: "body:0",
+    clip: { x: 20, y: 750, width: 300, height: 120 }, rect: { x: 20, y: 750, width: 300, height: 120 },
+    overflow: [{ rect: { x: 20, y: 750, width: 300, height: 120 } }] });
+  expect(card.style.backgroundImage).toBe("none");
+  expect(card.style.boxShadow).toBe("none");
+  expect(card.style.visibility).toBe("visible");
+  expect(card.querySelector<HTMLElement>("b")!.style.visibility).toBe("visible");
+  expect(card.querySelector<HTMLElement>("b")!.style.backgroundColor).toBe("");
+  expect(slide.querySelector<HTMLElement>("aside")!.style.visibility).toBe("hidden");
+  expect(() => api.isolatePptxRaster(document, { key: "intro", step: 3, fragment: "body:0" }))
+    .toThrow(/PptxCaptureStateError/);
+  expect(() => api.preparePptxBackground(document, { key: "intro", step: 3 }))
+    .toThrow(/PptxCaptureStateError.*raster/i);
+  api.restorePptxRaster(document);
+  for (const [node, style] of original) {
+    const expected = document.createElement("div");
+    if (style !== null) expected.setAttribute("style", style);
+    if (node.style.transition === "none") expected.style.setProperty("transition", "none", "important");
+    expect(node.getAttribute("style")).toBe(expected.getAttribute("style"));
+  }
+  api.preparePptxBackground(document, { key: "intro", step: 3 });
+  expect(card.style.backgroundImage).toBe("linear-gradient(red, blue)");
+  expect(card.querySelector<HTMLElement>("b")!.style.visibility).toBe("hidden");
+  expect(() => api.restorePptxRaster(document)).toThrow(/PptxCaptureStateError.*background/i);
+});
+
 it("horizontal probe shifts preserve the pre-insertion fragment geometry", async () => {
   const browser = layout();
   const slide = fixture(`<h1><span data-peitho-slot="title" data-peitho-accepts="inline">`
@@ -228,7 +1719,7 @@ it("kerning at an earlier fragment edge does not mask the later mid-line-wrap er
   expect(slot.innerHTML).toBe(before);
 });
 
-it.each(["top", "height", "count", "root-top", "root-height"])(
+it.each(["top", "height", "count", "root-top", "root-height", "nan-top", "root-nan"])(
   "the vertical probe guard rejects a content/root %s change and cleans up", async (change) => {
     const browser = layout();
     const slide = fixture('<pre data-peitho-slot="body" data-peitho-accepts="code" data-peitho-frag="body:0">'
@@ -244,12 +1735,13 @@ it.each(["top", "height", "count", "root-top", "root-height"])(
         if (change === "top") boxes[1].y += 1 / 64;
         if (change === "height") boxes[1].height += 1 / 64;
         if (change === "count") boxes.splice(1, 1);
+        if (change === "nan-top") boxes[1].y = Number.NaN;
       }
       return boxes;
     });
     if (change.startsWith("root-")) Object.defineProperty(pre, "getBoundingClientRect", {
       configurable: true, value: () => rect(110, 220 + (hasProbes() && change === "root-top" ? 1 / 64 : 0), 200,
-        90 + (hasProbes() && change === "root-height" ? 1 / 64 : 0))
+        hasProbes() && change === "root-nan" ? Number.NaN : 90 + (hasProbes() && change === "root-height" ? 1 / 64 : 0))
     });
     await expect(measurePptx(document)).rejects.toThrow(
       "PPTX page intro step 3 slot body fragment body:0: measurement probe changed layout"
@@ -1174,7 +2666,7 @@ it("bounds inline highlight backgrounds at the paragraph block", async () => {
     g: 255, b: 0, a: 1 }]);
 });
 
-it("groups joined list roots without renumbering fragment identities or clamping ordinals", async () => {
+it("groups joined list roots without renumbering identities and retains unsupported ordinals and jumps", async () => {
   layout();
   fixture(`<div data-peitho-slot="body" data-peitho-accepts="blocks"><ol start="32768">
     <li data-peitho-frag="body:0"><p>First.</p><p>More.</p><ul><li>Nested.</li></ul><p>After child.</p></li>
@@ -1184,13 +2676,13 @@ it("groups joined list roots without renumbering fragment identities or clamping
   const result = await measured();
   expect(result.pages[0].slots[0].fragments.map(({ id }) => id)).toEqual(["body:0", "body:2", "body:3"]);
   expect(paragraphs(result).map((paragraph) => ({ level: paragraph.level, list: paragraph.list }))).toEqual([
-    { level: 0, list: { ordered: true, start: 32768, continuation: false, hangingPx: 0 } },
-    { level: 0, list: { ordered: true, start: null, continuation: true, hangingPx: 0 } },
-    { level: 1, list: { ordered: false, start: null, continuation: false, hangingPx: 0 } },
-    { level: 0, list: { ordered: true, start: null, continuation: true, hangingPx: 0 } },
-    { level: 0, list: { ordered: true, start: null, continuation: false, hangingPx: 0 } }
+    { level: 0, list: { marker: markerPaint("none"), start: null, continuation: false, hangingPx: 0 } },
+    { level: 0, list: { marker: markerPaint("none"), start: null, continuation: true, hangingPx: 0 } },
+    { level: 1, list: { marker: markerPaint("disc"), start: null, continuation: false, hangingPx: 0 } },
+    { level: 0, list: { marker: markerPaint("none"), start: null, continuation: true, hangingPx: 0 } },
+    { level: 0, list: { marker: markerPaint("none"), start: null, continuation: false, hangingPx: 0 } }
   ]);
-  expect(paragraphs(result, 1)[0].list).toEqual({ ordered: true, start: 42, continuation: false, hangingPx: 0 });
+  expect(paragraphs(result, 1)[0].list).toEqual({ marker: markerPaint("none"), start: null, continuation: false, hangingPx: 0 });
   expect(paragraphs(result, 2)).toMatchObject([{ linePitchPx: 30, runs: [], list: { continuation: false } }]);
 });
 
@@ -1235,9 +2727,9 @@ it("reports only shared revealed footnotes, with the first visible rendered ordi
   browser.styles.set(slide.querySelector("ol")!, { paddingInlineStart: "31.25px" });
   const result = await measured();
   expect(paragraphs(result).map(({ list }) => list)).toEqual([
-    { ordered: true, start: 2, continuation: false, hangingPx: 31.25 },
-    { ordered: true, start: null, continuation: true, hangingPx: 31.25 },
-    { ordered: true, start: null, continuation: false, hangingPx: 31.25 }
+    { marker: markerPaint("decimal"), start: 2, continuation: false, hangingPx: 31.25 },
+    { marker: markerPaint("decimal"), start: null, continuation: true, hangingPx: 31.25 },
+    { marker: markerPaint("decimal"), start: null, continuation: false, hangingPx: 31.25 }
   ]);
   expect(JSON.stringify(result)).not.toContain("Future.");
 });
@@ -1254,8 +2746,8 @@ it("counts joined-list levels from their fragment roots inside a layout list", a
   fixture(`<ul><li><div data-peitho-slot="body" data-peitho-accepts="blocks"><ol start="4">
     <li data-peitho-frag="body:0">Outer<ul><li>Inner</li></ul></li></ol></div></li></ul>`);
   expect(paragraphs(await measured()).map(({ level, list }) => ({ level, list }))).toEqual([
-    { level: 0, list: { ordered: true, start: 4, continuation: false, hangingPx: 0 } },
-    { level: 1, list: { ordered: false, start: null, continuation: false, hangingPx: 0 } }
+    { level: 0, list: { marker: markerPaint("decimal"), start: 4, continuation: false, hangingPx: 0 } },
+    { level: 1, list: { marker: markerPaint("disc"), start: null, continuation: false, hangingPx: 0 } }
   ]);
 });
 
@@ -1265,7 +2757,7 @@ it("does not let a layout li own block fragments or increase their list levels",
     <div data-peitho-frag="body:0"><p>Plain</p><ul><li>Item</li></ul></div></div></li></ol>`);
   expect(paragraphs(await measured()).map(({ level, list }) => ({ level, list }))).toEqual([
     { level: 0, list: null },
-    { level: 0, list: { ordered: false, start: null, continuation: false, hangingPx: 0 } }
+    { level: 0, list: { marker: markerPaint("disc"), start: null, continuation: false, hangingPx: 0 } }
   ]);
 });
 

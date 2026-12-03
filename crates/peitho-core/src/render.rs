@@ -2884,13 +2884,16 @@ fn pdf_step_pages_script_from_entries<'a>(
 /// IR, using the original syntax set and resolved layout assets. Public render
 /// entry points cannot select measurement annotations.
 ///
-/// Task 9's CDP entry point is
+/// The callable CDP entry point is
 /// `document[Symbol.for("peitho.pptx.measure")]({ timeoutMs: 30000 })`.
 /// It returns a Promise of the complete measurement JSON string. Poll
 /// `data-peitho-pptx-ready` first and reject terminal `data-peitho-pptx-error`;
 /// ready covers parsed-slide announcement and reveal expansion only. The
-/// measurer itself waits for fonts and images. Bundle names stay inside the
-/// bootstrap IIFE, away from layout-script globals.
+/// measurer itself waits for fonts and images. The same callable object exposes
+/// `isolateRaster({key, step, fragment})` / `restoreRaster()` before terminal
+/// `prepareBackground({key, step})`; preparation returns JSON with a document
+/// CSS-pixel clip and background decoration diagnostics. Bundle names stay
+/// inside the bootstrap IIFE, away from layout-script globals.
 ///
 /// ```compile_fail
 /// // Public build/render callers cannot request private measurement annotations.
@@ -2947,6 +2950,20 @@ pub fn render_pptx_measure_document(deck: &Deck<Rendered>) -> Result<String> {
         .replace("__PEITHO_PPTX_SLIDES__", &slide_json)
         .replace("__PEITHO_PPTX_EXPAND__", expansion)
         .replace("__PEITHO_MEASURE_JS__", PPTX_MEASURE_JS);
+    // Inline CSS keeps its CSSOM readable on file:// and resolves relative URLs
+    // in the measurement workspace. CSS escapes protect HTML raw-text end tags.
+    let css = deck.css();
+    let mut theme_css = String::with_capacity(css.len());
+    for (offset, ch) in css.char_indices() {
+        theme_css.push(ch);
+        if ch == '<'
+            && css[offset..]
+                .get(..7)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("</style"))
+        {
+            theme_css.push('\\');
+        }
+    }
     let resources = deck.render_resources();
     let mut slides = String::new();
     for slide in deck.slides() {
@@ -2977,7 +2994,9 @@ pub fn render_pptx_measure_document(deck: &Deck<Rendered>) -> Result<String> {
   <script type="application/json" id="peitho-pptx-pages">{pages_json}</script>
   <script>
 {bootstrap}  </script>
-  <link rel="stylesheet" href="peitho.css">
+  <style>
+{theme_css}
+  </style>
   <title>Peitho PPTX Measurement</title>
   <style>
     :root {{ --peitho-canvas-width: {canvas_width}px; --peitho-canvas-height: {canvas_height}px; --peitho-canvas-aspect: {canvas_aspect}; }}
@@ -9233,6 +9252,24 @@ if (window.task7Scenario === "canvas-error") {
             "PPTX measurement document fixture drifted. Regenerate after rebuilding the bundles:\n{REGENERATE}");
     }
 
+    #[test]
+    fn pptx_measure_document_inlines_css_and_escapes_style_end_tags() {
+        let css = r#"@font-face { font-family: deck; src: url("fonts/deck.woff2"); }
+.peitho-slide { background-image: url("assets/background.png"); }
+p::after { content: "日本語 </style></STYLE></StYlE></stylemore> </styling> </stylé> <\/style>"; }"#;
+        let expected_css = r#"@font-face { font-family: deck; src: url("fonts/deck.woff2"); }
+.peitho-slide { background-image: url("assets/background.png"); }
+p::after { content: "日本語 <\/style><\/STYLE><\/StYlE><\/stylemore> </styling> </stylé> <\/style>"; }"#;
+        let deck =
+            render_checked_deck_with_layout_and_css("# Title\n\nBody", title_body_layout(), css);
+        let html = render_pptx_measure_document(&deck).unwrap();
+        assert!(html.contains(&format!(
+            "  <style>\n{expected_css}\n  </style>\n  <title>Peitho PPTX Measurement</title>"
+        )));
+        assert!(!html.contains(r#"<link rel="stylesheet" href="peitho.css">"#));
+        assert_eq!(deck.css(), css);
+    }
+
     fn pptx_measure_slide_body(document: &str) -> &str {
         document
             .split_once("<body>\n")
@@ -9392,7 +9429,7 @@ if (window.task7Scenario === "canvas-error") {
             .unwrap();
         let layout = html.find("window.layoutRan").unwrap();
         assert!(listener < layout && rejection < layout && backlog < layout);
-        assert!(listener < html.find(r#"<link rel="stylesheet""#).unwrap());
+        assert!(listener < html.find("\n  <style>\n").unwrap());
         assert!(html.contains("Symbol.for(\"peitho.pptx.measure\")"));
         assert!(html.contains("PeithoPptxMeasure.measurePptx(document, options)"));
         assert!(html.contains("if (!root.hasAttribute(ERROR))"));

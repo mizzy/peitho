@@ -3892,6 +3892,8 @@ fn run_chrome_capture_with_timeout(
 enum CdpExportKind {
     Pdf,
     Og,
+    #[cfg(test)]
+    Pptx,
 }
 
 impl CdpExportKind {
@@ -3899,6 +3901,8 @@ impl CdpExportKind {
         match self {
             Self::Pdf => "PDF",
             Self::Og => "OG PNG",
+            #[cfg(test)]
+            Self::Pptx => "PPTX",
         }
     }
 
@@ -3906,6 +3910,8 @@ impl CdpExportKind {
         match self {
             Self::Pdf => "ordered PDF printing",
             Self::Og => "ordered OG PNG capture",
+            #[cfg(test)]
+            Self::Pptx => "ordered PPTX capture",
         }
     }
 
@@ -3913,6 +3919,8 @@ impl CdpExportKind {
         match self {
             Self::Pdf => "if an export workspace was kept, inspect its pdf.html and the Chrome stderr above",
             Self::Og => "inspect the Chrome stderr above; check the selected slide for layout script errors and fonts or images that failed to load",
+            #[cfg(test)]
+            Self::Pptx => "inspect the kept index.html, measurement.json, capture JSON and Chrome stderr",
         }
     }
 }
@@ -11533,7 +11541,17 @@ contexts:
         assert_theme_fonts_written(&workspace);
     }
 
-    // Task 9's CDP E2E replaces this manual real-Chrome hand-off hook.
+    #[cfg(test)]
+    mod pptx_capture_tests;
+    use pptx_capture_tests::PptxTestPixels;
+
+    #[test]
+    #[ignore = "requires real Chrome; verifies PPTX capture cascade and pixels"]
+    fn pptx_capture_pixels() {
+        pptx_capture_tests::run_pixels();
+    }
+
+    // Manual hand-off for inspecting the private document in a browser.
     #[test]
     #[ignore = "manual PPTX measurement document dump; requires PEITHO_PPTX_MEASURE_DECK and PEITHO_PPTX_MEASURE_OUT"]
     fn pptx_measure_dump() {
@@ -11558,7 +11576,250 @@ contexts:
         println!("Wrote {}", out.join("index.html").display());
     }
 
-    // Task 9's CDP E2E replaces this manual real-Chrome validation hook.
+    // Test-only decoding of actual PNG pixels, not the PNG encoder's metadata.
+    fn pptx_raster_png_metadata(bytes: &[u8]) -> miette::Result<serde_json::Value> {
+        let pixels = PptxTestPixels::decode(bytes)?;
+        let (width, height) = (pixels.width, pixels.height);
+        let samples = [
+            ("top-left", 0, 0),
+            ("top-right", width - 1, 0),
+            ("bottom-left", 0, height - 1),
+            ("bottom-right", width - 1, height - 1),
+            ("centre", width / 2, height / 2),
+        ]
+        .map(|(name, x, y)| {
+            let alpha = pixels.pixel(x, y)[3];
+            serde_json::json!({"name": name, "x": x, "y": y, "alpha": alpha})
+        });
+        Ok(serde_json::json!({"width": width, "height": height, "alphaSamples": samples}))
+    }
+
+    #[test]
+    fn pptx_raster_alpha_samples_decode_transparency_and_opaque_rgb() {
+        for color in [png::ColorType::Rgba, png::ColorType::Rgb] {
+            let mut bytes = Vec::new();
+            let mut pixels = vec![0; 3 * 3 * color.samples()];
+            if color == png::ColorType::Rgba {
+                for (index, alpha) in [(0, 0), (2, 12), (6, 34), (8, 56), (4, 78)] {
+                    pixels[index * 4 + 3] = alpha;
+                }
+            }
+            {
+                let mut encoder = png::Encoder::new(&mut bytes, 3, 3);
+                encoder.set_color(color);
+                encoder.set_depth(png::BitDepth::Eight);
+                encoder
+                    .write_header()
+                    .unwrap()
+                    .write_image_data(&pixels)
+                    .unwrap();
+            }
+            let metadata = pptx_raster_png_metadata(&bytes).unwrap();
+            let actual: Vec<_> = metadata["alphaSamples"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|sample| sample["alpha"].as_u64().unwrap())
+                .collect();
+            assert_eq!(
+                actual,
+                if color == png::ColorType::Rgba {
+                    vec![0, 12, 34, 56, 78]
+                } else {
+                    vec![255; 5]
+                }
+            );
+        }
+    }
+
+    // Zero-based page index in measurement order (including reveal copies).
+    // PEITHO_PPTX_MEASURE_DECK=/absolute/deck.md PEITHO_PPTX_MEASURE_PAGE=0 \
+    // PEITHO_PPTX_MEASURE_OUT=/tmp/pptx-background cargo test -p peitho \
+    // --bin peitho tests::pptx_background_dump -- --ignored --exact --nocapture
+    #[test]
+    #[ignore = "manual Chrome background comparison; requires PEITHO_PPTX_MEASURE_DECK, PEITHO_PPTX_MEASURE_PAGE and PEITHO_PPTX_MEASURE_OUT"]
+    fn pptx_background_dump() {
+        let (Some(deck), Some(page_index), Some(out)) = (
+            std::env::var_os("PEITHO_PPTX_MEASURE_DECK"),
+            std::env::var_os("PEITHO_PPTX_MEASURE_PAGE"),
+            std::env::var_os("PEITHO_PPTX_MEASURE_OUT"),
+        ) else {
+            eprintln!("Skipping pptx_background_dump: set PEITHO_PPTX_MEASURE_DECK, PEITHO_PPTX_MEASURE_PAGE (zero-based), and PEITHO_PPTX_MEASURE_OUT");
+            return;
+        };
+        let chrome = chrome_test_util::test_chrome_path()
+            .expect("Chrome is required for pptx_background_dump");
+        let page_index: usize = page_index
+            .to_str()
+            .expect("page index must be UTF-8")
+            .parse()
+            .expect("page index must be a nonnegative integer");
+        let (deck, out) = (PathBuf::from(deck), PathBuf::from(out));
+        let artifacts = build_cli_artifacts(&deck, BuildTarget::Public).unwrap();
+        let html = peitho_core::render_pptx_measure_document(&artifacts.rendered).unwrap();
+        write_export_workspace(
+            &test_output_root(&out, &artifacts),
+            &artifacts,
+            "index.html",
+            &html,
+        )
+        .unwrap();
+        let profile = tempfile::tempdir().unwrap();
+        let url = file_url(&out.join("index.html")).unwrap();
+        run_chrome_cdp_with_timeout(
+            &chrome,
+            profile.path(),
+            CHROME_ONE_SHOT_TIMEOUT,
+            CdpExportKind::Pptx,
+            |client, deadline| {
+                capture_pptx_background(client, deadline, &artifacts, &out, &url, page_index)
+            },
+        )
+        .unwrap();
+    }
+
+    fn capture_pptx_background(
+        client: &mut cdp::CdpClient,
+        deadline: Instant,
+        artifacts: &BuildArtifacts,
+        out: &Path,
+        url: &str,
+        page_index: usize,
+    ) -> miette::Result<()> {
+        let ratio = artifacts.rendered.settings().aspect_ratio();
+        client.set_device_metrics(
+            cdp::DeviceMetrics::new(ratio.width(), ratio.height(), 2.0)?,
+            deadline,
+        )?;
+        client.page_enable(deadline)?;
+        client.page_navigate(url, deadline)?;
+        client.wait_for_attribute_ready("data-peitho-pptx-ready", "PPTX measurement", deadline)?;
+        client.ensure_status_succeeded(
+            "document.documentElement.getAttribute('data-peitho-pptx-error')",
+            "PPTX initialization",
+            deadline,
+        )?;
+        let measurement_json: String = client.evaluate_json(
+            "document[Symbol.for('peitho.pptx.measure')]({ timeoutMs: 30000 })",
+            deadline,
+        )?;
+        fs::write(out.join("measurement.json"), &measurement_json).into_diagnostic()?;
+        let measurement: peitho_core::pptx::measure::PptxMeasurement =
+            serde_json::from_str(&measurement_json).into_diagnostic()?;
+        peitho_core::pptx::measure::validate_measurement(&artifacts.rendered, &measurement)
+            .map_err(|error| miette::miette!("{error}"))?;
+        let page = measurement.pages.get(page_index).ok_or_else(|| {
+            miette::miette!(
+                "page index {page_index} is outside the {} measured pages",
+                measurement.pages.len()
+            )
+        })?;
+        let identity = serde_json::json!({"key": page.key, "step": page.step});
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        struct Clip {
+            x: f64,
+            y: f64,
+            width: f64,
+            height: f64,
+        }
+        #[derive(serde::Deserialize)]
+        struct Background {
+            clip: Clip,
+        }
+        // Exercise the page-side raster ordering too. Raster PNGs are
+        // optional inspection artifacts beside the requested background.
+        for (index, fragment) in page
+            .slots
+            .iter()
+            .flat_map(|slot| &slot.fragments)
+            .filter(|fragment| {
+                matches!(
+                    fragment.content,
+                    peitho_core::pptx::measure::MeasuredContent::Raster {}
+                )
+            })
+            .enumerate()
+        {
+            let raster_identity =
+                serde_json::json!({"key": page.key, "step": page.step, "fragment": fragment.id});
+            let raster_json: String = client.evaluate_json(
+                &format!(
+                    "document[Symbol.for('peitho.pptx.measure')].isolateRaster({raster_identity})"
+                ),
+                deadline,
+            )?;
+            let raster: Background = serde_json::from_str(&raster_json).into_diagnostic()?;
+            client.set_transparent_capture_background(true, deadline)?;
+            let png = client.page_capture_screenshot(
+                cdp::PngCaptureRequest::new(cdp::ScreenshotClip::new(
+                    raster.clip.x,
+                    raster.clip.y,
+                    raster.clip.width,
+                    raster.clip.height,
+                )?),
+                deadline,
+            )?;
+            fs::write(out.join(format!("raster-{index}.png")), png.as_ref()).into_diagnostic()?;
+            let png_metadata = pptx_raster_png_metadata(png.as_ref())?;
+            println!("Raster {index} alpha: {}", png_metadata["alphaSamples"]);
+            let mut metadata: serde_json::Value =
+                serde_json::from_str(&raster_json).into_diagnostic()?;
+            metadata["png"] = png_metadata;
+            // The page-side result includes each root's scroll/client
+            // dimensions and the document-coordinate descendant union.
+            fs::write(
+                out.join(format!("raster-{index}.json")),
+                serde_json::to_vec_pretty(&metadata).into_diagnostic()?,
+            )
+            .into_diagnostic()?;
+            client.evaluate_json::<serde_json::Value>(
+                "document[Symbol.for('peitho.pptx.measure')].restoreRaster()",
+                deadline,
+            )?;
+            client.set_transparent_capture_background(false, deadline)?;
+        }
+        // Read the same document-coordinate clip before the terminal hide
+        // pass. Assert its returned clip matches, then reuse one request.
+        let before_clip: Clip = client.evaluate_json(&format!(r#"(() => {{
+                    const identity = {identity};
+                    const slide = Array.from(document.querySelectorAll('section.peitho-slide')).find(node =>
+                        node.getAttribute('data-slide-key') === identity.key &&
+                        node.getAttribute('data-peitho-step') === String(identity.step));
+                    if (!slide) throw new Error('PptxCaptureDomError: missing page before capture');
+                    const rect = slide.getBoundingClientRect();
+                    return {{x: rect.left + scrollX, y: rect.top + scrollY, width: rect.width, height: rect.height}};
+                }})()"#), deadline)?;
+        let request = cdp::PngCaptureRequest::new(cdp::ScreenshotClip::new(
+            before_clip.x,
+            before_clip.y,
+            before_clip.width,
+            before_clip.height,
+        )?);
+        let before = client.page_capture_screenshot(request, deadline)?;
+        fs::write(out.join("before.png"), before).into_diagnostic()?;
+        let background_json: String = client.evaluate_json(
+            &format!("document[Symbol.for('peitho.pptx.measure')].prepareBackground({identity})"),
+            deadline,
+        )?;
+        fs::write(out.join("background.json"), &background_json).into_diagnostic()?;
+        let background: Background = serde_json::from_str(&background_json).into_diagnostic()?;
+        if before_clip != background.clip {
+            return Err(miette::miette!(
+                "PPTX background clip changed: {before_clip:?} -> {:?}",
+                background.clip
+            ));
+        }
+        let png = client.page_capture_screenshot(request, deadline)?;
+        fs::write(out.join("background.png"), png).into_diagnostic()?;
+        println!(
+            "Chrome: {}\nPage: {identity}\nOutput: {}",
+            client.browser_version(deadline)?,
+            out.display()
+        );
+        Ok(())
+    }
+
+    // Validate a saved measurement independently of capture.
     #[test]
     #[ignore = "manual PPTX measurement validation; requires PEITHO_PPTX_MEASURE_DECK and PEITHO_PPTX_MEASURE_JSON"]
     fn pptx_measure_validate() {

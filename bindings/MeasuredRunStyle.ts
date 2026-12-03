@@ -16,7 +16,7 @@ fontFamily: string,
  */
 sizePx: number, 
 /**
- * Measured sRGB color.
+ * Computed -webkit-text-fill-color (resolving currentcolor), normalized to sRGB.
  */
 color: MeasuredColor, bold: boolean, italic: boolean, underline: boolean, strike: boolean, 
 /**
