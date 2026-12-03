@@ -61,10 +61,14 @@
  *   The colour is ::marker's computed text fill with effective item/pseudo opacity.
  *   A supported style requires an li under ol/ul with display:list-item, no
  *   list-style-image, normal ::marker content, the built-in suffix and the item's
- *   own font. Numbered markers also require an HTML-derived ordinal in the style's
+ *   own font, left alignment and list-style-position: outside.
+ *   Numbered markers also require an HTML-derived ordinal in the style's
  *   range, without CSS list-item counter overrides. Others stay background-owned.
  *   Numbering is derived from style; there is no redundant ordered field.
- *   Level and indent stay structural. One cached decision supplies wire and hide.
+ *   Level and indent stay structural. marginLeftPx is relative to the text body
+ *   box (the slot frame, or the cell rect inset by padding); the marker starts
+ *   at marginLeftPx - hangingPx from that box's left edge.
+ *   One cached decision supplies wire and hide.
  *   Marker none always has start:null; a numbered segment starts/restarts after
  *   a background-owned/bullet item or style change at its actual browser ordinal. Continuation
  *   paragraphs never start numbering. Image markers stay with list-image notes.
@@ -130,11 +134,13 @@
  * - data-peitho-slot="name" and data-peitho-accepts="inline|blocks|text|list|code|image"
  *   mark the remaining slot elements. Returned slots follow Rust record order,
  *   including deleted slots, rather than DOM discovery order. Multiple roots
- *   (e.g. existing code-slot pre/figure siblings) may share a slot; their border-box
- *   union is its frame. No extra wrapper is needed. Inline frames use the nearest
- *   block ancestor's content box inside the slide, including the slide if necessary.
- *   A frame element without a box (display:contents or no client rects) uses
- *   the measured fragment-root union; if that has no positive width, frame is null.
+ *   (e.g. existing code-slot pre/figure siblings) may share a slot; their content-box
+ *   union is its frame. No extra wrapper is needed. MeasuredSlot.frame is the
+ *   content box of the slot element, or of its nearest ancestor that generates a
+ *   box with positive content extent. For text-accepting slots (all accepts except
+ *   image), also skip content-sized candidates. Inline frames start at the block
+ *   ancestor. The slide root is the last resort and is never content-sized for
+ *   this purpose.
  * - data-peitho-frag="slot:n" identifies element roots. Joined lists annotate
  *   their top-level li roots, sharing an ID across one fragment's items; nested
  *   items belong to that root. Footnotes annotate the existing .peitho-footnotes
@@ -154,7 +160,16 @@
  *   supplies paragraph boundaries. Nested tables flatten in row/cell order. Only
  *   stepState.ts's data-reveal-hidden subtree is intentionally excluded. Unexpected
  *   CSS hiding leaves an incomplete (zero-extent) fragment for Rust to reject.
- * - Measurement temporarily inserts zero-size, position:absolute spans, then
+ * - Slot-frame sizing temporarily inserts an in-flow block span as wide as the
+ *   slide root's content box, with zero height/margins/padding/border. Growth of
+ *   the candidate's content-box width makes a text-accepting slot use its parent.
+ *   The slide root and table cells are never probed. Remove the span before the
+ *   guard's post-read comparison: this guard observes persistent layout changes,
+ *   not the transient effects of the width probe. Cache decisions per candidate.
+ *   Paragraph margins always report their block container's measured content
+ *   edges. softWrapped compares the paragraph's distinct Range line positions
+ *   with one plus the runs' breakBefore total; uncertain geometry reports true.
+ *   Measurement also temporarily inserts zero-size, position:absolute spans, then
  *   removes them without changing text nodes. Layout scripts may observe these
  *   transient mutations. An inline START probe reads T; a block START probe reads B.
  *   T is the top of the START probes' line. B is the bottom
@@ -221,7 +236,7 @@ import type { MeasuredPageNumber } from "../../../bindings/MeasuredPageNumber";
 import type { BoxStyle } from "../../../bindings/BoxStyle";
 import type { Rect } from "../../../bindings/Rect";
 import { waitForImages } from "./imagesReady";
-import { measureLineBoxes, hasDisplacedInlineAncestor } from "./pptxLineBoxes";
+import { guardMeasurementProbes, measureLineBoxes, hasDisplacedInlineAncestor, textLineGeometry } from "./pptxLineBoxes";
 import type { LineBox, ParagraphSource } from "./pptxLineBoxes";
 import { beginPptxMeasurement, completePptxMeasurement, failPptxMeasurement, recordCaptureGuard,
   ERROR, REVEAL_HIDDEN, CAPTURE_KEEP } from "./pptxCapture";
@@ -243,9 +258,32 @@ type PageRecord = Pick<MeasuredPage, "key" | "step"> & {
 type FragmentSource = { id: string; roots: Element[]; ranges: Range[] };
 type PendingParagraph = {
   source: ParagraphSource; paragraph: MeasuredParagraph; rects: DOMRect[]; excludedRects: DOMRect[];
-  glyphs: DOMRect[]; cellTop?: number;
+  glyphs: DOMRect[]; cellTop?: number; body?: Rect;
 };
 type RangeGeometry = { rects: DOMRect[]; top: number; bottom: number };
+
+/** Slot-frame heuristic; the caller's guard observes only changes left after removal. */
+function isContentSized(container: Element, actual: Rect, probeWidth: number,
+  contentBox: (element: Element) => Rect, cache: WeakMap<Element, boolean>): boolean {
+  let contentSized = cache.get(container);
+  if (contentSized === undefined) {
+    const probe = container.ownerDocument.createElement("span");
+    probe.setAttribute("data-peitho-measure-probe", "slot-frame");
+    probe.style.setProperty("all", "initial", "important");
+    for (const [property, value] of Object.entries({ position: "static", display: "block",
+      width: `${probeWidth}px`, height: "0px", margin: "0px", padding: "0px", border: "0px",
+      visibility: "hidden", overflow: "hidden" })) probe.style.setProperty(property, value, "important");
+    container.append(probe);
+    try {
+      contentSized = contentBox(container).w > actual.w;
+      cache.set(container, contentSized);
+    } finally {
+      probe.remove();
+    }
+  }
+  return contentSized;
+}
+
 class MeasurementError extends Error {}
 class PptxMarkerPaintError extends MeasurementError {
   constructor(context: string, detail: string) {
@@ -395,6 +433,7 @@ function union(rects: readonly Rect[]): Rect | null {
 }
 
 class Measurement {
+  private readonly slotContentSized = new WeakMap<Element, boolean>();
   private readonly styles = new Map<Element, CSSStyleDeclaration>();
   private readonly colors = new Map<string, MeasuredColor>();
   private readonly normalLineHeights = new Map<string, number>();
@@ -645,9 +684,10 @@ class Measurement {
           throw new Error("inline slots require boundary comments for fragment content");
         }
       }
-      const fragments = Array.from(sources.values(), (fragment) => this.fragment(fragment, accepts === "image"));
-      const frame = union(roots.map((root) => this.slotFrame(root, accepts === "inline")));
+      const imageSlot = accepts === "image";
+      const frame = union(roots.map((root) => this.slotFrame(root, accepts === "inline", imageSlot)));
       if (frame === null) throw new Error("Slot has no DOM frame roots");
+      const fragments = Array.from(sources.values(), (fragment) => this.fragment(fragment, imageSlot, frame));
       return { name, frame, fragments };
     });
   }
@@ -668,21 +708,41 @@ class Measurement {
     return rect.w > 0 && rect.h > 0;
   }
 
-  private slotFrame(element: Element, inline: boolean): Rect {
-    // Slot geometry is layout-determined. Inline slots start at their block
-    // ancestor even when the span has no box; other slots use their border box
-    // or the nearest box-generating ancestor's content box, never fragment ink.
-    if (!inline && this.generatesBox(element)) return this.rect(element);
-    let block = element.parentElement;
-    while (block && this.slide.contains(block)) {
-      if (this.generatesBox(block) && (!inline || !this.style(block).display.startsWith("inline"))) {
-        const frame = this.contentBox(block);
-        if (frame.w > 0 && frame.h > 0) return frame;
-      }
-      if (block === this.slide) break;
-      block = block.parentElement;
+  /**
+   * Text-frame heuristic with a definite slide-wide probe. An intrinsic-minimum
+   * track item (1fr, or flex: 1 with min-width: auto) can grow under the probe and
+   * climb to its container. A content-sized candidate's max-width is not kept as
+   * the frame width. These limits affect placeholder editing room only: signed
+   * paragraph margins and shape extension preserve rendered text positions.
+   * With max-width on a content-sized wrapper, the frame can differ between
+   * slides of one layout depending on whether the text reaches the maximum.
+   * Rendering stays exact; such slides carry a per-slide a:xfrm.
+   */
+  private slotFrame(element: Element, inline: boolean, imageSlot: boolean): Rect {
+    const guards: Element[] = [];
+    for (let ancestor: Element | null = element; ancestor && this.slide.contains(ancestor); ancestor = ancestor.parentElement) {
+      guards.push(ancestor);
+      if (ancestor === this.slide) break;
     }
-    throw new Error("Slot has no frame ancestor inside its slide");
+    const range = this.doc.createRange();
+    range.selectNodeContents(element);
+    return guardMeasurementProbes([range], guards, { slide: this.slide, inlineSlot: inline }, () => {
+      // Inline slots start at their block ancestor. Text-accepting slots also
+      // skip content-sized candidates, stopping at the slide.
+      let candidate = inline ? element.parentElement : element;
+      while (candidate && this.slide.contains(candidate)) {
+        if (this.generatesBox(candidate) && (!inline || !this.style(candidate).display.startsWith("inline"))) {
+          const frame = this.contentBox(candidate);
+          if (frame.w > 0 && frame.h > 0 && (candidate === this.slide || imageSlot
+            || this.style(candidate).display === "table-cell"
+            || !isContentSized(candidate, frame, this.contentBox(this.slide).w,
+              (element) => this.contentBox(element), this.slotContentSized))) return frame;
+        }
+        if (candidate === this.slide) break;
+        candidate = candidate.parentElement;
+      }
+      throw new Error("Slot has no frame ancestor inside its slide");
+    });
   }
 
   private contentBox(element: Element): Rect {
@@ -696,7 +756,7 @@ class Measurement {
     };
   }
 
-  private fragment(source: FragmentSource, imageSlot: boolean): MeasuredFragment {
+  private fragment(source: FragmentSource, imageSlot: boolean, body: Rect): MeasuredFragment {
     return this.within(`fragment ${source.id}`, () => {
       this.fragmentClipsText = false;
       const guards = source.roots.length ? source.roots : Array.from(new Set(source.ranges.map((range) => {
@@ -704,7 +764,7 @@ class Measurement {
         const element = node.nodeType === Node.ELEMENT_NODE ? node as Element : node.parentElement!;
         return element.closest("[data-peitho-slot]")!;
       })));
-      const walker = new TextMeasurement(this, guards, source);
+      const walker = new TextMeasurement(this, guards, source, body);
       const first = source.roots[0] ?? source.ranges[0]?.startContainer as Element;
       const element = first.nodeType === Node.ELEMENT_NODE ? first as Element : first.parentElement!;
       const raster = source.roots.some((root) => root.hasAttribute("data-peitho-pptx-raster"));
@@ -733,7 +793,7 @@ class Measurement {
         if (src === null) throw new Error("picture img is missing src");
         content = { kind: "picture", src };
       } else {
-        content = { kind: "text", paragraphs: walker.read(source) };
+        content = { kind: "text", paragraphs: walker.read(source), textEndPx: 0 };
       }
       const rects = source.roots.filter((root) => this.generatesBox(root)).map((root) => this.rect(root));
       for (const range of source.ranges) {
@@ -748,7 +808,10 @@ class Measurement {
       const bounds = union(rects);
       const hidden = walker.unpainted || source.roots.some((root) => !this.painted(root));
       const rect = hidden || bounds === null || bounds.w <= 0 || bounds.h <= 0 ? null : bounds;
-      if (content.kind === "text" && rect !== null) walker.place(rect);
+      if (content.kind === "text") {
+        if (rect === null) content.paragraphs = [];
+        else content.textEndPx = walker.place(rect);
+      }
       const measured: MeasuredFragment = {
         id: source.id, rect,
         box: rect === null || source.ranges.length || source.roots.length !== 1 ? this.emptyBox() : this.box(element),
@@ -844,6 +907,7 @@ class Measurement {
       const wireType = authoredType === "lower-latin" ? "lower-alpha" : authoredType === "upper-latin" ? "upper-alpha" : authoredType;
       const type = supported.find((type) => type === wireType);
       const paint: ListMarkerKind = isListItem(element) && !image && normal && type
+        && this.normalizedTextAlign(style) === "left" && style.listStylePosition === "outside"
         && ["font-family", "font-size", "font-weight", "font-style"].every((property) =>
           markerStyle.getPropertyValue(property) === style.getPropertyValue(property))
         && (!numberedMarker(type) || (!this.hasListCounterOverride(element)
@@ -1403,7 +1467,13 @@ class Measurement {
     throw new Error("paragraph has no block container");
   }
 
-  measureLines(pending: PendingParagraph[], guards: Element[]): LineBox[] {
+  measureLines(pending: PendingParagraph[], guards: Element[], body: Rect): LineBox[] {
+    for (const entry of pending) {
+      const origin = entry.body ?? body;
+      const container = this.contentBox(this.blockContainer(entry.source.element));
+      entry.paragraph.marginLeftPx = container.x - origin.x;
+      entry.paragraph.marginRightPx = origin.x + origin.w - (container.x + container.w);
+    }
     return measureLineBoxes(pending.map((entry, index) => ({ ...entry,
       hasText: entry.paragraph.runs.some((run) => run.text.length > 0),
       noLine: !entry.paragraph.runs.length && entry.paragraph.list !== null && !entry.paragraph.list.continuation
@@ -1419,13 +1489,11 @@ class Measurement {
     });
   }
 
-  paragraph(source: ParagraphSource, runs: MeasuredRun[], rects: DOMRect[]): MeasuredParagraph {
+  paragraph(source: ParagraphSource, runs: MeasuredRun[]): MeasuredParagraph {
     const style = this.style(source.element);
     const align = this.textAlign(style);
-    const left = source.range && rects.length
-      ? Math.min(...rects.map((rect) => rect.left)) - this.origin.left : this.contentBox(source.element).x;
-    return { align, level: 0, list: null,
-      marginLeftPx: left, spaceBeforePx: 0, linePitchPx: 0, runs };
+    return { align, level: 0, list: null, softWrapped: true,
+      marginLeftPx: 0, marginRightPx: 0, spaceBeforePx: 0, linePitchPx: 0, runs };
   }
 
   private normalizedTextAlign(style: CSSStyleDeclaration): MeasuredParagraph["align"] | null {
@@ -1521,7 +1589,6 @@ function quotedContent(content: string): string | null {
 class RunBuilder {
   private readonly runs: MeasuredRun[] = [];
   private breaks = 0;
-  private terminal: "text" | "br" | null = null;
   private space: Omit<MeasuredRun, "text" | "breakBefore"> | null = null;
 
   private push(text: string, style: MeasuredRunStyle, href: string | null): void {
@@ -1530,7 +1597,6 @@ class RunBuilder {
     this.space = null;
     this.runs.push({ text, style, href, breakBefore: this.breaks });
     this.breaks = 0;
-    this.terminal = null;
   }
 
   private collapse(text: string, style: MeasuredRunStyle, href: string | null): void {
@@ -1540,16 +1606,15 @@ class RunBuilder {
     if (collapsed.endsWith(" ")) this.space = { style, href };
   }
 
-  lineBreak(kind: "text" | "br"): void {
+  lineBreak(): void {
     this.breaks += 1;
     this.space = null;
-    this.terminal = kind;
   }
 
   text(text: string, style: MeasuredRunStyle, href: string | null, collapse: string, code: boolean): void {
     if (code || ["preserve", "break-spaces", "preserve-breaks"].includes(collapse)) {
       text.split(/\r\n|[\n\r]/).forEach((part, index) => {
-        if (index) this.lineBreak("text");
+        if (index) this.lineBreak();
         if (collapse === "preserve-breaks" && !code) this.collapse(part, style, href);
         else this.push(part, style, href);
       });
@@ -1557,9 +1622,9 @@ class RunBuilder {
     else this.collapse(text, style, href);
   }
 
-  finish(style: () => MeasuredRunStyle, code: boolean, record: (style: MeasuredRunStyle) => void): MeasuredRun[] {
-    // One terminal br/pre newline is inert in Chrome, even in a syntax span.
-    if (this.breaks && (this.terminal === "br" || (code && this.terminal === "text"))) this.breaks -= 1;
+  finish(style: () => MeasuredRunStyle, record: (style: MeasuredRunStyle) => void): MeasuredRun[] {
+    // One terminal br or preserved newline is inert in Chrome, even in a syntax span.
+    if (this.breaks) this.breaks -= 1;
     if (this.breaks) this.runs.push({ text: "", style: style(), href: null, breakBefore: this.breaks });
     const merged: MeasuredRun[] = [];
     for (const run of this.runs) {
@@ -1578,11 +1643,13 @@ class TextMeasurement {
   unpainted = false;
   readonly rangeGeometry = new Map<Range, RangeGeometry>();
   private readonly paragraphs: MeasuredParagraph[] = [];
+  private textBottom: number | undefined;
   private readonly itemCounts = new Map<Element, number>();
   private readonly startedLists = new Map<Element, ListMarkerKind["style"]>();
   private readonly pending: PendingParagraph[] = [];
   private root!: Element;
-  constructor(private readonly measurement: Measurement, private readonly guards: Element[], private readonly source: FragmentSource) {}
+  constructor(private readonly measurement: Measurement, private readonly guards: Element[],
+    private readonly source: FragmentSource, private readonly body: Rect) {}
 
   read(source: FragmentSource): MeasuredParagraph[] {
     for (const root of source.roots) {
@@ -1608,13 +1675,16 @@ class TextMeasurement {
     const style = this.measurement.style(element);
     const entries = this.pending.slice(start);
     const left = rect.x + px(style.paddingLeft, "cell padding-left");
-    for (const { paragraph } of entries) paragraph.marginLeftPx -= left;
+    const right = rect.x + rect.w - px(style.paddingRight, "cell padding-right");
+    for (const entry of entries) {
+      entry.body = { x: left, y: rect.y, w: right - left, h: rect.h };
+    }
     entries[0].cellTop = rect.y + px(style.paddingTop, "cell padding-top");
     return entries.map(({ paragraph }) => paragraph);
   }
 
   finish(): void {
-    const boxes = this.measurement.measureLines(this.pending, this.guards);
+    const boxes = this.measurement.measureLines(this.pending, this.guards, this.body);
     let previous: number | undefined;
     for (const [index, entry] of this.pending.entries()) {
       const { paragraph, cellTop, source } = entry;
@@ -1623,16 +1693,15 @@ class TextMeasurement {
       const gap = top - (cellTop ?? previous ?? 0);
       paragraph.spaceBeforePx = cellTop !== undefined && gap < 0 && gap > -CELL_PADDING_ROUNDING_PX ? 0 : gap;
       previous = bottom;
+      this.textBottom = bottom;
       if (source.range) Object.assign(this.rangeGeometry.get(source.range)!, { top, bottom });
     }
   }
 
-  /** Apply the final fragment union after every probe has been removed. */
-  place(origin: Pick<Rect, "x" | "y">): void {
-    for (const [index, paragraph] of this.paragraphs.entries()) {
-      paragraph.marginLeftPx -= origin.x;
-      if (index === 0) paragraph.spaceBeforePx -= origin.y;
-    }
+  /** Vertical offsets use the fragment union; columns already use the body box. */
+  place(origin: Pick<Rect, "y">): number {
+    if (this.paragraphs[0]) this.paragraphs[0].spaceBeforePx -= origin.y;
+    return this.textBottom === undefined ? 0 : this.textBottom - origin.y;
   }
 
   private block(element: Element, code = false, listOwnership = true): void {
@@ -1693,7 +1762,8 @@ class TextMeasurement {
       if (node.nodeType === Node.ELEMENT_NODE) {
         this.measurement.assertTextElement(element);
         if (element.matches("br")) {
-          builder.lineBreak("br");
+          if (!element.getClientRects().length) return;
+          builder.lineBreak();
           const range = element.ownerDocument.createRange();
           range.selectNode(element);
           const boxes = Array.from(range.getClientRects());
@@ -1715,7 +1785,7 @@ class TextMeasurement {
       }
     };
     source.nodes.forEach(visit);
-    return { runs: builder.finish(() => style(source.element), source.code,
+    return { runs: builder.finish(() => style(source.element),
       (runStyle) => this.measurement.recordRunStyle(runStyle)), rects, excludedRects, glyphs,
       revealSkipped };
   }
@@ -1724,8 +1794,15 @@ class TextMeasurement {
     if (this.measurement.style(source.element).direction === "rtl") {
       throw new Error("right-to-left text is not supported by pptx export yet");
     }
+    if (this.measurement.style(source.element).textAlignLast !== "auto") throw new Error("text-align-last is not supported by pptx export yet");
     const { runs, rects, excludedRects, glyphs, revealSkipped } = this.readRuns(source);
-    const paragraph = this.measurement.paragraph(source, runs, glyphs);
+    const paragraph = this.measurement.paragraph(source, runs);
+    const forcedLines = 1 + runs.reduce((total, run) => total + run.breakBefore, 0);
+    const { count: lines, ambiguous } = textLineGeometry(rects, excludedRects);
+    // Missing/non-finite geometry cannot prove the absence of a soft wrap.
+    const uncertain = ambiguous || glyphs.some((rect) => ![rect.top, rect.bottom, rect.height].every(Number.isFinite))
+      || (runs.length > 0 && lines < forcedLines);
+    paragraph.softWrapped = uncertain || lines > forcedLines;
     if (source.range) this.rangeGeometry.set(source.range, {
       rects: revealSkipped ? glyphs : Array.from(source.range.getClientRects()), top: 0, bottom: 0
     });

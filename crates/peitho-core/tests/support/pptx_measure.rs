@@ -168,7 +168,7 @@ pub fn paragraph(text: &str) -> Value {
             r
         })
         .collect();
-    json!({"align": "left", "level": 0, "list": null, "marginLeftPx": 0.0,
+    json!({"align": "left","softWrapped":false, "level": 0, "list": null, "marginLeftPx": 0.0,"marginRightPx":0,
         "spaceBeforePx": 0.0, "linePitchPx": 30.31, "runs": runs})
 }
 
@@ -183,12 +183,49 @@ pub fn text(text: &str) -> Value {
     json!({"kind": "text", "paragraphs": [paragraph(text)]})
 }
 
+fn fragment_rect() -> Value {
+    json!({"x":28.5,"y":52.25,"w":592.0,"h":100.0})
+}
+
+fn text_end(content: &Value) -> f64 {
+    content["paragraphs"]
+        .as_array()
+        .map_or(30.31, |paragraphs| {
+            paragraphs
+                .iter()
+                .map(|p| {
+                    p["spaceBeforePx"].as_f64().unwrap()
+                        + p["linePitchPx"].as_f64().unwrap()
+                            * (1.0
+                                + p["runs"]
+                                    .as_array()
+                                    .unwrap()
+                                    .iter()
+                                    .map(|r| r["breakBefore"].as_u64().unwrap() as f64)
+                                    .sum::<f64>())
+                })
+                .sum()
+        })
+}
+
 pub fn fragment(id: &str, content: Value) -> Value {
-    json!({"id": id, "rect": rect(), "content": content, "decorations": [],
+    json!({"id": id, "rect": fragment_rect(), "content": content, "decorations": [],
         "box": {"fill": null, "border": null, "radiusPx": 0.0, "ownership": "shape"}})
 }
 
-pub fn slot(name: &str, fragments: Vec<Value>) -> Value {
+pub fn slot(name: &str, mut fragments: Vec<Value>) -> Value {
+    let mut next_y = 52.25;
+    for fragment in &mut fragments {
+        if fragment["rect"].is_null() {
+            continue;
+        }
+        let end = text_end(&fragment["content"]);
+        if fragment["rect"] == fragment_rect() {
+            fragment["rect"]["y"] = json!(next_y);
+            fragment["rect"]["h"] = json!(end.max(1.0));
+        }
+        next_y = fragment["rect"]["y"].as_f64().unwrap() + end + 12.0;
+    }
     let frame = if fragments.is_empty() {
         Value::Null
     } else {
@@ -227,6 +264,13 @@ pub fn measurement(mut pages: Vec<Value>) -> PptxMeasurement {
     for page in &mut pages {
         let key = page["key"].as_str().unwrap().to_owned();
         for slot in page["slots"].as_array_mut().unwrap() {
+            for fragment in slot["fragments"].as_array_mut().unwrap() {
+                let boxless = fragment["rect"].is_null();
+                let content = &mut fragment["content"];
+                if content["kind"] == "text" && content.get("textEndPx").is_none() {
+                    content["textEndPx"] = json!(if boxless { 0.0 } else { text_end(content) });
+                }
+            }
             if slot["frame"].is_null()
                 && retained.contains(&(key.clone(), slot["name"].as_str().unwrap().to_owned()))
             {

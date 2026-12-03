@@ -41,6 +41,7 @@ fn pptx_slot_geometry_distinguishes_inheritance_override_no_frame_and_no_placeho
         })
         .collect();
     pages[2]["slots"][1]["frame"]["x"] = json!(100);
+    pages[2]["slots"][1]["fragments"][0]["rect"]["x"] = json!(108);
     let measured = m::measurement(pages);
     let captured = capture(&deck, &measured);
     let (derived, diagnostics) = layout::derive(&captured).unwrap();
@@ -54,7 +55,12 @@ fn pptx_slot_geometry_distinguishes_inheritance_override_no_frame_and_no_placeho
     );
     assert_eq!(
         derived.pages()[2].slots()[1].geometry(),
-        SlotGeometry::Override(Rect::from_px(measured.pages[2].slots[1].frame.unwrap()).unwrap())
+        SlotGeometry::Override(Rect {
+            x: 952500,
+            y: 497681,
+            width: 5715000,
+            height: 838200
+        })
     );
     for page in derived.pages() {
         assert_eq!(page.slots()[2].geometry(), SlotGeometry::NoPlaceholder);
@@ -78,32 +84,45 @@ fn pptx_boxless_fragment_frame_remains_absent_through_derivation() {
     let mut page = m::page("slide-1", 0, vec![], vec![]);
     page["slots"][0]["fragments"][0]["rect"] = json!(null);
     page["slots"][0]["fragments"][0]["content"] = m::text("");
-    page["slots"][0]["fragments"][0]["content"]["paragraphs"][0]["runs"] = json!([]);
+    page["slots"][0]["fragments"][0]["content"]["paragraphs"] = json!([]);
     let measured = m::measurement(vec![page]);
     let captured = capture(&deck, &measured);
     let derived = layout::derive(&captured).unwrap().0;
-    let layout::ContentOverrides::BoxlessText(paragraphs) =
+    let layout::ContentOverrides::BoxlessText =
         derived.pages()[0].slots()[0].fragments()[0].content()
     else {
         panic!("non-text-bearing boxless text retained")
     };
-    assert_eq!(paragraphs.len(), 1);
-    assert!(paragraphs[0].runs().is_empty());
+    assert_eq!(derived.pages()[0].slots()[0].paragraphs().count(), 0);
 }
 
 #[test]
 fn pptx_visible_content_variants_carry_required_frames() {
-    let deck = m::render(m::RICH);
-    let measured = m::rich();
+    // Keep native tables/pictures/raster design coverage in independent slots:
+    // text mixed with non-text now requires Task 14's shape split.
+    let source = m::RICH.replace(
+        "Text with `code` and [link](https://example.com).\n\n> Quote.\n\n",
+        "",
+    );
+    let deck = m::render(&source);
+    let mut measured = m::rich();
+    measured.pages[0].slots[1].fragments.drain(..2);
+    for (index, fragment) in measured.pages[0].slots[1].fragments.iter_mut().enumerate() {
+        fragment.id = format!("body:{index}");
+    }
     let captured = capture(&deck, &measured);
     let derived = layout::derive(&captured).unwrap().0;
-    for (slot, fragment) in [(0, 0), (1, 0), (1, 2), (1, 3), (2, 0), (3, 0), (3, 1)] {
-        let frame: Rect = match derived.pages()[0].slots()[slot].fragments()[fragment].content() {
-            layout::ContentOverrides::Text { frame, .. }
-            | layout::ContentOverrides::Table { frame, .. }
+    for (slot, fragment) in [(0, 0), (1, 0), (1, 1), (2, 0), (3, 0), (3, 1)] {
+        let content = &derived.pages()[0].slots()[slot].fragments()[fragment];
+        let frame: Rect = match content.content() {
+            layout::ContentOverrides::Text { paragraphs } => {
+                assert!(!paragraphs.is_empty());
+                content.box_style().frame().unwrap()
+            }
+            layout::ContentOverrides::Table { frame, .. }
             | layout::ContentOverrides::Picture { frame, .. }
             | layout::ContentOverrides::Raster { frame, .. } => *frame,
-            layout::ContentOverrides::BoxlessText(_) => panic!("visible content requires a frame"),
+            layout::ContentOverrides::BoxlessText => panic!("visible content requires a frame"),
         };
         assert_eq!(
             frame,
@@ -450,7 +469,12 @@ fn pptx_empty_slots_do_not_outvote_one_filled_body_on_four_pages() {
         .unwrap();
     assert_eq!(
         body.frame,
-        Rect::from_px(measured.pages[0].slots[1].frame.unwrap()).unwrap()
+        Rect {
+            x: 195263,
+            y: 497681,
+            width: 5715000,
+            height: 838200
+        }
     );
     assert!(derived
         .pages()
@@ -506,6 +530,7 @@ fn pptx_layout_modes_count_fully_revealed_slides_once_despite_nine_steps() {
                 .collect();
             let mut page = m::page("stepped", step, body, vec![]);
             page["slots"][0]["frame"]["x"] = json!(if step == 9 { 100 } else { 50 });
+            page["slots"][0]["fragments"][0]["rect"]["x"] = json!(if step == 9 { 108 } else { 58 });
             page["slots"][0]["fragments"][0]["content"]["paragraphs"][0]["runs"][0]["text"] =
                 json!("S");
             page["slots"][0]["fragments"][0]["content"]["paragraphs"][0]["runs"][0]["style"]
@@ -522,6 +547,7 @@ fn pptx_layout_modes_count_fully_revealed_slides_once_despite_nine_steps() {
             vec![],
         );
         page["slots"][0]["frame"]["x"] = json!(200);
+        page["slots"][0]["fragments"][0]["rect"]["x"] = json!(208);
         page["slots"][0]["fragments"][0]["content"]["paragraphs"][0]["runs"][0]["text"] =
             json!("P");
         page["rootStyle"]["style"]["fontFamily"] = json!("Plain Root");
@@ -783,7 +809,7 @@ fn pptx_absent_placeholder_style_uses_modal_root_metrics_and_font() {
         vec![m::fragment(
             "code:0",
             json!({"kind":"text","paragraphs":[{
-                "align":"left","level":0,"list":null,"marginLeftPx":0,"spaceBeforePx":0,"linePitchPx":30.31,"runs":[]
+                "align":"left","softWrapped":false,"level":0,"list":null,"marginLeftPx":0,"marginRightPx":0,"spaceBeforePx":0,"linePitchPx":30.31,"runs":[]
             }]}),
         )],
     );

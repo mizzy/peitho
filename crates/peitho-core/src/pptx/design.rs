@@ -52,7 +52,7 @@ impl std::error::Error for InvalidDesignValue {
     }
 }
 
-fn is_xml_character(character: char) -> bool {
+pub(super) fn is_xml_character(character: char) -> bool {
     matches!(character, '\t' | '\n' | '\r' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}')
 }
 
@@ -370,6 +370,34 @@ bounded_value!(
     "Opacity in 1/1000-percent units.",
     "alpha {} is outside 0..=100000"
 );
+bounded_value!(
+    CornerAdjustment,
+    u32,
+    0..=50000,
+    "A rounded rectangle's radius as a fraction of its shorter side.",
+    "corner adjustment {} is outside 0..=50000"
+);
+bounded_value!(
+    Baseline,
+    i32,
+    -100000..=100000,
+    "Text baseline displacement in 1/1000-percent units.",
+    "baseline {} is outside -100000..=100000"
+);
+
+impl CornerAdjustment {
+    pub(super) fn for_frame(radius: EmuExtent, frame: Rect) -> Self {
+        let side = frame.width.min(frame.height);
+        let value = if side == 0 {
+            0
+        } else {
+            // CSS limits corner radii to half the box's shorter side.
+            ((u64::from(radius.get()) * 100000 + u64::from(side) / 2) / u64::from(side)).min(50000)
+                as u32
+        };
+        Self::new(value).expect("clamped corner adjustment")
+    }
+}
 
 macro_rules! measurement_constructor {
     ($name:ident, $storage:ty, $method:ident, $scale:expr, $field:literal) => {
@@ -551,6 +579,7 @@ pub enum Bullet {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TextStyle {
     pub font_size: FontSize,
+    pub letter_spacing: LetterSpacing,
     pub color: RgbColor,
     pub bold: bool,
     pub italic: bool,

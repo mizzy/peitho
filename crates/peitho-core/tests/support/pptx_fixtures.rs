@@ -1,10 +1,10 @@
 //! Shared design fixtures for package, schema, and visual checks.
 
 use peitho_core::pptx::design::{
-    self, Bullet, BulletCharacter, DesignInput, FontPair, FontSize, LayoutInput, LineSpacing, Name,
-    OpaqueColor, PageNumberInput, ParagraphIndent, PlaceholderContent, PlaceholderInput,
-    PlaceholderKind, PngBytes, Rect, RgbColor, SlideSize, TextAlignment, TextSpacing, TextStyle,
-    TextStyles, ThemeColors, ThemeFonts, ThemeInput, Typeface,
+    self, Bullet, BulletCharacter, DesignInput, FontPair, FontSize, LayoutInput, LetterSpacing,
+    LineSpacing, Name, OpaqueColor, PageNumberInput, ParagraphIndent, PlaceholderContent,
+    PlaceholderInput, PlaceholderKind, PngBytes, Rect, RgbColor, SlideSize, TextAlignment,
+    TextSpacing, TextStyle, TextStyles, ThemeColors, ThemeFonts, ThemeInput, Typeface,
 };
 
 // A real 1x1 RGB PNG, so the fixture can also be opened by desktop renderers.
@@ -22,6 +22,7 @@ const GROUP: &str = concat!(
 pub fn text_style() -> TextStyle {
     TextStyle {
         font_size: FontSize::new(2400).unwrap(),
+        letter_spacing: LetterSpacing::new(0).unwrap(),
         color: RgbColor::new(0x12, 0x34, 0x56),
         bold: false,
         italic: false,

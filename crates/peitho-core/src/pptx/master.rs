@@ -1,5 +1,6 @@
 //! Presentation, theme, and master bodies derived solely from the design.
 
+use super::design::Name;
 use super::design::{
     Bullet, DesignInput, FontPair, FontSize, LineSpacing, ParagraphIndent, Rect, TextAlignment,
     TextSpacing, TextStyle, TextStyles, ThemeInput, NOTES_BODY_INDEX,
@@ -75,7 +76,13 @@ pub(super) fn notes_master(input: &DesignInput) -> String {
             Some(&styles),
         ),
     ] {
-        shapes.push_str(&shape_xml(label, index, kind, frame, text_styles));
+        shapes.push_str(&shape_xml(
+            &Name::new(label).expect("static XML name"),
+            index,
+            kind,
+            frame,
+            text_styles,
+        ));
     }
     format!("<p:cSld>{}<p:spTree>{GROUP}{shapes}</p:spTree></p:cSld>{COLOR_MAP}<p:notesStyle>{}</p:notesStyle>", background(input), text_styles(&styles))
 }
@@ -93,6 +100,7 @@ fn notes_default_style(input: &DesignInput) -> TextStyle {
     const POWERPOINT_NOTES_FONT_SIZE: u32 = 1200;
     TextStyle {
         font_size: FontSize::new(POWERPOINT_NOTES_FONT_SIZE).expect("notes default is in range"),
+        letter_spacing: super::design::LetterSpacing::new(0).expect("notes use normal spacing"),
         color: input.theme().colors.dark1.into(),
         bold: false,
         italic: false,
@@ -123,7 +131,7 @@ pub(super) fn text_styles(styles: &TextStyles) -> String {
     let mut xml = String::new();
     for (level, style) in styles.levels() {
         let level = level.number();
-        xml.push_str(&format!("<a:lvl{level}pPr algn=\"{}\" marL=\"{}\" indent=\"{}\"><a:lnSpc><a:spcPts val=\"{}\"/></a:lnSpc><a:spcBef><a:spcPts val=\"{}\"/></a:spcBef>", style.alignment.as_str(), style.indent.margin_left(), style.indent.first_line(), style.line_spacing.get(), style.space_before.get()));
+        xml.push_str(&format!("<a:lvl{level}pPr algn=\"{}\" marL=\"{}\" marR=\"0\" indent=\"{}\"><a:lnSpc><a:spcPts val=\"{}\"/></a:lnSpc><a:spcBef><a:spcPts val=\"{}\"/></a:spcBef>", style.alignment.as_str(), style.indent.margin_left(), style.indent.first_line(), style.line_spacing.get(), style.space_before.get()));
         if let Some(color) = style.bullet_color {
             xml.push_str(&format!("<a:buClr>{}</a:buClr>", color_xml(color)));
         }
@@ -131,7 +139,7 @@ pub(super) fn text_styles(styles: &TextStyles) -> String {
             Bullet::None => xml.push_str("<a:buNone/>"),
             Bullet::Character(character) => xml.push_str(&format!(
                 "<a:buChar char=\"{}\"/>",
-                xml_attribute(&character.get().to_string())
+                xml_attribute(&character)
             )),
             Bullet::AutoNumber { scheme, start_at } => xml.push_str(&format!(
                 "<a:buAutoNum type=\"{}\" startAt=\"{}\"/>",
@@ -147,10 +155,11 @@ pub(super) fn text_styles(styles: &TextStyles) -> String {
 
 pub(super) fn run_properties(style: &TextStyle, tag: &str) -> String {
     format!(
-        "<a:{tag} sz=\"{}\" b=\"{}\" i=\"{}\"><a:solidFill>{}</a:solidFill>{}</a:{tag}>",
+        "<a:{tag} sz=\"{}\" b=\"{}\" i=\"{}\" spc=\"{}\"><a:solidFill>{}</a:solidFill>{}</a:{tag}>",
         style.font_size.get(),
         u8::from(style.bold),
         u8::from(style.italic),
+        style.letter_spacing.get(),
         color_xml(style.color),
         fonts(&style.fonts, false)
     )
@@ -171,13 +180,13 @@ pub(super) fn color_xml(color: super::design::RgbColor) -> String {
 fn fonts(fonts: &FontPair, complex_script: bool) -> String {
     let mut xml = format!(
         "<a:latin typeface=\"{}\"/><a:ea typeface=\"{}\"/>",
-        xml_attribute(fonts.latin.as_str()),
-        xml_attribute(fonts.east_asian.as_str())
+        xml_attribute(&fonts.latin),
+        xml_attribute(&fonts.east_asian)
     );
     if complex_script {
         xml.push_str(&format!(
             "<a:cs typeface=\"{}\"/>",
-            xml_attribute(fonts.latin.as_str())
+            xml_attribute(&fonts.latin)
         ));
     }
     xml

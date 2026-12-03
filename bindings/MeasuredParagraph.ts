@@ -10,6 +10,12 @@ import type { TextAlign } from "./TextAlign";
  */
 export type MeasuredParagraph = { align: TextAlign, 
 /**
+ * True when Range text geometry has more distinct line positions than
+ * one plus the runs' forced breakBefore total. Uncertain geometry is true.
+ * Required on every paragraph, including table cells and empty paragraphs.
+ */
+softWrapped: boolean, 
+/**
  * Zero for non-list paragraphs; otherwise zero-based list nesting depth,
  * retained even beyond DrawingML's nine levels.
  * Each visible footnote entry starts a level-0, non-continuation list paragraph;
@@ -23,17 +29,22 @@ level: number,
  */
 list: ListMarker | null, 
 /**
- * Finite and nonnegative, in CSS pixels. Distance from the fragment rect's
- * left edge (for a cell, rect.x + padding.l) to the paragraph's text start
- * edge: the line box's content left edge for LTR, excluding any list marker.
- * A cell's origin is its rect inset only by reported padding, so its border
- * appears in marginLeftPx/spaceBeforePx. Positions pass through unchanged;
- * negative wire values fail validation.
- * Lists carry their text indentation here; the list marker carries its
- * separate hanging offset.
- * CSS text-indent is not represented.
+ * Finite signed CSS-pixel distance from the text body box's left edge to
+ * the paragraph's block container content-left, excluding its list marker.
+ * The body box is MeasuredSlot.frame for slot text, or the cell rect inset
+ * only by its padding for a cell (so borders remain in paragraph margins).
+ * Inline-slot ranges use their block container's actual content-left.
+ * Blockquote/list padding is included. A negative margin extends the shared shape left;
+ * list hanging is part of the same extension. CSS text-indent is not represented.
  */
 marginLeftPx: number, 
+/**
+ * Finite signed CSS-pixel distance from the paragraph's block container
+ * content-right to the text body box's right edge, measured unconditionally.
+ * Negative values extend the shared shape right. Derivation widens unwrapped
+ * columns without moving their alignment anchor; marL/marR use extended edges.
+ */
+marginRightPx: number, 
 /**
  * Finite and nonnegative, in CSS pixels. For the first paragraph, distance
  * from the fragment rect's top (for a cell, rect.y + padding.t) to its
@@ -63,7 +74,8 @@ marginLeftPx: number,
  * inverted extents, changes to content rect count/top/height (ignoring
  * zero-size probe rects), root top/height or slide scrollHeight are errors.
  * Kerning across inline-slot probe edges may shift glyphs horizontally;
- * horizontal geometry uses glyph rects captured before insertion.
+ * the fragment's horizontal glyph bounds use rects captured before insertion.
+ * Paragraph column margins always use the block container's content box.
  * Empty element paragraphs use their content-box start/end, except the
  * zero-height list parent described above. Only when subtracting a cell's
  * padding-inset origin, offsets in (-1/32, 0) px are reported as zero:

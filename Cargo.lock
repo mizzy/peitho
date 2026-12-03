@@ -1834,6 +1834,7 @@ dependencies = [
  "png",
  "predicates",
  "qrcodegen",
+ "roxmltree",
  "serde",
  "serde_json",
  "sha2",
@@ -1843,6 +1844,7 @@ dependencies = [
  "tiny_http",
  "tungstenite",
  "url",
+ "zip",
 ]
 
 [[package]]

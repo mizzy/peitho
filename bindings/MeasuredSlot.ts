@@ -4,12 +4,13 @@ import type { Rect } from "./Rect";
 
 export type MeasuredSlot = { name: string, 
 /**
- * The slot's border box, or its nearest box-generating ancestor's content
- * box inside the slide when it generates no positive-size box (e.g.
- * display: contents, zero width or zero height). Skip ancestors without a
- * positive-size content box as well.
- * Inline slots always use their nearest box-generating block ancestor's
- * content box, regardless of the span's box. The slide is the last resort.
+ * The content box of the slot element, or of its nearest ancestor that
+ * generates a box with positive content extent (excluding border and
+ * padding). Inline slots start at their block ancestor, regardless of the
+ * span's box. Skip boxless and zero-extent candidates inside the slide.
+ * For text-accepting slots (all accepts except image), also skip
+ * content-sized candidates. The slide is the last resort and is never
+ * content-sized for this purpose.
  * Only IR-empty slots deleted by ordinary rendering have an explicit null;
  * reveal-hidden fragments do not remove a slot's layout-determined frame.
  * Non-null frames must be finite, with strictly positive width and height.

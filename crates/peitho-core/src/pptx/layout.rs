@@ -4,8 +4,8 @@ mod derivation;
 pub use derivation::*;
 
 use super::design::{
-    LayoutInput, Name, Placeholder, PlaceholderContent, PlaceholderKind, PngBytes, Rect,
-    TextStyles, SLIDE_NUMBER_NAME,
+    is_xml_character, BulletCharacter, LayoutInput, Name, Placeholder, PlaceholderContent,
+    PlaceholderKind, PngBytes, Rect, TextStyles, Typeface, SLIDE_NUMBER_NAME,
 };
 use super::master;
 use super::package::{MediaKind, PartWriter};
@@ -66,7 +66,7 @@ pub(super) struct PreparedLayout<'input> {
 }
 
 pub(super) struct LayoutBody<'input> {
-    name: String,
+    name: EscapedXml,
     shapes: String,
     background_png: Option<&'input PngBytes>,
 }
@@ -128,7 +128,7 @@ pub(super) fn prepare(input: &LayoutInput) -> PreparedLayout<'_> {
     }
     PreparedLayout {
         body: LayoutBody {
-            name: xml_attribute(input.name().as_str()),
+            name: xml_attribute(input.name()),
             shapes,
             background_png: input.background_png(),
         },
@@ -139,7 +139,7 @@ pub(super) fn prepare(input: &LayoutInput) -> PreparedLayout<'_> {
 
 fn placeholder_shape(placeholder: &Placeholder) -> String {
     shape_xml(
-        placeholder.name.as_str(),
+        &placeholder.name,
         placeholder.index,
         placeholder.kind.into(),
         placeholder.frame,
@@ -148,7 +148,7 @@ fn placeholder_shape(placeholder: &Placeholder) -> String {
 }
 
 pub(super) fn shape_xml(
-    name: &str,
+    name: &Name,
     index: u32,
     kind: PlaceholderType,
     frame: Rect,
@@ -177,17 +177,112 @@ pub(super) fn shape_xml(
     xml
 }
 
-fn transform(frame: Rect) -> String {
+pub(super) fn transform(frame: Rect) -> String {
     format!(
         "<a:xfrm><a:off x=\"{}\" y=\"{}\"/><a:ext cx=\"{}\" cy=\"{}\"/></a:xfrm>",
         frame.x, frame.y, frame.width, frame.height
     )
 }
 
-pub(super) fn xml_attribute(value: &str) -> String {
-    // Preserve whitespace against XML attribute normalization too.
-    html_escape::encode_double_quoted_attribute(value)
-        .replace('\t', "&#9;")
-        .replace('\n', "&#10;")
-        .replace('\r', "&#13;")
+/// Only checked XML values implement this private escaping input.
+mod sealed {
+    pub trait XmlValue {}
+    impl XmlValue for super::Name {}
+    impl XmlValue for super::Typeface {}
+    impl XmlValue for super::BulletCharacter {}
+    impl XmlValue for url::Url {}
+    impl XmlValue for super::super::package::InternalRelationshipPath {}
+}
+
+pub(super) trait XmlValue: sealed::XmlValue {
+    fn xml_value(&self) -> std::borrow::Cow<'_, str>;
+}
+impl XmlValue for Name {
+    fn xml_value(&self) -> std::borrow::Cow<'_, str> {
+        self.as_str().into()
+    }
+}
+impl XmlValue for Typeface {
+    fn xml_value(&self) -> std::borrow::Cow<'_, str> {
+        self.as_str().into()
+    }
+}
+impl XmlValue for BulletCharacter {
+    fn xml_value(&self) -> std::borrow::Cow<'_, str> {
+        self.get().to_string().into()
+    }
+}
+impl XmlValue for url::Url {
+    fn xml_value(&self) -> std::borrow::Cow<'_, str> {
+        self.as_str().into()
+    }
+}
+impl XmlValue for super::package::InternalRelationshipPath {
+    fn xml_value(&self) -> std::borrow::Cow<'_, str> {
+        self.as_str().into()
+    }
+}
+
+/// XML-safe content can only be constructed by the shared escaping boundary.
+pub(super) struct EscapedXml(String);
+impl std::fmt::Display for EscapedXml {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+pub(super) fn xml_attribute(value: &impl XmlValue) -> EscapedXml {
+    escape_xml(&value.xml_value())
+}
+
+/// The mandatory sink receives the complete, deduplicated removal report, even
+/// when empty. Free text cannot reach the lossless, typed attribute escape.
+pub(super) fn xml_text_lossy(value: &str, removed: impl FnOnce(Vec<char>)) -> EscapedXml {
+    let mut characters = std::collections::BTreeSet::new();
+    let clean: String = value
+        .chars()
+        .filter(|&character| {
+            if is_xml_character(character) {
+                true
+            } else {
+                characters.insert(character);
+                false
+            }
+        })
+        .collect();
+    removed(characters.into_iter().collect());
+    escape_xml(&clean)
+}
+
+fn escape_xml(value: &str) -> EscapedXml {
+    // Character references preserve whitespace in attributes and text alike.
+    EscapedXml(
+        html_escape::encode_double_quoted_attribute(value)
+            .replace('\t', "&#9;")
+            .replace('\n', "&#10;")
+            .replace('\r', "&#13;"),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xml_escape_requires_validated_values_or_a_mandatory_removal_sink() {
+        let name = Name::new("<&\"'\t\n\r>").unwrap();
+        assert_eq!(
+            xml_attribute(&name).to_string(),
+            "&lt;&amp;&quot;'&#9;&#10;&#13;&gt;"
+        );
+        let mut removed = Vec::new();
+        let escaped = xml_text_lossy("<&\"'\t\n\r\u{b}\u{c}\u{fffe}\u{ffff}>", |characters| {
+            removed = characters
+        });
+        assert_eq!(escaped.to_string(), "&lt;&amp;&quot;'&#9;&#10;&#13;&gt;");
+        assert_eq!(removed, ['\u{b}', '\u{c}', '\u{fffe}', '\u{ffff}']);
+        assert!(Name::new("bad\u{b}").is_err());
+        assert!(super::super::design::Typeface::new("bad\u{fffe}").is_err());
+        assert!(super::super::design::BulletCharacter::new('\u{c}').is_err());
+    }
 }

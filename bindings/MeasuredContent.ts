@@ -11,11 +11,20 @@ import type { MeasuredRow } from "./MeasuredRow";
  */
 export type MeasuredContent = { "kind": "text", 
 /**
- * A code block is exactly one paragraph (even when blank), with lines
+ * Distance from the fragment rect's top to the last paragraph's last
+ * line-box bottom, measured by the paragraph-end probe. Zero for no
+ * paragraphs or no visible box. A frameless fragment must report no
+ * paragraphs and textEndPx = 0; validation retains it as FramelessText,
+ * which has no positions. Otherwise finite and at least the sum of gaps
+ * and minimum text-bearing line extents, within one Chrome layout unit.
+ */
+textEndPx: number, 
+/**
+ * A framed code block is exactly one paragraph (even when blank), with lines
  * separated by runs using breakBefore, not newline characters in text.
  * A code title adds exactly one preceding paragraph, title first.
- * Heading/Paragraph/Text fragments each report exactly one paragraph.
- * Empty list items report one zero-run paragraph; a bare blockquote
+ * Framed Heading/Paragraph/Text fragments each report exactly one paragraph.
+ * Framed empty list items report one zero-run paragraph; a bare blockquote
  * has no inner paragraphs.
  * Preserve visible content; omit future list items and footnotes.
  */

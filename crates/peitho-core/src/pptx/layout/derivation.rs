@@ -16,8 +16,8 @@ use crate::{
         links::LinkTarget,
         measure::{
             self, BaselineShift, DecorationOwnership, FontResolution, FontResolvedContent,
-            FontResolvedPage, FontResolvedParagraph, FontResolvedSlot, MeasuredBorder,
-            MeasuredRunStyle, MeasurementLocation, TextAlign,
+            FontResolvedPage, FontResolvedParagraph, FontResolvedSlot, FontResolvedText,
+            MeasuredBorder, MeasuredRunStyle, MeasurementLocation, TextAlign,
         },
         package::MediaKind,
     },
@@ -27,11 +27,16 @@ use crate::{
 /// retained layout identity. Fragment conversions retain their IR source line.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LayoutDerivationError {
+    FirstLineAtOrBelowSlotBottom {
+        layout: String,
+        location: MeasurementLocation,
+    },
     Conversion {
         layout: String,
         location: MeasurementLocation,
         value: InvalidDesignValue,
     },
+    UnsupportedContent(super::super::slide::UnsupportedContentError),
     BackgroundPixels {
         layout: String,
         location: MeasurementLocation,
@@ -77,7 +82,12 @@ impl fmt::Display for LayoutInvariant {
 impl fmt::Display for LayoutDerivationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::FirstLineAtOrBelowSlotBottom { layout, location } => write!(
+                f,
+                "layout '{layout}', {location}: first line at or below the slot bottom"
+            ),
             Self::NoUsedLayout => f.write_str("deck: design requires a used layout"),
+            Self::UnsupportedContent(error) => error.fmt(f),
             Self::Conversion {
                 layout,
                 location,
@@ -106,7 +116,10 @@ impl std::error::Error for LayoutDerivationError {
         match self {
             Self::Conversion { value, .. } => Some(value),
             Self::BackgroundPixels { source, .. } => Some(source),
-            Self::NoUsedLayout | Self::Invariant { .. } => None,
+            Self::UnsupportedContent(error) => Some(error),
+            Self::NoUsedLayout
+            | Self::Invariant { .. }
+            | Self::FirstLineAtOrBelowSlotBottom { .. } => None,
         }
     }
 }
@@ -157,7 +170,7 @@ pub struct DerivedLayouts {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PageOverrides {
     page: PptxPageIdentity,
-    layout: Name,
+    layout_index: usize,
     /// A PNG only when its decoded pixels differ from the layout background.
     background: Option<PngBytes>,
     slots: Vec<SlotOverrides>,
@@ -206,6 +219,7 @@ pub struct FragmentOverrides<P = ParagraphOverrides> {
     box_style: BoxInput,
     decorations: Vec<DecorationInput>,
     content: ContentOverrides<P>,
+    code: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -216,10 +230,12 @@ pub struct BorderInput {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BoxInput {
+    frame: Option<Rect>,
     fill: Option<RgbColor>,
     border: Option<BorderInput>,
     radius: EmuExtent,
     ownership: DecorationOwnership,
+    corner_adjustment: CornerAdjustment,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -232,11 +248,10 @@ pub struct DecorationInput {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ContentOverrides<P = ParagraphOverrides> {
     Text {
-        frame: Rect,
         paragraphs: Vec<P>,
     },
-    /// Only non-text-bearing IR can have no visible box in a checked measurement.
-    BoxlessText(Vec<P>),
+    /// Text-less IR without a visible box has no paragraphs or positions.
+    BoxlessText,
     Table {
         frame: Rect,
         table: TableOverrides<P>,
@@ -257,9 +272,9 @@ pub enum ContentOverrides<P = ParagraphOverrides> {
 impl<P> ContentOverrides<P> {
     fn paragraphs(&self) -> impl Iterator<Item = &P> {
         let (text, rows): (&[P], &[RowOverrides<P>]) = match self {
-            Self::Text { paragraphs, .. } | Self::BoxlessText(paragraphs) => (paragraphs, &[]),
+            Self::Text { paragraphs } => (paragraphs, &[]),
             Self::Table { table, .. } => (&[], &table.rows),
-            Self::Picture { .. } | Self::Raster { .. } => (&[], &[]),
+            Self::BoxlessText | Self::Picture { .. } | Self::Raster { .. } => (&[], &[]),
         };
         text.iter().chain(
             rows.iter()
@@ -269,13 +284,10 @@ impl<P> ContentOverrides<P> {
 
     fn map<Q>(self, mut convert: impl FnMut(P) -> Q) -> ContentOverrides<Q> {
         match self {
-            Self::Text { frame, paragraphs } => ContentOverrides::Text {
-                frame,
+            Self::Text { paragraphs } => ContentOverrides::Text {
                 paragraphs: paragraphs.into_iter().map(convert).collect(),
             },
-            Self::BoxlessText(paragraphs) => {
-                ContentOverrides::BoxlessText(paragraphs.into_iter().map(convert).collect())
-            }
+            Self::BoxlessText => ContentOverrides::BoxlessText,
             Self::Table { frame, table } => ContentOverrides::Table {
                 frame,
                 table: TableOverrides {
@@ -354,6 +366,7 @@ pub struct ParagraphStyleOverrides {
     line_spacing: Option<LineSpacing>,
     space_before: Option<TextSpacing>,
     margin_left: Option<ParagraphMargin>,
+    margin_right: Option<ParagraphMargin>,
     first_line: Option<FirstLineIndent>,
     bullet: Option<Bullet>,
     /// Outer None inherits; Some(None) restores run-color inheritance.
@@ -368,7 +381,7 @@ pub struct RunOverrides {
     style: RunStyleOverrides,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RunStyleOverrides {
     font_size: Option<FontSize>,
     color: Option<RgbColor>,
@@ -376,12 +389,11 @@ pub struct RunStyleOverrides {
     italic: Option<bool>,
     latin: Option<Typeface>,
     east_asian: Option<Typeface>,
-    // These properties have no layout default in v1. Their neutral value
-    // inherits; every non-neutral measured value survives explicitly.
+    // Underline, strike, baseline and highlight have no layout defaults in v1.
     underline: bool,
     strike: bool,
     letter_spacing: Option<LetterSpacing>,
-    baseline_shift: Option<BaselineShift>,
+    baseline_shift: Option<Baseline>,
     highlight: Option<RgbColor>,
 }
 
@@ -389,31 +401,8 @@ pub struct RunStyleOverrides {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListDecision {
     id: usize,
-    continuation: bool,
-    /// An explicit measured numbering restart, distinct from an inherited bullet.
-    start: Option<BulletStart>,
-    /// Zero-based depth, including depths beyond DrawingML's ninth level.
-    original_level: usize,
-    /// Retained even for buNone paragraphs; shape expansion uses the original
-    /// measured list padding, independently of the first-line text indent.
-    hanging: EmuExtent,
     clamped: bool,
-    numbering: ListNumbering,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ListNumbering {
-    /// Marker none is absent or owned by the captured background.
-    Background,
-    Unnumbered,
-    Native {
-        scheme: NumberingScheme,
-        ordinal: u64,
-    },
-    Literal {
-        scheme: NumberingScheme,
-        ordinal: u64,
-    },
+    adjacent_ordered_list: bool,
 }
 
 impl DerivedLayouts {
@@ -426,11 +415,11 @@ impl DerivedLayouts {
 }
 
 impl PageOverrides {
+    pub(in crate::pptx) fn layout_index(&self) -> usize {
+        self.layout_index
+    }
     pub fn page(&self) -> &PptxPageIdentity {
         &self.page
-    }
-    pub fn layout(&self) -> &Name {
-        &self.layout
     }
     pub fn background(&self) -> Option<&PngBytes> {
         self.background.as_ref()
@@ -468,6 +457,9 @@ impl SlotOverrides {
 }
 
 impl<P> FragmentOverrides<P> {
+    pub fn is_code(&self) -> bool {
+        self.code
+    }
     pub fn id(&self) -> &str {
         &self.id
     }
@@ -495,6 +487,12 @@ impl BorderInput {
 }
 
 impl BoxInput {
+    pub fn frame(&self) -> Option<Rect> {
+        self.frame
+    }
+    pub fn corner_adjustment(&self) -> CornerAdjustment {
+        self.corner_adjustment
+    }
     pub fn fill(&self) -> Option<RgbColor> {
         self.fill
     }
@@ -591,27 +589,18 @@ impl ListDecision {
     pub fn id(&self) -> usize {
         self.id
     }
-    pub fn continuation(&self) -> bool {
-        self.continuation
-    }
-    pub fn start(&self) -> Option<BulletStart> {
-        self.start
-    }
-    pub fn original_level(&self) -> usize {
-        self.original_level
-    }
-    pub fn hanging(&self) -> EmuExtent {
-        self.hanging
-    }
     pub fn clamped(&self) -> bool {
         self.clamped
     }
-    pub fn numbering(&self) -> &ListNumbering {
-        &self.numbering
+    pub fn adjacent_ordered_list(&self) -> bool {
+        self.adjacent_ordered_list
     }
 }
 
 impl ParagraphStyleOverrides {
+    pub fn margin_right(&self) -> Option<ParagraphMargin> {
+        self.margin_right
+    }
     pub fn alignment(&self) -> Option<TextAlignment> {
         self.alignment
     }
@@ -663,7 +652,7 @@ impl RunStyleOverrides {
     pub fn letter_spacing(&self) -> Option<LetterSpacing> {
         self.letter_spacing
     }
-    pub fn baseline_shift(&self) -> Option<BaselineShift> {
+    pub fn baseline_shift(&self) -> Option<Baseline> {
         self.baseline_shift
     }
     pub fn highlight(&self) -> Option<RgbColor> {
@@ -677,7 +666,7 @@ struct ParagraphData {
     list: Option<ListDecision>,
     properties: ParagraphProperties,
     runs: Vec<RunData>,
-    ordinal_max: Option<u64>,
+    votes_space_before: bool,
 }
 #[derive(Clone)]
 struct ParagraphProperties {
@@ -685,6 +674,7 @@ struct ParagraphProperties {
     line_spacing: LineSpacing,
     space_before: TextSpacing,
     margin_left: ParagraphMargin,
+    margin_right: ParagraphMargin,
     first_line: FirstLineIndent,
     bullet: Bullet,
     bullet_color: Option<RgbColor>,
@@ -711,7 +701,7 @@ struct RunStyle {
 }
 struct SlotData {
     name: Name,
-    frame: Option<Rect>,
+    frame: SlotFrame,
     kind: PlaceholderKind,
     fragments: Vec<FragmentOverrides<ParagraphData>>,
     context: Context,
@@ -794,15 +784,18 @@ fn geometry_key(frame: Rect) -> (i32, i32, u32) {
 }
 
 fn slot_geometry(
-    frame: Option<Rect>,
+    frame: SlotFrame,
     placeholder: Option<&PlaceholderInput>,
     context: &Context,
 ) -> Result<SlotGeometry> {
     Ok(match (frame, placeholder) {
-        (None, None) => SlotGeometry::NoPlaceholder,
-        (Some(_), None) => return Err(context.invariant(LayoutInvariant::MissingSlotPlaceholder)),
-        (None, Some(_)) => SlotGeometry::NoFrame,
-        (Some(frame), Some(placeholder)) => {
+        (SlotFrame::Absent | SlotFrame::NoFirstLine, None) => SlotGeometry::NoPlaceholder,
+        (SlotFrame::Measured(_), None) => {
+            return Err(context.invariant(LayoutInvariant::MissingSlotPlaceholder))
+        }
+        (SlotFrame::Absent, Some(_)) => SlotGeometry::NoFrame,
+        (SlotFrame::NoFirstLine, Some(_)) => SlotGeometry::Inherited,
+        (SlotFrame::Measured(frame), Some(placeholder)) => {
             if geometry_key(frame) == geometry_key(placeholder.frame) {
                 SlotGeometry::Inherited
             } else {
@@ -830,9 +823,7 @@ fn modal_frame(frames: impl Iterator<Item = Rect>) -> Option<Rect> {
 }
 
 fn eligible(paragraph: &ParagraphData) -> bool {
-    paragraph.list.as_ref().is_none_or(|list| {
-        !list.clamped && !matches!(list.numbering, ListNumbering::Literal { .. })
-    })
+    paragraph.list.as_ref().is_none_or(|list| !list.clamped)
 }
 
 fn modal_root_style(pages: &[&PageData<'_>]) -> TextStyle {
@@ -842,6 +833,7 @@ fn modal_root_style(pages: &[&PageData<'_>]) -> TextStyle {
     }
     TextStyle {
         font_size: pick(pages, |style| style.font_size),
+        letter_spacing: pick(pages, |style| style.letter_spacing),
         color: pick(pages, |style| style.color),
         bold: pick(pages, |style| style.bold),
         italic: pick(pages, |style| style.italic),
@@ -882,6 +874,10 @@ fn modal_style<'a>(
             |_: &&ParagraphData, r: &&RunData| r.style.font_size,
             fallback.font_size
         ),
+        letter_spacing: pick!(
+            |_: &&ParagraphData, r: &&RunData| r.style.letter_spacing,
+            fallback.letter_spacing
+        ),
         color: pick!(
             |_: &&ParagraphData, r: &&RunData| r.style.color,
             fallback.color
@@ -912,10 +908,13 @@ fn modal_style<'a>(
             |p: &&ParagraphData, _: &&RunData| p.properties.line_spacing,
             fallback.line_spacing
         ),
-        space_before: pick!(
-            |p: &&ParagraphData, _: &&RunData| p.properties.space_before,
-            fallback.space_before
-        ),
+        space_before: mode(
+            samples
+                .iter()
+                .filter(|(p, _, _)| p.votes_space_before)
+                .map(|(p, _, w)| (p.properties.space_before, *w)),
+        )
+        .unwrap_or(fallback.space_before),
         indent: ParagraphIndent::new(
             pick!(
                 |p: &&ParagraphData, _: &&RunData| p.properties.margin_left.get(),
@@ -1008,50 +1007,122 @@ fn marker(
     ))
 }
 
+#[derive(Default)]
+struct NativeRuns(BTreeMap<usize, NativeRun>);
+
+struct NativeRun {
+    list: usize,
+    location: MeasurementLocation,
+    scheme: NumberingScheme,
+    start: BulletStart,
+}
+
+/// Every same-level paragraph without native numbering in the same scheme breaks
+/// the run; deeper paragraphs leave it intact. Each native item repeats the run's
+/// first ordinal, and the first item after a break uses its own ordinal.
+/// A new list that follows a same-level plain paragraph and starts at the same
+/// number as the previous run is correct only if PowerPoint restarts after a
+/// non-numbered paragraph (unmeasured, to be confirmed in the manual PowerPoint checklist).
+fn native_run_start(
+    runs: &mut NativeRuns,
+    level: usize,
+    list: Option<usize>,
+    bullet: Bullet,
+    context: &Context,
+) -> (Bullet, bool) {
+    runs.0.retain(|&depth, _| depth <= level);
+    let previous = runs.0.remove(&level);
+    let Bullet::AutoNumber {
+        scheme,
+        start_at: ordinal,
+    } = bullet
+    else {
+        return (bullet, false);
+    };
+    let list = list.expect("native numbering has a validated list scope");
+    let same_list = previous
+        .as_ref()
+        .is_some_and(|run| run.list == list && run.location == context.location);
+    let start = previous
+        .as_ref()
+        .filter(|run| same_list && run.scheme == scheme)
+        .map_or(ordinal, |run| run.start);
+    let adjacent =
+        previous.is_some_and(|run| !same_list && run.scheme == scheme && run.start == start);
+    runs.0.insert(
+        level,
+        NativeRun {
+            list,
+            location: context.location.clone(),
+            scheme,
+            start,
+        },
+    );
+    (
+        Bullet::AutoNumber {
+            scheme,
+            start_at: start,
+        },
+        adjacent,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum ParagraphOrigin<'a> {
+    Fragment(&'a [ParagraphPosition]),
+    Cell,
+}
+
+#[derive(Clone, Copy)]
+struct ParagraphPosition {
+    margin_left: ParagraphMargin,
+    margin_right: ParagraphMargin,
+    space_before: TextSpacing,
+    votes_space_before: bool,
+}
+
 fn convert_paragraphs<'a>(
     paragraphs: impl Iterator<Item = FontResolvedParagraph<'a>>,
     context: &Context,
+    origin: ParagraphOrigin<'_>,
+    native_runs: &mut NativeRuns,
 ) -> Result<Vec<ParagraphData>> {
     let mut counters: BTreeMap<usize, (NumberingScheme, u64)> = BTreeMap::new();
     paragraphs
-        .map(|paragraph| {
+        .enumerate()
+        .map(|(index, paragraph)| {
             let mut properties =
                 text_properties(paragraph.align(), paragraph.line_pitch_px(), context)?;
-            properties.space_before =
-                context.check(TextSpacing::from_px(paragraph.space_before_px()))?;
-            properties.margin_left =
-                context.check(ParagraphMargin::from_px(paragraph.margin_left_px()))?;
-            properties.first_line = context.check(FirstLineIndent::from_px(
-                -paragraph.list().map_or(0.0, |m| m.hanging_px),
-            ))?;
+            let position = match origin {
+                ParagraphOrigin::Fragment(positions) => positions[index],
+                ParagraphOrigin::Cell => ParagraphPosition {
+                    margin_left: context
+                        .check(ParagraphMargin::from_px(paragraph.margin_left_px()))?,
+                    margin_right: context
+                        .check(ParagraphMargin::from_px(paragraph.margin_right_px()))?,
+                    space_before: context
+                        .check(TextSpacing::from_px(paragraph.space_before_px()))?,
+                    votes_space_before: true,
+                },
+            };
+            properties.space_before = position.space_before;
+            properties.margin_left = position.margin_left;
+            properties.margin_right = position.margin_right;
+            properties.first_line =
+                context.check(FirstLineIndent::from_px(-native_hanging(paragraph.list())))?;
             let list = if let Some(measured) = paragraph.list() {
                 let id = paragraph
                     .list_id()
                     .expect("validated list paragraph has an IR scope");
-                let start = context.check(
-                    measured
-                        .start
-                        .map(BulletStart::from_measurement)
-                        .transpose(),
-                )?;
+                let start = measured
+                    .start
+                    .map(|ordinal| context.check(BulletStart::from_measurement(ordinal)))
+                    .transpose()?;
                 let (bullet, color) = marker(&measured.marker, start, context)?;
-                let hanging = EmuExtent::new(properties.first_line.get().unsigned_abs())
-                    .expect("checked first-line indent fits an extent");
-                if measured.continuation || bullet == Bullet::None {
-                    properties.first_line = FirstLineIndent::new(0).expect("zero indent");
-                }
-                let numbering = match bullet {
-                    Bullet::None => {
-                        counters.remove(&id);
-                        ListNumbering::Background
-                    }
-                    Bullet::Character(_) => {
-                        counters.remove(&id);
-                        ListNumbering::Unnumbered
-                    }
+                let bullet = match bullet {
                     Bullet::AutoNumber { scheme, .. } => {
-                        let ordinal = match start {
-                            Some(start) => u64::from(start.get()),
+                        let ordinal = match measured.start {
+                            Some(ordinal) => ordinal,
                             None => {
                                 let (previous_scheme, ordinal) =
                                     counters.get(&id).copied().ok_or_else(|| {
@@ -1070,23 +1141,34 @@ fn convert_paragraphs<'a>(
                             }
                         };
                         counters.insert(id, (scheme, ordinal));
-                        ListNumbering::Native { scheme, ordinal }
+                        Bullet::AutoNumber {
+                            scheme,
+                            start_at: context.check(BulletStart::from_measurement(ordinal))?,
+                        }
+                    }
+                    other => {
+                        counters.remove(&id);
+                        other
                     }
                 };
-                if !measured.continuation {
-                    properties.bullet = bullet;
+                let actual = if measured.continuation {
+                    Bullet::None
+                } else {
+                    bullet
+                };
+                let (bullet, adjacent_ordered_list) =
+                    native_run_start(native_runs, paragraph.level(), Some(id), actual, context);
+                properties.bullet = bullet;
+                if bullet != Bullet::None {
                     properties.bullet_color = color;
                 }
                 Some(ListDecision {
                     id,
-                    continuation: measured.continuation,
-                    start,
-                    original_level: paragraph.level(),
-                    hanging,
                     clamped: paragraph.level() > 8,
-                    numbering,
+                    adjacent_ordered_list,
                 })
             } else {
+                native_run_start(native_runs, paragraph.level(), None, Bullet::None, context);
                 None
             };
             let runs: Vec<_> = paragraph
@@ -1110,10 +1192,7 @@ fn convert_paragraphs<'a>(
                 list,
                 properties,
                 runs,
-                ordinal_max: paragraph
-                    .list()
-                    .and_then(|list| list.marker.ordinal_range())
-                    .map(|range| *range.end()),
+                votes_space_before: position.votes_space_before,
             })
         })
         .collect()
@@ -1137,12 +1216,12 @@ fn convert_slot(
     capture: &PlannedCapture<'_>,
 ) -> Result<SlotData> {
     let context = slot_context(page, slot);
-    let frame = context.check(
-        slot.frame()
-            .map(|frame| Rect::from_px(frame).and_then(Rect::require_positive_size))
-            .transpose(),
-    )?;
+    let SlotPositioning {
+        frame,
+        paragraphs: positions,
+    } = position_slot(page, slot, &context)?;
     let kind = crate::pptx::slot_placeholder_kind(slot.name(), slot.source().contract().accepts);
+    let mut native_runs = NativeRuns::default();
     let fragments = slot
         .fragments()
         .map(|fragment| {
@@ -1164,34 +1243,72 @@ fn convert_slot(
             let required_frame =
                 || frame.ok_or_else(|| context.invariant(LayoutInvariant::MissingFragmentFrame));
             let box_style = fragment.box_style();
+            let radius = context.check(EmuExtent::from_px(box_style.radius_px))?;
+            let border = convert_border(box_style.border.as_ref(), &context)?;
+            let paint_frame = context.check(
+                fragment
+                    .rect()
+                    .map(|rect| {
+                        Rect::from_px(if box_style.ownership == DecorationOwnership::Shape {
+                            inset_stroke(rect, box_style.border.as_ref())
+                        } else {
+                            rect
+                        })
+                        .and_then(Rect::require_positive_size)
+                    })
+                    .transpose(),
+            )?;
+            // CSS inner corner radii cannot be negative after subtracting the border inset.
+            let centreline_radius = context.check(EmuExtent::from_px(
+                (box_style.radius_px
+                    - if box_style.ownership == DecorationOwnership::Shape {
+                        box_style.border.as_ref().map_or(0.0, |b| b.width_px / 2.0)
+                    } else {
+                        0.0
+                    })
+                .max(0.0),
+            ))?;
             let box_style = BoxInput {
+                frame: paint_frame,
                 fill: context.check(box_style.fill.map(RgbColor::from_measurement).transpose())?,
-                border: convert_border(box_style.border.as_ref(), &context)?,
-                radius: context.check(EmuExtent::from_px(box_style.radius_px))?,
+                border,
+                radius,
                 ownership: box_style.ownership,
+                corner_adjustment: paint_frame.map_or_else(
+                    || CornerAdjustment::new(0).expect("boxless content has no corner"),
+                    |frame| CornerAdjustment::for_frame(centreline_radius, frame),
+                ),
             };
             let decorations = fragment
                 .decorations()
                 .iter()
                 .map(|decoration| {
+                    let border = convert_border(decoration.border.as_ref(), &context)?;
                     Ok(DecorationInput {
                         frame: context.check(
-                            Rect::from_px(decoration.rect).and_then(Rect::require_positive_size),
+                            Rect::from_px(inset_stroke(
+                                decoration.rect,
+                                decoration.border.as_ref(),
+                            ))
+                            .and_then(Rect::require_positive_size),
                         )?,
                         fill: context
                             .check(decoration.fill.map(RgbColor::from_measurement).transpose())?,
-                        border: convert_border(decoration.border.as_ref(), &context)?,
+                        border,
                     })
                 })
                 .collect::<Result<_>>()?;
             let content = match fragment.content() {
                 FontResolvedContent::Text(text) => {
-                    let paragraphs = convert_paragraphs(text.paragraphs(), &context)?;
-                    match frame {
-                        Some(frame) => ContentOverrides::Text { frame, paragraphs },
-                        None => ContentOverrides::BoxlessText(paragraphs),
-                    }
+                    let paragraphs = convert_paragraphs(
+                        text.paragraphs(),
+                        &context,
+                        ParagraphOrigin::Fragment(&positions[fragment.id()]),
+                        &mut native_runs,
+                    )?;
+                    ContentOverrides::Text { paragraphs }
                 }
+                FontResolvedContent::FramelessText => ContentOverrides::BoxlessText,
                 FontResolvedContent::Table(table) => {
                     let columns = table
                         .columns()
@@ -1227,6 +1344,8 @@ fn convert_slot(
                                         paragraphs: convert_paragraphs(
                                             cell.paragraphs(),
                                             &context,
+                                            ParagraphOrigin::Cell,
+                                            &mut NativeRuns::default(),
                                         )?,
                                     })
                                 })
@@ -1270,9 +1389,10 @@ fn convert_slot(
                 box_style,
                 decorations,
                 content,
+                code: matches!(fragment.source().kind(), crate::domain::FragmentKind::Code),
             })
         })
-        .collect::<Result<_>>()?;
+        .collect::<Result<Vec<_>>>()?;
     Ok(SlotData {
         name: context.check(Name::new(slot.name().as_str()))?,
         frame,
@@ -1280,6 +1400,239 @@ fn convert_slot(
         fragments,
         context,
     })
+}
+
+/// The text-flow walker accepts only framed text. Frameless content contributes
+/// no paragraph or extent, and mixed content is refused before this type is built.
+struct TextFlowFragment<'a> {
+    id: &'a str,
+    text: FontResolvedText<'a>,
+    context: Context,
+}
+
+#[derive(Clone, Copy)]
+enum SlotFrame {
+    Absent,
+    NoFirstLine,
+    Measured(Rect),
+}
+impl SlotFrame {
+    fn vote(self) -> Option<Rect> {
+        match self {
+            Self::Measured(frame) => Some(frame),
+            Self::Absent | Self::NoFirstLine => None,
+        }
+    }
+}
+struct SlotPositioning {
+    frame: SlotFrame,
+    paragraphs: BTreeMap<String, Vec<ParagraphPosition>>,
+}
+
+fn position_slot(
+    page: FontResolvedPage<'_>,
+    slot: FontResolvedSlot<'_>,
+    context: &Context,
+) -> Result<SlotPositioning> {
+    // Validate the slot independently so conversion failures retain the slot
+    // location, even when the text's first line later establishes shape y.
+    let checked_frame = context.check(
+        slot.frame()
+            .map(|r| Rect::from_px(r).and_then(Rect::require_positive_size))
+            .transpose(),
+    )?;
+    let mut text = Vec::new();
+    let mut has_text = false;
+    let mut unsupported = None;
+    for fragment in slot.fragments() {
+        let location = measure::fragment_location(
+            page.slide(),
+            page.step(),
+            slot.name().as_str(),
+            fragment.id(),
+        );
+        let kind = match fragment.content() {
+            FontResolvedContent::Text(content) => {
+                has_text = true;
+                text.push(TextFlowFragment {
+                    id: fragment.id(),
+                    text: content,
+                    context: Context {
+                        layout: context.layout.clone(),
+                        location,
+                    },
+                });
+                continue;
+            }
+            FontResolvedContent::FramelessText => {
+                has_text = true;
+                continue;
+            }
+            FontResolvedContent::Table(_) => super::super::slide::UnsupportedContent::Table,
+            FontResolvedContent::Picture { .. } => super::super::slide::UnsupportedContent::Picture,
+            FontResolvedContent::Raster => super::super::slide::UnsupportedContent::Raster,
+        };
+        unsupported.get_or_insert(super::super::slide::UnsupportedContentError {
+            location,
+            content: kind,
+        });
+    }
+    if has_text {
+        if let Some(error) = unsupported {
+            return Err(LayoutDerivationError::UnsupportedContent(error));
+        }
+    }
+    let Some(frame) = slot.frame() else {
+        return Ok(SlotPositioning {
+            frame: SlotFrame::Absent,
+            paragraphs: BTreeMap::new(),
+        });
+    };
+    // Pure non-text slots retain Task 12's design data and are refused by the
+    // text emitter; they never enter the text-flow walker.
+    if !has_text {
+        return Ok(SlotPositioning {
+            frame: checked_frame.map_or(SlotFrame::Absent, SlotFrame::Measured),
+            paragraphs: BTreeMap::new(),
+        });
+    }
+    position_text(frame, text)
+}
+
+fn fragment_gap(gap: f64, context: &Context) -> Result<TextSpacing> {
+    if gap.is_finite() && gap < -crate::pptx::TEXT_END_TOLERANCE_PX {
+        return Err(LayoutDerivationError::UnsupportedContent(
+            super::super::slide::UnsupportedContentError {
+                location: context.location.clone(),
+                content: super::super::slide::UnsupportedContent::NonVerticalTextFlow,
+            },
+        ));
+    }
+    context.check(TextSpacing::from_px(if gap.is_finite() && gap < 0.0 {
+        0.0
+    } else {
+        gap
+    }))
+}
+
+fn native_hanging(marker: Option<&measure::ListMarker>) -> f64 {
+    marker
+        .filter(|m| !m.continuation && !matches!(m.marker, measure::ListMarkerKind::None {}))
+        .map_or(0.0, |m| m.hanging_px)
+}
+
+fn position_text(
+    slot: measure::Rect,
+    fragments: Vec<TextFlowFragment<'_>>,
+) -> Result<SlotPositioning> {
+    let mut left = 0.0_f64;
+    let mut right = slot.w;
+    let columns: Vec<Vec<_>> = fragments
+        .iter()
+        .map(|fragment| {
+            fragment
+                .text
+                .paragraphs()
+                .map(|p| {
+                    let (mut l, mut r) = (p.margin_left_px(), slot.w - p.margin_right_px());
+                    if !p.soft_wrapped() {
+                        if p.list().is_some_and(|marker| {
+                            !matches!(marker.marker, measure::ListMarkerKind::None {})
+                        }) {
+                            r = r.max(slot.w);
+                        } else {
+                            match p.align() {
+                                TextAlign::Left | TextAlign::Justify => r = r.max(slot.w),
+                                TextAlign::Right => l = l.min(0.0),
+                                TextAlign::Center => {
+                                    let center = (l + r) / 2.0;
+                                    let half = ((r - l) / 2.0).max(center.min(slot.w - center));
+                                    (l, r) = (center - half, center + half);
+                                }
+                            }
+                        }
+                    }
+                    // Extend once for final columns and native marker columns.
+                    left = left
+                        .min(l)
+                        .min(p.margin_left_px() - native_hanging(p.list()));
+                    right = right.max(r);
+                    (l, r)
+                })
+                .collect()
+        })
+        .collect();
+    let mut first_top = None;
+    let mut previous_end = None;
+    let mut positions = BTreeMap::new();
+    for (fragment, columns) in fragments.iter().zip(columns) {
+        let mut paragraphs = Vec::new();
+        let rect = fragment.text.rect();
+        for (index, (p, (l, r))) in fragment.text.paragraphs().zip(columns).enumerate() {
+            let space_before = if index == 0 {
+                let top = rect.y + p.space_before_px();
+                if let Some(end) = previous_end {
+                    fragment_gap(top - end, &fragment.context)?
+                } else {
+                    first_top = Some((top, &fragment.context));
+                    TextSpacing::new(0).expect("first paragraph's spacing lives in shape y")
+                }
+            } else {
+                fragment
+                    .context
+                    .check(TextSpacing::from_px(p.space_before_px()))?
+            };
+            paragraphs.push(ParagraphPosition {
+                margin_left: fragment.context.check(ParagraphMargin::from_px(l - left))?,
+                margin_right: fragment
+                    .context
+                    .check(ParagraphMargin::from_px(right - r))?,
+                space_before,
+                votes_space_before: previous_end.is_some() || index != 0,
+            });
+        }
+        if !paragraphs.is_empty() {
+            previous_end = Some(rect.y + fragment.text.text_end_px());
+        }
+        positions.insert(fragment.id.to_owned(), paragraphs);
+    }
+    let Some((top, context)) = first_top else {
+        return Ok(SlotPositioning {
+            frame: SlotFrame::NoFirstLine,
+            paragraphs: positions,
+        });
+    };
+    if top >= slot.y + slot.h {
+        return Err(LayoutDerivationError::FirstLineAtOrBelowSlotBottom {
+            layout: context.layout.clone(),
+            location: context.location.clone(),
+        });
+    }
+    let frame = context.check(
+        Rect::from_px(measure::Rect {
+            x: slot.x + left,
+            y: top,
+            w: right - left,
+            h: (slot.y + slot.h) - top,
+        })
+        .and_then(Rect::require_positive_size),
+    )?;
+    Ok(SlotPositioning {
+        frame: SlotFrame::Measured(frame),
+        paragraphs: positions,
+    })
+}
+
+/// CSS borders are centred on the emitted rectangle's stroke path. Perform the
+/// inset in px so each final coordinate and extent crosses the unit seam once.
+fn inset_stroke(rect: measure::Rect, border: Option<&MeasuredBorder>) -> measure::Rect {
+    let width = border.map_or(0.0, |b| b.width_px);
+    measure::Rect {
+        x: rect.x + width / 2.0,
+        y: rect.y + width / 2.0,
+        w: rect.w - width,
+        h: rect.h - width,
+    }
 }
 
 fn text_properties(
@@ -1297,6 +1650,7 @@ fn text_properties(
         line_spacing: context.check(LineSpacing::from_px(line_pitch_px))?,
         space_before: TextSpacing::new(0).expect("no preceding paragraph"),
         margin_left: ParagraphMargin::new(0).expect("text starts at the content box"),
+        margin_right: ParagraphMargin::new(0).expect("text ends at the content box"),
         first_line: FirstLineIndent::new(0).expect("no first-line indent"),
         bullet: Bullet::None,
         bullet_color: None,
@@ -1337,7 +1691,7 @@ fn convert_page<'a>(
                 paragraph: ParagraphData {
                     level: ListLevel::One,
                     list: None,
-                    ordinal_max: None,
+                    votes_space_before: false,
                     properties: text_properties(measured.align, measured.line_pitch_px, &context)?,
                     runs: vec![RunData {
                         text: measured.text.clone(),
@@ -1358,6 +1712,7 @@ fn convert_page<'a>(
     )?;
     let root_style = TextStyle {
         font_size: root_run.font_size,
+        letter_spacing: root_run.letter_spacing,
         color: root_run.color,
         bold: root_run.bold,
         italic: root_run.italic,
@@ -1385,67 +1740,6 @@ fn convert_page<'a>(
     })
 }
 
-/// Classify the complete logical list across reveal copies before any votes.
-/// Background-owned markers remain background-owned, even in a fallback list.
-fn classify_lists(pages: &mut [PageData]) {
-    let mut literal = BTreeSet::new();
-    for page in pages.iter() {
-        for slot in &page.slots {
-            for fragment in &slot.fragments {
-                for paragraph in fragment.content.paragraphs() {
-                    if let Some(ListDecision {
-                        id,
-                        numbering: ListNumbering::Native { ordinal, .. },
-                        ..
-                    }) = &paragraph.list
-                    {
-                        if paragraph
-                            .ordinal_max
-                            .is_some_and(|maximum| *ordinal > maximum)
-                        {
-                            literal.insert((
-                                page.id.key.clone(),
-                                slot.name.as_str().to_owned(),
-                                fragment.id.clone(),
-                                *id,
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    for page in pages {
-        for slot in &mut page.slots {
-            for fragment in &mut slot.fragments {
-                // Only Text content can own IR lists; validated table cells
-                // explicitly have no list markers.
-                if let ContentOverrides::Text { paragraphs, .. }
-                | ContentOverrides::BoxlessText(paragraphs) = &mut fragment.content
-                {
-                    for paragraph in paragraphs {
-                        if let Some(list) = &mut paragraph.list {
-                            if literal.contains(&(
-                                page.id.key.clone(),
-                                slot.name.as_str().to_owned(),
-                                fragment.id.clone(),
-                                list.id,
-                            )) {
-                                if let ListNumbering::Native { scheme, ordinal } = list.numbering {
-                                    list.numbering = ListNumbering::Literal { scheme, ordinal };
-                                    paragraph.properties.bullet = Bullet::None;
-                                    // Marker color is needed to draw the literal
-                                    // number; keep it even though buNone wins.
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
 fn difference<T: Eq + Clone>(actual: &T, inherited: &T) -> Option<T> {
     (actual != inherited).then(|| actual.clone())
 }
@@ -1465,9 +1759,12 @@ fn run_overrides(run: RunData, inherited: &TextStyle) -> RunOverrides {
             east_asian: difference(&style.fonts.east_asian, &inherited.fonts.east_asian),
             underline: style.underline,
             strike: style.strike,
-            letter_spacing: (style.letter_spacing.get() != 0).then_some(style.letter_spacing),
-            baseline_shift: (style.baseline_shift != BaselineShift::None)
-                .then_some(style.baseline_shift),
+            letter_spacing: difference(&style.letter_spacing, &inherited.letter_spacing),
+            baseline_shift: match style.baseline_shift {
+                BaselineShift::None => None,
+                BaselineShift::Super => Some(Baseline::new(30000).expect("superscript baseline")),
+                BaselineShift::Sub => Some(Baseline::new(-25000).expect("subscript baseline")),
+            },
             highlight: style.highlight,
         },
     }
@@ -1476,7 +1773,6 @@ fn run_overrides(run: RunData, inherited: &TextStyle) -> RunOverrides {
 fn paragraph_style_overrides(
     p: &ParagraphProperties,
     defaults: &TextStyle,
-    literal: bool,
 ) -> ParagraphStyleOverrides {
     ParagraphStyleOverrides {
         alignment: difference(&p.alignment, &defaults.alignment),
@@ -1485,12 +1781,11 @@ fn paragraph_style_overrides(
         margin_left: (p.margin_left.get() != defaults.indent.margin_left())
             .then_some(p.margin_left),
         first_line: (p.first_line.get() != defaults.indent.first_line()).then_some(p.first_line),
-        bullet: if literal {
-            Some(Bullet::None)
-        } else {
-            difference(&p.bullet, &defaults.bullet)
-        },
-        bullet_color: difference(&p.bullet_color, &defaults.bullet_color),
+        margin_right: (p.margin_right.get() != 0).then_some(p.margin_right),
+        bullet: difference(&p.bullet, &defaults.bullet),
+        bullet_color: (p.bullet != Bullet::None)
+            .then(|| difference(&p.bullet_color, &defaults.bullet_color))
+            .flatten(),
     }
 }
 
@@ -1500,14 +1795,11 @@ fn paragraph_overrides(paragraph: ParagraphData, inherited: &TextStyles) -> Para
         .find(|(level, _)| *level == paragraph.level)
         .map(|(_, style)| style)
         .expect("all used levels have defaults");
-    let literal = paragraph
-        .list
-        .as_ref()
-        .is_some_and(|list| matches!(list.numbering, ListNumbering::Literal { .. }));
+    let style = paragraph_style_overrides(&paragraph.properties, defaults);
     ParagraphOverrides {
         level: paragraph.level,
         list: paragraph.list,
-        style: paragraph_style_overrides(&paragraph.properties, defaults, literal),
+        style,
         runs: paragraph
             .runs
             .into_iter()
@@ -1566,7 +1858,7 @@ fn root_font_diagnostics(
 /// Derive inheritance from exactly Task 11's completed capture. The returned
 /// data contains no CSS-pixel numbers and opens no package build scope.
 pub fn derive(capture: &PlannedCapture<'_>) -> Result<(DerivedLayouts, Vec<CaptureDiagnostic>)> {
-    let mut pages = capture
+    let pages = capture
         .measurement
         .pages()
         .map(|page| convert_page(page, capture))
@@ -1582,7 +1874,6 @@ pub fn derive(capture: &PlannedCapture<'_>) -> Result<(DerivedLayouts, Vec<Captu
         capture.measurement.canvas().w,
         capture.measurement.canvas().h,
     ))?;
-    classify_lists(&mut pages);
     // Every logical slide contributes exactly its fully revealed page. Earlier
     // pages are converted and emitted too, but never multiply mode weights.
     let voting: Vec<_> = pages.iter().filter(|page| page.fully_revealed).collect();
@@ -1608,7 +1899,8 @@ pub fn derive(capture: &PlannedCapture<'_>) -> Result<(DerivedLayouts, Vec<Captu
         let background = background_page.background;
         let mut placeholders = Vec::new();
         for (index, slot) in page.slots.iter().enumerate() {
-            let Some(frame) = modal_frame(matching.iter().filter_map(|p| p.slots[index].frame))
+            let Some(frame) =
+                modal_frame(matching.iter().filter_map(|p| p.slots[index].frame.vote()))
             else {
                 diagnostics.push(CaptureDiagnostic {
                     location: MeasurementLocation::Deck,
@@ -1788,6 +2080,7 @@ pub fn derive(capture: &PlannedCapture<'_>) -> Result<(DerivedLayouts, Vec<Captu
                             location: fragment.location,
                             box_style: fragment.box_style,
                             decorations: fragment.decorations,
+                            code: fragment.code,
                             content: fragment.content.map(|p| {
                                 paragraph_overrides(
                                     p,
@@ -1824,7 +2117,6 @@ pub fn derive(capture: &PlannedCapture<'_>) -> Result<(DerivedLayouts, Vec<Captu
                         style: paragraph_style_overrides(
                             &number.paragraph.properties,
                             &defaults.style,
-                            false,
                         ),
                         run: run_overrides(
                             number
@@ -1840,7 +2132,7 @@ pub fn derive(capture: &PlannedCapture<'_>) -> Result<(DerivedLayouts, Vec<Captu
                 .transpose()?;
             Ok(PageOverrides {
                 page: page.id,
-                layout: page.layout,
+                layout_index: index,
                 background: if page.hash != hashes[index] {
                     Some(page.context.check(PngBytes::new(page.background.bytes()))?)
                 } else {
@@ -1865,6 +2157,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fragment_gap_tolerance_does_not_accept_nonfinite_values() {
+        let context = Context {
+            layout: "measurement".into(),
+            location: MeasurementLocation::slot("one", 0, "body"),
+        };
+        for gap in [f64::NEG_INFINITY, f64::INFINITY, f64::NAN] {
+            assert!(matches!(
+                fragment_gap(gap, &context),
+                Err(LayoutDerivationError::Conversion { .. })
+            ));
+        }
+    }
+
+    #[test]
     fn slot_frame_without_a_placeholder_is_a_located_invariant() {
         let context = Context {
             layout: "measurement".into(),
@@ -1880,7 +2186,7 @@ mod tests {
             width: 1,
             height: 1,
         };
-        let error = slot_geometry(Some(frame), None, &context).unwrap_err();
+        let error = slot_geometry(SlotFrame::Measured(frame), None, &context).unwrap_err();
         assert_eq!(
             error,
             context.invariant(LayoutInvariant::MissingSlotPlaceholder)
