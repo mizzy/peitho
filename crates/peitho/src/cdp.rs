@@ -271,8 +271,11 @@ pub struct PlatformFontUsage {
     pub glyph_count: u64,
 }
 
-/// The actual fonts reported by Chrome, in its original order, without
-/// selecting a declared family or discarding fallback fonts.
+/// Actual platform fonts for the queried node's whole subtree, aggregated per
+/// platform font, including fallback fonts. Report order is not document order
+/// (measured 2026-12-03, Chrome 158 on macOS).
+/// For a specific run's font (Task 11), query a node whose subtree is exactly
+/// that run. This report never selects a family from the declared CSS list.
 #[derive(Debug)]
 pub struct PlatformFontReport(Vec<PlatformFontUsage>);
 
@@ -307,7 +310,8 @@ impl DeviceMetrics {
 }
 
 /// A document-coordinate clip in CSS pixels. Fractional and off-viewport
-/// coordinates are retained; raster density belongs to DeviceMetrics.
+/// coordinates beyond the right/bottom edges are retained; origins must be
+/// non-negative. Raster density belongs to DeviceMetrics.
 #[derive(Clone, Copy, Debug)]
 pub struct ScreenshotClip {
     x: f64,
@@ -319,10 +323,12 @@ pub struct ScreenshotClip {
 impl ScreenshotClip {
     pub fn new(x: f64, y: f64, width: f64, height: f64) -> miette::Result<Self> {
         if ![x, y, width, height].iter().all(|value| value.is_finite())
+            || x < 0.0
+            || y < 0.0
             || width <= 0.0
             || height <= 0.0
         {
-            return Err(miette::miette!("Chrome screenshot clip requires finite coordinates and finite, positive width/height"));
+            return Err(miette::miette!("Chrome screenshot clip requires finite, non-negative origins and finite, positive width/height"));
         }
         Ok(Self {
             x,
@@ -333,7 +339,46 @@ impl ScreenshotClip {
     }
 }
 
-/// Base64-decoded PNG file bytes from a successful Chrome capture, not pixels.
+#[derive(Clone, Copy, Debug)]
+pub enum CaptureExtent {
+    /// Retain Chrome's default viewport limit and omit captureBeyondViewport,
+    /// preserving the original OG request.
+    ViewportOnly,
+    BeyondViewport,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PngCaptureRequest {
+    pub clip: ScreenshotClip,
+    pub extent: CaptureExtent,
+}
+
+impl PngCaptureRequest {
+    fn parameters(self) -> Value {
+        let clip = self.clip;
+        let mut params = json!({"format": "png"});
+        if matches!(self.extent, CaptureExtent::BeyondViewport) {
+            params["captureBeyondViewport"] = json!(true);
+        }
+        params["clip"] = json!({
+            "x": cdp_number(clip.x), "y": cdp_number(clip.y),
+            "width": cdp_number(clip.width), "height": cdp_number(clip.height), "scale": 1
+        });
+        params
+    }
+}
+
+// Validated clips/metrics retain OG's original integer spelling when possible;
+// fractional and large values keep their floating-point representation.
+fn cdp_number(value: f64) -> Value {
+    if (0.0..=f64::from(u32::MAX)).contains(&value) && value.fract() == 0.0 {
+        json!(value as u32)
+    } else {
+        json!(value)
+    }
+}
+
+/// Base64-decoded file bytes with a PNG signature, not decoded pixels.
 /// Only the screenshot response decoder can construct this value.
 #[derive(Debug)]
 pub struct CapturedPng(Vec<u8>);
@@ -399,6 +444,10 @@ impl CdpClient {
         )
     }
 
+    /// Aggregate platform-font usage across the node's whole subtree, per
+    /// platform font. Entry order is not document order (measured 2026-12-03,
+    /// Chrome 158 on macOS). A Task 11 run probe must query a node whose subtree
+    /// is exactly that run.
     pub fn platform_fonts_for_node(
         &mut self,
         node: NodeId,
@@ -433,22 +482,11 @@ impl CdpClient {
     }
 
     fn runtime_evaluate(&mut self, expression: &str, deadline: Instant) -> miette::Result<Value> {
-        loop {
-            match self.call(
-                "Runtime.evaluate",
-                json!({"expression": expression, "returnByValue": true, "awaitPromise": true}),
-                deadline,
-            ) {
-                Ok(result) => return Ok(result),
-                Err(err) if is_transient_navigation_context_error(&err) => {
-                    sleep_for_poll(
-                        deadline,
-                        "retrying Chrome Runtime.evaluate after navigation",
-                    )?;
-                }
-                Err(err) => return Err(err),
-            }
-        }
+        self.call(
+            "Runtime.evaluate",
+            json!({"expression": expression, "returnByValue": true, "awaitPromise": true}),
+            deadline,
+        )
     }
 
     pub fn page_navigate(&mut self, url: &str, deadline: Instant) -> miette::Result<()> {
@@ -468,12 +506,34 @@ impl CdpClient {
     }
 
     pub fn pdf_flattening_ready(&mut self, deadline: Instant) -> miette::Result<bool> {
-        self.attribute_ready(PDF_FLATTENED_EXPRESSION, deadline)
+        self.attribute_ready(PDF_FLATTENED_EXPRESSION, "PDF flattening", deadline)
     }
 
-    fn attribute_ready(&mut self, expression: &str, deadline: Instant) -> miette::Result<bool> {
-        self.evaluate_json::<Option<String>>(expression, deadline)
+    fn attribute_ready(
+        &mut self,
+        expression: &str,
+        label: &str,
+        deadline: Instant,
+    ) -> miette::Result<bool> {
+        let result = self.runtime_evaluate(expression, deadline)?;
+        decode_attribute_evaluation(&result, label, AttributePurpose::Readiness)
             .map(|value| value.is_some())
+    }
+
+    /// Poll a null-or-string attribute through the readiness-only navigation
+    /// retry seam. Other Runtime.evaluate calls are never retried.
+    pub fn wait_for_attribute_ready(
+        &mut self,
+        attribute: &str,
+        label: &str,
+        deadline: Instant,
+    ) -> miette::Result<()> {
+        let encoded = serde_json::to_string(attribute)
+            .map_err(|err| miette::miette!("failed to encode Chrome readiness attribute: {err}"))?;
+        let expression = format!("document.documentElement?.getAttribute({encoded}) ?? null");
+        wait_for_readiness_with(deadline, label, attribute, |attempt_deadline| {
+            self.attribute_ready(&expression, label, attempt_deadline)
+        })
     }
 
     pub fn ensure_status_succeeded(
@@ -517,7 +577,10 @@ impl CdpClient {
         wait_for_og_ready(self, deadline)?;
         self.ensure_status_succeeded(OG_ERROR_EXPRESSION, "OG slide initialization", deadline)?;
         self.page_capture_screenshot(
-            ScreenshotClip::new(0.0, 0.0, f64::from(width), f64::from(height))?,
+            PngCaptureRequest {
+                clip: ScreenshotClip::new(0.0, 0.0, f64::from(width), f64::from(height))?,
+                extent: CaptureExtent::ViewportOnly,
+            },
             deadline,
         )
     }
@@ -531,7 +594,7 @@ impl CdpClient {
             "Emulation.setDeviceMetricsOverride",
             json!({
                 "width": metrics.width, "height": metrics.height,
-                "deviceScaleFactor": metrics.device_scale_factor, "mobile": false
+                "deviceScaleFactor": cdp_number(metrics.device_scale_factor), "mobile": false
             }),
             deadline,
         )
@@ -540,13 +603,10 @@ impl CdpClient {
 
     pub fn page_capture_screenshot(
         &mut self,
-        clip: ScreenshotClip,
+        request: PngCaptureRequest,
         deadline: Instant,
     ) -> miette::Result<CapturedPng> {
-        let result = self.call("Page.captureScreenshot", json!({
-            "format": "png", "captureBeyondViewport": true,
-            "clip": {"x": clip.x, "y": clip.y, "width": clip.width, "height": clip.height, "scale": 1}
-        }), deadline)?;
+        let result = self.call("Page.captureScreenshot", request.parameters(), deadline)?;
         decode_png_capture(&result)
     }
 
@@ -684,14 +744,18 @@ fn decode_platform_fonts(result: Value) -> miette::Result<PlatformFontReport> {
     let report: Report = serde_json::from_value(result).map_err(|err| {
         miette::miette!("Chrome CSS.getPlatformFontsForNode returned an invalid font report: {err}")
     })?;
-    if report.fonts.is_empty()
-        || report
-            .fonts
-            .iter()
-            .any(|font| font.family_name.trim().is_empty())
+    if report.fonts.is_empty() {
+        return Err(miette::miette!(
+            "Chrome reported no platform fonts for the node (no rendered text in its subtree)"
+        ));
+    }
+    if report
+        .fonts
+        .iter()
+        .any(|font| font.family_name.trim().is_empty())
     {
         return Err(miette::miette!(
-            "Chrome CSS.getPlatformFontsForNode returned an empty font report or familyName"
+            "Chrome CSS.getPlatformFontsForNode returned an invalid font report: empty familyName"
         ));
     }
     Ok(PlatformFontReport(report.fonts))
@@ -702,6 +766,7 @@ enum CdpEvaluationError {
     JavaScriptException(Value),
     MissingResult,
     MissingValue,
+    UnserializableValue(Value),
     WrongType(String),
 }
 
@@ -719,6 +784,10 @@ impl fmt::Display for CdpEvaluationError {
             Self::MissingValue => write!(
                 formatter,
                 "Chrome Runtime.evaluate response omitted its JSON value"
+            ),
+            Self::UnserializableValue(value) => write!(
+                formatter,
+                "Chrome Runtime.evaluate returned a non-JSON unserializableValue: {value}"
             ),
             Self::WrongType(details) => write!(
                 formatter,
@@ -741,6 +810,11 @@ fn decode_evaluation<T: DeserializeOwned>(result: &Value) -> miette::Result<T> {
         .get("result")
         .filter(|value| value.is_object())
         .ok_or_else(|| miette::Report::new(CdpEvaluationError::MissingResult))?;
+    if let Some(value) = remote.get("unserializableValue") {
+        return Err(miette::Report::new(
+            CdpEvaluationError::UnserializableValue(value.clone()),
+        ));
+    }
     let value = match remote.get("value") {
         Some(value) => value.clone(),
         None if remote.get("type").and_then(Value::as_str) == Some("object")
@@ -766,8 +840,54 @@ fn decode_evaluation<T: DeserializeOwned>(result: &Value) -> miette::Result<T> {
         .map_err(|err| miette::Report::new(CdpEvaluationError::WrongType(err.to_string())))
 }
 
+enum AttributePurpose {
+    Readiness,
+    Status,
+}
+
+fn decode_attribute_evaluation(
+    result: &Value,
+    label: &str,
+    purpose: AttributePurpose,
+) -> miette::Result<Option<String>> {
+    decode_evaluation(result).map_err(|err| {
+        let Some(evaluation_error) = err.downcast_ref::<CdpEvaluationError>() else {
+            return err;
+        };
+        let (failure, value_label) = match purpose {
+            AttributePurpose::Readiness => (
+                format!("Chrome failed to evaluate {label} readiness"),
+                format!("{label} readiness value"),
+            ),
+            AttributePurpose::Status => (
+                format!("Chrome failed to read {label} status"),
+                format!("{label} status"),
+            ),
+        };
+        match evaluation_error {
+            CdpEvaluationError::JavaScriptException(details) => {
+                miette::miette!("{failure}: {details}")
+            }
+            CdpEvaluationError::MissingValue => {
+                miette::miette!("Chrome Runtime.evaluate response omitted the {value_label}")
+            }
+            CdpEvaluationError::WrongType(_) => {
+                let value = result
+                    .pointer("/result/value")
+                    .map(Value::to_string)
+                    .unwrap_or_else(|| err.to_string());
+                miette::miette!("Chrome returned unexpected {value_label}: {value}")
+            }
+            CdpEvaluationError::UnserializableValue(_) => {
+                miette::miette!("Chrome returned unexpected {value_label}: {err}")
+            }
+            CdpEvaluationError::MissingResult => err,
+        }
+    })
+}
+
 fn validate_status_evaluation(result: &Value, label: &str) -> miette::Result<()> {
-    match decode_evaluation::<Option<String>>(result)? {
+    match decode_attribute_evaluation(result, label, AttributePurpose::Status)? {
         Some(message) => Err(miette::miette!("{label} failed: {message}")),
         None => Ok(()),
     }
@@ -783,6 +903,11 @@ fn decode_png_capture(result: &Value) -> miette::Result<CapturedPng> {
     if png.is_empty() {
         return Err(miette::miette!(
             "Chrome Page.captureScreenshot returned an empty PNG"
+        ));
+    }
+    if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err(miette::miette!(
+            "Chrome Page.captureScreenshot returned data with an invalid PNG signature"
         ));
     }
     Ok(CapturedPng(png))
@@ -808,7 +933,7 @@ fn wait_for_pdf_flattening_with(
 
 fn wait_for_og_ready(client: &mut CdpClient, deadline: Instant) -> miette::Result<()> {
     wait_for_og_ready_with(deadline, |attempt_deadline| {
-        client.attribute_ready(OG_READY_EXPRESSION, attempt_deadline)
+        client.attribute_ready(OG_READY_EXPRESSION, "OG capture", attempt_deadline)
     })
 }
 
@@ -1002,10 +1127,17 @@ mod tests {
             let mut socket =
                 tungstenite::accept_with_config(stream, Some(cdp_websocket_config())).unwrap();
             for (index, step) in steps.into_iter().enumerate() {
-                let request = socket.read().unwrap().into_text().unwrap();
-                let request: Value = serde_json::from_str(&request).unwrap();
+                let wire_request = socket.read().unwrap().into_text().unwrap();
+                let request: Value = serde_json::from_str(&wire_request).unwrap();
                 assert_eq!(request["method"], step.method, "command {index}");
                 assert_eq!(request["params"], step.params, "{} parameters", step.method);
+                assert_eq!(
+                    wire_request.as_str(),
+                    json!({"id": request["id"], "method": step.method, "params": step.params})
+                        .to_string(),
+                    "{} wire JSON",
+                    step.method
+                );
                 // Exercise the production correlation loop on every command.
                 for unrelated in [
                     json!({"method": "Page.loadEventFired", "params": {}}),
@@ -1018,14 +1150,18 @@ mod tests {
                 let Some(mut response) = step.response else {
                     // A never-settling promise/capture must hit the client's
                     // deadline. The test drops the client before joining us.
-                    let _ = socket.read();
-                    break;
+                    assert!(
+                        socket.read().is_err(),
+                        "unexpected request while a response is pending"
+                    );
+                    return;
                 };
                 response["id"] = request["id"].clone();
                 socket
                     .send(Message::Text(response.to_string().into()))
                     .unwrap();
             }
+            assert!(socket.read().is_err(), "unexpected extra CDP request");
         });
         let mut client = CdpClient::connect(
             port,
@@ -1119,7 +1255,7 @@ mod tests {
                     .platform_fonts_for_node(node, deadline)
                     .unwrap_err()
                     .to_string()
-                    .contains("empty font report"));
+                    .contains("no platform fonts for the node"));
                 assert!(client
                     .platform_fonts_for_node(node, deadline)
                     .unwrap_err()
@@ -1140,14 +1276,6 @@ mod tests {
                 CdpStep::evaluation(
                     expression,
                     json!({"result": {"result": {"type": "object", "value": {"answer": 42}}}}),
-                ),
-                CdpStep::evaluation(
-                    expression,
-                    json!({"error": {"code": -32000, "message": "Execution context was destroyed."}}),
-                ),
-                CdpStep::evaluation(
-                    expression,
-                    json!({"error": {"code": -32000, "message": "Cannot find default execution context"}}),
                 ),
                 CdpStep::evaluation(
                     expression,
@@ -1174,7 +1302,8 @@ mod tests {
             },
         );
 
-        for (response, expected) in invalid_evaluation_responses().into_iter().zip([
+        let responses = invalid_evaluation_responses();
+        let expected_messages = [
             "Uncaught probe failure",
             "Execution context was destroyed",
             "omitted its result object",
@@ -1183,7 +1312,9 @@ mod tests {
             "wrong type",
             "wrong type",
             "wrong type",
-        ]) {
+        ];
+        assert_eq!(responses.len(), expected_messages.len());
+        for (response, expected) in responses.into_iter().zip(expected_messages) {
             with_cdp_peer(
                 vec![CdpStep::evaluation("probe()", json!({"result": response}))],
                 |client, deadline| {
@@ -1215,12 +1346,16 @@ mod tests {
 
         let png = test_png();
         let clip = ScreenshotClip::new(1600.25, 2000.5, 256.5, 128.25).unwrap();
+        let request = PngCaptureRequest {
+            clip,
+            extent: CaptureExtent::BeyondViewport,
+        };
         let capture_params = json!({"format": "png", "captureBeyondViewport": true,
             "clip": {"x": 1600.25, "y": 2000.5, "width": 256.5, "height": 128.25, "scale": 1}});
         let mut steps = vec![
             CdpStep::result(
                 "Emulation.setDeviceMetricsOverride",
-                json!({"width": 800, "height": 600, "deviceScaleFactor": 2.0, "mobile": false}),
+                json!({"width": 800, "height": 600, "deviceScaleFactor": 2, "mobile": false}),
                 json!({}),
             ),
             CdpStep::result(
@@ -1235,6 +1370,7 @@ mod tests {
                 json!({"data": 17}),
                 json!({"data": "%%%"}),
                 json!({"data": ""}),
+                json!({"data": base64::engine::general_purpose::STANDARD.encode(b"not a PNG")}),
             ]
             .into_iter()
             .map(|response| {
@@ -1245,15 +1381,18 @@ mod tests {
             client
                 .set_device_metrics(DeviceMetrics::new(800, 600, 2.0).unwrap(), deadline)
                 .unwrap();
-            let capture: CapturedPng = client.page_capture_screenshot(clip, deadline).unwrap();
+            let capture: CapturedPng = client.page_capture_screenshot(request, deadline).unwrap();
             assert_eq!(capture.as_ref(), png);
             for expected in [
                 "omitted base64 PNG data",
                 "omitted base64 PNG data",
                 "invalid base64 PNG data",
                 "empty PNG",
+                "invalid PNG signature",
             ] {
-                let err = client.page_capture_screenshot(clip, deadline).unwrap_err();
+                let err = client
+                    .page_capture_screenshot(request, deadline)
+                    .unwrap_err();
                 assert!(err.to_string().contains(expected), "{err}");
             }
             for err in [
@@ -1261,7 +1400,7 @@ mod tests {
                     .evaluate_json::<Value>("never sent", Instant::now())
                     .unwrap_err(),
                 client
-                    .page_capture_screenshot(clip, Instant::now())
+                    .page_capture_screenshot(request, Instant::now())
                     .unwrap_err(),
                 client
                     .set_device_metrics(DeviceMetrics::new(800, 600, 2.0).unwrap(), Instant::now())
@@ -1292,31 +1431,32 @@ mod tests {
                             .evaluate_json::<Value>("pendingPromise", deadline)
                             .unwrap_err()
                     } else {
-                        client.page_capture_screenshot(clip, deadline).unwrap_err()
+                        client
+                            .page_capture_screenshot(request, deadline)
+                            .unwrap_err()
                     };
                     assert!(err.to_string().contains("timed out"), "{err}");
                     assert!(started.elapsed() < Duration::from_secs(2));
                 },
             );
         }
-        // A navigation retry retains the original deadline, including when
-        // the next evaluation's promise never settles.
+        // Only readiness may retry a navigation race; its next read still
+        // shares the original deadline if the response never arrives.
         with_cdp_peer(
             vec![
                 CdpStep::evaluation(
-                    "probe()",
+                    PDF_FLATTENED_EXPRESSION,
                     json!({"error": {"code": -32000, "message": "Execution context was destroyed"}}),
                 ),
                 CdpStep {
                     method: "Runtime.evaluate",
-                    params: json!({"expression": "probe()", "returnByValue": true, "awaitPromise": true}),
+                    params: json!({"expression": PDF_FLATTENED_EXPRESSION, "returnByValue": true, "awaitPromise": true}),
                     response: None,
                 },
             ],
             |client, _| {
                 let started = Instant::now();
-                let err = client
-                    .evaluate_json::<Value>("probe()", started + Duration::from_millis(250))
+                let err = wait_for_pdf_flattening(client, started + Duration::from_millis(250))
                     .unwrap_err();
                 assert!(err.to_string().contains("timed out"), "{err}");
                 assert!(started.elapsed() < Duration::from_secs(2));
@@ -1327,7 +1467,7 @@ mod tests {
             ("Page.captureScreenshot", capture_params),
             (
                 "Emulation.setDeviceMetricsOverride",
-                json!({"width": 800, "height": 600, "deviceScaleFactor": 2.0, "mobile": false}),
+                json!({"width": 800, "height": 600, "deviceScaleFactor": 2, "mobile": false}),
             ),
         ] {
             with_cdp_peer(
@@ -1338,7 +1478,9 @@ mod tests {
                 }],
                 |client, deadline| {
                     let err = if method == "Page.captureScreenshot" {
-                        client.page_capture_screenshot(clip, deadline).unwrap_err()
+                        client
+                            .page_capture_screenshot(request, deadline)
+                            .unwrap_err()
                     } else {
                         client
                             .set_device_metrics(
@@ -1354,6 +1496,193 @@ mod tests {
     }
 
     #[test]
+    fn pptx_cdp_capture_request_makes_viewport_choice_explicit() {
+        let clip = ScreenshotClip::new(0.0, 0.0, 800.0, 600.0).unwrap();
+        let viewport = PngCaptureRequest {
+            clip,
+            extent: CaptureExtent::ViewportOnly,
+        };
+        assert_eq!(
+            viewport.parameters().to_string(),
+            r#"{"format":"png","clip":{"x":0,"y":0,"width":800,"height":600,"scale":1}}"#
+        );
+        let beyond = PngCaptureRequest {
+            clip: ScreenshotClip::new(1600.25, 2000.5, 256.5, 128.25).unwrap(),
+            extent: CaptureExtent::BeyondViewport,
+        };
+        assert_eq!(
+            beyond.parameters(),
+            json!({"format": "png", "captureBeyondViewport": true,
+            "clip": {"x": 1600.25, "y": 2000.5, "width": 256.5, "height": 128.25, "scale": 1}})
+        );
+    }
+
+    #[test]
+    fn pptx_cdp_navigation_context_retry_is_confined_to_readiness() {
+        for message in [
+            "Execution context was destroyed.",
+            "Cannot find default execution context",
+        ] {
+            // The peer rejects any second command, so a mutating evaluation
+            // must surface the protocol error after exactly one send.
+            with_cdp_peer(
+                vec![CdpStep::evaluation(
+                    "mutate()",
+                    json!({"error": {"code": -32000, "message": message}}),
+                )],
+                |client, deadline| {
+                    let err = client
+                        .evaluate_json::<Value>("mutate()", deadline)
+                        .unwrap_err();
+                    assert!(err.downcast_ref::<CdpProtocolError>().is_some(), "{err}");
+                    assert!(err.to_string().contains(message), "{err}");
+                },
+            );
+
+            with_cdp_peer(
+                vec![
+                    CdpStep::evaluation(
+                        PDF_FLATTENED_EXPRESSION,
+                        json!({"error": {"code": -32000, "message": message}}),
+                    ),
+                    CdpStep::evaluation(
+                        PDF_FLATTENED_EXPRESSION,
+                        json!({"result": {"result": {"type": "string", "value": ""}}}),
+                    ),
+                    CdpStep::evaluation(
+                        SHADOW_MOUNTED_ERROR_EXPRESSION,
+                        json!({"error": {"code": -32000, "message": message}}),
+                    ),
+                ],
+                |client, deadline| {
+                    wait_for_pdf_flattening(client, deadline).unwrap();
+                    let err = client
+                        .ensure_status_succeeded(
+                            SHADOW_MOUNTED_ERROR_EXPRESSION,
+                            "PDF slide initialization",
+                            deadline,
+                        )
+                        .unwrap_err();
+                    assert!(err.downcast_ref::<CdpProtocolError>().is_some(), "{err}");
+                    assert!(err.to_string().contains(message), "{err}");
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn pptx_cdp_readiness_context_timeout_keeps_attribute_help() {
+        let err = wait_for_pdf_flattening_with(Instant::now(), |_| {
+            Err(correlate_cdp_response(
+                r#"{"id":1,"error":{"code":-32000,"message":"Execution context was destroyed"}}"#,
+                1,
+            )
+            .unwrap_err())
+        })
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "timed out waiting for PDF flattening readiness attribute data-peitho-pdf-flattened"
+        );
+        assert_eq!(err.help().unwrap().to_string(), "PDF flattening readiness must appear in data-peitho-pdf-flattened before the export deadline");
+    }
+
+    #[test]
+    fn pptx_cdp_attribute_decoding_keeps_label_specific_diagnostics() {
+        let details = json!({"text": "layout initialization exploded"});
+        for (response, expected) in [
+            (
+                json!({"exceptionDetails": details}),
+                format!("Chrome failed to read PDF slide initialization status: {details}"),
+            ),
+            (
+                json!({"result": {"type": "boolean", "value": true}}),
+                "Chrome returned unexpected PDF slide initialization status: true".to_owned(),
+            ),
+            (
+                json!({"result": {"type": "string"}}),
+                "Chrome Runtime.evaluate response omitted the PDF slide initialization status"
+                    .to_owned(),
+            ),
+        ] {
+            let err =
+                validate_status_evaluation(&response, "PDF slide initialization").unwrap_err();
+            assert_eq!(err.to_string(), expected);
+        }
+        for (response, expected) in [
+            (
+                json!({"exceptionDetails": details}),
+                format!("Chrome failed to evaluate PDF flattening readiness: {details}"),
+            ),
+            (
+                json!({"result": {"type": "boolean", "value": true}}),
+                "Chrome returned unexpected PDF flattening readiness value: true".to_owned(),
+            ),
+            (
+                json!({"result": {"type": "string"}}),
+                "Chrome Runtime.evaluate response omitted the PDF flattening readiness value"
+                    .to_owned(),
+            ),
+        ] {
+            let err = decode_attribute_evaluation(
+                &response,
+                "PDF flattening",
+                AttributePurpose::Readiness,
+            )
+            .unwrap_err();
+            assert_eq!(err.to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn pptx_cdp_readiness_evaluation_keeps_label_specific_diagnostics() {
+        let details = json!({"text": "readiness evaluation exploded"});
+        for (response, expected) in [
+            (
+                json!({"exceptionDetails": details}),
+                format!("Chrome failed to evaluate PDF flattening readiness: {details}"),
+            ),
+            (
+                json!({"result": {"type": "boolean", "value": true}}),
+                "Chrome returned unexpected PDF flattening readiness value: true".to_owned(),
+            ),
+            (
+                json!({"result": {"type": "string"}}),
+                "Chrome Runtime.evaluate response omitted the PDF flattening readiness value"
+                    .to_owned(),
+            ),
+        ] {
+            with_cdp_peer(
+                vec![CdpStep::evaluation(
+                    PDF_FLATTENED_EXPRESSION,
+                    json!({"result": response}),
+                )],
+                |client, deadline| {
+                    let err = client.pdf_flattening_ready(deadline).unwrap_err();
+                    assert_eq!(err.to_string(), expected);
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn pptx_cdp_evaluation_rejects_unserializable_numbers_explicitly() {
+        for token in ["NaN", "Infinity", "-Infinity", "-0"] {
+            let err = decode_evaluation::<Value>(
+                &json!({"result": {"type": "number", "unserializableValue": token}}),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err.downcast_ref::<CdpEvaluationError>(), Some(CdpEvaluationError::UnserializableValue(value)) if value.as_str() == Some(token))
+            );
+            let message = err.to_string();
+            assert!(message.contains("unserializableValue"), "{message}");
+            assert!(message.contains(token), "{message}");
+            assert!(!message.contains("omitted"), "{message}");
+        }
+    }
+
+    #[test]
     fn og_capture_reuses_strict_evaluation_and_capture_at_scale_one() {
         let png = test_png();
         for initialization_error in [None, Some("layout initialization failed")] {
@@ -1365,7 +1694,7 @@ mod tests {
             let mut steps = vec![
                 CdpStep::result(
                     "Emulation.setDeviceMetricsOverride",
-                    json!({"width": 800, "height": 600, "deviceScaleFactor": 1.0, "mobile": false}),
+                    json!({"width": 800, "height": 600, "deviceScaleFactor": 1, "mobile": false}),
                     json!({}),
                 ),
                 CdpStep::result("Page.enable", json!({}), json!({})),
@@ -1391,8 +1720,7 @@ mod tests {
             if initialization_error.is_none() {
                 steps.push(CdpStep::result(
                     "Page.captureScreenshot",
-                    json!({"format": "png", "captureBeyondViewport": true,
-                    "clip": {"x": 0.0, "y": 0.0, "width": 800.0, "height": 600.0, "scale": 1}}),
+                    json!({"format": "png", "clip": {"x": 0, "y": 0, "width": 800, "height": 600, "scale": 1}}),
                     json!({"data": base64::engine::general_purpose::STANDARD.encode(&png)}),
                 ));
             }
@@ -1424,6 +1752,18 @@ mod tests {
             (json!({"data": 17}), "omitted base64 PNG data"),
             (json!({"data": "%%%"}), "invalid base64 PNG data"),
             (json!({"data": ""}), "empty PNG"),
+            (
+                json!({"data": base64::engine::general_purpose::STANDARD.encode(b"not a PNG")}),
+                "invalid PNG signature",
+            ),
+            (
+                json!({"data": base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a")}),
+                "invalid PNG signature",
+            ),
+            (
+                json!({"data": base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1aX")}),
+                "invalid PNG signature",
+            ),
         ] {
             let err = decode_png_capture(&response).unwrap_err();
             assert!(err.to_string().contains(expected), "{err}");
@@ -1432,6 +1772,12 @@ mod tests {
 
     #[test]
     fn pptx_cdp_font_decoder_requires_actual_families_and_valid_node_ids() {
+        assert_eq!(
+            decode_platform_fonts(json!({"fonts": []}))
+                .unwrap_err()
+                .to_string(),
+            "Chrome reported no platform fonts for the node (no rendered text in its subtree)"
+        );
         let report = decode_platform_fonts(json!({"fonts": [
             {"familyName": "Actual Latin", "postScriptName": "ActualLatin-Regular", "isCustomFont": false, "glyphCount": 3},
             {"familyName": "Actual Fallback", "isCustomFont": true, "glyphCount": 2}
@@ -1443,7 +1789,6 @@ mod tests {
         for response in [
             json!({}),
             json!({"fonts": null}),
-            json!({"fonts": []}),
             json!({"fonts": [{"familyName": "Incomplete"}]}),
             json!({"fonts": [{"familyName": " ", "isCustomFont": false, "glyphCount": 1}]}),
             json!({"fonts": [{"familyName": "Actual", "isCustomFont": "true", "glyphCount": 1}]}),
@@ -1531,8 +1876,11 @@ mod tests {
 
     #[test]
     fn pptx_cdp_geometry_rejects_invalid_metrics_and_clips() {
-        assert!(ScreenshotClip::new(-0.5, 2000.25, 4.5, 3.25).is_ok());
+        assert!(ScreenshotClip::new(0.5, 2000.25, 4.5, 3.25).is_ok());
+        assert!(ScreenshotClip::new(0.0, 0.0, 1.0, 1.0).is_ok());
         for coordinates in [
+            [-0.5, 0.0, 1.0, 1.0],
+            [0.0, -0.5, 1.0, 1.0],
             [f64::NAN, 0.0, 1.0, 1.0],
             [0.0, f64::INFINITY, 1.0, 1.0],
             [0.0, 0.0, 0.0, 1.0],
