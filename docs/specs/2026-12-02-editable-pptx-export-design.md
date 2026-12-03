@@ -1112,6 +1112,13 @@ line breaks.
   against a nonexistent face on the same slide), so the name is written
   unchanged with no warning.
 
+- The measurement document lays out without scrollbars
+  (`html { scrollbar-width: none }`). A `captureBeyondViewport` screenshot
+  makes Chromium hide scrollbars; with Linux's classic 15px scrollbar the
+  `<html>` box was 1265px wide when measured and 1280px after the first
+  background capture, so the capture layout guard failed every multi-page
+  deck from its second page (measured in a Linux container, 2026-12-04).
+
 ## CLI
 
 ```

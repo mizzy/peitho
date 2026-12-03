@@ -1655,7 +1655,12 @@ it("native table cells retain unsupported decoration while removing their measur
   expect(result.diagnostics.map((entry: { kind: string }) => entry.kind)).toEqual(["shadow", "border"]);
 });
 
-it.each(["x", "y", "width", "height"])("capture guards %s against the measured geometry", async (side) => {
+it.each([
+  ["x", [110.015625, 220, 200, 30]],
+  ["y", [110, 220.015625, 200, 30]],
+  ["width", [110, 220, 200.015625, 30]],
+  ["height", [110, 220, 200, 30.015625]]
+])("capture guards %s against the measured geometry", async (side, current) => {
   layout();
   const slide = fixture(`<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">Text</p>`);
   const paragraph = slide.querySelector<HTMLElement>("p")!;
@@ -1672,7 +1677,20 @@ it.each(["x", "y", "width", "height"])("capture guards %s against the measured g
     return box;
   });
   expect(() => api.preparePptxBackground(document, { key: "intro", step: 3 }))
-    .toThrow(/PptxCaptureLayoutError.*page intro step 3 slot body fragment body:0/);
+    .toThrow("PptxCaptureLayoutError: PPTX page intro step 3 slot body fragment body:0: capture changed measured layout; "
+      + `recorded=[[110,220,200,30],[110,220,200,30]] current=${JSON.stringify([current, current])}`);
+});
+
+it("capture reports recorded and current viewport ancestor rects", async () => {
+  const browser = layout();
+  fixture(`<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">Text</p>`);
+  browser.boxes.set(document.documentElement, rect(0, 0, 1265, 10080));
+  const api = await captureApi();
+  await api.measurePptx(document);
+  browser.boxes.set(document.documentElement, rect(0, 0, 1280, 10080));
+  expect(() => api.preparePptxBackground(document, { key: "intro", step: 3 }))
+    .toThrow("PptxCaptureLayoutError: PPTX page intro step 3 isolation ancestor HTML: capture changed measured layout; "
+      + "recorded=[[0,0,1265,10080]] current=[[0,0,1280,10080]]");
 });
 
 it("capture preserves a terminal document error raised during hiding", async () => {

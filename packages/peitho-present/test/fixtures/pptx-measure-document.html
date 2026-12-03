@@ -1089,7 +1089,7 @@ var PeithoPptxMeasure = (() => {
       const lateError = root.getAttribute(ERROR) ?? root.getAttribute("data-peitho-pptx-error");
       if (lateError !== null) stateError(`document failed: ${lateError}`);
       if (now.length !== guard.before.length || now.some((rect, index) => rect.some((value, side) => !Number.isFinite(value) || value !== guard.before[index][side]))) {
-        fail("PptxCaptureLayoutError", `${guard.label}: capture changed measured layout`);
+        fail("PptxCaptureLayoutError", `${guard.label}: capture changed measured layout; recorded=${JSON.stringify(guard.before)} current=${JSON.stringify(now)}`);
       }
     }
   }
@@ -3068,6 +3068,7 @@ ${rules.join("\n")}
   <title>Peitho PPTX Measurement</title>
   <style>
     :root { --peitho-canvas-width: 1280px; --peitho-canvas-height: 720px; --peitho-canvas-aspect: 16 / 9; }
+    html { scrollbar-width: none; }
     html, body { margin: 0; padding: 0; }
     body, .peitho-slide-wrap { width: 1280px; }
     .peitho-slide-wrap { height: 720px; overflow: hidden; }

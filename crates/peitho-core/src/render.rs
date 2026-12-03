@@ -3000,6 +3000,7 @@ pub fn render_pptx_measure_document(deck: &Deck<Rendered>) -> Result<String> {
   <title>Peitho PPTX Measurement</title>
   <style>
     :root {{ --peitho-canvas-width: {canvas_width}px; --peitho-canvas-height: {canvas_height}px; --peitho-canvas-aspect: {canvas_aspect}; }}
+    html {{ scrollbar-width: none; }}
     html, body {{ margin: 0; padding: 0; }}
     body, .peitho-slide-wrap {{ width: {canvas_width}px; }}
     .peitho-slide-wrap {{ height: {canvas_height}px; overflow: hidden; }}
@@ -9320,6 +9321,7 @@ p::after { content: "日本語 <\/style><\/STYLE><\/StYlE><\/stylemore> </stylin
             assert!(!output.contains("data-peitho-frag="));
             assert!(!output.contains("<!--peitho-frag"));
             assert!(!output.contains("data-peitho-slot="));
+            assert!(!output.contains("scrollbar-width: none;"));
         }
         assert!(slide.contains("<!--peitho-frag title:0-->First <em>heading</em><!--peitho-frag--> <!--peitho-frag title:1-->Second <strong>heading</strong><!--peitho-frag-->"), "{slide}");
         assert!(slide.contains(r#"data-peitho-frag="body:0""#));
@@ -9336,6 +9338,9 @@ p::after { content: "日本語 <\/style><\/STYLE><\/StYlE><\/stylemore> </stylin
         assert!(html.contains(r#"<html lang="ja">"#));
         assert!(html.contains("--peitho-canvas-width: 1280px;"));
         assert!(html.contains("--peitho-canvas-height: 720px;"));
+        // CDP captureBeyondViewport hides scrollbars. Reserve no scrollbar space
+        // from the start so later captures cannot change the measured layout.
+        assert_eq!(html.matches("html { scrollbar-width: none; }").count(), 1);
         assert!(!html.contains("2560px"));
         assert!(!html.contains(PDF_FLATTEN_JS));
         assert!(!html.contains("speaker secret"));
