@@ -438,9 +438,30 @@ hidden. The rule for hiding is per element and principled:
   fill/border then ride the shape's `spPr`. Otherwise (gradient, shadow,
   image background) only its content is hidden and the decoration stays in
   the background image;
-- text in placeholders is hidden with `color: transparent` (plus
-  `text-shadow`/`-webkit-text-stroke`/decoration color), so slot boxes and
-  layout ornaments stay.
+- text is hidden with `-webkit-text-fill-color: transparent` (plus
+  `text-shadow`, `-webkit-text-stroke`, decoration and emphasis color), so slot
+  boxes and layout ornaments stay. `color` itself is never changed (decided
+  2026-12-03, Task 10): a border, gradient, or pseudo-element that uses
+  `currentColor` would vanish with it, while its diagnostic said it was kept.
+  Transitions on restyled elements are disabled in the same mutation; a
+  running `transition: color` outranks the hide and the text would still be
+  painted when the capture is taken.
+- **the hide pass has no classifier of its own.** Ownership is recorded
+  against the DOM nodes while the page is measured, and hiding only consumes
+  those records, so what disappears from the background is exactly what the
+  measurement reports as a shape, a decoration rectangle, or a highlight. A
+  guard fails the export when hiding moves any measured rect on either axis.
+- **generated content stays in the background** (measured 2026-12-03,
+  `examples/peitho-tour`: the title's `::after` gradient bar disappeared with
+  the hidden title and was reported nowhere). `::before`/`::after` boxes of a
+  hidden element are not re-created by any shape, so they remain painted and
+  are listed as a `generated` diagnostic: accent bars, `content: "// "`
+  prefixes, and `li::before` custom bullets are background pixels, like
+  static layout text. An outline is kept the same way; a `filter`, blend
+  mode, or `list-style-image` cannot be carried to a shape and is reported.
+- a highlight owner is always inside the fragment. A layout element that
+  wraps the slot and has a background is layout decoration: it is not a run
+  highlight and is never hidden.
 
 - **decoration inside slot content never rides the background when it is
   representable** (design review 2026-12-02: `blockquote { border-left }`,
@@ -454,11 +475,23 @@ hidden. The rule for hiding is per element and principled:
   no paragraph border, so the bar is a shape, not a paragraph property.
   In-content decoration that is not a solid box (gradient, shadow, image)
   stays in that slide's background and is listed in a `note:`.
-- **the page number is never in the background**: it is drawn by the slide
-  root's pseudo-element from `data-peitho-page-number` (`themes/base.css`),
-  so the background pass removes the `data-peitho-page-number` /
-  `data-peitho-page-total` attributes before capturing. Otherwise every
-  slide's background would differ and the number would be drawn twice.
+- **a measured page number is never in the background**: it is drawn by the
+  slide root's pseudo-element from `data-peitho-page-number`
+  (`themes/base.css`), so the background pass hides that pseudo-element's
+  text. Otherwise every slide's background would differ and the number would
+  be drawn twice. The attributes are not removed (decided 2026-12-03, Task
+  10, replacing the earlier rule): removing them reflows a theme that draws
+  the number in flow, and when the number could not be measured (no shape is
+  emitted and the export warns) removal would draw it zero times. An
+  unmeasured page number therefore stays in the background as pixels, and a
+  measured number's own box decoration stays with a diagnostic.
+- **a raster capture covers the fragment's ink, not its box** (measured
+  2026-12-03, `examples/math`: KaTeX's large delimiters extend 6.6 px above
+  and 4 px below the display block, and a clip equal to the block cut them).
+  The capture clip is the union of the fragment root and its descendants,
+  inside the slide; the capture result reports both that clip and the
+  measured fragment rect, and the picture is placed at the clip. Raster
+  captures have a transparent background (measured: alpha 0 at the corners).
 
 The background pass is the **last** thing done to the page, and the page is
 thrown away afterwards, so nothing has to be restored.

@@ -3892,6 +3892,8 @@ fn run_chrome_capture_with_timeout(
 enum CdpExportKind {
     Pdf,
     Og,
+    #[cfg(test)]
+    Pptx,
 }
 
 impl CdpExportKind {
@@ -3899,6 +3901,8 @@ impl CdpExportKind {
         match self {
             Self::Pdf => "PDF",
             Self::Og => "OG PNG",
+            #[cfg(test)]
+            Self::Pptx => "PPTX",
         }
     }
 
@@ -3906,6 +3910,8 @@ impl CdpExportKind {
         match self {
             Self::Pdf => "ordered PDF printing",
             Self::Og => "ordered OG PNG capture",
+            #[cfg(test)]
+            Self::Pptx => "ordered PPTX capture",
         }
     }
 
@@ -3913,6 +3919,8 @@ impl CdpExportKind {
         match self {
             Self::Pdf => "if an export workspace was kept, inspect its pdf.html and the Chrome stderr above",
             Self::Og => "inspect the Chrome stderr above; check the selected slide for layout script errors and fonts or images that failed to load",
+            #[cfg(test)]
+            Self::Pptx => "inspect the kept index.html, measurement.json, capture JSON and Chrome stderr",
         }
     }
 }
@@ -11558,6 +11566,81 @@ contexts:
         println!("Wrote {}", out.join("index.html").display());
     }
 
+    // Test-only decoding of actual PNG pixels, not the PNG encoder's metadata.
+    fn pptx_raster_png_metadata(bytes: &[u8]) -> miette::Result<serde_json::Value> {
+        let mut decoder = png::Decoder::new(io::Cursor::new(bytes));
+        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+        let mut reader = decoder.read_info().into_diagnostic()?;
+        let size = reader
+            .output_buffer_size()
+            .ok_or_else(|| miette::miette!("raster PNG is too large to decode"))?;
+        let mut pixels = vec![0; size];
+        let info = reader.next_frame(&mut pixels).into_diagnostic()?;
+        let (width, height) = (info.width, info.height);
+        if width == 0 || height == 0 {
+            return Err(miette::miette!("raster PNG has empty dimensions"));
+        }
+        let alpha_channel = match info.color_type {
+            png::ColorType::Rgba => Some(3),
+            png::ColorType::GrayscaleAlpha => Some(1),
+            png::ColorType::Rgb | png::ColorType::Grayscale => None,
+            png::ColorType::Indexed => {
+                return Err(miette::miette!("raster PNG palette was not expanded"))
+            }
+        };
+        let samples = [
+            ("top-left", 0, 0),
+            ("top-right", width - 1, 0),
+            ("bottom-left", 0, height - 1),
+            ("bottom-right", width - 1, height - 1),
+            ("centre", width / 2, height / 2),
+        ]
+        .map(|(name, x, y)| {
+            let index = y as usize * info.line_size + x as usize * info.color_type.samples();
+            let alpha = alpha_channel.map_or(255, |channel| pixels[index + channel]);
+            serde_json::json!({"name": name, "x": x, "y": y, "alpha": alpha})
+        });
+        Ok(serde_json::json!({"width": width, "height": height, "alphaSamples": samples}))
+    }
+
+    #[test]
+    fn pptx_raster_alpha_samples_decode_transparency_and_opaque_rgb() {
+        for color in [png::ColorType::Rgba, png::ColorType::Rgb] {
+            let mut bytes = Vec::new();
+            let mut pixels = vec![0; 3 * 3 * color.samples()];
+            if color == png::ColorType::Rgba {
+                for (index, alpha) in [(0, 0), (2, 12), (6, 34), (8, 56), (4, 78)] {
+                    pixels[index * 4 + 3] = alpha;
+                }
+            }
+            {
+                let mut encoder = png::Encoder::new(&mut bytes, 3, 3);
+                encoder.set_color(color);
+                encoder.set_depth(png::BitDepth::Eight);
+                encoder
+                    .write_header()
+                    .unwrap()
+                    .write_image_data(&pixels)
+                    .unwrap();
+            }
+            let metadata = pptx_raster_png_metadata(&bytes).unwrap();
+            let actual: Vec<_> = metadata["alphaSamples"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|sample| sample["alpha"].as_u64().unwrap())
+                .collect();
+            assert_eq!(
+                actual,
+                if color == png::ColorType::Rgba {
+                    vec![0, 12, 34, 56, 78]
+                } else {
+                    vec![255; 5]
+                }
+            );
+        }
+    }
+
     // Zero-based page index in measurement order (including reveal copies).
     // PEITHO_PPTX_MEASURE_DECK=/absolute/deck.md PEITHO_PPTX_MEASURE_PAGE=0 \
     // PEITHO_PPTX_MEASURE_OUT=/tmp/pptx-background cargo test -p peitho \
@@ -11594,7 +11677,7 @@ contexts:
         let url = file_url(&out.join("index.html")).unwrap();
         let ratio = artifacts.rendered.settings().aspect_ratio();
         run_chrome_cdp_with_timeout(&chrome, profile.path(), CHROME_ONE_SHOT_TIMEOUT,
-            CdpExportKind::Og, |client, deadline| {
+            CdpExportKind::Pptx, |client, deadline| {
                 client.set_device_metrics(cdp::DeviceMetrics::new(ratio.width(), ratio.height(), 2.0)?, deadline)?;
                 client.page_enable(deadline)?;
                 client.page_navigate(&url, deadline)?;
@@ -11628,8 +11711,14 @@ contexts:
                     client.set_transparent_capture_background(true, deadline)?;
                     let png = client.page_capture_screenshot(cdp::PngCaptureRequest::new(cdp::ScreenshotClip::new(
                         raster.clip.x, raster.clip.y, raster.clip.width, raster.clip.height)?), deadline)?;
-                    fs::write(out.join(format!("raster-{index}.png")), png).into_diagnostic()?;
-                    fs::write(out.join(format!("raster-{index}.json")), raster_json).into_diagnostic()?;
+                    fs::write(out.join(format!("raster-{index}.png")), png.as_ref()).into_diagnostic()?;
+                    let png_metadata = pptx_raster_png_metadata(png.as_ref())?;
+                    println!("Raster {index} alpha: {}", png_metadata["alphaSamples"]);
+                    let mut metadata: serde_json::Value = serde_json::from_str(&raster_json).into_diagnostic()?;
+                    metadata["png"] = png_metadata;
+                    // The page-side result includes each root's scroll/client
+                    // dimensions and the document-coordinate descendant union.
+                    fs::write(out.join(format!("raster-{index}.json")), serde_json::to_vec_pretty(&metadata).into_diagnostic()?).into_diagnostic()?;
                     client.evaluate_json::<serde_json::Value>(
                         "document[Symbol.for('peitho.pptx.measure')].restoreRaster()", deadline)?;
                     client.set_transparent_capture_background(false, deadline)?;

@@ -30,10 +30,20 @@ __PEITHO_MEASURE_JS__
         };
         // CDP: const api = document[Symbol.for("peitho.pptx.measure")];
         // await api({ timeoutMs: 30000 }) -> measurement JSON string (unchanged).
-        // api.isolateRaster({ key, step, fragment }) -> {key,step,fragment,clip} JSON;
+        // api.isolateRaster({ key, step, fragment }) -> {key,step,fragment,clip,rect,overflow} JSON;
         // capture PNG with a transparent CDP canvas, then api.restoreRaster() -> null.
         // api.prepareBackground({ key, step }) -> {key,step,clip,diagnostics} JSON.
         // Clips use document CSS pixels: {x,y,width,height}. Capture at scale 2.
+        // Raster rect is the measured fragment border box in document coordinates.
+        // Capture/place the PNG at clip: root + descendant element/text-range bounds,
+        // intersected with the slide. Retained root decoration adds no outsets.
+        // clip may differ from rect; subtract the background page clip origin for
+        // slide-relative picture placement, and keep rect for root-decoration/layout.
+        // overflow reports the same descendant union and each root's scroll/client size.
+        // Raster-root generated content belongs to the background; descendant
+        // generated content belongs to the raster. Number attributes remain intact;
+        // only a measured page-number pseudo transfers. Transitions stay disabled
+        // after restore; animations remain unchanged.
         // All raster captures/restores precede any background preparation. Once
         // background preparation starts, measure/isolate/restore refuse forever.
         // Other pages may still prepare backgrounds; discard this document last.
