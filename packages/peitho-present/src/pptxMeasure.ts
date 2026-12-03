@@ -191,7 +191,10 @@
  *   used-px left/top/width/height and quoted-string content are supported. They use
  *   the padding edge of a root that establishes an absolute containing block
  *   through positioning or a transform, including margins, border/padding and
- *   box-sizing. Never remove page-number/total attributes. A null measurement
+ *   box-sizing, returning only the content box. Alignment and line pitch come
+ *   from the pseudo's computed text style using the paragraph helpers.
+ *   Each page also carries the root's computed run style, line pitch and alignment.
+ *   Never remove page-number/total attributes. A null measurement
  *   leaves the number fully painted, including an in-flow number. Otherwise hide
  *   exactly the recorded pseudo; if it owns box decoration, retain that box, hide
  *   only its text, and emit page-number-decoration. Other root pseudos stay.
@@ -528,6 +531,8 @@ class Measurement {
       }
       this.recordTextDecorators();
       const pageNumber = this.pageNumber();
+      const rootStyle = { style: this.runStyle(this.slide), linePitchPx: this.lineHeight(this.slide),
+        align: this.textAlign(this.style(this.slide)) };
       // Fragment guards run first so a changed fragment carries its full identity.
       for (const [index, slot] of measuredSlots.entries()) {
         if (Array.isArray(slot)) for (const root of slot) recordCaptureGuard(this.capturePage,
@@ -535,7 +540,7 @@ class Measurement {
       }
       recordCaptureGuard(this.capturePage, `PPTX page ${record.key} step ${record.step}`, this.slide);
       this.recordIsolation();
-      return { key: record.key, step: record.step, slots: orderedSlots, pageNumber };
+      return { key: record.key, step: record.step, slots: orderedSlots, pageNumber, rootStyle };
     });
   }
 
@@ -1347,8 +1352,7 @@ class Measurement {
     return run;
   }
 
-  lineHeight(element: Element): number {
-    const style = this.style(element);
+  lineHeight(element: Element, style = this.style(element)): number {
     if (style.lineHeight !== "normal") return px(style.lineHeight, "paragraph line-height");
     const font = {
       fontFamily: style.fontFamily, fontSize: style.fontSize, fontWeight: style.fontWeight,
@@ -1406,14 +1410,20 @@ class Measurement {
 
   paragraph(source: ParagraphSource, runs: MeasuredRun[], rects: DOMRect[]): MeasuredParagraph {
     const style = this.style(source.element);
+    const align = this.textAlign(style);
+    const left = source.range && rects.length
+      ? Math.min(...rects.map((rect) => rect.left)) - this.origin.left : this.contentBox(source.element).x;
+    return { align, level: 0, list: null,
+      marginLeftPx: left, spaceBeforePx: 0, linePitchPx: 0, runs };
+  }
+
+  private textAlign(style: CSSStyleDeclaration): MeasuredParagraph["align"] {
+    if (style.direction === "rtl") throw new Error("right-to-left text is not supported");
     const align = style.textAlign === "start" ? "left" : style.textAlign === "end" ? "right" : style.textAlign;
     if (!["left", "right", "center", "justify"].includes(align)) {
       throw new Error(`Unsupported computed text-align: ${JSON.stringify(style.textAlign)}`);
     }
-    const left = source.range && rects.length
-      ? Math.min(...rects.map((rect) => rect.left)) - this.origin.left : this.contentBox(source.element).x;
-    return { align: align as MeasuredParagraph["align"], level: 0, list: null,
-      marginLeftPx: left, spaceBeforePx: 0, linePitchPx: 0, runs };
+    return align as MeasuredParagraph["align"];
   }
 
   private pageNumber(): MeasuredPageNumber | null {
@@ -1443,13 +1453,13 @@ class Measurement {
         text,
         rect: {
           x: px(this.style(this.slide).borderLeftWidth, "slide border-left")
-            + left + px(style.marginLeft, "page number margin-left"),
+            + left + px(style.marginLeft, "page number margin-left") + extras[0],
           y: px(this.style(this.slide).borderTopWidth, "slide border-top")
-            + top + px(style.marginTop, "page number margin-top"),
-          w: width + (style.boxSizing === "border-box" ? 0 : extras[0] + extras[2]),
-          h: height + (style.boxSizing === "border-box" ? 0 : extras[1] + extras[3])
+            + top + px(style.marginTop, "page number margin-top") + extras[1],
+          w: width - (style.boxSizing === "border-box" ? extras[0] + extras[2] : 0),
+          h: height - (style.boxSizing === "border-box" ? extras[1] + extras[3] : 0)
         },
-        style: run
+        style: run, align: this.textAlign(style), linePitchPx: this.lineHeight(this.slide, style)
       } });
     }
     if (candidates.length !== 1) return null;

@@ -137,6 +137,7 @@ function layout() {
     } }) as unknown as CSSStyleDeclaration;
   });
   const colors: Record<string, number[]> = {
+    "rgb(20, 40, 60)": [20, 40, 60, 255],
     "rgb(17, 34, 51)": [17, 34, 51, 255], "rgb(0, 0, 0)": [0, 0, 0, 255],
     "rgba(0, 0, 0, 0)": [0, 0, 0, 0], "oklch(0.5 0.1 250 / 0.5)": [49, 102, 154, 128],
     "color(display-p3 1 0 0)": [255, 0, 0, 255], "rgb(255, 255, 0)": [255, 255, 0, 255],
@@ -943,6 +944,37 @@ it.each([false, true])("page numbers transfer only the measured pseudo (decorati
   expect(rule.getPropertyValue("background-color")).toBe("");
   expect(result.diagnostics).toEqual(decoration ? [{ key: "intro", step: 3,
     slot: null, fragment: null, kind: "page-number-decoration" }] : []);
+});
+
+it.each(["content-box", "border-box"])("page numbers measure content geometry, alignment and line pitch (%s)", async (boxSizing) => {
+  const browser = layout();
+  const slide = fixture("");
+  slide.setAttribute("data-peitho-page-number", "3");
+  browser.styles.set(slide, { position: "relative", borderLeftWidth: "2px", borderTopWidth: "3px" });
+  browser.pseudos.set(slide, { "::after": {
+    content: '"3"', position: "absolute", left: "100px", top: "600px",
+    width: "80px", height: "40px", boxSizing, marginLeft: "5px", marginTop: "7px",
+    paddingLeft: "11px", paddingTop: "13px", paddingRight: "17px", paddingBottom: "3px",
+    borderLeftWidth: "2px", borderTopWidth: "3px", borderRightWidth: "4px", borderBottomWidth: "5px",
+    textAlign: "end", fontSize: "18px", lineHeight: "23.25px"
+  } });
+  const result = await measured();
+  expect(result.pages[0].pageNumber).toMatchObject({
+    text: "3", align: "right", linePitchPx: 23.25,
+    rect: { x: 120, y: 626, w: boxSizing === "content-box" ? 80 : 46, h: boxSizing === "content-box" ? 40 : 16 }
+  });
+});
+
+it("reports the slide root's computed text style without any text fragments", async () => {
+  const browser = layout();
+  const slide = fixture("");
+  browser.styles.set(slide, { fontFamily: "Root Family", fontSize: "28px", lineHeight: "37.5px",
+    textAlign: "center", fontWeight: "700", fontStyle: "italic", color: "rgb(20, 40, 60)" });
+  const result = await measured();
+  expect(result.pages[0]).toMatchObject({ rootStyle: {
+    style: { fontFamily: "Root Family", sizePx: 28, color: { r: 20, g: 40, b: 60, a: 1 }, bold: true, italic: true },
+    align: "center", linePitchPx: 37.5
+  } });
 });
 
 it("unmeasurable in-flow page numbers keep their attributes, layout and paint", async () => {

@@ -78,17 +78,66 @@ impl Typeface {
     }
 }
 
-/// An opaque RGB color; all three channels are representable without parsing.
+/// An sRGB color with checked opacity. `new` constructs an opaque color.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RgbColor(u8, u8, u8);
+pub struct RgbColor(u8, u8, u8, Alpha);
 
 impl RgbColor {
     pub const fn new(red: u8, green: u8, blue: u8) -> Self {
-        Self(red, green, blue)
+        Self(red, green, blue, Alpha(100000))
+    }
+
+    pub fn from_measurement(
+        color: super::measure::MeasuredColor,
+    ) -> std::result::Result<Self, InvalidDesignValue> {
+        Ok(Self(
+            color.r,
+            color.g,
+            color.b,
+            Alpha::from_fraction(color.a)?,
+        ))
+    }
+
+    pub fn alpha(self) -> Alpha {
+        self.3
+    }
+
+    /// Composite a checked measured colour once at the opaque scheme boundary.
+    pub fn over(self, background: OpaqueColor) -> OpaqueColor {
+        let alpha = self.3.get();
+        let blend = |foreground, background| {
+            ((u32::from(foreground) * alpha + u32::from(background) * (100000 - alpha) + 50000)
+                / 100000) as u8
+        };
+        OpaqueColor::new(
+            blend(self.0, background.0),
+            blend(self.1, background.1),
+            blend(self.2, background.2),
+        )
     }
 
     pub(super) fn hex(self) -> String {
         format!("{:02X}{:02X}{:02X}", self.0, self.1, self.2)
+    }
+}
+
+/// An opaque sRGB scheme colour. Alpha cannot be represented.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpaqueColor(u8, u8, u8);
+
+impl OpaqueColor {
+    pub const fn new(red: u8, green: u8, blue: u8) -> Self {
+        Self(red, green, blue)
+    }
+
+    pub fn channels(self) -> [u8; 3] {
+        [self.0, self.1, self.2]
+    }
+}
+
+impl From<OpaqueColor> for RgbColor {
+    fn from(color: OpaqueColor) -> Self {
+        Self::new(color.0, color.1, color.2)
     }
 }
 
@@ -100,6 +149,12 @@ pub struct SlideSize {
 }
 
 impl SlideSize {
+    pub fn from_px(width: f64, height: f64) -> std::result::Result<Self, InvalidDesignValue> {
+        let width = measurement_integer(width, 9525.0, 914400..=51206400, "slide width")?;
+        let height = measurement_integer(height, 9525.0, 914400..=51206400, "slide height")?;
+        Self::new(width as u32, height as u32)
+    }
+
     pub fn new(width: u32, height: u32) -> std::result::Result<Self, InvalidDesignValue> {
         if !(914400..=51206400).contains(&width) || !(914400..=51206400).contains(&height) {
             return Err(InvalidDesignValue(format!(
@@ -124,6 +179,47 @@ pub struct Rect {
     pub y: i32,
     pub width: u32,
     pub height: u32,
+}
+
+impl Rect {
+    pub fn from_px(rect: super::measure::Rect) -> std::result::Result<Self, InvalidDesignValue> {
+        Ok(Self {
+            x: EmuOffset::from_px(rect.x)
+                .map_err(|error| InvalidDesignValue(format!("rectangle x: {error}")))?
+                .get(),
+            y: EmuOffset::from_px(rect.y)
+                .map_err(|error| InvalidDesignValue(format!("rectangle y: {error}")))?
+                .get(),
+            width: EmuExtent::from_px(rect.w)
+                .map_err(|error| InvalidDesignValue(format!("rectangle width: {error}")))?
+                .get(),
+            height: EmuExtent::from_px(rect.h)
+                .map_err(|error| InvalidDesignValue(format!("rectangle height: {error}")))?
+                .get(),
+        })
+    }
+}
+
+/// The single floating-point conversion boundary. Emitters and mode selection
+/// only receive checked integers; range checks precede every narrowing cast.
+fn measurement_integer(
+    value: f64,
+    scale: f64,
+    range: std::ops::RangeInclusive<i64>,
+    field: &str,
+) -> std::result::Result<i64, InvalidDesignValue> {
+    if !value.is_finite() {
+        return Err(InvalidDesignValue(format!(
+            "{field} measurement {value} must be finite"
+        )));
+    }
+    let rounded = (value * scale).round();
+    if !rounded.is_finite() || rounded < *range.start() as f64 || rounded > *range.end() as f64 {
+        return Err(InvalidDesignValue(format!(
+            "{field} measurement {value} converts to {rounded}, outside {range:?}"
+        )));
+    }
+    Ok(rounded as i64)
 }
 
 macro_rules! bounded_value {
@@ -180,8 +276,103 @@ bounded_value!(
     "bullet start {} is outside 1..=32767"
 );
 
+bounded_value!(
+    EmuOffset,
+    i32,
+    i32::MIN..=i32::MAX,
+    "A signed EMU offset within the design geometry's integer range.",
+    "EMU offset {} is outside the signed 32-bit range"
+);
+bounded_value!(
+    EmuExtent,
+    u32,
+    0..=u32::MAX,
+    "A nonnegative EMU extent, also used for table columns and row heights.",
+    "EMU extent {} is outside the unsigned 32-bit range"
+);
+bounded_value!(
+    ParagraphMargin,
+    u32,
+    0..=51206400,
+    "A paragraph's left margin in EMU.",
+    "paragraph margin {} is outside 0..=51206400 EMU"
+);
+bounded_value!(
+    FirstLineIndent,
+    i32,
+    -51206400..=51206400,
+    "A paragraph's signed first-line indent in EMU.",
+    "first-line indent {} is outside -51206400..=51206400 EMU"
+);
+bounded_value!(
+    LetterSpacing,
+    i32,
+    -400000..=400000,
+    "Letter spacing in hundredths of a point.",
+    "letter spacing {} is outside -400000..=400000 hundredths of a point"
+);
+bounded_value!(
+    LineWidth,
+    u32,
+    0..=20116800,
+    "A DrawingML solid line width in EMU.",
+    "line width {} is outside 0..=20116800 EMU"
+);
+bounded_value!(
+    CellMargin,
+    u32,
+    0..=2147483647,
+    "A nonnegative DrawingML table-cell margin in EMU.",
+    "cell margin {} is outside 0..=2147483647 EMU"
+);
+bounded_value!(
+    Alpha,
+    u32,
+    0..=100000,
+    "Opacity in 1/1000-percent units.",
+    "alpha {} is outside 0..=100000"
+);
+
+macro_rules! measurement_constructor {
+    ($name:ident, $storage:ty, $method:ident, $scale:expr, $field:literal) => {
+        impl $name {
+            pub fn $method(value: f64) -> std::result::Result<Self, InvalidDesignValue> {
+                let range = Self::range();
+                let integer = measurement_integer(
+                    value,
+                    $scale,
+                    i64::from(*range.start())..=i64::from(*range.end()),
+                    $field,
+                )?;
+                Self::new(integer as $storage)
+            }
+        }
+    };
+}
+
+measurement_constructor!(FontSize, u32, from_px, 75.0, "font size");
+measurement_constructor!(LineSpacing, u32, from_px, 75.0, "line spacing");
+measurement_constructor!(TextSpacing, u32, from_px, 75.0, "text spacing");
+measurement_constructor!(LetterSpacing, i32, from_px, 75.0, "letter spacing");
+measurement_constructor!(EmuOffset, i32, from_px, 9525.0, "EMU offset");
+measurement_constructor!(EmuExtent, u32, from_px, 9525.0, "EMU extent");
+measurement_constructor!(ParagraphMargin, u32, from_px, 9525.0, "paragraph margin");
+measurement_constructor!(FirstLineIndent, i32, from_px, 9525.0, "first-line indent");
+measurement_constructor!(LineWidth, u32, from_px, 9525.0, "line width");
+measurement_constructor!(CellMargin, u32, from_px, 9525.0, "cell margin");
+measurement_constructor!(Alpha, u32, from_fraction, 100000.0, "alpha");
+
+impl BulletStart {
+    pub fn from_measurement(value: u64) -> std::result::Result<Self, InvalidDesignValue> {
+        let integer = u16::try_from(value).map_err(|_| {
+            InvalidDesignValue(format!("bullet start {value} is outside 1..=32767"))
+        })?;
+        Self::new(integer)
+    }
+}
+
 /// The nine DrawingML list-style levels. Level One also styles ordinary text.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ListLevel {
     One = 1,
@@ -196,7 +387,7 @@ pub enum ListLevel {
 }
 
 impl ListLevel {
-    const ALL: [Self; 9] = [
+    pub(super) const ALL: [Self; 9] = [
         Self::One,
         Self::Two,
         Self::Three,
@@ -331,6 +522,8 @@ pub struct TextStyle {
     pub space_before: TextSpacing,
     pub indent: ParagraphIndent,
     pub bullet: Bullet,
+    /// The marker's own text fill; `None` inherits the run's color.
+    pub bullet_color: Option<RgbColor>,
 }
 
 /// Level One is required; the following zero to eight levels are contiguous.
@@ -505,15 +698,23 @@ impl LayoutInput {
     }
 }
 
+/// Scheme colours cannot carry transparency.
+///
+/// ```compile_fail
+/// use peitho_core::pptx::design::{ThemeColors, RgbColor};
+/// fn translucent_theme(colors: &mut ThemeColors) {
+///     colors.dark1 = RgbColor::new(1, 2, 3);
+/// }
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThemeColors {
-    pub dark1: RgbColor,
-    pub light1: RgbColor,
-    pub dark2: RgbColor,
-    pub light2: RgbColor,
-    pub accents: [RgbColor; 6],
-    pub hyperlink: RgbColor,
-    pub followed_hyperlink: RgbColor,
+    pub dark1: OpaqueColor,
+    pub light1: OpaqueColor,
+    pub dark2: OpaqueColor,
+    pub light2: OpaqueColor,
+    pub accents: [OpaqueColor; 6],
+    pub hyperlink: OpaqueColor,
+    pub followed_hyperlink: OpaqueColor,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

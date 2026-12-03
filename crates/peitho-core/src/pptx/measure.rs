@@ -144,6 +144,8 @@ pub struct MeasuredPage {
     /// Every declared slot must be present, including empty slots, in layout
     /// declaration order.
     pub slots: Vec<MeasuredSlot>,
+    /// Computed slide-root text metrics, even when the page has no text runs.
+    pub root_style: MeasuredRootStyle,
     /// Explicit null when no root pseudo-element measurement exists. Report only
     /// the slide root's pseudo-element when that root has data-peitho-page-number;
     /// a decorative pseudo-element elsewhere is a measurement error.
@@ -469,6 +471,19 @@ pub struct MeasuredRunStyle {
     any(test, feature = "ts-bindings"),
     ts(export, export_to = "../../bindings/")
 )]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MeasuredRootStyle {
+    pub style: MeasuredRunStyle,
+    pub line_pitch_px: f64,
+    pub align: TextAlign,
+}
+
+#[cfg_attr(any(test, feature = "ts-bindings"), derive(ts_rs::TS))]
+#[cfg_attr(
+    any(test, feature = "ts-bindings"),
+    ts(export, export_to = "../../bindings/")
+)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub enum BaselineShift {
@@ -506,7 +521,7 @@ impl ListMarkerKind {
         self.ordinal_range().is_some()
     }
 
-    fn ordinal_range(&self) -> Option<std::ops::RangeInclusive<u64>> {
+    pub(crate) fn ordinal_range(&self) -> Option<std::ops::RangeInclusive<u64>> {
         match self {
             Self::Decimal { .. } => {
                 let range = BulletStart::range();
@@ -651,10 +666,13 @@ pub struct MeasuredDecoration {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MeasuredPageNumber {
+    /// Pseudo-element content box, excluding its padding and borders.
     pub rect: Rect,
     /// Non-empty pseudo-element text. Content is reported once, outside style.
     pub text: String,
     pub style: MeasuredRunStyle,
+    pub align: TextAlign,
+    pub line_pitch_px: f64,
 }
 
 /// Exporter-side font resolution, bound to the exact set of used CSS family lists.
@@ -794,6 +812,7 @@ pub struct ValidatedPage<'a> {
     slots: Vec<ValidatedSlot<'a>>,
     page_number: Option<PairedPageNumber<'a>>,
     page_number_enabled: bool,
+    root_style: PairedRootStyle<'a>,
 }
 
 impl<'a> ValidatedPage<'a> {
@@ -812,13 +831,16 @@ impl<'a> ValidatedPage<'a> {
     pub fn page_number_enabled(&self) -> bool {
         self.page_number_enabled
     }
+    pub fn root_style(&self) -> &'a MeasuredRootStyle {
+        self.root_style.measured
+    }
 }
 
 #[derive(Debug)]
 pub struct ValidatedSlot<'a> {
     name: &'a SlotName,
     source: &'a CheckedSlot<ResolvedImagePath>,
-    measured: &'a MeasuredSlot,
+    frame: Option<Rect>,
     fragments: Vec<ValidatedFragment<'a>>,
 }
 
@@ -829,8 +851,8 @@ impl<'a> ValidatedSlot<'a> {
     pub fn source(&self) -> &'a CheckedSlot<ResolvedImagePath> {
         self.source
     }
-    pub fn frame(&self) -> Rect {
-        self.measured.frame
+    pub fn frame(&self) -> Option<Rect> {
+        self.frame
     }
     pub fn fragments(&self) -> impl ExactSizeIterator<Item = &ValidatedFragment<'a>> {
         self.fragments.iter()
@@ -941,6 +963,9 @@ impl<'a> ValidatedCell<'a> {
 pub struct ValidatedParagraph<'a> {
     measured: &'a MeasuredParagraph,
     runs: Vec<ValidatedRun<'a>>,
+    // Retain the IR list scope once; derivation must not reconstruct it from
+    // measured depth (two adjacent nested lists can have the same depth).
+    list_id: Option<usize>,
 }
 
 impl<'a> ValidatedParagraph<'a> {
@@ -1023,6 +1048,12 @@ struct PairedPageNumber<'a> {
     family: usize,
 }
 
+#[derive(Debug)]
+struct PairedRootStyle<'a> {
+    measured: &'a MeasuredRootStyle,
+    family: usize,
+}
+
 impl<'a> ValidatedMeasurement<'a> {
     pub fn canvas(&self) -> PptxCanvas {
         self.canvas
@@ -1031,7 +1062,7 @@ impl<'a> ValidatedMeasurement<'a> {
         self.pages.iter()
     }
     /// Distinct computed family lists in first-use order: page/slot/fragment runs,
-    /// including table cell runs, followed by that page's page-number style.
+    /// including table cell runs, followed by page-number and root styles.
     pub fn used_font_families(&self) -> impl ExactSizeIterator<Item = &'a str> + '_ {
         self.families.iter().map(|family| family.name)
     }
@@ -1121,6 +1152,12 @@ impl<'a> FontResolvedPage<'a> {
     pub fn step(&self) -> usize {
         self.page.step
     }
+    pub fn root_style(&self) -> FontResolvedRootStyle<'a> {
+        FontResolvedRootStyle {
+            measured: self.page.root_style.measured,
+            font: &self.fonts[self.page.root_style.family],
+        }
+    }
     pub fn slots(&self) -> impl ExactSizeIterator<Item = FontResolvedSlot<'a>> + 'a {
         let fonts = self.fonts;
         self.page
@@ -1152,7 +1189,7 @@ impl<'a> FontResolvedSlot<'a> {
     pub fn source(&self) -> &'a CheckedSlot<ResolvedImagePath> {
         self.slot.source
     }
-    pub fn frame(&self) -> Rect {
+    pub fn frame(&self) -> Option<Rect> {
         self.slot.frame()
     }
     pub fn fragments(&self) -> impl ExactSizeIterator<Item = FontResolvedFragment<'a>> + 'a {
@@ -1307,6 +1344,10 @@ pub struct FontResolvedParagraph<'a> {
 }
 
 impl<'a> FontResolvedParagraph<'a> {
+    pub(crate) fn list_id(&self) -> Option<usize> {
+        self.paragraph.list_id
+    }
+
     pub fn align(&self) -> TextAlign {
         self.paragraph.align()
     }
@@ -1370,6 +1411,21 @@ impl<'a> FontResolvedRun<'a> {
 pub struct FontResolvedPageNumber<'a> {
     measured: &'a MeasuredPageNumber,
     font: &'a FontResolution,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FontResolvedRootStyle<'a> {
+    measured: &'a MeasuredRootStyle,
+    font: &'a FontResolution,
+}
+
+impl<'a> FontResolvedRootStyle<'a> {
+    pub fn measured(&self) -> &'a MeasuredRootStyle {
+        self.measured
+    }
+    pub fn font(&self) -> &'a FontResolution {
+        self.font
+    }
 }
 
 impl<'a> FontResolvedPageNumber<'a> {
@@ -1620,7 +1676,7 @@ fn validate_page<'a>(
         slots.push(ValidatedSlot {
             name: ir_name,
             source: source_slot,
-            measured: measured_slot,
+            frame: (!empty).then_some(measured_slot.frame),
             fragments,
         });
     }
@@ -1635,6 +1691,7 @@ fn validate_page<'a>(
             return Err(location.error("page number measured although disabled"));
         }
         validate_rect(number.rect, true, "page number rect", &location)?;
+        positive(number.line_pitch_px, "page number line pitch", &location)?;
         nonempty(&number.text, "page number text", &location)?;
         let style = &number.style;
         validate_style(style, &location)?;
@@ -1645,12 +1702,24 @@ fn validate_page<'a>(
     } else {
         None
     };
+    let root_location = MeasurementLocation::page(key, page.step);
+    validate_style(&page.root_style.style, &root_location)?;
+    positive(
+        page.root_style.line_pitch_px,
+        "root style line pitch",
+        &root_location,
+    )?;
+    let root_style = PairedRootStyle {
+        measured: &page.root_style,
+        family: register_family(&page.root_style.style.font_family, &root_location, families),
+    };
     Ok(ValidatedPage {
         slide,
         step: page.step,
         slots,
         page_number,
         page_number_enabled,
+        root_style,
     })
 }
 
@@ -1674,8 +1743,8 @@ fn validate_content<'a>(
             let MeasuredContent::Text { paragraphs } = content else {
                 return Err(wrong_kind());
             };
-            let paired = pair_paragraphs(paragraphs, location, families)?;
-            validate_paragraph_structure(source, paragraphs, step, mode, location)?;
+            let expected = validate_paragraph_structure(source, paragraphs, step, mode, location)?;
+            let paired = pair_paragraphs(paragraphs, &expected, location, families)?;
             Ok(ValidatedContent::Text { paragraphs: paired })
         }
         ContentKind::Table => {
@@ -1733,19 +1802,20 @@ fn validate_content<'a>(
                         return Err(location.error("table cell expects at most 1 paragraph"));
                     }
                     let expected = &plan.expected[row_index * expected_columns + column_index];
-                    validate_plan(
-                        if cell.paragraphs.is_empty() && !expected.text_bearing {
-                            &[]
-                        } else {
-                            std::slice::from_ref(expected)
-                        },
-                        &cell.paragraphs,
-                        "table cell",
-                        location,
-                    )?;
+                    let expected = if cell.paragraphs.is_empty() && !expected.text_bearing {
+                        &[]
+                    } else {
+                        std::slice::from_ref(expected)
+                    };
+                    validate_plan(expected, &cell.paragraphs, "table cell", location)?;
                     cells.push(ValidatedCell {
                         measured: cell,
-                        paragraphs: pair_paragraphs(&cell.paragraphs, location, families)?,
+                        paragraphs: pair_paragraphs(
+                            &cell.paragraphs,
+                            expected,
+                            location,
+                            families,
+                        )?,
                     });
                 }
                 paired_rows.push(ValidatedRow {
@@ -1779,12 +1849,14 @@ fn validate_content<'a>(
     }
 }
 
+#[derive(Debug)]
 struct ExpectedList {
     id: usize,
     level: usize,
     continuation: bool,
 }
 
+#[derive(Debug)]
 struct ExpectedParagraph {
     list: Option<ExpectedList>,
     code: bool,
@@ -2102,9 +2174,10 @@ fn validate_paragraph_structure(
     step: usize,
     mode: PublicReveal,
     location: &MeasurementLocation,
-) -> Result<(), InvalidMeasurement> {
+) -> Result<Vec<ExpectedParagraph>, InvalidMeasurement> {
     let (expected, label) = expected_paragraphs(source, step, mode, location)?;
-    validate_plan(&expected, paragraphs, label, location)
+    validate_plan(&expected, paragraphs, label, location)?;
+    Ok(expected)
 }
 
 fn validate_plan(
@@ -2315,13 +2388,15 @@ fn register_family<'a>(
 
 fn pair_paragraphs<'a>(
     paragraphs: &'a [MeasuredParagraph],
+    expected: &[ExpectedParagraph],
     location: &MeasurementLocation,
     families: &mut Vec<UsedFamily<'a>>,
 ) -> Result<Vec<ValidatedParagraph<'a>>, InvalidMeasurement> {
     validate_paragraphs(paragraphs, location)?;
     paragraphs
         .iter()
-        .map(|measured| {
+        .zip(expected)
+        .map(|(measured, expected)| {
             let runs = measured
                 .runs
                 .iter()
@@ -2342,7 +2417,11 @@ fn pair_paragraphs<'a>(
                     })
                 })
                 .collect::<Result<_, InvalidMeasurement>>()?;
-            Ok(ValidatedParagraph { measured, runs })
+            Ok(ValidatedParagraph {
+                measured,
+                runs,
+                list_id: expected.list.as_ref().map(|list| list.id),
+            })
         })
         .collect()
 }

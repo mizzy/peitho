@@ -595,10 +595,21 @@ pub(super) fn run_capture_plan() {
         client.wait_for_attribute_ready("data-peitho-pptx-ready", "PPTX executor fixture", deadline)?;
         // The pixel fixture remains independent of font downloads. This test
         // adds the same local web font as Task 9, before measuring the deck.
-        let css = serde_json::to_string(&format!("@font-face {{ font-family: 'Playfair Display'; src: url(data:font/woff2;base64,{font}) format('woff2'); }} .capture-pixels {{ font-family: 'Missing Capture Family', 'Playfair Display', sans-serif !important; }}")).unwrap();
+        let css = serde_json::to_string(&format!("@font-face {{ font-family: 'Playfair Display'; src: url(data:font/woff2;base64,{font}) format('woff2'); }} .capture-pixels {{ font-family: 'Missing Capture Family', 'Playfair Display', sans-serif !important; font-size:24px; line-height:33.5px; text-align:center; }} .capture-pixels::after {{ content:attr(data-peitho-page-number); position:absolute; left:1100px; top:650px; width:80px; height:40px; box-sizing:border-box; padding:5px 11px 3px 7px; border:2px solid; font-size:18px; line-height:23.5px; text-align:right; }}")).unwrap();
         client.evaluate_json::<bool>(&format!(r#"(async () => {{ const style = document.createElement('style'); style.textContent = {css}; document.head.append(style); await document.fonts.load('24px "Playfair Display"'); await document.fonts.ready; return true; }})()"#), deadline)?;
         let json: String = client.evaluate_json("document[Symbol.for('peitho.pptx.measure')]({timeoutMs:30000})", deadline)?;
         let measured: PptxMeasurement = serde_json::from_str(&json).into_diagnostic()?;
+        let root = &measured.pages[0].root_style;
+        assert!(root.style.font_family.contains("Playfair Display"));
+        assert_eq!(root.style.size_px,24.0);
+        assert_eq!(root.align,peitho_core::pptx::measure::TextAlign::Center);
+        assert_eq!(root.line_pitch_px,33.5);
+        let number = measured.pages[0].page_number.as_ref().expect("root pseudo is measured");
+        assert_eq!(number.align,peitho_core::pptx::measure::TextAlign::Right);
+        assert_eq!(number.line_pitch_px,23.5);
+        for (actual,expected) in [(number.rect.x,1109.0),(number.rect.y,657.0),(number.rect.w,58.0),(number.rect.h,28.0)] {
+            assert!((actual-expected).abs()<0.02,"page-number content geometry: {actual} vs {expected}");
+        }
         let plan = CapturePlan::new(validate_measurement(&artifacts.rendered, &measured).map_err(cdp::measurement_error)?, device_scale).map_err(cdp::measurement_error)?;
         let captured = cdp::execute_pptx_capture(client, plan, deadline)?;
         assert_eq!(captured.images.backgrounds().len(), measured.pages.len());

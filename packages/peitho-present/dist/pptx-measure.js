@@ -955,6 +955,11 @@ ${rules.join("\n")}
         }
         this.recordTextDecorators();
         const pageNumber = this.pageNumber();
+        const rootStyle = {
+          style: this.runStyle(this.slide),
+          linePitchPx: this.lineHeight(this.slide),
+          align: this.textAlign(this.style(this.slide))
+        };
         for (const [index, slot] of measuredSlots.entries()) {
           if (Array.isArray(slot)) for (const root of slot) recordCaptureGuard(
             this.capturePage,
@@ -964,7 +969,7 @@ ${rules.join("\n")}
         }
         recordCaptureGuard(this.capturePage, `PPTX page ${record.key} step ${record.step}`, this.slide);
         this.recordIsolation();
-        return { key: record.key, step: record.step, slots: orderedSlots, pageNumber };
+        return { key: record.key, step: record.step, slots: orderedSlots, pageNumber, rootStyle };
       });
     }
     checkFragmentsCollected() {
@@ -1731,8 +1736,7 @@ ${rules.join("\n")}
       this.runPaint.set(run, { highlight: highlightOwner, decorators, clipText });
       return run;
     }
-    lineHeight(element) {
-      const style = this.style(element);
+    lineHeight(element, style = this.style(element)) {
       if (style.lineHeight !== "normal") return px(style.lineHeight, "paragraph line-height");
       const font = {
         fontFamily: style.fontFamily,
@@ -1799,10 +1803,7 @@ ${rules.join("\n")}
     }
     paragraph(source, runs, rects) {
       const style = this.style(source.element);
-      const align = style.textAlign === "start" ? "left" : style.textAlign === "end" ? "right" : style.textAlign;
-      if (!["left", "right", "center", "justify"].includes(align)) {
-        throw new Error(`Unsupported computed text-align: ${JSON.stringify(style.textAlign)}`);
-      }
+      const align = this.textAlign(style);
       const left = source.range && rects.length ? Math.min(...rects.map((rect) => rect.left)) - this.origin.left : this.contentBox(source.element).x;
       return {
         align,
@@ -1813,6 +1814,14 @@ ${rules.join("\n")}
         linePitchPx: 0,
         runs
       };
+    }
+    textAlign(style) {
+      if (style.direction === "rtl") throw new Error("right-to-left text is not supported");
+      const align = style.textAlign === "start" ? "left" : style.textAlign === "end" ? "right" : style.textAlign;
+      if (!["left", "right", "center", "justify"].includes(align)) {
+        throw new Error(`Unsupported computed text-align: ${JSON.stringify(style.textAlign)}`);
+      }
+      return align;
     }
     pageNumber() {
       const number = this.slide.getAttribute("data-peitho-page-number");
@@ -1836,12 +1845,14 @@ ${rules.join("\n")}
         candidates.push({ pseudo: this.pseudo(this.slide, pseudo), measured: {
           text,
           rect: {
-            x: px(this.style(this.slide).borderLeftWidth, "slide border-left") + left + px(style.marginLeft, "page number margin-left"),
-            y: px(this.style(this.slide).borderTopWidth, "slide border-top") + top + px(style.marginTop, "page number margin-top"),
-            w: width + (style.boxSizing === "border-box" ? 0 : extras[0] + extras[2]),
-            h: height + (style.boxSizing === "border-box" ? 0 : extras[1] + extras[3])
+            x: px(this.style(this.slide).borderLeftWidth, "slide border-left") + left + px(style.marginLeft, "page number margin-left") + extras[0],
+            y: px(this.style(this.slide).borderTopWidth, "slide border-top") + top + px(style.marginTop, "page number margin-top") + extras[1],
+            w: width - (style.boxSizing === "border-box" ? extras[0] + extras[2] : 0),
+            h: height - (style.boxSizing === "border-box" ? extras[1] + extras[3] : 0)
           },
-          style: run
+          style: run,
+          align: this.textAlign(style),
+          linePitchPx: this.lineHeight(this.slide, style)
         } });
       }
       if (candidates.length !== 1) return null;

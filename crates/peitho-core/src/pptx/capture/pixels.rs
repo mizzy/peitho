@@ -1,8 +1,10 @@
 //! Encoder-independent PNG identity: dimensions and normalized RGBA16 samples.
 
-use std::{fmt, io::Cursor};
+use std::{collections::HashMap, fmt, io::Cursor};
 
 use sha2::{Digest, Sha256};
+
+use crate::pptx::design::OpaqueColor;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PixelHash([u8; 32]);
@@ -27,6 +29,7 @@ pub struct PngImage {
     width: u32,
     height: u32,
     hash: PixelHash,
+    most_frequent_color: OpaqueColor,
 }
 
 impl PngImage {
@@ -60,6 +63,8 @@ impl PngImage {
         hasher.update(info.height.to_be_bytes());
         let stride = info.color_type.samples() * sample_bytes;
         let mut normalized = Vec::with_capacity(4096 * 8);
+        let mut frequencies = HashMap::<[u16; 4], (usize, usize)>::new();
+        let mut position = 0;
         for block in pixels[..info.buffer_size()].chunks(4096 * stride) {
             for pixel in block.chunks_exact(stride) {
                 let read = |index: usize| -> u16 {
@@ -78,6 +83,8 @@ impl PngImage {
                         return Err(InvalidPng("PNG expansion left indexed samples".into()))
                     }
                 };
+                frequencies.entry(rgba).or_insert((0, position)).0 += 1;
+                position += 1;
                 for channel in rgba {
                     normalized.extend_from_slice(&channel.to_be_bytes());
                 }
@@ -90,6 +97,7 @@ impl PngImage {
             width: info.width,
             height: info.height,
             hash: PixelHash(hasher.finalize().into()),
+            most_frequent_color: most_frequent_color(frequencies),
         })
     }
 
@@ -105,6 +113,19 @@ impl PngImage {
     pub fn pixel_hash(&self) -> PixelHash {
         self.hash
     }
+    /// Computed while pixels are already decoded; ties keep raster scan order.
+    pub fn most_frequent_color(&self) -> OpaqueColor {
+        self.most_frequent_color
+    }
+}
+
+fn most_frequent_color(frequencies: HashMap<[u16; 4], (usize, usize)>) -> OpaqueColor {
+    let (pixel, _) = frequencies
+        .into_iter()
+        .max_by_key(|(_, (count, first))| (*count, std::cmp::Reverse(*first)))
+        .expect("PNG dimensions are positive");
+    let channel = |sample: u16| ((u32::from(sample) + 128) / 257) as u8;
+    OpaqueColor::new(channel(pixel[0]), channel(pixel[1]), channel(pixel[2]))
 }
 
 #[cfg(test)]
@@ -153,6 +174,7 @@ mod tests {
             ),
         ] {
             assert_eq!(rgb.pixel_hash(), equivalent.pixel_hash());
+            assert_eq!(rgb.most_frequent_color(), equivalent.most_frequent_color());
         }
         assert_ne!(
             rgb.pixel_hash(),
@@ -164,6 +186,30 @@ mod tests {
             png(Indexed, One, &[0], Some(vec![17, 17, 17]), Some(vec![128])).pixel_hash()
         );
         assert_ne!(rgb.pixel_hash(), translucent.pixel_hash());
+    }
+
+    #[test]
+    fn background_colour_uses_pixel_frequency_with_first_pixel_ties() {
+        for (pixels, expected) in [
+            (vec![9, 8, 7, 1, 2, 3, 1, 2, 3], OpaqueColor::new(1, 2, 3)),
+            (vec![9, 8, 7, 1, 2, 3, 4, 5, 6], OpaqueColor::new(9, 8, 7)),
+        ] {
+            let mut bytes = Vec::new();
+            {
+                let mut encoder = png::Encoder::new(&mut bytes, 3, 1);
+                encoder.set_color(png::ColorType::Rgb);
+                encoder.set_depth(png::BitDepth::Eight);
+                encoder
+                    .write_header()
+                    .unwrap()
+                    .write_image_data(&pixels)
+                    .unwrap();
+            }
+            assert_eq!(
+                PngImage::decode(bytes).unwrap().most_frequent_color(),
+                expected
+            );
+        }
     }
 
     #[test]

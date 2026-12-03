@@ -289,6 +289,10 @@ pub enum DiagnosticSeverity {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DiagnosticKind {
+    UnfilledSlot {
+        layout: String,
+        slot: String,
+    },
     RasterizedFragment,
     Decoration {
         kind: PptxDecorationKind,
@@ -334,6 +338,7 @@ impl CaptureDiagnostic {
     pub fn severity(&self) -> DiagnosticSeverity {
         match self.kind {
             DiagnosticKind::RasterizedFragment
+            | DiagnosticKind::UnfilledSlot { .. }
             | DiagnosticKind::Decoration { .. }
             | DiagnosticKind::PlainTextLink { .. }
             | DiagnosticKind::FontFallback { .. }
@@ -506,6 +511,12 @@ impl<'a> CapturePlan<'a> {
                 let (pages, _) = missing_page_numbers.get_or_insert((0, location));
                 *pages += 1;
             }
+            collect_characters(
+                &page.root_style().style,
+                "",
+                &MeasurementLocation::page(key, page.step()),
+                &mut characters,
+            );
         }
         if let Some((pages, first)) = missing_page_numbers {
             diagnostics.push(CaptureDiagnostic {

@@ -2,7 +2,7 @@
 
 pub mod capture;
 pub mod design;
-mod layout;
+pub mod layout;
 pub mod links;
 mod master;
 pub mod measure;

@@ -81,7 +81,10 @@ pub(super) fn notes_master(input: &DesignInput) -> String {
 }
 
 fn background(input: &DesignInput) -> String {
-    format!("<p:bg><p:bgPr><a:solidFill><a:srgbClr val=\"{}\"/></a:solidFill><a:effectLst/></p:bgPr></p:bg>", input.theme().colors.light1.hex())
+    format!(
+        "<p:bg><p:bgPr><a:solidFill>{}</a:solidFill><a:effectLst/></p:bgPr></p:bg>",
+        color_xml(input.theme().colors.light1.into())
+    )
 }
 
 fn default_styles(input: &DesignInput, heading: bool, size: u32) -> TextStyles {
@@ -92,7 +95,7 @@ fn default_styles(input: &DesignInput, heading: bool, size: u32) -> TextStyles {
     };
     let style = TextStyle {
         font_size: FontSize::new(size).expect("constant font size is in range"),
-        color: input.theme().colors.dark1,
+        color: input.theme().colors.dark1.into(),
         bold: heading,
         italic: false,
         fonts: fonts.clone(),
@@ -101,6 +104,7 @@ fn default_styles(input: &DesignInput, heading: bool, size: u32) -> TextStyles {
         space_before: TextSpacing::new(0).expect("zero paragraph spacing is in range"),
         indent: ParagraphIndent::default(),
         bullet: Bullet::None,
+        bullet_color: None,
     };
     let max_depth = input
         .layouts()
@@ -118,6 +122,9 @@ pub(super) fn text_styles(styles: &TextStyles) -> String {
     for (level, style) in styles.levels() {
         let level = level.number();
         xml.push_str(&format!("<a:lvl{level}pPr algn=\"{}\" marL=\"{}\" indent=\"{}\"><a:lnSpc><a:spcPts val=\"{}\"/></a:lnSpc><a:spcBef><a:spcPts val=\"{}\"/></a:spcBef>", style.alignment.as_str(), style.indent.margin_left(), style.indent.first_line(), style.line_spacing.get(), style.space_before.get()));
+        if let Some(color) = style.bullet_color {
+            xml.push_str(&format!("<a:buClr>{}</a:buClr>", color_xml(color)));
+        }
         match style.bullet {
             Bullet::None => xml.push_str("<a:buNone/>"),
             Bullet::Character(character) => xml.push_str(&format!(
@@ -137,7 +144,26 @@ pub(super) fn text_styles(styles: &TextStyles) -> String {
 }
 
 pub(super) fn run_properties(style: &TextStyle, tag: &str) -> String {
-    format!("<a:{tag} sz=\"{}\" b=\"{}\" i=\"{}\"><a:solidFill><a:srgbClr val=\"{}\"/></a:solidFill>{}</a:{tag}>", style.font_size.get(), u8::from(style.bold), u8::from(style.italic), style.color.hex(), fonts(&style.fonts, false))
+    format!(
+        "<a:{tag} sz=\"{}\" b=\"{}\" i=\"{}\"><a:solidFill>{}</a:solidFill>{}</a:{tag}>",
+        style.font_size.get(),
+        u8::from(style.bold),
+        u8::from(style.italic),
+        color_xml(style.color),
+        fonts(&style.fonts, false)
+    )
+}
+
+pub(super) fn color_xml(color: super::design::RgbColor) -> String {
+    if color.alpha().get() == 100000 {
+        format!("<a:srgbClr val=\"{}\"/>", color.hex())
+    } else {
+        format!(
+            "<a:srgbClr val=\"{}\"><a:alpha val=\"{}\"/></a:srgbClr>",
+            color.hex(),
+            color.alpha().get()
+        )
+    }
 }
 
 fn fonts(fonts: &FontPair, complex_script: bool) -> String {
@@ -172,10 +198,7 @@ pub(super) fn theme(theme: &ThemeInput) -> String {
         ("hlink", colors.hyperlink),
         ("folHlink", colors.followed_hyperlink),
     ] {
-        xml.push_str(&format!(
-            "<a:{name}><a:srgbClr val=\"{}\"/></a:{name}>",
-            color.hex()
-        ));
+        xml.push_str(&format!("<a:{name}>{}</a:{name}>", color_xml(color.into())));
     }
     xml.push_str(&format!("</a:clrScheme><a:fontScheme name=\"Peitho\"><a:majorFont>{}</a:majorFont><a:minorFont>{}</a:minorFont></a:fontScheme><a:fmtScheme name=\"Peitho\"><a:fillStyleLst>", fonts(&theme.fonts.major, true), fonts(&theme.fonts.minor, true)));
     const FILL: &str = "<a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill>";

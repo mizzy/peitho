@@ -1449,7 +1449,10 @@ mod tests {
 
     fn pptx_executor_test_measurement() -> peitho_core::pptx::measure::PptxMeasurement {
         serde_json::from_str(r#"{
-            "canvas":{"w":1280,"h":720}, "pages":[{"key":"title","step":0,"pageNumber":null,"slots":[{
+            "canvas":{"w":1280,"h":720}, "pages":[{"key":"title","step":0,"pageNumber":null,"rootStyle":{
+                "style":{"fontFamily":"Brand, sans-serif","sizePx":24,"color":{"r":0,"g":0,"b":0,"a":1},"bold":false,"italic":false,"underline":false,"strike":false,"letterSpacingPx":0,"baselineShift":"none","highlight":null},
+                "linePitchPx":30,"align":"left"
+            },"slots":[{
                 "name":"title", "frame":{"x":0,"y":0,"w":600,"h":100}, "fragments":[{
                     "id":"title:0","rect":{"x":0,"y":0,"w":600,"h":100},"decorations":[],
                     "box":{"fill":null,"border":null,"radiusPx":0,"ownership":"shape"},
