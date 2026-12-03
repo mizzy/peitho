@@ -6155,6 +6155,7 @@ fn layout_name(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
     use chrono::TimeZone;
     use lol_html::{doc_comments, element, rewrite_str, RewriteStrSettings};
     use peitho_core::code_images::BUILTIN_EMBED_PARAMS;
@@ -12553,6 +12554,152 @@ exec sleep 30
                 absolute_path_for_output(&path).unwrap()
             );
         }
+    }
+
+    mod chrome_test_util {
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/util/mod.rs"));
+    }
+
+    #[test]
+    #[ignore = "requires Chrome; measures experimental platform-font reporting"]
+    fn pptx_cdp_platform_fonts_report_actual_families() {
+        let Some(chrome) = chrome_test_util::test_chrome_path() else {
+            eprintln!("skipping pptx_cdp_platform_fonts_report_actual_families: Chrome not found");
+            return;
+        };
+        const MISSING_FAMILY: &str = "Peitho Missing Font 776 Never Installed";
+        let dir = tempfile::tempdir().unwrap();
+        let font = base64::engine::general_purpose::STANDARD.encode(include_bytes!(
+            "../../../examples/custom-fonts/fonts/playfair-display-latin.woff2"
+        ));
+        let page = dir.path().join("font-probe.html");
+        fs::write(&page, format!(r#"<!doctype html><meta charset="utf-8">
+<style>
+@font-face {{ font-family: "Playfair Display"; src: url(data:font/woff2;base64,{font}) format("woff2"); }}
+p {{ font-size: 32px; }}
+</style>
+<p id="latin" data-font-probe style="font-family: system-ui, sans-serif">Actual Latin glyphs ABC xyz 012</p>
+<p id="japanese" data-font-probe lang="ja" style="font-family: '{MISSING_FAMILY}', sans-serif">日本語漢字かなカナ</p>
+<p id="custom" data-font-probe style="font-family: 'Playfair Display', serif">Custom Latin glyphs ABC xyz 012</p>
+<p id="nested" data-font-probe style="font-family: system-ui, sans-serif">plain <code id="nested-code" data-font-probe style="font-family: monospace">mono</code> <strong id="nested-strong" data-font-probe style="font-family: 'Playfair Display'">Custom</strong></p>
+<script>
+(async () => {{
+    try {{
+        await document.fonts.load('32px "Playfair Display"');
+        await document.fonts.ready;
+        document.body.getBoundingClientRect();
+    }} catch (error) {{
+        document.documentElement.setAttribute('data-peitho-font-probe-error', String(error));
+    }} finally {{
+        document.documentElement.setAttribute('data-peitho-font-probe-ready', '');
+    }}
+}})();
+</script>
+"#)).unwrap();
+        let url = file_url(&page).unwrap();
+        // Use the export runner so this measurement has the same deadlines,
+        // stderr handling, and kill/reap behavior as PDF and OG capture.
+        run_chrome_cdp_with_timeout(
+            &chrome,
+            &dir.path().join("chrome-profile"),
+            Duration::from_secs(30),
+            CdpExportKind::Og,
+            |client, deadline| {
+                client.page_enable(deadline)?;
+                client.page_navigate(&url, deadline)?;
+                client.wait_for_attribute_ready("data-peitho-font-probe-ready", "platform-font probes", deadline)?;
+                client.ensure_status_succeeded(
+                    "document.documentElement?.getAttribute('data-peitho-font-probe-error') ?? null",
+                    "platform-font probe initialization", deadline)?;
+                let version = client.browser_version(deadline)?;
+                let platform: String = client.evaluate_json("navigator.platform", deadline)?;
+                // Write directly to stderr so successful CI runs retain the
+                // measurement table even without libtest's --nocapture flag.
+                let mut report_out = io::stderr().lock();
+                writeln!(report_out, "\nChrome: {version}\nOS: {} ({}, navigator.platform={platform})",
+                    env::consts::OS, env::consts::ARCH).into_diagnostic()?;
+                writeln!(report_out, "| Probe | CSS font-family list | Text (including descendants) | Direct text | familyName | postScriptName | isCustomFont | glyphCount |").into_diagnostic()?;
+                writeln!(report_out, "| --- | --- | --- | --- | --- | --- | --- | --- |").into_diagnostic()?;
+
+                #[derive(serde::Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Probe {
+                    id: String,
+                    css_family: String,
+                    text: String,
+                    direct_text: String,
+                }
+                let probes: Vec<Probe> = client.evaluate_json(r#"['latin', 'japanese', 'custom', 'nested', 'nested-code', 'nested-strong'].map(id => {
+                    const node = document.getElementById(id);
+                    const directText = Array.from(node.childNodes).filter(child => child.nodeType === Node.TEXT_NODE).map(child => child.textContent).join('');
+                    return {id, cssFamily: getComputedStyle(node).fontFamily, text: node.textContent, directText};
+                })"#, deadline)?;
+                client.dom_enable(deadline)?;
+                client.css_enable(deadline)?;
+                let root = client.dom_document(deadline)?;
+                let mut reports = Vec::new();
+                for probe in probes {
+                    let node = client.dom_query_selector(root, &format!("#{}", probe.id), deadline)?;
+                    let report = client.platform_fonts_for_node(node, deadline)?;
+                    for font in report.fonts() {
+                        writeln!(report_out, "| {} | {} | {} | {} | {} | {} | {} | {} |",
+                            probe.id, probe.css_family, probe.text, probe.direct_text, font.family_name,
+                            font.post_script_name.as_deref().unwrap_or("(absent)"),
+                            font.is_custom_font, font.glyph_count).into_diagnostic()?;
+                    }
+                    reports.push((probe, report));
+                }
+                assert_eq!(reports.len(), 6);
+                let report_for = |id: &str| {
+                    reports.iter().find(|(probe, _)| probe.id == id)
+                        .map(|(_, report)| report)
+                        .ok_or_else(|| miette::miette!("platform-font probe omitted {id}"))
+                };
+                let glyph_total = |report: &cdp::PlatformFontReport| {
+                    report.fonts().iter().map(|font| font.glyph_count).sum::<u64>()
+                };
+                let parent_report = report_for("nested")?;
+                let parent_total = glyph_total(parent_report);
+                let code_total = glyph_total(report_for("nested-code")?);
+                let strong_total = glyph_total(report_for("nested-strong")?);
+                writeln!(report_out, "Nested glyph totals: p={parent_total}, code={code_total}, strong={strong_total}").into_diagnostic()?;
+                assert_eq!(code_total, 4);
+                assert_eq!(strong_total, 6);
+                // The five letters in "plain" and both child runs must be
+                // counted; whitespace glyph counts may vary by platform.
+                assert!(parent_total >= code_total + strong_total + 5, "nested subtree omitted rendered text: {parent_total} glyphs");
+                assert!(parent_report.fonts().iter().any(|font| {
+                    font.family_name == "Playfair Display" && font.is_custom_font && font.glyph_count == 6
+                }), "the ancestor report must include the strong run's custom Playfair Display font");
+
+                for (probe, report) in &reports {
+                    let id = &probe.id;
+                    assert!(!report.fonts().is_empty(), "{id}: empty platform-font report");
+                    assert!(report.fonts().iter().any(|font| font.glyph_count > 0), "{id}: no drawn glyphs");
+                    if id == "japanese" {
+                        assert_eq!(probe.text.chars().count(), 9);
+                        assert_eq!(report.fonts().iter().map(|font| font.glyph_count).sum::<u64>(), 9, "Japanese glyphs must all be counted");
+                    }
+                    for font in report.fonts() {
+                        assert!(!font.family_name.trim().is_empty(), "{id}: empty familyName");
+                        // Nested subtree aggregation is checked above without
+                        // assuming OS-specific system font names or entry order.
+                        if id.starts_with("nested") {
+                            continue;
+                        }
+                        assert!(!font.family_name.eq_ignore_ascii_case(MISSING_FAMILY), "Chrome reported the missing declared family");
+                        if id == "custom" {
+                            assert_eq!(font.family_name, "Playfair Display", "custom font's actual family");
+                            assert!(font.is_custom_font, "custom font was reported as installed");
+                        } else {
+                            assert!(!font.is_custom_font, "{id}: unexpected custom font");
+                            assert!(!["serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui", "ui-serif", "ui-sans-serif", "ui-monospace", "ui-rounded", "emoji", "math", "fangsong"].iter().any(|generic| font.family_name.eq_ignore_ascii_case(generic)), "{id}: unresolved generic family");
+                        }
+                    }
+                }
+                Ok(())
+            },
+        ).unwrap();
     }
 
     #[cfg(unix)]

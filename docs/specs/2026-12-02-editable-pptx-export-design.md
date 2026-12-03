@@ -769,6 +769,28 @@ line breaks.
   measures that it reports the expected family for a Latin probe, a Japanese
   probe, and a web-font probe on macOS and Linux Chrome; if it does not, the
   task stops and reports instead of falling back to the first family.
+- **Measured 2026-12-03, Chrome 158.0.8127.107, macOS (aarch64):** a Latin
+  probe in `system-ui, sans-serif` reports `.SF NS` (`.SFNS-Regular`,
+  `isCustomFont: false`); a Japanese probe whose first declared family does not
+  exist reports `Hiragino Kaku Gothic ProN` (`HiraKakuProN-W3`), never the
+  missing family; an `@font-face` probe reports `Playfair Display` with
+  `isCustomFont: true`.
+- **Measured 2026-12-03, Chrome 158.0.8127.36, Linux (x86_64, the CI `e2e`
+  job, which installs `fonts-noto-cjk` so the Japanese probe is a real gate):**
+  the same three probes report `DejaVu Sans`, `Noto Sans CJK JP`
+  (`NotoSansCJKjp-Regular`, all 9 glyphs), and `Playfair Display` with
+  `isCustomFont: true`. The gate holds on both platforms.
+- **A report covers the node's whole subtree** (both platforms): querying
+  `<p>plain <code>mono</code> <strong>Custom</strong></p>` returns three
+  platform fonts with 7, 4, and 6 glyphs, aggregated per font and not in
+  document order, while `<code>` and `<strong>` alone return their own font.
+  A probe must therefore be a node whose subtree is exactly the text being
+  asked about; asking an ancestor and taking one entry would guess.
+- **A reported family is not always a name PowerPoint can use.** `system-ui`
+  resolves to `.SF NS` on macOS, a private system font name. How PowerPoint
+  treats such a name is not measured yet: Task 11 measures it in PowerPoint
+  before choosing a rule, and whatever the rule is, it is reported to the
+  author and never a silent substitution.
 
 ## CLI
 
