@@ -19,6 +19,9 @@ Gradient text stays searchable.
 - Image marker
 - Hiragana marker
 - String marker
+- Text fill marker
+- First letter colour
+- First line colour
 
 1. Lower alpha marker
 

@@ -227,6 +227,15 @@ function cleared(property: PaintProperty): string {
   return ["background-image", "border-image-source", "box-shadow", "filter", "backdrop-filter"].includes(property) ? "none" : "transparent";
 }
 
+function paintsColor(value: string): boolean {
+  const color = value.trim().toLowerCase();
+  if (!color || color === "transparent") return false;
+  // Computed colors serialize alpha with a slash, or a comma in legacy rgba().
+  const alpha = color.match(/\/\s*([^()]*)\)$/)?.[1]
+    ?? (color.startsWith("rgba(") ? color.match(/,\s*([^,()]*)\)$/)?.[1] : undefined);
+  return alpha === undefined || Number.parseFloat(alpha) !== 0;
+}
+
 function hideText(page: RecordedPage, element: Element, retainedMarker = false): void {
   for (const [property, value] of Object.entries(HIDDEN_TEXT_PAINT)) {
     // currentcolor remains relative to each inheriting pseudo's own color.
@@ -329,6 +338,17 @@ export function preparePptxBackground(doc: Document, identity: PptxPageIdentity)
         for (const pseudo of record.pseudos) rules.push(pseudoRule(page, record.element, pseudo,
           pseudo.owner === "background" ? "keep" : "hide"));
         if (record.marker) {
+          if (record.marker.retainedGlyph && !record.rasterContent) {
+            // After hiding the item, only authored pseudo paint stays visible.
+            // Creating new pseudo boxes could change text shaping and layout.
+            for (const selector of ["::first-letter", "::first-line"]) {
+              const style = doc.defaultView!.getComputedStyle(record.element, selector);
+              const fill = style.getPropertyValue("-webkit-text-fill-color").trim();
+              if (!paintsColor(style.color) && !paintsColor(fill.toLowerCase() === "currentcolor" ? style.color : fill)) continue;
+              rules.push(`${mark(page, record.element)}${selector} { transition: none !important; `
+                + "color: transparent !important; -webkit-text-fill-color: transparent !important; }");
+            }
+          }
           if (record.marker.paint.style === "none") rules.push(pseudoRule(page, record.element, record.marker.pseudo, "keep"));
           else {
             // ::marker restricts supported properties; color is required for its

@@ -58,9 +58,11 @@
  *   and text-emphasis paint. ListMarker.marker is a closed tagged object:
  *   {style:"disc"|"circle"|"square"|"decimal"|"lower-alpha"|"upper-alpha"|
  *   "lower-roman"|"upper-roman",color:MeasuredColor}, or {style:"none"}.
- *   The colour is ::marker's computed color with effective item/pseudo opacity.
- *   A supported style requires display:list-item, no list-style-image, normal
- *   ::marker content and the built-in suffix. Others stay background-owned.
+ *   The colour is ::marker's computed text fill with effective item/pseudo opacity.
+ *   A supported style requires an li under ol/ul with display:list-item, no
+ *   list-style-image, normal ::marker content, the built-in suffix and the item's
+ *   own font. Numbered markers also require an HTML-derived ordinal in the style's
+ *   range, without CSS list-item counter overrides. Others stay background-owned.
  *   Numbering is derived from style; there is no redundant ordered field.
  *   Level and indent stay structural. One cached decision supplies wire and hide.
  *   Marker none always has start:null; a numbered segment starts/restarts after
@@ -394,6 +396,7 @@ class Measurement {
   private readonly boxes = new Map<Element, BoxStyle>();
   private readonly pseudoStyles = new Map<Element, Map<string, CSSStyleDeclaration>>();
   private readonly listMarkers = new Map<Element, RecordedElement["marker"]>();
+  private readonly defaultCounterStyles = new Map<string, boolean>();
   private transfers = new Map<Element, Set<PaintProperty>>();
   private capturePage!: RecordedPage;
   private captureSlot = "";
@@ -816,14 +819,22 @@ class Measurement {
     let marker: RecordedElement["marker"] = null;
     if (style.display === "list-item") {
       const pseudo = this.pseudo(element, "::marker", true)!;
-      const content = this.pseudoStyle(element, "::marker").content;
+      const markerStyle = this.pseudoStyle(element, "::marker");
+      const content = markerStyle.content;
       const image = !!style.listStyleImage && style.listStyleImage !== "none";
       const normal = !content || content === "normal";
       const supported = ["disc", "circle", "square", "decimal", "lower-alpha", "upper-alpha", "lower-roman", "upper-roman"] as const;
-      const type = supported.find((type) => type === style.listStyleType);
-      const paint: ListMarkerKind = !image && normal && type && this.defaultCounterStyle(type)
-        ? { style: type, color: this.color(pseudo.color, this.opacity(element)
-          * Number(this.pseudoStyle(element, "::marker").opacity || "1")) } : { style: "none" };
+      const authoredType = style.listStyleType;
+      const wireType = authoredType === "lower-latin" ? "lower-alpha" : authoredType === "upper-latin" ? "upper-alpha" : authoredType;
+      const type = supported.find((type) => type === wireType);
+      const paint: ListMarkerKind = isListItem(element) && !image && normal && type
+        && ["font-family", "font-size", "font-weight", "font-style"].every((property) =>
+          markerStyle.getPropertyValue(property) === style.getPropertyValue(property))
+        && (!numberedMarker(type) || (!this.hasListCounterOverride(element)
+          && supportedOrdinal(type, ordinal(element, element.parentElement as HTMLOListElement))))
+        && this.defaultCounterStyle(authoredType)
+        ? { style: type, color: this.color(this.textFill(markerStyle), this.opacity(element)
+          * Number(markerStyle.opacity || "1")) } : { style: "none" };
       // Authored marker content replaces list-style-image, so it may still be a
       // retained glyph even when the li also specifies an image fallback.
       const glyph = (normal && !image && !!style.listStyleType && style.listStyleType !== "none")
@@ -834,10 +845,23 @@ class Measurement {
     return marker;
   }
 
+  private hasListCounterOverride(item: HTMLLIElement): boolean {
+    // Until UA defaults are verified, conservatively retain any marker whose
+    // ordinal could depend on CSS's list-item counter rather than HTML attributes.
+    const touchesListItem = (element: Element): boolean => ["counter-reset", "counter-increment", "counter-set"]
+      .some((property) => /(^|[^\w-])list-item(?=$|[^\w-])/.test(this.style(element).getPropertyValue(property)));
+    if (touchesListItem(item.parentElement!)) return true;
+    for (let sibling: Element | null = item; sibling; sibling = sibling.previousElementSibling) {
+      if (isListItem(sibling) && touchesListItem(sibling)) return true;
+    }
+    return false;
+  }
+
   private defaultCounterStyle(type: string): boolean {
+    const cached = this.defaultCounterStyles.get(type);
+    if (cached !== undefined) return cached;
     // CSS forbids redefining these built-ins. Alphabetic/Roman names can be
     // overridden, including their suffix; custom definitions stay in CSS.
-    if (["disc", "circle", "square", "decimal"].includes(type)) return true;
     const seen = new Set<CSSStyleSheet>();
     const standard = (sheet: CSSStyleSheet): boolean => {
       if (seen.has(sheet)) return true;
@@ -854,7 +878,10 @@ class Measurement {
       // override these names, so keep alpha/Roman glyphs in the background.
       try { return visit(sheet.cssRules); } catch { return false; }
     };
-    return Array.from(this.doc.styleSheets).every(standard);
+    const standardType = ["disc", "circle", "square", "decimal"].includes(type)
+      || Array.from(this.doc.styleSheets).every(standard);
+    this.defaultCounterStyles.set(type, standardType);
+    return standardType;
   }
 
   private textFill(style: CSSStyleDeclaration): string {
@@ -1673,14 +1700,15 @@ class TextMeasurement {
 
   private assignList(paragraph: MeasuredParagraph, element: Element): void {
     const item = this.closestWithinFragment(element, "li");
-    const list = item?.parentElement;
-    if (!item || !list?.matches("ol,ul") || (!this.root.contains(list) && item !== this.root)) return;
+    if (!isListItem(item)) return;
+    const list = item.parentElement!;
+    if (!this.root.contains(list) && item !== this.root) return;
     const count = this.itemCounts.get(item) ?? 0;
     const marker = this.measurement.listMarker(item)?.paint ?? { style: "none" as const };
-    const numbered = ["decimal", "lower-alpha", "upper-alpha", "lower-roman", "upper-roman"].includes(marker.style);
+    const numbered = numberedMarker(marker.style);
     if (!numbered) this.startedLists.delete(list);
     const start = numbered && count === 0 && this.startedLists.get(list) !== marker.style
-      ? ordinal(item as HTMLLIElement, list as HTMLOListElement) : null;
+      ? ordinal(item, list as HTMLOListElement) : null;
     if (numbered) this.startedLists.set(list, marker.style);
     let level = 0;
     for (let parent = item === this.root ? null : item.parentElement;
@@ -1702,6 +1730,20 @@ class TextMeasurement {
     }
     return null;
   }
+}
+
+function isListItem(element: Element | null): element is HTMLLIElement {
+  return !!element?.matches("li") && !!element.parentElement?.matches("ol,ul");
+}
+
+function numberedMarker(style: ListMarkerKind["style"]): boolean {
+  return ["decimal", "lower-alpha", "upper-alpha", "lower-roman", "upper-roman"].includes(style);
+}
+
+function supportedOrdinal(style: ListMarkerKind["style"], value: number): boolean {
+  if (["lower-alpha", "upper-alpha"].includes(style)) return value >= 1;
+  if (["lower-roman", "upper-roman"].includes(style)) return value >= 1 && value <= 3999;
+  return true;
 }
 
 function ordinal(item: HTMLLIElement, list: HTMLOListElement): number {

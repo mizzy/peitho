@@ -1541,6 +1541,66 @@ fn pptx_marker_colours_are_validated_for_every_supported_style() {
 }
 
 #[test]
+fn pptx_alphabetic_list_starts_must_be_positive() {
+    let deck = render("# List\n\n- Item\n");
+    for style in ["lower-alpha", "upper-alpha"] {
+        for start in [0, 1, 3999, 4000, u64::MAX] {
+            let mut paragraph = item("Item", 0, true, Some(start));
+            paragraph["list"]["marker"]["style"] = json!(style);
+            let measured = measurement(vec![page(
+                "list",
+                0,
+                vec![fragment(
+                    "body:0",
+                    json!({"kind":"text","paragraphs":[paragraph]}),
+                )],
+                vec![],
+            )]);
+            if start == 0 {
+                reject(
+                    &deck,
+                    &measured,
+                    at_fragment("list", 0, "body", "body:0", Some(3)),
+                    "alphabetic list start must be at least 1",
+                );
+            } else {
+                validate_measurement(&deck, &measured).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn pptx_roman_list_starts_must_be_within_browser_range() {
+    let deck = render("# List\n\n- Item\n");
+    for style in ["lower-roman", "upper-roman"] {
+        for start in [3999, 4000, 0, 1, u64::MAX] {
+            let mut paragraph = item("Item", 0, true, Some(start));
+            paragraph["list"]["marker"]["style"] = json!(style);
+            let measured = measurement(vec![page(
+                "list",
+                0,
+                vec![fragment(
+                    "body:0",
+                    json!({"kind":"text","paragraphs":[paragraph]}),
+                )],
+                vec![],
+            )]);
+            if (1..=3999).contains(&start) {
+                validate_measurement(&deck, &measured).unwrap();
+            } else {
+                reject(
+                    &deck,
+                    &measured,
+                    at_fragment("list", 0, "body", "body:0", Some(3)),
+                    "Roman list start must be within 1..=3999",
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn pptx_counter_style_changes_require_the_actual_restart_ordinal() {
     for source in [
         "# List\n\n7. First.\n8. Second.\n9. Third.\n",
@@ -1826,6 +1886,8 @@ fn pptx_list_continuations_retain_their_ir_owner() {
         p["list"]["continuation"] = json!(true);
         p
     };
+    let mut nested = item("Nested.", 1, false, None);
+    nested["list"]["marker"]["style"] = json!("circle");
     let m = measurement(vec![page(
         "lists",
         0,
@@ -1833,7 +1895,7 @@ fn pptx_list_continuations_retain_their_ir_owner() {
             fragment(
                 "body:0",
                 json!({"kind":"text","paragraphs":[
-            item("First.",0,false,None), continuation("More.",0), item("Nested.",1,false,None),
+            item("First.",0,false,None), continuation("More.",0), nested,
             continuation("After child.",0), item("Second.",0,false,None)]}),
             ),
             fragment(
@@ -1844,6 +1906,25 @@ fn pptx_list_continuations_retain_their_ir_owner() {
         vec![],
     )]);
     assert!(validate_measurement(&deck, &m).is_ok());
+    for index in [1, 3] {
+        for marker in [
+            json!({"style":"circle","color":color(17,34,51,1.0)}),
+            json!({"style":"disc","color":color(200,100,50,1.0)}),
+            json!({"style":"disc","color":color(17,34,51,0.5)}),
+            json!({"style":"none"}),
+            json!({"style":"decimal","color":color(17,34,51,1.0)}),
+        ] {
+            let mut bad = serde_json::to_value(&m).unwrap();
+            bad["pages"][0]["slots"][1]["fragments"][0]["content"]["paragraphs"][index]["list"]
+                ["marker"] = marker;
+            reject(
+                &deck,
+                &serde_json::from_value(bad).unwrap(),
+                at_fragment("lists", 0, "body", "body:0", Some(3)),
+                "list continuation marker differs from its item's first paragraph",
+            );
+        }
+    }
     let mut bad = serde_json::to_value(&m).unwrap();
     bad["pages"][0]["slots"][1]["fragments"][0]["content"]["paragraphs"][3]["level"] = json!(1);
     reject(

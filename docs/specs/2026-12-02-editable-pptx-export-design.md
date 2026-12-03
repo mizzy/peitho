@@ -496,6 +496,21 @@ hidden. The rule for hiding is per element and principled:
   alphabetic or Roman list became `none`. The measurement document therefore
   embeds the theme CSS inline (`</style` escaped as `<\/style`); a deck whose
   CSS `@import`s another sheet keeps those markers in the background.
+  The rule behind every case: a marker is re-created only when the page can
+  prove the shape reproduces it, otherwise the glyph stays in the background.
+  So a style is reported only for an `li` in `ol`/`ul` (another
+  `display: list-item` element keeps its marker as pixels); the colour is the
+  marker's text fill, not `color` (measured: an inherited
+  `-webkit-text-fill-color` paints the bullet); a marker whose font family,
+  size, weight or style differs from its item stays; a numbered item whose
+  list or items set `counter-reset`, `counter-increment` or `counter-set` on
+  `list-item` stays (measured: Chrome computes `none` for all three on plain
+  lists); alphabetic numbers below 1 and Roman numbers outside 1..=3999 stay
+  (Chrome falls back to decimal); `lower-latin`/`upper-latin` are the
+  alphabetic styles. A retained item hides `::first-letter`/`::first-line`
+  only when that pseudo paints its own colour: measured, adding a
+  `::first-letter` rule to an item that had none splits shaping at the first
+  letter and shifts the line by sub-pixels, which the layout guard rejects.
   A retained glyph marker is therefore kept by a mechanism that works for
   `::marker` (its `color`), and the Chrome pixel test covers every marker
   class.

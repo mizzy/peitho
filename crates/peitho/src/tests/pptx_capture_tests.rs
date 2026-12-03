@@ -181,6 +181,7 @@ fn capture_pixels(
         })()"#,
         deadline,
     )?;
+    assert_eq!(geometry.lists.len(), 12);
     let identity = serde_json::json!({"key":page.key,"step":page.step});
     let rasters: Vec<_> = page
         .slots
@@ -402,11 +403,16 @@ fn capture_pixels(
             .unwrap_or_else(|| panic!("no measured list paragraph for {}", item.text));
         let marker = paragraph.list.as_ref().expect("list paragraph marker");
         let expected = match item.text.as_str() {
-            "Disc marker" | "Coloured marker" => "disc",
+            "Disc marker" | "Coloured marker" | "Text fill marker" => "disc",
             "Nested circle marker" => "circle",
             "Nested square marker" => "square",
             "Lower alpha marker" => "lower-alpha",
-            "Authored marker" | "Image marker" | "Hiragana marker" | "String marker" => "none",
+            "Authored marker"
+            | "Image marker"
+            | "Hiragana marker"
+            | "String marker"
+            | "First letter colour"
+            | "First line colour" => "none",
             text => panic!("unknown list pixel fixture item {text}"),
         };
         let wire = serde_json::to_value(&marker.marker).into_diagnostic()?;
@@ -415,6 +421,13 @@ fn capture_pixels(
             assert_eq!(
                 wire["color"],
                 serde_json::json!({"r":70,"g":220,"b":130,"a":1.0})
+            );
+        }
+        if item.text == "Text fill marker" {
+            assert_eq!(
+                wire["color"],
+                serde_json::json!({"r":204,"g":0,"b":0,"a":1.0}),
+                "the wire colour must be marker text fill, not computed color"
             );
         }
         assert_eq!(marker.start, (expected == "lower-alpha").then_some(1));
@@ -428,6 +441,27 @@ fn capture_pixels(
             width: marker.hanging_px - 0.5,
             height: item.rect.height,
         };
+        if item.text == "Text fill marker" {
+            assert_region_contains_colour(
+                &before,
+                marker_region,
+                geometry.clip,
+                [204, 0, 0, 255],
+                "text-fill marker",
+            );
+        }
+        if matches!(
+            item.text.as_str(),
+            "First letter colour" | "First line colour"
+        ) {
+            assert_region_contains_colour(
+                &before,
+                item.rect,
+                geometry.clip,
+                [204, 0, 0, 255],
+                &item.text,
+            );
+        }
         assert_region(
             &before,
             &after,
@@ -447,6 +481,25 @@ fn capture_pixels(
     }
     assert!(background_json.contains("list-image"));
     Ok(())
+}
+
+fn assert_region_contains_colour(
+    image: &PptxTestPixels,
+    region: PptxTestClip,
+    clip: PptxTestClip,
+    colour: [u8; 4],
+    label: &str,
+) {
+    assert!(
+        (((region.y - clip.y) * 2.0).ceil() as u32
+            ..((region.y + region.height - clip.y) * 2.0).floor() as u32)
+            .any(|y| {
+                (((region.x - clip.x) * 2.0).ceil() as u32
+                    ..((region.x + region.width - clip.x) * 2.0).floor() as u32)
+                    .any(|x| image.pixel(x, y) == colour)
+            }),
+        "{label} must paint {colour:?} before hiding: {region:?}"
+    );
 }
 
 fn assert_region(

@@ -10,6 +10,8 @@ export type ListMarker = {
  * visible entry. Numbering restarts after a background-owned/bullet item or style change
  * with that next native item's actual ordinal. Other numbered items, bullet
  * items, continuation paragraphs and style none carry explicit null.
+ * Alphabetic starts must be at least 1; Roman starts must be within 1..=3999.
+ * Items outside those styles' ranges retain their glyph with style none.
  */
 start: number | null, 
 /**

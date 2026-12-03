@@ -2,7 +2,8 @@
 import type { MeasuredColor } from "./MeasuredColor";
 
 /**
- * Exact CSS marker style and its own measured colour. None is background-owned
+ * Supported CSS marker style and measured text fill, recreated with the paragraph
+ * font. Differing marker fonts stay background-owned. None is background-owned
  * (or absent) and cannot carry a colour. Number styles use the default period suffix.
  */
 export type ListMarkerKind = { "style": "none", } | { "style": "disc", color: MeasuredColor, } | { "style": "circle", color: MeasuredColor, } | { "style": "square", color: MeasuredColor, } | { "style": "decimal", color: MeasuredColor, } | { "style": "lower-alpha", color: MeasuredColor, } | { "style": "upper-alpha", color: MeasuredColor, } | { "style": "lower-roman", color: MeasuredColor, } | { "style": "upper-roman", color: MeasuredColor, };

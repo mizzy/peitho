@@ -365,6 +365,12 @@ var PeithoPptxMeasure = (() => {
     if (property === "mix-blend-mode") return "normal";
     return ["background-image", "border-image-source", "box-shadow", "filter", "backdrop-filter"].includes(property) ? "none" : "transparent";
   }
+  function paintsColor(value) {
+    const color = value.trim().toLowerCase();
+    if (!color || color === "transparent") return false;
+    const alpha = color.match(/\/\s*([^()]*)\)$/)?.[1] ?? (color.startsWith("rgba(") ? color.match(/,\s*([^,()]*)\)$/)?.[1] : void 0);
+    return alpha === void 0 || Number.parseFloat(alpha) !== 0;
+  }
   function hideText(page, element, retainedMarker = false) {
     for (const [property, value] of Object.entries(HIDDEN_TEXT_PAINT)) {
       set(page, element, property, retainedMarker && property === "-webkit-text-fill-color" ? "currentcolor" : value);
@@ -455,6 +461,14 @@ ${rules.join("\n")}
             pseudo.owner === "background" ? "keep" : "hide"
           ));
           if (record.marker) {
+            if (record.marker.retainedGlyph && !record.rasterContent) {
+              for (const selector of ["::first-letter", "::first-line"]) {
+                const style = doc.defaultView.getComputedStyle(record.element, selector);
+                const fill = style.getPropertyValue("-webkit-text-fill-color").trim();
+                if (!paintsColor(style.color) && !paintsColor(fill.toLowerCase() === "currentcolor" ? style.color : fill)) continue;
+                rules.push(`${mark(page, record.element)}${selector} { transition: none !important; color: transparent !important; -webkit-text-fill-color: transparent !important; }`);
+              }
+            }
             if (record.marker.paint.style === "none") rules.push(pseudoRule(page, record.element, record.marker.pseudo, "keep"));
             else {
               rules.push(pseudoRule(page, record.element, record.marker.pseudo, "text"));
@@ -776,6 +790,7 @@ ${rules.join("\n")}
     boxes = /* @__PURE__ */ new Map();
     pseudoStyles = /* @__PURE__ */ new Map();
     listMarkers = /* @__PURE__ */ new Map();
+    defaultCounterStyles = /* @__PURE__ */ new Map();
     transfers = /* @__PURE__ */ new Map();
     capturePage;
     captureSlot = "";
@@ -1188,20 +1203,32 @@ ${rules.join("\n")}
       let marker = null;
       if (style.display === "list-item") {
         const pseudo = this.pseudo(element, "::marker", true);
-        const content = this.pseudoStyle(element, "::marker").content;
+        const markerStyle = this.pseudoStyle(element, "::marker");
+        const content = markerStyle.content;
         const image = !!style.listStyleImage && style.listStyleImage !== "none";
         const normal = !content || content === "normal";
         const supported = ["disc", "circle", "square", "decimal", "lower-alpha", "upper-alpha", "lower-roman", "upper-roman"];
-        const type = supported.find((type2) => type2 === style.listStyleType);
-        const paint = !image && normal && type && this.defaultCounterStyle(type) ? { style: type, color: this.color(pseudo.color, this.opacity(element) * Number(this.pseudoStyle(element, "::marker").opacity || "1")) } : { style: "none" };
+        const authoredType = style.listStyleType;
+        const wireType = authoredType === "lower-latin" ? "lower-alpha" : authoredType === "upper-latin" ? "upper-alpha" : authoredType;
+        const type = supported.find((type2) => type2 === wireType);
+        const paint = isListItem(element) && !image && normal && type && ["font-family", "font-size", "font-weight", "font-style"].every((property) => markerStyle.getPropertyValue(property) === style.getPropertyValue(property)) && (!numberedMarker(type) || !this.hasListCounterOverride(element) && supportedOrdinal(type, ordinal(element, element.parentElement))) && this.defaultCounterStyle(authoredType) ? { style: type, color: this.color(this.textFill(markerStyle), this.opacity(element) * Number(markerStyle.opacity || "1")) } : { style: "none" };
         const glyph = normal && !image && !!style.listStyleType && style.listStyleType !== "none" || !normal && content !== "none" && (quotedContent(content)?.trim().length ?? 1) > 0;
         marker = { pseudo, paint, retainedGlyph: paint.style === "none" && glyph };
       }
       this.listMarkers.set(element, marker);
       return marker;
     }
+    hasListCounterOverride(item) {
+      const touchesListItem = (element) => ["counter-reset", "counter-increment", "counter-set"].some((property) => /(^|[^\w-])list-item(?=$|[^\w-])/.test(this.style(element).getPropertyValue(property)));
+      if (touchesListItem(item.parentElement)) return true;
+      for (let sibling = item; sibling; sibling = sibling.previousElementSibling) {
+        if (isListItem(sibling) && touchesListItem(sibling)) return true;
+      }
+      return false;
+    }
     defaultCounterStyle(type) {
-      if (["disc", "circle", "square", "decimal"].includes(type)) return true;
+      const cached = this.defaultCounterStyles.get(type);
+      if (cached !== void 0) return cached;
       const seen = /* @__PURE__ */ new Set();
       const standard = (sheet) => {
         if (seen.has(sheet)) return true;
@@ -1217,7 +1244,9 @@ ${rules.join("\n")}
           return false;
         }
       };
-      return Array.from(this.doc.styleSheets).every(standard);
+      const standardType = ["disc", "circle", "square", "decimal"].includes(type) || Array.from(this.doc.styleSheets).every(standard);
+      this.defaultCounterStyles.set(type, standardType);
+      return standardType;
     }
     textFill(style) {
       const fill = style.getPropertyValue("-webkit-text-fill-color").trim();
@@ -2042,11 +2071,12 @@ ${rules.join("\n")}
     }
     assignList(paragraph, element) {
       const item = this.closestWithinFragment(element, "li");
-      const list = item?.parentElement;
-      if (!item || !list?.matches("ol,ul") || !this.root.contains(list) && item !== this.root) return;
+      if (!isListItem(item)) return;
+      const list = item.parentElement;
+      if (!this.root.contains(list) && item !== this.root) return;
       const count = this.itemCounts.get(item) ?? 0;
       const marker = this.measurement.listMarker(item)?.paint ?? { style: "none" };
-      const numbered = ["decimal", "lower-alpha", "upper-alpha", "lower-roman", "upper-roman"].includes(marker.style);
+      const numbered = numberedMarker(marker.style);
       if (!numbered) this.startedLists.delete(list);
       const start = numbered && count === 0 && this.startedLists.get(list) !== marker.style ? ordinal(item, list) : null;
       if (numbered) this.startedLists.set(list, marker.style);
@@ -2072,6 +2102,17 @@ ${rules.join("\n")}
       return null;
     }
   };
+  function isListItem(element) {
+    return !!element?.matches("li") && !!element.parentElement?.matches("ol,ul");
+  }
+  function numberedMarker(style) {
+    return ["decimal", "lower-alpha", "upper-alpha", "lower-roman", "upper-roman"].includes(style);
+  }
+  function supportedOrdinal(style, value) {
+    if (["lower-alpha", "upper-alpha"].includes(style)) return value >= 1;
+    if (["lower-roman", "upper-roman"].includes(style)) return value >= 1 && value <= 3999;
+    return true;
+  }
   function ordinal(item, list) {
     const items = Array.from(list.children).filter((element) => element.matches("li"));
     const increment = list.reversed ? -1 : 1;

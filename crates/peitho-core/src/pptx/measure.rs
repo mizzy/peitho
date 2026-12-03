@@ -471,7 +471,8 @@ pub enum BaselineShift {
     Sub,
 }
 
-/// Exact CSS marker style and its own measured colour. None is background-owned
+/// Supported CSS marker style and measured text fill, recreated with the paragraph
+/// font. Differing marker fonts stay background-owned. None is background-owned
 /// (or absent) and cannot carry a colour. Number styles use the default period suffix.
 #[cfg_attr(any(test, feature = "ts-bindings"), derive(ts_rs::TS))]
 #[cfg_attr(
@@ -536,6 +537,8 @@ pub struct ListMarker {
     /// visible entry. Numbering restarts after a background-owned/bullet item or style change
     /// with that next native item's actual ordinal. Other numbered items, bullet
     /// items, continuation paragraphs and style none carry explicit null.
+    /// Alphabetic starts must be at least 1; Roman starts must be within 1..=3999.
+    /// Items outside those styles' ranges retain their glyph with style none.
     #[serde(deserialize_with = "required_option")]
     #[cfg_attr(any(test, feature = "ts-bindings"), ts(type = "number | null"))]
     pub start: Option<u64>,
@@ -1940,6 +1943,7 @@ fn validate_plan(
         )));
     }
     let mut native_lists = std::collections::HashMap::new();
+    let mut item_markers = std::collections::HashMap::new();
     for (expected, paragraph) in expected.iter().zip(paragraphs) {
         match (&expected.list, &paragraph.list) {
             (None, None) if paragraph.level == 0 => {}
@@ -1951,6 +1955,11 @@ fn validate_plan(
                 return Err(location.error("list paragraph must carry a list marker"))
             }
             (Some(expected), Some(marker)) => {
+                // Each list scope has one active item. A nested list gets a
+                // separate id, so returning to the outer item preserves its marker.
+                if !expected.continuation {
+                    item_markers.insert(expected.id, &marker.marker);
+                }
                 let numbered = marker.marker.numbered();
                 if !numbered {
                     native_lists.remove(&expected.id);
@@ -1963,6 +1972,10 @@ fn validate_plan(
                     "list level differs from its IR owner"
                 } else if expected.continuation != marker.continuation {
                     "list continuation differs from IR"
+                } else if expected.continuation
+                    && item_markers.get(&expected.id).copied() != Some(&marker.marker)
+                {
+                    "list continuation marker differs from its item's first paragraph"
                 } else if start_required != marker.start.is_some() {
                     "list start differs from its IR paragraph role"
                 } else {
@@ -2069,6 +2082,21 @@ fn validate_paragraphs(
         if let Some(marker) = &paragraph.list {
             nonnegative(marker.hanging_px, "list hanging indent", location)?;
             validate_color(marker.marker.color(), location)?;
+            match (&marker.marker, marker.start) {
+                (
+                    ListMarkerKind::LowerAlpha { .. } | ListMarkerKind::UpperAlpha { .. },
+                    Some(0),
+                ) => {
+                    return Err(location.error("alphabetic list start must be at least 1"));
+                }
+                (
+                    ListMarkerKind::LowerRoman { .. } | ListMarkerKind::UpperRoman { .. },
+                    Some(start),
+                ) if !(1..=3999).contains(&start) => {
+                    return Err(location.error("Roman list start must be within 1..=3999"));
+                }
+                _ => {}
+            }
         }
         for run in &paragraph.runs {
             validate_style(&run.style, location)?;
