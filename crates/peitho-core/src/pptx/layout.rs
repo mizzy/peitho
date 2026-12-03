@@ -1,5 +1,8 @@
 //! Layout XML prepared from design inputs, before entering the package scope.
 
+mod derivation;
+pub use derivation::*;
+
 use super::design::{
     LayoutInput, Name, Placeholder, PlaceholderContent, PlaceholderKind, PngBytes, Rect,
     TextStyles, SLIDE_NUMBER_NAME,

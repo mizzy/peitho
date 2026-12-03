@@ -289,6 +289,10 @@ pub enum DiagnosticSeverity {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DiagnosticKind {
+    UnfilledSlot {
+        layout: String,
+        slot: String,
+    },
     RasterizedFragment,
     Decoration {
         kind: PptxDecorationKind,
@@ -334,6 +338,7 @@ impl CaptureDiagnostic {
     pub fn severity(&self) -> DiagnosticSeverity {
         match self.kind {
             DiagnosticKind::RasterizedFragment
+            | DiagnosticKind::UnfilledSlot { .. }
             | DiagnosticKind::Decoration { .. }
             | DiagnosticKind::PlainTextLink { .. }
             | DiagnosticKind::FontFallback { .. }
@@ -506,6 +511,12 @@ impl<'a> CapturePlan<'a> {
                 let (pages, _) = missing_page_numbers.get_or_insert((0, location));
                 *pages += 1;
             }
+            collect_characters(
+                &page.root_style().style,
+                "",
+                &MeasurementLocation::page(key, page.step()),
+                &mut characters,
+            );
         }
         if let Some((pages, first)) = missing_page_numbers {
             diagnostics.push(CaptureDiagnostic {
@@ -918,6 +929,11 @@ fn resolve_fonts(
             // Warnings describe the families named in DrawingML. Fonts used
             // only by fallback glyphs or losing variants are covered by notes.
             for font in std::iter::once(&resolution.latin).chain(&resolution.east_asian) {
+                // Root-only families may lose the root-style mode. Derivation
+                // warns for those only after it knows which families reach PPTX.
+                if matches!(location, MeasurementLocation::Page { .. }) {
+                    continue;
+                }
                 let family = font.family.as_str();
                 if font.custom && custom_warned.insert(family.to_owned()) {
                     diagnostics.push(CaptureDiagnostic {

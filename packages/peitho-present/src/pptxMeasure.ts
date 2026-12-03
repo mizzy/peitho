@@ -120,7 +120,7 @@
  *   {key, step, slots: [{name, empty}]}. slots is in layout declaration order.
  *   empty means ordinary rendering deleted the slot because its retained IR
  *   has no fragments; reveal-hidden fragments do not make a slot empty.
- *   Empty slots have NO DOM element and report a zero frame and no fragments.
+ *   Empty slots have NO DOM element and report a null frame and no fragments.
  *   A DOM root for an empty slot, a missing root for any other declared slot,
  *   an undeclared root, or a duplicate slot declaration is an error.
  *   Match each record to section.peitho-slide[data-slide-key][data-peitho-step];
@@ -133,6 +133,8 @@
  *   (e.g. existing code-slot pre/figure siblings) may share a slot; their border-box
  *   union is its frame. No extra wrapper is needed. Inline frames use the nearest
  *   block ancestor's content box inside the slide, including the slide if necessary.
+ *   A frame element without a box (display:contents or no client rects) uses
+ *   the measured fragment-root union; if that has no positive width, frame is null.
  * - data-peitho-frag="slot:n" identifies element roots. Joined lists annotate
  *   their top-level li roots, sharing an ID across one fragment's items; nested
  *   items belong to that root. Footnotes annotate the existing .peitho-footnotes
@@ -187,11 +189,15 @@
  * - A page-number candidate is a measurable root ::before/::after whose text
  *   contains the root's data-peitho-page-number as a whole numeric token, plus
  *   data-peitho-page-total when present. Exactly one is reported; zero or two
- *   means null. Only absolute, untransformed pseudos with
- *   used-px left/top/width/height and quoted-string content are supported. They use
+ *   means null. Only absolute, untransformed block-flow pseudos with supported
+ *   ltr text alignment, used-px left/top/width/height and quoted-string content
+ *   are supported. They use
  *   the padding edge of a root that establishes an absolute containing block
  *   through positioning or a transform, including margins, border/padding and
- *   box-sizing. Never remove page-number/total attributes. A null measurement
+ *   box-sizing, returning only the content box. Alignment and line pitch come
+ *   from the pseudo's computed text style using the paragraph helpers.
+ *   Each page also carries the root's computed run style, line pitch and alignment.
+ *   Never remove page-number/total attributes. A null measurement
  *   leaves the number fully painted, including an in-flow number. Otherwise hide
  *   exactly the recorded pseudo; if it owns box decoration, retain that box, hide
  *   only its text, and emit page-number-decoration. Other root pseudos stay.
@@ -378,8 +384,8 @@ function px(raw: string, property: string): number {
   return value;
 }
 
-function union(rects: readonly Rect[]): Rect {
-  if (!rects.length) return { x: 0, y: 0, w: 0, h: 0 };
+function union(rects: readonly Rect[]): Rect | null {
+  if (!rects.length) return null;
   const x = Math.min(...rects.map((rect) => rect.x));
   const y = Math.min(...rects.map((rect) => rect.y));
   return {
@@ -509,7 +515,7 @@ class Measurement {
         const roots = slots.get(name) ?? [];
         if (empty) {
           if (roots.length) throw new Error("empty slot must have no DOM element");
-          return { name, frame: { x: 0, y: 0, w: 0, h: 0 }, fragments: [] };
+          return { name, frame: null, fragments: [] };
         }
         if (!roots.length) throw new Error("missing DOM element for nonempty slot");
         return roots;
@@ -528,6 +534,8 @@ class Measurement {
       }
       this.recordTextDecorators();
       const pageNumber = this.pageNumber();
+      const rootStyle = { style: this.runStyle(this.slide), linePitchPx: this.lineHeight(this.slide),
+        align: this.textAlign(this.style(this.slide), true) };
       // Fragment guards run first so a changed fragment carries its full identity.
       for (const [index, slot] of measuredSlots.entries()) {
         if (Array.isArray(slot)) for (const root of slot) recordCaptureGuard(this.capturePage,
@@ -535,7 +543,7 @@ class Measurement {
       }
       recordCaptureGuard(this.capturePage, `PPTX page ${record.key} step ${record.step}`, this.slide);
       this.recordIsolation();
-      return { key: record.key, step: record.step, slots: orderedSlots, pageNumber };
+      return { key: record.key, step: record.step, slots: orderedSlots, pageNumber, rootStyle };
     });
   }
 
@@ -637,15 +645,10 @@ class Measurement {
           throw new Error("inline slots require boundary comments for fragment content");
         }
       }
-      return {
-        name,
-        frame: union(roots.flatMap((root) => {
-          if (!root.getClientRects().length) return [];
-          const rect = accepts === "inline" ? this.inlineFrame(root) : this.rect(root);
-          return rect.w === 0 || rect.h === 0 ? [] : [rect];
-        })),
-        fragments: Array.from(sources.values(), (fragment) => this.fragment(fragment, accepts === "image"))
-      };
+      const fragments = Array.from(sources.values(), (fragment) => this.fragment(fragment, accepts === "image"));
+      const frame = union(roots.map((root) => this.slotFrame(root, accepts === "inline")));
+      if (frame === null) throw new Error("Slot has no DOM frame roots");
+      return { name, frame, fragments };
     });
   }
 
@@ -659,16 +662,27 @@ class Measurement {
     return { x: rect.left - this.origin.left, y: rect.top - this.origin.top, w: rect.width, h: rect.height };
   }
 
-  private inlineFrame(element: Element): Rect {
+  private generatesBox(element: Element): boolean {
+    if (["contents", "none"].includes(this.style(element).display) || !element.getClientRects().length) return false;
+    const rect = this.rect(element);
+    return rect.w > 0 && rect.h > 0;
+  }
+
+  private slotFrame(element: Element, inline: boolean): Rect {
+    // Slot geometry is layout-determined. Inline slots start at their block
+    // ancestor even when the span has no box; other slots use their border box
+    // or the nearest box-generating ancestor's content box, never fragment ink.
+    if (!inline && this.generatesBox(element)) return this.rect(element);
     let block = element.parentElement;
-    while (block && block !== this.slide
-      && (this.style(block).display.startsWith("inline") || this.style(block).display === "contents")) {
+    while (block && this.slide.contains(block)) {
+      if (this.generatesBox(block) && (!inline || !this.style(block).display.startsWith("inline"))) {
+        const frame = this.contentBox(block);
+        if (frame.w > 0 && frame.h > 0) return frame;
+      }
+      if (block === this.slide) break;
       block = block.parentElement;
     }
-    if (!block || !this.slide.contains(block)) {
-      throw new Error("Inline slot has no block ancestor inside its slide");
-    }
-    return this.contentBox(block);
+    throw new Error("Slot has no frame ancestor inside its slide");
   }
 
   private contentBox(element: Element): Rect {
@@ -721,22 +735,24 @@ class Measurement {
       } else {
         content = { kind: "text", paragraphs: walker.read(source) };
       }
-      const rects = source.roots.map((root) => this.rect(root));
+      const rects = source.roots.filter((root) => this.generatesBox(root)).map((root) => this.rect(root));
       for (const range of source.ranges) {
         const geometry = walker.rangeGeometry.get(range)!;
         const boxes = geometry.rects;
         const bounds = union(boxes.map((rect) => this.relative(rect)));
+        if (bounds === null) continue;
         rects.push(boxes.some((rect) => rect.height > 0)
           ? { ...bounds, y: geometry.top, h: geometry.bottom - geometry.top }
           : bounds);
       }
-      const rect = union(rects);
-      if (content.kind === "text") walker.place(rect);
+      const bounds = union(rects);
       const hidden = walker.unpainted || source.roots.some((root) => !this.painted(root));
+      const rect = hidden || bounds === null || bounds.w <= 0 || bounds.h <= 0 ? null : bounds;
+      if (content.kind === "text" && rect !== null) walker.place(rect);
       const measured: MeasuredFragment = {
-        id: source.id, rect: hidden ? { x: 0, y: 0, w: 0, h: 0 } : rect,
-        box: source.ranges.length || source.roots.length !== 1 ? this.emptyBox() : this.box(element),
-        content, decorations: raster ? [] : this.decorations(source)
+        id: source.id, rect,
+        box: rect === null || source.ranges.length || source.roots.length !== 1 ? this.emptyBox() : this.box(element),
+        content, decorations: rect === null || raster ? [] : this.decorations(source)
       };
       if (this.fragmentClipsText) this.clipTextFragments.add(measured);
       if (source.roots.length === 1) {
@@ -1347,8 +1363,7 @@ class Measurement {
     return run;
   }
 
-  lineHeight(element: Element): number {
-    const style = this.style(element);
+  lineHeight(element: Element, style = this.style(element)): number {
     if (style.lineHeight !== "normal") return px(style.lineHeight, "paragraph line-height");
     const font = {
       fontFamily: style.fontFamily, fontSize: style.fontSize, fontWeight: style.fontWeight,
@@ -1406,14 +1421,29 @@ class Measurement {
 
   paragraph(source: ParagraphSource, runs: MeasuredRun[], rects: DOMRect[]): MeasuredParagraph {
     const style = this.style(source.element);
-    const align = style.textAlign === "start" ? "left" : style.textAlign === "end" ? "right" : style.textAlign;
-    if (!["left", "right", "center", "justify"].includes(align)) {
-      throw new Error(`Unsupported computed text-align: ${JSON.stringify(style.textAlign)}`);
-    }
+    const align = this.textAlign(style);
     const left = source.range && rects.length
       ? Math.min(...rects.map((rect) => rect.left)) - this.origin.left : this.contentBox(source.element).x;
-    return { align: align as MeasuredParagraph["align"], level: 0, list: null,
+    return { align, level: 0, list: null,
       marginLeftPx: left, spaceBeforePx: 0, linePitchPx: 0, runs };
+  }
+
+  private normalizedTextAlign(style: CSSStyleDeclaration): MeasuredParagraph["align"] | null {
+    const rtl = style.direction === "rtl";
+    const align = style.textAlign === "start" ? (rtl ? "right" : "left")
+      : style.textAlign === "end" ? (rtl ? "left" : "right") : style.textAlign;
+    return ["left", "right", "center", "justify"].includes(align) ? align as MeasuredParagraph["align"] : null;
+  }
+
+  private textAlign(style: CSSStyleDeclaration, root = false): MeasuredParagraph["align"] {
+    // Root metrics are required even on image-only pages. Text paragraphs check
+    // their own direction and retain their slot/fragment error location.
+    if (!root && style.direction === "rtl") throw new Error("right-to-left text is not supported");
+    const align = this.normalizedTextAlign(style);
+    if (align === null) {
+      throw new Error(`Unsupported computed text-align: ${JSON.stringify(style.textAlign)}`);
+    }
+    return align as MeasuredParagraph["align"];
   }
 
   private pageNumber(): MeasuredPageNumber | null {
@@ -1424,8 +1454,11 @@ class Measurement {
     const candidates: Array<{ measured: MeasuredPageNumber; pseudo: RecordedPseudo }> = [];
     for (const pseudo of ["::before", "::after"] as const) {
       const style = this.pseudoStyle(this.slide, pseudo);
-      if (style.position !== "absolute" || !this.painted(this.slide) || style.display === "none"
+      if (style.position !== "absolute" || !this.painted(this.slide)
+        || !["block", "flow-root", "block flow", "block flow-root"].includes(style.display)
         || ["hidden", "collapse"].includes(style.visibility) || Number(style.opacity) === 0) continue;
+      const align = style.direction === "rtl" ? null : this.normalizedTextAlign(style);
+      if (align === null) continue;
       if (rootStyle.position === "static" && rootStyle.transform === "none") continue;
       if ([style.transform, style.translate, style.rotate, style.scale]
         .some((value) => value && value !== "none")) continue;
@@ -1437,19 +1470,22 @@ class Measurement {
       const [left, top, width, height] = values.map((value) => px(value, "page number geometry"));
       const extras = SIDES.map((side) => px(style[`padding${side}`], "page number padding")
         + px(style[`border${side}Width`], "page number border"));
+      const contentWidth = width - (style.boxSizing === "border-box" ? extras[0] + extras[2] : 0);
+      const contentHeight = height - (style.boxSizing === "border-box" ? extras[1] + extras[3] : 0);
+      const linePitchPx = this.lineHeight(this.slide, style);
+      if (contentWidth <= 0 || contentHeight <= 0 || linePitchPx <= 0) continue;
       const run = this.runStyle(this.slide, style);
       run.color = this.color(this.textFill(style), this.opacity(this.slide) * Number(style.opacity));
       candidates.push({ pseudo: this.pseudo(this.slide, pseudo)!, measured: {
         text,
         rect: {
           x: px(this.style(this.slide).borderLeftWidth, "slide border-left")
-            + left + px(style.marginLeft, "page number margin-left"),
+            + left + px(style.marginLeft, "page number margin-left") + extras[0],
           y: px(this.style(this.slide).borderTopWidth, "slide border-top")
-            + top + px(style.marginTop, "page number margin-top"),
-          w: width + (style.boxSizing === "border-box" ? 0 : extras[0] + extras[2]),
-          h: height + (style.boxSizing === "border-box" ? 0 : extras[1] + extras[3])
+            + top + px(style.marginTop, "page number margin-top") + extras[1],
+          w: contentWidth, h: contentHeight
         },
-        style: run
+        style: run, align, linePitchPx
       } });
     }
     if (candidates.length !== 1) return null;

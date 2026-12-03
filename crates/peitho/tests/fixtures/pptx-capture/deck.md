@@ -1,6 +1,7 @@
 ---
 layouts: ./layouts
 css: ./css
+page_numbers: current
 ---
 <!-- {"key":"pixels"} -->
 # Capture pixels

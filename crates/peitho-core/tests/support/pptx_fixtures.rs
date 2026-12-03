@@ -2,9 +2,9 @@
 
 use peitho_core::pptx::design::{
     self, Bullet, BulletCharacter, DesignInput, FontPair, FontSize, LayoutInput, LineSpacing, Name,
-    PageNumberInput, ParagraphIndent, PlaceholderContent, PlaceholderInput, PlaceholderKind,
-    PngBytes, Rect, RgbColor, SlideSize, TextAlignment, TextSpacing, TextStyle, TextStyles,
-    ThemeColors, ThemeFonts, ThemeInput, Typeface,
+    OpaqueColor, PageNumberInput, ParagraphIndent, PlaceholderContent, PlaceholderInput,
+    PlaceholderKind, PngBytes, Rect, RgbColor, SlideSize, TextAlignment, TextSpacing, TextStyle,
+    TextStyles, ThemeColors, ThemeFonts, ThemeInput, Typeface,
 };
 
 // A real 1x1 RGB PNG, so the fixture can also be opened by desktop renderers.
@@ -34,6 +34,7 @@ pub fn text_style() -> TextStyle {
         space_before: TextSpacing::new(600).unwrap(),
         indent: ParagraphIndent::new(0, 0).unwrap(),
         bullet: Bullet::None,
+        bullet_color: None,
     }
 }
 
@@ -90,22 +91,24 @@ pub fn design_input() -> DesignInput {
                 minor: text_style().fonts,
             },
             colors: ThemeColors {
-                dark1: RgbColor::new(0x12, 0x34, 0x56),
-                light1: RgbColor::new(0xff, 0xff, 0xff),
-                dark2: RgbColor::new(0x23, 0x45, 0x67),
-                light2: RgbColor::new(0xee, 0xee, 0xee),
+                dark1: OpaqueColor::new(0x12, 0x34, 0x56),
+                light1: OpaqueColor::new(0xff, 0xff, 0xff),
+                dark2: OpaqueColor::new(0x23, 0x45, 0x67),
+                light2: OpaqueColor::new(0xee, 0xee, 0xee),
                 accents: [
-                    RgbColor::new(0x25, 0x63, 0xeb),
-                    RgbColor::new(0x16, 0xa3, 0x4a),
-                    RgbColor::new(0xdc, 0x26, 0x26),
-                    RgbColor::new(0x7c, 0x3a, 0xed),
-                    RgbColor::new(0x08, 0x91, 0xb2),
-                    RgbColor::new(0xca, 0x8a, 0x04),
+                    OpaqueColor::new(0x25, 0x63, 0xeb),
+                    OpaqueColor::new(0x16, 0xa3, 0x4a),
+                    OpaqueColor::new(0xdc, 0x26, 0x26),
+                    OpaqueColor::new(0x7c, 0x3a, 0xed),
+                    OpaqueColor::new(0x08, 0x91, 0xb2),
+                    OpaqueColor::new(0xca, 0x8a, 0x04),
                 ],
-                hyperlink: RgbColor::new(0x25, 0x63, 0xeb),
-                followed_hyperlink: RgbColor::new(0x7c, 0x3a, 0xed),
+                hyperlink: OpaqueColor::new(0x25, 0x63, 0xeb),
+                followed_hyperlink: OpaqueColor::new(0x7c, 0x3a, 0xed),
             },
         },
+        text_style(),
+        title.content.text_styles().unwrap().first().clone(),
         LayoutInput::new(
             Name::new("Title & Body").unwrap(),
             Some(PngBytes::new(BACKGROUND).unwrap()),

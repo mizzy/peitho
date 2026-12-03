@@ -13,11 +13,664 @@ mod support;
 use support::assert_package_structure;
 #[path = "support/pptx_fixtures.rs"]
 mod fixtures;
+#[path = "support/pptx_measure.rs"]
+mod measurement_fixtures;
 
 const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const THEME: &str = "<a:themeElements/>";
 const NOTES_THEME: &str = "<a:themeElements/><a:extraClrSchemeLst/>";
 const NOTES_MASTER: &str = "<p:cSld name=\"notes master\"/>";
+
+fn planned_capture<'a>(
+    deck: &'a peitho_core::Deck<peitho_core::Rendered>,
+    measured: &'a peitho_core::pptx::measure::PptxMeasurement,
+) -> peitho_core::pptx::capture::PlannedCapture<'a> {
+    use peitho_core::pptx::{capture::CapturePlan, measure::validate_measurement};
+    let plan = CapturePlan::new(validate_measurement(deck, measured).unwrap(), 1.0).unwrap();
+    let mut results = measurement_fixtures::capture_results(&plan);
+    for background in results.backgrounds.values_mut() {
+        background.diagnostics.clear();
+    }
+    plan.complete(results).unwrap()
+}
+
+#[test]
+fn pptx_layout_modes_inherit_and_override_deterministically() {
+    use measurement_fixtures as m;
+    use peitho_core::pptx::{
+        capture::CapturePlan,
+        design::{self, *},
+        layout,
+        measure::validate_measurement,
+    };
+    use serde_json::json;
+
+    let source = concat!(
+        "---\npage_numbers: current\n---\n",
+        "<!-- {\"key\":\"first\",\"layout\":\"measurement\"} -->\n# Short\n\nA\n\n---\n\n",
+        "<!-- {\"key\":\"second\",\"layout\":\"measurement\"} -->\n# A much longer title\n\nB\n\n---\n\n",
+        "<!-- {\"key\":\"third\",\"layout\":\"measurement\"} -->\n# Shift one\n\n---\n\n",
+        "<!-- {\"key\":\"fourth\",\"layout\":\"measurement\"} -->\n# Shift two\n\n---\n\n",
+        "<!-- {\"key\":\"last\",\"layout\":\"other\"} -->\n# Last\n"
+    );
+    let deck = m::render_with_layouts(source, "", &["unused", "other", "measurement"]);
+    let mut pages: Vec<_> = ["first", "second", "third", "fourth", "last"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, key)| {
+            m::page(
+                key,
+                0,
+                if i < 2 {
+                    vec![m::fragment("body:0", m::text("body"))]
+                } else {
+                    vec![]
+                },
+                vec![],
+            )
+        })
+        .collect();
+    for (i, height) in [30.0, 200.0, 900.0, 1000.0, 50.0].into_iter().enumerate() {
+        pages[i]["slots"][0]["frame"]["h"] = json!(height);
+    }
+    pages[1]["slots"][0]["frame"]["x"] = json!(20.5000001);
+    pages[2]["slots"][0]["frame"]["x"] = json!(50.0);
+    pages[3]["slots"][0]["frame"]["x"] = json!(50.0);
+    pages[1]["slots"][0]["fragments"][0]["content"]["paragraphs"][0]["runs"][0]["style"]
+        ["sizePx"] = json!(24.500001);
+    pages[1]["slots"][0]["fragments"][0]["content"]["paragraphs"][0]["linePitchPx"] = json!(30.3);
+
+    let mut a = m::run("日");
+    a["style"]["sizePx"] = json!(20.0);
+    a["style"]["bold"] = json!(true);
+    let mut b = m::run("bbbb語");
+    b["style"]["fontFamily"] = json!("Other CSS");
+    b["style"]["color"] = m::color(90, 80, 70, 0.5);
+    b["style"]["italic"] = json!(true);
+    let mut c = m::run("c日本c");
+    c["style"]["sizePx"] = json!(24.500001);
+    c["style"]["bold"] = json!(true);
+    c["style"]["underline"] = json!(true);
+    c["style"]["strike"] = json!(true);
+    c["style"]["letterSpacingPx"] = json!(-0.5);
+    c["style"]["baselineShift"] = json!("super");
+    c["style"]["highlight"] = m::color(1, 2, 3, 0.25);
+    c["href"] = json!("https://example.com/");
+    for (i, runs) in [json!([a, b]), json!([c])].into_iter().enumerate() {
+        let paragraph = &mut pages[i]["slots"][1]["fragments"][0]["content"]["paragraphs"][0];
+        paragraph["runs"] = runs;
+        paragraph["align"] = json!(if i == 0 { "right" } else { "center" });
+        paragraph["marginLeftPx"] = json!(if i == 0 { 10.5 } else { 20.0 });
+        paragraph["spaceBeforePx"] = json!(if i == 0 { 2.5 } else { 3.0 });
+        paragraph["linePitchPx"] = json!(if i == 0 { 30.31 } else { 40.0 });
+    }
+    // Enabled measured numbers contribute their own geometry and resolved style.
+    for (i, page) in pages.iter_mut().enumerate().take(2) {
+        page["pageNumber"] = json!({"rect": {"x":1100.5,"y":680,"w":40,"h":20 + i}, "text":(i+1).to_string(),"style":m::style(),"align":"right","linePitchPx":23.25});
+    }
+    let measured = m::measurement(pages);
+    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let mut results = m::capture_results(&plan);
+    for report in results.fonts.values_mut() {
+        report.fonts[0].font.family = Typeface::new("Resolved first").unwrap();
+    }
+    for (id, report) in &mut results.fonts {
+        if id.script == peitho_core::pptx::capture::FontScript::EastAsian {
+            report.fonts[0].font.family = Typeface::new("Resolved East Asian").unwrap();
+        } else if id.css_family == "Other CSS" {
+            report.fonts[0].font.family = Typeface::new("Resolved second").unwrap();
+        }
+    }
+    for background in results.backgrounds.values_mut() {
+        background.diagnostics.clear();
+    }
+    // First and second are pixel-identical despite different PNG encodings.
+    let ids: Vec<_> = plan
+        .operations()
+        .filter_map(|op| match op {
+            peitho_core::pptx::capture::CaptureOperation::Background(bg) => Some(bg.id.clone()),
+            peitho_core::pptx::capture::CaptureOperation::Probe(_)
+            | peitho_core::pptx::capture::CaptureOperation::Raster(_) => None,
+        })
+        .collect();
+    results.backgrounds.get_mut(&ids[1]).unwrap().png = m::capture_png(1280, 720, true);
+    let first_bytes = results.backgrounds[&ids[0]].png.bytes().to_vec();
+    assert_ne!(first_bytes, results.backgrounds[&ids[1]].png.bytes());
+    for id in &ids[2..4] {
+        let background = results.backgrounds.get_mut(id).unwrap();
+        background.png = m::capture_png_color(1280, 720, false, [7, 8, 9, 255]);
+    }
+    let captured = plan.complete(results).unwrap();
+    let derived = layout::derive(&captured).unwrap().0;
+    assert_eq!(derived, layout::derive(&captured).unwrap().0);
+    assert_eq!(
+        derived
+            .design()
+            .layouts()
+            .map(|l| l.name().as_str())
+            .collect::<Vec<_>>(),
+        ["measurement", "other"]
+    );
+    let first = derived.design().first_layout();
+    assert_eq!(
+        first
+            .placeholders()
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>(),
+        ["title", "body"]
+    );
+    assert_eq!(first.background_png().unwrap().as_slice(), first_bytes);
+    assert_eq!(
+        first.placeholders()[0].frame,
+        Rect {
+            x: 195263,
+            y: 383381,
+            width: 5715000,
+            height: 1905000
+        }
+    );
+    assert!(derived.pages()[0].slots()[0].geometry() == layout::SlotGeometry::Inherited);
+    assert!(derived.pages()[1].slots()[0].geometry() == layout::SlotGeometry::Inherited);
+    assert!(matches!(
+        derived.pages()[2].slots()[0].geometry(),
+        layout::SlotGeometry::Override(Rect { x: 476250, .. })
+    ));
+    assert!(derived.pages()[0].background().is_none());
+    assert!(derived.pages()[1].background().is_none());
+    assert!(derived.pages()[2].background().is_some());
+    let title = first.placeholders()[0]
+        .content
+        .text_styles()
+        .unwrap()
+        .first();
+    assert_eq!(title.font_size.get(), 1838);
+    assert_eq!(title.line_spacing.get(), 2273);
+    assert!(
+        derived.pages()[1].slots()[0]
+            .paragraphs()
+            .next()
+            .unwrap()
+            .style()
+            .line_spacing()
+            .is_none(),
+        "30.3 and 30.31 px convert to the same line spacing"
+    );
+    let body = first.placeholders()[1]
+        .content
+        .text_styles()
+        .unwrap()
+        .first();
+    assert_eq!(body.font_size.get(), 1838);
+    assert_eq!(body.color, RgbColor::new(17, 34, 51));
+    assert!(body.bold);
+    assert!(!body.italic);
+    assert_eq!(body.fonts.latin.as_str(), "Resolved first");
+    assert_eq!(body.fonts.east_asian.as_str(), "Resolved East Asian");
+    assert_eq!(body.alignment, TextAlignment::Right);
+    assert_eq!(body.line_spacing.get(), 2273);
+    assert_eq!(body.space_before.get(), 188);
+    assert_eq!(body.indent.margin_left(), 100013);
+    assert!(derived.pages()[1].slots()[0]
+        .paragraphs()
+        .next()
+        .unwrap()
+        .runs()[0]
+        .style()
+        .font_size()
+        .is_none());
+    let run = &derived.pages()[1].slots()[1]
+        .paragraphs()
+        .next()
+        .unwrap()
+        .runs()[0];
+    assert!(run.style().font_size().is_none());
+    assert_eq!(run.style().letter_spacing().unwrap().get(), -38);
+    assert!(run.style().underline() && run.style().strike());
+    assert_eq!(run.style().highlight().unwrap().alpha().get(), 25000);
+    assert!(run.link().is_some());
+    assert_eq!(first.page_number().unwrap().frame.height, 200025);
+    assert_eq!(derived.pages()[0].page_number().unwrap().transform(), None);
+    assert!(derived.pages()[2].page_number().is_none());
+    let bytes =
+        design::build(derived.design(), |package, _| Ok(package.finish().unwrap())).unwrap();
+    support::assert_package_valid(&bytes).unwrap();
+    let layout_xml = xml(&entries(&bytes), "ppt/slideLayouts/slideLayout1.xml");
+    assert!(layout_xml.contains("sz=\"1838\""));
+    assert!(layout_xml.contains("<a:spcPts val=\"2273\"/>"));
+    assert_list_layout_modes();
+    assert_independent_indent_modes();
+    assert_reveal_list_fallback();
+    assert_list_continuation_indents();
+    assert_converted_mixed_content();
+}
+
+fn assert_list_continuation_indents() {
+    use measurement_fixtures as m;
+    use peitho_core::pptx::{design::*, layout};
+    use serde_json::json;
+    let deck = m::render("# List\n\n1. one\n\n   continuation paragraph\n\n2. two\n");
+    let mut continuation = m::item("continuation paragraph", 0, true, None);
+    continuation["list"]["continuation"] = json!(true);
+    let measured = m::measurement(vec![m::page(
+        "list",
+        0,
+        vec![m::fragment(
+            "body:0",
+            json!({"kind":"text","paragraphs":[m::item("one",0,true,Some(1)),continuation,m::item("two",0,true,None)]}),
+        )],
+        vec![],
+    )]);
+    let captured = planned_capture(&deck, &measured);
+    let derived = layout::derive(&captured).unwrap().0;
+    let style = derived.design().first_layout().placeholders()[1]
+        .content
+        .text_styles()
+        .unwrap()
+        .first();
+    assert_eq!(
+        style.indent.first_line(),
+        0,
+        "a continuation has no bullet to hang"
+    );
+    assert_eq!(style.bullet, Bullet::None);
+    let paragraphs: Vec<_> = derived.pages()[0].slots()[1].paragraphs().collect();
+    assert!(paragraphs[1].style().first_line().is_none());
+    assert_eq!(paragraphs[0].style().first_line().unwrap().get(), -233363);
+    assert_eq!(paragraphs[1].list().unwrap().hanging().get(), 233363);
+    assert_eq!(paragraphs[0].list().unwrap().start().unwrap().get(), 1);
+    assert!(paragraphs[1].list().unwrap().start().is_none());
+    assert!(paragraphs[2].list().unwrap().start().is_none());
+    for start in [0, 32768] {
+        let deck = m::render(&format!("# Background\n\n{start}. kept as pixels\n"));
+        let mut paragraph = m::item("kept as pixels", 0, false, None);
+        paragraph["list"]["marker"] = json!({"style":"none"});
+        let measured = m::measurement(vec![m::page(
+            "background",
+            0,
+            vec![m::fragment(
+                "body:0",
+                json!({"kind":"text","paragraphs":[paragraph]}),
+            )],
+            vec![],
+        )]);
+        let captured = planned_capture(&deck, &measured);
+        let derived = layout::derive(&captured).unwrap().0;
+        let style = derived.design().first_layout().placeholders()[1]
+            .content
+            .text_styles()
+            .unwrap()
+            .first();
+        assert_eq!(style.indent.first_line(), 0);
+        assert_eq!(style.bullet, Bullet::None);
+        let paragraph = derived.pages()[0].slots()[1].paragraphs().next().unwrap();
+        assert!(matches!(
+            paragraph.list().unwrap().numbering(),
+            layout::ListNumbering::Background
+        ));
+        assert_eq!(paragraph.list().unwrap().hanging().get(), 233363);
+    }
+}
+
+fn assert_independent_indent_modes() {
+    use measurement_fixtures as m;
+    use peitho_core::pptx::{design::*, layout};
+    use serde_json::json;
+    let deck = m::render("# Independent\n\n- aaaa\n- bbb\n- ccc\n");
+    let paragraphs: Vec<_> = [("aaaa", 10.0, 1.0), ("bbb", 10.0, 2.0), ("ccc", 20.0, 2.0)]
+        .into_iter()
+        .map(|(text, margin, hanging)| {
+            let mut p = m::item(text, 0, false, None);
+            p["marginLeftPx"] = json!(margin);
+            p["list"]["hangingPx"] = json!(hanging);
+            p
+        })
+        .collect();
+    let measured = m::measurement(vec![m::page(
+        "independent",
+        0,
+        vec![m::fragment(
+            "body:0",
+            json!({"kind":"text","paragraphs":paragraphs}),
+        )],
+        vec![],
+    )]);
+    let captured = planned_capture(&deck, &measured);
+    let derived = layout::derive(&captured).unwrap().0;
+    let style = derived.design().first_layout().placeholders()[1]
+        .content
+        .text_styles()
+        .unwrap()
+        .first();
+    assert_eq!(style.indent, ParagraphIndent::new(95250, -19050).unwrap());
+    let paragraphs: Vec<_> = derived.pages()[0].slots()[1].paragraphs().collect();
+    assert!(paragraphs[0].style().margin_left().is_none());
+    assert_eq!(paragraphs[0].style().first_line().unwrap().get(), -9525);
+    assert!(paragraphs[1].style().first_line().is_none());
+    assert_eq!(paragraphs[2].style().margin_left().unwrap().get(), 190500);
+}
+
+fn assert_reveal_list_fallback() {
+    use measurement_fixtures as m;
+    use peitho_core::pptx::layout::{self, ListNumbering};
+    use serde_json::json;
+    let deck=m::render("---\npublic_reveal: steps\n---\n# Limit\n\n::: {reveal}\n\n32767. one\n32768. two\n\n:::\n");
+    let body = |count| {
+        let paragraphs = [
+            m::item("one", 0, true, Some(32767)),
+            m::item("two", 0, true, None),
+        ]
+        .into_iter()
+        .take(count)
+        .collect::<Vec<_>>();
+        vec![m::fragment(
+            "body:0",
+            json!({"kind":"text","paragraphs":paragraphs}),
+        )]
+    };
+    let measured = m::measurement(vec![
+        m::page("limit", 0, vec![], vec![]),
+        m::page("limit", 1, body(1), vec![]),
+        m::page("limit", 2, body(2), vec![]),
+    ]);
+    let captured = planned_capture(&deck, &measured);
+    let derived = layout::derive(&captured).unwrap().0;
+    for page in &derived.pages()[1..] {
+        assert!(matches!(
+            page.slots()[1]
+                .paragraphs()
+                .next()
+                .unwrap()
+                .list()
+                .unwrap()
+                .numbering(),
+            ListNumbering::Literal { ordinal: 32767, .. }
+        ));
+    }
+}
+
+fn assert_converted_mixed_content() {
+    use measurement_fixtures as m;
+    use peitho_core::pptx::layout::{self, ContentOverrides};
+    let deck = m::render(m::RICH);
+    let measured = m::rich();
+    let captured = planned_capture(&deck, &measured);
+    let derived = layout::derive(&captured).unwrap().0;
+    let page = &derived.pages()[0];
+    let ContentOverrides::Table { table, .. } = &page.slots()[1].fragments()[2].content() else {
+        panic!("table retained")
+    };
+    assert_eq!(table.columns()[0].get(), 2859881);
+    assert_eq!(table.rows()[0].height().get(), 347663);
+    assert_eq!(table.rows()[0].cells()[0].padding()[0].get(), 11906);
+    assert_eq!(
+        table.rows()[0].cells()[0].borders()[1]
+            .as_ref()
+            .unwrap()
+            .width()
+            .get(),
+        14288
+    );
+    assert_eq!(
+        page.slots()[2].fragments()[0].box_style().radius().get(),
+        42863
+    );
+    assert_eq!(page.slots()[1].fragments()[1].decorations().len(), 1);
+    assert!(matches!(
+        page.slots()[3].fragments()[0].content(),
+        ContentOverrides::Picture { .. }
+    ));
+    let ContentOverrides::Raster {
+        frame, placement, ..
+    } = &page.slots()[3].fragments()[1].content()
+    else {
+        panic!("raster retained")
+    };
+    assert_eq!(placement.x, 152400);
+    assert_eq!(placement.y, 304800);
+    assert_ne!(
+        *placement, *frame,
+        "ink clip survives separately from border box"
+    );
+}
+
+fn assert_list_layout_modes() {
+    use measurement_fixtures as m;
+    use peitho_core::pptx::{
+        design::{self, *},
+        layout::{self, ListNumbering},
+    };
+    use serde_json::json;
+    let deep = (0..10)
+        .map(|level| format!("{}- d\n", "    ".repeat(level)))
+        .collect::<String>();
+    let source = format!(
+        "# Lists\n\n1. aaaaaaaaaaaaaaaaaaaa\n   - bb\n2. ccc\n\nbreak\n\n32767. x\n32768. y\n\nbreak\n\n{deep}"
+    );
+    let deck = m::render(&source);
+    let mut regular = vec![
+        m::item("aaaaaaaaaaaaaaaaaaaa", 0, true, Some(1)),
+        m::item("bb", 1, false, None),
+        m::item("ccc", 0, true, None),
+    ];
+    regular[1]["runs"][0]["style"]["sizePx"] = json!(36.0);
+    regular[1]["list"]["marker"]["style"] = json!("circle");
+    regular[1]["list"]["marker"]["color"] = m::color(80, 90, 100, 0.25);
+    let mut overflow = vec![
+        m::item(&"x".repeat(1000), 0, true, Some(32767)),
+        m::item(&"y".repeat(1000), 0, true, None),
+    ];
+    for paragraph in &mut overflow {
+        paragraph["runs"][0]["style"]["sizePx"] = json!(90.0);
+    }
+    let mut deep: Vec<_> = (0..10)
+        .map(|level| m::item("d", level, false, None))
+        .collect();
+    deep[9]["runs"][0]["text"] = json!("z".repeat(1000));
+    deep[9]["runs"][0]["style"]["sizePx"] = json!(90.0);
+    deep[9]["list"]["marker"]["style"] = json!("square");
+    let measured = m::measurement(vec![m::page(
+        "lists",
+        0,
+        vec![
+            m::fragment("body:0", json!({"kind":"text","paragraphs":regular})),
+            m::fragment("body:1", m::text("break")),
+            m::fragment("body:2", json!({"kind":"text","paragraphs":overflow})),
+            m::fragment("body:3", m::text("break")),
+            m::fragment("body:4", json!({"kind":"text","paragraphs":deep})),
+        ],
+        vec![],
+    )]);
+    let captured = planned_capture(&deck, &measured);
+    let derived = layout::derive(&captured).unwrap().0;
+    let body = &derived.design().first_layout().placeholders()[1];
+    let styles = body.content.text_styles().unwrap();
+    assert_eq!(styles.levels().count(), 9);
+    assert_eq!(styles.first().font_size.get(), 1838);
+    assert_eq!(
+        styles.first().bullet,
+        Bullet::AutoNumber {
+            scheme: NumberingScheme::DecimalPeriod,
+            start_at: BulletStart::new(1).unwrap()
+        },
+        "literal-number paragraphs cannot vote for buNone"
+    );
+    assert_eq!(styles.deeper()[0].font_size.get(), 2700);
+    assert!(styles.deeper()[1..]
+        .iter()
+        .all(|style| style.font_size.get() == 1838));
+    assert_eq!(
+        styles.deeper()[7].bullet,
+        Bullet::Character(BulletCharacter::new('•').unwrap())
+    );
+    assert_eq!(styles.deeper()[0].indent.first_line(), -233363);
+    assert_eq!(
+        styles.deeper()[0].bullet_color,
+        Some(
+            RgbColor::from_measurement(peitho_core::pptx::measure::MeasuredColor {
+                r: 80,
+                g: 90,
+                b: 100,
+                a: 0.25
+            })
+            .unwrap()
+        )
+    );
+    assert_eq!(
+        styles.deeper()[0].bullet,
+        Bullet::Character(BulletCharacter::new('◦').unwrap())
+    );
+    let paragraphs: Vec<_> = derived.pages()[0].slots()[1].paragraphs().collect();
+    assert!(matches!(
+        paragraphs[4].list().unwrap().numbering(),
+        ListNumbering::Literal { ordinal: 32767, .. }
+    ));
+    assert!(matches!(
+        paragraphs[5].list().unwrap().numbering(),
+        ListNumbering::Literal { ordinal: 32768, .. }
+    ));
+    assert_eq!(paragraphs[4].style().bullet(), Some(Bullet::None));
+    let last = paragraphs.last().unwrap();
+    assert_eq!(last.level(), ListLevel::Nine);
+    assert!(last.list().unwrap().clamped());
+    assert_eq!(last.list().unwrap().original_level(), 9);
+    assert_eq!(last.runs()[0].style().font_size().unwrap().get(), 6750);
+    assert_eq!(
+        last.style().bullet(),
+        Some(Bullet::Character(BulletCharacter::new('▪').unwrap()))
+    );
+    let bytes =
+        design::build(derived.design(), |package, _| Ok(package.finish().unwrap())).unwrap();
+    support::assert_package_valid(&bytes).unwrap();
+    assert!(
+        xml(&entries(&bytes), "ppt/slideLayouts/slideLayout1.xml").contains(
+            "<a:buClr><a:srgbClr val=\"505A64\"><a:alpha val=\"25000\"/></a:srgbClr></a:buClr>"
+        )
+    );
+}
+
+#[test]
+fn pptx_layout_conversion_range_errors_include_context() {
+    use measurement_fixtures as m;
+    use peitho_core::pptx::{design::*, layout, measure::MeasuredContent};
+    let deck = m::render("# Title\n\nBody.\n");
+    for (fixture, field, value) in [
+        ("font-1px-below-minimum", "sizePx", 1.0),
+        ("font-too-large", "sizePx", 6000.0),
+        ("letter-spacing-too-large", "letterSpacingPx", 6000.0),
+        ("letter-spacing-too-small", "letterSpacingPx", -6000.0),
+    ] {
+        let mut paragraph = m::paragraph("Body.");
+        paragraph["runs"][0]["style"][field] = serde_json::json!(value);
+        let measured = m::measurement(vec![m::page(
+            "title",
+            0,
+            vec![m::fragment(
+                "body:0",
+                serde_json::json!({"kind":"text","paragraphs":[paragraph]}),
+            )],
+            vec![],
+        )]);
+        let captured = planned_capture(&deck, &measured);
+        let error = layout::derive(&captured).unwrap_err();
+        let layout::LayoutDerivationError::Conversion {
+            layout,
+            location,
+            value: rejected,
+        } = &error
+        else {
+            panic!("expected a conversion error: {error}")
+        };
+        assert_eq!(layout.as_str(), "measurement", "{fixture}: {error}");
+        assert!(
+            matches!(location, peitho_core::pptx::measure::MeasurementLocation::Fragment {slot,line:Some(3),..} if slot=="body"),
+            "{fixture}: {error}"
+        );
+        assert!(
+            error.to_string().contains("layout 'measurement'"),
+            "{error}"
+        );
+        if fixture == "font-1px-below-minimum" {
+            assert!(rejected.to_string().contains("75"), "{error}");
+        }
+    }
+    for field in ["line", "before", "margin", "y", "x", "width"] {
+        let mut measured = m::measurement(vec![m::page(
+            "title",
+            0,
+            vec![m::fragment("body:0", m::text("Body."))],
+            vec![],
+        )]);
+        let fragment = &mut measured.pages[0].slots[1].fragments[0];
+        let MeasuredContent::Text { paragraphs } = &mut fragment.content else {
+            panic!("text fixture")
+        };
+        match field {
+            "line" => paragraphs[0].line_pitch_px = 3000.0,
+            "before" => paragraphs[0].space_before_px = 3000.0,
+            "margin" => paragraphs[0].margin_left_px = 6000.0,
+            "y" => {
+                measured.pages[0].slots[1].frame.as_mut().unwrap().y = 300000.0;
+            }
+            "x" => fragment.rect.as_mut().unwrap().x = 300000.0,
+            "width" => fragment.rect.as_mut().unwrap().w = 500000.0,
+            _ => unreachable!(),
+        }
+        let captured = planned_capture(&deck, &measured);
+        let error = layout::derive(&captured).unwrap_err();
+        assert!(
+            error.to_string().contains("layout 'measurement'"),
+            "{field}: {error}"
+        );
+        assert!(
+            error.to_string().contains("slot 'body'"),
+            "{field}: {error}"
+        );
+        assert!(
+            (field == "y" || error.to_string().contains("source line 3")),
+            "{field}: {error}"
+        );
+    }
+    let list_deck = m::render("# List\n\n- body\n");
+    let mut item = m::item("body", 0, false, None);
+    item["list"]["hangingPx"] = serde_json::json!(6000.0);
+    let measured = m::measurement(vec![m::page(
+        "list",
+        0,
+        vec![m::fragment(
+            "body:0",
+            serde_json::json!({"kind":"text","paragraphs":[item]}),
+        )],
+        vec![],
+    )]);
+    let captured = planned_capture(&list_deck, &measured);
+    let error = layout::derive(&captured).unwrap_err();
+    assert!(error.to_string().contains("first-line indent"), "{error}");
+    assert!(error.to_string().contains("slot 'body'"), "{error}");
+    assert!(error.to_string().contains("source line 3"), "{error}");
+    assert_eq!(FontSize::from_px(24.5).unwrap().get(), 1838);
+    assert_eq!(FontSize::from_px(24.500001).unwrap().get(), 1838);
+    assert_eq!(LineSpacing::from_px(30.31).unwrap().get(), 2273);
+    assert_eq!(LineSpacing::from_px(30.3).unwrap().get(), 2273);
+    assert_eq!(LetterSpacing::from_px(-0.5).unwrap().get(), -38);
+    assert_eq!(EmuOffset::from_px(-0.5).unwrap().get(), -4763);
+    assert_eq!(Alpha::from_fraction(0.5).unwrap().get(), 50000);
+    for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(FontSize::from_px(value).is_err());
+        assert!(LineSpacing::from_px(value).is_err());
+        assert!(TextSpacing::from_px(value).is_err());
+        assert!(EmuOffset::from_px(value).is_err());
+        assert!(EmuExtent::from_px(value).is_err());
+        assert!(LetterSpacing::from_px(value).is_err());
+        assert!(ParagraphMargin::from_px(value).is_err());
+        assert!(FirstLineIndent::from_px(value).is_err());
+        assert!(LineWidth::from_px(value).is_err());
+        assert!(CellMargin::from_px(value).is_err());
+        assert!(Alpha::from_fraction(value).is_err());
+    }
+    assert!(EmuExtent::from_px(-1.0).is_err());
+    assert!(Alpha::from_fraction(1.1).is_err());
+}
 
 fn make_package() -> Vec<u8> {
     Package::build(
@@ -2164,7 +2817,7 @@ fn pptx_notes_body_reference_matches_master_and_notes_slides() {
 
 #[test]
 fn pptx_master_text_styles_use_major_titles_and_minor_body_fonts() {
-    use peitho_core::pptx::design::{self, DesignInput, FontPair, RgbColor, Typeface};
+    use peitho_core::pptx::design::{self, DesignInput, FontPair, Typeface};
     let input = fixtures::design_input();
     let mut theme = input.theme().clone();
     theme.fonts.major = FontPair {
@@ -2175,10 +2828,16 @@ fn pptx_master_text_styles_use_major_titles_and_minor_body_fonts() {
         latin: Typeface::new("Minor Latin").unwrap(),
         east_asian: Typeface::new("Minor East Asian").unwrap(),
     };
-    theme.colors.light1 = RgbColor::new(0xaa, 0xbb, 0xcc);
+    theme.colors.light1 = peitho_core::pptx::design::OpaqueColor::new(0xaa, 0xbb, 0xcc);
+    let mut root_style = input.root_style().clone();
+    root_style.fonts = theme.fonts.minor.clone();
+    let mut title_style = input.title_style().clone();
+    title_style.fonts = theme.fonts.major.clone();
     let input = DesignInput::new(
         input.slide_size(),
         theme,
+        root_style,
+        title_style,
         input.first_layout().clone(),
         input.remaining_layouts().to_vec(),
     )
@@ -2196,6 +2855,22 @@ fn pptx_master_text_styles_use_major_titles_and_minor_body_fonts() {
             .descendants()
             .find(|node| node.has_tag_name(tag))
             .unwrap();
+        // These are the fixture's supplied metrics, including the title's
+        // 30 pt line spacing and 6 pt paragraph gap, rather than size ratios.
+        for (spacing, expected) in [("lnSpc", "3000"), ("spcBef", "600")] {
+            let values: Vec<_> = style
+                .descendants()
+                .filter(|node| node.has_tag_name(spacing))
+                .map(|node| {
+                    node.children()
+                        .find(|child| child.has_tag_name("spcPts"))
+                        .unwrap()
+                        .attribute("val")
+                        .unwrap()
+                })
+                .collect();
+            assert_eq!(values, [expected; 3], "{tag}/{spacing}");
+        }
         let runs: Vec<_> = style
             .descendants()
             .filter(|node| node.has_tag_name("defRPr"))
@@ -2298,8 +2973,15 @@ fn pptx_bullet_styles_emit_none_and_all_numbering_schemes() {
     let mut body = input.first_layout().placeholders()[1].clone();
     body.content = PlaceholderContent::Body(TextStyles::new(first, deeper).unwrap());
     let layout = LayoutInput::new(Name::new("Bullets").unwrap(), None, vec![body], None).unwrap();
-    let input =
-        DesignInput::new(input.slide_size(), input.theme().clone(), layout, vec![]).unwrap();
+    let input = DesignInput::new(
+        input.slide_size(),
+        input.theme().clone(),
+        input.root_style().clone(),
+        input.title_style().clone(),
+        layout,
+        vec![],
+    )
+    .unwrap();
     let bytes = design::build(&input, |package, _| Ok(package.finish().unwrap())).unwrap();
     let parts = entries(&bytes);
     let layout = xml(&parts, "ppt/slideLayouts/slideLayout1.xml");
@@ -2680,6 +3362,8 @@ fn pptx_design_errors_identify_rejected_values_and_names() {
         DesignInput::new(
             input.slide_size(),
             input.theme().clone(),
+            input.root_style().clone(),
+            input.title_style().clone(),
             layout.clone(),
             vec![layout]
         )
@@ -2707,6 +3391,8 @@ fn pptx_design_input_rejects_duplicate_layout_names() {
     assert!(DesignInput::new(
         input.slide_size(),
         input.theme().clone(),
+        input.root_style().clone(),
+        input.title_style().clone(),
         input.first_layout().clone(),
         vec![input.first_layout().clone()]
     )
@@ -2714,6 +3400,8 @@ fn pptx_design_input_rejects_duplicate_layout_names() {
     assert!(DesignInput::new(
         input.slide_size(),
         input.theme().clone(),
+        input.root_style().clone(),
+        input.title_style().clone(),
         input.first_layout().clone(),
         vec![
             input.remaining_layouts()[0].clone(),
@@ -2724,6 +3412,8 @@ fn pptx_design_input_rejects_duplicate_layout_names() {
     let valid = DesignInput::new(
         input.slide_size(),
         input.theme().clone(),
+        input.root_style().clone(),
+        input.title_style().clone(),
         input.first_layout().clone(),
         input.remaining_layouts().to_vec(),
     )
@@ -2764,8 +3454,15 @@ fn pptx_indices_reserve_zero_for_title_and_number_other_slots_from_one() {
             input.first_layout().page_number().cloned(),
         )
         .unwrap();
-        let design =
-            DesignInput::new(input.slide_size(), input.theme().clone(), layout, vec![]).unwrap();
+        let design = DesignInput::new(
+            input.slide_size(),
+            input.theme().clone(),
+            input.root_style().clone(),
+            input.title_style().clone(),
+            layout,
+            vec![],
+        )
+        .unwrap();
         let bytes = design::build(&design, |package, parts| {
             let layout = parts.first_layout();
             assert_eq!(
@@ -3131,6 +3828,42 @@ fn pptx_design_only_package_is_valid() {
 }
 
 #[test]
+fn pptx_design_rejects_zero_size_layout_placeholders_including_page_numbers() {
+    use peitho_core::pptx::design::LayoutInput;
+    let input = fixtures::design_input();
+    let layout = input.first_layout();
+    for zero_width in [false, true] {
+        let mut placeholders = layout.placeholders().to_vec();
+        if zero_width {
+            placeholders[0].frame.width = 0;
+        } else {
+            placeholders[0].frame.height = 0;
+        }
+        let error = LayoutInput::new(layout.name().clone(), None, placeholders, None).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("placeholder frame size must be positive"),
+            "{error}"
+        );
+        let mut number = layout.page_number().unwrap().clone();
+        if zero_width {
+            number.frame.width = 0;
+        } else {
+            number.frame.height = 0;
+        }
+        let error =
+            LayoutInput::new(layout.name().clone(), None, vec![], Some(number)).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("page-number frame size must be positive"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn pptx_design_parts_keep_layout_scoped_placeholder_identities() {
     use peitho_core::pptx::design::{self, DesignInput, PlaceholderKind};
 
@@ -3189,6 +3922,8 @@ fn pptx_design_parts_keep_layout_scoped_placeholder_identities() {
     let single = DesignInput::new(
         input.slide_size(),
         input.theme().clone(),
+        input.root_style().clone(),
+        input.title_style().clone(),
         input.first_layout().clone(),
         vec![],
     )
@@ -3327,6 +4062,8 @@ fn pptx_master_styles_include_depth_from_remaining_layouts() {
     let input = DesignInput::new(
         input.slide_size(),
         input.theme().clone(),
+        input.root_style().clone(),
+        input.title_style().clone(),
         first_layout,
         input.remaining_layouts().to_vec(),
     )
@@ -3384,6 +4121,8 @@ fn pptx_design_serializes_theme_fonts_colors_and_all_supplied_list_levels() {
     let input = DesignInput::new(
         input.slide_size(),
         theme,
+        input.root_style().clone(),
+        input.title_style().clone(),
         first_layout,
         input.remaining_layouts().to_vec(),
     )

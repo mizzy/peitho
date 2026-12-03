@@ -2,11 +2,32 @@
 
 pub mod capture;
 pub mod design;
-mod layout;
+pub mod layout;
 pub mod links;
 mod master;
 pub mod measure;
 pub mod package;
+
+/// Implements the design spec's "Mapping rules": the text-bearing slot named
+/// `title` is the title placeholder; other text slots are body placeholders.
+/// Image slots are picture placeholders regardless of their name. Derivation
+/// and slide emission must use this single authority for slot classification.
+pub fn slot_placeholder_kind(
+    name: &crate::domain::SlotName,
+    accepts: crate::domain::Accepts,
+) -> design::PlaceholderKind {
+    use crate::domain::Accepts;
+    match accepts {
+        Accepts::Image => design::PlaceholderKind::Picture,
+        Accepts::Inline | Accepts::Blocks | Accepts::Text | Accepts::Code | Accepts::List => {
+            if name.as_str() == "title" {
+                design::PlaceholderKind::Title
+            } else {
+                design::PlaceholderKind::Body
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PptxImageKind {
@@ -31,8 +52,35 @@ pub(crate) fn pptx_kind(src: &crate::domain::ResolvedImagePath) -> Option<PptxIm
 
 #[cfg(test)]
 mod tests {
-    use super::{package::MediaKind, pptx_kind, PptxImageKind};
-    use crate::domain::{RawImagePath, ResolvedImagePath};
+    use super::{
+        design::PlaceholderKind, package::MediaKind, pptx_kind, slot_placeholder_kind,
+        PptxImageKind,
+    };
+    use crate::domain::{Accepts, RawImagePath, ResolvedImagePath, SlotName};
+
+    #[test]
+    fn slot_placeholder_classification_follows_name_and_contract() {
+        for accepts in [
+            Accepts::Inline,
+            Accepts::Blocks,
+            Accepts::Text,
+            Accepts::Code,
+            Accepts::List,
+            Accepts::Image,
+        ] {
+            for name in ["title", "subtitle", "title-extra", "image"] {
+                let expected = match (accepts, name) {
+                    (Accepts::Image, _) => PlaceholderKind::Picture,
+                    (_, "title") => PlaceholderKind::Title,
+                    _ => PlaceholderKind::Body,
+                };
+                assert_eq!(
+                    slot_placeholder_kind(&SlotName::new(name).unwrap(), accepts),
+                    expected
+                );
+            }
+        }
+    }
 
     #[test]
     fn pptx_image_accessor_covers_every_supported_extension() {

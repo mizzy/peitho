@@ -379,6 +379,63 @@ common title length".
 - Consequence checked by the Task 21 manual list: "Reset Slide" keeps a title
   on one line, and a new slide created from the layout has full-width
   placeholders.
+- **A frame is always layout-determined, and absence is never a rectangle**
+  (review 2026-12-03). When a slot element generates no box
+  (`display: contents`, as `.slot-shot` in the peitho-tour theme), its frame
+  is the content box of its nearest box-generating ancestor inside the
+  slide, the same idea as the inline rule (that box can still move with
+  preceding content, as a `blocks` slot does: peitho-tour's `shot` frame has
+  one `x` and `w` but four `y` values); for an inline slot the question
+  "has a box?" is asked of the block ancestor only. A slot with no retained
+  fragments has no DOM element and its frame is absent (`null` on the wire),
+  never a zero rectangle: it does not vote for the layout's geometry and
+  gets no transform override. A box with zero width or height is not a
+  usable frame either and falls through to the same ancestor rule (a slot
+  whose only content is absolutely positioned is W×0), so every frame on the
+  wire is strictly positive. Fragments follow the same principle: a fragment
+  hidden by reveal on a page is not reported for that page at all, and a
+  fragment that is present but has no box or is unpainted by CSS
+  (`display: none`, `visibility: hidden`, `opacity: 0`) has a `null`
+  rectangle and no box paint; only a fragment with no text may be in that
+  state, and hidden text is a located export error. Known limit: a slot
+  hidden with `display: none` still reports its ancestor's content box as
+  its frame. History:
+  a zero frame voted twice in review (slots with no fragments made the
+  `code` placeholder of `title-body-code` 0×0 at the origin; then the
+  box-less filled slot, because the first fix asked "has fragments?"
+  instead of "has a box?"), and a first box-less rule used the union of the
+  fragments, which made the frame content-dependent (measured: six
+  different frames for the six `shot` slides of peitho-tour).
+- A slot that no slide of the deck fills has no measurement at all. v1 writes
+  no placeholder for it in that layout and says so with a `note:` naming the
+  layout and slot (measuring empty layouts is the open theme-export question
+  below; no geometry is invented).
+- **One vote per logical slide.** With `public_reveal: steps` a slide is
+  measured once per step page; geometry, background and text-style modes
+  count only its fully revealed page, so a slide with nine steps does not
+  outvote nine slides. A step page that differs from the layout still gets
+  its own override.
+- **Root style.** Each page reports the computed text style of the slide
+  root (`rootStyle`: family, size, colour, weight, style, line pitch,
+  alignment). Its CSS family is a used family and is probed like any other.
+  The modal root style supplies the theme's minor font and the default text
+  style of a placeholder level no slide uses, so a deck with no text (or no
+  body text) exports without an invented 24pt default. The master's body and
+  other text styles come from the same root style and its title style from
+  the modal title text (the root style when no slide has a title); only the
+  notes master keeps PowerPoint's notes default, which is not slide content.
+- **Theme colours are derived, never invented** (the 12 slots are required by
+  the format): `dk1` is the modal text colour, `lt1` the most frequent pixel
+  of the modal background of the most used layout, `dk2`/`lt2` repeat them,
+  `accent1`–`accent6` are the other run colours in descending character
+  weight (first deck occurrence on ties, `dk1` repeated when the deck has
+  fewer), `hlink` is the modal colour of link runs (`dk1` when the deck has
+  no link) and `folHlink` repeats `hlink`. Scheme colours are opaque: a
+  translucent measured colour is composited over `lt1` first. A restylable
+  palette with named roles is the theme-export convention below, not v1.
+- A bullet colour is written (`a:buClr`) only when the marker colour differs
+  from the paragraph's text colour, so bullets keep following text
+  recolouring in PowerPoint.
 
 ### Text formatting lives in the layout
 
@@ -598,7 +655,15 @@ position on open.
   carrying the logical number. It no longer renumbers if the recipient
   reorders slides; that is stated in the guide.
 - Geometry and style come from the pseudo-element's computed style
-  (`MeasuredPageNumber`). A theme that draws the number some other way gives
+  (`MeasuredPageNumber`): the content-box rectangle (the shape has zero
+  insets, so padding must not offset the text), the run style, the text
+  alignment and the line pitch. None of these has a default; the first
+  implementation wrote a fixed left alignment and 30pt line spacing for the
+  base theme's 18px number. A pseudo-element is measured only when
+  it is a block-flow box, where `text-align` says where the text is; a flex
+  or grid pseudo (`justify-content: center`) or an unsupported direction is
+  "not measured" and takes the warning path below. Its transform override
+  follows the slot rule: `(x, y, w)` compared, height the maximum. A theme that draws the number some other way gives
   no measurement; export then emits no page number and says so with a
   `warning:` (never silently).
 - A slide with `page_number: false` has no `sldNum` shape.

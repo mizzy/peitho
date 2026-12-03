@@ -85,6 +85,7 @@ pub fn render_pptx_diagnostic(
         DiagnosticSeverity::Warning => style.warning(),
     };
     let message = match &diagnostic.kind {
+        DiagnosticKind::UnfilledSlot { layout, slot } => format!("layout {layout:?}, slot {slot:?}: no slide fills this slot; no placeholder is created"),
         DiagnosticKind::RasterizedFragment => "content is rasterized as a picture".into(),
         DiagnosticKind::Decoration { kind, detail } => {
             use peitho_core::pptx::capture::PptxDecorationKind;
@@ -157,6 +158,25 @@ fn decoration_name(kind: peitho_core::pptx::capture::PptxDecorationKind) -> &'st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pptx_unfilled_slot_note_names_the_layout_and_slot() {
+        use peitho_core::pptx::{
+            capture::{CaptureDiagnostic, DiagnosticKind},
+            measure::MeasurementLocation,
+        };
+        let diagnostic = CaptureDiagnostic {
+            location: MeasurementLocation::Deck,
+            kind: DiagnosticKind::UnfilledSlot {
+                layout: "title-body-code".into(),
+                slot: "code".into(),
+            },
+        };
+        let rendered = render_pptx_diagnostic(&diagnostic, LabelStyle::PLAIN);
+        assert_eq!(rendered, "note: deck: layout \"title-body-code\", slot \"code\": no slide fills this slot; no placeholder is created");
+        assert!(render_pptx_diagnostic(&diagnostic, LabelStyle::COLORED)
+            .starts_with(LabelStyle::COLORED.note()));
+    }
 
     #[test]
     fn pptx_decoration_details_escape_terminal_controls() {

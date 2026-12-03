@@ -1,221 +1,174 @@
 #![allow(clippy::result_large_err)]
 
 use peitho_core::{
-    code_images::{EmbedRenderParams, EmbedRenderer, OEmbedFetcher, SvgRunner},
-    domain::CodeImageCommand,
     highlight::Highlighter,
     pptx::measure::{
         validate_measurement, InvalidMeasurement, MeasuredContent, MeasurementLocation,
         PptxMeasurement,
     },
-    Audience, Deck, EditAnnotations, LayoutAssets, Rendered, ResolvedImageAsset, ResolvedImagePath,
-    ThemeCss,
+    Deck, Rendered,
 };
 use serde_json::{json, Value};
 
+#[path = "support/pptx_measure.rs"]
+mod measurement_fixtures;
+use measurement_fixtures::*;
+
 use peitho_core::pptx::capture::{
-    BackgroundPng, CaptureOperation, CapturePlan, CaptureResults, DiagnosticKind,
-    DiagnosticSeverity, FontProbeReport, FontScript, FontUsage, FontVariant, PngImage,
-    PptxCaptureClip, PptxDecorationDiagnostic, PptxDecorationKind, RasterPng,
+    CaptureOperation, CapturePlan, DiagnosticKind, DiagnosticSeverity, FontScript, FontUsage,
+    FontVariant, PptxDecorationDiagnostic, PptxDecorationKind,
 };
 use peitho_core::pptx::links::{LinkTarget, PlainTextReason};
 
-struct NoExternal;
-
-impl SvgRunner for NoExternal {
-    fn run(&self, _: &CodeImageCommand, _: &str) -> peitho_core::Result<Vec<u8>> {
-        panic!("fixture must not run an external renderer")
-    }
+#[test]
+fn pptx_only_ir_empty_slots_can_have_a_required_null_frame() {
+    let deck = render(BASELINE);
+    let mut value = serde_json::to_value(baseline()).unwrap();
+    value["pages"][0]["slots"][0]["frame"] = Value::Null;
+    let measured: PptxMeasurement = serde_json::from_value(value.clone()).unwrap();
+    reject(
+        &deck,
+        &measured,
+        at_slot("intro", 0, "title"),
+        "nonempty slot requires a frame",
+    );
+    value["pages"][0]["slots"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("frame");
+    assert!(serde_json::from_value::<PptxMeasurement>(value).is_err());
 }
 
-impl EmbedRenderer for NoExternal {
-    fn render(&self, _: &str, _: EmbedRenderParams) -> peitho_core::Result<Vec<u8>> {
-        panic!("fixture must not take screenshots")
+#[test]
+fn pptx_boxless_empty_fragment_requires_explicit_null_and_never_zero_some() {
+    let deck = render("# \n");
+    let mut p = page("slide-1", 0, vec![], vec![]);
+    p["slots"][0]["fragments"][0]["content"] = text("");
+    p["slots"][0]["fragments"][0]["content"]["paragraphs"][0]["runs"] = json!([]);
+    let mut value = serde_json::to_value(measurement(vec![p])).unwrap();
+    value["pages"][0]["slots"][0]["fragments"][0]["rect"] = Value::Null;
+    let measured: PptxMeasurement = serde_json::from_value(value.clone()).unwrap();
+    validate_measurement(&deck, &measured).expect("boxless empty heading has no rect");
+    for (w, h) in [(0, 100), (600, 0), (0, 0)] {
+        let mut bad = value.clone();
+        bad["pages"][0]["slots"][0]["fragments"][0]["rect"] = json!({"x":0,"y":0,"w":w,"h":h});
+        reject(
+            &deck,
+            &serde_json::from_value(bad).unwrap(),
+            at_fragment("slide-1", 0, "title", "title:0", Some(1)),
+            "fragment rect size must be positive",
+        );
     }
+    value["pages"][0]["slots"][0]["fragments"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("rect");
+    reject_wire(value, "missing field `rect`");
 }
 
-impl OEmbedFetcher for NoExternal {
-    fn fetch(&self, _: &str) -> peitho_core::Result<String> {
-        panic!("fixture must not fetch oEmbed")
-    }
-    fn fetch_discovery_page(&self, _: &str) -> peitho_core::Result<Vec<u8>> {
-        panic!("fixture must not fetch discovery pages")
-    }
-    fn fetch_discovered_oembed(&self, _: &str) -> peitho_core::Result<Vec<u8>> {
-        panic!("fixture must not fetch discovered oEmbed")
-    }
-    fn fetch_thumbnail(&self, _: &str) -> peitho_core::Result<Vec<u8>> {
-        panic!("fixture must not fetch thumbnails")
-    }
-}
-
-// All fixtures use the actual public parse/transform/map/check/resolve/render
-// pipeline. Neither the JSON oracle nor its helpers inspect retained IR.
-fn render(source: &str) -> Deck<Rendered> {
-    render_with_css(source, "")
-}
-
-fn render_with_css(source: &str, css: &str) -> Deck<Rendered> {
-    let highlighter = Highlighter::defaults();
-    let temp = tempfile::tempdir().unwrap();
-    let parsed = peitho_core::parse_deck_and_transform(
-        source,
-        peitho_core::parse_frontmatter(source).unwrap(),
-        &highlighter,
-        Audience::Public,
-        &NoExternal,
-        &NoExternal,
-        &NoExternal,
-        &temp.path().join("code"),
-        &temp.path().join("embeds"),
-    )
-    .unwrap();
-    let layout = peitho_core::parse_layout(
-        "measurement",
-        r#"<section class="slide">
-<h1><slot name="title" accepts="inline" arity="1"></slot></h1>
-<slot name="body" accepts="blocks" arity="0..*"></slot>
-<slot name="code" accepts="code" arity="0..*"></slot>
-<slot name="image" accepts="image" arity="0..*"></slot>
-</section>"#,
-    )
-    .unwrap();
-    let checked =
-        peitho_core::check_deck(peitho_core::map_by_convention(parsed, &layout).unwrap()).unwrap();
-    let (resolved, _) = peitho_core::resolve_image_paths(checked, |request| {
-        let basename = std::path::Path::new(request.raw.as_str())
-            .file_name()
-            .unwrap()
-            .to_str()
-            .unwrap();
-        let source_abs = temp.path().join(basename);
-        if basename.ends_with(".svg") {
-            std::fs::write(
-                &source_abs,
-                br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>"#,
-            )
-            .unwrap();
+#[test]
+fn pptx_visible_text_and_nontext_content_require_a_nonnull_fragment_rect() {
+    let deck = render(RICH);
+    let value = serde_json::to_value(rich()).unwrap();
+    for (slot_index, fragment_index) in [(0, 0), (1, 0), (1, 2), (1, 3), (2, 0), (3, 0), (3, 1)] {
+        let mut bad = value.clone();
+        bad["pages"][0]["slots"][slot_index]["fragments"][fragment_index]["rect"] = Value::Null;
+        let measured: PptxMeasurement = serde_json::from_value(bad).unwrap();
+        let error = validate_measurement(&deck, &measured).unwrap_err();
+        let fragment = &measured.pages[0].slots[slot_index].fragments[fragment_index];
+        assert!(
+            matches!(&error.location, MeasurementLocation::Fragment { key, step: 0, slot, fragment: id, line: Some(_) }
+            if key == "rich" && slot == &measured.pages[0].slots[slot_index].name && id == &fragment.id),
+            "{error}"
+        );
+        for message in [
+            "fragment's content is hidden or has no box",
+            "layout's CSS",
+            "display: none",
+            "visibility: hidden",
+            "opacity: 0",
+            "zero size",
+            "PPTX export cannot represent",
+            "Change the layout's CSS",
+        ] {
+            assert!(error.message.contains(message), "{error}");
         }
-        Ok(ResolvedImageAsset {
-            source_abs,
-            dist_rel: ResolvedImagePath::from_hashed_asset("0123456789abcdef", basename).unwrap(),
-        })
-    })
-    .unwrap();
-    peitho_core::render_deck(
-        resolved,
-        &highlighter,
-        ThemeCss::new(css.into()),
-        EditAnnotations::Off,
-        &LayoutAssets::default(),
-    )
-    .unwrap()
+    }
 }
 
-fn rect() -> Value {
-    json!({"x": 20.5, "y": 40.25, "w": 600.0, "h": 100.0})
+#[test]
+fn pptx_non_null_slot_frame_requires_positive_width_and_height() {
+    let deck = render(BASELINE);
+    for (width, height, valid) in [
+        (0.0, 10.0, false),
+        (0.0, 0.0, false),
+        (1.0, 0.0, false),
+        (1.0, -1.0, false),
+        (1.0, 1.0, true),
+    ] {
+        let mut value = serde_json::to_value(baseline()).unwrap();
+        value["pages"][0]["slots"][0]["frame"]["w"] = json!(width);
+        value["pages"][0]["slots"][0]["frame"]["h"] = json!(height);
+        let measured: PptxMeasurement = serde_json::from_value(value).unwrap();
+        if valid {
+            validate_measurement(&deck, &measured).unwrap();
+        } else {
+            reject(
+                &deck,
+                &measured,
+                at_slot("intro", 0, "title"),
+                "slot frame size must be positive",
+            );
+        }
+    }
 }
 
-fn color(r: u8, g: u8, b: u8, a: f64) -> Value {
-    json!({"r":r,"g":g,"b":b,"a":a})
-}
-
-fn run(text: &str) -> Value {
-    json!({"text": text, "style": style(), "href": null, "breakBefore": 0})
-}
-
-fn style() -> Value {
-    json!({
-        "fontFamily": "Inter, sans-serif", "sizePx": 24.5,
-        "color": color(17,34,51,1.0), "bold": false, "italic": false,
-        "underline": false, "strike": false, "letterSpacingPx": 0.0,
-        "baselineShift": "none", "highlight": null,
-    })
-}
-
-fn paragraph(text: &str) -> Value {
-    let runs: Vec<_> = text
-        .split('\n')
-        .enumerate()
-        .map(|(i, text)| {
-            let mut r = run(text);
-            r["breakBefore"] = json!(usize::from(i > 0));
-            r
-        })
-        .collect();
-    json!({"align": "left", "level": 0, "list": null, "marginLeftPx": 0.0,
-        "spaceBeforePx": 0.0, "linePitchPx": 30.31, "runs": runs})
-}
-
-fn item(text: &str, level: usize, ordered: bool, start: Option<u64>) -> Value {
-    let mut result = paragraph(text);
-    result["level"] = json!(level);
-    result["list"] = json!({"marker":{"style": if ordered { "decimal" } else { "disc" }, "color":color(17,34,51,1.0)}, "start": start, "continuation": false, "hangingPx": 24.5});
-    result
-}
-
-fn text(text: &str) -> Value {
-    json!({"kind": "text", "paragraphs": [paragraph(text)]})
-}
-
-fn fragment(id: &str, content: Value) -> Value {
-    json!({"id": id, "rect": rect(), "content": content, "decorations": [],
-        "box": {"fill": null, "border": null, "radiusPx": 0.0, "ownership": "shape"}})
-}
-
-fn slot(name: &str, fragments: Vec<Value>) -> Value {
-    let frame = if fragments.is_empty() {
-        json!({"x":0,"y":0,"w":0,"h":0})
-    } else {
-        rect()
-    };
-    json!({"name": name, "frame": frame, "fragments": fragments})
-}
-
-fn page(key: &str, step: usize, body: Vec<Value>, code: Vec<Value>) -> Value {
-    json!({"key": key, "step": step, "pageNumber": null, "slots": [
-        slot("title", vec![fragment("title:0", text(key))]),
-        slot("body", body), slot("code", code), slot("image", vec![]),
-    ]})
-}
-
-fn measurement(pages: Vec<Value>) -> PptxMeasurement {
-    serde_json::from_value(json!({"canvas": {"w": 1280, "h": 720}, "pages": pages})).unwrap()
-}
-
-const BASELINE: &str =
-    "# Intro\n\nBefore.\n\n```rust\nfn main() {}\n```\n\nAfter.\n\n---\n\n# Closing\n\nDone.\n";
-
-fn baseline() -> PptxMeasurement {
-    measurement(vec![
-        page(
-            "intro",
-            0,
-            vec![
-                fragment("body:0", text("Before.")),
-                fragment("body:1", text("After.")),
-            ],
-            vec![fragment("code:0", text("fn main() {}"))],
+#[test]
+fn pptx_null_rect_fragment_rejects_box_and_decoration_paint() {
+    let deck = render("# \n");
+    let mut p = page("slide-1", 0, vec![], vec![]);
+    let fragment = &mut p["slots"][0]["fragments"][0];
+    fragment["rect"] = Value::Null;
+    fragment["content"] = text("");
+    fragment["content"]["paragraphs"][0]["runs"] = json!([]);
+    let measured = measurement(vec![p]);
+    validate_measurement(&deck, &measured).unwrap();
+    for (field, paint) in [
+        ("fill", color(1, 2, 3, 1.0)),
+        ("border", json!({"color":color(1, 2, 3, 1.0),"widthPx":1})),
+        ("radiusPx", json!(4)),
+        ("ownership", json!("background")),
+        (
+            "decorations",
+            json!([{"rect":rect(),"fill":color(1, 2, 3, 1.0),"border":null}]),
         ),
-        page(
-            "closing",
-            0,
-            vec![fragment("body:0", text("Done."))],
-            vec![],
-        ),
-    ])
+    ] {
+        let mut value = serde_json::to_value(&measured).unwrap();
+        let fragment = &mut value["pages"][0]["slots"][0]["fragments"][0];
+        if field == "decorations" {
+            fragment[field] = paint;
+        } else {
+            fragment["box"][field] = paint;
+        }
+        reject(
+            &deck,
+            &serde_json::from_value(value).unwrap(),
+            at_fragment("slide-1", 0, "title", "title:0", Some(1)),
+            "fragment without a rect must not carry box paint or decorations",
+        );
+    }
 }
 
 #[test]
 fn pptx_empty_slot_frames_match_ordinary_render_deletion() {
     let deck = render(BASELINE);
     let mut measured = baseline();
-    measured.pages[0].slots[3].frame.w = 100.0;
+    measured.pages[0].slots[3].frame = Some(serde_json::from_value(rect()).unwrap());
     reject(
         &deck,
         &measured,
         at_slot("intro", 0, "image"),
-        "deleted empty slot must have a zero frame",
+        "deleted empty slot must have a null frame",
     );
 
     let deck =
@@ -230,9 +183,87 @@ fn pptx_empty_slot_frames_match_ordinary_render_deletion() {
         ),
     ]);
     // An existing slot with reveal-hidden fragments may keep a positive frame.
-    measured.pages[0].slots[1].frame.w = 100.0;
-    measured.pages[0].slots[1].frame.h = 100.0;
+    measured.pages[0].slots[1].frame = Some(serde_json::from_value(rect()).unwrap());
     validate_measurement(&deck, &measured).unwrap();
+}
+
+#[test]
+fn pptx_root_style_and_page_number_metrics_are_required_and_validated() {
+    let deck = render(RICH);
+    let mut value = serde_json::to_value(rich()).unwrap();
+    value["pages"][0]["rootStyle"] = json!({"style":style(),"align":"center","linePitchPx":37.5});
+    value["pages"][0]["pageNumber"]["align"] = json!("right");
+    value["pages"][0]["pageNumber"]["linePitchPx"] = json!(23.25);
+    let measured: PptxMeasurement = serde_json::from_value(value.clone()).unwrap();
+    validate_measurement(&deck, &measured).unwrap();
+    for (pointer, field) in [
+        ("/pages/0", "rootStyle"),
+        ("/pages/0/rootStyle", "style"),
+        ("/pages/0/rootStyle", "align"),
+        ("/pages/0/rootStyle", "linePitchPx"),
+        ("/pages/0/pageNumber", "align"),
+        ("/pages/0/pageNumber", "linePitchPx"),
+    ] {
+        let mut bad = value.clone();
+        bad.pointer_mut(pointer)
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove(field);
+        reject_wire(bad, &format!("missing field `{field}`"));
+    }
+    for (site, location) in [
+        ("rootStyle", at_page("rich", 0)),
+        (
+            "pageNumber",
+            MeasurementLocation::PageNumber {
+                key: "rich".into(),
+                step: 0,
+            },
+        ),
+    ] {
+        for pitch in [0.0, -1.0] {
+            let mut bad = value.clone();
+            bad["pages"][0][site]["linePitchPx"] = json!(pitch);
+            reject(
+                &deck,
+                &serde_json::from_value(bad).unwrap(),
+                location.clone(),
+                "line pitch",
+            );
+        }
+        let mut bad = value.clone();
+        bad["pages"][0][site]["style"]["fontFamily"] = json!("");
+        reject(
+            &deck,
+            &serde_json::from_value(bad).unwrap(),
+            location,
+            "font family",
+        );
+    }
+}
+
+#[test]
+fn pptx_root_family_without_text_gets_a_latin_probe() {
+    let deck = render("# 日本語\n");
+    let mut value = page("slide-1", 0, vec![], vec![]);
+    value["slots"][0]["fragments"][0]["content"] = text("日本語");
+    let mut root = style();
+    root["fontFamily"] = json!("Root only");
+    value["rootStyle"] = json!({"style":root,"align":"left","linePitchPx":31});
+    let measured = measurement(vec![value]);
+    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let root = plan
+        .operations()
+        .find_map(|op| match op {
+            CaptureOperation::Probe(probe) if probe.id.css_family == "Root only" => Some(probe),
+            _ => None,
+        })
+        .expect("root family is captured even without text");
+    assert_eq!(root.id.script, FontScript::Latin);
+    assert_eq!(root.characters, "A");
+    assert_eq!(root.character_count, 0);
+    assert_eq!(root.id.location, at_page("slide-1", 0));
 }
 
 fn at_fragment(
@@ -476,7 +507,7 @@ fn pptx_totality_rejects_missing_extra_duplicate_and_wrong_kind() {
     for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         for coordinate in 0..4 {
             let mut bad = m.clone();
-            let rect = &mut bad.pages[0].slots[2].fragments[0].rect;
+            let rect = bad.pages[0].slots[2].fragments[0].rect.as_mut().unwrap();
             match coordinate {
                 0 => rect.x = value,
                 1 => rect.y = value,
@@ -494,7 +525,7 @@ fn pptx_totality_rejects_missing_extra_duplicate_and_wrong_kind() {
     }
     for dimension in 0..2 {
         let mut bad = m.clone();
-        let rect = &mut bad.pages[0].slots[2].fragments[0].rect;
+        let rect = bad.pages[0].slots[2].fragments[0].rect.as_mut().unwrap();
         if dimension == 0 {
             rect.w = -1.0;
         } else {
@@ -530,10 +561,14 @@ fn pptx_totality_rejects_missing_extra_duplicate_and_wrong_kind() {
     reject(&deck, &bad, at_slot("intro", 0, "body"), "duplicate slot");
 
     let mut signed = m.clone();
-    signed.pages[0].slots[2].fragments[0].rect.x = -10.0;
+    signed.pages[0].slots[2].fragments[0]
+        .rect
+        .as_mut()
+        .unwrap()
+        .x = -10.0;
     assert!(validate_measurement(&deck, &signed).is_ok());
     let mut bad = m.clone();
-    bad.pages[0].slots[2].fragments[0].rect.w = 0.0;
+    bad.pages[0].slots[2].fragments[0].rect.as_mut().unwrap().w = 0.0;
     reject(
         &deck,
         &bad,
@@ -743,7 +778,7 @@ fn pptx_measurement_serde_is_closed_and_never_defaults_fields() {
 }
 
 #[test]
-fn pptx_totality_accepts_zero_height_empty_code_and_blank_code_lines() {
+fn pptx_totality_accepts_null_rect_for_boxless_empty_code_and_blank_code_lines() {
     for body in ["", "\n"] {
         let source = format!("# Empty\n\n```\n{body}```\n");
         let deck = render(&source);
@@ -753,79 +788,12 @@ fn pptx_totality_accepts_zero_height_empty_code_and_blank_code_lines() {
             vec![],
             vec![fragment("code:0", text(""))],
         )]);
-        m.pages[0].slots[2].fragments[0].rect.h = 0.0;
+        m.pages[0].slots[2].fragments[0].rect = None;
         assert!(
             validate_measurement(&deck, &m).is_ok(),
             "blank code {body:?}"
         );
     }
-}
-
-const RICH: &str = r#"---
-page_numbers: current_of_total
----
-# Rich
-
-Text with `code` and [link](https://example.com).
-
-> Quote.
-
-| Head | Other |
-| ---- | ----- |
-| Cell |       |
-
-```math
-x^2
-```
-
-```rust title="Example"
-fn main() {}
-```
-
-![PNG](native.png)
-
-![SVG](converted.svg)
-
-![WebP](converted.webp)
-"#;
-
-fn rich() -> PptxMeasurement {
-    let cell = |text: &str| {
-        json!({"rect": rect(), "padding": {"l": 1.25, "t": 2.5, "r": 3.75, "b": 4.0},
-        "fill": color(255,255,255,1.0), "borders": [null, {"color": color(0,0,0,1.0), "widthPx": 1.5}, null, null], "paragraphs": [paragraph(text)]})
-    };
-    let table = json!({"kind": "table", "columns": [300.25, 299.75], "rows": [
-        {"heightPx": 36.5, "cells": [cell("Head"), cell("Other")]},
-        {"heightPx": 40.75, "cells": [cell("Cell"), cell("")]},
-    ]});
-    let mut quote = fragment("body:1", text("Quote."));
-    quote["decorations"] = json!([{"rect": rect(), "fill": color(51,85,119,1.0), "border": null}]);
-    let mut code = fragment(
-        "code:0",
-        json!({"kind":"text", "paragraphs":[paragraph("Example"),paragraph("fn main() {}")]}),
-    );
-    code["box"] = json!({"fill": color(238,238,238,1.0), "border": {"color": color(51,51,51,1.0), "widthPx": 1.25}, "radiusPx": 4.5, "ownership": "background"});
-    let mut p = page(
-        "rich",
-        0,
-        vec![
-            fragment("body:0", text("Text with code and link.")),
-            quote,
-            fragment("body:2", table),
-            fragment("body:3", json!({"kind": "raster"})),
-        ],
-        vec![code],
-    );
-    p["slots"][3]["fragments"] = json!([
-        fragment(
-            "image:0",
-            json!({"kind": "picture", "src": "assets/0123456789abcdef-native.png"})
-        ),
-        fragment("image:1", json!({"kind": "raster"})),
-        fragment("image:2", json!({"kind": "raster"})),
-    ]);
-    p["pageNumber"] = json!({"rect": rect(), "text": "1 / 1", "style": style()});
-    measurement(vec![p])
 }
 
 #[test]
@@ -2441,8 +2409,8 @@ fn pptx_empty_list_item_preserves_a_zero_run_paragraph() {
     )]);
     validate_measurement(&deck, &m).expect("the real empty item has one zero-run paragraph");
     let mut zero_height = m.clone();
-    zero_height.pages[0].slots[1].fragments[0].rect.h = 0.0;
-    validate_measurement(&deck, &zero_height).expect("an empty item may have zero height");
+    zero_height.pages[0].slots[1].fragments[0].rect = None;
+    validate_measurement(&deck, &zero_height).expect("an empty item may have no box");
 }
 
 #[test]
@@ -2467,7 +2435,7 @@ fn pptx_bare_blockquote_preserves_its_empty_paragraph_plan() {
         vec![fragment("body:0", json!({"kind":"text","paragraphs":[]}))],
         vec![],
     )]);
-    m.pages[0].slots[1].fragments[0].rect.h = 0.0;
+    m.pages[0].slots[1].fragments[0].rect = None;
     validate_measurement(&deck, &m).expect("the bare blockquote has no inner paragraph");
 }
 
@@ -2489,7 +2457,10 @@ fn pptx_zero_size_rects_reject_text_bearing_ir_and_non_text_content() {
     ] {
         for (w, h) in [(0.0, 100.0), (600.0, 0.0), (0.0, 0.0)] {
             let mut bad = m.clone();
-            let rect = &mut bad.pages[0].slots[slot_index].fragments[fragment_index].rect;
+            let rect = bad.pages[0].slots[slot_index].fragments[fragment_index]
+                .rect
+                .as_mut()
+                .unwrap();
             rect.w = w;
             rect.h = h;
             reject(
@@ -2530,8 +2501,8 @@ fn pptx_zero_size_rects_reject_text_bearing_ir_and_non_text_content() {
         validate_measurement(&deck, &m).unwrap();
         for (w, h) in [(0.0, 100.0), (600.0, 0.0), (0.0, 0.0)] {
             let mut bad = m.clone();
-            bad.pages[0].slots[1].fragments[0].rect.w = w;
-            bad.pages[0].slots[1].fragments[0].rect.h = h;
+            bad.pages[0].slots[1].fragments[0].rect.as_mut().unwrap().w = w;
+            bad.pages[0].slots[1].fragments[0].rect.as_mut().unwrap().h = h;
             reject(
                 &deck,
                 &bad,
@@ -2654,11 +2625,15 @@ fn pptx_text_presence_follows_visible_ir_and_inline_code() {
             vec![],
         ),
     ]);
-    m.pages[1].slots[1].fragments[0].rect.h = 0.0;
+    m.pages[1].slots[1].fragments[0].rect = None;
     validate_measurement(&deck, &m)
         .expect("hidden text must not make the visible empty item text-bearing");
     let mut zero_height = m.clone();
-    zero_height.pages[2].slots[1].fragments[0].rect.h = 0.0;
+    zero_height.pages[2].slots[1].fragments[0]
+        .rect
+        .as_mut()
+        .unwrap()
+        .h = 0.0;
     reject(
         &deck,
         &zero_height,
@@ -2693,7 +2668,7 @@ fn pptx_whitespace_only_code_and_title_may_have_zero_runs() {
 }
 
 #[test]
-fn pptx_empty_heading_accepts_zero_extents_but_requires_finite_nonnegative_geometry() {
+fn pptx_empty_heading_rect_requires_finite_positive_extents() {
     let deck = render("# \n");
     let title = &deck.slides()[0]
         .slots()
@@ -2713,13 +2688,18 @@ fn pptx_empty_heading_accepts_zero_extents_but_requires_finite_nonnegative_geome
     p["slots"][0]["fragments"][0]["content"] = json!({"kind":"text","paragraphs":[blank]});
     let mut m = measurement(vec![p]);
     for (w, h) in [(0.0, 100.0), (600.0, 0.0), (0.0, 0.0)] {
-        m.pages[0].slots[0].fragments[0].rect.w = w;
-        m.pages[0].slots[0].fragments[0].rect.h = h;
-        validate_measurement(&deck, &m).expect("an empty inline heading may have zero extents");
+        m.pages[0].slots[0].fragments[0].rect.as_mut().unwrap().w = w;
+        m.pages[0].slots[0].fragments[0].rect.as_mut().unwrap().h = h;
+        reject(
+            &deck,
+            &m,
+            at_fragment("slide-1", 0, "title", "title:0", Some(1)),
+            "fragment rect size must be positive",
+        );
     }
     for (w, h, reason) in [
-        (-1.0, 0.0, "fragment rect size must be nonnegative"),
-        (0.0, -1.0, "fragment rect size must be nonnegative"),
+        (-1.0, 0.0, "fragment rect size must be positive"),
+        (0.0, -1.0, "fragment rect size must be positive"),
         (f64::NAN, 0.0, "fragment rect coordinates must be finite"),
         (0.0, f64::NAN, "fragment rect coordinates must be finite"),
         (
@@ -2733,8 +2713,8 @@ fn pptx_empty_heading_accepts_zero_extents_but_requires_finite_nonnegative_geome
             "fragment rect coordinates must be finite",
         ),
     ] {
-        m.pages[0].slots[0].fragments[0].rect.w = w;
-        m.pages[0].slots[0].fragments[0].rect.h = h;
+        m.pages[0].slots[0].fragments[0].rect.as_mut().unwrap().w = w;
+        m.pages[0].slots[0].fragments[0].rect.as_mut().unwrap().h = h;
         reject(
             &deck,
             &m,
@@ -2768,89 +2748,6 @@ fn pptx_rendered_footnote_reference_is_text_bearing() {
         at_fragment("note", 0, "body", "body:0", Some(3)),
         "text-bearing IR paragraph requires a non-empty run",
     );
-}
-
-fn capture_png(width: u32, height: u32, rgba: bool) -> PngImage {
-    let mut bytes = Vec::new();
-    {
-        let mut encoder = png::Encoder::new(&mut bytes, width, height);
-        encoder.set_color(if rgba {
-            png::ColorType::Rgba
-        } else {
-            png::ColorType::Rgb
-        });
-        encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder.write_header().unwrap();
-        writer
-            .write_image_data(
-                &[17, 34, 51, 255][..if rgba { 4 } else { 3 }].repeat((width * height) as usize),
-            )
-            .unwrap();
-    }
-    PngImage::decode(bytes).unwrap()
-}
-
-fn capture_results(plan: &CapturePlan<'_>) -> CaptureResults {
-    let mut results = CaptureResults::default();
-    for operation in plan.operations() {
-        match operation {
-            CaptureOperation::Probe(probe) => {
-                let name = match probe.id.script {
-                    FontScript::Latin => "Actual custom fallback",
-                    FontScript::EastAsian => "Actual Japanese",
-                };
-                results.fonts.insert(
-                    probe.id.clone(),
-                    FontProbeReport {
-                        fonts: vec![FontUsage {
-                            font: peitho_core::pptx::measure::ResolvedFont {
-                                family: peitho_core::pptx::design::Typeface::new(name).unwrap(),
-                                custom: probe.id.script == FontScript::Latin,
-                            },
-                            glyph_count: 12,
-                        }],
-                    },
-                );
-            }
-            CaptureOperation::Raster(raster) => {
-                results.rasters.insert(
-                    raster.id.clone(),
-                    RasterPng {
-                        clip: PptxCaptureClip {
-                            x: 16.0,
-                            y: 32.0,
-                            width: 620.0,
-                            height: 120.0,
-                        },
-                        png: capture_png(620, 120, true),
-                    },
-                );
-            }
-            CaptureOperation::Background(background) => {
-                results.backgrounds.insert(
-                    background.id.clone(),
-                    BackgroundPng {
-                        clip: PptxCaptureClip {
-                            x: 0.0,
-                            y: 0.0,
-                            width: 1280.0,
-                            height: 720.0,
-                        },
-                        png: capture_png(1280, 720, false),
-                        diagnostics: vec![PptxDecorationDiagnostic {
-                            key: background.id.key.clone(),
-                            step: background.id.step,
-                            slot: Some("body".into()),
-                            fragment: Some("body:0".into()),
-                            kind: PptxDecorationKind::Gradient,
-                            detail: None,
-                        }],
-                    },
-                );
-            }
-        }
-    }
-    results
 }
 
 #[test]
@@ -2913,7 +2810,7 @@ fn pptx_capture_plan_accounts_for_backgrounds_rasters_and_diagnostics() {
         );
         assert_ne!(
             raster.placement(),
-            measured.pages[0].slots[1].fragments[3].rect
+            measured.pages[0].slots[1].fragments[3].rect.unwrap()
         );
     }
     let peitho_core::pptx::measure::FontResolvedContent::Text(text) = completed
@@ -3553,7 +3450,7 @@ fn pptx_capture_locates_unsupported_scheme_links_as_plain_text() {
 fn pptx_capture_probes_latin_a_for_cjk_only_families() {
     let deck = render("# 日本語\n");
     let measured = measurement(vec![
-        json!({"key":"slide-1", "step":0,"pageNumber":null,"slots":[
+        json!({"key":"slide-1", "step":0,"rootStyle":root_style(),"pageNumber":null,"slots":[
             slot("title",vec![fragment("title:0",text("日本語"))]), slot("body",vec![]), slot("code",vec![]),slot("image",vec![])
         ]}),
     ]);
@@ -3740,6 +3637,7 @@ fn pptx_capture_synthetic_latin_probes_prefer_the_least_styled_variant() {
         );
         page["slots"][0]["fragments"][0]["content"]["paragraphs"][0]["runs"][0]["style"]
             ["fontFamily"] = json!("Title, serif");
+        page["rootStyle"]["style"]["fontFamily"] = json!("Title, serif");
         let measured = measurement(vec![page]);
         let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
         for operation in plan.operations() {
@@ -4102,7 +4000,7 @@ fn pptx_capture_counts_only_enabled_pages_without_measured_numbers() {
         ));
         let mut measured = baseline();
         let number: MeasuredPageNumber =
-            serde_json::from_value(json!({"rect":rect(), "text":"1", "style":style()})).unwrap();
+            serde_json::from_value(json!({"rect":rect(), "text":"1", "style":style(), "align":"right", "linePitchPx":23.25})).unwrap();
         for &index in measured_pages {
             measured.pages[index].page_number = Some(number.clone());
         }

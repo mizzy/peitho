@@ -1325,6 +1325,8 @@ ${rules.join("\n")}
     if (fragment.measured.content.kind !== "raster") {
       stateError(`${pageLabel(page)} slot ${fragment.slot} fragment ${identity.fragment}: not a measured raster`);
     }
+    const measured = fragment.measured.rect;
+    if (measured === null) stateError(`${pageLabel(page)} slot ${fragment.slot} fragment ${identity.fragment}: no measured box`);
     return mutation(doc, state, () => {
       checkCaptureGeometry(page);
       const label = `${pageLabel(page)} slot ${fragment.slot} fragment ${fragment.measured.id}`;
@@ -1336,7 +1338,6 @@ ${rules.join("\n")}
       };
       const rules = [];
       let injected;
-      const measured = fragment.measured.rect;
       const rect = { x: page.clip.x + measured.x, y: page.clip.y + measured.y, width: measured.w, height: measured.h };
       const clip = rasterClip(page, rect, originalOverflow, label);
       const outside = page.outside.filter(({ element }) => {
@@ -1531,7 +1532,7 @@ ${rules.join("\n")}
     return value;
   }
   function union(rects) {
-    if (!rects.length) return { x: 0, y: 0, w: 0, h: 0 };
+    if (!rects.length) return null;
     const x = Math.min(...rects.map((rect) => rect.x));
     const y = Math.min(...rects.map((rect) => rect.y));
     return {
@@ -1678,7 +1679,7 @@ ${rules.join("\n")}
           const roots = slots.get(name) ?? [];
           if (empty) {
             if (roots.length) throw new Error("empty slot must have no DOM element");
-            return { name, frame: { x: 0, y: 0, w: 0, h: 0 }, fragments: [] };
+            return { name, frame: null, fragments: [] };
           }
           if (!roots.length) throw new Error("missing DOM element for nonempty slot");
           return roots;
@@ -1696,6 +1697,11 @@ ${rules.join("\n")}
         }
         this.recordTextDecorators();
         const pageNumber = this.pageNumber();
+        const rootStyle = {
+          style: this.runStyle(this.slide),
+          linePitchPx: this.lineHeight(this.slide),
+          align: this.textAlign(this.style(this.slide), true)
+        };
         for (const [index, slot] of measuredSlots.entries()) {
           if (Array.isArray(slot)) for (const root of slot) recordCaptureGuard(
             this.capturePage,
@@ -1705,7 +1711,7 @@ ${rules.join("\n")}
         }
         recordCaptureGuard(this.capturePage, `PPTX page ${record.key} step ${record.step}`, this.slide);
         this.recordIsolation();
-        return { key: record.key, step: record.step, slots: orderedSlots, pageNumber };
+        return { key: record.key, step: record.step, slots: orderedSlots, pageNumber, rootStyle };
       });
     }
     checkFragmentsCollected() {
@@ -1804,15 +1810,10 @@ ${rules.join("\n")}
             throw new Error("inline slots require boundary comments for fragment content");
           }
         }
-        return {
-          name,
-          frame: union(roots.flatMap((root) => {
-            if (!root.getClientRects().length) return [];
-            const rect = accepts === "inline" ? this.inlineFrame(root) : this.rect(root);
-            return rect.w === 0 || rect.h === 0 ? [] : [rect];
-          })),
-          fragments: Array.from(sources.values(), (fragment) => this.fragment(fragment, accepts === "image"))
-        };
+        const fragments = Array.from(sources.values(), (fragment) => this.fragment(fragment, accepts === "image"));
+        const frame = union(roots.map((root) => this.slotFrame(root, accepts === "inline")));
+        if (frame === null) throw new Error("Slot has no DOM frame roots");
+        return { name, frame, fragments };
       });
     }
     rect(element) {
@@ -1823,15 +1824,23 @@ ${rules.join("\n")}
       if (values.some((value) => !Number.isFinite(value))) throw new Error("Non-finite DOM rectangle");
       return { x: rect.left - this.origin.left, y: rect.top - this.origin.top, w: rect.width, h: rect.height };
     }
-    inlineFrame(element) {
+    generatesBox(element) {
+      if (["contents", "none"].includes(this.style(element).display) || !element.getClientRects().length) return false;
+      const rect = this.rect(element);
+      return rect.w > 0 && rect.h > 0;
+    }
+    slotFrame(element, inline) {
+      if (!inline && this.generatesBox(element)) return this.rect(element);
       let block = element.parentElement;
-      while (block && block !== this.slide && (this.style(block).display.startsWith("inline") || this.style(block).display === "contents")) {
+      while (block && this.slide.contains(block)) {
+        if (this.generatesBox(block) && (!inline || !this.style(block).display.startsWith("inline"))) {
+          const frame = this.contentBox(block);
+          if (frame.w > 0 && frame.h > 0) return frame;
+        }
+        if (block === this.slide) break;
         block = block.parentElement;
       }
-      if (!block || !this.slide.contains(block)) {
-        throw new Error("Inline slot has no block ancestor inside its slide");
-      }
-      return this.contentBox(block);
+      throw new Error("Slot has no frame ancestor inside its slide");
     }
     contentBox(element) {
       const rect = this.rect(element);
@@ -1880,22 +1889,24 @@ ${rules.join("\n")}
         } else {
           content = { kind: "text", paragraphs: walker.read(source) };
         }
-        const rects = source.roots.map((root) => this.rect(root));
+        const rects = source.roots.filter((root) => this.generatesBox(root)).map((root) => this.rect(root));
         for (const range of source.ranges) {
           const geometry = walker.rangeGeometry.get(range);
           const boxes = geometry.rects;
-          const bounds = union(boxes.map((rect2) => this.relative(rect2)));
-          rects.push(boxes.some((rect2) => rect2.height > 0) ? { ...bounds, y: geometry.top, h: geometry.bottom - geometry.top } : bounds);
+          const bounds2 = union(boxes.map((rect2) => this.relative(rect2)));
+          if (bounds2 === null) continue;
+          rects.push(boxes.some((rect2) => rect2.height > 0) ? { ...bounds2, y: geometry.top, h: geometry.bottom - geometry.top } : bounds2);
         }
-        const rect = union(rects);
-        if (content.kind === "text") walker.place(rect);
+        const bounds = union(rects);
         const hidden = walker.unpainted || source.roots.some((root) => !this.painted(root));
+        const rect = hidden || bounds === null || bounds.w <= 0 || bounds.h <= 0 ? null : bounds;
+        if (content.kind === "text" && rect !== null) walker.place(rect);
         const measured = {
           id: source.id,
-          rect: hidden ? { x: 0, y: 0, w: 0, h: 0 } : rect,
-          box: source.ranges.length || source.roots.length !== 1 ? this.emptyBox() : this.box(element),
+          rect,
+          box: rect === null || source.ranges.length || source.roots.length !== 1 ? this.emptyBox() : this.box(element),
           content,
-          decorations: raster ? [] : this.decorations(source)
+          decorations: rect === null || raster ? [] : this.decorations(source)
         };
         if (this.fragmentClipsText) this.clipTextFragments.add(measured);
         if (source.roots.length === 1) {
@@ -2472,8 +2483,7 @@ ${rules.join("\n")}
       this.runPaint.set(run, { highlight: highlightOwner, decorators, clipText });
       return run;
     }
-    lineHeight(element) {
-      const style = this.style(element);
+    lineHeight(element, style = this.style(element)) {
       if (style.lineHeight !== "normal") return px(style.lineHeight, "paragraph line-height");
       const font = {
         fontFamily: style.fontFamily,
@@ -2540,10 +2550,7 @@ ${rules.join("\n")}
     }
     paragraph(source, runs, rects) {
       const style = this.style(source.element);
-      const align = style.textAlign === "start" ? "left" : style.textAlign === "end" ? "right" : style.textAlign;
-      if (!["left", "right", "center", "justify"].includes(align)) {
-        throw new Error(`Unsupported computed text-align: ${JSON.stringify(style.textAlign)}`);
-      }
+      const align = this.textAlign(style);
       const left = source.range && rects.length ? Math.min(...rects.map((rect) => rect.left)) - this.origin.left : this.contentBox(source.element).x;
       return {
         align,
@@ -2555,6 +2562,19 @@ ${rules.join("\n")}
         runs
       };
     }
+    normalizedTextAlign(style) {
+      const rtl = style.direction === "rtl";
+      const align = style.textAlign === "start" ? rtl ? "right" : "left" : style.textAlign === "end" ? rtl ? "left" : "right" : style.textAlign;
+      return ["left", "right", "center", "justify"].includes(align) ? align : null;
+    }
+    textAlign(style, root = false) {
+      if (!root && style.direction === "rtl") throw new Error("right-to-left text is not supported");
+      const align = this.normalizedTextAlign(style);
+      if (align === null) {
+        throw new Error(`Unsupported computed text-align: ${JSON.stringify(style.textAlign)}`);
+      }
+      return align;
+    }
     pageNumber() {
       const number = this.slide.getAttribute("data-peitho-page-number");
       if (number === null || !number.trim()) return null;
@@ -2563,7 +2583,9 @@ ${rules.join("\n")}
       const candidates = [];
       for (const pseudo of ["::before", "::after"]) {
         const style = this.pseudoStyle(this.slide, pseudo);
-        if (style.position !== "absolute" || !this.painted(this.slide) || style.display === "none" || ["hidden", "collapse"].includes(style.visibility) || Number(style.opacity) === 0) continue;
+        if (style.position !== "absolute" || !this.painted(this.slide) || !["block", "flow-root", "block flow", "block flow-root"].includes(style.display) || ["hidden", "collapse"].includes(style.visibility) || Number(style.opacity) === 0) continue;
+        const align = style.direction === "rtl" ? null : this.normalizedTextAlign(style);
+        if (align === null) continue;
         if (rootStyle.position === "static" && rootStyle.transform === "none") continue;
         if ([style.transform, style.translate, style.rotate, style.scale].some((value) => value && value !== "none")) continue;
         const values = [style.left, style.top, style.width, style.height];
@@ -2572,17 +2594,23 @@ ${rules.join("\n")}
         if (text === null || !hasNumericToken(text, number) || total !== null && !hasNumericToken(text, total)) continue;
         const [left, top, width, height] = values.map((value) => px(value, "page number geometry"));
         const extras = SIDES.map((side) => px(style[`padding${side}`], "page number padding") + px(style[`border${side}Width`], "page number border"));
+        const contentWidth = width - (style.boxSizing === "border-box" ? extras[0] + extras[2] : 0);
+        const contentHeight = height - (style.boxSizing === "border-box" ? extras[1] + extras[3] : 0);
+        const linePitchPx = this.lineHeight(this.slide, style);
+        if (contentWidth <= 0 || contentHeight <= 0 || linePitchPx <= 0) continue;
         const run = this.runStyle(this.slide, style);
         run.color = this.color(this.textFill(style), this.opacity(this.slide) * Number(style.opacity));
         candidates.push({ pseudo: this.pseudo(this.slide, pseudo), measured: {
           text,
           rect: {
-            x: px(this.style(this.slide).borderLeftWidth, "slide border-left") + left + px(style.marginLeft, "page number margin-left"),
-            y: px(this.style(this.slide).borderTopWidth, "slide border-top") + top + px(style.marginTop, "page number margin-top"),
-            w: width + (style.boxSizing === "border-box" ? 0 : extras[0] + extras[2]),
-            h: height + (style.boxSizing === "border-box" ? 0 : extras[1] + extras[3])
+            x: px(this.style(this.slide).borderLeftWidth, "slide border-left") + left + px(style.marginLeft, "page number margin-left") + extras[0],
+            y: px(this.style(this.slide).borderTopWidth, "slide border-top") + top + px(style.marginTop, "page number margin-top") + extras[1],
+            w: contentWidth,
+            h: contentHeight
           },
-          style: run
+          style: run,
+          align,
+          linePitchPx
         } });
       }
       if (candidates.length !== 1) return null;
