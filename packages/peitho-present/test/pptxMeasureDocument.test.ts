@@ -7,14 +7,15 @@ import { expect, it } from "vitest";
 // and the actual expansion call. Do not reconstruct its bootstrap here.
 const rustDocument = readFileSync(resolve("test/fixtures/pptx-measure-document.html"), "utf8");
 
-async function documentWith(scenario = ""): Promise<JSDOM> {
+async function documentWith(scenario = "", setup?: (win: JSDOM["window"]) => void): Promise<JSDOM> {
   const dom = new JSDOM(rustDocument, {
     runScripts: "dangerously", virtualConsole: new VirtualConsole(),
     beforeParse(win) {
       win.task7Scenario = scenario;
       win.PeithoViewer = "layout viewer";
       win.PeithoPptxMeasure = "layout measure";
-      Object.defineProperty(win.document, "fonts", { value: { ready: new Promise(() => {}) } });
+      Object.defineProperty(win.document, "fonts", { configurable: true, value: { ready: new Promise(() => {}) } });
+      setup?.(win);
     }
   });
   await new Promise<void>((resolve) => dom.window.addEventListener("load", () => resolve(), { once: true }));
@@ -44,6 +45,35 @@ it("executes Rust's document: announces once, expands without rerunning scripts,
     // Invoke the real embedded measurer; its font timeout also proves option forwarding.
     await expect(measure({ timeoutMs: 1 })).rejects.toThrow(/font/i);
     expect(root.hasAttribute("data-peitho-pptx-measure-error")).toBe(true);
+  } finally {
+    dom.window.close();
+  }
+});
+
+it("Rust's ready signal precedes load completion while its measurement entry point waits before fonts", async () => {
+  const fontStates: DocumentReadyState[] = [];
+  let atReady: { state: DocumentReadyState; ready: string | null; fontReads: number } | undefined;
+  let result: Promise<unknown> | undefined;
+  const dom = await documentWith("", (win) => {
+    Object.defineProperty(win.document, "fonts", { configurable: true, value: {
+      get ready() {
+        fontStates.push(win.document.readyState);
+        return new Promise(() => {});
+      }
+    } });
+    win.addEventListener("DOMContentLoaded", () => {
+      const measure = Reflect.get(win.document, Symbol.for("peitho.pptx.measure")) as
+        (options: { timeoutMs: number }) => Promise<string>;
+      result = measure({ timeoutMs: 20 }).catch((error: unknown) => error);
+      atReady = { state: win.document.readyState,
+        ready: win.document.documentElement.getAttribute("data-peitho-pptx-ready"), fontReads: fontStates.length };
+    }, { once: true });
+  });
+  try {
+    expect(await result).toMatchObject({ message: "document.fonts.ready timed out after 20ms" });
+    expect(atReady).toEqual({ state: "interactive", ready: "true", fontReads: 0 });
+    expect(fontStates).toEqual(["complete"]);
+    expect(dom.window.document.documentElement.getAttribute("data-peitho-pptx-ready")).toBe("true");
   } finally {
     dom.window.close();
   }

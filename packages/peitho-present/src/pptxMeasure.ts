@@ -6,8 +6,11 @@
  *   PeithoPptxMeasure.measurePptx(document, { timeoutMs }), which resolves to the
  *   JSON string. The document's own ready signal means only that announcement
  *   and reveal expansion are done and measurePptx may be called. This module
- *   does not mount or reveal slides; measurePptx itself waits for fonts/images.
- * - Font and image readiness each use timeoutMs (default 30000). Measured slide
+ *   does not mount or reveal slides; measurePptx itself waits for document load,
+ *   fonts, and images.
+ * - Document-load, font, and image readiness each use timeoutMs (default 30000).
+ *   Wait for readyState === "complete" (window load), including stylesheets and
+ *   their @imports, before forcing layout and reading fonts.ready. Measured slide
  *   images are made eager before waiting. fonts.ready also resolves when a face
  *   failed; Task 9's actual-font probe detects fallback.
  * - script#peitho-pptx-pages contains the ordered Rust JSON array of
@@ -158,6 +161,7 @@ export async function measurePptx(
     for (const slide of slides) {
       for (const image of slide.querySelectorAll("img")) image.setAttribute("loading", "eager");
     }
+    if (doc.readyState !== "complete") await waitForPptxDocument(doc, win, timeoutMs, cleanups);
     // Force layout before fonts.ready so parsed content initiates its font loads.
     doc.documentElement.getBoundingClientRect();
     await Promise.all([
@@ -179,6 +183,33 @@ export async function measurePptx(
   } finally {
     for (const cleanup of cleanups) cleanup();
   }
+}
+
+function waitForPptxDocument(
+  doc: Document,
+  win: Window,
+  timeoutMs: number,
+  cleanups: Array<() => void>
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    let timer: number | undefined;
+    const cleanup = (): void => {
+      win.clearTimeout(timer);
+      win.removeEventListener("load", loaded);
+    };
+    const loaded = (): void => {
+      if (doc.readyState !== "complete") return;
+      cleanup();
+      resolve();
+    };
+    cleanups.push(cleanup);
+    timer = win.setTimeout(() => {
+      cleanup();
+      reject(new Error("PPTX measurement timed out waiting for the document to finish loading"));
+    }, timeoutMs);
+    win.addEventListener("load", loaded);
+    loaded();
+  });
 }
 
 async function waitForPptxFonts(

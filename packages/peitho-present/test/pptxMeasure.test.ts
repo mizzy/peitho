@@ -1894,6 +1894,81 @@ it("excludes reveal-hidden ranges from inline geometry and runs", async () => {
     h: 30 }, content: { paragraphs: [{ runs: [{ text: "visible" }] }] } });
 });
 
+it.each(["loading", "interactive"] as const)(
+  "waits for the document to finish loading before fonts and geometry (%s)", async (initialState) => {
+    vi.useFakeTimers();
+    layout(); fixture("");
+    const state = vi.spyOn(document, "readyState", "get").mockReturnValue(initialState);
+    const fontReady = vi.fn(() => Promise.resolve());
+    Object.defineProperty(document, "fonts", { configurable: true, value: { get ready() { return fontReady(); } } });
+    const remove = vi.spyOn(window, "removeEventListener");
+    const bounds = vi.mocked(Element.prototype.getBoundingClientRect);
+    const result = measured();
+    await vi.advanceTimersByTimeAsync(0);
+    // A load event alone must not admit a document that is still incomplete.
+    window.dispatchEvent(new Event("load"));
+    await vi.advanceTimersByTimeAsync(0);
+    const beforeLoad = {
+      fonts: fontReady.mock.calls.length,
+      geometry: bounds.mock.calls.length,
+      measured: document.documentElement.hasAttribute("data-peitho-pptx-measured")
+    };
+    state.mockReturnValue("complete");
+    window.dispatchEvent(new Event("load"));
+    await result;
+
+    expect(beforeLoad).toEqual({ fonts: 0, geometry: 0, measured: false });
+    expect(fontReady).toHaveBeenCalledOnce();
+    expect(document.documentElement.getAttribute("data-peitho-pptx-measured")).toBe("true");
+    expect(remove).toHaveBeenCalledWith("load", expect.any(Function));
+    expect(vi.getTimerCount()).toBe(0);
+  }
+);
+
+it("does not wait for another load event when the document is already complete", async () => {
+  vi.useFakeTimers();
+  layout(); fixture("");
+  vi.spyOn(document, "readyState", "get").mockReturnValue("complete");
+  const add = vi.spyOn(window, "addEventListener");
+  await measured();
+  expect(add.mock.calls.some(([event]) => event === "load")).toBe(false);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it("rechecks document completion after installing the load listener", async () => {
+  vi.useFakeTimers();
+  layout(); fixture("");
+  const state = vi.spyOn(document, "readyState", "get").mockReturnValue("interactive");
+  const add = window.addEventListener.bind(window);
+  vi.spyOn(window, "addEventListener").mockImplementation((...args) => {
+    add(...args);
+    if (args[0] === "load") state.mockReturnValue("complete");
+  });
+  await measured();
+  expect(state).toHaveReturnedWith("complete");
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it.each([undefined, 42])("times out document loading with the configured deadline (%s)", async (timeoutMs) => {
+  vi.useFakeTimers();
+  layout(); fixture("");
+  const state = vi.spyOn(document, "readyState", "get").mockReturnValue("interactive");
+  const remove = vi.spyOn(window, "removeEventListener");
+  const result = measurePptx(document, { timeoutMs }).then(() => null, (error: unknown) => error);
+  const error = "PPTX measurement timed out waiting for the document to finish loading";
+  await vi.advanceTimersByTimeAsync((timeoutMs ?? 30000) - 1);
+  expect(document.documentElement.hasAttribute("data-peitho-pptx-measure-error")).toBe(false);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(await result).toMatchObject({ message: error });
+  expect(document.documentElement.getAttribute("data-peitho-pptx-measure-error")).toBe(error);
+  expect(document.documentElement.hasAttribute("data-peitho-pptx-measured")).toBe(false);
+  expect(remove).toHaveBeenCalledWith("load", expect.any(Function));
+  expect(vi.getTimerCount()).toBe(0);
+  state.mockReturnValue("complete");
+  window.dispatchEvent(new Event("load"));
+  await fails(error);
+});
+
 it("awaits document.fonts.ready and image load events, with no "
   + "decode call and no lingering image listeners", async () => {
   const browser = layout();

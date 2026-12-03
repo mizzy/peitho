@@ -225,6 +225,7 @@ var PeithoPptxMeasure = (() => {
       for (const slide of slides) {
         for (const image of slide.querySelectorAll("img")) image.setAttribute("loading", "eager");
       }
+      if (doc.readyState !== "complete") await waitForPptxDocument(doc, win, timeoutMs, cleanups);
       doc.documentElement.getBoundingClientRect();
       await Promise.all([
         waitForPptxFonts(doc, win, timeoutMs, cleanups),
@@ -245,6 +246,27 @@ var PeithoPptxMeasure = (() => {
     } finally {
       for (const cleanup of cleanups) cleanup();
     }
+  }
+  function waitForPptxDocument(doc, win, timeoutMs, cleanups) {
+    return new Promise((resolve, reject) => {
+      let timer;
+      const cleanup = () => {
+        win.clearTimeout(timer);
+        win.removeEventListener("load", loaded);
+      };
+      const loaded = () => {
+        if (doc.readyState !== "complete") return;
+        cleanup();
+        resolve();
+      };
+      cleanups.push(cleanup);
+      timer = win.setTimeout(() => {
+        cleanup();
+        reject(new Error("PPTX measurement timed out waiting for the document to finish loading"));
+      }, timeoutMs);
+      win.addEventListener("load", loaded);
+      loaded();
+    });
   }
   async function waitForPptxFonts(doc, win, timeoutMs, cleanups) {
     if (!doc.fonts) throw new Error("PPTX measurement requires document.fonts");
