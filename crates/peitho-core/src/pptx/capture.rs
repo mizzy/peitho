@@ -287,7 +287,7 @@ pub enum DiagnosticSeverity {
     Warning,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DiagnosticKind {
     AdjacentOrderedLists,
     ListLevelClamped {
@@ -381,12 +381,17 @@ pub struct BackgroundPng {
     pub diagnostics: Vec<PptxDecorationDiagnostic>,
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct CaptureResults {
-    pub fonts: FontProbeResults,
-    pub rasters: RasterPngs,
-    pub backgrounds: BackgroundPngs,
+pub(super) mod results {
+    use super::{BackgroundPngs, FontProbeResults, RasterPngs};
+
+    #[derive(Clone, Debug, Default)]
+    pub struct CaptureResults {
+        pub fonts: FontProbeResults,
+        pub rasters: RasterPngs,
+        pub backgrounds: BackgroundPngs,
+    }
 }
+use results::CaptureResults;
 
 #[derive(Debug)]
 pub struct RasterImage {
@@ -424,19 +429,139 @@ impl CapturedImages {
     }
 }
 
+/// An index minted only by a capture plan for its raster operation order.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct RasterKey(usize);
+
+/// An index minted only by a capture plan for its page/background order.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct BackgroundKey(usize);
+
+/// A completed capture owns its measurement, images and diagnostics together.
+/// None of the three can be replaced with another plan's results.
+///
+/// ```compile_fail
+/// use peitho_core::pptx::capture::PlannedCapture;
+/// fn mix<'a>(a: &mut PlannedCapture<'a>, b: PlannedCapture<'a>) {
+///     a.images = b.images;
+/// }
+/// ```
+///
+/// ```no_run
+/// use peitho_core::pptx::capture::PlannedCapture;
+/// fn mix<'a>(a: &mut PlannedCapture<'a>, b: PlannedCapture<'a>) {
+///     *a = b;
+/// }
+/// ```
+///
+/// Export diagnostics are exposed only on `PptxOutput`:
+///
+/// ```compile_fail
+/// use peitho_core::pptx::capture::PlannedCapture;
+/// fn print_early(capture: &PlannedCapture<'_>) {
+///     let _ = capture.diagnostics();
+/// }
+/// ```
+///
+/// ```no_run
+/// use peitho_core::pptx::capture::PlannedCapture;
+/// fn print_early(capture: &PlannedCapture<'_>) {
+///     let _ = peitho_core::pptx::test_support::PlannedCaptureTestExt::diagnostics(capture);
+/// }
+/// ```
 #[derive(Debug)]
 pub struct PlannedCapture<'a> {
-    pub measurement: FontResolvedMeasurement<'a>,
-    pub images: CapturedImages,
-    pub diagnostics: Vec<CaptureDiagnostic>,
+    measurement: FontResolvedMeasurement<'a, RasterKey, BackgroundKey>,
+    raster_order: Vec<PptxRasterIdentity>,
+    background_order: Vec<PptxPageIdentity>,
+    images: CapturedImages,
+    diagnostics: Vec<CaptureDiagnostic>,
+    #[cfg(feature = "pptx-test-support")]
+    probe_reports: Vec<(FontProbe, FontProbeReport)>,
+}
+
+impl<'a> PlannedCapture<'a> {
+    pub fn measurement(&self) -> &FontResolvedMeasurement<'a, RasterKey, BackgroundKey> {
+        &self.measurement
+    }
+    // Keys travel inside this capture's sealed measurement; derivation cannot
+    // manufacture an identity or ask for an unplanned capture.
+    pub(crate) fn raster(&self, key: RasterKey) -> &RasterImage {
+        &self.images.rasters[&self.raster_order[key.0]]
+    }
+    pub(crate) fn background(&self, key: BackgroundKey) -> &BackgroundPng {
+        &self.images.backgrounds[&self.background_order[key.0]]
+    }
+    pub fn images(&self) -> &CapturedImages {
+        &self.images
+    }
+    #[cfg(feature = "pptx-test-support")]
+    pub(super) fn probe_reports(&self) -> &[(FontProbe, FontProbeReport)] {
+        &self.probe_reports
+    }
+    pub(crate) fn diagnostics(&self) -> &[CaptureDiagnostic] {
+        &self.diagnostics
+    }
+}
+
+/// I/O for one planned operation. Core owns the order and result identities;
+/// an executor supplies only the response to the request it receives.
+pub trait CaptureExecutor {
+    type Error;
+    fn probe(&mut self, probe: &FontProbe) -> Result<FontProbeReport, Self::Error>;
+    fn raster(&mut self, raster: &RasterCapture) -> Result<RasterPng, Self::Error>;
+    fn background(&mut self, background: &BackgroundCapture) -> Result<BackgroundPng, Self::Error>;
+}
+
+#[derive(Debug)]
+pub enum CaptureExecutionError<E> {
+    Capture {
+        location: MeasurementLocation,
+        source: E,
+    },
+    Measurement(InvalidMeasurement),
+}
+impl<E: std::fmt::Display> std::fmt::Display for CaptureExecutionError<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Capture { location, source } => write!(f, "{location}: {source}"),
+            Self::Measurement(error) => error.fmt(f),
+        }
+    }
+}
+impl<E: std::error::Error + 'static> std::error::Error for CaptureExecutionError<E> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(match self {
+            Self::Capture { source, .. } => source,
+            Self::Measurement(error) => error,
+        })
+    }
 }
 
 /// Owns the validated pairing. The sole operation iterator chains all probes,
 /// all rasters, then all backgrounds; no independently reorderable phase lists
 /// are exposed. Completing consumes the plan and validates every returned key.
+///
+/// Raw result sets cannot be supplied by a production caller:
+///
+/// ```compile_fail
+/// use peitho_core::pptx::capture::CapturePlan;
+/// fn foreign_results(plan: CapturePlan<'_>) {
+///     let _ = plan.complete(Default::default());
+/// }
+/// ```
+///
+/// ```no_run
+/// use peitho_core::pptx::capture::CapturePlan;
+/// fn foreign_results(plan: CapturePlan<'_>) {
+///     let _ = peitho_core::pptx::test_support::CapturePlanTestExt::complete(plan, Default::default());
+/// }
+/// ```
 #[derive(Debug)]
 pub struct CapturePlan<'a> {
-    measurement: ValidatedMeasurement<'a>,
+    measurement: ValidatedMeasurement<'a, RasterKey, BackgroundKey>,
     probes: Vec<FontProbe>,
     rasters: Vec<RasterCapture>,
     backgrounds: Vec<BackgroundCapture>,
@@ -456,16 +581,36 @@ impl<'a> CapturePlan<'a> {
         let mut characters = ProbeCharacters::new();
         let mut rasters = Vec::new();
         let mut backgrounds = Vec::new();
+        // Each binding registers the capture it indexes. No other walk assigns
+        // keys or needs to reproduce the operation order.
+        let measurement = measurement.bind_captures(
+            |slide, step, slot, fragment| {
+                let key = RasterKey(rasters.len());
+                rasters.push(RasterCapture {
+                    id: PptxRasterIdentity {
+                        key: slide.key().as_str().into(),
+                        step,
+                        fragment: fragment.into(),
+                    },
+                    location: fragment_location(slide, step, slot, fragment),
+                });
+                key
+            },
+            |slide, step| {
+                let key = BackgroundKey(backgrounds.len());
+                backgrounds.push(BackgroundCapture {
+                    id: PptxPageIdentity {
+                        key: slide.key().as_str().into(),
+                        step,
+                    },
+                });
+                key
+            },
+        );
         let mut diagnostics = Vec::new();
         let mut missing_page_numbers = None;
         for page in measurement.pages() {
             let key = page.slide().key().as_str();
-            backgrounds.push(BackgroundCapture {
-                id: PptxPageIdentity {
-                    key: key.into(),
-                    step: page.step(),
-                },
-            });
             for slot in page.slots() {
                 for fragment in slot.fragments() {
                     let location = fragment_location(
@@ -477,9 +622,7 @@ impl<'a> CapturePlan<'a> {
                     for run in fragment.runs() {
                         collect_characters(run.style(), run.text(), &location, &mut characters);
                         if let Some(diagnostic) = run.plain_text_link_diagnostic(&location) {
-                            if !diagnostics.contains(&diagnostic) {
-                                diagnostics.push(diagnostic);
-                            }
+                            diagnostics.push(diagnostic);
                         }
                     }
                     match fragment.content() {
@@ -488,14 +631,6 @@ impl<'a> CapturePlan<'a> {
                         | ValidatedContent::FramelessText
                         | ValidatedContent::Picture { .. } => (),
                         ValidatedContent::Raster { table_reason, .. } => {
-                            rasters.push(RasterCapture {
-                                id: PptxRasterIdentity {
-                                    key: key.into(),
-                                    step: page.step(),
-                                    fragment: fragment.id().into(),
-                                },
-                                location: location.clone(),
-                            });
                             diagnostics.push(CaptureDiagnostic {
                                 location,
                                 kind: match table_reason {
@@ -586,7 +721,50 @@ impl<'a> CapturePlan<'a> {
             .chain(self.backgrounds.iter().map(CaptureOperation::Background))
     }
 
-    pub fn complete(
+    /// Execute the ordered plan and seal the responses before returning them.
+    /// Raw result maps never cross this public boundary.
+    pub fn execute<E: CaptureExecutor>(
+        self,
+        executor: &mut E,
+    ) -> Result<PlannedCapture<'a>, CaptureExecutionError<E::Error>> {
+        let mut results = CaptureResults::default();
+        for operation in self.operations() {
+            match operation {
+                CaptureOperation::Probe(probe) => {
+                    let report =
+                        executor
+                            .probe(probe)
+                            .map_err(|source| CaptureExecutionError::Capture {
+                                location: probe.id.location.clone(),
+                                source,
+                            })?;
+                    results.fonts.insert(probe.id.clone(), report);
+                }
+                CaptureOperation::Raster(raster) => {
+                    let png = executor.raster(raster).map_err(|source| {
+                        CaptureExecutionError::Capture {
+                            location: raster.location.clone(),
+                            source,
+                        }
+                    })?;
+                    results.rasters.insert(raster.id.clone(), png);
+                }
+                CaptureOperation::Background(background) => {
+                    let png = executor.background(background).map_err(|source| {
+                        CaptureExecutionError::Capture {
+                            location: background.id.location(),
+                            source,
+                        }
+                    })?;
+                    results.backgrounds.insert(background.id.clone(), png);
+                }
+            }
+        }
+        self.complete(results)
+            .map_err(CaptureExecutionError::Measurement)
+    }
+
+    pub(super) fn complete(
         self,
         mut results: CaptureResults,
     ) -> Result<PlannedCapture<'a>, InvalidMeasurement> {
@@ -636,6 +814,16 @@ impl<'a> CapturePlan<'a> {
                 });
             }
         }
+        let raster_order = self
+            .rasters
+            .iter()
+            .map(|raster| raster.id.clone())
+            .collect();
+        let background_order = self
+            .backgrounds
+            .iter()
+            .map(|background| background.id.clone())
+            .collect();
         let mut rasters = BTreeMap::new();
         for raster in self.rasters {
             let captured = results
@@ -682,7 +870,18 @@ impl<'a> CapturePlan<'a> {
         }
         deduplicate_diagnostics(&mut diagnostics);
         Ok(PlannedCapture {
+            #[cfg(feature = "pptx-test-support")]
+            probe_reports: self
+                .probes
+                .into_iter()
+                .map(|probe| {
+                    let report = results.fonts[&probe.id].clone();
+                    (probe, report)
+                })
+                .collect(),
             measurement: self.measurement.with_fonts(fonts)?,
+            raster_order,
+            background_order,
             images: CapturedImages {
                 rasters,
                 backgrounds: results.backgrounds,
@@ -802,7 +1001,7 @@ struct FontCoverage {
 }
 
 fn resolve_fonts(
-    measurement: &ValidatedMeasurement<'_>,
+    measurement: &ValidatedMeasurement<'_, RasterKey, BackgroundKey>,
     probes: &[FontProbe],
     reports: &FontProbeResults,
     diagnostics: &mut Vec<CaptureDiagnostic>,
@@ -905,8 +1104,6 @@ fn resolve_fonts(
             });
         }
     }
-    let mut custom_warned = BTreeSet::new();
-    let mut private_warned = BTreeSet::new();
     measurement
         .used_font_locations()
         .map(|(family, location)| {
@@ -930,7 +1127,7 @@ fn resolve_fonts(
                     continue;
                 }
                 let family = font.family.as_str();
-                if font.custom && custom_warned.insert(family.to_owned()) {
+                if font.custom {
                     diagnostics.push(CaptureDiagnostic {
                         location: location.clone(),
                         kind: DiagnosticKind::CustomFont {
@@ -938,7 +1135,7 @@ fn resolve_fonts(
                         },
                     });
                 }
-                if family.starts_with('.') && private_warned.insert(family.to_owned()) {
+                if family.starts_with('.') {
                     diagnostics.push(CaptureDiagnostic {
                         location: location.clone(),
                         kind: DiagnosticKind::PrivateSystemFont {
@@ -952,67 +1149,112 @@ fn resolve_fonts(
         .collect()
 }
 
+/// The only diagnostic identity rule. Preserve first occurrence/context, merge
+/// character removals, and ignore reveal steps for logical slide identities.
+/// Font warnings belong to actual families even when used by several CSS stacks.
 pub(super) fn deduplicate_diagnostics(diagnostics: &mut Vec<CaptureDiagnostic>) {
-    let mut seen = BTreeMap::<MeasurementLocation, Vec<usize>>::new();
-    let mut unique: Vec<CaptureDiagnostic> = Vec::new();
-    for diagnostic in std::mem::take(diagnostics) {
-        if !matches!(
-            diagnostic.kind,
-            DiagnosticKind::AdjacentOrderedLists
-                | DiagnosticKind::RasterizedFragment
-                | DiagnosticKind::RasterizedTable { .. }
-                | DiagnosticKind::PlainTextLink { .. }
-                | DiagnosticKind::Decoration { .. }
-                | DiagnosticKind::ListLevelClamped { .. }
-                | DiagnosticKind::ForbiddenXmlCharacters { .. }
-        ) {
-            unique.push(diagnostic);
-            continue;
-        }
-        let mut logical = diagnostic.location.clone();
-        match &mut logical {
-            MeasurementLocation::Deck => (),
-            MeasurementLocation::Page { step, .. }
-            | MeasurementLocation::PageNumber { step, .. }
-            | MeasurementLocation::NotesBody { step, .. }
-            | MeasurementLocation::Slot { step, .. } => *step = 0,
-            MeasurementLocation::Fragment { step, line, .. } => {
-                *step = 0;
-                *line = None;
+    // Keys borrow the input stream. Reveal steps and source lines are not part
+    // of a logical location; the retained diagnostic keeps its original context.
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    enum LogicalLocation<'a> {
+        Deck,
+        Page(&'a str),
+        PageNumber(&'a str),
+        NotesBody(&'a str),
+        Slot(&'a str, &'a str),
+        Fragment(&'a str, &'a str, &'a str),
+    }
+    impl<'a> From<&'a MeasurementLocation> for LogicalLocation<'a> {
+        fn from(location: &'a MeasurementLocation) -> Self {
+            match location {
+                MeasurementLocation::Deck => Self::Deck,
+                MeasurementLocation::Page { key, .. } => Self::Page(key),
+                MeasurementLocation::PageNumber { key, .. } => Self::PageNumber(key),
+                MeasurementLocation::NotesBody { key, .. } => Self::NotesBody(key),
+                MeasurementLocation::Slot { key, slot, .. } => Self::Slot(key, slot),
+                MeasurementLocation::Fragment {
+                    key,
+                    slot,
+                    fragment,
+                    ..
+                } => Self::Fragment(key, slot, fragment),
             }
         }
-        let indices = seen.entry(logical).or_default();
-        if let Some(previous) = indices.iter().copied().find(|&index| {
-            unique[index].kind == diagnostic.kind
-                || matches!(
-                    (&unique[index].kind, &diagnostic.kind),
-                    (
-                        DiagnosticKind::ForbiddenXmlCharacters { .. },
-                        DiagnosticKind::ForbiddenXmlCharacters { .. }
-                    )
-                )
-        }) {
+    }
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    enum Key<'a> {
+        CustomFont(&'a str),
+        PrivateSystemFont(&'a str),
+        UnfilledSlot(&'a str, &'a str),
+        ForbiddenXmlCharacters(LogicalLocation<'a>),
+        Located(LogicalLocation<'a>, &'a DiagnosticKind),
+    }
+    let duplicates: Vec<_> = {
+        let mut seen = BTreeMap::new();
+        diagnostics
+            .iter()
+            .enumerate()
+            .map(|(index, diagnostic)| {
+                let location = || LogicalLocation::from(&diagnostic.location);
+                let key = match &diagnostic.kind {
+                    DiagnosticKind::CustomFont { family } => Key::CustomFont(family),
+                    DiagnosticKind::PrivateSystemFont { family } => Key::PrivateSystemFont(family),
+                    DiagnosticKind::UnfilledSlot { layout, slot } => {
+                        Key::UnfilledSlot(layout, slot)
+                    }
+                    DiagnosticKind::ForbiddenXmlCharacters { .. } => {
+                        Key::ForbiddenXmlCharacters(location())
+                    }
+                    DiagnosticKind::AdjacentOrderedLists
+                    | DiagnosticKind::ListLevelClamped { .. }
+                    | DiagnosticKind::RasterizedFragment
+                    | DiagnosticKind::RasterizedTable { .. }
+                    | DiagnosticKind::Decoration { .. }
+                    | DiagnosticKind::PlainTextLink { .. }
+                    | DiagnosticKind::FontFallback { .. }
+                    | DiagnosticKind::FontVariant { .. }
+                    | DiagnosticKind::MissingPageNumber { .. } => {
+                        Key::Located(location(), &diagnostic.kind)
+                    }
+                };
+                match seen.entry(key) {
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        entry.insert(index);
+                        None
+                    }
+                    std::collections::btree_map::Entry::Occupied(entry) => Some(*entry.get()),
+                }
+            })
+            .collect()
+    };
+    // The borrowed index is gone before merging payloads or retaining entries.
+    for (index, previous) in duplicates.iter().enumerate() {
+        if let Some(previous) = previous {
+            let (earlier, later) = diagnostics.split_at_mut(index);
             if let (
                 DiagnosticKind::ForbiddenXmlCharacters {
                     characters: existing,
                 },
                 DiagnosticKind::ForbiddenXmlCharacters { characters },
-            ) = (&mut unique[previous].kind, diagnostic.kind)
+            ) = (&mut earlier[*previous].kind, &mut later[0].kind)
             {
-                existing.extend(characters);
+                existing.append(characters);
                 existing.sort_unstable();
                 existing.dedup();
             }
-        } else {
-            indices.push(unique.len());
-            unique.push(diagnostic);
         }
     }
-    *diagnostics = unique;
+    let mut duplicates = duplicates.into_iter();
+    diagnostics.retain(|_| {
+        duplicates
+            .next()
+            .expect("one identity per diagnostic")
+            .is_none()
+    });
 }
 
 fn decoration_location(
-    page: &ValidatedPage<'_>,
+    page: &ValidatedPage<'_, RasterKey, BackgroundKey>,
     diagnostic: &PptxDecorationDiagnostic,
 ) -> Result<MeasurementLocation, InvalidMeasurement> {
     let key = page.slide().key().as_str();
@@ -1052,6 +1294,131 @@ fn decoration_location(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn font_and_missing_number_duplicates_keep_first_occurrence_and_stream_order() {
+        let font = |name| ResolvedFont {
+            family: super::super::design::Typeface::new(name).unwrap(),
+            custom: false,
+        };
+        let kinds = [
+            DiagnosticKind::FontFallback {
+                css_family: "Brand, sans-serif".into(),
+                script: FontScript::Latin,
+                variant: FontVariant::default(),
+                selected: font("Brand"),
+                others: vec![font("Fallback")],
+            },
+            DiagnosticKind::FontVariant {
+                css_family: "Brand, sans-serif".into(),
+                script: FontScript::Latin,
+                variant: FontVariant::default(),
+                actual: font("Variant"),
+                selected: font("Brand"),
+            },
+            DiagnosticKind::MissingPageNumber {
+                pages: 2,
+                first: MeasurementLocation::page("first", 0),
+            },
+        ];
+        let first: Vec<_> = kinds
+            .iter()
+            .enumerate()
+            .map(|(index, kind)| CaptureDiagnostic {
+                location: MeasurementLocation::Fragment {
+                    key: "one".into(),
+                    step: index + 1,
+                    slot: "body".into(),
+                    fragment: "body:0".into(),
+                    line: Some(index + 4),
+                },
+                kind: kind.clone(),
+            })
+            .collect();
+        let mut values = first.clone();
+        for diagnostic in &first {
+            let mut duplicate = diagnostic.clone();
+            duplicate.location = MeasurementLocation::Fragment {
+                key: "one".into(),
+                step: 9,
+                slot: "body".into(),
+                fragment: "body:0".into(),
+                line: Some(99),
+            };
+            values.push(duplicate);
+        }
+        // The kind's payload and the logical slide both remain part of identity.
+        let mut different_payload = first[0].clone();
+        let DiagnosticKind::FontFallback { others, .. } = &mut different_payload.kind else {
+            unreachable!()
+        };
+        others.push(font("Another fallback"));
+        values.push(different_payload.clone());
+        let mut different_slide = first[1].clone();
+        different_slide.location = MeasurementLocation::page("two", 0);
+        values.push(different_slide.clone());
+        let expected: Vec<_> = first
+            .into_iter()
+            .chain([different_payload, different_slide])
+            .collect();
+        deduplicate_diagnostics(&mut values);
+        assert_eq!(values, expected);
+        deduplicate_diagnostics(&mut values);
+        assert_eq!(values, expected);
+    }
+
+    #[test]
+    fn family_warnings_and_unfilled_slots_dedupe_across_the_whole_stream() {
+        let first: Vec<_> = [
+            DiagnosticKind::CustomFont {
+                family: ".Brand".into(),
+            },
+            DiagnosticKind::UnfilledSlot {
+                layout: "first".into(),
+                slot: "body".into(),
+            },
+            DiagnosticKind::PrivateSystemFont {
+                family: ".Brand".into(),
+            },
+            DiagnosticKind::CustomFont {
+                family: "Other".into(),
+            },
+            DiagnosticKind::UnfilledSlot {
+                layout: "second".into(),
+                slot: "body".into(),
+            },
+            DiagnosticKind::UnfilledSlot {
+                layout: "first".into(),
+                slot: "code".into(),
+            },
+            DiagnosticKind::PrivateSystemFont {
+                family: ".Other".into(),
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, kind)| CaptureDiagnostic {
+            location: MeasurementLocation::slot("first-context", index, "body"),
+            kind,
+        })
+        .collect();
+        let mut values = Vec::new();
+        for (index, diagnostic) in first.iter().enumerate() {
+            values.push(diagnostic.clone());
+            // Interleaved duplicates from later stages/slides must retain the first context.
+            values.extend(
+                first
+                    .iter()
+                    .take(index + 1)
+                    .map(|previous| CaptureDiagnostic {
+                        location: MeasurementLocation::page("later-stage", 20),
+                        kind: previous.kind.clone(),
+                    }),
+            );
+        }
+        deduplicate_diagnostics(&mut values);
+        assert_eq!(values, first);
+    }
 
     #[test]
     fn notes_diagnostics_deduplicate_steps_without_colliding_with_a_real_slot() {
@@ -1106,6 +1473,21 @@ mod tests {
             MeasurementLocation::slot("two", 0, "body")
         );
         assert_eq!(values[0].severity(), DiagnosticSeverity::Warning);
+    }
+
+    #[test]
+    fn unmerged_forbidden_characters_keep_heads_first_seen_order() {
+        let mut values = vec![CaptureDiagnostic {
+            location: MeasurementLocation::slot("single", 0, "body"),
+            kind: DiagnosticKind::ForbiddenXmlCharacters {
+                characters: vec!['\u{fffe}', '\u{b}', '\u{c}', '\u{b}'],
+            },
+        }];
+        let head = values.clone();
+        deduplicate_diagnostics(&mut values);
+        assert_eq!(values, head);
+        deduplicate_diagnostics(&mut values);
+        assert_eq!(values, head);
     }
 
     #[test]

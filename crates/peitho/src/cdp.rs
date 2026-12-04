@@ -14,10 +14,7 @@ use serde_json::{json, Value};
 use tungstenite::{protocol::WebSocketConfig, Message, WebSocket};
 
 mod pptx;
-pub use pptx::{
-    execute_pptx_capture, measurement_error, probe_font as probe_pptx_font,
-    PptxMeasurementDiagnostic,
-};
+pub use pptx::{execute_pptx_capture, measurement_error, PptxMeasurementDiagnostic};
 
 pub const DEVTOOLS_PORT_FILE: &str = "DevToolsActivePort";
 const HTTP_RESPONSE_LIMIT: usize = 1024 * 1024;
@@ -1217,106 +1214,150 @@ mod tests {
     #[test]
     fn pptx_font_probes_query_exact_text_subtrees_and_preserve_custom() {
         use peitho_core::pptx::{
-            capture::{FontProbe, FontProbeId, FontScript},
-            measure::MeasurementLocation,
+            capture::{CaptureOperation, CapturePlan, FontScript},
+            measure::{validate_measurement, FontResolvedContent, MeasuredContent},
         };
-        let probes = [
-            (FontScript::Latin, "Abz", "Actual Latin", true),
-            (FontScript::EastAsian, "日本語", "Actual Japanese", false),
-        ]
-        .map(|(script, characters, family, custom)| {
-            (
-                FontProbe {
-                    id: FontProbeId {
-                        css_family: "Missing, Custom, sans-serif".into(),
-                        script,
-                        variant: Default::default(),
-                        location: MeasurementLocation::Slot {
-                            key: "probe".into(),
-                            step: 0,
-                            slot: "body".into(),
-                        },
-                    },
-                    characters: characters.into(),
-                    character_count: characters.chars().count(),
-                },
-                family,
-                custom,
-            )
-        });
-        let mut steps = Vec::new();
-        for (probe, family, custom) in &probes {
-            let expression = pptx::font_probe_expression(probe);
-            assert!(expression.contains(&format!(
-                "node.textContent = {}",
-                serde_json::to_string(&probe.characters).unwrap()
-            )));
-            assert!(expression.contains("position: fixed"));
-            steps.extend([
-                CdpStep::evaluation(
-                    &expression,
-                    json!({"result": {"result": {"type": "boolean", "value": true}}}),
-                ),
-                CdpStep::result(
-                    "DOM.querySelector",
-                    json!({"nodeId":1,"selector":pptx::FONT_PROBE_SELECTOR}),
-                    json!({"nodeId":2}),
-                ),
-                CdpStep::result(
-                    "CSS.getPlatformFontsForNode",
-                    json!({"nodeId":2}),
-                    json!({"fonts":[{"familyName":family,"isCustomFont":custom,"glyphCount":3}]}),
-                ),
-                CdpStep::evaluation(
-                    pptx::REMOVE_FONT_PROBE,
-                    json!({"result": {"result": {"type": "object", "subtype": "null", "value": null}}}),
-                ),
-            ]);
+        let deck = pptx_executor_test_deck_from(
+            "# Abz日本語\n",
+            r#"<section><h1><slot name="title" accepts="inline" arity="1"></slot></h1></section>"#,
+        );
+        let mut measured = pptx_executor_test_measurement();
+        measured.pages[0].key = deck.slides()[0].key().as_str().into();
+        measured.pages[0].root_style.style.font_family = "Missing, Custom, sans-serif".into();
+        let MeasuredContent::Text { paragraphs, .. } =
+            &mut measured.pages[0].slots[0].fragments[0].content
+        else {
+            panic!("text fixture")
+        };
+        paragraphs[0].runs[0].text = "Abz日本語".into();
+        paragraphs[0].runs[0].style.font_family = "Missing, Custom, sans-serif".into();
+        let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+        let mut steps = pptx_executor_start_steps();
+        let mut scripts = Vec::new();
+        for operation in plan.operations() {
+            steps.push(pptx_status_step(None));
+            match operation {
+                CaptureOperation::Probe(probe) => {
+                    let (text, family, custom) = match probe.id.script {
+                        FontScript::Latin => ("Abz", "Actual Latin", true),
+                        FontScript::EastAsian => ("日本語", "Actual Japanese", false),
+                    };
+                    scripts.push(probe.id.script);
+                    assert_eq!(probe.characters, text);
+                    let expression = pptx::font_probe_expression(probe);
+                    assert!(expression.contains(&format!(
+                        "node.textContent = {}",
+                        serde_json::to_string(&probe.characters).unwrap()
+                    )));
+                    assert!(expression.contains("position: fixed"));
+                    steps.extend([
+                        CdpStep::evaluation(&expression, json!({"result":{"result":{"type":"boolean","value":true}}})),
+                        CdpStep::result("DOM.querySelector", json!({"nodeId":1,"selector":pptx::FONT_PROBE_SELECTOR}), json!({"nodeId":2})),
+                        CdpStep::result("CSS.getPlatformFontsForNode", json!({"nodeId":2}), json!({"fonts":[{"familyName":family,"isCustomFont":custom,"glyphCount":3}]})),
+                        CdpStep::evaluation(pptx::REMOVE_FONT_PROBE, json!({"result":{"result":{"type":"object","subtype":"null","value":null}}})),
+                    ]);
+                }
+                CaptureOperation::Background(background) => {
+                    let identity = serde_json::to_string(&background.id).unwrap();
+                    let mut png = Vec::new();
+                    {
+                        let encoder = png::Encoder::new(&mut png, 1280, 720);
+                        let mut writer = encoder.write_header().unwrap();
+                        writer.write_image_data(&vec![0; 1280 * 720]).unwrap();
+                    }
+                    steps.extend([
+                        CdpStep::evaluation(&format!("document[Symbol.for('peitho.pptx.measure')].prepareBackground({identity})"), json!({"result":{"result":{"type":"string","value":json!({"key":background.id.key,"step":0,"clip":{"x":0,"y":0,"width":1280,"height":720},"diagnostics":[]}).to_string()}}})),
+                        CdpStep::result("Page.captureScreenshot", PngCaptureRequest::new(ScreenshotClip::new(0.0,0.0,1280.0,720.0).unwrap()).parameters(), json!({"data":base64::engine::general_purpose::STANDARD.encode(png)})),
+                    ]);
+                }
+                CaptureOperation::Raster(_) => panic!("text fixture"),
+            }
+            steps.push(pptx_status_step(None));
         }
+        assert_eq!(scripts, [FontScript::Latin, FontScript::EastAsian]);
+        steps.extend(pptx_executor_discard_steps());
         with_cdp_peer(steps, |client, deadline| {
-            let root = NodeId(NonZeroU32::new(1).unwrap());
-            let reports = probes
-                .iter()
-                .map(|(probe, _, _)| pptx::probe_font(client, root, probe, deadline).unwrap())
-                .collect::<Vec<_>>();
-            assert_eq!(reports[0].fonts[0].font.family.as_str(), "Actual Latin");
-            assert!(reports[0].fonts[0].font.custom);
-            assert_eq!(reports[1].fonts[0].font.family.as_str(), "Actual Japanese");
-            assert!(!reports[1].fonts[0].font.custom);
+            let captured = execute_pptx_capture(client, plan, deadline).unwrap();
+            let fragment = captured
+                .measurement()
+                .pages()
+                .next()
+                .unwrap()
+                .slots()
+                .next()
+                .unwrap()
+                .fragments()
+                .next()
+                .unwrap();
+            let FontResolvedContent::Text(text) = fragment.content() else {
+                panic!("text fixture")
+            };
+            let resolution = text
+                .paragraphs()
+                .next()
+                .unwrap()
+                .runs()
+                .next()
+                .unwrap()
+                .font();
+            assert_eq!(resolution.latin.family.as_str(), "Actual Latin");
+            assert!(resolution.latin.custom);
+            let east_asian = resolution.east_asian.as_ref().unwrap();
+            assert_eq!(east_asian.family.as_str(), "Actual Japanese");
+            assert!(!east_asian.custom);
         });
     }
 
     #[test]
     fn pptx_font_probe_failure_always_uses_one_rust_cleanup() {
         use peitho_core::pptx::{
-            capture::{FontProbe, FontProbeId, FontScript, FontVariant},
-            measure::MeasurementLocation,
+            capture::{CaptureOperation, CapturePlan},
+            measure::{validate_measurement, MeasuredContent},
         };
-        let probe = FontProbe {
-            id: FontProbeId {
-                css_family: "Brand, sans-serif".into(),
-                script: FontScript::Latin,
-                variant: FontVariant {
-                    bold: true,
-                    italic: true,
-                },
-                location: MeasurementLocation::Page {
-                    key: "intro".into(),
-                    step: 1,
-                },
-            },
-            characters: "Text".into(),
-            character_count: 4,
-        };
+        let deck = pptx_executor_test_deck_from(
+            "# Intro\n\n::: {reveal}\n\nText\n\n:::\n",
+            r#"<section><h1><slot name="title" accepts="inline" arity="1"></slot></h1><slot name="body" accepts="blocks" arity="0..*"></slot></section>"#,
+        );
+        let mut measured = pptx_executor_test_measurement();
+        measured.pages[0].key = "intro".into();
+        measured.pages[0].step = 1;
+        measured.pages[0].root_style.style.bold = true;
+        measured.pages[0].root_style.style.italic = true;
+        let mut body = measured.pages[0].slots[0].clone();
+        body.name = "body".into();
+        body.fragments[0].id = "body:0".into();
+        measured.pages[0].slots.push(body);
+        for slot in &mut measured.pages[0].slots {
+            for fragment in &mut slot.fragments {
+                let MeasuredContent::Text { paragraphs, .. } = &mut fragment.content else {
+                    panic!("text fixture")
+                };
+                for run in &mut paragraphs[0].runs {
+                    run.style.bold = true;
+                    run.style.italic = true;
+                }
+            }
+        }
         for failure in ["creation", "platform fonts", "typeface"] {
-            let mut steps = vec![CdpStep::evaluation(
-                &pptx::font_probe_expression(&probe),
+            let plan =
+                CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 2.0).unwrap();
+            let probe = plan
+                .operations()
+                .find_map(|operation| match operation {
+                    CaptureOperation::Probe(probe) => Some(probe),
+                    _ => None,
+                })
+                .unwrap();
+            let mut steps = pptx_executor_start_steps();
+            steps.push(pptx_status_step(None));
+            steps.push(CdpStep::evaluation(
+                &pptx::font_probe_expression(probe),
                 if failure == "creation" {
                     json!({"result":{"exceptionDetails":{"text":"probe creation failed"}}})
                 } else {
                     json!({"result":{"result":{"type":"boolean","value":true}}})
                 },
-            )];
+            ));
             if failure != "creation" {
                 steps.extend([
                     CdpStep::result(
@@ -1339,14 +1380,16 @@ mod tests {
                 pptx::REMOVE_FONT_PROBE,
                 json!({"result":{"result":{"type":"object","subtype":"null","value":null}}}),
             ));
+            assert_eq!(
+                steps
+                    .iter()
+                    .filter(|step| step.params["expression"] == pptx::REMOVE_FONT_PROBE)
+                    .count(),
+                1
+            );
+            steps.extend(pptx_executor_discard_steps());
             with_cdp_peer(steps, |client, deadline| {
-                let error = pptx::probe_font(
-                    client,
-                    NodeId(NonZeroU32::new(1).unwrap()),
-                    &probe,
-                    deadline,
-                )
-                .unwrap_err();
+                let error = execute_pptx_capture(client, plan, deadline).unwrap_err();
                 let message = error.to_string();
                 assert!(
                     message.contains(match failure {
@@ -1384,6 +1427,17 @@ mod tests {
     // The image resolver's required callback returns the core BuildError type.
     #[allow(clippy::result_large_err)]
     fn pptx_executor_test_deck() -> peitho_core::Deck<peitho_core::Rendered> {
+        pptx_executor_test_deck_from(
+            "# Title\n",
+            r#"<section><h1><slot name="title" accepts="inline" arity="1"></slot></h1></section>"#,
+        )
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn pptx_executor_test_deck_from(
+        source: &str,
+        layout_source: &str,
+    ) -> peitho_core::Deck<peitho_core::Rendered> {
         use peitho_core::{
             code_images::{EmbedRenderParams, EmbedRenderer, OEmbedFetcher, SvgRunner},
             domain::CodeImageCommand,
@@ -1413,7 +1467,6 @@ mod tests {
                 unreachable!()
             }
         }
-        let source = "# Title\n";
         let highlighter = peitho_core::highlight::Highlighter::defaults();
         let temp = tempfile::tempdir().unwrap();
         let parsed = peitho_core::parse_deck_and_transform(
@@ -1428,11 +1481,7 @@ mod tests {
             &temp.path().join("embeds"),
         )
         .unwrap();
-        let layout = peitho_core::parse_layout(
-            "test",
-            r#"<section><h1><slot name="title" accepts="inline" arity="1"></slot></h1></section>"#,
-        )
-        .unwrap();
+        let layout = peitho_core::parse_layout("test", layout_source).unwrap();
         let checked =
             peitho_core::check_deck(peitho_core::map_by_convention(parsed, &layout).unwrap())
                 .unwrap();
@@ -1469,6 +1518,60 @@ mod tests {
         }"#).unwrap()
     }
 
+    fn pptx_executor_raster_fixture() -> (
+        peitho_core::Deck<peitho_core::Rendered>,
+        peitho_core::pptx::measure::PptxMeasurement,
+    ) {
+        use peitho_core::pptx::measure::{MeasuredContent, TableRasterReason};
+        let deck = pptx_executor_test_deck_from(
+            "# Title\n\n| Cell |\n| --- |\n| Value |\n",
+            r#"<section><h1><slot name="title" accepts="inline" arity="1"></slot></h1><slot name="body" accepts="blocks" arity="0..*"></slot></section>"#,
+        );
+        let mut measured = pptx_executor_test_measurement();
+        let mut body = measured.pages[0].slots[0].clone();
+        body.name = "body".into();
+        body.fragments[0].id = "body:0".into();
+        body.fragments[0].content = MeasuredContent::Raster {
+            table_reason: Some(TableRasterReason::NonTilingCells),
+        };
+        measured.pages[0].slots.push(body);
+        (deck, measured)
+    }
+
+    fn pptx_executor_start_steps() -> Vec<CdpStep> {
+        vec![
+            CdpStep::result("DOM.enable", json!({}), json!({})),
+            CdpStep::result("CSS.enable", json!({}), json!({})),
+            CdpStep::result("DOM.getDocument", json!({}), json!({"root":{"nodeId":1}})),
+        ]
+    }
+
+    fn pptx_executor_discard_steps() -> Vec<CdpStep> {
+        vec![
+            CdpStep::result(
+                "Page.navigate",
+                json!({"url":"about:blank"}),
+                json!({"frameId":"discarded"}),
+            ),
+            CdpStep::attribute(
+                "location.href === 'about:blank' && document.readyState === 'complete' ? '' : null",
+                json!({"result":{"result":{"type":"string","value":""}}}),
+            ),
+        ]
+    }
+
+    fn pptx_status_step(error: Option<&str>) -> CdpStep {
+        CdpStep::attribute(
+            pptx::ERROR_EXPRESSION,
+            match error {
+                Some(error) => json!({"result":{"exceptionDetails":{"text":error}}}),
+                None => {
+                    json!({"result":{"result":{"type":"object","subtype":"null","value":null}}})
+                }
+            },
+        )
+    }
+
     #[test]
     fn pptx_executor_fixture_has_one_probe_and_one_background() {
         use peitho_core::pptx::{
@@ -1487,6 +1590,27 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(phases, ["probe", "background"]);
+        let (deck, measured) = pptx_executor_raster_fixture();
+        let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 2.0).unwrap();
+        let phases = plan
+            .operations()
+            .map(|operation| match operation {
+                CaptureOperation::Probe(_) => "probe",
+                CaptureOperation::Raster(_) => "raster",
+                CaptureOperation::Background(_) => "background",
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(phases, ["probe", "raster", "background"]);
+    }
+
+    #[test]
+    fn pptx_status_check_keeps_its_evaluation_error_message() {
+        let response = json!({"exceptionDetails":{"text":"status check failed"}});
+        let error = validate_status_evaluation(&response, "PPTX capture document").unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("failed to read PPTX capture document status"));
+        assert!(error.to_string().contains("status check failed"));
     }
 
     #[test]
@@ -1495,91 +1619,106 @@ mod tests {
             capture::{CaptureOperation, CapturePlan},
             measure::{validate_measurement, InvalidMeasurement, MeasurementLocation},
         };
-        let deck = pptx_executor_test_deck();
-        let measured = pptx_executor_test_measurement();
-        for failure in ["probe", "background JSON", "background PNG", "plan"] {
+        for failure in [
+            "probe",
+            "background JSON",
+            "background PNG",
+            "plan",
+            "raster JSON",
+            "raster PNG",
+            "status before",
+            "status after",
+        ] {
+            let raster_failure = failure.starts_with("raster");
+            let (deck, measured) = if raster_failure {
+                pptx_executor_raster_fixture()
+            } else {
+                (pptx_executor_test_deck(), pptx_executor_test_measurement())
+            };
             let plan =
                 CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 2.0).unwrap();
-            let probe = plan
-                .operations()
-                .find_map(|operation| match operation {
-                    CaptureOperation::Probe(probe) => Some(probe),
-                    _ => None,
-                })
-                .unwrap();
-            let mut steps = vec![
-                CdpStep::result("DOM.enable", json!({}), json!({})),
-                CdpStep::result("CSS.enable", json!({}), json!({})),
-                CdpStep::result("DOM.getDocument", json!({}), json!({"root":{"nodeId":1}})),
-                CdpStep::attribute(
-                    pptx::ERROR_EXPRESSION,
-                    json!({"result":{"result":{"type":"object","subtype":"null","value":null}}}),
-                ),
-                CdpStep::evaluation(
-                    &pptx::font_probe_expression(probe),
-                    if failure == "probe" {
-                        json!({"result":{"exceptionDetails":{"text":"probe creation failed"}}})
-                    } else {
-                        json!({"result":{"result":{"type":"boolean","value":true}}})
-                    },
-                ),
-            ];
-            if failure != "probe" {
-                steps.extend([
-                    CdpStep::result("DOM.querySelector", json!({"nodeId":1,"selector":pptx::FONT_PROBE_SELECTOR}), json!({"nodeId":2})),
-                    CdpStep::result("CSS.getPlatformFontsForNode", json!({"nodeId":2}), json!({"fonts":[{"familyName":"Actual","isCustomFont":false,"glyphCount":5}]})),
-                ]);
-            }
-            steps.push(CdpStep::evaluation(
-                pptx::REMOVE_FONT_PROBE,
-                json!({"result":{"result":{"type":"object","subtype":"null","value":null}}}),
-            ));
-            if failure != "probe" {
-                for _ in 0..2 {
-                    steps.push(CdpStep::attribute(pptx::ERROR_EXPRESSION, json!({"result":{"result":{"type":"object","subtype":"null","value":null}}})));
-                }
-                let background = plan
-                    .operations()
-                    .find_map(|operation| match operation {
-                        CaptureOperation::Background(background) => Some(background),
-                        _ => None,
-                    })
-                    .unwrap();
-                let identity = serde_json::to_string(&background.id).unwrap();
-                let value = if failure == "background JSON" {
-                    "not JSON".into()
-                } else {
-                    json!({"key":"title","step":0,"clip":{"x":0,"y":0,"width":1280,"height":720},"diagnostics":[]}).to_string()
-                };
-                steps.push(CdpStep::evaluation(
-                    &format!(
-                        "document[Symbol.for('peitho.pptx.measure')].prepareBackground({identity})"
-                    ),
-                    json!({"result":{"result":{"type":"string","value":value}}}),
+            let mut steps = pptx_executor_start_steps();
+            for operation in plan.operations() {
+                steps.push(pptx_status_step(
+                    (failure == "status before").then_some("status check failed"),
                 ));
-                if matches!(failure, "plan" | "background PNG") {
-                    let png = if failure == "background PNG" {
-                        b"\x89PNG\r\n\x1a\n".to_vec()
-                    } else {
-                        test_png()
-                    };
-                    steps.push(CdpStep::result(
-                        "Page.captureScreenshot",
-                        PngCaptureRequest::new(
-                            ScreenshotClip::new(0.0, 0.0, 1280.0, 720.0).unwrap(),
-                        )
-                        .parameters(),
-                        json!({"data":base64::engine::general_purpose::STANDARD.encode(png)}),
-                    ));
-                    if failure == "plan" {
-                        steps.push(CdpStep::attribute(pptx::ERROR_EXPRESSION, json!({"result":{"result":{"type":"object","subtype":"null","value":null}}})));
+                if failure == "status before" {
+                    break;
+                }
+                match operation {
+                    CaptureOperation::Probe(probe) => {
+                        steps.push(CdpStep::evaluation(&pptx::font_probe_expression(probe), if failure == "probe" {
+                            json!({"result":{"exceptionDetails":{"text":"probe creation failed"}}})
+                        } else {
+                            json!({"result":{"result":{"type":"boolean","value":true}}})
+                        }));
+                        if failure != "probe" {
+                            steps.extend([
+                                CdpStep::result("DOM.querySelector", json!({"nodeId":1,"selector":pptx::FONT_PROBE_SELECTOR}), json!({"nodeId":2})),
+                                CdpStep::result("CSS.getPlatformFontsForNode", json!({"nodeId":2}), json!({"fonts":[{"familyName":"Actual","isCustomFont":false,"glyphCount":5}]})),
+                            ]);
+                        }
+                        steps.push(CdpStep::evaluation(pptx::REMOVE_FONT_PROBE, json!({"result":{"result":{"type":"object","subtype":"null","value":null}}})));
+                        if failure == "probe" {
+                            break;
+                        }
+                    }
+                    CaptureOperation::Raster(raster) => {
+                        let identity = serde_json::to_string(&raster.id).unwrap();
+                        let value = if failure == "raster JSON" {
+                            "not JSON".into()
+                        } else {
+                            json!({"key":"title","step":0,"fragment":"body:0","clip":{"x":0,"y":0,"width":1,"height":1},"rect":{"x":0,"y":0,"width":600,"height":100},"overflow":[]}).to_string()
+                        };
+                        steps.push(CdpStep::evaluation(&format!("document[Symbol.for('peitho.pptx.measure')].isolateRaster({identity})"), json!({"result":{"result":{"type":"string","value":value}}})));
+                        if failure == "raster JSON" {
+                            break;
+                        }
+                        steps.extend([
+                            CdpStep::result("Emulation.setDefaultBackgroundColorOverride", json!({"color":{"r":0,"g":0,"b":0,"a":0}}), json!({})),
+                            CdpStep::result("Page.captureScreenshot", PngCaptureRequest::new(ScreenshotClip::new(0.0, 0.0, 1.0, 1.0).unwrap()).parameters(), json!({"data":base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\n")})),
+                            CdpStep::evaluation("document[Symbol.for('peitho.pptx.measure')].restoreRaster()", json!({"result":{"result":{"type":"object","subtype":"null","value":null}}})),
+                            CdpStep::result("Emulation.setDefaultBackgroundColorOverride", json!({}), json!({})),
+                        ]);
+                        break;
+                    }
+                    CaptureOperation::Background(background) => {
+                        let identity = serde_json::to_string(&background.id).unwrap();
+                        let value = if failure == "background JSON" {
+                            "not JSON".into()
+                        } else {
+                            json!({"key":"title","step":0,"clip":{"x":0,"y":0,"width":1280,"height":720},"diagnostics":[]}).to_string()
+                        };
+                        steps.push(CdpStep::evaluation(&format!("document[Symbol.for('peitho.pptx.measure')].prepareBackground({identity})"), json!({"result":{"result":{"type":"string","value":value}}})));
+                        if failure == "background JSON" {
+                            break;
+                        }
+                        let png = if failure == "background PNG" {
+                            b"\x89PNG\r\n\x1a\n".to_vec()
+                        } else {
+                            test_png()
+                        };
+                        steps.push(CdpStep::result(
+                            "Page.captureScreenshot",
+                            PngCaptureRequest::new(
+                                ScreenshotClip::new(0.0, 0.0, 1280.0, 720.0).unwrap(),
+                            )
+                            .parameters(),
+                            json!({"data":base64::engine::general_purpose::STANDARD.encode(png)}),
+                        ));
+                        if failure == "background PNG" {
+                            break;
+                        }
                     }
                 }
+                steps.push(pptx_status_step(
+                    (failure == "status after").then_some("status check failed"),
+                ));
+                if failure == "status after" {
+                    break;
+                }
             }
-            steps.extend([
-                CdpStep::result("Page.navigate", json!({"url":"about:blank"}), json!({"frameId":"discarded"})),
-                CdpStep::attribute("location.href === 'about:blank' && document.readyState === 'complete' ? '' : null", json!({"result":{"result":{"type":"string","value":""}}})),
-            ]);
+            steps.extend(pptx_executor_discard_steps());
             with_cdp_peer(steps, |client, deadline| {
                 let error = execute_pptx_capture(client, plan, deadline).unwrap_err();
                 let message = error.to_string();
@@ -1588,6 +1727,12 @@ mod tests {
                     1,
                     "{message}"
                 );
+                if raster_failure {
+                    assert!(
+                        message.contains("slot 'body', fragment 'body:0'"),
+                        "{message}"
+                    );
+                }
                 if failure == "plan" {
                     let source = error
                         .chain()
@@ -1605,18 +1750,24 @@ mod tests {
                     assert!(
                         message.contains(match failure {
                             "probe" => "probe creation failed",
-                            "background PNG" => "invalid capture PNG",
+                            "background PNG" | "raster PNG" => "invalid capture PNG",
+                            "status before" | "status after" => "status check failed",
                             _ => "invalid PPTX capture JSON",
                         }),
                         "{message}"
                     );
                     match failure {
-                        "probe" => {
+                        "probe" | "status before" | "status after" => {
                             for context in ["Brand, sans-serif", "Latin", "normal 400"] {
                                 assert!(message.contains(context), "{message}");
                             }
+                            if failure == "probe" {
+                                assert!(error
+                                    .chain()
+                                    .any(|source| source.is::<CdpEvaluationError>()));
+                            }
                         }
-                        "background PNG" => assert!(error
+                        "background PNG" | "raster PNG" => assert!(error
                             .chain()
                             .any(|source| source.is::<peitho_core::pptx::capture::InvalidPng>())),
                         _ => assert!(error.chain().any(|source| source.is::<serde_json::Error>())),

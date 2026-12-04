@@ -400,6 +400,12 @@ mod tests {
                 },
                 "U+000B, U+000C, U+FFFE",
             ),
+            (
+                DiagnosticKind::ForbiddenXmlCharacters {
+                    characters: vec!['\u{fffe}', '\u{b}', '\u{c}', '\u{b}'],
+                },
+                "U+FFFE, U+000B, U+000C, U+000B",
+            ),
         ] {
             let diagnostic = CaptureDiagnostic {
                 location: MeasurementLocation::Slot {
@@ -409,8 +415,11 @@ mod tests {
                 },
                 kind,
             };
+            let mut diagnostics = vec![diagnostic];
+            peitho_core::pptx::test_support::deduplicate_diagnostics(&mut diagnostics);
+            assert_eq!(diagnostics.len(), 1);
             for style in [LabelStyle::PLAIN, LabelStyle::COLORED] {
-                let text = render_pptx_diagnostic(&diagnostic, style);
+                let text = render_pptx_diagnostic(&diagnostics[0], style);
                 assert!(text.starts_with(style.note()));
                 assert!(text.contains("slide 'slide' step 2, slot 'body'"));
                 assert!(text.contains(expected), "{text}");

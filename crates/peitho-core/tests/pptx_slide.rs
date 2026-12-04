@@ -1,5 +1,8 @@
 #![allow(clippy::result_large_err)]
 
+use peitho_core::pptx::test_support::PlannedCaptureTestExt;
+use peitho_core::pptx::test_support::{self, CapturePlanTestExt};
+
 #[path = "support/pptx_measure.rs"]
 mod m;
 #[path = "support/pptx_package.rs"]
@@ -13,7 +16,6 @@ use peitho_core::pptx::{
     design::{self, ListLevel},
     layout::{self, DerivedLayouts},
     measure::{validate_measurement, MeasurementLocation, PptxMeasurement},
-    ImageBytes,
 };
 use roxmltree::{Document, Node};
 use serde_json::{json, Value};
@@ -40,12 +42,28 @@ fn derive(source: &str, measured: &PptxMeasurement) -> DerivedLayouts {
             },
         );
     }
-    layout::derive(&plan.complete(captures).unwrap()).unwrap().0
+    test_support::derive(&plan.complete(captures).unwrap())
+        .unwrap()
+        .0
 }
 
 fn package(derived: &DerivedLayouts) -> (Vec<u8>, Vec<CaptureDiagnostic>) {
     let output = build(&m::image_bytes(derived)).unwrap();
-    let result = (output.bytes, output.diagnostics);
+    let result = (
+        output.bytes,
+        output
+            .diagnostics
+            .into_iter()
+            .filter(|d| {
+                matches!(
+                    d.kind,
+                    DiagnosticKind::AdjacentOrderedLists
+                        | DiagnosticKind::ListLevelClamped { .. }
+                        | DiagnosticKind::ForbiddenXmlCharacters { .. }
+                )
+            })
+            .collect::<Vec<_>>(),
+    );
     support::assert_package_valid(&result.0).unwrap();
     if let Some(directory) = std::env::var_os("PPTX_ARTIFACT_DIR") {
         let directory = std::path::PathBuf::from(directory);
@@ -1426,7 +1444,7 @@ fn pptx_converted_image_slots_require_every_planned_capture_and_report_notes() {
     let results = m::capture_results(&plan);
     let captured = plan.complete(results).unwrap();
     let notes: Vec<_> = captured
-        .diagnostics
+        .diagnostics()
         .iter()
         .filter(|d| d.kind == DiagnosticKind::RasterizedFragment)
         .collect();
@@ -1434,7 +1452,7 @@ fn pptx_converted_image_slots_require_every_planned_capture_and_report_notes() {
     assert!(notes
         .iter()
         .all(|d| d.severity() == peitho_core::pptx::capture::DiagnosticSeverity::Note));
-    let derived = layout::derive(&captured).unwrap().0;
+    let derived = test_support::derive(&captured).unwrap().0;
     package(&derived);
 }
 
@@ -1534,7 +1552,7 @@ fn pptx_package_pairs_each_page_with_its_derived_layout() {
         background.diagnostics.clear();
     }
     let capture = plan.complete(results).unwrap();
-    let derived = layout::derive(&capture).unwrap().0;
+    let derived = test_support::derive(&capture).unwrap().0;
     let output = build(&m::image_bytes(&derived)).unwrap();
     support::assert_package_valid(&output.bytes).unwrap();
     for i in 1..=2 {
@@ -1556,7 +1574,7 @@ fn derive_result(
     for background in captures.backgrounds.values_mut() {
         background.diagnostics.clear();
     }
-    layout::derive(&plan.complete(captures).unwrap()).map(|(derived, _)| derived)
+    test_support::derive(&plan.complete(captures).unwrap()).map(|(derived, _)| derived)
 }
 
 #[test]
@@ -3259,7 +3277,7 @@ fn pptx_cell_text_that_leaves_the_cell_has_a_located_margin_error() {
     let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
     let results = m::capture_results(&plan);
     let captured = plan.complete(results).unwrap();
-    let error = layout::derive(&captured).unwrap_err();
+    let error = test_support::derive(&captured).unwrap_err();
     assert!(
         matches!(error, layout::LayoutDerivationError::Conversion { location: MeasurementLocation::Fragment { ref fragment, .. }, .. } if fragment == "body:1")
     );
@@ -3333,7 +3351,7 @@ fn pptx_crop_that_rounds_away_the_source_is_a_located_conversion_error() {
     let deck = m::render(m::MIXED);
     let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
     let results = m::capture_results(&plan);
-    let error = layout::derive(&plan.complete(results).unwrap()).unwrap_err();
+    let error = test_support::derive(&plan.complete(results).unwrap()).unwrap_err();
     assert!(
         matches!(error,layout::LayoutDerivationError::Conversion { location:MeasurementLocation::Fragment { ref fragment,.. },.. } if fragment == "image:0")
     );
@@ -3358,7 +3376,7 @@ fn pptx_image_set_reads_only_derived_native_fragments_and_deduplicates_sources()
         peitho_core::pptx::measure::MeasuredContent::Raster { table_reason: None };
     let derived = derive(&source, &measured);
     let mut reads = Vec::new();
-    let images = ImageBytes::load(&derived, |src| {
+    let images = test_support::load_images(&derived, |src| {
         reads.push(src.as_str().to_owned());
         Ok(if src.as_str().ends_with("native.gif") {
             b"GIF89a".to_vec()
@@ -3381,7 +3399,7 @@ fn pptx_image_set_reads_only_derived_native_fragments_and_deduplicates_sources()
 fn pptx_image_set_attaches_the_native_fragment_to_read_and_magic_errors() {
     use peitho_core::pptx::InvalidImageBytes;
     let derived = derive(m::MIXED, &m::mixed());
-    let error = ImageBytes::load(&derived, |_| {
+    let error = test_support::load_images(&derived, |_| {
         Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
             "missing fixture",
@@ -3397,7 +3415,7 @@ fn pptx_image_set_attaches_the_native_fragment_to_read_and_magic_errors() {
         ("native.jpg", "image:1"),
         ("native.gif", "image:2"),
     ] {
-        let error = ImageBytes::load(&derived, |src| {
+        let error = test_support::load_images(&derived, |src| {
             if src.as_str().ends_with(name) {
                 Ok(b"bad magic".to_vec())
             } else {
@@ -3433,7 +3451,7 @@ fn pptx_native_image_bytes_determine_media_names_and_content_types() {
         ("gif", "image/gif", b"GIF87a\x01\x00\x01\x00".to_vec()),
         ("gif", "image/gif", b"GIF89a\x01\x00\x01\x00".to_vec()),
     ] {
-        let images = ImageBytes::load(&derived, |_| Ok(bytes.clone()))
+        let images = test_support::load_images(&derived, |_| Ok(bytes.clone()))
             .expect("a native signature may differ from the source extension");
         let output = build(&images).unwrap();
         let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&output.bytes)).unwrap();
@@ -3533,7 +3551,7 @@ fn pptx_raw_inline_html_href_is_encoded_at_the_relationship_boundary() {
     let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
     let results = m::capture_results(&plan);
     let captured = plan.complete(results).unwrap();
-    let derived = layout::derive(&captured).unwrap().0;
+    let derived = test_support::derive(&captured).unwrap().0;
     let (bytes, _) = package(&derived);
     let relationships = xml(&bytes, "ppt/slides/_rels/slide1.xml.rels");
     let rels = Document::parse(&relationships).unwrap();
@@ -3773,7 +3791,7 @@ fn pptx_steps_without_copies_keep_number_fields_and_absent_measurements_stay_abs
     assert!(plan
         .complete(captures)
         .unwrap()
-        .diagnostics
+        .diagnostics()
         .iter()
         .any(|d| matches!(d.kind, DiagnosticKind::MissingPageNumber { .. })));
     let derived = derive(source, &measured);
@@ -4044,7 +4062,7 @@ fn pptx_plain_links_are_reported_once_per_logical_fragment() {
     let results = m::capture_results(&plan);
     let captured = plan.complete(results).unwrap();
     let links: Vec<_> = captured
-        .diagnostics
+        .diagnostics()
         .iter()
         .filter(|d| matches!(d.kind, DiagnosticKind::PlainTextLink { .. }))
         .collect();

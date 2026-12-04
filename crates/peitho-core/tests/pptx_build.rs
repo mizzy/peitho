@@ -1,0 +1,776 @@
+#![allow(clippy::result_large_err)]
+
+use peitho_core::pptx::test_support::CapturePlanTestExt;
+use peitho_core::pptx::test_support::CaptureResults;
+use peitho_core::pptx::test_support::PlannedCaptureTestExt;
+
+#[path = "support/pptx_measure.rs"]
+mod m;
+#[path = "support/pptx_package.rs"]
+#[allow(dead_code)]
+mod support;
+
+use peitho_core::pptx::{
+    self,
+    capture::{
+        BackgroundCapture, BackgroundPng, CaptureDiagnostic, CaptureExecutionError,
+        CaptureExecutor, CapturePlan, DiagnosticKind, FontProbe, FontProbeReport, PlannedCapture,
+        RasterCapture, RasterPng,
+    },
+    measure::{validate_measurement, MeasuredContent, MeasurementLocation, PptxMeasurement},
+    ImageBytes,
+};
+use serde_json::json;
+use std::io::{Cursor, Read};
+
+fn part(bytes: &[u8], name: &str) -> String {
+    let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+    let mut xml = String::new();
+    zip.by_name(name).unwrap().read_to_string(&mut xml).unwrap();
+    xml
+}
+
+fn mixed_deck() -> (peitho_core::Deck<peitho_core::Rendered>, PptxMeasurement) {
+    let source = format!(
+        "---\npublic_reveal: steps\npage_numbers: current_of_total\n---\n<!-- {{\"layout\":\"first\"}} -->\n{}\n::: {{reveal}}\n\nLater.\n\n:::\n\n<!-- Speaker notes. -->\n\n---\n<!-- {{\"layout\":\"second\"}} -->\n# Closing\n\nDone.\n",
+        m::MIXED.replace("Before.", "[Before.](../talk.md)")
+    );
+    let deck = m::render_with_layouts(&source, "", &["first", "second"]);
+    let mut first = m::mixed().pages.remove(0);
+    if let MeasuredContent::Text { paragraphs, .. } = &mut first.slots[1].fragments[0].content {
+        paragraphs[0].runs[0].href = Some("../talk.md".into());
+    } else {
+        panic!("text fixture");
+    }
+    if let MeasuredContent::Table { rows, .. } = &mut first.slots[1].fragments[1].content {
+        rows[0].cells[0].paragraphs[0].runs[0].href = Some("https://example.com/cell".into());
+    } else {
+        panic!("table fixture");
+    }
+    let number = json!({"rect":m::rect(), "text":{"prefix":"", "number":"1", "suffix":" / 2"},
+        "style":m::style(), "align":"right", "linePitchPx":23.25});
+    first.page_number = Some(serde_json::from_value(number.clone()).unwrap());
+    let mut last = first.clone();
+    last.step = 1;
+    let later = m::measurement(vec![m::page(
+        "later",
+        0,
+        vec![m::fragment("body:5", m::text("Later."))],
+        vec![],
+    )]);
+    let mut later = later.pages[0].slots[1].fragments[0].clone();
+    later.rect.as_mut().unwrap().y = 500.0;
+    last.slots[1].fragments.push(later);
+    let mut closing = m::page(
+        "closing",
+        0,
+        vec![m::fragment("body:0", m::text("Done."))],
+        vec![],
+    );
+    closing["pageNumber"] = number;
+    closing["pageNumber"]["text"]["number"] = json!("2");
+    let closing = m::measurement(vec![closing]).pages.remove(0);
+    (
+        deck,
+        PptxMeasurement {
+            canvas: m::mixed().canvas,
+            pages: vec![first, last, closing],
+        },
+    )
+}
+
+fn captured<'a>(
+    deck: &'a peitho_core::Deck<peitho_core::Rendered>,
+    measured: &'a PptxMeasurement,
+    mutate: impl FnOnce(&mut CaptureResults),
+) -> Result<PlannedCapture<'a>, peitho_core::pptx::measure::InvalidMeasurement> {
+    let plan = CapturePlan::new(validate_measurement(deck, measured)?, 1.0)?;
+    let mut results = m::capture_results(&plan);
+    mutate(&mut results);
+    plan.complete(results)
+}
+
+fn assemble(capture: &PlannedCapture<'_>) -> pptx::PptxOutput {
+    pptx::build(&ImageBytes::load(capture, m::read_image_bytes).unwrap()).unwrap()
+}
+
+fn execute_fixture(
+    deck: &peitho_core::Deck<peitho_core::Rendered>,
+    measured: &PptxMeasurement,
+) -> pptx::PptxOutput {
+    let plan = CapturePlan::new(validate_measurement(deck, measured).unwrap(), 1.0).unwrap();
+    let mut executor = FixtureCapture {
+        results: m::capture_results(&plan),
+        phases: vec![],
+    };
+    for (id, report) in &mut executor.results.fonts {
+        if id.css_family == "Diagnostic fonts" {
+            use peitho_core::pptx::{capture::FontUsage, design::Typeface, measure::ResolvedFont};
+            report.fonts = [
+                (
+                    if id.variant.bold { "Variant" } else { ".Brand" },
+                    !id.variant.bold,
+                    9,
+                ),
+                ("Fallback glyphs", false, 1),
+            ]
+            .into_iter()
+            .map(|(family, custom, glyph_count)| FontUsage {
+                font: ResolvedFont {
+                    family: Typeface::new(family).unwrap(),
+                    custom,
+                },
+                glyph_count,
+            })
+            .collect();
+        }
+    }
+    let capture = plan.execute(&mut executor).unwrap();
+    assemble(&capture)
+}
+
+struct FixtureCapture {
+    results: CaptureResults,
+    phases: Vec<u8>,
+}
+impl CaptureExecutor for FixtureCapture {
+    type Error = std::io::Error;
+    fn probe(&mut self, probe: &FontProbe) -> Result<FontProbeReport, Self::Error> {
+        self.phases.push(0);
+        self.results
+            .fonts
+            .remove(&probe.id)
+            .ok_or_else(|| std::io::Error::other("missing probe"))
+    }
+    fn raster(&mut self, raster: &RasterCapture) -> Result<RasterPng, Self::Error> {
+        self.phases.push(1);
+        self.results
+            .rasters
+            .remove(&raster.id)
+            .ok_or_else(|| std::io::Error::other("missing raster"))
+    }
+    fn background(&mut self, background: &BackgroundCapture) -> Result<BackgroundPng, Self::Error> {
+        self.phases.push(2);
+        self.results
+            .backgrounds
+            .remove(&background.id)
+            .ok_or_else(|| std::io::Error::other("missing background"))
+    }
+}
+
+#[test]
+fn pptx_capture_keys_preserve_each_fragments_pixels_and_clip_across_pages_and_steps() {
+    use peitho_core::pptx::{
+        capture::{PptxCaptureClip, PptxPageIdentity, PptxRasterIdentity},
+        design,
+        layout::ContentOverrides,
+        measure::Rect,
+        test_support,
+    };
+    use std::collections::BTreeMap;
+
+    // Deck order deliberately differs from the identity maps' lexical order.
+    let deck = m::render(
+        "---\npublic_reveal: steps\n---\n# Zebra\n\n```math\na^2\n```\n\n```math\nb^2\n```\n\n::: {reveal}\n\nLater.\n\n:::\n\n---\n# Alpha\n\n```math\nc^2\n```\n",
+    );
+    let body = vec![
+        m::fragment("body:0", json!({"kind":"raster"})),
+        m::fragment("body:1", json!({"kind":"raster"})),
+    ];
+    let mut step_body = body.clone();
+    step_body.push(m::fragment("body:2", m::text("Later.")));
+    let measured = m::measurement(vec![
+        m::page("zebra", 0, body, vec![]),
+        m::page("zebra", 1, step_body, vec![]),
+        m::page(
+            "alpha",
+            0,
+            vec![m::fragment("body:0", json!({"kind":"raster"}))],
+            vec![],
+        ),
+    ]);
+    let clip = |[x, y, width, height]: [f64; 4]| PptxCaptureClip {
+        x,
+        y,
+        width,
+        height,
+    };
+    let rasters: BTreeMap<_, _> = [
+        (
+            "zebra",
+            0,
+            "body:0",
+            [31.0, 120.0, 11.0, 7.0],
+            [255, 0, 0, 255],
+        ),
+        (
+            "zebra",
+            0,
+            "body:1",
+            [47.0, 150.0, 13.0, 9.0],
+            [0, 255, 0, 255],
+        ),
+        (
+            "zebra",
+            1,
+            "body:0",
+            [53.0, 1030.0, 17.0, 11.0],
+            [0, 0, 255, 255],
+        ),
+        (
+            "zebra",
+            1,
+            "body:1",
+            [79.0, 1070.0, 19.0, 13.0],
+            [255, 255, 0, 255],
+        ),
+        (
+            "alpha",
+            0,
+            "body:0",
+            [97.0, 2050.0, 23.0, 17.0],
+            [255, 0, 255, 255],
+        ),
+    ]
+    .into_iter()
+    .map(|(key, step, fragment, geometry, color)| {
+        let clip = clip(geometry);
+        (
+            PptxRasterIdentity {
+                key: key.into(),
+                step,
+                fragment: fragment.into(),
+            },
+            RasterPng {
+                png: m::capture_png_color(clip.width as u32, clip.height as u32, true, color),
+                clip,
+            },
+        )
+    })
+    .collect();
+    let backgrounds: BTreeMap<_, _> = [
+        ("zebra", 0, [20.0, 100.0, 1280.0, 720.0], [10, 20, 30, 255]),
+        ("zebra", 1, [40.0, 1000.0, 1280.0, 720.0], [40, 50, 60, 255]),
+        ("alpha", 0, [60.0, 2000.0, 1280.0, 720.0], [70, 80, 90, 255]),
+    ]
+    .into_iter()
+    .map(|(key, step, geometry, color)| {
+        (
+            PptxPageIdentity {
+                key: key.into(),
+                step,
+            },
+            BackgroundPng {
+                clip: clip(geometry),
+                png: m::capture_png_color(1280, 720, false, color),
+                diagnostics: vec![],
+            },
+        )
+    })
+    .collect();
+    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let mut executor = FixtureCapture {
+        results: m::capture_results_with(
+            &plan,
+            |raster| rasters[&raster.id].clone(),
+            |background| backgrounds[&background.id].clone(),
+        ),
+        phases: vec![],
+    };
+    let capture = plan.execute(&mut executor).unwrap();
+    let (derived, _) = test_support::derive(&capture).unwrap();
+    let layout = derived.design().layouts().next().unwrap();
+    let mut remaining = rasters.clone();
+    for page in derived.pages() {
+        let background = &backgrounds[page.page()];
+        assert_eq!(
+            page.background()
+                .or_else(|| layout.background_png())
+                .unwrap()
+                .as_slice(),
+            background.png.bytes(),
+            "{:?} background",
+            page.page(),
+        );
+        for fragment in page
+            .slots()
+            .iter()
+            .flat_map(|slot| slot.content_fragments())
+        {
+            let ContentOverrides::Raster {
+                id, png, placement, ..
+            } = fragment.content()
+            else {
+                panic!("unexpected content: {fragment:?}");
+            };
+            assert_eq!(id.page(), *page.page());
+            assert_eq!(id.fragment, fragment.id());
+            let expected = remaining
+                .remove(id)
+                .expect("each raster identity occurs once");
+            assert_eq!(png.as_slice(), expected.png.bytes(), "{id:?} pixels");
+            assert_eq!(
+                capture.images().rasters()[id].clip(),
+                expected.clip,
+                "{id:?} clip"
+            );
+            assert_eq!(
+                *placement,
+                design::Rect::from_px(Rect {
+                    x: expected.clip.x - background.clip.x,
+                    y: expected.clip.y - background.clip.y,
+                    w: expected.clip.width,
+                    h: expected.clip.height,
+                })
+                .unwrap(),
+                "{id:?} placement",
+            );
+        }
+    }
+    assert!(
+        remaining.is_empty(),
+        "missing derived rasters: {remaining:?}"
+    );
+    assert!(executor.results.rasters.is_empty());
+    assert!(executor.results.backgrounds.is_empty());
+    support::assert_package_valid(&assemble(&capture).bytes).unwrap();
+}
+
+#[test]
+fn pptx_public_pipeline_owns_capture_order_and_locates_executor_failures() {
+    let (deck, measured) = mixed_deck();
+    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let mut executor = FixtureCapture {
+        results: m::capture_results(&plan),
+        phases: vec![],
+    };
+    let captured = plan.execute(&mut executor).unwrap();
+    assert!(executor.phases.windows(2).all(|pair| pair[0] <= pair[1]));
+    assert_eq!(executor.phases.iter().filter(|&&p| p == 1).count(), 6);
+    assert_eq!(executor.phases.iter().filter(|&&p| p == 2).count(), 3);
+    let output = assemble(&captured);
+    support::assert_package_valid(&output.bytes).unwrap();
+
+    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let mut executor = FixtureCapture {
+        results: m::capture_results(&plan),
+        phases: vec![],
+    };
+    executor.results.rasters.clear();
+    let error = plan.execute(&mut executor).unwrap_err();
+    assert!(
+        matches!(error, CaptureExecutionError::Capture {location:MeasurementLocation::Fragment {key,step:0,slot,fragment,line:Some(_)},source} if key=="mixed" && slot=="body" && fragment=="body:3" && source.to_string()=="missing raster")
+    );
+    assert!(!executor.phases.contains(&2));
+}
+
+#[test]
+fn pptx_build_is_total_and_repeatable() {
+    let (deck, measured) = mixed_deck();
+    let capture = captured(&deck, &measured, |_| {}).unwrap();
+    let one = assemble(&capture);
+    let two = assemble(&capture);
+    assert_eq!(one.bytes, two.bytes);
+    assert_eq!(one.diagnostics, two.diagnostics);
+    support::assert_package_valid(&one.bytes).unwrap();
+    let presentation = part(&one.bytes, "ppt/presentation.xml");
+    let presentation = roxmltree::Document::parse(&presentation).unwrap();
+    assert_eq!(
+        presentation
+            .descendants()
+            .filter(|n| n.has_tag_name("sldId"))
+            .count(),
+        3
+    );
+    for slide in 1..=2 {
+        let xml = part(&one.bytes, &format!("ppt/slides/slide{slide}.xml"));
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        assert_eq!(
+            doc.descendants().filter(|n| n.has_tag_name("pic")).count(),
+            7
+        );
+        assert_eq!(
+            doc.descendants().filter(|n| n.has_tag_name("tbl")).count(),
+            1
+        );
+        assert!(!doc.descendants().any(|n| n.has_tag_name("fld")));
+        for text in [
+            "Before.",
+            "Between.",
+            "After.",
+            "first code",
+            "second code",
+            "Head",
+            "Other",
+            "Cell",
+            "1 / 2",
+        ] {
+            assert_eq!(
+                doc.descendants()
+                    .filter(|n| n.has_tag_name("t") && n.text() == Some(text))
+                    .count(),
+                1,
+                "slide {slide}: {text}"
+            );
+        }
+        assert_eq!(
+            doc.descendants()
+                .filter(|n| n.has_tag_name("t") && n.text() == Some("Later."))
+                .count(),
+            usize::from(slide == 2)
+        );
+    }
+    assert_eq!(
+        part(&one.bytes, "ppt/notesSlides/notesSlide1.xml"),
+        part(&one.bytes, "ppt/notesSlides/notesSlide2.xml")
+    );
+    // Planning, derivation and emission share one ordered output stream.
+    assert!(one.diagnostics.starts_with(capture.diagnostics()));
+    assert!(one
+        .diagnostics
+        .iter()
+        .any(|d| matches!(d.kind, DiagnosticKind::UnfilledSlot { .. })));
+    for diagnostic in &one.diagnostics {
+        if let DiagnosticKind::UnfilledSlot { layout, slot } = &diagnostic.kind {
+            assert_eq!(diagnostic.location, MeasurementLocation::Deck);
+            assert_eq!(layout, "second");
+            assert!(["code", "image"].contains(&slot.as_str()));
+        }
+    }
+
+    for (part, expected) in [
+        (
+            "page",
+            MeasurementLocation::Page {
+                key: "mixed".into(),
+                step: 0,
+            },
+        ),
+        (
+            "slot",
+            MeasurementLocation::Slot {
+                key: "mixed".into(),
+                step: 0,
+                slot: "body".into(),
+            },
+        ),
+        (
+            "fragment",
+            MeasurementLocation::Fragment {
+                key: "mixed".into(),
+                step: 0,
+                slot: "body".into(),
+                fragment: "body:0".into(),
+                line: Some(8),
+            },
+        ),
+    ] {
+        let mut missing = measured.clone();
+        match part {
+            "page" => {
+                missing.pages.remove(0);
+            }
+            "slot" => {
+                missing.pages[0].slots.remove(1);
+            }
+            "fragment" => {
+                missing.pages[0].slots[1].fragments.remove(0);
+            }
+            other => panic!("unknown mutation {other}"),
+        }
+        let error = captured(&deck, &missing, |_| {}).unwrap_err();
+        assert_eq!(error.location, expected, "{part}: {error}");
+        assert_eq!(error.message, format!("missing {part}"));
+    }
+    for part in ["raster", "background", "extra"] {
+        let error = captured(&deck, &measured, |results| match part {
+            "raster" => {
+                results.rasters.retain(|id, _| {
+                    !(id.key == "mixed" && id.step == 0 && id.fragment == "body:3")
+                });
+            }
+            "background" => {
+                results
+                    .backgrounds
+                    .retain(|id, _| !(id.key == "mixed" && id.step == 0));
+            }
+            "extra" => {
+                let (id, image) = results.backgrounds.first_key_value().unwrap();
+                let mut id = id.clone();
+                id.key = "unexpected".into();
+                results.backgrounds.insert(id, image.clone());
+            }
+            other => panic!("unknown mutation {other}"),
+        })
+        .unwrap_err();
+        match part {
+            "raster" => {
+                assert!(
+                    matches!(&error.location, MeasurementLocation::Fragment {key, step:0, slot, fragment, line:Some(16)} if key=="mixed" && slot=="body" && fragment=="body:3")
+                );
+                assert_eq!(error.message, "missing raster PNG");
+            }
+            "background" => {
+                assert_eq!(
+                    error.location,
+                    MeasurementLocation::Page {
+                        key: "mixed".into(),
+                        step: 0
+                    }
+                );
+                assert_eq!(error.message, "missing background PNG");
+            }
+            "extra" => {
+                assert_eq!(
+                    error.location,
+                    MeasurementLocation::Page {
+                        key: "unexpected".into(),
+                        step: 0
+                    }
+                );
+                assert_eq!(error.message, "extra background PNG");
+            }
+            other => panic!("unknown mutation {other}"),
+        }
+    }
+    let error = ImageBytes::load(&capture, |src| {
+        if src.as_str().ends_with("native.jpg") {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "removed native image",
+            ))
+        } else {
+            m::read_image_bytes(src)
+        }
+    })
+    .unwrap_err();
+    assert!(
+        matches!(error, pptx::PackageBuildError::Image(pptx::InvalidImageBytes::Read {location:MeasurementLocation::Fragment {key,step:0,slot,fragment,line:Some(32)},..}) if key=="mixed" && slot=="image" && fragment=="image:1")
+    );
+}
+
+fn emission_diagnostics_fixture() -> (peitho_core::Deck<peitho_core::Rendered>, PptxMeasurement) {
+    let nested = (0..10)
+        .map(|level| format!("{}- Deep\n", "    ".repeat(level)))
+        .collect::<String>();
+    let bad = "\u{b}\u{c}\u{fffe}";
+    let source = format!("---\npublic_reveal: steps\n---\n# Diagnostics\n\n1. A\n2. B\n\n1) C\n\n{nested}\nBody.\n\n```\nCode\n```\n\n::: {{reveal}}\n\nLater.\n\n:::\n\n<!-- Notes{bad} -->\n");
+    let body = vec![
+        m::fragment(
+            "body:0",
+            json!({"kind":"text", "paragraphs":[m::item("A",0,true,Some(1)), m::item("B",0,true,None)]}),
+        ),
+        m::fragment(
+            "body:1",
+            json!({"kind":"text", "paragraphs":[m::item("C",0,true,Some(1))]}),
+        ),
+        m::fragment(
+            "body:2",
+            json!({"kind":"text", "paragraphs":(0..10).map(|l| m::item("Deep",l,false,None)).collect::<Vec<_>>()}),
+        ),
+        m::fragment("body:3", m::text(&format!("Body{bad}."))),
+    ];
+    let code = vec![m::fragment("code:0", m::text(&format!("Code{bad}")))];
+    let mut pages = Vec::new();
+    for step in 0..=1 {
+        let mut body = body.clone();
+        if step == 1 {
+            body.push(m::fragment("body:4", m::text("Later.")));
+        }
+        let mut page = m::page("diagnostics", step, body, code.clone());
+        page["slots"][1]["frame"]["h"] = json!(670);
+        pages.push(page);
+    }
+    let deck = m::render(&source);
+    let measured = m::measurement(pages);
+    (deck, measured)
+}
+
+#[test]
+fn pptx_build_reports_every_emission_kind_once_with_logical_locations() {
+    let bad = "\u{b}\u{c}\u{fffe}";
+    let (deck, measured) = emission_diagnostics_fixture();
+    let output = execute_fixture(&deck, &measured);
+
+    support::assert_package_valid(&output.bytes).unwrap();
+    let emitted: Vec<_> = output
+        .diagnostics
+        .iter()
+        .filter(|d| {
+            matches!(
+                d.kind,
+                DiagnosticKind::AdjacentOrderedLists
+                    | DiagnosticKind::ListLevelClamped { .. }
+                    | DiagnosticKind::ForbiddenXmlCharacters { .. }
+            )
+        })
+        .collect();
+    assert_eq!(emitted.len(), 5, "{emitted:?}");
+    assert_eq!(
+        emitted[0],
+        &CaptureDiagnostic {
+            location: MeasurementLocation::Slot {
+                key: "diagnostics".into(),
+                step: 0,
+                slot: "body".into()
+            },
+            kind: DiagnosticKind::AdjacentOrderedLists
+        }
+    );
+    assert!(
+        matches!(&emitted[1], CaptureDiagnostic {location:MeasurementLocation::Fragment {key,step:0,slot,fragment,line:Some(_)},kind:DiagnosticKind::ListLevelClamped {..}} if key=="diagnostics" && slot=="body" && fragment=="body:2")
+    );
+    for (diagnostic, identity) in emitted[2..].iter().zip(["body:3", "code:0", "notes"]) {
+        assert_eq!(
+            diagnostic.kind,
+            DiagnosticKind::ForbiddenXmlCharacters {
+                characters: bad.chars().collect()
+            }
+        );
+        match &diagnostic.location {
+            MeasurementLocation::Fragment {
+                key,
+                step: 0,
+                slot,
+                fragment,
+                line: Some(_),
+            } => {
+                assert_eq!(key, "diagnostics");
+                assert_eq!(fragment, identity);
+                assert_eq!(slot, identity.split_once(':').unwrap().0);
+            }
+            MeasurementLocation::NotesBody { key, step: 0 } => {
+                assert_eq!(key, "diagnostics");
+                assert_eq!(identity, "notes");
+            }
+            other => panic!("unexpected emission location {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn pptx_build_fixture_matrix_covers_every_diagnostic_kind() {
+    // One exhaustive list supplies both the classifier and expected coverage.
+    // Adding an enum variant requires a list entry, which then requires a fixture.
+    macro_rules! diagnostic_kinds {
+        ($($pattern:pat => $name:literal),* $(,)?) => {
+            const ALL_KINDS: &[&str] = &[$($name),*];
+            fn kind_name(kind: &DiagnosticKind) -> &'static str {
+                match kind { $($pattern => $name),* }
+            }
+        };
+    }
+    diagnostic_kinds! {
+        DiagnosticKind::AdjacentOrderedLists => "AdjacentOrderedLists",
+        DiagnosticKind::ListLevelClamped { .. } => "ListLevelClamped",
+        DiagnosticKind::ForbiddenXmlCharacters { .. } => "ForbiddenXmlCharacters",
+        DiagnosticKind::UnfilledSlot { .. } => "UnfilledSlot",
+        DiagnosticKind::RasterizedFragment => "RasterizedFragment",
+        DiagnosticKind::RasterizedTable { .. } => "RasterizedTable",
+        DiagnosticKind::Decoration { .. } => "Decoration",
+        DiagnosticKind::PlainTextLink { .. } => "PlainTextLink",
+        DiagnosticKind::FontFallback { .. } => "FontFallback",
+        DiagnosticKind::FontVariant { .. } => "FontVariant",
+        DiagnosticKind::CustomFont { .. } => "CustomFont",
+        DiagnosticKind::PrivateSystemFont { .. } => "PrivateSystemFont",
+        DiagnosticKind::MissingPageNumber { .. } => "MissingPageNumber",
+    }
+    let mut raster_table = m::rich();
+    raster_table.pages[0].slots[1].fragments[2].content = MeasuredContent::Raster {
+        table_reason: Some(peitho_core::pptx::measure::TableRasterReason::NonTilingCells),
+    };
+    raster_table.pages[0].page_number = None;
+    let mut paragraph = m::paragraph("Regular bold");
+    paragraph["runs"] = json!([m::run("Regular "), m::run("bold")]);
+    paragraph["runs"][1]["style"]["bold"] = json!(true);
+    let fonts = m::measurement(vec![m::page(
+        "font-diagnostics",
+        0,
+        vec![m::fragment(
+            "body:0",
+            json!({"kind":"text", "paragraphs":[paragraph]}),
+        )],
+        vec![],
+    )]);
+    let fonts = serde_json::from_str(
+        &serde_json::to_string(&fonts)
+            .unwrap()
+            .replace("Inter, sans-serif", "Diagnostic fonts"),
+    )
+    .unwrap();
+    let mut seen = std::collections::BTreeSet::new();
+    for (source, measured) in [
+        (m::BASELINE.to_owned(), m::baseline()),
+        (m::RICH.to_owned(), m::rich()),
+        (m::MIXED.to_owned(), m::mixed()),
+        (m::RICH.to_owned(), raster_table),
+        ("# Font diagnostics\n\nRegular **bold**\n".into(), fonts),
+        (
+            m::links_numbers_notes_source(false),
+            m::links_numbers_notes(false),
+        ),
+        (
+            m::links_numbers_notes_source(true),
+            m::links_numbers_notes(true),
+        ),
+    ]
+    .into_iter()
+    .map(|(source, measured)| (m::render(&source), measured))
+    .chain([emission_diagnostics_fixture()])
+    {
+        let output = execute_fixture(&source, &measured);
+        support::assert_package_valid(&output.bytes).unwrap();
+        seen.extend(output.diagnostics.iter().map(|d| kind_name(&d.kind)));
+    }
+    let expected = ALL_KINDS.iter().copied().collect();
+    assert_eq!(
+        seen, expected,
+        "every diagnostic must be triggered through plan → execute → load → build"
+    );
+}
+
+#[test]
+fn shape_id_overflow_reaches_shapes_and_page_number_allocations() {
+    use peitho_core::pptx::{slide::SlideEmissionError, test_support};
+    let source = format!("---\npage_numbers: current_of_total\n---\n{}", m::BASELINE);
+    let deck = m::render(&source);
+    let mut measured = m::baseline();
+    for (index, page) in measured.pages.iter_mut().enumerate() {
+        page.page_number = Some(serde_json::from_value(json!({
+            "rect": m::rect(), "text": {"prefix":"", "number":(index + 1).to_string(), "suffix":" / 2"},
+            "style": m::style(), "align":"right", "linePitchPx":23.25,
+        })).unwrap());
+    }
+    let capture = captured(&deck, &measured, |_| {}).unwrap();
+    let images = ImageBytes::load(&capture, m::read_image_bytes).unwrap();
+    let output = pptx::build(&images).unwrap();
+    let first_slide = part(&output.bytes, "ppt/slides/slide1.xml");
+    let doc = roxmltree::Document::parse(&first_slide).unwrap();
+    let shapes = doc
+        .descendants()
+        .filter(|node| node.has_tag_name("cNvPr"))
+        .count()
+        - 2;
+    // The only other IDs are the group and page number. This fixture has no
+    // fragment decorations, so overflow at MAX is in the shape allocation loop.
+    assert_eq!(shapes, 3);
+    let last_shape = u32::MAX - u32::try_from(shapes).unwrap();
+    for initial in [u32::MAX, last_shape] {
+        let error = test_support::emit_first_page_with_shape_id(&images, initial)
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            error,
+            SlideEmissionError::ShapeIdOverflow {
+                location: MeasurementLocation::Page {
+                    key: "intro".into(),
+                    step: 0
+                },
+            }
+        );
+    }
+    // With one further ID available, all shapes and the page number emit.
+    test_support::emit_first_page_with_shape_id(&images, last_shape - 1)
+        .unwrap()
+        .unwrap();
+}

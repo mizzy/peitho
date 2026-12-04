@@ -3,7 +3,7 @@
 use super::super::SlotPlaceholderKind;
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, HashMap},
     fmt,
 };
 
@@ -11,8 +11,8 @@ use crate::{
     domain::ResolvedImagePath,
     pptx::{
         capture::{
-            CaptureDiagnostic, DiagnosticKind, InvalidPng, PixelHash, PlannedCapture, PngImage,
-            PptxPageIdentity, PptxRasterIdentity,
+            BackgroundKey, CaptureDiagnostic, DiagnosticKind, InvalidPng, PixelHash,
+            PlannedCapture, PngImage, PptxPageIdentity, PptxRasterIdentity, RasterKey,
         },
         design::*,
         links::LinkTarget,
@@ -52,10 +52,8 @@ pub enum LayoutDerivationError {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LayoutInvariant {
-    MissingBackgroundCapture,
     NonOpaqueBackground,
     MissingPageNumberDefaults,
-    MissingRasterCapture,
     MissingPlaceholderTextLevel,
     MissingSlotPlaceholder,
     MissingListStart,
@@ -66,10 +64,8 @@ pub enum LayoutInvariant {
 impl fmt::Display for LayoutInvariant {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::MissingBackgroundCapture => "missing planned background capture",
             Self::NonOpaqueBackground => "dominant background pixel must be opaque",
             Self::MissingPageNumberDefaults => "page number has no layout defaults",
-            Self::MissingRasterCapture => "missing planned raster capture",
             Self::MissingPlaceholderTextLevel => "missing placeholder text level",
             Self::MissingSlotPlaceholder => "slot frame has no layout placeholder",
             Self::MissingListStart => "native numbering lost its validated list start",
@@ -157,6 +153,7 @@ impl Context {
 pub struct DerivedLayouts {
     design: DesignInput,
     pages: Vec<PageOverrides>,
+    diagnostics: Vec<CaptureDiagnostic>,
 }
 
 /// Page overrides cannot be changed independently of their derived layout.
@@ -177,7 +174,7 @@ pub struct DerivedLayouts {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PageOverrides<I = ResolvedImagePath> {
     page: PptxPageIdentity,
-    layout_index: usize,
+    layout_id: LayoutId,
     /// A PNG only when its decoded pixels differ from the layout background.
     background: Option<PngBytes>,
     slots: Vec<SlotOverrides<I>>,
@@ -584,6 +581,9 @@ pub struct ListDecision {
 }
 
 impl DerivedLayouts {
+    pub(crate) fn diagnostics(&self) -> &[CaptureDiagnostic] {
+        &self.diagnostics
+    }
     pub fn design(&self) -> &DesignInput {
         &self.design
     }
@@ -593,8 +593,8 @@ impl DerivedLayouts {
 }
 
 impl<I> PageOverrides<I> {
-    pub(in crate::pptx) fn layout_index(&self) -> usize {
-        self.layout_index
+    pub(in crate::pptx) fn layout_id(&self) -> LayoutId {
+        self.layout_id
     }
     pub fn page(&self) -> &PptxPageIdentity {
         &self.page
@@ -691,7 +691,7 @@ impl PageOverrides {
             .collect::<std::result::Result<_, E>>()?;
         Ok(PageOverrides {
             page: self.page.clone(),
-            layout_index: self.layout_index,
+            layout_id: self.layout_id,
             background: self.background.clone(),
             slots,
             page_number: self.page_number.clone(),
@@ -1589,7 +1589,10 @@ fn convert_paragraph(
     })
 }
 
-fn slot_context(page: FontResolvedPage<'_>, slot: FontResolvedSlot<'_>) -> Context {
+fn slot_context(
+    page: FontResolvedPage<'_, RasterKey, BackgroundKey>,
+    slot: FontResolvedSlot<'_, RasterKey>,
+) -> Context {
     let location = MeasurementLocation::slot(
         page.slide().key().as_str(),
         page.step(),
@@ -1602,7 +1605,7 @@ fn slot_context(page: FontResolvedPage<'_>, slot: FontResolvedSlot<'_>) -> Conte
 }
 
 fn position_fragment<C>(
-    fragment: FontResolvedFragment<'_>,
+    fragment: FontResolvedFragment<'_, RasterKey>,
     context: &Context,
     content: C,
     native_frame: Option<Rect>,
@@ -1712,8 +1715,8 @@ fn table_axis(
 
 fn position_content<'a>(
     source: PositionedNativeSource<'a>,
-    fragment: FontResolvedFragment<'a>,
-    page: FontResolvedPage<'a>,
+    fragment: FontResolvedFragment<'a, RasterKey>,
+    page: FontResolvedPage<'a, RasterKey, BackgroundKey>,
     context: &Context,
     capture: &PlannedCapture<'_>,
     first_picture: &mut bool,
@@ -1865,17 +1868,13 @@ fn position_content<'a>(
                 },
             })
         }
-        PositionedNativeSource::Raster { rect } => {
+        PositionedNativeSource::Raster { rect, capture_key } => {
             let id = PptxRasterIdentity {
                 key: page.slide().key().as_str().into(),
                 step: page.step(),
                 fragment: fragment.id().into(),
             };
-            let image = capture
-                .images
-                .rasters()
-                .get(&id)
-                .ok_or_else(|| context.invariant(LayoutInvariant::MissingRasterCapture))?;
+            let image = capture.raster(capture_key);
             Ok(ContentOverrides::Raster {
                 frame: context.check(Rect::from_px(rect).and_then(Rect::require_positive_size))?,
                 id,
@@ -1913,8 +1912,8 @@ fn position_content<'a>(
 }
 
 fn convert_slot(
-    page: FontResolvedPage<'_>,
-    slot: FontResolvedSlot<'_>,
+    page: FontResolvedPage<'_, RasterKey, BackgroundKey>,
+    slot: FontResolvedSlot<'_, RasterKey>,
     capture: &PlannedCapture<'_>,
 ) -> Result<SlotData> {
     let context = slot_context(page, slot);
@@ -2064,7 +2063,7 @@ struct SlotPositioning<'a> {
 }
 
 enum PendingGroup<'a> {
-    Text(Vec<TextFlowFragment<'a, FontResolvedFragment<'a>>>),
+    Text(Vec<TextFlowFragment<'a, FontResolvedFragment<'a, RasterKey>>>),
     Content(Box<FragmentOverrides<ContentOverrides<PositionedParagraph<'a>>>>),
 }
 
@@ -2080,12 +2079,13 @@ enum PositionedNativeSource<'a> {
     },
     Raster {
         rect: measure::Rect,
+        capture_key: RasterKey,
     },
 }
 
 fn position_slot<'a>(
-    page: FontResolvedPage<'a>,
-    slot: FontResolvedSlot<'a>,
+    page: FontResolvedPage<'a, RasterKey, BackgroundKey>,
+    slot: FontResolvedSlot<'a, RasterKey>,
     context: &Context,
     capture: &PlannedCapture<'_>,
 ) -> Result<SlotPositioning<'a>> {
@@ -2168,9 +2168,9 @@ fn position_slot<'a>(
                 previous_code = false;
                 continue;
             }
-            FontResolvedContent::Raster { rect } => {
+            FontResolvedContent::Raster { rect, capture_key } => {
                 pending.push(PendingGroup::Content(Box::new(position_content(
-                    PositionedNativeSource::Raster { rect },
+                    PositionedNativeSource::Raster { rect, capture_key },
                     fragment,
                     page,
                     &context,
@@ -2451,7 +2451,7 @@ fn text_properties(
 }
 
 fn convert_page<'a>(
-    page: FontResolvedPage<'_>,
+    page: FontResolvedPage<'_, RasterKey, BackgroundKey>,
     capture: &'a PlannedCapture<'_>,
 ) -> Result<PageData<'a>> {
     let context = Context {
@@ -2462,11 +2462,7 @@ fn convert_page<'a>(
         key: page.slide().key().as_str().into(),
         step: page.step(),
     };
-    let background = capture
-        .images
-        .backgrounds()
-        .get(&id)
-        .ok_or_else(|| context.invariant(LayoutInvariant::MissingBackgroundCapture))?;
+    let background = capture.background(page.background_key());
     let number = page
         .page_number()
         .map(|number| {
@@ -2611,20 +2607,7 @@ fn root_font_diagnostics(
     root: &TextStyle,
     diagnostics: &mut Vec<CaptureDiagnostic>,
 ) {
-    let mut custom_warned = BTreeSet::new();
-    let mut private_warned = BTreeSet::new();
-    for diagnostic in &capture.diagnostics {
-        match &diagnostic.kind {
-            DiagnosticKind::CustomFont { family } => {
-                custom_warned.insert(family.clone());
-            }
-            DiagnosticKind::PrivateSystemFont { family } => {
-                private_warned.insert(family.clone());
-            }
-            _ => (),
-        }
-    }
-    for page in capture.measurement.pages() {
+    for page in capture.measurement().pages() {
         let font = page.root_style().font();
         for font in std::iter::once(&font.latin).chain(&font.east_asian) {
             if font.family != root.fonts.latin && font.family != root.fonts.east_asian {
@@ -2632,7 +2615,7 @@ fn root_font_diagnostics(
             }
             let family = font.family.as_str();
             let location = || MeasurementLocation::page(page.slide().key().as_str(), page.step());
-            if font.custom && custom_warned.insert(family.to_owned()) {
+            if font.custom {
                 diagnostics.push(CaptureDiagnostic {
                     location: location(),
                     kind: DiagnosticKind::CustomFont {
@@ -2640,7 +2623,7 @@ fn root_font_diagnostics(
                     },
                 });
             }
-            if family.starts_with('.') && private_warned.insert(family.to_owned()) {
+            if family.starts_with('.') {
                 diagnostics.push(CaptureDiagnostic {
                     location: location(),
                     kind: DiagnosticKind::PrivateSystemFont {
@@ -2654,9 +2637,9 @@ fn root_font_diagnostics(
 
 /// Derive inheritance from exactly Task 11's completed capture. The returned
 /// data contains no CSS-pixel numbers and opens no package build scope.
-pub fn derive(capture: &PlannedCapture<'_>) -> Result<(DerivedLayouts, Vec<CaptureDiagnostic>)> {
+pub(crate) fn derive(capture: &PlannedCapture<'_>) -> Result<DerivedLayouts> {
     let pages = capture
-        .measurement
+        .measurement()
         .pages()
         .map(|page| convert_page(page, capture))
         .collect::<Result<Vec<_>>>()?;
@@ -2671,8 +2654,8 @@ pub fn derive(capture: &PlannedCapture<'_>) -> Result<(DerivedLayouts, Vec<Captu
         location: MeasurementLocation::Deck,
     };
     let slide_size = deck_context.check(SlideSize::from_px(
-        capture.measurement.canvas().w,
-        capture.measurement.canvas().h,
+        capture.measurement().canvas().w,
+        capture.measurement().canvas().h,
     ))?;
     // Every logical slide contributes exactly its fully revealed page. Earlier
     // pages are converted and emitted too, but never multiply mode weights.
@@ -2860,6 +2843,9 @@ pub fn derive(capture: &PlannedCapture<'_>) -> Result<(DerivedLayouts, Vec<Captu
         },
     };
     root_font_diagnostics(capture, &root, &mut diagnostics);
+    let mut combined_diagnostics = capture.diagnostics().to_vec();
+    combined_diagnostics.append(&mut diagnostics);
+    super::super::capture::deduplicate_diagnostics(&mut combined_diagnostics);
     let mut remaining = layouts.into_iter();
     let design = deck_context.check(DesignInput::new(
         slide_size,
@@ -2872,10 +2858,10 @@ pub fn derive(capture: &PlannedCapture<'_>) -> Result<(DerivedLayouts, Vec<Captu
     let overrides = pages
         .into_iter()
         .map(|page| {
-            let (index, layout) = design
-                .layouts()
-                .enumerate()
-                .find(|(_, l)| l.name() == &page.layout)
+            let ((layout_id, layout), layout_hash) = design
+                .identified_layouts()
+                .zip(&hashes)
+                .find(|((_, l), _)| l.name() == &page.layout)
                 .expect("used layout registered");
             let slots = page
                 .slots
@@ -2992,8 +2978,8 @@ pub fn derive(capture: &PlannedCapture<'_>) -> Result<(DerivedLayouts, Vec<Captu
                 .transpose()?;
             Ok(PageOverrides {
                 page: page.id,
-                layout_index: index,
-                background: if page.hash != hashes[index] {
+                layout_id,
+                background: if page.hash != *layout_hash {
                     Some(page.context.check(PngBytes::new(page.background.bytes()))?)
                 } else {
                     None
@@ -3004,13 +2990,47 @@ pub fn derive(capture: &PlannedCapture<'_>) -> Result<(DerivedLayouts, Vec<Captu
             })
         })
         .collect::<Result<_>>()?;
-    Ok((
-        DerivedLayouts {
-            design,
-            pages: overrides,
+    Ok(DerivedLayouts {
+        design,
+        pages: overrides,
+        diagnostics: combined_diagnostics,
+    })
+}
+
+#[cfg(test)]
+pub(in crate::pptx) fn decorated_fragment_fixture() -> FragmentOverrides<()> {
+    let frame = Rect {
+        x: 0,
+        y: 0,
+        width: 100,
+        height: 100,
+    };
+    let fill = Some(RgbColor::new(17, 34, 51));
+    FragmentOverrides {
+        id: "body:0".into(),
+        location: MeasurementLocation::Fragment {
+            key: "too-many-shapes".into(),
+            step: 2,
+            slot: "body".into(),
+            fragment: "body:0".into(),
+            line: Some(7),
         },
-        diagnostics,
-    ))
+        box_style: BoxInput {
+            frame: Some(frame),
+            fill,
+            border: None,
+            radius: EmuExtent::new(0).unwrap(),
+            ownership: DecorationOwnership::Shape,
+            corner_adjustment: CornerAdjustment::ZERO,
+        },
+        decorations: vec![DecorationInput {
+            frame,
+            fill,
+            border: None,
+        }],
+        content: (),
+        code: false,
+    }
 }
 
 #[cfg(test)]

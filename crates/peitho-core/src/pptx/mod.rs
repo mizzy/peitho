@@ -9,6 +9,10 @@ pub mod measure;
 pub mod package;
 pub mod slide;
 
+#[cfg(feature = "pptx-test-support")]
+#[doc(hidden)]
+pub mod test_support;
+
 /// One browser layout unit of tolerance for measured text ends and cross-fragment gaps.
 pub(super) const TEXT_END_TOLERANCE_PX: f64 = 1.0 / 64.0;
 
@@ -147,12 +151,40 @@ mod tests {
 }
 
 /// Complete native assets and retained notes bound to one derivation's pages.
-/// Core selects the native fragments; the caller only reads the resolved paths
-/// it is given. Build accepts these loaded pages without another derivation or
-/// independently supplied notes, so neither can be paired with the wrong page.
+/// Core derives all pages and selects the native fragments; the caller only
+/// reads the resolved paths it is given. Build takes no independently supplied
+/// measurement, derivation, image map or notes.
+///
+/// ```compile_fail
+/// use peitho_core::pptx::{ImageBytes, measure::FontResolvedMeasurement, capture::PlannedCapture};
+/// fn skip_capture(measurement: &FontResolvedMeasurement<'_>, capture: &PlannedCapture<'_>) {
+///     let _ = ImageBytes::load(measurement, |_| Ok(vec![]));
+/// }
+/// ```
+///
+/// ```no_run
+/// use peitho_core::pptx::{ImageBytes, measure::FontResolvedMeasurement, capture::PlannedCapture};
+/// fn skip_capture(measurement: &FontResolvedMeasurement<'_>, capture: &PlannedCapture<'_>) {
+///     let _ = ImageBytes::load(capture, |_| Ok(vec![]));
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use peitho_core::pptx::ImageBytes;
+/// fn mix_images(a: &mut ImageBytes, b: ImageBytes) {
+///     a.pages = b.pages;
+/// }
+/// ```
+///
+/// ```no_run
+/// use peitho_core::pptx::ImageBytes;
+/// fn mix_images(a: &mut ImageBytes, b: ImageBytes) {
+///     *a = b;
+/// }
+/// ```
 #[derive(Clone, Debug)]
-pub struct ImageBytes<'a> {
-    derived: &'a layout::DerivedLayouts,
+pub struct ImageBytes {
+    derived: layout::DerivedLayouts,
     pages: Vec<layout::PageOverrides<std::sync::Arc<NativeImage>>>,
 }
 
@@ -211,9 +243,17 @@ impl std::error::Error for InvalidImageBytes {
     }
 }
 
-impl<'a> ImageBytes<'a> {
+impl ImageBytes {
     pub fn load(
-        derived: &'a layout::DerivedLayouts,
+        capture: &capture::PlannedCapture<'_>,
+        read: impl FnMut(&crate::ResolvedImagePath) -> std::io::Result<Vec<u8>>,
+    ) -> Result<Self, PackageBuildError> {
+        let derived = layout::derive(capture).map_err(PackageBuildError::Derivation)?;
+        Self::load_derived(derived, read).map_err(PackageBuildError::Image)
+    }
+
+    fn load_derived(
+        derived: layout::DerivedLayouts,
         mut read: impl FnMut(&crate::ResolvedImagePath) -> std::io::Result<Vec<u8>>,
     ) -> Result<Self, InvalidImageBytes> {
         let mut images = std::collections::BTreeMap::<String, std::sync::Arc<NativeImage>>::new();
@@ -253,7 +293,8 @@ impl<'a> ImageBytes<'a> {
     }
 }
 
-/// Package bytes and structured emission diagnostics.
+/// Package bytes and all export diagnostics, in deterministic stage order:
+/// planning/capture, derivation, then emission. The CLI can render this as is.
 #[derive(Debug)]
 pub struct PptxOutput {
     pub bytes: Vec<u8>,
@@ -262,6 +303,8 @@ pub struct PptxOutput {
 
 #[derive(Debug)]
 pub enum PackageBuildError {
+    Derivation(layout::LayoutDerivationError),
+    Image(InvalidImageBytes),
     Design(crate::BuildError),
     Slide(slide::SlideEmissionError),
     Package(zip::result::ZipError),
@@ -269,6 +312,8 @@ pub enum PackageBuildError {
 impl std::fmt::Display for PackageBuildError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Derivation(e) => e.fmt(f),
+            Self::Image(e) => e.fmt(f),
             Self::Design(e) => e.fmt(f),
             Self::Slide(e) => e.fmt(f),
             Self::Package(e) => e.fmt(f),
@@ -278,6 +323,8 @@ impl std::fmt::Display for PackageBuildError {
 impl std::error::Error for PackageBuildError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(match self {
+            Self::Derivation(e) => e,
+            Self::Image(e) => e,
             Self::Design(e) => e,
             Self::Slide(e) => e,
             Self::Package(e) => e,
@@ -287,16 +334,13 @@ impl std::error::Error for PackageBuildError {
 
 /// Build design and slides from one derivation within one package scope.
 /// Pages and inherited placeholders cannot be paired across separate designs.
-pub fn build(images: &ImageBytes<'_>) -> Result<PptxOutput, PackageBuildError> {
-    let derived = images.derived;
+pub fn build(images: &ImageBytes) -> Result<PptxOutput, PackageBuildError> {
+    let derived = &images.derived;
     design::build(derived.design(), |mut package, parts| {
         let build = || {
             let mut emitter = slide::SlideEmitter::default();
             for page in &images.pages {
-                let layout = parts
-                    .layouts()
-                    .nth(page.layout_index())
-                    .expect("derived layout index");
+                let layout = parts.layout(page.layout_id());
                 emitter
                     .emit(
                         &mut package,
@@ -307,7 +351,8 @@ pub fn build(images: &ImageBytes<'_>) -> Result<PptxOutput, PackageBuildError> {
                     .map_err(PackageBuildError::Slide)?;
             }
             let bytes = package.finish().map_err(PackageBuildError::Package)?;
-            let mut diagnostics = emitter.into_diagnostics();
+            let mut diagnostics = derived.diagnostics().to_vec();
+            diagnostics.extend(emitter.into_diagnostics());
             capture::deduplicate_diagnostics(&mut diagnostics);
             Ok(PptxOutput { bytes, diagnostics })
         };

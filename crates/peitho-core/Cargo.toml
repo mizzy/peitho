@@ -6,6 +6,8 @@ license.workspace = true
 
 [features]
 ts-bindings = ["dep:ts-rs"]
+# Raw capture mutations and independent package halves are only for tests.
+pptx-test-support = []
 
 [dependencies]
 html-escape.workspace = true
@@ -28,6 +30,7 @@ walkdir.workspace = true
 zip.workspace = true
 
 [dev-dependencies]
+peitho-core = { path = ".", features = ["pptx-test-support"] }
 roxmltree.workspace = true
 tempfile.workspace = true
 ts-rs.workspace = true

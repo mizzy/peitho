@@ -35,6 +35,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      # Check the production feature set (pptx-test-support off).
+      - run: cargo clippy -p peitho -p peitho-core -- -D warnings
       - run: cargo fmt --all --check
 
   e2e:

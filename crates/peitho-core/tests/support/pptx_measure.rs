@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+use peitho_core::pptx::test_support::{self, CaptureResults};
 use peitho_core::{
     code_images::{EmbedRenderParams, EmbedRenderer, OEmbedFetcher, SvgRunner},
     domain::CodeImageCommand,
@@ -11,8 +12,9 @@ use peitho_core::{
 use serde_json::{json, Value};
 
 use peitho_core::pptx::capture::{
-    BackgroundPng, CaptureOperation, CapturePlan, CaptureResults, FontProbeReport, FontScript,
-    FontUsage, PngImage, PptxCaptureClip, PptxDecorationDiagnostic, PptxDecorationKind, RasterPng,
+    BackgroundCapture, BackgroundPng, CaptureOperation, CapturePlan, FontProbeReport, FontScript,
+    FontUsage, PngImage, PptxCaptureClip, PptxDecorationDiagnostic, PptxDecorationKind,
+    RasterCapture, RasterPng,
 };
 
 struct NoExternal;
@@ -327,6 +329,42 @@ pub fn capture_png_color(width: u32, height: u32, rgba: bool, color: [u8; 4]) ->
 }
 
 pub fn capture_results(plan: &CapturePlan<'_>) -> CaptureResults {
+    capture_results_with(
+        plan,
+        |_| RasterPng {
+            clip: PptxCaptureClip {
+                x: 16.0,
+                y: 32.0,
+                width: 620.0,
+                height: 120.0,
+            },
+            png: capture_png(620, 120, true),
+        },
+        |background| BackgroundPng {
+            clip: PptxCaptureClip {
+                x: 0.0,
+                y: 0.0,
+                width: 1280.0,
+                height: 720.0,
+            },
+            png: capture_png(1280, 720, false),
+            diagnostics: vec![PptxDecorationDiagnostic {
+                key: background.id.key.clone(),
+                step: background.id.step,
+                slot: Some("body".into()),
+                fragment: Some("body:0".into()),
+                kind: PptxDecorationKind::Gradient,
+                detail: None,
+            }],
+        },
+    )
+}
+
+pub fn capture_results_with(
+    plan: &CapturePlan<'_>,
+    mut raster_png: impl FnMut(&RasterCapture) -> RasterPng,
+    mut background_png: impl FnMut(&BackgroundCapture) -> BackgroundPng,
+) -> CaptureResults {
     let mut results = CaptureResults::default();
     for operation in plan.operations() {
         match operation {
@@ -349,40 +387,14 @@ pub fn capture_results(plan: &CapturePlan<'_>) -> CaptureResults {
                 );
             }
             CaptureOperation::Raster(raster) => {
-                results.rasters.insert(
-                    raster.id.clone(),
-                    RasterPng {
-                        clip: PptxCaptureClip {
-                            x: 16.0,
-                            y: 32.0,
-                            width: 620.0,
-                            height: 120.0,
-                        },
-                        png: capture_png(620, 120, true),
-                    },
-                );
+                results
+                    .rasters
+                    .insert(raster.id.clone(), raster_png(raster));
             }
             CaptureOperation::Background(background) => {
-                results.backgrounds.insert(
-                    background.id.clone(),
-                    BackgroundPng {
-                        clip: PptxCaptureClip {
-                            x: 0.0,
-                            y: 0.0,
-                            width: 1280.0,
-                            height: 720.0,
-                        },
-                        png: capture_png(1280, 720, false),
-                        diagnostics: vec![PptxDecorationDiagnostic {
-                            key: background.id.key.clone(),
-                            step: background.id.step,
-                            slot: Some("body".into()),
-                            fragment: Some("body:0".into()),
-                            kind: PptxDecorationKind::Gradient,
-                            detail: None,
-                        }],
-                    },
-                );
+                results
+                    .backgrounds
+                    .insert(background.id.clone(), background_png(background));
             }
         }
     }
@@ -538,8 +550,8 @@ pub fn mixed() -> PptxMeasurement {
 /// Fixture byte reader; selection and deduplication belong to core.
 pub fn image_bytes(
     derived: &peitho_core::pptx::layout::DerivedLayouts,
-) -> peitho_core::pptx::ImageBytes<'_> {
-    peitho_core::pptx::ImageBytes::load(derived, read_image_bytes).unwrap()
+) -> peitho_core::pptx::ImageBytes {
+    test_support::load_images(derived, read_image_bytes).unwrap()
 }
 
 pub fn read_image_bytes(src: &ResolvedImagePath) -> std::io::Result<Vec<u8>> {
