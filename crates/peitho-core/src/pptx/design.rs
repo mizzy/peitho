@@ -12,6 +12,7 @@ use crate::Result;
 
 pub(super) const SLIDE_NUMBER_NAME: &str = "Slide number";
 pub(super) const NOTES_BODY_INDEX: u32 = 1;
+pub(super) const NOTES_BODY_NAME: &str = "Notes body";
 
 /// A rejected value at the boundary into the typed design model.
 #[derive(Clone, Debug, PartialEq, Eq)]

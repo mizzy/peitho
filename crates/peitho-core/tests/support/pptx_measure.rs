@@ -452,7 +452,7 @@ pub fn rich() -> PptxMeasurement {
         fragment("image:1", json!({"kind": "raster"})),
         fragment("image:2", json!({"kind": "raster"})),
     ]);
-    p["pageNumber"] = json!({"rect": rect(), "text": "1 / 1", "style": style(), "align":"right", "linePitchPx":23.25});
+    p["pageNumber"] = json!({"rect": rect(), "text": {"prefix":"", "number":"1", "suffix":" / 1"}, "style": style(), "align":"right", "linePitchPx":23.25});
     p["slots"][1]["fragments"][2]["rect"]["w"] = json!(600.0);
     p["slots"][1]["fragments"][2]["rect"]["h"] = json!(77.25);
     // Cells use their own measured row/column boxes, not the table's box.
@@ -549,4 +549,132 @@ pub fn read_image_bytes(src: &ResolvedImagePath) -> std::io::Result<Vec<u8>> {
         "assets/0123456789abcdef-native.gif" => Ok(b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;".to_vec()),
         _ => Err(std::io::Error::new(std::io::ErrorKind::NotFound, src.as_str())),
     }
+}
+
+pub const URL_PROBES: [(&str, &str); 11] = [
+    (
+        "https://example.com/a[1]?q=[x]",
+        "https://example.com/a%5B1%5D?q=%5Bx%5D",
+    ),
+    ("https://example.com/%zz", "https://example.com/%25zz"),
+    ("https://example.com/#a#b", "https://example.com/#a%23b"),
+    ("https://[::1]:8080/a[1]", "https://[::1]:8080/a%5B1%5D"),
+    (
+        "https://us%er@example.com/a",
+        "https://us%25er@example.com/a",
+    ),
+    ("https://u:p%@example.com/a", "https://u:p%25@example.com/a"),
+    (
+        "https://user%41@example.com/a",
+        "https://user%41@example.com/a",
+    ),
+    ("https://u%az@example.com/a", "https://u%25az@example.com/a"),
+    ("https://u%@example.com/a", "https://u%25@example.com/a"),
+    ("https://example.com/%az", "https://example.com/%25az"),
+    ("https://example.com/a%", "https://example.com/a%25"),
+];
+
+pub fn links_numbers_notes_source(steps: bool) -> String {
+    let probes = URL_PROBES
+        .iter()
+        .enumerate()
+        .map(|(i, (href, _))| format!("[Probe {i}](<{href}>)"))
+        .collect::<Vec<_>>()
+        .join("  \n");
+    format!("---\npage_numbers: current_of_total\npublic_reveal: {}\n---\n# Links\n\n{probes}  \n[Mail](mailto:speaker@example.com)  \n[Relative](../deck)  \n[Fragment](#local)  \n[Unsupported](custom:target)  \n[Duplicate](<https://example.com/a[1]?q=[x]>)\n\n| Link |\n| ---- |\n| [Cell](https://example.com/cell) |\n\n- [List](tel:+1234)\n\n::: {{reveal}}\n\n[Later](https://example.com/later)\n\n:::\n\n```\nCode\n```\n\n<!-- First <&> note\n\nSecond note -->\n\n---\n\n<!-- {{\"page_number\":false}} -->\n# Hidden\n\nNo number.\n\n<!-- Hidden notes -->\n\n---\n\n# Last\n\nNo notes.\n", if steps {"steps"} else {"final"})
+}
+
+pub fn links_numbers_notes(steps: bool) -> PptxMeasurement {
+    let linked = |text: &str, href: &str| {
+        let mut r = run(text);
+        r["href"] = json!(href);
+        r["style"]["color"] = color(170, 20, 50, 1.0);
+        r["style"]["highlight"] = color(250, 240, 20, 1.0);
+        r
+    };
+    let mut p = paragraph("");
+    p["runs"] = json!(URL_PROBES
+        .iter()
+        .enumerate()
+        .map(|(i, (href, _))| linked(&format!("Probe {i}"), href))
+        .chain([
+            linked("Mail", "mailto:speaker@example.com"),
+            linked("Relative", "../deck"),
+            linked("Fragment", "#local"),
+            linked("Unsupported", "custom:target"),
+            linked("Duplicate", URL_PROBES[0].0),
+        ])
+        .collect::<Vec<_>>());
+    for (index, run) in p["runs"].as_array_mut().unwrap().iter_mut().enumerate() {
+        run["breakBefore"] = json!(usize::from(index > 0));
+    }
+    let mut cell = paragraph("");
+    cell["runs"] = json!([linked("Cell", "https://example.com/cell")]);
+    let table = json!({"kind":"table", "columns":[400.0], "rows":[
+        {"heightPx":40.0,"cells":[{"rect":{"x":40,"y":420,"w":400,"h":40},"padding":{"l":0,"t":0,"r":0,"b":0},"fill":null,"borders":[null,null,null,null],"paragraphs":[paragraph("Link")]}]},
+        {"heightPx":40.0,"cells":[{"rect":{"x":40,"y":460,"w":400,"h":40},"padding":{"l":0,"t":0,"r":0,"b":0},"fill":null,"borders":[null,null,null,null],"paragraphs":[cell]}]},
+    ]});
+    let mut table = fragment("body:1", table);
+    table["rect"] = json!({"x":40,"y":420,"w":400,"h":80});
+    let mut list = item("List", 0, false, None);
+    list["runs"] = json!([linked("List", "tel:+1234")]);
+    let mut list = fragment("body:2", json!({"kind":"text","paragraphs":[list]}));
+    list["rect"] = json!({"x":40,"y":530,"w":600,"h":40});
+    let mut later = paragraph("");
+    later["runs"] = json!([linked("Later", "https://example.com/later")]);
+    let mut later = fragment("body:3", json!({"kind":"text","paragraphs":[later]}));
+    later["rect"] = json!({"x":40,"y":580,"w":600,"h":40});
+    let mut code = paragraph("Code");
+    // Measured runs take the same checked hyperlink path even in code.
+    code["runs"] = json!([linked("Code", "https://example.com/code")]);
+    let mut pages = Vec::new();
+    for step in if steps { vec![0, 1] } else { vec![1] } {
+        let mut body = vec![
+            fragment("body:0", json!({"kind":"text","paragraphs":[p.clone()]})),
+            table.clone(),
+            list.clone(),
+        ];
+        if step == 1 {
+            body.push(later.clone());
+        }
+        let mut page = page(
+            "links",
+            step,
+            body,
+            vec![fragment(
+                "code:0",
+                json!({"kind":"text","paragraphs":[code.clone()]}),
+            )],
+        );
+        page["slots"][1]["frame"] = json!({"x":40,"y":100,"w":680,"h":520});
+        page["slots"][1]["fragments"][0]["rect"] = json!({"x":40,"y":100,"w":680,"h":272.79});
+        page["slots"][2]["frame"] = json!({"x":800,"y":100,"w":400,"h":100});
+        page["slots"][2]["fragments"][0]["rect"] = json!({"x":800,"y":100,"w":400,"h":30.31});
+        page["pageNumber"] = json!({"rect":{"x":1100.5,"y":680.25,"w":100.25,"h":23.25},"text":{"prefix":"","number":"1","suffix":" / 3"},"style":style(),"align":"right","linePitchPx":23.25});
+        pages.push(page);
+    }
+    pages.push(page(
+        "hidden",
+        0,
+        vec![fragment("body:0", text("No number."))],
+        vec![],
+    ));
+    let mut last = page(
+        "last",
+        0,
+        vec![fragment("body:0", text("No notes."))],
+        vec![],
+    );
+    last["pageNumber"] = json!({"rect":{"x":1090.25,"y":670.5,"w":110.5,"h":25},"text":{"prefix":"","number":"3","suffix":" / 3"},"style":style(),"align":"center","linePitchPx":24.25});
+    last["pageNumber"]["style"]["sizePx"] = json!(25.5);
+    pages.push(last);
+    for page in &mut pages {
+        page["slots"][0]["frame"] = json!({"x":40,"y":20,"w":1160,"h":50});
+        page["slots"][0]["fragments"][0]["rect"] = json!({"x":40,"y":20,"w":1160,"h":30.31});
+        if page["key"] != "links" {
+            page["slots"][1]["frame"] = json!({"x":40,"y":100,"w":1160,"h":300});
+            page["slots"][1]["fragments"][0]["rect"] = json!({"x":40,"y":100,"w":1160,"h":30.31});
+        }
+    }
+    measurement(pages)
 }

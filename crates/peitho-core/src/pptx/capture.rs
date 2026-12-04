@@ -9,7 +9,7 @@ use super::{
     measure::{
         fragment_location, FontResolution, FontResolvedMeasurement, InvalidMeasurement,
         MeasuredRunStyle, MeasurementLocation, Rect, ResolvedFont, ValidatedContent,
-        ValidatedMeasurement, ValidatedPage, ValidatedParagraph,
+        ValidatedMeasurement, ValidatedPage,
     },
 };
 
@@ -474,30 +474,19 @@ impl<'a> CapturePlan<'a> {
                         slot.name().as_str(),
                         fragment.id(),
                     );
-                    match fragment.content() {
-                        ValidatedContent::Text { paragraphs, .. } => {
-                            collect_paragraphs(
-                                paragraphs,
-                                &location,
-                                &mut characters,
-                                &mut diagnostics,
-                            );
-                        }
-                        ValidatedContent::Table { rows, .. } => {
-                            for row in rows {
-                                for cell in row.cells() {
-                                    for paragraph in cell.paragraphs() {
-                                        collect_paragraphs(
-                                            std::slice::from_ref(paragraph),
-                                            &location,
-                                            &mut characters,
-                                            &mut diagnostics,
-                                        );
-                                    }
-                                }
+                    for run in fragment.runs() {
+                        collect_characters(run.style(), run.text(), &location, &mut characters);
+                        if let Some(diagnostic) = run.plain_text_link_diagnostic(&location) {
+                            if !diagnostics.contains(&diagnostic) {
+                                diagnostics.push(diagnostic);
                             }
                         }
-                        ValidatedContent::FramelessText | ValidatedContent::Picture { .. } => (),
+                    }
+                    match fragment.content() {
+                        ValidatedContent::Text { .. }
+                        | ValidatedContent::Table { .. }
+                        | ValidatedContent::FramelessText
+                        | ValidatedContent::Picture { .. } => (),
                         ValidatedContent::Raster { table_reason, .. } => {
                             rasters.push(RasterCapture {
                                 id: PptxRasterIdentity {
@@ -525,7 +514,12 @@ impl<'a> CapturePlan<'a> {
                 step: page.step(),
             };
             if let Some(number) = page.page_number() {
-                collect_characters(&number.style, &number.text, &location, &mut characters);
+                collect_characters(
+                    &number.style,
+                    &number.text.plain_text(),
+                    &location,
+                    &mut characters,
+                );
             } else if page.page_number_enabled() {
                 let (pages, _) = missing_page_numbers.get_or_insert((0, location));
                 *pages += 1;
@@ -801,24 +795,6 @@ fn east_asian(character: char) -> bool {
         | '\u{1aff0}'..='\u{1b2ff}' | '\u{1f200}'..='\u{1f2ff}' | '\u{20000}'..='\u{323af}')
 }
 
-fn collect_paragraphs<'a>(
-    paragraphs: &[ValidatedParagraph<'a>],
-    location: &MeasurementLocation,
-    characters: &mut ProbeCharacters<'a>,
-    diagnostics: &mut Vec<CaptureDiagnostic>,
-) {
-    for paragraph in paragraphs {
-        for run in paragraph.runs() {
-            collect_characters(run.style(), run.text(), location, characters);
-            if let Some(diagnostic) = run.plain_text_link_diagnostic(location) {
-                if !diagnostics.contains(&diagnostic) {
-                    diagnostics.push(diagnostic);
-                }
-            }
-        }
-    }
-}
-
 struct FontCoverage {
     character_count: usize,
     least_styled: (bool, bool),
@@ -998,6 +974,7 @@ pub(super) fn deduplicate_diagnostics(diagnostics: &mut Vec<CaptureDiagnostic>) 
             MeasurementLocation::Deck => (),
             MeasurementLocation::Page { step, .. }
             | MeasurementLocation::PageNumber { step, .. }
+            | MeasurementLocation::NotesBody { step, .. }
             | MeasurementLocation::Slot { step, .. } => *step = 0,
             MeasurementLocation::Fragment { step, line, .. } => {
                 *step = 0;
@@ -1075,6 +1052,29 @@ fn decoration_location(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notes_diagnostics_deduplicate_steps_without_colliding_with_a_real_slot() {
+        let notes = MeasurementLocation::notes_body("one", 1);
+        let slot = MeasurementLocation::slot("one", 0, "Notes body");
+        let mut diagnostics: Vec<_> = [
+            notes.clone(),
+            MeasurementLocation::notes_body("one", 2),
+            slot.clone(),
+        ]
+        .into_iter()
+        .map(|location| CaptureDiagnostic {
+            location,
+            kind: DiagnosticKind::ForbiddenXmlCharacters {
+                characters: vec!['\u{b}'],
+            },
+        })
+        .collect();
+        deduplicate_diagnostics(&mut diagnostics);
+        assert_eq!(diagnostics.len(), 2);
+        assert_eq!(diagnostics[0].location, notes);
+        assert_eq!(diagnostics[1].location, slot);
+    }
 
     #[test]
     fn adjacent_list_warnings_keep_first_context_once_per_logical_slide_and_slot() {

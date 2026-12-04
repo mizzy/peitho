@@ -33,6 +33,7 @@ pub(super) fn font_probe_expression(probe: &FontProbe) -> String {
     let (key, step) = match &probe.id.location {
         MeasurementLocation::Page { key, step }
         | MeasurementLocation::PageNumber { key, step }
+        | MeasurementLocation::NotesBody { key, step }
         | MeasurementLocation::Slot { key, step, .. }
         | MeasurementLocation::Fragment { key, step, .. } => (key.as_str(), *step),
         MeasurementLocation::Deck => ("", 0),

@@ -829,7 +829,7 @@ renderer reads `public_reveal`" sentence is updated in the same PR.
 
 - parts are added only through typed methods (`add_layout(master, …)`,
   `add_slide(layout, …)`, `add_notes(slide, …)`, and, on the writer of the
-  part being created, `add_media(bytes, kind)` / `add_external_hyperlink(url)`)
+  part being created, `add_media(bytes, kind)` / `add_external_hyperlink(&RelationshipTarget)`)
   that **require the owning part**; the relationship is created in the same
   call, so an orphan part cannot be constructed;
 - `[Content_Types].xml` and every `_rels/*.rels` are **derived** at

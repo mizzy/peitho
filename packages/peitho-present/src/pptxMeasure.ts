@@ -156,6 +156,12 @@
  *   read as an attribute. Rust marks capture-only roots (math, cards, SVG/WebP)
  *   with data-peitho-pptx-raster on the element carrying data-peitho-frag.
  *   The page alone classifies CSS clips and non-tiling tables for raster capture.
+ *   A native table's fragment rect is the union of its cell rects: the grid whose
+ *   edges centre the DrawingML borders. A collapsed table's border box may extend
+ *   by half the widest outer cell border on each side (plus the shared tolerance).
+ *   Separate tables still require cells to tile the whole table box. Capture
+ *   records DOM border boxes privately and also guards this same native grid;
+ *   transferred cell border colours hide the entire stroke, including its outsets.
  *   Filename-required captures are annotated by Rust; no actual-font resolution happens here.
  * - Existing pre/code, .code-title, table, list, blockquote and footnote markup
  *   supplies paragraph boundaries. Nested tables flatten in row/cell order. Only
@@ -202,10 +208,15 @@
  *   the glyph rects captured before insertion.
  *   Only cell-origin subtraction rounds negative offsets above -1/32px to zero
  *   (computed padding 8.8px vs layout 8.796875px).
- * - A page-number candidate is a measurable root ::before/::after whose text
- *   contains the root's data-peitho-page-number as a whole numeric token, plus
- *   data-peitho-page-total when present. Exactly one is reported; zero or two
- *   means null. Only absolute, untransformed block-flow pseudos with supported
+ * - A page-number candidate is a measurable root ::before/::after that uses
+ *   data-peitho-page-number exactly once. Synchronously swap that attribute for
+ *   a sentinel absent from the original content, read fresh computed content,
+ *   and restore it before any geometry read. Capture's transition suppression
+ *   spans the swap and a restored-layout flush, then restores the cascade.
+ *   The sentinel identifies the exact
+ *   {prefix, number, suffix}; data-peitho-page-total stays literal text. Missing
+ *   or repeated sentinels and unresolved content mean null. Exactly one candidate
+ *   is reported; zero or two means null. Only absolute, untransformed block-flow pseudos with supported
  *   ltr text alignment, used-px left/top/width/height and quoted-string content
  *   are supported. They use
  *   the padding edge of a root that establishes an absolute containing block
@@ -240,7 +251,7 @@ import type { Rect } from "../../../bindings/Rect";
 import { waitForImages } from "./imagesReady";
 import { guardMeasurementProbes, measureLineBoxes, hasDisplacedInlineAncestor, textLineGeometry } from "./pptxLineBoxes";
 import type { LineBox, ParagraphSource } from "./pptxLineBoxes";
-import { beginPptxMeasurement, completePptxMeasurement, failPptxMeasurement, recordCaptureGuard,
+import { beginPptxMeasurement, completePptxMeasurement, failPptxMeasurement, recordCaptureGuard, withoutPptxTransitions,
   ERROR, REVEAL_HIDDEN, CAPTURE_KEEP } from "./pptxCapture";
 import type { RecordedPage, RecordedElement, RecordedPaint, RecordedPseudo, RecordedFragment, PaintProperty, PptxDecorationDiagnostic } from "./pptxCapture";
 export { preparePptxBackground, isolatePptxRaster, restorePptxRaster } from "./pptxCapture";
@@ -700,10 +711,10 @@ class Measurement {
     return this.relative(element.getBoundingClientRect());
   }
 
-  private relative(rect: DOMRect): Rect {
+  private relative(rect: DOMRect, origin = this.origin): Rect {
     const values = [rect.left, rect.top, rect.width, rect.height];
     if (values.some((value) => !Number.isFinite(value))) throw new Error("Non-finite DOM rectangle");
-    return { x: rect.left - this.origin.left, y: rect.top - this.origin.top, w: rect.width, h: rect.height };
+    return { x: rect.left - origin.left, y: rect.top - origin.top, w: rect.width, h: rect.height };
   }
 
   private generatesBox(element: Element): boolean {
@@ -783,12 +794,14 @@ class Measurement {
         throw new Error("picture fragment root must contain exactly one img");
       }
       let content: MeasuredContent;
-      let pictureRect: Rect | undefined;
+      let nativeRect: Rect | undefined;
       if (raster) content = { kind: "raster" };
       else if (source.roots.length === 1 && element.matches("table")) {
         const table = element as HTMLTableElement;
-        const tableReason = this.tableRasterReason(table);
+        const grid = this.tableGrid(table);
+        const tableReason = this.tableRasterReason(table, grid);
         content = tableReason === null ? this.table(table, walker) : { kind: "raster", tableReason };
+        if (tableReason === null && grid !== null) nativeRect = grid;
       } else if (images.length) {
         if (!source.roots.every((root) => root.matches("img") || root.querySelector("img"))) {
           throw new Error("picture fragment roots must contain exactly one img");
@@ -801,7 +814,7 @@ class Measurement {
         const picture = this.picture(images[0] as HTMLImageElement);
         if (picture === null) content = { kind: "raster" };
         else {
-          pictureRect = picture.rect;
+          nativeRect = picture.rect;
           content = { kind: "picture", src, opacity: this.opacity(images[0]), crop: picture.crop,
             cornerRadius: { px: picture.radius } };
         }
@@ -820,7 +833,7 @@ class Measurement {
       }
       const bounds = union(rects);
       const hidden = walker.unpainted || source.roots.some((root) => !this.painted(root));
-      const painted = pictureRect ?? bounds;
+      const painted = nativeRect ?? bounds;
       const rect = hidden || painted === null || painted.w <= 0 || painted.h <= 0 ? null : painted;
       if (content.kind === "text") {
         if (rect === null) content.paragraphs = [];
@@ -1126,7 +1139,9 @@ class Measurement {
       }
     }
     const label = `PPTX page ${this.capturePage.key} step ${this.capturePage.step} slot ${this.captureSlot} fragment ${source.id}`;
-    for (const root of source.roots) recordCaptureGuard(this.capturePage, label, root);
+    const origin = this.origin;
+    for (const root of source.roots) recordCaptureGuard(this.capturePage, label, root, false,
+      measured.content.kind === "table" ? () => this.tableGrid(root as HTMLTableElement, origin) : undefined);
     for (const range of source.ranges) recordCaptureGuard(this.capturePage, label, range);
     const records: RecordedElement[] = [];
     const fragment: RecordedFragment = { slot: this.captureSlot, measured, roots: source.roots, elements: records,
@@ -1218,7 +1233,7 @@ class Measurement {
   private emptyBox(): BoxStyle { return { fill: null, border: null, radiusPx: 0, ownership: "shape" }; }
 
   /** The single native-table classifier; raster reasons stay attached to the wire value. */
-  private tableRasterReason(table: HTMLTableElement): TableRasterReason | null {
+  private tableRasterReason(table: HTMLTableElement, grid: Rect | null): TableRasterReason | null {
     if (this.clippedOrTransformed(this.rect(table), table)) return "clippedOrTransformed";
     const collapsed = this.style(table).borderCollapse === "collapse";
     const edges = (element: Element) => {
@@ -1252,7 +1267,7 @@ class Measurement {
     if (unsupportedPaint || structural.some(({ borders }) => borders.some(({ line }) => line))) {
       return "unsupportedCellBorders";
     }
-    if (!this.tableTiles(table)) return "nonTilingCells";
+    if (!this.tableTiles(table, grid, collapsed)) return "nonTilingCells";
     // Hidden structural sides also suppress coincident cell lines. Match the
     // measured edge segments, including the sides of row/column groups.
     const segments = (element: Element): number[][] => {
@@ -1285,15 +1300,35 @@ class Measurement {
     return null;
   }
 
-  /** Native cells must tile the entire frame. */
-  private tableTiles(table: HTMLTableElement): boolean {
-    const frame = this.rect(table);
+  /** The single native table frame definition, also read by the capture guard. */
+  private tableGrid(table: HTMLTableElement, origin = this.origin): Rect | null {
+    return union(Array.from(table.rows).flatMap(row =>
+      Array.from(row.cells, cell => this.relative(cell.getBoundingClientRect(), origin))));
+  }
+
+  /** Cells tile the grid; only collapsed outer strokes may grow the table box. */
+  private tableTiles(table: HTMLTableElement, frame: Rect | null, collapsed: boolean): boolean {
+    if (frame === null) return false;
     const rows = Array.from(table.rows);
     const near = (a: number, b: number): boolean => Math.abs(a - b) <= GEOMETRY_TOLERANCE_PX;
+    const outer = [rows.flatMap(row => Array.from(row.cells).slice(0, 1)), Array.from(rows[0]?.cells ?? []),
+      rows.flatMap(row => Array.from(row.cells).slice(-1)), Array.from(rows.at(-1)?.cells ?? [])];
+    const slack = outer.map((cells, side) => collapsed ? Math.max(0, ...cells.map(cell => {
+      const css = this.style(cell);
+      return ["none", "hidden"].includes(css[`border${SIDES[side]}Style`]) ? 0
+        : px(css[`border${SIDES[side]}Width`], "collapsed outer border width") / 2;
+    })) : 0);
+    const box = this.rect(table);
+    const outsets = [frame.x-box.x, frame.y-box.y, box.x+box.w-frame.x-frame.w, box.y+box.h-frame.y-frame.h];
+    // Padding, spacing and a table border still prevent separate cells tiling
+    // their table box. Collapsed paint only explains outward half-border slack.
+    if (outsets.some((value, side) => value < -GEOMETRY_TOLERANCE_PX
+      || value > slack[side] + GEOMETRY_TOLERANCE_PX)) return false;
     let y = frame.y;
     const columns = Array.from(rows[0]?.cells ?? [], cell => this.rect(cell).w);
     if (!columns.length || !near(columns.reduce((a,b) => a+b, 0), frame.w)) return false;
     for (const row of rows) {
+      if (!row.cells.length) return false;
       const rowRect = this.rect(row);
       if (!near(rowRect.y, y) || !near(rowRect.h, this.rect(row.cells[0]).h)
         || row.cells.length !== columns.length) return false;
@@ -1741,10 +1776,33 @@ class Measurement {
     return align as MeasuredParagraph["align"];
   }
 
+  private pageNumberText(pseudo: string, number: string): MeasuredPageNumber["text"] | null {
+    const original = quotedContent(this.pseudoStyle(this.slide, pseudo).content);
+    if (original === null) return null;
+    // Choose a token absent from the evaluated theme text. Only attr(number)
+    // can introduce it; a literal number or an unresolved counter cannot.
+    let sentinel = "\uE000peitho-page-number\uE001";
+    while (original.includes(sentinel)) sentinel += "\uE001";
+    const marked = withoutPptxTransitions(this.capturePage, () => {
+      try {
+        this.slide.setAttribute("data-peitho-page-number", sentinel);
+        // Bypass the style cache, and read only content during the synchronous swap.
+        return quotedContent(this.win.getComputedStyle(this.slide, pseudo).content);
+      } finally {
+        this.slide.setAttribute("data-peitho-page-number", number);
+      }
+    });
+    if (marked === null) return null;
+    const parts = marked.split(sentinel);
+    if (parts.length !== 2) return null;
+    const [prefix, suffix] = parts;
+    if (prefix + number + suffix !== original) return null;
+    return { prefix, number, suffix };
+  }
+
   private pageNumber(): MeasuredPageNumber | null {
     const number = this.slide.getAttribute("data-peitho-page-number");
     if (number === null || !number.trim()) return null;
-    const total = this.slide.getAttribute("data-peitho-page-total");
     const rootStyle = this.style(this.slide);
     const candidates: Array<{ measured: MeasuredPageNumber; pseudo: RecordedPseudo }> = [];
     for (const pseudo of ["::before", "::after"] as const) {
@@ -1759,9 +1817,8 @@ class Measurement {
         .some((value) => value && value !== "none")) continue;
       const values = [style.left, style.top, style.width, style.height];
       if (values.some((value) => !/^-?(?:\d+(?:\.\d*)?|\.\d+)px$/.test(value))) continue;
-      const text = quotedContent(style.content);
-      if (text === null || !hasNumericToken(text, number)
-        || (total !== null && !hasNumericToken(text, total))) continue;
+      const text = this.pageNumberText(pseudo, number);
+      if (text === null) continue;
       const [left, top, width, height] = values.map((value) => px(value, "page number geometry"));
       const extras = SIDES.map((side) => px(style[`padding${side}`], "page number padding")
         + px(style[`border${side}Width`], "page number border"));
@@ -1790,10 +1847,6 @@ class Measurement {
       slot: null, fragment: null, kind: "page-number-decoration" });
     return candidate.measured;
   }
-}
-
-function hasNumericToken(text: string, value: string): boolean {
-  return /^\d+$/.test(value) && (text.match(/\d+/g)?.includes(value) ?? false);
 }
 
 /** CSS quoted strings only; unresolved counter()/attr()/url() cannot be measured. */

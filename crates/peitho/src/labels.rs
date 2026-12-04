@@ -441,6 +441,44 @@ mod tests {
     }
 
     #[test]
+    fn pptx_notes_body_location_cannot_collide_with_a_layout_slot() {
+        use peitho_core::pptx::{
+            capture::{CaptureDiagnostic, DiagnosticKind},
+            measure::MeasurementLocation,
+        };
+        let notes = MeasurementLocation::NotesBody {
+            key: "slide".into(),
+            step: 2,
+        };
+        let slot = MeasurementLocation::Slot {
+            key: "slide".into(),
+            step: 2,
+            slot: "Notes body".into(),
+        };
+        assert_ne!(notes, slot);
+        for style in [LabelStyle::PLAIN, LabelStyle::COLORED] {
+            for (location, expected) in [
+                (notes.clone(), "slide 'slide' step 2, speaker notes"),
+                (slot.clone(), "slide 'slide' step 2, slot 'Notes body'"),
+            ] {
+                let diagnostic = CaptureDiagnostic {
+                    location,
+                    kind: DiagnosticKind::ForbiddenXmlCharacters {
+                        characters: vec!['\u{b}'],
+                    },
+                };
+                assert_eq!(
+                    render_pptx_diagnostic(&diagnostic, style),
+                    format!(
+                        "{}{expected}: removed characters forbidden in XML 1.0: U+000B",
+                        style.note()
+                    )
+                );
+            }
+        }
+    }
+
+    #[test]
     fn plain_style_emits_bare_labels() {
         assert_eq!(LabelStyle::PLAIN.note(), "note: ");
         assert_eq!(LabelStyle::PLAIN.help(), "help: ");

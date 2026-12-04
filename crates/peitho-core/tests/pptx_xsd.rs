@@ -743,3 +743,182 @@ fn pptx_xsd_checksums_reject_changed_missing_and_unlisted_schemas() {
         assert!(error.contains(path), "{mutation}: {error}");
     }
 }
+
+#[test]
+fn pptx_relationship_targets_follow_component_grammar_and_validate_as_any_uri() {
+    use peitho_core::pptx::links::{classify_link, LinkTarget};
+
+    let mut probes: Vec<(String, String)> = m::URL_PROBES
+        .iter()
+        .map(|(raw, expected)| ((*raw).into(), (*expected).into()))
+        .collect();
+    for (character, encoded) in [
+        ("[", "%5B"),
+        ("]", "%5D"),
+        ("%", "%25"),
+        ("|", "%7C"),
+        ("^", "%5E"),
+        ("`", "%60"),
+        ("{", "%7B"),
+        ("}", "%7D"),
+        (" ", "%20"),
+        ("\"", "%22"),
+        ("<", "%3C"),
+        (">", "%3E"),
+    ] {
+        for (prefix, suffix) in [
+            ("https://a", "b@example.com/"),
+            ("https://u:a", "b@example.com/"),
+            ("https://example.com/a", "b"),
+            ("mailto:a", "b@example.com"),
+            ("tel:+1a", "b"),
+            ("https://example.com/?a", "b"),
+            ("https://example.com/#a", "b"),
+        ] {
+            probes.push((
+                format!("{prefix}{character}{suffix}"),
+                format!("{prefix}{encoded}{suffix}"),
+            ));
+        }
+    }
+    for (raw, expected) in [
+        ("mailto:a b@example.com?subject=x y", "mailto:a%20b@example.com?subject=x%20y"),
+        ("tel:+1 234", "tel:+1%20234"),
+        ("mailto:a#b#c", "mailto:a#b%23c"),
+        ("https://u%az:p%@[::1]:8080/a%", "https://u%25az:p%25@[::1]:8080/a%25"),
+        ("https://example.com/a%2fb?q=%4a#%5b", "https://example.com/a%2fb?q=%4a#%5b"),
+        ("mailto:a%2fb?subject=%4a#%5b", "mailto:a%2fb?subject=%4a#%5b"),
+        ("https://a-._~!$&'()*+,;=:b@example.com/a-._~!$&'()*+,;=:@/b?c-._~!$&()*+,;=:@/?d#e-._~!$&'()*+,;=:@/?f", "https://a-._~!$&'()*+,%3B%3D:b@example.com/a-._~!$&'()*+,;=:@/b?c-._~!$&()*+,;=:@/?d#e-._~!$&'()*+,;=:@/?f"),
+        ("mailto:a-._~!$&'()*+,;=:@/b?c-._~!$&'()*+,;=:@/?d#e-._~!$&'()*+,;=:@/?f", "mailto:a-._~!$&'()*+,;=:@/b?c-._~!$&'()*+,;=:@/?d#e-._~!$&'()*+,;=:@/?f"),
+    ] {
+        probes.push((raw.into(), expected.into()));
+    }
+    for (prefix, suffix) in [
+        ("mailto:a", "b@example.com"),
+        ("tel:+1a", "b"),
+        ("https://example.com/?a", "b"),
+        ("https://example.com/#a", "b"),
+    ] {
+        probes.push((
+            format!("{prefix}\\{suffix}"),
+            format!("{prefix}%5C{suffix}"),
+        ));
+    }
+    // url percent-encodes UTF-8 in every component, including opaque paths;
+    // it also normalizes scheme/host. Relationship encoding preserves that result.
+    for (raw, normalized) in [
+        (
+            "HTTPS://usér:páss@EXAMPLE.COM:8080/é?q=é#é",
+            "https://us%C3%A9r:p%C3%A1ss@example.com:8080/%C3%A9?q=%C3%A9#%C3%A9",
+        ),
+        (
+            "mailto:é@example.com?subject=é#é",
+            "mailto:%C3%A9@example.com?subject=%C3%A9#%C3%A9",
+        ),
+        (
+            "https://例え.テスト/é",
+            "https://xn--r8jz45g.xn--zckzah/%C3%A9",
+        ),
+        ("tel:+1é", "tel:+1%C3%A9"),
+    ] {
+        assert_eq!(url::Url::parse(raw).unwrap().as_str(), normalized, "{raw}");
+        probes.push((raw.into(), normalized.into()));
+    }
+
+    let mut relationships = String::new();
+    for (index, (raw, expected)) in probes.into_iter().enumerate() {
+        let LinkTarget::External(url) = classify_link(&raw).unwrap() else {
+            panic!("expected external URL: {raw}");
+        };
+        let target = url.relationship_target();
+        assert_eq!(target.as_str(), expected, "{raw}");
+        let target = html_escape::encode_double_quoted_attribute(target.as_str());
+        relationships.push_str(&format!("<Relationship Id=\"uriProbe{index}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"{target}\" TargetMode=\"External\"/>"));
+    }
+    let bytes = change_part(
+        &fixtures::minimal_package(false),
+        "ppt/slides/_rels/slide1.xml.rels",
+        |xml| {
+            let end = xml.rfind("</Relationships>").unwrap();
+            format!("{}{relationships}{}", &xml[..end], &xml[end..])
+        },
+    );
+    // Every table entry becomes a Target validated as xs:anyURI by the vendored
+    // opc-relationships.xsd, using the existing offline xmllint support.
+    support::assert_package_xsd(&bytes).unwrap();
+}
+
+#[test]
+fn pptx_xsd_links_numbers_notes_enforce_field_ids_order_and_text_bodies() {
+    use peitho_core::pptx::{build, capture::CapturePlan, layout, measure::validate_measurement};
+    let deck = m::render(&m::links_numbers_notes_source(false));
+    let measured = m::links_numbers_notes(false);
+    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let results = m::capture_results(&plan);
+    let captured = plan.complete(results).unwrap();
+    let derived = layout::derive(&captured).unwrap().0;
+    let bytes = build(&m::image_bytes(&derived)).unwrap().bytes;
+    support::assert_package_valid(&bytes).unwrap();
+    fixtures::save_artifact("xsd-links-numbers-notes.pptx", &bytes);
+    let invalid_authority = change_part(&bytes, "ppt/slides/_rels/slide1.xml.rels", |xml| {
+        xml.replace(
+            "https://[::1]:8080/a%5B1%5D",
+            "https://%5B::1%5D:8080/a%5B1%5D",
+        )
+    });
+    assert!(support::assert_package_xsd(&invalid_authority).is_err());
+    for id in [
+        "7D01B867-1873-4EE1-85C6-786748B35920",
+        "{7d01b867-1873-4ee1-85c6-786748b35920}",
+    ] {
+        let invalid = change_part(&bytes, "ppt/slides/slide1.xml", |xml| {
+            xml.replace("{7D01B867-1873-4EE1-85C6-786748B35920}", id)
+        });
+        assert!(support::assert_package_xsd(&invalid).is_err());
+    }
+    let invalid = change_part(&bytes, "ppt/slides/slide1.xml", |xml| {
+        xml.replace("<a:rPr/><a:pPr/>", "<a:pPr/><a:rPr/>")
+    });
+    assert!(support::assert_package_xsd(&invalid).is_err());
+    let invalid = change_part(&bytes, "ppt/slides/slide1.xml", |xml| {
+        let doc = Document::parse(xml).unwrap();
+        let properties = doc
+            .descendants()
+            .find(|n| {
+                n.has_tag_name("rPr")
+                    && n.children().any(|n| n.has_tag_name("hlinkClick"))
+                    && n.children().any(|n| n.has_tag_name("highlight"))
+            })
+            .unwrap();
+        let highlight = properties
+            .children()
+            .find(|n| n.has_tag_name("highlight"))
+            .unwrap()
+            .range();
+        let end = properties.range().end - "</a:rPr>".len();
+        format!(
+            "{}{}{}{}",
+            &xml[..highlight.start],
+            &xml[highlight.end..end],
+            &xml[highlight],
+            &xml[end..]
+        )
+    });
+    assert!(support::assert_package_xsd(&invalid).is_err());
+    let empty_notes = change_part(&bytes, "ppt/notesSlides/notesSlide1.xml", |xml| {
+        let doc = Document::parse(xml).unwrap();
+        let body = doc
+            .descendants()
+            .find(|n| n.has_tag_name("txBody"))
+            .unwrap();
+        let paragraphs: Vec<_> = body.children().filter(|n| n.has_tag_name("p")).collect();
+        let start = paragraphs.first().unwrap().range().start;
+        let end = paragraphs.last().unwrap().range().end;
+        format!("{}<a:p/>{}", &xml[..start], &xml[end..])
+    });
+    support::assert_package_valid(&empty_notes).unwrap();
+    let invalid = change_part(&empty_notes, "ppt/notesSlides/notesSlide1.xml", |xml| {
+        xml.replace("<a:p/>", "")
+    });
+    assert!(support::assert_package_xsd(&invalid).is_err());
+}

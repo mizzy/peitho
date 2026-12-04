@@ -1,0 +1,50 @@
+.peitho-slide {
+  box-sizing: border-box;
+  position: relative;
+  width: var(--peitho-canvas-width, 1280px);
+  height: var(--peitho-canvas-height, 720px);
+  padding: 0;
+  overflow: hidden;
+  background: white;
+  color: #123456;
+  font: 24.5px/32.25px Arial, sans-serif;
+  font-kerning: none;
+}
+h1, p, ul { margin: 0; }
+h1 { position: absolute; left: 40.125px; top: 24.25px; width: 1160.5px; font-size: 32.5px; line-height: 40.25px; }
+main { position: absolute; left: 40.125px; top: 100.25px; width: 1160.5px; }
+.slot-body > * + * { margin-top: 12.25px; }
+a { color: #aa1432; text-decoration: underline; }
+/* Default-theme geometry, including collapsed half-border outsets. */
+.slot-body table { width: 100%; border-collapse: collapse; }
+.slot-body th, .slot-body td { padding: 8px 12px; text-align: left; border: 1px solid #456789; }
+.slot-body th { background: #eef3f8; }
+ul { padding-left: 32.25px; }
+.peitho-slide[data-peitho-page-number]::after {
+  content: attr(data-peitho-page-number);
+  position: absolute;
+  display: block;
+  box-sizing: border-box;
+  left: 1080.125px;
+  top: 670.25px;
+  width: 160.5px;
+  height: 33.25px;
+  padding: 2.25px 3.5px;
+  border: 1.25px solid #456789;
+  font-size: 18.25px;
+  line-height: 23.25px;
+  color: #325476;
+  text-align: right;
+}
+.peitho-slide[data-slide-key="closing"]::after {
+  content: "Day 3 · " attr(data-peitho-page-number);
+  left: 1040.375px;
+  top: 664.5px;
+  width: 180.25px;
+  font-size: 20.5px;
+  line-height: 24.25px;
+  text-align: center;
+}
+.peitho-slide[data-slide-key="links"]::after {
+  content: "Day 1 · " attr(data-peitho-page-number);
+}
