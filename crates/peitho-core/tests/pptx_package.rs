@@ -1,5 +1,7 @@
 #![allow(clippy::result_large_err)]
 
+use peitho_core::pptx::test_support::{self, CapturePlanTestExt};
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read, Write};
 
@@ -38,10 +40,7 @@ fn planned_capture<'a>(
 fn pptx_layout_modes_inherit_and_override_deterministically() {
     use measurement_fixtures as m;
     use peitho_core::pptx::{
-        capture::CapturePlan,
-        design::{self, *},
-        layout,
-        measure::validate_measurement,
+        capture::CapturePlan, design::*, layout, measure::validate_measurement,
     };
     use serde_json::json;
 
@@ -143,8 +142,8 @@ fn pptx_layout_modes_inherit_and_override_deterministically() {
         background.png = m::capture_png_color(1280, 720, false, [7, 8, 9, 255]);
     }
     let captured = plan.complete(results).unwrap();
-    let derived = layout::derive(&captured).unwrap().0;
-    assert_eq!(derived, layout::derive(&captured).unwrap().0);
+    let derived = test_support::derive(&captured).unwrap().0;
+    assert_eq!(derived, test_support::derive(&captured).unwrap().0);
     assert_eq!(
         derived
             .design()
@@ -236,7 +235,8 @@ fn pptx_layout_modes_inherit_and_override_deterministically() {
     assert_eq!(derived.pages()[0].page_number().unwrap().transform(), None);
     assert!(derived.pages()[2].page_number().is_none());
     let bytes =
-        design::build(derived.design(), |package, _| Ok(package.finish().unwrap())).unwrap();
+        test_support::build_design(derived.design(), |package, _| Ok(package.finish().unwrap()))
+            .unwrap();
     support::assert_package_valid(&bytes).unwrap();
     let layout_xml = xml(&entries(&bytes), "ppt/slideLayouts/slideLayout1.xml");
     assert!(layout_xml.contains("sz=\"1838\""));
@@ -250,7 +250,7 @@ fn pptx_layout_modes_inherit_and_override_deterministically() {
 
 fn assert_list_continuation_indents() {
     use measurement_fixtures as m;
-    use peitho_core::pptx::{design::*, layout};
+    use peitho_core::pptx::design::*;
     use serde_json::json;
     let deck = m::render("# List\n\n1. one\n\n   continuation paragraph\n\n2. two\n");
     let mut continuation = m::item("continuation paragraph", 0, true, None);
@@ -265,7 +265,7 @@ fn assert_list_continuation_indents() {
         vec![],
     )]);
     let captured = planned_capture(&deck, &measured);
-    let derived = layout::derive(&captured).unwrap().0;
+    let derived = test_support::derive(&captured).unwrap().0;
     let style = derived.design().first_layout().placeholders()[1]
         .content
         .text_styles()
@@ -301,7 +301,7 @@ fn assert_list_continuation_indents() {
             vec![],
         )]);
         let captured = planned_capture(&deck, &measured);
-        let derived = layout::derive(&captured).unwrap().0;
+        let derived = test_support::derive(&captured).unwrap().0;
         let style = derived.design().first_layout().placeholders()[1]
             .content
             .text_styles()
@@ -317,7 +317,7 @@ fn assert_list_continuation_indents() {
 
 fn assert_independent_indent_modes() {
     use measurement_fixtures as m;
-    use peitho_core::pptx::{design::*, layout};
+    use peitho_core::pptx::design::*;
     use serde_json::json;
     let deck = m::render("# Independent\n\n- aaaa\n- bbb\n- ccc\n");
     let paragraphs: Vec<_> = [("aaaa", 10.0, 1.0), ("bbb", 10.0, 2.0), ("ccc", 20.0, 2.0)]
@@ -339,7 +339,7 @@ fn assert_independent_indent_modes() {
         vec![],
     )]);
     let captured = planned_capture(&deck, &measured);
-    let derived = layout::derive(&captured).unwrap().0;
+    let derived = test_support::derive(&captured).unwrap().0;
     let style = derived.design().first_layout().placeholders()[1]
         .content
         .text_styles()
@@ -355,7 +355,7 @@ fn assert_independent_indent_modes() {
 
 fn assert_reveal_list_fallback() {
     use measurement_fixtures as m;
-    use peitho_core::pptx::{design::Bullet, layout};
+    use peitho_core::pptx::design::Bullet;
     use serde_json::json;
     let deck=m::render("---\npublic_reveal: steps\n---\n# Limit\n\n::: {reveal}\n\n32767. one\n32768. two\n\n:::\n");
     let body = |count| {
@@ -374,7 +374,7 @@ fn assert_reveal_list_fallback() {
         m::page("limit", 2, body(2), vec![]),
     ]);
     let captured = planned_capture(&deck, &measured);
-    let derived = layout::derive(&captured).unwrap().0;
+    let derived = test_support::derive(&captured).unwrap().0;
     let inherited = derived.design().first_layout().placeholders()[1]
         .content
         .text_styles()
@@ -390,7 +390,7 @@ fn assert_reveal_list_fallback() {
 
 fn assert_converted_native_content() {
     use measurement_fixtures as m;
-    use peitho_core::pptx::layout::{self, ContentOverrides};
+    use peitho_core::pptx::layout::ContentOverrides;
     let source = m::RICH.replace(
         "Text with `code` and [link](https://example.com).\n\n> Quote.\n\n",
         "",
@@ -403,7 +403,7 @@ fn assert_converted_native_content() {
         fragment.id = format!("body:{index}");
     }
     let captured = planned_capture(&deck, &measured);
-    let derived = layout::derive(&captured).unwrap().0;
+    let derived = test_support::derive(&captured).unwrap().0;
     let page = &derived.pages()[0];
     let ContentOverrides::Table { table, .. } = &page.slots()[1]
         .content_fragments()
@@ -469,7 +469,7 @@ fn assert_converted_native_content() {
     quote.id = "body:0".into();
     measured.pages[0].slots[1].fragments[0] = quote;
     let captured = planned_capture(&deck, &measured);
-    let derived = layout::derive(&captured).unwrap().0;
+    let derived = test_support::derive(&captured).unwrap().0;
     assert_eq!(
         derived.pages()[0].slots()[1]
             .text_fragments()
@@ -483,10 +483,7 @@ fn assert_converted_native_content() {
 
 fn assert_list_layout_modes() {
     use measurement_fixtures as m;
-    use peitho_core::pptx::{
-        design::{self, *},
-        layout,
-    };
+    use peitho_core::pptx::design::*;
     use serde_json::json;
     let deep = (0..10)
         .map(|level| format!("{}- d\n", "    ".repeat(level)))
@@ -523,7 +520,7 @@ fn assert_list_layout_modes() {
         vec![],
     )]);
     let captured = planned_capture(&deck, &measured);
-    let derived = layout::derive(&captured).unwrap().0;
+    let derived = test_support::derive(&captured).unwrap().0;
     let body = &derived.design().first_layout().placeholders()[1];
     let styles = body.content.text_styles().unwrap();
     assert_eq!(styles.levels().count(), 9);
@@ -575,7 +572,8 @@ fn assert_list_layout_modes() {
         Some(Bullet::Character(BulletCharacter::new('▪').unwrap()))
     );
     let bytes =
-        design::build(derived.design(), |package, _| Ok(package.finish().unwrap())).unwrap();
+        test_support::build_design(derived.design(), |package, _| Ok(package.finish().unwrap()))
+            .unwrap();
     support::assert_package_valid(&bytes).unwrap();
     assert!(
         xml(&entries(&bytes), "ppt/slideLayouts/slideLayout1.xml").contains(
@@ -607,7 +605,7 @@ fn pptx_layout_conversion_range_errors_include_context() {
             vec![],
         )]);
         let captured = planned_capture(&deck, &measured);
-        let error = layout::derive(&captured).unwrap_err();
+        let error = test_support::derive(&captured).unwrap_err();
         let layout::LayoutDerivationError::Conversion {
             layout,
             location,
@@ -657,7 +655,7 @@ fn pptx_layout_conversion_range_errors_include_context() {
             _ => unreachable!(),
         }
         let captured = planned_capture(&deck, &measured);
-        let error = layout::derive(&captured).unwrap_err();
+        let error = test_support::derive(&captured).unwrap_err();
         assert!(
             error.to_string().contains("layout 'measurement'"),
             "{field}: {error}"
@@ -684,7 +682,7 @@ fn pptx_layout_conversion_range_errors_include_context() {
         vec![],
     )]);
     let captured = planned_capture(&list_deck, &measured);
-    let error = layout::derive(&captured).unwrap_err();
+    let error = test_support::derive(&captured).unwrap_err();
     // The unified column extension first exposes the oversized list overhang
     // as a paragraph margin; both numeric domains have the same EMU bound.
     assert!(error.to_string().contains("paragraph margin"), "{error}");
@@ -2883,11 +2881,11 @@ fn pptx_master_parts_prevent_151_regressions() {
 
 #[test]
 fn pptx_notes_body_reference_matches_master_and_notes_slides() {
-    use peitho_core::pptx::design;
-    let (bytes, reference) = design::build(&fixtures::design_input(), |package, parts| {
-        Ok((package.finish().unwrap(), parts.notes_body_reference_xml()))
-    })
-    .unwrap();
+    let (bytes, reference) =
+        test_support::build_design(&fixtures::design_input(), |package, parts| {
+            Ok((package.finish().unwrap(), parts.notes_body_reference_xml()))
+        })
+        .unwrap();
     assert_eq!(reference, "<p:ph type=\"body\" idx=\"1\"/>");
     for bytes in [bytes, fixtures::minimal_package(true)] {
         support::assert_package_valid(&bytes).unwrap();
@@ -2910,7 +2908,7 @@ fn pptx_notes_body_reference_matches_master_and_notes_slides() {
 
 #[test]
 fn pptx_master_text_styles_use_major_titles_and_minor_body_fonts() {
-    use peitho_core::pptx::design::{self, DesignInput, FontPair, Typeface};
+    use peitho_core::pptx::design::{DesignInput, FontPair, Typeface};
     let input = fixtures::design_input();
     let mut theme = input.theme().clone();
     theme.fonts.major = FontPair {
@@ -2935,7 +2933,8 @@ fn pptx_master_text_styles_use_major_titles_and_minor_body_fonts() {
         input.remaining_layouts().to_vec(),
     )
     .unwrap();
-    let bytes = design::build(&input, |package, _| Ok(package.finish().unwrap())).unwrap();
+    let bytes =
+        test_support::build_design(&input, |package, _| Ok(package.finish().unwrap())).unwrap();
     let parts = entries(&bytes);
     let master = xml(&parts, "ppt/slideMasters/slideMaster1.xml");
     let master = Document::parse(&master).unwrap();
@@ -3037,8 +3036,8 @@ fn pptx_layout_text_bodies_have_top_anchor_zero_insets_and_no_autofit() {
 #[test]
 fn pptx_bullet_styles_emit_none_and_all_numbering_schemes() {
     use peitho_core::pptx::design::{
-        self, Bullet, BulletStart, DesignInput, LayoutInput, Name, NumberingScheme,
-        PlaceholderContent, TextStyles,
+        Bullet, BulletStart, DesignInput, LayoutInput, Name, NumberingScheme, PlaceholderContent,
+        TextStyles,
     };
     let schemes = [
         (NumberingScheme::DecimalPeriod, "arabicPeriod"),
@@ -3075,7 +3074,8 @@ fn pptx_bullet_styles_emit_none_and_all_numbering_schemes() {
         vec![],
     )
     .unwrap();
-    let bytes = design::build(&input, |package, _| Ok(package.finish().unwrap())).unwrap();
+    let bytes =
+        test_support::build_design(&input, |package, _| Ok(package.finish().unwrap())).unwrap();
     let parts = entries(&bytes);
     let layout = xml(&parts, "ppt/slideLayouts/slideLayout1.xml");
     let layout = Document::parse(&layout).unwrap();
@@ -3164,35 +3164,35 @@ fn pptx_package_checker_accepts_allowed_notes_master_placeholders() {
 
 #[test]
 fn pptx_placeholder_reference_xml_matches_layout_and_slide_references() {
-    use peitho_core::pptx::design;
-    let (bytes, references) = design::build(&fixtures::design_input(), |package, parts| {
-        let references: Vec<Vec<String>> = parts
-            .layouts()
-            .map(|layout| {
-                layout
-                    .placeholders()
-                    .iter()
-                    .chain(layout.page_number())
-                    .map(|placeholder| placeholder.reference_xml())
-                    .collect()
-            })
-            .collect();
-        assert_eq!(
-            references[0],
-            [
-                "<p:ph type=\"title\"/>",
-                "<p:ph type=\"body\" idx=\"1\"/>",
-                "<p:ph type=\"pic\" idx=\"2\"/>",
-                "<p:ph type=\"sldNum\" idx=\"3\"/>"
-            ]
-        );
-        assert_eq!(
-            references[1],
-            ["<p:ph type=\"body\" idx=\"1\"/>", "<p:ph type=\"title\"/>"]
-        );
-        Ok((package.finish().unwrap(), references))
-    })
-    .unwrap();
+    let (bytes, references) =
+        test_support::build_design(&fixtures::design_input(), |package, parts| {
+            let references: Vec<Vec<String>> = parts
+                .layouts()
+                .map(|layout| {
+                    layout
+                        .placeholders()
+                        .iter()
+                        .chain(layout.page_number())
+                        .map(|placeholder| placeholder.reference_xml())
+                        .collect()
+                })
+                .collect();
+            assert_eq!(
+                references[0],
+                [
+                    "<p:ph type=\"title\"/>",
+                    "<p:ph type=\"body\" idx=\"1\"/>",
+                    "<p:ph type=\"pic\" idx=\"2\"/>",
+                    "<p:ph type=\"sldNum\" idx=\"3\"/>"
+                ]
+            );
+            assert_eq!(
+                references[1],
+                ["<p:ph type=\"body\" idx=\"1\"/>", "<p:ph type=\"title\"/>"]
+            );
+            Ok((package.finish().unwrap(), references))
+        })
+        .unwrap();
     let layouts = entries(&bytes);
     let slides = entries(&fixtures::minimal_package(false));
     for (index, expected) in references.iter().enumerate() {
@@ -3519,7 +3519,7 @@ fn pptx_design_input_rejects_duplicate_layout_names() {
 
 #[test]
 fn pptx_indices_reserve_zero_for_title_and_number_other_slots_from_one() {
-    use peitho_core::pptx::design::{self, DesignInput, LayoutInput, Name, PlaceholderKind};
+    use peitho_core::pptx::design::{DesignInput, LayoutInput, Name, PlaceholderKind};
     let input = fixtures::design_input();
     let title = input.first_layout().placeholders()[0].clone();
     let body = input.first_layout().placeholders()[1].clone();
@@ -3556,7 +3556,7 @@ fn pptx_indices_reserve_zero_for_title_and_number_other_slots_from_one() {
             vec![],
         )
         .unwrap();
-        let bytes = design::build(&design, |package, parts| {
+        let bytes = test_support::build_design(&design, |package, parts| {
             let layout = parts.first_layout();
             assert_eq!(
                 layout
@@ -3870,9 +3870,8 @@ fn pptx_package_validity_checks_root_per_part_beyond_xsd_globals() {
 fn pptx_design_only_package_is_valid() {
     // Hand-built DesignInput, with a scope that only consumes the package.
     let input = fixtures::design_input();
-    let bytes =
-        peitho_core::pptx::design::build(&input, |package, _parts| Ok(package.finish().unwrap()))
-            .unwrap();
+    let bytes = test_support::build_design(&input, |package, _parts| Ok(package.finish().unwrap()))
+        .unwrap();
     assert_eq!(bytes, fixtures::design_only_package());
     support::assert_package_valid(&bytes).unwrap();
     let parts = entries(&bytes);
@@ -3956,10 +3955,10 @@ fn pptx_design_requires_positive_text_and_page_number_extents() {
 
 #[test]
 fn pptx_design_parts_keep_layout_scoped_placeholder_identities() {
-    use peitho_core::pptx::design::{self, DesignInput, PlaceholderKind};
+    use peitho_core::pptx::design::{DesignInput, PlaceholderKind};
 
     let input = fixtures::design_input();
-    let bytes = design::build(&input, |mut package, parts| {
+    let bytes = test_support::build_design(&input, |mut package, parts| {
         assert_eq!(parts.layouts().count(), 2);
         assert_eq!(parts.remaining_layouts().len(), 1);
         for (layout, expected) in parts.layouts().zip(input.layouts()) {
@@ -4019,7 +4018,7 @@ fn pptx_design_parts_keep_layout_scoped_placeholder_identities() {
         vec![],
     )
     .unwrap();
-    design::build(&single, |package, parts| {
+    test_support::build_design(&single, |package, parts| {
         assert_eq!(parts.layouts().count(), 1);
         assert!(parts.remaining_layouts().is_empty());
         assert_package_structure(&package.finish().unwrap()).unwrap();
@@ -4133,7 +4132,7 @@ fn pptx_png_bytes_require_the_complete_signature() {
 
 #[test]
 fn pptx_master_styles_include_depth_from_remaining_layouts() {
-    use peitho_core::pptx::design::{self, DesignInput, LayoutInput, PlaceholderContent};
+    use peitho_core::pptx::design::{DesignInput, LayoutInput, PlaceholderContent};
     let input = fixtures::design_input();
     let first = input.first_layout();
     let title = first
@@ -4159,7 +4158,8 @@ fn pptx_master_styles_include_depth_from_remaining_layouts() {
         input.remaining_layouts().to_vec(),
     )
     .unwrap();
-    let bytes = design::build(&input, |package, _| Ok(package.finish().unwrap())).unwrap();
+    let bytes =
+        test_support::build_design(&input, |package, _| Ok(package.finish().unwrap())).unwrap();
     let parts = entries(&bytes);
     let presentation = xml(&parts, "ppt/presentation.xml");
     assert_populated_style(
@@ -4177,8 +4177,8 @@ fn pptx_master_styles_include_depth_from_remaining_layouts() {
 #[test]
 fn pptx_design_serializes_theme_fonts_colors_and_all_supplied_list_levels() {
     use peitho_core::pptx::design::{
-        self, Bullet, BulletCharacter, BulletStart, DesignInput, LayoutInput, Name,
-        NumberingScheme, PlaceholderContent, TextAlignment, TextStyles, Typeface,
+        Bullet, BulletCharacter, BulletStart, DesignInput, LayoutInput, Name, NumberingScheme,
+        PlaceholderContent, TextAlignment, TextStyles, Typeface,
     };
     let input = fixtures::design_input();
     let mut theme = input.theme().clone();
@@ -4218,7 +4218,8 @@ fn pptx_design_serializes_theme_fonts_colors_and_all_supplied_list_levels() {
         input.remaining_layouts().to_vec(),
     )
     .unwrap();
-    let bytes = design::build(&input, |package, _| Ok(package.finish().unwrap())).unwrap();
+    let bytes =
+        test_support::build_design(&input, |package, _| Ok(package.finish().unwrap())).unwrap();
     support::assert_package_valid(&bytes).unwrap();
     let parts = entries(&bytes);
     let presentation = xml(&parts, "ppt/presentation.xml");
@@ -4365,10 +4366,9 @@ fn pptx_design_propagates_the_scope_result() {
         "fixture scope failed",
         "fixture help",
     );
-    let actual = peitho_core::pptx::design::build::<()>(&fixtures::design_input(), |_, _| {
-        Err(expected.clone())
-    })
-    .unwrap_err();
+    let actual =
+        test_support::build_design::<()>(&fixtures::design_input(), |_, _| Err(expected.clone()))
+            .unwrap_err();
     assert_eq!(actual, expected);
 }
 

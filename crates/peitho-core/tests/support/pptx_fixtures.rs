@@ -1,7 +1,9 @@
 //! Shared design fixtures for package, schema, and visual checks.
 
+use peitho_core::pptx::test_support;
+
 use peitho_core::pptx::design::{
-    self, Bullet, BulletCharacter, DesignInput, FontPair, FontSize, LayoutInput, LetterSpacing,
+    Bullet, BulletCharacter, DesignInput, FontPair, FontSize, LayoutInput, LetterSpacing,
     LineSpacing, Name, OpaqueColor, PageNumberInput, ParagraphIndent, PlaceholderContent,
     PlaceholderInput, PlaceholderKind, PngBytes, Rect, RgbColor, SlideSize, TextAlignment,
     TextSpacing, TextStyle, TextStyles, ThemeColors, ThemeFonts, ThemeInput, Typeface,
@@ -137,12 +139,12 @@ pub fn design_input() -> DesignInput {
 }
 
 pub fn design_only_package() -> Vec<u8> {
-    design::build(&design_input(), |package, _| Ok(package.finish().unwrap())).unwrap()
+    test_support::build_design(&design_input(), |package, _| Ok(package.finish().unwrap())).unwrap()
 }
 
 /// One slide per layout; all text inherits geometry and styles from its layout.
 pub fn minimal_package(with_notes: bool) -> Vec<u8> {
-    design::build(&design_input(), |mut package, parts| {
+    test_support::build_design(&design_input(), |mut package, parts| {
         let notes_body_reference = parts.notes_body_reference_xml();
         for layout in parts.layouts() {
         let slide = package.add_slide(layout.handle(), |_| {

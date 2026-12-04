@@ -4,9 +4,10 @@ use std::time::Instant;
 
 use peitho_core::pptx::{
     capture::{
-        BackgroundPng, CaptureOperation, CapturePlan, CaptureResults, FontProbe, FontProbeReport,
-        FontUsage, PlannedCapture, PngImage, PptxBackgroundPreparation, PptxCaptureClip,
-        PptxRasterPreparation, RasterPng,
+        BackgroundCapture, BackgroundPng, CaptureExecutionError, CaptureExecutor, CaptureOperation,
+        CapturePlan, FontProbe, FontProbeReport, FontUsage, PlannedCapture, PngImage,
+        PptxBackgroundPreparation, PptxCaptureClip, PptxRasterPreparation, RasterCapture,
+        RasterPng,
     },
     design::Typeface,
     measure::{InvalidMeasurement, MeasurementLocation, ResolvedFont},
@@ -67,7 +68,7 @@ pub(super) fn font_probe_expression(probe: &FontProbe) -> String {
     )
 }
 
-pub fn probe_font(
+fn probe_font(
     client: &mut CdpClient,
     root: NodeId,
     probe: &FontProbe,
@@ -102,7 +103,6 @@ pub fn probe_font(
         .evaluate_json::<serde_json::Value>(REMOVE_FONT_PROBE, deadline)
         .map(|_| ());
     finish_with_cleanup(result, cleanup, "removing the PPTX font probe")
-        .map_err(|error| operation_error(CaptureOperation::Probe(probe), error))
 }
 
 /// Preserve the concrete error itself, including errors with no own source.
@@ -164,14 +164,31 @@ pub fn execute_pptx_capture<'a>(
     plan: CapturePlan<'a>,
     deadline: Instant,
 ) -> miette::Result<PlannedCapture<'a>> {
-    let result = execute_operations(client, &plan, deadline)
-        .and_then(|results| plan.complete(results).map_err(measurement_error));
+    let result = (|| {
+        client.dom_enable(deadline)?;
+        client.css_enable(deadline)?;
+        let root = client.dom_document(deadline)?;
+        plan.execute(&mut CdpCapture {
+            client,
+            root,
+            deadline,
+        })
+        .map_err(execution_error)
+    })();
     let discarded = discard_document(client, deadline);
     finish_with_cleanup(
         result,
         discarded,
         "discarding the PPTX measurement document",
     )
+}
+
+fn execution_error(error: CaptureExecutionError<OperationError>) -> miette::Report {
+    let message = error.to_string();
+    match error {
+        CaptureExecutionError::Measurement(error) => measurement_error(error),
+        CaptureExecutionError::Capture { source, .. } => source.source.wrap_err(message),
+    }
 }
 
 fn discard_document(client: &mut CdpClient, deadline: Instant) -> miette::Result<()> {
@@ -196,113 +213,148 @@ fn discard_document(client: &mut CdpClient, deadline: Instant) -> miette::Result
     )
 }
 
-fn execute_operations(
-    client: &mut CdpClient,
-    plan: &CapturePlan<'_>,
+struct CdpCapture<'a> {
+    client: &'a mut CdpClient,
+    root: NodeId,
     deadline: Instant,
-) -> miette::Result<CaptureResults> {
-    let mut results = CaptureResults::default();
-    client.dom_enable(deadline)?;
-    client.css_enable(deadline)?;
-    let root = client.dom_document(deadline)?;
-    for operation in plan.operations() {
-        client
-            .ensure_status_succeeded(ERROR_EXPRESSION, "PPTX capture document", deadline)
-            .map_err(|error| operation_error(operation, error))?;
-        let result = (|| {
-            match operation {
-                CaptureOperation::Probe(probe) => {
-                    let report = probe_font(client, root, probe, deadline)?;
-                    results.fonts.insert(probe.id.clone(), report);
-                }
-                CaptureOperation::Raster(raster) => {
-                    let identity =
-                        serde_json::to_string(&raster.id).expect("raster identity serializes");
-                    let preparation: PptxRasterPreparation = page_json(
-                        client,
-                        &format!(
-                            "document[Symbol.for('peitho.pptx.measure')].isolateRaster({identity})"
-                        ),
-                        deadline,
-                    )?;
-                    if preparation.key != raster.id.key
-                        || preparation.step != raster.id.step
-                        || preparation.fragment != raster.id.fragment
-                    {
-                        return Err(miette::miette!(
-                            "isolateRaster returned a different page/fragment identity"
-                        ));
-                    }
-                    client.set_transparent_capture_background(true, deadline)?;
-                    let captured = capture_png(client, preparation.clip, deadline);
-                    let restored = client
-                        .evaluate_json::<serde_json::Value>(
-                            "document[Symbol.for('peitho.pptx.measure')].restoreRaster()",
-                            deadline,
-                        )
-                        .map(|_| ());
-                    let captured =
-                        finish_with_cleanup(captured, restored, "restoring raster isolation");
-                    let reset = client.set_transparent_capture_background(false, deadline);
-                    let png =
-                        finish_with_cleanup(captured, reset, "resetting the capture background")?;
-                    results.rasters.insert(
-                        raster.id.clone(),
-                        RasterPng {
-                            clip: preparation.clip,
-                            png,
-                        },
-                    );
-                }
-                CaptureOperation::Background(background) => {
-                    let identity =
-                        serde_json::to_string(&background.id).expect("page identity serializes");
-                    let preparation: PptxBackgroundPreparation = page_json(client,
-                        &format!("document[Symbol.for('peitho.pptx.measure')].prepareBackground({identity})"), deadline)?;
-                    if preparation.key != background.id.key
-                        || preparation.step != background.id.step
-                    {
-                        return Err(miette::miette!(
-                            "prepareBackground returned a different page identity"
-                        ));
-                    }
-                    let png = capture_png(client, preparation.clip, deadline)?;
-                    results.backgrounds.insert(
-                        background.id.clone(),
-                        BackgroundPng {
-                            clip: preparation.clip,
-                            png,
-                            diagnostics: preparation.diagnostics,
-                        },
-                    );
-                }
-            }
-            Ok(())
-        })();
-        result.map_err(|error| match operation {
-            // probe_font already supplies its identity and first location.
-            CaptureOperation::Probe(_) => error,
-            _ => operation_error(operation, error),
-        })?;
-        client
-            .ensure_status_succeeded(ERROR_EXPRESSION, "PPTX capture document", deadline)
-            .map_err(|error| operation_error(operation, error))?;
-    }
-    Ok(results)
 }
 
-fn operation_error(operation: CaptureOperation<'_>, error: miette::Report) -> miette::Report {
-    let message = match operation {
-        CaptureOperation::Probe(probe) => format!(
-            "{}: font probe {:?} {:?} {}: {error}",
-            probe.id.location, probe.id.css_family, probe.id.script, probe.id.variant,
-        ),
-        CaptureOperation::Raster(raster) => format!("{}: {error}", raster.location),
-        CaptureOperation::Background(background) => {
-            format!("{}: {error}", background.id.location())
+impl CaptureExecutor for CdpCapture<'_> {
+    type Error = OperationError;
+
+    fn probe(&mut self, probe: &FontProbe) -> Result<FontProbeReport, Self::Error> {
+        capture_operation(
+            self.client,
+            CaptureOperation::Probe(probe),
+            self.deadline,
+            |client| probe_font(client, self.root, probe, self.deadline),
+        )
+    }
+
+    fn raster(&mut self, raster: &RasterCapture) -> Result<RasterPng, Self::Error> {
+        let deadline = self.deadline;
+        capture_operation(
+            self.client,
+            CaptureOperation::Raster(raster),
+            deadline,
+            |client| {
+                let identity = serde_json::to_string(&raster.id).map_err(capture_error)?;
+                let preparation: PptxRasterPreparation = page_json(
+                    client,
+                    &format!(
+                        "document[Symbol.for('peitho.pptx.measure')].isolateRaster({identity})"
+                    ),
+                    deadline,
+                )?;
+                if preparation.key != raster.id.key
+                    || preparation.step != raster.id.step
+                    || preparation.fragment != raster.id.fragment
+                {
+                    return Err(miette::miette!(
+                        "isolateRaster returned a different page/fragment identity"
+                    ));
+                }
+                client.set_transparent_capture_background(true, deadline)?;
+                let captured = capture_png(client, preparation.clip, deadline);
+                let restored = client
+                    .evaluate_json::<serde_json::Value>(
+                        "document[Symbol.for('peitho.pptx.measure')].restoreRaster()",
+                        deadline,
+                    )
+                    .map(|_| ());
+                let captured =
+                    finish_with_cleanup(captured, restored, "restoring raster isolation");
+                let reset = client.set_transparent_capture_background(false, deadline);
+                let png = finish_with_cleanup(captured, reset, "resetting the capture background")?;
+                Ok(RasterPng {
+                    clip: preparation.clip,
+                    png,
+                })
+            },
+        )
+    }
+
+    fn background(&mut self, background: &BackgroundCapture) -> Result<BackgroundPng, Self::Error> {
+        let deadline = self.deadline;
+        capture_operation(
+            self.client,
+            CaptureOperation::Background(background),
+            deadline,
+            |client| {
+                let identity = serde_json::to_string(&background.id).map_err(capture_error)?;
+                let preparation: PptxBackgroundPreparation = page_json(
+                    client,
+                    &format!(
+                        "document[Symbol.for('peitho.pptx.measure')].prepareBackground({identity})"
+                    ),
+                    deadline,
+                )?;
+                if preparation.key != background.id.key || preparation.step != background.id.step {
+                    return Err(miette::miette!(
+                        "prepareBackground returned a different page identity"
+                    ));
+                }
+                let png = capture_png(client, preparation.clip, deadline)?;
+                Ok(BackgroundPng {
+                    clip: preparation.clip,
+                    png,
+                    diagnostics: preparation.diagnostics,
+                })
+            },
+        )
+    }
+}
+
+fn capture_operation<T>(
+    client: &mut CdpClient,
+    operation: CaptureOperation<'_>,
+    deadline: Instant,
+    run: impl FnOnce(&mut CdpClient) -> miette::Result<T>,
+) -> Result<T, OperationError> {
+    client
+        .ensure_status_succeeded(ERROR_EXPRESSION, "PPTX capture document", deadline)
+        .map_err(|error| operation_error(operation, error))?;
+    let result = run(client).map_err(|error| operation_error(operation, error))?;
+    client
+        .ensure_status_succeeded(ERROR_EXPRESSION, "PPTX capture document", deadline)
+        .map_err(|error| operation_error(operation, error))?;
+    Ok(result)
+}
+
+// Retain operation context separately until core adds the location. The final
+// report then wraps the original source once for every operation kind.
+#[derive(Debug)]
+struct OperationError {
+    context: Option<String>,
+    source: miette::Report,
+}
+
+impl std::fmt::Display for OperationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(context) = &self.context {
+            write!(f, "{context}: ")?;
         }
-    };
-    error.wrap_err(message)
+        self.source.fmt(f)
+    }
+}
+
+impl std::error::Error for OperationError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
+fn operation_error(operation: CaptureOperation<'_>, source: miette::Report) -> OperationError {
+    OperationError {
+        context: match operation {
+            CaptureOperation::Probe(probe) => Some(format!(
+                "font probe {:?} {:?} {}",
+                probe.id.css_family, probe.id.script, probe.id.variant,
+            )),
+            CaptureOperation::Raster(_) | CaptureOperation::Background(_) => None,
+        },
+        source,
+    }
 }
 
 fn page_json<T: DeserializeOwned>(
@@ -349,6 +401,86 @@ fn finish_with_cleanup<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn executor_operation_errors_leave_location_to_core() {
+        let probe = FontProbe {
+            id: peitho_core::pptx::capture::FontProbeId {
+                css_family: "Brand, sans-serif".into(),
+                script: peitho_core::pptx::capture::FontScript::Latin,
+                variant: Default::default(),
+                location: MeasurementLocation::Page {
+                    key: "title".into(),
+                    step: 0,
+                },
+            },
+            characters: "Title".into(),
+            character_count: 5,
+        };
+        let source = operation_error(
+            CaptureOperation::Probe(&probe),
+            capture_error(serde_json::from_str::<bool>("invalid").unwrap_err()),
+        );
+        let error = execution_error(CaptureExecutionError::Capture {
+            location: probe.id.location.clone(),
+            source,
+        });
+        let message = error.to_string();
+        assert_eq!(
+            message.matches("slide 'title' step 0").count(),
+            1,
+            "{message}"
+        );
+        for context in ["Brand, sans-serif", "Latin", "normal 400"] {
+            assert!(message.contains(context), "{message}");
+        }
+        assert!(error.chain().any(|error| error.is::<serde_json::Error>()));
+
+        let error = execution_error(CaptureExecutionError::Capture {
+            location: probe.id.location.clone(),
+            source: operation_error(CaptureOperation::Probe(&probe), miette::miette!("inner")),
+        });
+        assert_eq!(
+            error.chain().map(ToString::to_string).collect::<Vec<_>>(),
+            [
+                "slide 'title' step 0: font probe \"Brand, sans-serif\" Latin normal 400: inner",
+                "inner",
+            ],
+        );
+    }
+
+    #[test]
+    fn execution_errors_keep_png_and_page_measurement_sources() {
+        let background = BackgroundCapture {
+            id: peitho_core::pptx::capture::PptxPageIdentity {
+                key: "title".into(),
+                step: 0,
+            },
+        };
+        let source = operation_error(
+            CaptureOperation::Background(&background),
+            capture_error(PngImage::decode(vec![]).unwrap_err()),
+        );
+        let error = execution_error(CaptureExecutionError::Capture {
+            location: background.id.location(),
+            source,
+        });
+        assert_eq!(error.to_string().matches("slide 'title' step 0").count(), 1);
+        assert!(error
+            .chain()
+            .any(|source| source.is::<peitho_core::pptx::capture::InvalidPng>()));
+
+        let invalid = InvalidMeasurement {
+            location: background.id.location(),
+            message: "background PNG dimensions differ from the requested device scale".into(),
+            help: None,
+        };
+        let error = execution_error(CaptureExecutionError::Measurement(invalid.clone()));
+        assert_eq!(error.to_string().matches("slide 'title' step 0").count(), 1);
+        assert!(error
+            .chain()
+            .any(|source| source.downcast_ref::<InvalidMeasurement>() == Some(&invalid)));
+    }
 
     #[test]
     fn measurement_error_exposes_the_core_help_text() {

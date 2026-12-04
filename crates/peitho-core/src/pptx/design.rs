@@ -86,7 +86,7 @@ impl Name {
 }
 
 /// A resolved, non-empty font family, excluding DrawingML theme-font references.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Typeface(String);
 
 impl Typeface {
@@ -865,6 +865,11 @@ pub struct ThemeInput {
     pub colors: ThemeColors,
 }
 
+/// Only a design can mint a layout identity. Derived pages retain it with the
+/// same design through image loading and package construction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LayoutId(usize);
+
 /// The complete design, requiring a first layout and unique layout names.
 ///
 /// ```compile_fail
@@ -930,6 +935,12 @@ impl DesignInput {
     }
     pub fn remaining_layouts(&self) -> &[LayoutInput] {
         &self.remaining_layouts
+    }
+
+    pub(crate) fn identified_layouts(&self) -> impl Iterator<Item = (LayoutId, &LayoutInput)> {
+        self.layouts()
+            .enumerate()
+            .map(|(index, layout)| (LayoutId(index), layout))
     }
 
     pub fn layouts(&self) -> impl Iterator<Item = &LayoutInput> {
@@ -1011,6 +1022,13 @@ impl<'package> DesignParts<'package> {
         layout::PlaceholderType::Body.reference_xml(NOTES_BODY_INDEX)
     }
 
+    pub(crate) fn layout(&self, id: LayoutId) -> &LayoutParts<'package> {
+        match id.0 {
+            0 => &self.first_layout,
+            index => &self.remaining_layouts[index - 1],
+        }
+    }
+
     pub fn first_layout(&self) -> &LayoutParts<'package> {
         &self.first_layout
     }
@@ -1028,26 +1046,45 @@ impl<'package> DesignParts<'package> {
 /// Branded design parts cannot escape their package scope:
 ///
 /// ```compile_fail
-/// use peitho_core::pptx::design::{self, DesignInput};
+/// use peitho_core::pptx::{design::DesignInput, test_support::build_design};
 /// fn escape(input: &DesignInput) {
-///     let _ = design::build(input, |_, parts| Ok(parts));
+///     let _ = build_design(input, |_, parts| Ok(parts));
+/// }
+/// ```
+///
+/// ```no_run
+/// use peitho_core::pptx::{design::DesignInput, test_support::build_design};
+/// fn escape(input: &DesignInput) {
+///     let _ = build_design(input, |_, parts| Ok(()));
 /// }
 /// ```
 ///
 /// Nor can a layout from one design own a slide in another package:
 ///
 /// ```compile_fail
-/// use peitho_core::pptx::design::{self, DesignInput};
+/// use peitho_core::pptx::{design::DesignInput, test_support::build_design};
 /// fn foreign_layout(input: &DesignInput) {
-///     design::build(input, |_, first| {
-///         design::build(input, |mut second, _| {
+///     build_design(input, |_, first| {
+///         build_design(input, |mut second, second_parts| {
 ///             second.add_slide(first.first_layout().handle(), |_| "<p:cSld/>");
 ///             Ok(())
 ///         })
 ///     }).unwrap();
 /// }
 /// ```
-pub fn build<T>(
+///
+/// ```no_run
+/// use peitho_core::pptx::{design::DesignInput, test_support::build_design};
+/// fn foreign_layout(input: &DesignInput) {
+///     build_design(input, |_, first| {
+///         build_design(input, |mut second, second_parts| {
+///             second.add_slide(second_parts.first_layout().handle(), |_| "<p:cSld/>");
+///             Ok(())
+///         })
+///     }).unwrap();
+/// }
+/// ```
+pub(crate) fn build<T>(
     input: &DesignInput,
     build: impl for<'package> FnOnce(Package<'package>, DesignParts<'package>) -> Result<T>,
 ) -> Result<T> {

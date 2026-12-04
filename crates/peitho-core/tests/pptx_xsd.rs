@@ -1,3 +1,4 @@
+use peitho_core::pptx::test_support::{self, CapturePlanTestExt};
 use std::collections::BTreeSet;
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
@@ -20,13 +21,13 @@ mod m;
 
 #[test]
 fn pptx_xsd_mixed_shapes_enforce_integer_geometry_cell_order_and_colour() {
-    use peitho_core::pptx::{build, capture::CapturePlan, layout, measure::validate_measurement};
+    use peitho_core::pptx::{build, capture::CapturePlan, measure::validate_measurement};
     let deck = m::render(m::MIXED);
     let measured = m::mixed();
     let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
     let results = m::capture_results(&plan);
     let captured = plan.complete(results).unwrap();
-    let derived = layout::derive(&captured).unwrap().0;
+    let derived = test_support::derive(&captured).unwrap().0;
     let bytes = build(&m::image_bytes(&derived)).unwrap().bytes;
     support::assert_package_valid(&bytes).unwrap();
     fixtures::save_artifact("xsd-mixed.pptx", &bytes);
@@ -850,13 +851,13 @@ fn pptx_relationship_targets_follow_component_grammar_and_validate_as_any_uri() 
 
 #[test]
 fn pptx_xsd_links_numbers_notes_enforce_field_ids_order_and_text_bodies() {
-    use peitho_core::pptx::{build, capture::CapturePlan, layout, measure::validate_measurement};
+    use peitho_core::pptx::{build, capture::CapturePlan, measure::validate_measurement};
     let deck = m::render(&m::links_numbers_notes_source(false));
     let measured = m::links_numbers_notes(false);
     let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
     let results = m::capture_results(&plan);
     let captured = plan.complete(results).unwrap();
-    let derived = layout::derive(&captured).unwrap().0;
+    let derived = test_support::derive(&captured).unwrap().0;
     let bytes = build(&m::image_bytes(&derived)).unwrap().bytes;
     support::assert_package_valid(&bytes).unwrap();
     fixtures::save_artifact("xsd-links-numbers-notes.pptx", &bytes);

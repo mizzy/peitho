@@ -368,7 +368,7 @@ pub enum MeasuredContent {
     any(test, feature = "ts-bindings"),
     ts(export, export_to = "../../bindings/")
 )]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, PartialOrd, Ord)]
 #[serde(rename_all = "camelCase")]
 pub enum TableRasterReason {
     NonTilingCells,
@@ -828,7 +828,7 @@ pub struct FontResolution {
     pub east_asian: Option<ResolvedFont>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ResolvedFont {
     /// Non-empty XML-safe actual family name, never a leading `+` theme reference.
     pub family: Typeface,
@@ -956,30 +956,31 @@ impl std::error::Error for InvalidMeasurement {}
 /// Metadata accessors keep raw wire containers private so every run's link comes
 /// only from its stored classification.
 #[derive(Debug)]
-pub struct ValidatedMeasurement<'a> {
+pub struct ValidatedMeasurement<'a, R = (), B = ()> {
     canvas: PptxCanvas,
-    pages: Vec<ValidatedPage<'a>>,
+    pages: Vec<ValidatedPage<'a, R, B>>,
     families: Vec<UsedFamily<'a>>,
 }
 
 #[derive(Debug)]
-pub struct ValidatedPage<'a> {
+pub struct ValidatedPage<'a, R = (), B = ()> {
     slide: &'a RenderedSlide,
     step: usize,
-    slots: Vec<ValidatedSlot<'a>>,
+    slots: Vec<ValidatedSlot<'a, R>>,
     page_number: Option<PairedPageNumber<'a>>,
     page_number_enabled: bool,
     root_style: PairedRootStyle<'a>,
+    background_key: B,
 }
 
-impl<'a> ValidatedPage<'a> {
+impl<'a, R, B> ValidatedPage<'a, R, B> {
     pub fn slide(&self) -> &'a RenderedSlide {
         self.slide
     }
     pub fn step(&self) -> usize {
         self.step
     }
-    pub fn slots(&self) -> impl ExactSizeIterator<Item = &ValidatedSlot<'a>> {
+    pub fn slots(&self) -> impl ExactSizeIterator<Item = &ValidatedSlot<'a, R>> {
         self.slots.iter()
     }
     pub fn page_number(&self) -> Option<&'a MeasuredPageNumber> {
@@ -994,14 +995,14 @@ impl<'a> ValidatedPage<'a> {
 }
 
 #[derive(Debug)]
-pub struct ValidatedSlot<'a> {
+pub struct ValidatedSlot<'a, R = ()> {
     name: &'a SlotName,
     source: &'a CheckedSlot<ResolvedImagePath>,
     frame: Option<Rect>,
-    fragments: Vec<ValidatedFragment<'a>>,
+    fragments: Vec<ValidatedFragment<'a, R>>,
 }
 
-impl<'a> ValidatedSlot<'a> {
+impl<'a, R> ValidatedSlot<'a, R> {
     pub fn name(&self) -> &'a SlotName {
         self.name
     }
@@ -1011,19 +1012,19 @@ impl<'a> ValidatedSlot<'a> {
     pub fn frame(&self) -> Option<Rect> {
         self.frame
     }
-    pub fn fragments(&self) -> impl ExactSizeIterator<Item = &ValidatedFragment<'a>> {
+    pub fn fragments(&self) -> impl ExactSizeIterator<Item = &ValidatedFragment<'a, R>> {
         self.fragments.iter()
     }
 }
 
 #[derive(Debug)]
-pub struct ValidatedFragment<'a> {
+pub struct ValidatedFragment<'a, R = ()> {
     source: &'a SourceFragment<ResolvedImagePath>,
     measured: &'a MeasuredFragment,
-    content: ValidatedContent<'a>,
+    content: ValidatedContent<'a, R>,
 }
 
-impl<'a> ValidatedFragment<'a> {
+impl<'a, R> ValidatedFragment<'a, R> {
     pub fn source(&self) -> &'a SourceFragment<ResolvedImagePath> {
         self.source
     }
@@ -1039,7 +1040,7 @@ impl<'a> ValidatedFragment<'a> {
     pub fn decorations(&self) -> &'a [MeasuredDecoration] {
         &self.measured.decorations
     }
-    pub fn content(&self) -> &ValidatedContent<'a> {
+    pub fn content(&self) -> &ValidatedContent<'a, R> {
         &self.content
     }
 
@@ -1064,7 +1065,7 @@ impl<'a> ValidatedFragment<'a> {
 }
 
 #[derive(Debug)]
-pub enum ValidatedContent<'a> {
+pub enum ValidatedContent<'a, R = ()> {
     Text {
         rect: Rect,
         text_end_px: f64,
@@ -1088,6 +1089,7 @@ pub enum ValidatedContent<'a> {
     Raster {
         rect: Rect,
         table_reason: Option<TableRasterReason>,
+        capture_key: R,
     },
 }
 
@@ -1268,11 +1270,11 @@ struct PairedRootStyle<'a> {
     family: usize,
 }
 
-impl<'a> ValidatedMeasurement<'a> {
+impl<'a, R, B> ValidatedMeasurement<'a, R, B> {
     pub fn canvas(&self) -> PptxCanvas {
         self.canvas
     }
-    pub fn pages(&self) -> impl ExactSizeIterator<Item = &ValidatedPage<'a>> {
+    pub fn pages(&self) -> impl ExactSizeIterator<Item = &ValidatedPage<'a, R, B>> {
         self.pages.iter()
     }
     /// Distinct computed family lists in first-use order: page/slot/fragment runs,
@@ -1294,7 +1296,7 @@ impl<'a> ValidatedMeasurement<'a> {
     pub(crate) fn with_fonts(
         self,
         fonts: Vec<FontResolution>,
-    ) -> Result<FontResolvedMeasurement<'a>, InvalidMeasurement> {
+    ) -> Result<FontResolvedMeasurement<'a, R, B>, InvalidMeasurement> {
         let mut ordered = vec![None; self.families.len()];
         for font in fonts {
             let Some(index) = self
@@ -1334,18 +1336,110 @@ impl<'a> ValidatedMeasurement<'a> {
     }
 }
 
+impl<'a> ValidatedMeasurement<'a> {
+    pub(super) fn bind_captures<R, B>(
+        self,
+        mut raster: impl FnMut(&'a RenderedSlide, usize, &'a str, &'a str) -> R,
+        mut background: impl FnMut(&'a RenderedSlide, usize) -> B,
+    ) -> ValidatedMeasurement<'a, R, B> {
+        ValidatedMeasurement {
+            canvas: self.canvas,
+            families: self.families,
+            pages: self
+                .pages
+                .into_iter()
+                .map(|page| ValidatedPage {
+                    slide: page.slide,
+                    step: page.step,
+                    page_number: page.page_number,
+                    page_number_enabled: page.page_number_enabled,
+                    root_style: page.root_style,
+                    background_key: background(page.slide, page.step),
+                    slots: page
+                        .slots
+                        .into_iter()
+                        .map(|slot| ValidatedSlot {
+                            name: slot.name,
+                            source: slot.source,
+                            frame: slot.frame,
+                            fragments: slot
+                                .fragments
+                                .into_iter()
+                                .map(|fragment| ValidatedFragment {
+                                    source: fragment.source,
+                                    measured: fragment.measured,
+                                    content: match fragment.content {
+                                        ValidatedContent::Text {
+                                            rect,
+                                            text_end_px,
+                                            paragraphs,
+                                        } => ValidatedContent::Text {
+                                            rect,
+                                            text_end_px,
+                                            paragraphs,
+                                        },
+                                        ValidatedContent::FramelessText => {
+                                            ValidatedContent::FramelessText
+                                        }
+                                        ValidatedContent::Table {
+                                            rect,
+                                            columns,
+                                            rows,
+                                        } => ValidatedContent::Table {
+                                            rect,
+                                            columns,
+                                            rows,
+                                        },
+                                        ValidatedContent::Picture {
+                                            rect,
+                                            alt,
+                                            crop,
+                                            corner_radius,
+                                            src,
+                                            opacity,
+                                        } => ValidatedContent::Picture {
+                                            rect,
+                                            alt,
+                                            crop,
+                                            corner_radius,
+                                            src,
+                                            opacity,
+                                        },
+                                        ValidatedContent::Raster {
+                                            rect, table_reason, ..
+                                        } => ValidatedContent::Raster {
+                                            rect,
+                                            table_reason,
+                                            capture_key: raster(
+                                                page.slide,
+                                                page.step,
+                                                slot.name.as_str(),
+                                                fragment.id(),
+                                            ),
+                                        },
+                                    },
+                                })
+                                .collect(),
+                        })
+                        .collect(),
+                })
+                .collect(),
+        }
+    }
+}
+
 /// The same retained pairing, with a total font binding on each run and page number.
 #[derive(Debug)]
-pub struct FontResolvedMeasurement<'a> {
-    validated: ValidatedMeasurement<'a>,
+pub struct FontResolvedMeasurement<'a, R = (), B = ()> {
+    validated: ValidatedMeasurement<'a, R, B>,
     fonts: Vec<FontResolution>,
 }
 
-impl FontResolvedMeasurement<'_> {
+impl<R: Copy, B: Copy> FontResolvedMeasurement<'_, R, B> {
     pub fn canvas(&self) -> PptxCanvas {
         self.validated.canvas()
     }
-    pub fn pages(&self) -> impl ExactSizeIterator<Item = FontResolvedPage<'_>> {
+    pub fn pages(&self) -> impl ExactSizeIterator<Item = FontResolvedPage<'_, R, B>> {
         self.validated.pages.iter().map(|page| FontResolvedPage {
             page,
             fonts: &self.fonts,
@@ -1354,12 +1448,15 @@ impl FontResolvedMeasurement<'_> {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct FontResolvedPage<'a> {
-    page: &'a ValidatedPage<'a>,
+pub struct FontResolvedPage<'a, R = (), B = ()> {
+    page: &'a ValidatedPage<'a, R, B>,
     fonts: &'a [FontResolution],
 }
 
-impl<'a> FontResolvedPage<'a> {
+impl<'a, R: Copy, B: Copy> FontResolvedPage<'a, R, B> {
+    pub(crate) fn background_key(&self) -> B {
+        self.page.background_key
+    }
     pub fn slide(&self) -> &'a RenderedSlide {
         self.page.slide
     }
@@ -1372,7 +1469,7 @@ impl<'a> FontResolvedPage<'a> {
             font: &self.fonts[self.page.root_style.family],
         }
     }
-    pub fn slots(&self) -> impl ExactSizeIterator<Item = FontResolvedSlot<'a>> + 'a {
+    pub fn slots(&self) -> impl ExactSizeIterator<Item = FontResolvedSlot<'a, R>> + 'a {
         let fonts = self.fonts;
         self.page
             .slots
@@ -1392,12 +1489,12 @@ impl<'a> FontResolvedPage<'a> {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct FontResolvedSlot<'a> {
-    slot: &'a ValidatedSlot<'a>,
+pub struct FontResolvedSlot<'a, R = ()> {
+    slot: &'a ValidatedSlot<'a, R>,
     fonts: &'a [FontResolution],
 }
 
-impl<'a> FontResolvedSlot<'a> {
+impl<'a, R: Copy> FontResolvedSlot<'a, R> {
     pub fn name(&self) -> &'a SlotName {
         self.slot.name
     }
@@ -1407,7 +1504,7 @@ impl<'a> FontResolvedSlot<'a> {
     pub fn frame(&self) -> Option<Rect> {
         self.slot.frame()
     }
-    pub fn fragments(&self) -> impl ExactSizeIterator<Item = FontResolvedFragment<'a>> + 'a {
+    pub fn fragments(&self) -> impl ExactSizeIterator<Item = FontResolvedFragment<'a, R>> + 'a {
         let fonts = self.fonts;
         self.slot
             .fragments
@@ -1417,12 +1514,12 @@ impl<'a> FontResolvedSlot<'a> {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct FontResolvedFragment<'a> {
-    fragment: &'a ValidatedFragment<'a>,
+pub struct FontResolvedFragment<'a, R = ()> {
+    fragment: &'a ValidatedFragment<'a, R>,
     fonts: &'a [FontResolution],
 }
 
-impl<'a> FontResolvedFragment<'a> {
+impl<'a, R: Copy> FontResolvedFragment<'a, R> {
     pub fn source(&self) -> &'a SourceFragment<ResolvedImagePath> {
         self.fragment.source
     }
@@ -1439,7 +1536,7 @@ impl<'a> FontResolvedFragment<'a> {
         self.fragment.decorations()
     }
     /// The stored, validated content decision, including its complete structure.
-    pub fn content(&self) -> FontResolvedContent<'a> {
+    pub fn content(&self) -> FontResolvedContent<'a, R> {
         match &self.fragment.content {
             ValidatedContent::Text {
                 rect,
@@ -1477,13 +1574,18 @@ impl<'a> FontResolvedFragment<'a> {
                 src,
                 opacity: *opacity,
             },
-            ValidatedContent::Raster { rect, .. } => FontResolvedContent::Raster { rect: *rect },
+            ValidatedContent::Raster {
+                rect, capture_key, ..
+            } => FontResolvedContent::Raster {
+                rect: *rect,
+                capture_key: *capture_key,
+            },
         }
     }
 }
 
 #[derive(Clone, Copy, Debug)]
-pub enum FontResolvedContent<'a> {
+pub enum FontResolvedContent<'a, R = ()> {
     Text(FontResolvedText<'a>),
     FramelessText,
     Table(FontResolvedTable<'a>),
@@ -1497,6 +1599,7 @@ pub enum FontResolvedContent<'a> {
     },
     Raster {
         rect: Rect,
+        capture_key: R,
     },
 }
 
@@ -2012,6 +2115,7 @@ fn validate_page<'a>(
         page_number,
         page_number_enabled,
         root_style,
+        background_key: (),
     })
 }
 
@@ -2112,6 +2216,7 @@ fn validate_content<'a>(
                 return Ok(ValidatedContent::Raster {
                     rect,
                     table_reason: Some(reason),
+                    capture_key: (),
                 });
             }
             let MeasuredContent::Table { columns, rows } = content else {
@@ -2281,6 +2386,7 @@ fn validate_content<'a>(
                 return Ok(ValidatedContent::Raster {
                     rect,
                     table_reason: None,
+                    capture_key: (),
                 });
             }
             let MeasuredContent::Picture {
@@ -2319,6 +2425,7 @@ fn validate_content<'a>(
             Ok(ValidatedContent::Raster {
                 rect: visible_content_rect(rect, location)?,
                 table_reason: None,
+                capture_key: (),
             })
         }
     }
@@ -2977,7 +3084,7 @@ mod tests {
             fragment: format!("{slot}:0"),
             line: Some(4),
         };
-        let measurement = || ValidatedMeasurement {
+        let measurement = || ValidatedMeasurement::<(), ()> {
             canvas: PptxCanvas {
                 w: 1280.0,
                 h: 720.0,

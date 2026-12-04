@@ -22,6 +22,7 @@ use super::{
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SlideEmissionError {
+    ShapeIdOverflow { location: MeasurementLocation },
     MissingPlaceholder { location: MeasurementLocation },
     MissingFrame { location: MeasurementLocation },
     InvalidFragmentLocation { location: MeasurementLocation },
@@ -31,6 +32,9 @@ pub enum SlideEmissionError {
 impl fmt::Display for SlideEmissionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ShapeIdOverflow { location } => {
+                write!(f, "{location}: OOXML shape ID range exhausted")
+            }
             Self::MissingPlaceholder { location } => write!(
                 f,
                 "{location}: content has no placeholder in the attached layout"
@@ -67,6 +71,23 @@ impl SlideEmitter {
         layout: &LayoutParts<'package>,
         page: &PageOverrides<std::sync::Arc<super::NativeImage>>,
         notes_body_reference: &str,
+    ) -> Result<SlideHandle<'package>, SlideEmissionError> {
+        self.emit_with_ids(
+            package,
+            layout,
+            page,
+            notes_body_reference,
+            ShapeIds::default(),
+        )
+    }
+
+    pub(super) fn emit_with_ids<'package>(
+        &mut self,
+        package: &mut Package<'package>,
+        layout: &LayoutParts<'package>,
+        page: &PageOverrides<std::sync::Arc<super::NativeImage>>,
+        notes_body_reference: &str,
+        mut ids: ShapeIds,
     ) -> Result<SlideHandle<'package>, SlideEmissionError> {
         let mut shapes = Vec::new();
         for slot in page.slots() {
@@ -206,35 +227,41 @@ impl SlideEmitter {
             })
             .transpose()?;
         let mut xml = String::from(GROUP);
-        let mut ids = ShapeIds::default();
         // Every fragment's box/decoration is below all slot groups, even when
         // its editable content is a table or picture instead of text.
         for slot in page.slots() {
             for group in slot.groups() {
                 for fragment in group.text_fragments() {
-                    fragment_decoration(&mut xml, &mut ids, fragment);
+                    fragment_decoration(&mut xml, &mut ids, fragment)?;
                 }
                 if let Some(fragment) = group.content_fragment() {
-                    fragment_decoration(&mut xml, &mut ids, fragment);
+                    fragment_decoration(&mut xml, &mut ids, fragment)?;
                 }
             }
         }
 
+        let location = page.page().location();
+        let shapes = shapes
+            .into_iter()
+            .map(|shape| ids.next(&location).map(|id| (id, shape)))
+            .collect::<Result<Vec<_>, _>>()?;
+        let number = number
+            .map(|(number, placeholder)| ids.next(&location).map(|id| (id, number, placeholder)))
+            .transpose()?;
         let handle = package.add_slide(layout.handle(), |writer| {
             let background = page.background().map_or_else(String::new, |png| {
                 let (_, id) = writer.add_media(png.as_slice(), MediaKind::Png);
                 format!("<p:bg><p:bgPr><a:blipFill><a:blip r:embed=\"{id}\"/><a:stretch><a:fillRect/></a:stretch></a:blipFill><a:effectLst/></p:bgPr></p:bg>")
             });
-            for shape in shapes {
-                let id = ids.next();
+            for (id, shape) in shapes {
                 match shape {
                     Shape::Text(shape) => shape.write(&mut xml, id, writer, &mut diagnostics),
                     Shape::Table { frame, table, location } => table_xml(&mut xml, id, frame, table, &location, writer, &mut diagnostics),
                     Shape::Picture(picture) => picture.write(&mut xml, id, writer, &mut diagnostics),
                 }
             }
-            if let Some((number, placeholder)) = number {
-                page_number_xml(&mut xml, ids.next(), number, placeholder, &MeasurementLocation::PageNumber {
+            if let Some((id, number, placeholder)) = number {
+                page_number_xml(&mut xml, id, number, placeholder, &MeasurementLocation::PageNumber {
                     key: page.page().key.clone(), step: page.page().step,
                 }, &mut diagnostics);
             }
@@ -273,21 +300,25 @@ fn fragment_decoration<C>(
     xml: &mut String,
     ids: &mut ShapeIds,
     fragment: &super::layout::FragmentOverrides<C>,
-) {
+) -> Result<(), SlideEmissionError> {
     let box_style = fragment.box_style();
     if let Some(frame) = box_style.frame() {
         if box_style.ownership() == DecorationOwnership::Shape
             && (box_style.fill().is_some() || box_style.border().is_some())
         {
-            xml.push_str(&box_shape(ids.next(), frame, box_style));
+            xml.push_str(&box_shape(ids.next(fragment.location())?, frame, box_style));
         }
     }
     for decoration in fragment.decorations() {
-        xml.push_str(&decoration_shape(ids.next(), decoration));
+        xml.push_str(&decoration_shape(
+            ids.next(fragment.location())?,
+            decoration,
+        ));
     }
+    Ok(())
 }
 
-struct ShapeIds(u32);
+pub(super) struct ShapeIds(pub(super) u32);
 impl Default for ShapeIds {
     fn default() -> Self {
         Self(1)
@@ -295,12 +326,14 @@ impl Default for ShapeIds {
 }
 
 impl ShapeIds {
-    fn next(&mut self) -> u32 {
+    fn next(&mut self, location: &MeasurementLocation) -> Result<u32, SlideEmissionError> {
         self.0 = self
             .0
             .checked_add(1)
-            .expect("OOXML shape ID range exhausted");
-        self.0
+            .ok_or_else(|| SlideEmissionError::ShapeIdOverflow {
+                location: location.clone(),
+            })?;
+        Ok(self.0)
     }
 }
 
@@ -841,6 +874,32 @@ fn decoration_shape(id: u32, decoration: &DecorationInput) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shape_id_exhaustion_is_a_located_error() {
+        let location = MeasurementLocation::page("too-many-shapes", 2);
+        assert_eq!(
+            ShapeIds(u32::MAX).next(&location),
+            Err(SlideEmissionError::ShapeIdOverflow { location })
+        );
+    }
+
+    #[test]
+    fn shape_id_exhaustion_in_fragment_emission_keeps_the_fragment_location() {
+        let fragment = super::super::layout::decorated_fragment_fixture();
+        let mut xml = String::new();
+        let error =
+            fragment_decoration(&mut xml, &mut ShapeIds(u32::MAX - 1), &fragment).unwrap_err();
+        // The box consumes the last ID; its decoration reaches the real failure path.
+        assert!(xml.contains("id=\"4294967295\""));
+        assert_eq!(xml.matches("<p:sp>").count(), 1);
+        assert_eq!(
+            error,
+            SlideEmissionError::ShapeIdOverflow {
+                location: fragment.location().clone(),
+            }
+        );
+    }
 
     #[test]
     fn empty_notes_have_a_paragraph_and_blank_lines_remain_paragraphs() {

@@ -110,10 +110,12 @@ deck.md ──build_artifacts(BuildTarget::Public)──▶ Deck<Rendered>
   `Page.captureScreenshot` at `deviceScaleFactor: 2`. Missing Chrome, a page
   error, or a missing readiness attribute fail the export loudly; there is no
   fallback.
-- `pptx::build(...) -> Result<PptxOutput>` returns package bytes and structured
-  emission diagnostics. Task 11's capture plan separately returns structured
-  planning diagnostics. Task 17 renders both through `LabelStyle` after the
-  build succeeds and before writing the file. Each emission diagnostic names
+- `pptx::build(&ImageBytes) -> Result<PptxOutput>` returns package bytes and
+  one structured diagnostics stream: planning, capture, derivation and
+  emission diagnostics, in that order, through one dedupe definition (the
+  planning diagnostics ride the completed capture; no other public accessor
+  exposes them). Task 17 renders `output.diagnostics` through `LabelStyle`
+  after the build succeeds and before writing the file. Each emission diagnostic names
   page/slot and is reported once per logical slide, keyed by logical slide
   identity, slot, and diagnostic kind/source; step copies do not repeat it.
   Task 16's totality test asserts deterministic bytes and diagnostics and
@@ -861,7 +863,9 @@ renderer reads `public_reveal`" sentence is updated in the same PR.
   without a master or layout, or two masters sharing a theme, cannot be
   written through this API. `add_layout(master, …)` adds further layouts.
   The design half is therefore
-  `pptx::design::build(&DesignInput, |package, parts: DesignParts<'p>| …)`:
+  `pptx::design::build(&DesignInput, |package, parts: DesignParts<'p>| …)`
+  (crate-private since Task 16; the public pipeline is plan → execute →
+  `ImageBytes::load` → `pptx::build`):
   `DesignInput::new(slide_size, theme, first_layout, remaining_layouts)`
   requires a first layout and rejects duplicate layout names with
   `InvalidDesignValue`. Private fields and read-only accessors preserve
@@ -1129,9 +1133,9 @@ peitho export pptx <deck.md> [-o out.pptx]   # default: <deck>.pptx next to deck
 
 `OutputFile` rules from `export pdf`/`export html` apply (an output that
 contains an input is refused). Exit codes and error presentation match
-`export pdf`. Task 17 retains Task 11's structured planning diagnostics until
-`pptx::build(...) -> Result<PptxOutput>` succeeds. It then renders those and
-`output.diagnostics` through `peitho::labels::LabelStyle` before writing
+`export pdf`. After `pptx::build(&ImageBytes) -> Result<PptxOutput>` succeeds,
+Task 17 renders `output.diagnostics` (the single stream, which already
+contains Task 11's planning diagnostics) through `peitho::labels::LabelStyle` before writing
 `output.bytes`; every `note:` and `warning:` uses that formatter, never a literal
 prefix. Emission diagnostics name page/slot and appear once per logical slide;
 step copies repeat speaker-note content but do not repeat emission diagnostics.

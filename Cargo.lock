@@ -1855,6 +1855,7 @@ dependencies = [
  "katex-rs",
  "lol_html",
  "merman",
+ "peitho-core",
  "png",
  "pulldown-cmark 0.13.4",
  "qrcodegen",

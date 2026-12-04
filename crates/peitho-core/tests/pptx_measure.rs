@@ -1,5 +1,8 @@
 #![allow(clippy::result_large_err)]
 
+use peitho_core::pptx::test_support::CapturePlanTestExt;
+use peitho_core::pptx::test_support::PlannedCaptureTestExt;
+
 use peitho_core::{
     highlight::Highlighter,
     pptx::measure::{
@@ -1326,7 +1329,8 @@ fn pptx_exporter_fonts_bind_to_each_run_after_capture() {
             .latin
             .clone();
     }
-    let resolved = plan.complete(results).unwrap().measurement;
+    let completed = plan.complete(results).unwrap();
+    let resolved = completed.measurement();
     assert_eq!(resolved.canvas(), m.canvas);
     let page = resolved.pages().next().unwrap();
     assert!(std::ptr::eq(page.slide(), &deck.slides()[0]));
@@ -1945,7 +1949,8 @@ fn pptx_content_pairing_preserves_empty_structure_and_picture_policy() {
 
     let plan = CapturePlan::new(paired, 1.0).unwrap();
     let results = capture_results(&plan);
-    let resolved = plan.complete(results).unwrap().measurement;
+    let completed = plan.complete(results).unwrap();
+    let resolved = completed.measurement();
     let page = resolved.pages().next().unwrap();
     let table_fragment = page.slots().nth(1).unwrap().fragments().nth(2).unwrap();
     let FontResolvedContent::Table(table) = table_fragment.content() else {
@@ -2342,7 +2347,8 @@ fn pptx_pairs_expose_the_ir_slots_without_lookup() {
     }
     let plan = CapturePlan::new(paired, 1.0).unwrap();
     let results = capture_results(&plan);
-    let resolved = plan.complete(results).unwrap().measurement;
+    let completed = plan.complete(results).unwrap();
+    let resolved = completed.measurement();
     for slot in resolved.pages().next().unwrap().slots() {
         assert_eq!(slot.name(), &slot.source().contract().name);
         assert!(std::ptr::eq(
@@ -2936,9 +2942,9 @@ fn pptx_capture_plan_accounts_for_backgrounds_rasters_and_diagnostics() {
     assert_eq!(rasters, ["body:3", "image:1", "image:2"]);
     let results = capture_results(&plan);
     let completed = plan.complete(results).unwrap();
-    assert_eq!(completed.images.rasters().len(), 3);
-    assert_eq!(completed.images.backgrounds().len(), 1);
-    for raster in completed.images.rasters().values() {
+    assert_eq!(completed.images().rasters().len(), 3);
+    assert_eq!(completed.images().backgrounds().len(), 1);
+    for raster in completed.images().rasters().values() {
         assert_eq!(
             raster.placement(),
             peitho_core::pptx::measure::Rect {
@@ -2954,7 +2960,7 @@ fn pptx_capture_plan_accounts_for_backgrounds_rasters_and_diagnostics() {
         );
     }
     let peitho_core::pptx::measure::FontResolvedContent::Text(text) = completed
-        .measurement
+        .measurement()
         .pages()
         .next()
         .unwrap()
@@ -2985,7 +2991,7 @@ fn pptx_capture_plan_accounts_for_backgrounds_rasters_and_diagnostics() {
     assert!(!font.east_asian.as_ref().unwrap().custom);
     let count = |predicate: fn(&DiagnosticKind) -> bool| {
         completed
-            .diagnostics
+            .diagnostics()
             .iter()
             .filter(|diagnostic| predicate(&diagnostic.kind))
             .count()
@@ -3021,15 +3027,15 @@ fn pptx_capture_plan_accounts_for_backgrounds_rasters_and_diagnostics() {
         1
     );
     assert!(completed
-        .diagnostics
+        .diagnostics()
         .iter()
         .any(|diagnostic| diagnostic.severity() == DiagnosticSeverity::Note));
     assert!(completed
-        .diagnostics
+        .diagnostics()
         .iter()
         .any(|diagnostic| diagnostic.severity() == DiagnosticSeverity::Warning));
     assert!(!completed
-        .diagnostics
+        .diagnostics()
         .iter()
         .any(|diagnostic| matches!(&diagnostic.kind,
         DiagnosticKind::CustomFont { family } if family == "Declared but unused")));
@@ -3141,7 +3147,7 @@ fn pptx_font_reports_choose_majority_deterministically_and_warn_only_for_written
     }
     // No font declaration is consulted: only reports of actual deck glyphs matter.
     let completed = plan.complete(results).unwrap();
-    let diagnostics = &completed.diagnostics;
+    let diagnostics = completed.diagnostics();
     assert_eq!(
         diagnostics
             .iter()
@@ -3231,12 +3237,12 @@ fn pptx_capture_backgrounds_follow_all_pages_rasters_and_translate_ink_clips() {
     second.png = capture_png(1280, 720, true);
     let completed = plan.complete(results).unwrap();
     assert!(completed
-        .images
+        .images()
         .rasters()
         .values()
         .all(|raster| raster.placement().x == 16.0 && raster.placement().y == 32.0));
     let hashes = completed
-        .images
+        .images()
         .backgrounds()
         .values()
         .map(|image| image.png.pixel_hash())
@@ -3339,8 +3345,7 @@ fn pptx_capture_preserves_distinct_decoration_details_and_locates_relative_links
         background.diagnostics.push(repeated);
     }
     let completed = plan.complete(results).unwrap();
-    let notes = completed
-        .diagnostics
+    let notes = completed.diagnostics()
         .iter()
         .filter(
             |d| matches!(&d.kind, DiagnosticKind::PlainTextLink { href, reason: PlainTextReason::Relative } if href == "../talk.md"),
@@ -3353,14 +3358,14 @@ fn pptx_capture_preserves_distinct_decoration_details_and_locates_relative_links
     );
     assert_eq!(
         completed
-            .diagnostics
+            .diagnostics()
             .iter()
             .filter(|d| matches!(d.kind, DiagnosticKind::Decoration { .. }))
             .count(),
         4
     );
     assert!(!completed
-        .diagnostics
+        .diagnostics()
         .iter()
         .any(|d| matches!(d.kind, DiagnosticKind::MissingPageNumber { .. })));
 }
@@ -3462,7 +3467,7 @@ fn pptx_table_plain_links_are_located_once_per_logical_fragment() {
         let results = capture_results(&plan);
         let captured = plan.complete(results).unwrap();
         let links: Vec<_> = captured
-            .diagnostics
+            .diagnostics()
             .iter()
             .filter(|d| matches!(d.kind, DiagnosticKind::PlainTextLink { .. }))
             .collect();
@@ -3585,7 +3590,7 @@ fn pptx_run_validation_retains_classified_links_for_text_and_table_writers() {
         let results = capture_results(&plan);
         let completed = plan.complete(results).unwrap();
         let body = completed
-            .measurement
+            .measurement()
             .pages()
             .next()
             .unwrap()
@@ -3621,7 +3626,7 @@ fn pptx_run_validation_retains_classified_links_for_text_and_table_writers() {
             assert_eq!(run.link(), stored.as_ref());
         }
         let notes = completed
-            .diagnostics
+            .diagnostics()
             .iter()
             .filter(|d| matches!(d.kind, DiagnosticKind::PlainTextLink { .. }))
             .collect::<Vec<_>>();
@@ -3727,7 +3732,7 @@ fn pptx_capture_locates_unsupported_scheme_links_as_plain_text() {
         let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
         let results = capture_results(&plan);
         let completed = plan.complete(results).unwrap();
-        let notes = completed.diagnostics.iter().filter(|diagnostic| matches!(
+        let notes = completed.diagnostics().iter().filter(|diagnostic| matches!(
             &diagnostic.kind, DiagnosticKind::PlainTextLink { href: target, reason: PlainTextReason::UnsupportedScheme } if target == href
         )).collect::<Vec<_>>();
         assert_eq!(notes.len(), 1, "{href}");
@@ -3771,7 +3776,7 @@ fn pptx_capture_probes_latin_a_for_cjk_only_families() {
     }
     let completed = plan.complete(results).unwrap();
     let peitho_core::pptx::measure::FontResolvedContent::Text(title) = completed
-        .measurement
+        .measurement()
         .pages()
         .next()
         .unwrap()
@@ -3853,7 +3858,7 @@ fn pptx_capture_synthetic_latin_probes_never_outvote_deck_characters() {
     }
     let completed = plan.complete(results).unwrap();
     let peitho_core::pptx::measure::FontResolvedContent::Text(title) = completed
-        .measurement
+        .measurement()
         .pages()
         .next()
         .unwrap()
@@ -3882,7 +3887,7 @@ fn pptx_capture_synthetic_latin_probes_never_outvote_deck_characters() {
         "Z actual"
     );
     assert!(
-        !completed.diagnostics.iter().any(|diagnostic| matches!(
+        !completed.diagnostics().iter().any(|diagnostic| matches!(
             &diagnostic.kind,
             DiagnosticKind::FontVariant {
                 script: FontScript::Latin,
@@ -3893,7 +3898,7 @@ fn pptx_capture_synthetic_latin_probes_never_outvote_deck_characters() {
             }
         )),
         "{:?}",
-        completed.diagnostics
+        completed.diagnostics()
     );
 }
 
@@ -3958,7 +3963,7 @@ fn pptx_capture_synthetic_latin_probes_prefer_the_least_styled_variant() {
         }
         let completed = plan.complete(results).unwrap();
         let peitho_core::pptx::measure::FontResolvedContent::Text(body) = completed
-            .measurement
+            .measurement()
             .pages()
             .next()
             .unwrap()
@@ -3985,7 +3990,7 @@ fn pptx_capture_synthetic_latin_probes_prefer_the_least_styled_variant() {
                 .as_str(),
             variants[first].2
         );
-        assert!(!completed.diagnostics.iter().any(|d| matches!(
+        assert!(!completed.diagnostics().iter().any(|d| matches!(
             d.kind,
             DiagnosticKind::FontVariant {
                 script: FontScript::Latin,
@@ -4139,7 +4144,7 @@ fn pptx_family_resolution_prefers_variant_covering_most_deck_characters_and_repo
     }
     let completed = plan.complete(results).unwrap();
     let peitho_core::pptx::measure::FontResolvedContent::Text(title) = completed
-        .measurement
+        .measurement()
         .pages()
         .next()
         .unwrap()
@@ -4162,9 +4167,9 @@ fn pptx_family_resolution_prefers_variant_covering_most_deck_characters_and_repo
         .unwrap()
         .font();
     assert_eq!(font.latin.family.as_str(), "Majority");
-    assert!(!completed.diagnostics.iter().any(|diagnostic| matches!(&diagnostic.kind, DiagnosticKind::CustomFont { family } if family == ".Private Variant")));
-    assert!(!completed.diagnostics.iter().any(|diagnostic| matches!(&diagnostic.kind, DiagnosticKind::PrivateSystemFont { family } if family == ".Private Variant")));
-    let notes = completed.diagnostics.iter().filter(|diagnostic| matches!(&diagnostic.kind, DiagnosticKind::FontVariant { css_family, script: FontScript::Latin, variant, actual, selected } if css_family == "Inter, sans-serif" && *variant == FontVariant::default() && actual.family.as_str() == ".Private Variant" && selected.family.as_str() == "Majority")).collect::<Vec<_>>();
+    assert!(!completed.diagnostics().iter().any(|diagnostic| matches!(&diagnostic.kind, DiagnosticKind::CustomFont { family } if family == ".Private Variant")));
+    assert!(!completed.diagnostics().iter().any(|diagnostic| matches!(&diagnostic.kind, DiagnosticKind::PrivateSystemFont { family } if family == ".Private Variant")));
+    let notes = completed.diagnostics().iter().filter(|diagnostic| matches!(&diagnostic.kind, DiagnosticKind::FontVariant { css_family, script: FontScript::Latin, variant, actual, selected } if css_family == "Inter, sans-serif" && *variant == FontVariant::default() && actual.family.as_str() == ".Private Variant" && selected.family.as_str() == "Majority")).collect::<Vec<_>>();
     assert_eq!(
         notes.len(),
         1,
@@ -4211,7 +4216,7 @@ fn pptx_planning_diagnostics_keep_first_reveal_location() {
         |kind| matches!(kind, DiagnosticKind::Decoration { .. }),
     ] {
         let diagnostics = completed
-            .diagnostics
+            .diagnostics()
             .iter()
             .filter(|diagnostic| predicate(&diagnostic.kind))
             .collect::<Vec<_>>();
@@ -4219,7 +4224,7 @@ fn pptx_planning_diagnostics_keep_first_reveal_location() {
         assert!(diagnostics[0].location.to_string().contains("step 0"));
     }
     let missing = completed
-        .diagnostics
+        .diagnostics()
         .iter()
         .filter(|d| matches!(d.kind, DiagnosticKind::MissingPageNumber { .. }))
         .collect::<Vec<_>>();
@@ -4236,7 +4241,7 @@ fn pptx_planning_diagnostics_keep_first_reveal_location() {
         }
     );
     let notes = completed
-        .diagnostics
+        .diagnostics()
         .iter()
         .filter(|diagnostic| matches!(diagnostic.kind, DiagnosticKind::FontVariant { .. }))
         .collect::<Vec<_>>();
@@ -4255,7 +4260,7 @@ fn pptx_capture_warns_about_missing_page_numbers_once_per_deck() {
     let results = capture_results(&plan);
     let completed = plan.complete(results).unwrap();
     let warnings = completed
-        .diagnostics
+        .diagnostics()
         .iter()
         .filter(|diagnostic| matches!(diagnostic.kind, DiagnosticKind::MissingPageNumber { .. }))
         .collect::<Vec<_>>();
@@ -4303,7 +4308,7 @@ fn pptx_capture_counts_only_enabled_pages_without_measured_numbers() {
         let results = capture_results(&plan);
         let completed = plan.complete(results).unwrap();
         let warnings = completed
-            .diagnostics
+            .diagnostics()
             .iter()
             .filter(|d| matches!(d.kind, DiagnosticKind::MissingPageNumber { .. }))
             .collect::<Vec<_>>();
@@ -4441,7 +4446,7 @@ fn pptx_capture_font_probes_include_table_and_page_number_characters_per_family(
     let results = capture_results(&plan);
     let captured = plan.complete(results).unwrap();
     let peitho_core::pptx::measure::FontResolvedContent::Text(title) = captured
-        .measurement
+        .measurement()
         .pages()
         .next()
         .unwrap()
@@ -4467,7 +4472,7 @@ fn pptx_capture_font_probes_include_table_and_page_number_characters_per_family(
         .is_none());
     assert_eq!(
         captured
-            .diagnostics
+            .diagnostics()
             .iter()
             .filter(|d| matches!(d.kind, DiagnosticKind::CustomFont { .. }))
             .count(),
@@ -4521,7 +4526,7 @@ fn pptx_font_resolution_uses_the_largest_reported_platform_font() {
     ];
     let completed = plan.complete(results).unwrap();
     let primary = completed
-        .diagnostics
+        .diagnostics()
         .iter()
         .find_map(|d| {
             if let DiagnosticKind::FontFallback {
@@ -4537,7 +4542,7 @@ fn pptx_font_resolution_uses_the_largest_reported_platform_font() {
     assert_eq!(primary.0.family.as_str(), "Majority font");
     assert!(!primary.0.custom);
     assert_eq!(primary.1.len(), 2);
-    assert!(!completed.diagnostics.iter().any(
+    assert!(!completed.diagnostics().iter().any(
         |d| matches!(&d.kind,DiagnosticKind::CustomFont{family} if family == "Repeated family")
     ));
 }
@@ -4586,7 +4591,7 @@ fn pptx_family_resolution_sums_deck_occurrences_across_variants_per_script() {
     }
     let completed = plan.complete(results).unwrap();
     let peitho_core::pptx::measure::FontResolvedContent::Text(body) = completed
-        .measurement
+        .measurement()
         .pages()
         .next()
         .unwrap()
@@ -4618,7 +4623,7 @@ fn pptx_family_resolution_sums_deck_occurrences_across_variants_per_script() {
         "CJK majority"
     );
     let differences = completed
-        .diagnostics
+        .diagnostics()
         .iter()
         .filter(|d| matches!(d.kind, DiagnosticKind::FontVariant { .. }))
         .collect::<Vec<_>>();
@@ -4653,7 +4658,7 @@ fn pptx_family_resolution_breaks_equal_deck_coverage_by_actual_family_name() {
     }
     let completed = plan.complete(results).unwrap();
     let peitho_core::pptx::measure::FontResolvedContent::Text(body) = completed
-        .measurement
+        .measurement()
         .pages()
         .next()
         .unwrap()
@@ -4727,7 +4732,7 @@ fn pptx_font_notes_report_each_variant_once_at_its_first_location() {
     }
     let completed = plan.complete(results).unwrap();
     let fallbacks = completed
-        .diagnostics
+        .diagnostics()
         .iter()
         .filter(|d| matches!(d.kind, DiagnosticKind::FontFallback { .. }))
         .collect::<Vec<_>>();
@@ -4764,7 +4769,7 @@ fn pptx_font_notes_report_each_variant_once_at_its_first_location() {
         at_fragment("notes", 0, "body", "body:0", Some(3))
     );
     let variants = completed
-        .diagnostics
+        .diagnostics()
         .iter()
         .filter(|d| matches!(d.kind, DiagnosticKind::FontVariant { .. }))
         .collect::<Vec<_>>();
@@ -5095,7 +5100,7 @@ fn pptx_table_raster_notes_keep_each_typed_reason_once_per_logical_fragment() {
         }
         let completed = plan.complete(results).unwrap();
         let notes: Vec<_> = completed
-            .diagnostics
+            .diagnostics()
             .iter()
             .filter(|d| matches!(d.kind, DiagnosticKind::RasterizedTable { .. }))
             .collect();

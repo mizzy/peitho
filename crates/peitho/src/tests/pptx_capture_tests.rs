@@ -1,10 +1,11 @@
 use super::*;
+use peitho_core::pptx::test_support::PlannedCaptureTestExt;
 
-fn pptx_image_bytes<'a>(
+fn pptx_image_bytes(
     root: &Path,
-    derived: &'a peitho_core::pptx::layout::DerivedLayouts,
-) -> miette::Result<peitho_core::pptx::ImageBytes<'a>> {
-    peitho_core::pptx::ImageBytes::load(derived, |src| fs::read(root.join(src.as_str())))
+    capture: &peitho_core::pptx::capture::PlannedCapture<'_>,
+) -> miette::Result<peitho_core::pptx::ImageBytes> {
+    peitho_core::pptx::ImageBytes::load(capture, |src| fs::read(root.join(src.as_str())))
         .into_diagnostic()
 }
 
@@ -173,7 +174,6 @@ fn pptx_paragraph_columns_preserve_chrome_anchors() {
     use peitho_core::pptx::{
         build,
         capture::CapturePlan,
-        layout,
         measure::{
             validate_measurement, ListMarkerKind, MeasuredContent, PptxMeasurement, TextAlign,
         },
@@ -284,9 +284,7 @@ fn pptx_paragraph_columns_preserve_chrome_anchors() {
             )
             .map_err(cdp::measurement_error)?;
             let captured = cdp::execute_pptx_capture(client, plan, deadline)?;
-            let (derived, _) =
-                layout::derive(&captured).map_err(|error| miette::miette!("{error}"))?;
-            let output = build(&pptx_image_bytes(workspace.path(), &derived)?)
+            let output = build(&pptx_image_bytes(workspace.path(), &captured)?)
                 .map_err(|error| miette::miette!("{error}"))?;
             pptx_package_support::assert_package_structure(&output.bytes)
                 .map_err(|error| miette::miette!("{error}"))?;
@@ -513,7 +511,6 @@ fn pptx_mixed_slots_preserve_chrome_frames_anchors_and_source_order() {
     use peitho_core::pptx::{
         build,
         capture::CapturePlan,
-        layout,
         measure::{validate_measurement, PptxMeasurement},
     };
     use std::io::Read;
@@ -640,9 +637,7 @@ fn pptx_mixed_slots_preserve_chrome_frames_anchors_and_source_order() {
             )
             .map_err(cdp::measurement_error)?;
             let captured = cdp::execute_pptx_capture(client, plan, deadline)?;
-            let (derived, derivation_diagnostics) =
-                layout::derive(&captured).map_err(|error| miette::miette!("{error}"))?;
-            let output = build(&pptx_image_bytes(workspace.path(), &derived)?)
+            let output = build(&pptx_image_bytes(workspace.path(), &captured)?)
                 .map_err(|error| miette::miette!("{error}"))?;
             for (id, cause) in [
                 ("spaced:0", "its cells do not tile the table box"),
@@ -651,7 +646,7 @@ fn pptx_mixed_slots_preserve_chrome_frames_anchors_and_source_order() {
                 ("dashed:0", "its borders cannot be represented as table cell borders"),
                 ("row-border:0", "its borders cannot be represented as table cell borders"),
             ] {
-                let table_notes: Vec<_> = captured.diagnostics.iter().chain(&derivation_diagnostics).chain(&output.diagnostics)
+                let table_notes: Vec<_> = output.diagnostics.iter()
                     .filter(|diagnostic| matches!(&diagnostic.location, peitho_core::pptx::measure::MeasurementLocation::Fragment { fragment, .. } if fragment == id))
                     .map(|diagnostic| peitho::labels::render_pptx_diagnostic(diagnostic, LabelStyle::PLAIN)).collect();
                 assert_eq!(table_notes.len(), 1, "{id}: {table_notes:?}");
@@ -703,7 +698,7 @@ fn pptx_mixed_slots_preserve_chrome_frames_anchors_and_source_order() {
                 assert_eq!(actual.0, expected.0);
                 assert_emu_near(actual.1, expected.1, "text horizontal anchor");
             }
-            let source_page = captured.measurement.pages().next().unwrap();
+            let source_page = captured.measurement().pages().next().unwrap();
             for (shape, fact) in shapes.iter().zip(&facts) {
                 let kind = if shape.has_tag_name("sp") {
                     if shape
@@ -928,7 +923,6 @@ fn pptx_tour_collapsed_header_rule_stays_native_on_both_facing_sides() {
     use peitho_core::pptx::{
         build,
         capture::CapturePlan,
-        layout,
         measure::{validate_measurement, MeasuredContent, PptxMeasurement},
     };
     let chrome =
@@ -999,8 +993,7 @@ fn pptx_tour_collapsed_header_rule_stays_native_on_both_facing_sides() {
             )
             .map_err(cdp::measurement_error)?;
             let captured = cdp::execute_pptx_capture(client, plan, deadline)?;
-            let (derived, _) = layout::derive(&captured).map_err(|e| miette::miette!("{e}"))?;
-            let output = build(&pptx_image_bytes(workspace.path(), &derived)?)
+            let output = build(&pptx_image_bytes(workspace.path(), &captured)?)
                 .map_err(|e| miette::miette!("{e}"))?;
             let mut zip = zip::ZipArchive::new(io::Cursor::new(output.bytes)).into_diagnostic()?;
             let mut xml = String::new();
@@ -1134,7 +1127,7 @@ fn pptx_plan_dump() {
                     }),
                 );
             };
-            for page in captured.measurement.pages() {
+            for page in captured.measurement().pages() {
                 for slot in page.slots() {
                     for fragment in slot.fragments() {
                         let paragraphs: Vec<_> = match fragment.content() {
@@ -1166,7 +1159,7 @@ fn pptx_plan_dump() {
             .into_diagnostic()?;
             let mut diagnostics = fs::File::create(out.join("diagnostics.txt"))
                 .into_diagnostic()?;
-            for diagnostic in &captured.diagnostics {
+            for diagnostic in captured.diagnostics() {
                 let line = peitho::labels::render_pptx_diagnostic(diagnostic, LabelStyle::PLAIN);
                 writeln!(diagnostics, "{}", line.replace('\r', "\\r").replace('\n', "\\n"))
                     .into_diagnostic()?;
@@ -1189,7 +1182,7 @@ fn pptx_plan_dump() {
                 }));
                 Ok(())
             };
-            for (index, (identity, raster)) in captured.images.rasters().iter().enumerate() {
+            for (index, (identity, raster)) in captured.images().rasters().iter().enumerate() {
                 write_png(
                     format!("raster-{index}.png"),
                     serde_json::to_value(identity).into_diagnostic()?,
@@ -1197,12 +1190,12 @@ fn pptx_plan_dump() {
                     raster.png(),
                 )?;
             }
-            for (page_index, page) in captured.measurement.pages().enumerate() {
+            for (page_index, page) in captured.measurement().pages().enumerate() {
                 let identity = PptxPageIdentity {
                     key: page.slide().key().as_str().into(),
                     step: page.step(),
                 };
-                let background = &captured.images.backgrounds()[&identity];
+                let background = &captured.images().backgrounds()[&identity];
                 write_png(
                     format!("background-{page_index}.png"),
                     serde_json::to_value(&identity).into_diagnostic()?,
@@ -1228,7 +1221,6 @@ fn pptx_package_dump() {
     use peitho_core::pptx::{
         build,
         capture::CapturePlan,
-        layout,
         measure::{validate_measurement, PptxMeasurement},
     };
 
@@ -1285,24 +1277,15 @@ fn pptx_package_dump() {
             let plan =
                 CapturePlan::new(validated, scale).map_err(|error| miette::miette!("{error}"))?;
             let captured = cdp::execute_pptx_capture(client, plan, deadline)?;
-            let (derived, derivation_diagnostics) =
-                layout::derive(&captured).map_err(|error| miette::miette!("{error}"))?;
-            // Loading keeps each page's retained IR notes attached to its assets.
-            let loaded_pages = pptx_image_bytes(&out, &derived)?;
+            let loaded_pages = pptx_image_bytes(&out, &captured)?;
             let output = build(&loaded_pages).map_err(|error| miette::miette!("{error}"))?;
-            let (bytes, emission_diagnostics) = (output.bytes, output.diagnostics);
-            fs::write(out.join("deck.pptx"), bytes).into_diagnostic()?;
-            for diagnostic in captured
-                .diagnostics
-                .iter()
-                .chain(&derivation_diagnostics)
-                .chain(&emission_diagnostics)
-            {
+            for diagnostic in &output.diagnostics {
                 eprintln!(
                     "{}",
                     peitho::labels::render_pptx_diagnostic(diagnostic, LabelStyle::PLAIN)
                 );
             }
+            fs::write(out.join("deck.pptx"), output.bytes).into_diagnostic()?;
             Ok(())
         },
     )
@@ -1942,15 +1925,15 @@ pub(super) fn run_capture_plan() {
         }
         let plan = CapturePlan::new(validate_measurement(&artifacts.rendered, &measured).map_err(cdp::measurement_error)?, device_scale).map_err(cdp::measurement_error)?;
         let captured = cdp::execute_pptx_capture(client, plan, deadline)?;
-        assert_eq!(captured.images.backgrounds().len(), measured.pages.len());
-        assert_eq!(captured.images.rasters().len(), 1);
-        for raster in captured.images.rasters().values() {
+        assert_eq!(captured.images().backgrounds().len(), measured.pages.len());
+        assert_eq!(captured.images().rasters().len(), 1);
+        for raster in captured.images().rasters().values() {
             assert_eq!(f64::from(raster.png().width()), raster.clip().width * 2.0);
             assert_eq!(f64::from(raster.png().height()), raster.clip().height * 2.0);
             let pixels = PptxTestPixels::decode(raster.png().bytes())?;
             assert_eq!(pixels.pixel(0, 0)[3], 0, "raster corner is transparent");
         }
-        let title = captured.measurement.pages().next().unwrap().slots().next().unwrap().fragments().next().unwrap();
+        let title = captured.measurement().pages().next().unwrap().slots().next().unwrap().fragments().next().unwrap();
         let FontResolvedContent::Text(text) = title.content() else { panic!("title is text") };
         let font = text.paragraphs().next().unwrap().runs().next().unwrap().font();
         assert_eq!(font.latin.family.as_str(), "Playfair Display");
@@ -1958,9 +1941,9 @@ pub(super) fn run_capture_plan() {
         let japanese = font.east_asian.as_ref().expect("Japanese uses a separate probe");
         assert_ne!(japanese.family, font.latin.family);
         assert!(!japanese.custom);
-        assert!(captured.diagnostics.iter().any(|d| matches!(d.kind, DiagnosticKind::RasterizedFragment)));
-        assert!(captured.diagnostics.iter().any(|d| matches!(d.kind, DiagnosticKind::Decoration {..})));
-        assert!(captured.diagnostics.iter().any(|d| matches!(&d.kind, DiagnosticKind::CustomFont {family} if family == "Playfair Display")));
+        assert!(captured.diagnostics().iter().any(|d| matches!(d.kind, DiagnosticKind::RasterizedFragment)));
+        assert!(captured.diagnostics().iter().any(|d| matches!(d.kind, DiagnosticKind::Decoration {..})));
+        assert!(captured.diagnostics().iter().any(|d| matches!(&d.kind, DiagnosticKind::CustomFont {family} if family == "Playfair Display")));
         let discarded: String = client.evaluate_json("location.href", deadline)?;
         assert_eq!(discarded, "about:blank");
         Ok(())
@@ -1971,7 +1954,7 @@ pub(super) fn run_capture_plan() {
 // missing file is intentional and needs neither a server nor network access.
 pub(super) fn run_unloadable_font_probe() {
     use peitho_core::pptx::{
-        capture::{CaptureOperation, CapturePlan, FontScript},
+        capture::{CapturePlan, FontScript},
         measure::{validate_measurement, FontResolvedContent, PptxMeasurement},
     };
     let Some(chrome) = chrome_test_util::test_chrome_path() else {
@@ -2016,6 +1999,7 @@ pub(super) fn run_unloadable_font_probe() {
                 await document.fonts.ready;
                 await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
                 window.pptxProbeStyles = [];
+                window.name = "[]";
                 new MutationObserver(records => {{
                     for (const record of records) for (const node of record.addedNodes) {{
                         if (node.id !== 'peitho-pptx-font-probe') continue;
@@ -2027,6 +2011,7 @@ pub(super) fn run_unloadable_font_probe() {
                             display: computed.display, visibility: computed.visibility,
                             contentVisibility: computed.contentVisibility, opacity: computed.opacity
                         }});
+                        window.name = JSON.stringify(window.pptxProbeStyles);
                     }}
                 }}).observe(document.body, {{childList:true}});
                 return {{loadError, locale: getComputedStyle(slide).getPropertyValue('-webkit-locale'),
@@ -2043,19 +2028,18 @@ pub(super) fn run_unloadable_font_probe() {
             let root = client.dom_document(deadline)?;
             let japanese = client.dom_query_selector(root, r#"[data-peitho-frag="body:6"]"#, deadline)?;
             let deck_fonts = client.platform_fonts_for_node(japanese, deadline)?;
+            client.ensure_status_succeeded("document.documentElement.getAttribute('data-peitho-pptx-error')", "PPTX unloadable font probe", deadline)?;
+            let captured = cdp::execute_pptx_capture(client, plan, deadline)?;
             let mut variants = Vec::new();
-            for operation in plan.operations() {
-                if let CaptureOperation::Probe(probe) = operation {
-                    let report = cdp::probe_pptx_font(client, root, probe, deadline)?;
+            for (probe, report) in captured.probe_reports() {
                     assert!(!report.fonts.is_empty());
                     assert!(report.fonts.iter().all(|usage| !usage.font.custom && usage.font.family.as_str() != "Unloadable Probe"));
                     if probe.id.script == FontScript::EastAsian {
                         assert!(report.fonts.iter().all(|usage| deck_fonts.fonts().iter().any(|font| font.family_name == usage.font.family.as_str())), "the probe must draw the same Han fallback as the original paragraph");
                     }
                     variants.push(probe.id.variant);
-                }
             }
-            let snapshots: Vec<serde_json::Value> = client.evaluate_json("window.pptxProbeStyles", deadline)?;
+            let snapshots: Vec<serde_json::Value> = client.evaluate_json("JSON.parse(window.name)", deadline)?;
             assert_eq!(snapshots.len(), variants.len());
             for (snapshot, variant) in snapshots.iter().zip(variants) {
                 assert_eq!(snapshot["locale"], setup["locale"], "probe and slide must have the same locale: {snapshot}");
@@ -2067,9 +2051,7 @@ pub(super) fn run_unloadable_font_probe() {
                 assert_eq!(snapshot["contentVisibility"], "visible");
                 assert_eq!(snapshot["opacity"], "1");
             }
-            client.ensure_status_succeeded("document.documentElement.getAttribute('data-peitho-pptx-error')", "PPTX unloadable font probe", deadline)?;
-            let captured = cdp::execute_pptx_capture(client, plan, deadline)?;
-            let title = captured.measurement.pages().next().unwrap().slots().next().unwrap().fragments().next().unwrap();
+            let title = captured.measurement().pages().next().unwrap().slots().next().unwrap().fragments().next().unwrap();
             let FontResolvedContent::Text(text) = title.content() else { panic!("title is text") };
             let resolution = text.paragraphs().next().unwrap().runs().next().unwrap().font();
             for actual in std::iter::once(&resolution.latin).chain(resolution.east_asian.iter()) {
@@ -2142,7 +2124,6 @@ fn pptx_links_numbers_notes_preserve_chrome_facts_in_both_modes() {
     use peitho_core::pptx::{
         build,
         capture::{CapturePlan, DiagnosticKind},
-        layout,
         measure::{validate_measurement, MeasurementLocation, PptxMeasurement},
     };
     use std::io::Read;
@@ -2242,7 +2223,7 @@ fn pptx_links_numbers_notes_preserve_chrome_facts_in_both_modes() {
             let plan = CapturePlan::new(validate_measurement(&artifacts.rendered,&measured).map_err(cdp::measurement_error)?,1.0).map_err(cdp::measurement_error)?;
             let captured = cdp::execute_pptx_capture(client,plan,deadline)?;
             for fact in &table_facts {
-                let (_,background) = captured.images.backgrounds().iter().find(|(id,_)| id.key==fact.key && id.step==fact.step).unwrap();
+                let (_,background) = captured.images().backgrounds().iter().find(|(id,_)| id.key==fact.key && id.step==fact.step).unwrap();
                 let pixels = PptxTestPixels::decode(background.png.bytes())?;
                 let scale = f64::from(pixels.width)/measured.canvas.w;
                 // One extra pixel includes antialiasing beyond every outer edge.
@@ -2254,7 +2235,7 @@ fn pptx_links_numbers_notes_preserve_chrome_facts_in_both_modes() {
                     }
                 }
             }
-            let plain: Vec<_> = captured.diagnostics.iter().filter(|d|matches!(d.kind,DiagnosticKind::PlainTextLink{..})).collect();
+            let plain: Vec<_> = captured.diagnostics().iter().filter(|d|matches!(d.kind,DiagnosticKind::PlainTextLink{..})).collect();
             assert_eq!(plain.len(),7,"{plain:?}");
             for expected in ["../table", "#table"] {
                 assert!(plain.iter().any(|diagnostic| {
@@ -2272,8 +2253,7 @@ fn pptx_links_numbers_notes_preserve_chrome_facts_in_both_modes() {
                 }));
                 assert!(peitho::labels::render_pptx_diagnostic(diagnostic,LabelStyle::PLAIN).contains("note:"));
             }
-            let (derived,_) = layout::derive(&captured).map_err(|e|miette::miette!("{e}"))?;
-            let loaded_pages = pptx_image_bytes(workspace.path(),&derived)?;
+            let loaded_pages = pptx_image_bytes(workspace.path(),&captured)?;
             let output = build(&loaded_pages).map_err(|e|miette::miette!("{e}"))?;
             pptx_package_support::assert_package_valid(&output.bytes).map_err(|e|miette::miette!("{e}"))?;
             let mut zip = zip::ZipArchive::new(io::Cursor::new(&output.bytes)).into_diagnostic()?;

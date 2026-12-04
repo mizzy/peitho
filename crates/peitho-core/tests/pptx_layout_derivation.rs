@@ -1,5 +1,8 @@
 #![allow(clippy::result_large_err)]
 
+use peitho_core::pptx::test_support::PlannedCaptureTestExt;
+use peitho_core::pptx::test_support::{self, CapturePlanTestExt};
+
 #[path = "support/pptx_measure.rs"]
 mod fixtures;
 
@@ -14,7 +17,8 @@ use serde_json::json;
 
 fn design_xml(derived: &layout::DerivedLayouts, part: &str) -> String {
     let bytes =
-        design::build(derived.design(), |package, _| Ok(package.finish().unwrap())).unwrap();
+        test_support::build_design(derived.design(), |package, _| Ok(package.finish().unwrap()))
+            .unwrap();
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
     let mut xml = String::new();
     std::io::Read::read_to_string(&mut zip.by_name(part).unwrap(), &mut xml).unwrap();
@@ -44,7 +48,7 @@ fn pptx_slot_geometry_distinguishes_inheritance_override_no_frame_and_no_placeho
     pages[2]["slots"][1]["fragments"][0]["rect"]["x"] = json!(108);
     let measured = m::measurement(pages);
     let captured = capture(&deck, &measured);
-    let (derived, diagnostics) = layout::derive(&captured).unwrap();
+    let (derived, diagnostics) = test_support::derive(&captured).unwrap();
     assert_eq!(
         derived.pages()[0].slots()[1].geometry(),
         SlotGeometry::Inherited
@@ -87,7 +91,7 @@ fn pptx_boxless_fragment_frame_remains_absent_through_derivation() {
     page["slots"][0]["fragments"][0]["content"]["paragraphs"] = json!([]);
     let measured = m::measurement(vec![page]);
     let captured = capture(&deck, &measured);
-    let derived = layout::derive(&captured).unwrap().0;
+    let derived = test_support::derive(&captured).unwrap().0;
     assert!(derived.pages()[0].slots()[0]
         .text_fragments()
         .next()
@@ -112,7 +116,7 @@ fn pptx_visible_content_variants_carry_required_frames() {
         fragment.id = format!("body:{index}");
     }
     let captured = capture(&deck, &measured);
-    let (derived, diagnostics) = layout::derive(&captured).unwrap();
+    let (derived, diagnostics) = test_support::derive(&captured).unwrap();
     assert!(
         !diagnostics.iter().any(|d| matches!(&d.kind,
         peitho_core::pptx::capture::DiagnosticKind::UnfilledSlot { slot, .. } if slot=="body")),
@@ -166,7 +170,7 @@ fn pptx_slot_override_frame_cannot_round_to_zero_emu() {
             ),
         ]);
         let captured = capture(&deck, &measured);
-        let error = layout::derive(&captured).unwrap_err();
+        let error = test_support::derive(&captured).unwrap_err();
         assert!(matches!(&error, layout::LayoutDerivationError::Conversion {
             layout, location:peitho_core::pptx::measure::MeasurementLocation::Slot { key, step:0, slot }, ..
         } if layout == "measurement" && key == "one" && slot == "title"));
@@ -192,7 +196,7 @@ fn pptx_fragment_frame_cannot_round_to_zero_emu() {
         page["slots"][1]["fragments"][0]["rect"][dimension] = json!(0.000001);
         let measured = m::measurement(vec![page]);
         let captured = capture(&deck, &measured);
-        let error = layout::derive(&captured).unwrap_err();
+        let error = test_support::derive(&captured).unwrap_err();
         assert!(
             error
                 .to_string()
@@ -231,7 +235,7 @@ fn pptx_master_defaults_follow_modal_root_and_level_one_title_styles() {
         .collect();
     let measured = m::measurement(pages);
     let captured = capture(&deck, &measured);
-    let derived = layout::derive(&captured).unwrap().0;
+    let derived = test_support::derive(&captured).unwrap().0;
     let master = design_xml(&derived, "ppt/slideMasters/slideMaster1.xml");
     for tag in ["bodyStyle", "otherStyle"] {
         let style = master
@@ -275,7 +279,7 @@ fn pptx_step_page_number_without_voting_defaults_is_a_located_invariant() {
         ),
     ]);
     let captured = capture(&deck, &measured);
-    let error = layout::derive(&captured).unwrap_err();
+    let error = test_support::derive(&captured).unwrap_err();
     assert!(matches!(&error, layout::LayoutDerivationError::Invariant {
         layout, location:peitho_core::pptx::measure::MeasurementLocation::PageNumber {key,step:0}, ..
     } if layout == "measurement" && key == "one"));
@@ -292,7 +296,7 @@ fn pptx_slot_conversion_error_keeps_slot_location_and_original_source() {
     page["slots"][0]["frame"]["w"] = json!(1e9);
     let measured = m::measurement(vec![page]);
     let captured = capture(&deck, &measured);
-    let error = layout::derive(&captured).unwrap_err();
+    let error = test_support::derive(&captured).unwrap_err();
     assert!(matches!(&error, layout::LayoutDerivationError::Conversion {
         layout, location:peitho_core::pptx::measure::MeasurementLocation::Slot {key,step:0,slot}, ..
     } if layout == "measurement" && key == "one" && slot == "title"));
@@ -327,7 +331,7 @@ fn pptx_only_the_selected_background_requires_an_opaque_dominant_pixel() {
     }
     let captured = plan.complete(results).unwrap();
     assert_eq!(
-        layout::derive(&captured)
+        test_support::derive(&captured)
             .unwrap()
             .0
             .design()
@@ -343,7 +347,7 @@ fn pptx_only_the_selected_background_requires_an_opaque_dominant_pixel() {
         background.png = m::capture_png_color(1280, 720, true, [1, 2, 3, 100]);
     }
     let captured = plan.complete(results).unwrap();
-    assert!(layout::derive(&captured)
+    assert!(test_support::derive(&captured)
         .unwrap_err()
         .to_string()
         .contains("dominant background pixel must be opaque"));
@@ -379,9 +383,9 @@ fn pptx_root_only_font_warnings_are_deferred_until_the_family_reaches_the_design
         background.diagnostics.clear();
     }
     let captured = plan.complete(results).unwrap();
-    assert!(!captured.diagnostics.iter().any(|d| matches!(&d.kind,
+    assert!(!captured.diagnostics().iter().any(|d| matches!(&d.kind,
         DiagnosticKind::CustomFont {family} | DiagnosticKind::PrivateSystemFont {family} if family.ends_with("Root"))));
-    let (derived, diagnostics) = layout::derive(&captured).unwrap();
+    let (derived, diagnostics) = test_support::derive(&captured).unwrap();
     assert_eq!(
         derived.design().theme().fonts.minor.latin.as_str(),
         ".Winning Root"
@@ -437,12 +441,12 @@ fn pptx_root_family_used_later_in_content_keeps_its_content_warning() {
         background.diagnostics.clear();
     }
     let captured = plan.complete(results).unwrap();
-    let warnings: Vec<_> = captured.diagnostics.iter().filter(|d| matches!(&d.kind,
+    let warnings: Vec<_> = captured.diagnostics().iter().filter(|d| matches!(&d.kind,
         DiagnosticKind::CustomFont {family} | DiagnosticKind::PrivateSystemFont {family} if family == ".Shared Root")).collect();
     assert_eq!(warnings.len(), 2);
     assert!(warnings.iter().all(|warning| matches!(&warning.location,
         MeasurementLocation::Fragment {key, step:0, slot, fragment, ..} if key == "two" && slot == "title" && fragment == "title:0")));
-    let (derived, diagnostics) = layout::derive(&captured).unwrap();
+    let (derived, diagnostics) = test_support::derive(&captured).unwrap();
     assert_eq!(
         derived.design().root_style().fonts.latin.as_str(),
         ".Winning Root"
@@ -473,7 +477,7 @@ fn pptx_empty_slots_do_not_outvote_one_filled_body_on_four_pages() {
             .collect(),
     );
     let captured = capture(&deck, &measured);
-    let (derived, diagnostics) = layout::derive(&captured).unwrap();
+    let (derived, diagnostics) = test_support::derive(&captured).unwrap();
     let placeholders = derived.design().first_layout().placeholders();
     let body = placeholders
         .iter()
@@ -520,7 +524,7 @@ fn pptx_empty_slots_do_not_outvote_one_filled_body_on_four_pages() {
     assert!(diagnostics.iter().all(
         |d| d.severity() == DiagnosticSeverity::Note && d.location == MeasurementLocation::Deck
     ));
-    for page in captured.measurement.pages() {
+    for page in captured.measurement().pages() {
         for slot in page.slots() {
             assert_eq!(slot.frame().is_none(), slot.source().fragments().is_empty());
         }
@@ -582,7 +586,7 @@ fn pptx_layout_modes_count_fully_revealed_slides_once_despite_nine_steps() {
         }
     }
     let captured = plan.complete(results).unwrap();
-    let derived = layout::derive(&captured).unwrap().0;
+    let derived = test_support::derive(&captured).unwrap().0;
     let title = &derived.design().first_layout().placeholders()[0];
     assert_eq!(title.frame.x, 200 * 9525);
     assert_eq!(
@@ -620,7 +624,7 @@ fn pptx_bullets_inherit_matching_text_colour() {
         vec![],
     )]);
     let captured = capture(&deck, &measured);
-    let derived = layout::derive(&captured).unwrap().0;
+    let derived = test_support::derive(&captured).unwrap().0;
     assert_eq!(
         derived.design().first_layout().placeholders()[1]
             .content
@@ -631,7 +635,8 @@ fn pptx_bullets_inherit_matching_text_colour() {
         None
     );
     let bytes =
-        design::build(derived.design(), |package, _| Ok(package.finish().unwrap())).unwrap();
+        test_support::build_design(derived.design(), |package, _| Ok(package.finish().unwrap()))
+            .unwrap();
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
     let mut xml = String::new();
     std::io::Read::read_to_string(
@@ -699,7 +704,7 @@ fn pptx_theme_colours_come_from_runs_and_the_most_used_layout_background() {
         }
     }
     let captured = plan.complete(results).unwrap();
-    let derived = layout::derive(&captured).unwrap().0;
+    let derived = test_support::derive(&captured).unwrap().0;
     let colours = &derived.design().theme().colors;
     assert_eq!(colours.light1, OpaqueColor::new(20, 40, 60));
     assert_eq!(colours.dark1, OpaqueColor::new(110, 40, 40));
@@ -738,7 +743,7 @@ fn pptx_image_only_deck_uses_the_resolved_root_style() {
         "slots":[m::slot("image",vec![m::fragment("image:0",json!({"kind":"picture","crop":null,"cornerRadius":{"px":0},"src":"assets/0123456789abcdef-native.png","opacity":1.0}))])]
     })]);
     let captured = capture(&deck, &measured);
-    let derived = layout::derive(&captured).unwrap().0;
+    let derived = test_support::derive(&captured).unwrap().0;
     assert_eq!(
         derived.design().theme().fonts.minor.latin.as_str(),
         "Actual custom fallback"
@@ -781,7 +786,7 @@ fn pptx_page_number_metrics_use_checked_values_and_allow_independent_overrides()
     pages[3]["pageNumber"]["rect"]["h"] = json!(20);
     let measured = m::measurement(pages);
     let captured = capture(&deck, &measured);
-    let (derived, _) = layout::derive(&captured).unwrap();
+    let (derived, _) = test_support::derive(&captured).unwrap();
     let default = derived.design().first_layout().page_number().unwrap();
     assert_eq!(default.style.alignment, TextAlignment::Right);
     assert_eq!(default.style.line_spacing.get(), 1744);
@@ -842,7 +847,7 @@ fn pptx_absent_placeholder_style_uses_modal_root_metrics_and_font() {
         background.diagnostics.clear();
     }
     let captured = plan.complete(results).unwrap();
-    let (derived, _) = layout::derive(&captured).unwrap();
+    let (derived, _) = test_support::derive(&captured).unwrap();
     assert_eq!(
         derived.design().theme().fonts.minor.latin.as_str(),
         "Resolved Root"
@@ -869,18 +874,22 @@ fn pptx_absent_placeholder_style_uses_modal_root_metrics_and_font() {
 }
 
 #[test]
-fn pptx_missing_background_invariant_has_a_page_location() {
+fn pptx_missing_background_is_rejected_at_capture_completion() {
     use peitho_core::pptx::measure::MeasurementLocation;
-    let first_deck = m::render("# One\n");
-    let first_measurement = m::measurement(vec![m::page("one", 0, vec![], vec![])]);
-    let first = capture(&first_deck, &first_measurement);
     let deck = m::render("# Two\n");
     let measured = m::measurement(vec![m::page("two", 0, vec![], vec![])]);
-    let mut captured = capture(&deck, &measured);
-    captured.images = first.images;
-    assert!(
-        matches!(layout::derive(&captured).unwrap_err(),layout::LayoutDerivationError::Invariant {location:MeasurementLocation::Page {key,step:0},kind:layout::LayoutInvariant::MissingBackgroundCapture,..} if key=="two")
+    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let mut results = m::capture_results(&plan);
+    results.backgrounds.clear();
+    let error = plan.complete(results).unwrap_err();
+    assert_eq!(
+        error.location,
+        MeasurementLocation::Page {
+            key: "two".into(),
+            step: 0
+        }
     );
+    assert_eq!(error.message, "missing background PNG");
 }
 
 #[test]
@@ -908,7 +917,7 @@ fn pptx_mixed_placeholder_uses_its_group_height_even_when_layout_matches() {
     let measured = m::mixed();
     let deck = m::render(m::MIXED);
     let captured = capture(&deck, &measured);
-    let (derived, _) = layout::derive(&captured).unwrap();
+    let (derived, _) = test_support::derive(&captured).unwrap();
     let body = &derived.pages()[0].slots()[1];
     assert!(body.groups().len() > 1);
     let layout::SlotGeometry::Override(frame) = body.geometry() else {
