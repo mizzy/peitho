@@ -1133,7 +1133,11 @@ peitho export pptx <deck.md> [-o out.pptx]   # default: <deck>.pptx next to deck
 
 `OutputFile` rules from `export pdf`/`export html` apply (an output that
 contains an input is refused). Exit codes and error presentation match
-`export pdf`. After `pptx::build(&ImageBytes) -> Result<PptxOutput>` succeeds,
+`export pdf`, except that a failure of a Rust-side stage after capture (image
+loading, package build, writing) is headlined `PPTX export failed` rather than
+`Chrome PPTX export failed`. Deadlines bound lack of progress, not total time:
+start-to-readiness, the measurement call, capture setup, each capture
+operation and the final discard each get a fresh Chrome one-shot timeout. After `pptx::build(&ImageBytes) -> Result<PptxOutput>` succeeds,
 Task 17 renders `output.diagnostics` (the single stream, which already
 contains Task 11's planning diagnostics) through `peitho::labels::LabelStyle` before writing
 `output.bytes`; every `note:` and `warning:` uses that formatter, never a literal

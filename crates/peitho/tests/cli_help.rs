@@ -22,6 +22,24 @@ fn lint_help_mentions_input_argument() {
 }
 
 #[test]
+fn export_help_and_completions_include_pptx() {
+    Command::cargo_bin("peitho")
+        .unwrap()
+        .args(["export", "--help"])
+        .assert()
+        .success()
+        .stdout(contains("pptx"));
+    for shell in ["bash", "zsh", "fish", "powershell", "elvish"] {
+        Command::cargo_bin("peitho")
+            .unwrap()
+            .args(["completions", shell])
+            .assert()
+            .success()
+            .stdout(contains("pptx"));
+    }
+}
+
+#[test]
 fn new_command_is_listed_in_help() {
     let assert = Command::cargo_bin("peitho")
         .unwrap()

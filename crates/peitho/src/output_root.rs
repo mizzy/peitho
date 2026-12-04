@@ -134,7 +134,7 @@ impl CacheRoot {
     }
 }
 
-/// A final PDF destination checked before emitting its workspace or starting Chrome.
+/// A final PDF or PPTX destination checked before emitting its workspace or starting Chrome.
 pub(super) struct OutputFile {
     file: PathBuf,
 }
