@@ -1,5 +1,7 @@
 //! Checked design derivation. No package parts or relationship handles live here.
 
+use super::super::SlotPlaceholderKind;
+
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fmt,
@@ -16,10 +18,9 @@ use crate::{
         links::LinkTarget,
         measure::{
             self, BaselineShift, DecorationOwnership, FontResolution, FontResolvedContent,
-            FontResolvedPage, FontResolvedParagraph, FontResolvedSlot, FontResolvedText,
+            FontResolvedFragment, FontResolvedPage, FontResolvedParagraph, FontResolvedSlot,
             MeasuredBorder, MeasuredRunStyle, MeasurementLocation, TextAlign,
         },
-        package::MediaKind,
     },
 };
 
@@ -36,7 +37,6 @@ pub enum LayoutDerivationError {
         location: MeasurementLocation,
         value: InvalidDesignValue,
     },
-    UnsupportedContent(super::super::slide::UnsupportedContentError),
     BackgroundPixels {
         layout: String,
         location: MeasurementLocation,
@@ -56,7 +56,7 @@ pub enum LayoutInvariant {
     NonOpaqueBackground,
     MissingPageNumberDefaults,
     MissingRasterCapture,
-    MissingFragmentFrame,
+    MissingPlaceholderTextLevel,
     MissingSlotPlaceholder,
     MissingListStart,
     ListSchemeChanged,
@@ -70,7 +70,7 @@ impl fmt::Display for LayoutInvariant {
             Self::NonOpaqueBackground => "dominant background pixel must be opaque",
             Self::MissingPageNumberDefaults => "page number has no layout defaults",
             Self::MissingRasterCapture => "missing planned raster capture",
-            Self::MissingFragmentFrame => "visible fragment has no frame",
+            Self::MissingPlaceholderTextLevel => "missing placeholder text level",
             Self::MissingSlotPlaceholder => "slot frame has no layout placeholder",
             Self::MissingListStart => "native numbering lost its validated list start",
             Self::ListSchemeChanged => "native numbering changed scheme without a restart",
@@ -87,7 +87,6 @@ impl fmt::Display for LayoutDerivationError {
                 "layout '{layout}', {location}: first line at or below the slot bottom"
             ),
             Self::NoUsedLayout => f.write_str("deck: design requires a used layout"),
-            Self::UnsupportedContent(error) => error.fmt(f),
             Self::Conversion {
                 layout,
                 location,
@@ -116,7 +115,6 @@ impl std::error::Error for LayoutDerivationError {
         match self {
             Self::Conversion { value, .. } => Some(value),
             Self::BackgroundPixels { source, .. } => Some(source),
-            Self::UnsupportedContent(error) => Some(error),
             Self::NoUsedLayout
             | Self::Invariant { .. }
             | Self::FirstLineAtOrBelowSlotBottom { .. } => None,
@@ -168,12 +166,12 @@ pub struct DerivedLayouts {
 /// fn discard_slots(mut page: PageOverrides) { page.slots.clear(); }
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PageOverrides {
+pub struct PageOverrides<I = ResolvedImagePath> {
     page: PptxPageIdentity,
     layout_index: usize,
     /// A PNG only when its decoded pixels differ from the layout background.
     background: Option<PngBytes>,
-    slots: Vec<SlotOverrides>,
+    slots: Vec<SlotOverrides<I>>,
     /// Absence explicitly suppresses the number on this page.
     page_number: Option<PageNumberOverrides>,
 }
@@ -186,14 +184,83 @@ pub struct PageNumberOverrides {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SlotOverrides {
+pub struct SlotOverrides<I = ResolvedImagePath> {
     name: Name,
     geometry: SlotGeometry,
-    fragments: Vec<FragmentOverrides>,
+    groups: Vec<SlotGroup<ParagraphOverrides, I>>,
 }
 
-/// Slot placement relative to its layout placeholder. Height alone never
-/// causes an override; absent page frames and absent placeholders are distinct.
+/// Each fragment belongs to exactly one group. Text groups cannot contain
+/// tables or images, and each content group owns exactly one native shape.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SlotGroup<P: ContentStage = ParagraphOverrides, I = ResolvedImagePath> {
+    Placeholder {
+        fragments: Vec<FragmentOverrides<TextContent<P>>>,
+    },
+    TextBox {
+        fragments: Vec<FragmentOverrides<TextContent<P>>>,
+        frame: Rect,
+    },
+    EmptyText {
+        fragments: Vec<FragmentOverrides<TextContent<P>>>,
+    },
+    Content {
+        fragment: Box<FragmentOverrides<ContentOverrides<P, I>>>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextContent<P = ParagraphOverrides> {
+    paragraphs: Vec<P>,
+}
+impl<P> TextContent<P> {
+    pub fn paragraphs(&self) -> &[P] {
+        &self.paragraphs
+    }
+}
+
+/// Only derivation's measured stage and its compared stage implement this trait.
+/// An uncomputed picture placement cannot be mistaken for inherited geometry.
+mod stage {
+    pub trait Sealed {}
+}
+pub trait ContentStage: stage::Sealed + Clone + fmt::Debug {
+    type Picture: Clone + fmt::Debug + PartialEq + Eq;
+}
+impl stage::Sealed for ParagraphOverrides {}
+impl ContentStage for ParagraphOverrides {
+    type Picture = PicturePlacement;
+}
+
+impl<P: ContentStage, I> SlotGroup<P, I> {
+    pub fn text_fragments(&self) -> &[FragmentOverrides<TextContent<P>>] {
+        match self {
+            Self::Placeholder { fragments }
+            | Self::TextBox { fragments, .. }
+            | Self::EmptyText { fragments } => fragments,
+            Self::Content { .. } => &[],
+        }
+    }
+    pub fn content_fragment(&self) -> Option<&FragmentOverrides<ContentOverrides<P, I>>> {
+        match self {
+            Self::Content { fragment } => Some(fragment),
+            Self::Placeholder { .. } | Self::TextBox { .. } | Self::EmptyText { .. } => None,
+        }
+    }
+    fn paragraphs(&self) -> impl Iterator<Item = &P> {
+        self.text_fragments()
+            .iter()
+            .flat_map(|f| &f.content.paragraphs)
+            .chain(
+                self.content_fragment()
+                    .into_iter()
+                    .flat_map(|f| f.content.paragraphs()),
+            )
+    }
+}
+
+/// Text placement relative to its layout placeholder. Single-group text ignores
+/// height; mixed groups own their frame. Content shapes carry their placement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SlotGeometry {
     Inherited,
@@ -202,23 +269,25 @@ pub enum SlotGeometry {
     NoFrame,
     /// No logical slide fills this slot, so its layout has no placeholder.
     NoPlaceholder,
+    /// Content shapes carry their own placement decisions.
+    Content,
 }
 
-impl SlotOverrides {
+impl<I> SlotOverrides<I> {
     pub fn paragraphs(&self) -> impl Iterator<Item = &ParagraphOverrides> {
-        self.fragments.iter().flat_map(|f| f.content.paragraphs())
+        self.groups.iter().flat_map(SlotGroup::paragraphs)
     }
 }
 
 /// Fragment geometry is retained even when its slot frame is inherited. Mixed
 /// slots, independent code boxes and raster ink clips need it at emission time.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FragmentOverrides<P = ParagraphOverrides> {
+pub struct FragmentOverrides<C = ContentOverrides> {
     id: String,
     location: MeasurementLocation,
     box_style: BoxInput,
     decorations: Vec<DecorationInput>,
-    content: ContentOverrides<P>,
+    content: C,
     code: bool,
 }
 
@@ -246,48 +315,96 @@ pub struct DecorationInput {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ContentOverrides<P = ParagraphOverrides> {
-    Text {
-        paragraphs: Vec<P>,
-    },
-    /// Text-less IR without a visible box has no paragraphs or positions.
-    BoxlessText,
+pub enum ContentOverrides<P: ContentStage = ParagraphOverrides, I = ResolvedImagePath> {
     Table {
         frame: Rect,
         table: TableOverrides<P>,
     },
     Picture {
         frame: Rect,
-        src: ResolvedImagePath,
-        kind: MediaKind,
+        src: I,
+        opacity: Alpha,
+        crop: Option<SourceCrop>,
+        corner: CornerAdjustment,
+        picture: P::Picture,
     },
     Raster {
         frame: Rect,
         id: PptxRasterIdentity,
         png: PngBytes,
         placement: Rect,
+        picture: Option<P::Picture>,
     },
 }
 
-impl<P> ContentOverrides<P> {
+/// Image-slot identity and its final placement decision, computed once.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PicturePlacement {
+    Placeholder {
+        alt: String,
+        transform: Option<Rect>,
+    },
+    Free {
+        alt: String,
+        frame: Rect,
+    },
+}
+impl PicturePlacement {
+    pub fn alt(&self) -> &str {
+        match self {
+            Self::Placeholder { alt, .. } | Self::Free { alt, .. } => alt,
+        }
+    }
+    pub fn transform(&self) -> Option<Rect> {
+        match self {
+            Self::Placeholder { transform, .. } => *transform,
+            Self::Free { frame, .. } => Some(*frame),
+        }
+    }
+    pub fn inherits_placeholder(&self) -> bool {
+        matches!(self, Self::Placeholder { .. })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct UncomparedPicture {
+    alt: String,
+    target: PictureTarget,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PictureTarget {
+    Placeholder,
+    Free,
+}
+impl stage::Sealed for ParagraphData {}
+impl ContentStage for ParagraphData {
+    type Picture = UncomparedPicture;
+}
+
+fn picture_target(first: &mut bool) -> PictureTarget {
+    if std::mem::replace(first, false) {
+        PictureTarget::Placeholder
+    } else {
+        PictureTarget::Free
+    }
+}
+
+impl<P: ContentStage, I> ContentOverrides<P, I> {
     fn paragraphs(&self) -> impl Iterator<Item = &P> {
-        let (text, rows): (&[P], &[RowOverrides<P>]) = match self {
-            Self::Text { paragraphs } => (paragraphs, &[]),
-            Self::Table { table, .. } => (&[], &table.rows),
-            Self::BoxlessText | Self::Picture { .. } | Self::Raster { .. } => (&[], &[]),
+        let rows = match self {
+            Self::Table { table, .. } => table.rows.as_slice(),
+            Self::Picture { .. } | Self::Raster { .. } => &[],
         };
-        text.iter().chain(
-            rows.iter()
-                .flat_map(|row| row.cells.iter().flat_map(|cell| &cell.paragraphs)),
-        )
+        rows.iter()
+            .flat_map(|r| r.cells.iter().flat_map(|c| &c.paragraphs))
     }
 
-    fn map<Q>(self, mut convert: impl FnMut(P) -> Q) -> ContentOverrides<Q> {
-        match self {
-            Self::Text { paragraphs } => ContentOverrides::Text {
-                paragraphs: paragraphs.into_iter().map(convert).collect(),
-            },
-            Self::BoxlessText => ContentOverrides::BoxlessText,
+    fn map<Q: ContentStage>(
+        self,
+        mut convert: impl FnMut(P) -> Result<Q>,
+        mut picture: impl FnMut(P::Picture, Rect) -> Result<Q::Picture>,
+    ) -> Result<ContentOverrides<Q, I>> {
+        Ok(match self {
             Self::Table { frame, table } => ContentOverrides::Table {
                 frame,
                 table: TableOverrides {
@@ -295,40 +412,60 @@ impl<P> ContentOverrides<P> {
                     rows: table
                         .rows
                         .into_iter()
-                        .map(|row| RowOverrides {
-                            height: row.height,
-                            cells: row
-                                .cells
-                                .into_iter()
-                                .map(|cell| CellOverrides {
-                                    frame: cell.frame,
-                                    padding: cell.padding,
-                                    fill: cell.fill,
-                                    borders: cell.borders,
-                                    paragraphs: cell
-                                        .paragraphs
-                                        .into_iter()
-                                        .map(&mut convert)
-                                        .collect(),
-                                })
-                                .collect(),
+                        .map(|row| {
+                            Ok(RowOverrides {
+                                height: row.height,
+                                cells: row
+                                    .cells
+                                    .into_iter()
+                                    .map(|cell| {
+                                        Ok(CellOverrides {
+                                            frame: cell.frame,
+                                            padding: cell.padding,
+                                            fill: cell.fill,
+                                            borders: cell.borders,
+                                            paragraphs: cell
+                                                .paragraphs
+                                                .into_iter()
+                                                .map(&mut convert)
+                                                .collect::<Result<_>>()?,
+                                        })
+                                    })
+                                    .collect::<Result<_>>()?,
+                            })
                         })
-                        .collect(),
+                        .collect::<Result<_>>()?,
                 },
             },
-            Self::Picture { frame, src, kind } => ContentOverrides::Picture { frame, src, kind },
+            Self::Picture {
+                frame,
+                src,
+                opacity,
+                crop,
+                corner,
+                picture: pending,
+            } => ContentOverrides::Picture {
+                picture: picture(pending, frame)?,
+                frame,
+                src,
+                opacity,
+                crop,
+                corner,
+            },
             Self::Raster {
                 frame,
                 id,
                 png,
                 placement,
+                picture: pending,
             } => ContentOverrides::Raster {
+                picture: pending.map(|p| picture(p, placement)).transpose()?,
                 frame,
                 id,
                 png,
                 placement,
             },
-        }
+        })
     }
 }
 
@@ -414,7 +551,7 @@ impl DerivedLayouts {
     }
 }
 
-impl PageOverrides {
+impl<I> PageOverrides<I> {
     pub(in crate::pptx) fn layout_index(&self) -> usize {
         self.layout_index
     }
@@ -424,11 +561,97 @@ impl PageOverrides {
     pub fn background(&self) -> Option<&PngBytes> {
         self.background.as_ref()
     }
-    pub fn slots(&self) -> &[SlotOverrides] {
+    pub fn slots(&self) -> &[SlotOverrides<I>] {
         &self.slots
     }
     pub fn page_number(&self) -> Option<&PageNumberOverrides> {
         self.page_number.as_ref()
+    }
+}
+
+impl PageOverrides {
+    /// Replace every native path with a checked asset before the emitter can see a page.
+    pub(crate) fn load_images<I, E>(
+        &self,
+        load: &mut impl FnMut(&ResolvedImagePath, &MeasurementLocation) -> std::result::Result<I, E>,
+    ) -> std::result::Result<PageOverrides<I>, E> {
+        let slots = self
+            .slots
+            .iter()
+            .map(|slot| {
+                let groups = slot
+                    .groups
+                    .iter()
+                    .map(|group| {
+                        Ok(match group {
+                            SlotGroup::Placeholder { fragments } => SlotGroup::Placeholder {
+                                fragments: fragments.clone(),
+                            },
+                            SlotGroup::TextBox { fragments, frame } => SlotGroup::TextBox {
+                                fragments: fragments.clone(),
+                                frame: *frame,
+                            },
+                            SlotGroup::EmptyText { fragments } => SlotGroup::EmptyText {
+                                fragments: fragments.clone(),
+                            },
+                            SlotGroup::Content { fragment } => {
+                                let content = match fragment.content() {
+                                    ContentOverrides::Table { frame, table } => {
+                                        ContentOverrides::Table {
+                                            frame: *frame,
+                                            table: table.clone(),
+                                        }
+                                    }
+                                    ContentOverrides::Picture {
+                                        frame,
+                                        src,
+                                        opacity,
+                                        crop,
+                                        corner,
+                                        picture,
+                                    } => ContentOverrides::Picture {
+                                        frame: *frame,
+                                        src: load(src, fragment.location())?,
+                                        opacity: *opacity,
+                                        crop: *crop,
+                                        corner: *corner,
+                                        picture: picture.clone(),
+                                    },
+                                    ContentOverrides::Raster {
+                                        frame,
+                                        id,
+                                        png,
+                                        placement,
+                                        picture,
+                                    } => ContentOverrides::Raster {
+                                        frame: *frame,
+                                        id: id.clone(),
+                                        png: png.clone(),
+                                        placement: *placement,
+                                        picture: picture.clone(),
+                                    },
+                                };
+                                SlotGroup::Content {
+                                    fragment: Box::new(fragment.as_ref().clone().map(content)),
+                                }
+                            }
+                        })
+                    })
+                    .collect::<std::result::Result<_, E>>()?;
+                Ok(SlotOverrides {
+                    name: slot.name.clone(),
+                    geometry: slot.geometry,
+                    groups,
+                })
+            })
+            .collect::<std::result::Result<_, E>>()?;
+        Ok(PageOverrides {
+            page: self.page.clone(),
+            layout_index: self.layout_index,
+            background: self.background.clone(),
+            slots,
+            page_number: self.page_number.clone(),
+        })
     }
 }
 
@@ -444,19 +667,27 @@ impl PageNumberOverrides {
     }
 }
 
-impl SlotOverrides {
+impl<I> SlotOverrides<I> {
     pub fn name(&self) -> &Name {
         &self.name
     }
     pub fn geometry(&self) -> SlotGeometry {
         self.geometry
     }
-    pub fn fragments(&self) -> &[FragmentOverrides] {
-        &self.fragments
+    pub fn text_fragments(&self) -> impl Iterator<Item = &FragmentOverrides<TextContent>> {
+        self.groups.iter().flat_map(SlotGroup::text_fragments)
+    }
+    pub fn content_fragments(
+        &self,
+    ) -> impl Iterator<Item = &FragmentOverrides<ContentOverrides<ParagraphOverrides, I>>> {
+        self.groups.iter().filter_map(SlotGroup::content_fragment)
+    }
+    pub fn groups(&self) -> &[SlotGroup<ParagraphOverrides, I>] {
+        &self.groups
     }
 }
 
-impl<P> FragmentOverrides<P> {
+impl<C> FragmentOverrides<C> {
     pub fn is_code(&self) -> bool {
         self.code
     }
@@ -472,8 +703,31 @@ impl<P> FragmentOverrides<P> {
     pub fn decorations(&self) -> &[DecorationInput] {
         &self.decorations
     }
-    pub fn content(&self) -> &ContentOverrides<P> {
+    pub fn content(&self) -> &C {
         &self.content
+    }
+}
+
+impl<C> FragmentOverrides<C> {
+    fn try_map<D>(self, convert: impl FnOnce(C) -> Result<D>) -> Result<FragmentOverrides<D>> {
+        Ok(FragmentOverrides {
+            id: self.id,
+            location: self.location,
+            box_style: self.box_style,
+            decorations: self.decorations,
+            code: self.code,
+            content: convert(self.content)?,
+        })
+    }
+    fn map<D>(self, content: D) -> FragmentOverrides<D> {
+        FragmentOverrides {
+            id: self.id,
+            location: self.location,
+            box_style: self.box_style,
+            decorations: self.decorations,
+            code: self.code,
+            content,
+        }
     }
 }
 
@@ -660,7 +914,7 @@ impl RunStyleOverrides {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct ParagraphData {
     level: ListLevel,
     list: Option<ListDecision>,
@@ -668,7 +922,7 @@ struct ParagraphData {
     runs: Vec<RunData>,
     votes_space_before: bool,
 }
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct ParagraphProperties {
     alignment: TextAlignment,
     line_spacing: LineSpacing,
@@ -679,14 +933,14 @@ struct ParagraphProperties {
     bullet: Bullet,
     bullet_color: Option<RgbColor>,
 }
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct RunData {
     text: String,
     break_before: usize,
     link: Option<LinkTarget>,
     style: RunStyle,
 }
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct RunStyle {
     font_size: FontSize,
     color: RgbColor,
@@ -702,13 +956,25 @@ struct RunStyle {
 struct SlotData {
     name: Name,
     frame: SlotFrame,
-    kind: PlaceholderKind,
-    fragments: Vec<FragmentOverrides<ParagraphData>>,
+    kind: SlotPlaceholderKind,
+    groups: Vec<SlotGroup<ParagraphData>>,
     context: Context,
 }
 impl SlotData {
     fn paragraphs(&self) -> impl Iterator<Item = &ParagraphData> {
-        self.fragments.iter().flat_map(|f| f.content.paragraphs())
+        self.groups.iter().flat_map(SlotGroup::paragraphs)
+    }
+    fn voting_paragraphs(&self) -> impl Iterator<Item = &ParagraphData> {
+        self.groups
+            .iter()
+            .filter_map(|group| match group {
+                SlotGroup::Placeholder { fragments } => Some(fragments),
+                SlotGroup::TextBox { .. }
+                | SlotGroup::EmptyText { .. }
+                | SlotGroup::Content { .. } => None,
+            })
+            .flatten()
+            .flat_map(|f| &f.content.paragraphs)
     }
 }
 struct NumberData {
@@ -779,14 +1045,22 @@ fn background_color(
     ))
 }
 
-fn geometry_key(frame: Rect) -> (i32, i32, u32) {
-    (frame.x, frame.y, frame.width)
+/// Pictures depend on all four dimensions. Top-anchored text has the same
+/// rendering for any positive height, so its key deliberately omits height.
+fn geometry_key(frame: Rect, kind: PlaceholderKind) -> (i32, i32, u32, Option<u32>) {
+    (
+        frame.x,
+        frame.y,
+        frame.width,
+        (kind == PlaceholderKind::Picture).then_some(frame.height),
+    )
 }
 
 fn slot_geometry(
     frame: SlotFrame,
     placeholder: Option<&PlaceholderInput>,
     context: &Context,
+    multi_group: bool,
 ) -> Result<SlotGeometry> {
     Ok(match (frame, placeholder) {
         (SlotFrame::Absent | SlotFrame::NoFirstLine, None) => SlotGeometry::NoPlaceholder,
@@ -796,7 +1070,12 @@ fn slot_geometry(
         (SlotFrame::Absent, Some(_)) => SlotGeometry::NoFrame,
         (SlotFrame::NoFirstLine, Some(_)) => SlotGeometry::Inherited,
         (SlotFrame::Measured(frame), Some(placeholder)) => {
-            if geometry_key(frame) == geometry_key(placeholder.frame) {
+            let kind = match placeholder.content {
+                PlaceholderContent::Picture => PlaceholderKind::Picture,
+                PlaceholderContent::Title(_) => PlaceholderKind::Title,
+                PlaceholderContent::Body(_) => PlaceholderKind::Body,
+            };
+            if !multi_group && geometry_key(frame, kind) == geometry_key(placeholder.frame, kind) {
                 SlotGeometry::Inherited
             } else {
                 SlotGeometry::Override(frame)
@@ -805,12 +1084,85 @@ fn slot_geometry(
     })
 }
 
-fn modal_frame(frames: impl Iterator<Item = Rect>) -> Option<Rect> {
+fn compare_text_fragments(
+    fragments: Vec<FragmentOverrides<TextContent<ParagraphData>>>,
+    placeholder: Option<&PlaceholderInput>,
+    root: &TextStyle,
+    inherits: bool,
+    context: &Context,
+) -> Result<Vec<FragmentOverrides<TextContent>>> {
+    fragments
+        .into_iter()
+        .map(|fragment| {
+            let context = Context {
+                layout: context.layout.clone(),
+                location: fragment.location.clone(),
+            };
+            fragment.try_map(|text| {
+                let paragraphs = text
+                    .paragraphs
+                    .into_iter()
+                    .map(|p| {
+                        let defaults = if inherits {
+                            placeholder_level_style(placeholder, p.level, &context)?
+                        } else {
+                            root
+                        };
+                        Ok(paragraph_overrides(p, defaults))
+                    })
+                    .collect::<Result<_>>()?;
+                Ok(TextContent { paragraphs })
+            })
+        })
+        .collect()
+}
+
+fn compare_picture(
+    pending: UncomparedPicture,
+    frame: Rect,
+    placeholder: Option<&PlaceholderInput>,
+    context: &Context,
+) -> Result<PicturePlacement> {
+    Ok(match pending.target {
+        PictureTarget::Placeholder => {
+            let defaults = placeholder
+                .ok_or_else(|| context.invariant(LayoutInvariant::MissingSlotPlaceholder))?;
+            PicturePlacement::Placeholder {
+                alt: pending.alt,
+                transform: (geometry_key(frame, PlaceholderKind::Picture)
+                    != geometry_key(defaults.frame, PlaceholderKind::Picture))
+                .then_some(frame),
+            }
+        }
+        PictureTarget::Free => PicturePlacement::Free {
+            alt: pending.alt,
+            frame,
+        },
+    })
+}
+
+fn placeholder_level_style<'a>(
+    placeholder: Option<&'a PlaceholderInput>,
+    level: ListLevel,
+    context: &Context,
+) -> Result<&'a TextStyle> {
+    placeholder
+        .and_then(|p| p.content.text_styles())
+        .and_then(|styles| {
+            styles
+                .levels()
+                .find(|(l, _)| *l == level)
+                .map(|(_, style)| style)
+        })
+        .ok_or_else(|| context.invariant(LayoutInvariant::MissingPlaceholderTextLevel))
+}
+
+fn modal_frame(frames: impl Iterator<Item = Rect>, kind: PlaceholderKind) -> Option<Rect> {
     let frames: Vec<_> = frames.collect();
-    let key = mode(frames.iter().map(|frame| (geometry_key(*frame), 1)))?;
+    let key = mode(frames.iter().map(|frame| (geometry_key(*frame, kind), 1)))?;
     let height = frames
         .iter()
-        .filter(|frame| geometry_key(**frame) == key)
+        .filter(|frame| geometry_key(**frame, kind) == key)
         .map(|frame| frame.height)
         .max()
         .expect("modal frame exists");
@@ -1068,13 +1420,7 @@ fn native_run_start(
     )
 }
 
-#[derive(Clone, Copy)]
-enum ParagraphOrigin<'a> {
-    Fragment(&'a [ParagraphPosition]),
-    Cell,
-}
-
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct ParagraphPosition {
     margin_left: ParagraphMargin,
     margin_right: ParagraphMargin,
@@ -1083,120 +1429,114 @@ struct ParagraphPosition {
 }
 
 fn convert_paragraphs<'a>(
-    paragraphs: impl Iterator<Item = FontResolvedParagraph<'a>>,
+    paragraphs: impl IntoIterator<Item = PositionedParagraph<'a>>,
     context: &Context,
-    origin: ParagraphOrigin<'_>,
     native_runs: &mut NativeRuns,
 ) -> Result<Vec<ParagraphData>> {
-    let mut counters: BTreeMap<usize, (NumberingScheme, u64)> = BTreeMap::new();
+    let mut counters = BTreeMap::new();
     paragraphs
-        .enumerate()
-        .map(|(index, paragraph)| {
-            let mut properties =
-                text_properties(paragraph.align(), paragraph.line_pitch_px(), context)?;
-            let position = match origin {
-                ParagraphOrigin::Fragment(positions) => positions[index],
-                ParagraphOrigin::Cell => ParagraphPosition {
-                    margin_left: context
-                        .check(ParagraphMargin::from_px(paragraph.margin_left_px()))?,
-                    margin_right: context
-                        .check(ParagraphMargin::from_px(paragraph.margin_right_px()))?,
-                    space_before: context
-                        .check(TextSpacing::from_px(paragraph.space_before_px()))?,
-                    votes_space_before: true,
-                },
-            };
-            properties.space_before = position.space_before;
-            properties.margin_left = position.margin_left;
-            properties.margin_right = position.margin_right;
-            properties.first_line =
-                context.check(FirstLineIndent::from_px(-native_hanging(paragraph.list())))?;
-            let list = if let Some(measured) = paragraph.list() {
-                let id = paragraph
-                    .list_id()
-                    .expect("validated list paragraph has an IR scope");
-                let start = measured
-                    .start
-                    .map(|ordinal| context.check(BulletStart::from_measurement(ordinal)))
-                    .transpose()?;
-                let (bullet, color) = marker(&measured.marker, start, context)?;
-                let bullet = match bullet {
-                    Bullet::AutoNumber { scheme, .. } => {
-                        let ordinal = match measured.start {
-                            Some(ordinal) => ordinal,
-                            None => {
-                                let (previous_scheme, ordinal) =
-                                    counters.get(&id).copied().ok_or_else(|| {
-                                        context.invariant(LayoutInvariant::MissingListStart)
-                                    })?;
-                                if previous_scheme != scheme {
-                                    return Err(
-                                        context.invariant(LayoutInvariant::ListSchemeChanged)
-                                    );
-                                }
-                                ordinal
-                                    .checked_add(u64::from(!measured.continuation))
-                                    .ok_or_else(|| {
-                                        context.invariant(LayoutInvariant::ListOrdinalOverflow)
-                                    })?
-                            }
-                        };
-                        counters.insert(id, (scheme, ordinal));
-                        Bullet::AutoNumber {
-                            scheme,
-                            start_at: context.check(BulletStart::from_measurement(ordinal))?,
+        .into_iter()
+        .map(|paragraph| convert_paragraph(paragraph, context, &mut counters, native_runs))
+        .collect()
+}
+
+fn convert_paragraph(
+    PositionedParagraph {
+        paragraph,
+        position,
+    }: PositionedParagraph<'_>,
+    context: &Context,
+    counters: &mut BTreeMap<usize, (NumberingScheme, u64)>,
+    native_runs: &mut NativeRuns,
+) -> Result<ParagraphData> {
+    let mut properties = text_properties(paragraph.align(), paragraph.line_pitch_px(), context)?;
+    properties.space_before = position.space_before;
+    properties.margin_left = position.margin_left;
+    properties.margin_right = position.margin_right;
+    properties.first_line =
+        context.check(FirstLineIndent::from_px(-native_hanging(paragraph.list())))?;
+    let list = if let Some(measured) = paragraph.list() {
+        let id = paragraph
+            .list_id()
+            .expect("validated list paragraph has an IR scope");
+        let start = measured
+            .start
+            .map(|ordinal| context.check(BulletStart::from_measurement(ordinal)))
+            .transpose()?;
+        let (bullet, color) = marker(&measured.marker, start, context)?;
+        let bullet = match bullet {
+            Bullet::AutoNumber { scheme, .. } => {
+                let ordinal = match measured.start {
+                    Some(ordinal) => ordinal,
+                    None => {
+                        let (previous_scheme, ordinal) = counters
+                            .get(&id)
+                            .copied()
+                            .ok_or_else(|| context.invariant(LayoutInvariant::MissingListStart))?;
+                        if previous_scheme != scheme {
+                            return Err(context.invariant(LayoutInvariant::ListSchemeChanged));
                         }
-                    }
-                    other => {
-                        counters.remove(&id);
-                        other
+                        ordinal
+                            .checked_add(u64::from(!measured.continuation))
+                            .ok_or_else(|| {
+                                context.invariant(LayoutInvariant::ListOrdinalOverflow)
+                            })?
                     }
                 };
-                let actual = if measured.continuation {
-                    Bullet::None
-                } else {
-                    bullet
-                };
-                let (bullet, adjacent_ordered_list) =
-                    native_run_start(native_runs, paragraph.level(), Some(id), actual, context);
-                properties.bullet = bullet;
-                if bullet != Bullet::None {
-                    properties.bullet_color = color;
+                counters.insert(id, (scheme, ordinal));
+                Bullet::AutoNumber {
+                    scheme,
+                    start_at: context.check(BulletStart::from_measurement(ordinal))?,
                 }
-                Some(ListDecision {
-                    id,
-                    clamped: paragraph.level() > 8,
-                    adjacent_ordered_list,
-                })
-            } else {
-                native_run_start(native_runs, paragraph.level(), None, Bullet::None, context);
-                None
-            };
-            let runs: Vec<_> = paragraph
-                .runs()
-                .map(|run| {
-                    Ok(RunData {
-                        text: run.text().into(),
-                        break_before: run.break_before(),
-                        link: run.link().cloned(),
-                        style: convert_style(run.style(), run.font(), context)?,
-                    })
-                })
-                .collect::<Result<_>>()?;
-            // Converted colours are compared once. Absence lets the marker
-            // follow text recolouring when the recipient edits the paragraph.
-            if properties.bullet_color == runs.first().map(|run| run.style.color) {
-                properties.bullet_color = None;
             }
-            Ok(ParagraphData {
-                level: ListLevel::ALL[paragraph.level().min(8)],
-                list,
-                properties,
-                runs,
-                votes_space_before: position.votes_space_before,
+            other => {
+                counters.remove(&id);
+                other
+            }
+        };
+        let actual = if measured.continuation {
+            Bullet::None
+        } else {
+            bullet
+        };
+        let (bullet, adjacent_ordered_list) =
+            native_run_start(native_runs, paragraph.level(), Some(id), actual, context);
+        properties.bullet = bullet;
+        if bullet != Bullet::None {
+            properties.bullet_color = color;
+        }
+        Some(ListDecision {
+            id,
+            clamped: paragraph.level() > 8,
+            adjacent_ordered_list,
+        })
+    } else {
+        native_run_start(native_runs, paragraph.level(), None, Bullet::None, context);
+        None
+    };
+    let runs: Vec<_> = paragraph
+        .runs()
+        .map(|run| {
+            Ok(RunData {
+                text: run.text().into(),
+                break_before: run.break_before(),
+                link: run.link().cloned(),
+                style: convert_style(run.style(), run.font(), context)?,
             })
         })
-        .collect()
+        .collect::<Result<_>>()?;
+    // Converted colours are compared once. Absence lets the marker
+    // follow text recolouring when the recipient edits the paragraph.
+    if properties.bullet_color == runs.first().map(|run| run.style.color) {
+        properties.bullet_color = None;
+    }
+    Ok(ParagraphData {
+        level: ListLevel::ALL[paragraph.level().min(8)],
+        list,
+        properties,
+        runs,
+        votes_space_before: position.votes_space_before,
+    })
 }
 
 fn slot_context(page: FontResolvedPage<'_>, slot: FontResolvedSlot<'_>) -> Context {
@@ -1211,6 +1551,318 @@ fn slot_context(page: FontResolvedPage<'_>, slot: FontResolvedSlot<'_>) -> Conte
     }
 }
 
+fn position_fragment<C>(
+    fragment: FontResolvedFragment<'_>,
+    context: &Context,
+    content: C,
+    native_frame: Option<Rect>,
+) -> Result<FragmentOverrides<C>> {
+    let box_style = fragment.box_style();
+    let decorations = fragment
+        .decorations()
+        .iter()
+        .map(|decoration| {
+            let border = convert_border(decoration.border.as_ref(), context)?;
+            Ok(DecorationInput {
+                frame: context.check(
+                    Rect::from_px(inset_stroke(decoration.rect, decoration.border.as_ref()))
+                        .and_then(Rect::require_positive_size),
+                )?,
+                fill: context.check(decoration.fill.map(RgbColor::from_measurement).transpose())?,
+                border,
+            })
+        })
+        .collect::<Result<_>>()?;
+    let radius = context.check(EmuExtent::from_px(box_style.radius_px))?;
+    let border = convert_border(box_style.border.as_ref(), context)?;
+    let owns_stroke =
+        box_style.ownership == DecorationOwnership::Shape && box_style.border.is_some();
+    let paint_frame = if !owns_stroke && native_frame.is_some() {
+        native_frame
+    } else {
+        context.check(
+            fragment
+                .rect()
+                .map(|rect| {
+                    Rect::from_px(if owns_stroke {
+                        inset_stroke(rect, box_style.border.as_ref())
+                    } else {
+                        rect
+                    })
+                    .and_then(Rect::require_positive_size)
+                })
+                .transpose(),
+        )?
+    };
+    let centreline_radius = if owns_stroke {
+        context.check(EmuExtent::from_px(
+            (box_style.radius_px - box_style.border.as_ref().map_or(0.0, |b| b.width_px / 2.0))
+                .max(0.0),
+        ))?
+    } else {
+        radius
+    };
+    let box_style = BoxInput {
+        frame: paint_frame,
+        fill: context.check(box_style.fill.map(RgbColor::from_measurement).transpose())?,
+        border,
+        radius,
+        ownership: box_style.ownership,
+        corner_adjustment: context
+            .check(
+                paint_frame
+                    .map(|frame| CornerAdjustment::for_frame(centreline_radius, frame))
+                    .transpose(),
+            )?
+            .unwrap_or(CornerAdjustment::ZERO),
+    };
+    let metadata = FragmentOverrides {
+        id: fragment.id().into(),
+        location: context.location.clone(),
+        box_style,
+        decorations,
+        content: (),
+        code: matches!(fragment.source().kind(), crate::domain::FragmentKind::Code),
+    };
+    Ok(metadata.map(content))
+}
+
+struct TableAxis {
+    origin: i32,
+    extent: EmuExtent,
+    cells: Vec<(i32, EmuExtent)>,
+}
+
+/// Convert each accumulated grid edge once. All cell spans and the frame use
+/// differences of those same integers, so rounding cannot leave a gap.
+fn table_axis(
+    origin: f64,
+    lengths: impl Iterator<Item = f64>,
+    context: &Context,
+) -> Result<TableAxis> {
+    let start = context.check(EmuOffset::from_px(origin))?.get();
+    let mut px = origin;
+    let mut edge = start;
+    let cells = lengths
+        .map(|length| {
+            px += length;
+            let next = context.check(EmuOffset::from_px(px))?.get();
+            let span = context.check(EmuExtent::new(next.abs_diff(edge)))?;
+            let cell = (edge, span);
+            edge = next;
+            Ok(cell)
+        })
+        .collect::<Result<_>>()?;
+    Ok(TableAxis {
+        origin: start,
+        extent: context.check(EmuExtent::new(edge.abs_diff(start)))?,
+        cells,
+    })
+}
+
+fn position_content<'a>(
+    source: PositionedNativeSource<'a>,
+    fragment: FontResolvedFragment<'a>,
+    page: FontResolvedPage<'a>,
+    context: &Context,
+    capture: &PlannedCapture<'_>,
+    first_picture: &mut bool,
+) -> Result<FragmentOverrides<ContentOverrides<PositionedParagraph<'a>>>> {
+    let content = match source {
+        PositionedNativeSource::Table(table) => {
+            let x = table_axis(table.rect().x, table.columns().iter().copied(), context)?;
+            let y = table_axis(
+                table.rect().y,
+                table.rows().map(|row| row.height_px()),
+                context,
+            )?;
+            let frame = context.check(
+                Rect {
+                    x: x.origin,
+                    y: y.origin,
+                    width: x.extent.get(),
+                    height: y.extent.get(),
+                }
+                .require_positive_size(),
+            )?;
+            let columns = x.cells.iter().map(|(_, width)| *width).collect();
+            let mut rows: Vec<RowOverrides<_>> = table
+                .rows()
+                .zip(&y.cells)
+                .map(|(row, &(y, height))| {
+                    let cells = row
+                        .cells()
+                        .zip(&x.cells)
+                        .map(|(cell, &(x, width))| {
+                            let rect = cell.rect();
+                            let frame = context.check(
+                                Rect {
+                                    x,
+                                    y,
+                                    width: width.get(),
+                                    height: height.get(),
+                                }
+                                .require_positive_size(),
+                            )?;
+                            let padding = cell.padding();
+                            let body = measure::Rect {
+                                x: rect.x + padding.l,
+                                y: rect.y + padding.t,
+                                w: rect.w - padding.l - padding.r,
+                                h: rect.h - padding.t - padding.b,
+                            };
+                            let empty = cell.paragraphs().all(|p| {
+                                p.runs()
+                                    .all(|r| r.text().is_empty() && r.break_before() == 0)
+                            });
+                            let positioned = position_text(
+                                body,
+                                vec![TextFlowFragment {
+                                    payload: (),
+                                    gap: None,
+                                    rect: body,
+                                    text_end_px: body.h,
+                                    paragraphs: if empty {
+                                        vec![]
+                                    } else {
+                                        cell.paragraphs().collect()
+                                    },
+                                    context: context.clone(),
+                                }],
+                                TextBottom::Body,
+                            )?;
+                            let text_frame = positioned.frame.map_or(body, |(frame, _)| frame);
+                            // Cell padding and first-line alignment live in cell margins.
+                            let margins = [
+                                text_frame.x - rect.x,
+                                text_frame.y - rect.y,
+                                rect.x + rect.w - text_frame.x - text_frame.w,
+                                rect.y + rect.h - text_frame.y - text_frame.h,
+                            ];
+                            let [l, t, r, b] =
+                                margins.map(|px| context.check(CellMargin::from_px(px)));
+                            let [bl, bt, br, bb] = cell
+                                .borders()
+                                .each_ref()
+                                .map(|border| convert_border(border.as_ref(), context));
+                            Ok(CellOverrides {
+                                frame,
+                                padding: [l?, t?, r?, b?],
+                                fill: context.check(
+                                    cell.fill().map(RgbColor::from_measurement).transpose(),
+                                )?,
+                                borders: [bl?, bt?, br?, bb?],
+                                paragraphs: positioned
+                                    .fragments
+                                    .into_iter()
+                                    .flat_map(|f| f.paragraphs)
+                                    .collect(),
+                            })
+                        })
+                        .collect::<Result<_>>()?;
+                    Ok(RowOverrides { height, cells })
+                })
+                .collect::<Result<_>>()?;
+            // DrawingML owns one shared edge. Give both facing sides the same
+            // checked line so PowerPoint's choice of the winning cell is harmless.
+            for row in &mut rows {
+                let mut cells = row.cells.iter_mut();
+                if let Some(mut left) = cells.next() {
+                    for right in cells {
+                        let line = left.borders[2].clone().or_else(|| right.borders[0].clone());
+                        left.borders[2] = line.clone();
+                        right.borders[0] = line;
+                        left = right;
+                    }
+                }
+            }
+            let mut adjacent_rows = rows.iter_mut();
+            if let Some(mut above) = adjacent_rows.next() {
+                for below in adjacent_rows {
+                    for (above, below) in above.cells.iter_mut().zip(&mut below.cells) {
+                        let line = above.borders[3]
+                            .clone()
+                            .or_else(|| below.borders[1].clone());
+                        above.borders[3] = line.clone();
+                        below.borders[1] = line;
+                    }
+                    above = below;
+                }
+            }
+            Ok(ContentOverrides::Table {
+                frame,
+                table: TableOverrides { columns, rows },
+            })
+        }
+        PositionedNativeSource::Picture {
+            rect,
+            alt,
+            src,
+            opacity,
+            crop,
+            corner_radius,
+        } => {
+            let frame = context.check(Rect::from_px(rect).and_then(Rect::require_positive_size))?;
+            let radius = context.check(EmuExtent::from_px(corner_radius.px))?;
+            Ok(ContentOverrides::Picture {
+                frame,
+                src: src.clone(),
+                opacity: context.check(Alpha::from_fraction(opacity))?,
+                crop: context.check(crop.map(SourceCrop::from_measurement).transpose())?,
+                corner: context.check(CornerAdjustment::from_radius(radius, frame))?,
+                picture: UncomparedPicture {
+                    alt: alt.into(),
+                    target: picture_target(first_picture),
+                },
+            })
+        }
+        PositionedNativeSource::Raster { rect } => {
+            let id = PptxRasterIdentity {
+                key: page.slide().key().as_str().into(),
+                step: page.step(),
+                fragment: fragment.id().into(),
+            };
+            let image = capture
+                .images
+                .rasters()
+                .get(&id)
+                .ok_or_else(|| context.invariant(LayoutInvariant::MissingRasterCapture))?;
+            Ok(ContentOverrides::Raster {
+                frame: context.check(Rect::from_px(rect).and_then(Rect::require_positive_size))?,
+                id,
+                png: context.check(PngBytes::new(image.png().bytes()))?,
+                placement: context.check(
+                    Rect::from_px(image.placement()).and_then(Rect::require_positive_size),
+                )?,
+                picture: match fragment.source().kind() {
+                    crate::domain::FragmentKind::Image { alt, .. } => Some(UncomparedPicture {
+                        alt: alt.clone(),
+                        target: picture_target(first_picture),
+                    }),
+                    crate::domain::FragmentKind::Heading { .. }
+                    | crate::domain::FragmentKind::Paragraph
+                    | crate::domain::FragmentKind::Text
+                    | crate::domain::FragmentKind::Code
+                    | crate::domain::FragmentKind::Math { .. }
+                    | crate::domain::FragmentKind::EmbedCard { .. }
+                    | crate::domain::FragmentKind::GenericEmbedCard { .. }
+                    | crate::domain::FragmentKind::Footnotes { .. }
+                    | crate::domain::FragmentKind::List
+                    | crate::domain::FragmentKind::Blockquote
+                    | crate::domain::FragmentKind::Table
+                    | crate::domain::FragmentKind::SlotGroup { .. } => None,
+                },
+            })
+        }
+    }?;
+    let frame = match &content {
+        ContentOverrides::Table { frame, .. }
+        | ContentOverrides::Picture { frame, .. }
+        | ContentOverrides::Raster { frame, .. } => *frame,
+    };
+    position_fragment(fragment, context, content, Some(frame))
+}
+
 fn convert_slot(
     page: FontResolvedPage<'_>,
     slot: FontResolvedSlot<'_>,
@@ -1219,196 +1871,128 @@ fn convert_slot(
     let context = slot_context(page, slot);
     let SlotPositioning {
         frame,
-        paragraphs: positions,
-    } = position_slot(page, slot, &context)?;
+        groups: positioned,
+    } = position_slot(page, slot, &context, capture)?;
     let kind = crate::pptx::slot_placeholder_kind(slot.name(), slot.source().contract().accepts);
-    let mut native_runs = NativeRuns::default();
-    let fragments = slot
-        .fragments()
-        .map(|fragment| {
-            let context = Context {
-                layout: context.layout.clone(),
-                location: measure::fragment_location(
-                    page.slide(),
-                    page.step(),
-                    slot.name().as_str(),
-                    fragment.id(),
-                ),
-            };
-            let frame = context.check(
-                fragment
-                    .rect()
-                    .map(|rect| Rect::from_px(rect).and_then(Rect::require_positive_size))
-                    .transpose(),
-            )?;
-            let required_frame =
-                || frame.ok_or_else(|| context.invariant(LayoutInvariant::MissingFragmentFrame));
-            let box_style = fragment.box_style();
-            let radius = context.check(EmuExtent::from_px(box_style.radius_px))?;
-            let border = convert_border(box_style.border.as_ref(), &context)?;
-            let paint_frame = context.check(
-                fragment
-                    .rect()
-                    .map(|rect| {
-                        Rect::from_px(if box_style.ownership == DecorationOwnership::Shape {
-                            inset_stroke(rect, box_style.border.as_ref())
-                        } else {
-                            rect
-                        })
-                        .and_then(Rect::require_positive_size)
-                    })
-                    .transpose(),
-            )?;
-            // CSS inner corner radii cannot be negative after subtracting the border inset.
-            let centreline_radius = context.check(EmuExtent::from_px(
-                (box_style.radius_px
-                    - if box_style.ownership == DecorationOwnership::Shape {
-                        box_style.border.as_ref().map_or(0.0, |b| b.width_px / 2.0)
-                    } else {
-                        0.0
-                    })
-                .max(0.0),
-            ))?;
-            let box_style = BoxInput {
-                frame: paint_frame,
-                fill: context.check(box_style.fill.map(RgbColor::from_measurement).transpose())?,
-                border,
-                radius,
-                ownership: box_style.ownership,
-                corner_adjustment: paint_frame.map_or_else(
-                    || CornerAdjustment::new(0).expect("boxless content has no corner"),
-                    |frame| CornerAdjustment::for_frame(centreline_radius, frame),
-                ),
-            };
-            let decorations = fragment
-                .decorations()
-                .iter()
-                .map(|decoration| {
-                    let border = convert_border(decoration.border.as_ref(), &context)?;
-                    Ok(DecorationInput {
-                        frame: context.check(
-                            Rect::from_px(inset_stroke(
-                                decoration.rect,
-                                decoration.border.as_ref(),
-                            ))
-                            .and_then(Rect::require_positive_size),
-                        )?,
-                        fill: context
-                            .check(decoration.fill.map(RgbColor::from_measurement).transpose())?,
-                        border,
-                    })
-                })
-                .collect::<Result<_>>()?;
-            let content = match fragment.content() {
-                FontResolvedContent::Text(text) => {
-                    let paragraphs = convert_paragraphs(
-                        text.paragraphs(),
-                        &context,
-                        ParagraphOrigin::Fragment(&positions[fragment.id()]),
-                        &mut native_runs,
-                    )?;
-                    ContentOverrides::Text { paragraphs }
-                }
-                FontResolvedContent::FramelessText => ContentOverrides::BoxlessText,
-                FontResolvedContent::Table(table) => {
-                    let columns = table
-                        .columns()
-                        .iter()
-                        .map(|&px| context.check(EmuExtent::from_px(px)))
-                        .collect::<Result<_>>()?;
-                    let rows = table
-                        .rows()
-                        .map(|row| {
-                            let height = context.check(EmuExtent::from_px(row.height_px()))?;
-                            let cells = row
-                                .cells()
-                                .map(|cell| {
-                                    let frame = context.check(
-                                        Rect::from_px(cell.rect())
-                                            .and_then(Rect::require_positive_size),
-                                    )?;
-                                    let padding = cell.padding();
-                                    let padding = [padding.l, padding.t, padding.r, padding.b]
-                                        .map(|px| context.check(CellMargin::from_px(px)));
-                                    let [l, t, r, b] = padding;
-                                    let [bl, bt, br, bb] = cell
-                                        .borders()
-                                        .each_ref()
-                                        .map(|border| convert_border(border.as_ref(), &context));
-                                    Ok(CellOverrides {
-                                        frame,
-                                        padding: [l?, t?, r?, b?],
-                                        fill: context.check(
-                                            cell.fill().map(RgbColor::from_measurement).transpose(),
-                                        )?,
-                                        borders: [bl?, bt?, br?, bb?],
-                                        paragraphs: convert_paragraphs(
-                                            cell.paragraphs(),
-                                            &context,
-                                            ParagraphOrigin::Cell,
-                                            &mut NativeRuns::default(),
-                                        )?,
-                                    })
+    let groups = positioned
+        .into_iter()
+        .map(|group| {
+            let convert_text =
+                |fragments: Vec<FragmentOverrides<TextContent<PositionedParagraph<'_>>>>| {
+                    let mut native_runs = NativeRuns::default();
+                    fragments
+                        .into_iter()
+                        .map(|fragment| {
+                            let context = Context {
+                                layout: context.layout.clone(),
+                                location: fragment.location.clone(),
+                            };
+                            fragment.try_map(|text| {
+                                Ok(TextContent {
+                                    paragraphs: convert_paragraphs(
+                                        text.paragraphs,
+                                        &context,
+                                        &mut native_runs,
+                                    )?,
                                 })
-                                .collect::<Result<_>>()?;
-                            Ok(RowOverrides { height, cells })
+                            })
                         })
-                        .collect::<Result<_>>()?;
-                    ContentOverrides::Table {
-                        frame: required_frame()?,
-                        table: TableOverrides { columns, rows },
-                    }
-                }
-                FontResolvedContent::Picture { src, kind } => ContentOverrides::Picture {
-                    frame: required_frame()?,
-                    src: src.clone(),
-                    kind,
+                        .collect::<Result<_>>()
+                };
+            Ok(match group {
+                SlotGroup::Placeholder { fragments } => SlotGroup::Placeholder {
+                    fragments: convert_text(fragments)?,
                 },
-                FontResolvedContent::Raster => {
-                    let id = PptxRasterIdentity {
-                        key: page.slide().key().as_str().into(),
-                        step: page.step(),
-                        fragment: fragment.id().into(),
+                SlotGroup::TextBox { fragments, frame } => SlotGroup::TextBox {
+                    fragments: convert_text(fragments)?,
+                    frame,
+                },
+                SlotGroup::EmptyText { fragments } => SlotGroup::EmptyText {
+                    fragments: convert_text(fragments)?,
+                },
+                SlotGroup::Content { fragment } => {
+                    let context = Context {
+                        layout: context.layout.clone(),
+                        location: fragment.location.clone(),
                     };
-                    let image =
-                        capture.images.rasters().get(&id).ok_or_else(|| {
-                            context.invariant(LayoutInvariant::MissingRasterCapture)
-                        })?;
-                    ContentOverrides::Raster {
-                        frame: required_frame()?,
-                        id,
-                        png: context.check(PngBytes::new(image.png().bytes()))?,
-                        placement: context.check(
-                            Rect::from_px(image.placement()).and_then(Rect::require_positive_size),
-                        )?,
+                    SlotGroup::Content {
+                        fragment: Box::new((*fragment).try_map(|content| {
+                            content.map(
+                                |p| {
+                                    convert_paragraph(
+                                        p,
+                                        &context,
+                                        &mut BTreeMap::new(),
+                                        &mut NativeRuns::default(),
+                                    )
+                                },
+                                |picture, _| Ok(picture),
+                            )
+                        })?),
                     }
                 }
-            };
-            Ok(FragmentOverrides {
-                id: fragment.id().into(),
-                location: context.location,
-                box_style,
-                decorations,
-                content,
-                code: matches!(fragment.source().kind(), crate::domain::FragmentKind::Code),
             })
         })
         .collect::<Result<Vec<_>>>()?;
+    // Only the first picture participates in the layout vote. A raster image
+    // votes its captured ink frame, the very frame later compared and emitted.
+    let frame = if kind == SlotPlaceholderKind::Picture {
+        groups
+            .iter()
+            .filter_map(|g| g.content_fragment())
+            .find_map(|f| match &f.content {
+                ContentOverrides::Picture { frame, picture, .. }
+                    if picture.target == PictureTarget::Placeholder =>
+                {
+                    Some(*frame)
+                }
+                ContentOverrides::Raster {
+                    placement,
+                    picture: Some(picture),
+                    ..
+                } if picture.target == PictureTarget::Placeholder => Some(*placement),
+                ContentOverrides::Table { .. }
+                | ContentOverrides::Picture { .. }
+                | ContentOverrides::Raster { .. } => None,
+            })
+            .map_or(SlotFrame::Absent, SlotFrame::Measured)
+    } else {
+        frame
+    };
     Ok(SlotData {
         name: context.check(Name::new(slot.name().as_str()))?,
         frame,
         kind,
-        fragments,
+        groups,
         context,
     })
 }
 
-/// The text-flow walker accepts only framed text. Frameless content contributes
-/// no paragraph or extent, and mixed content is refused before this type is built.
-struct TextFlowFragment<'a> {
-    id: &'a str,
-    text: FontResolvedText<'a>,
+/// Positioning carries source fragments and paired paragraphs through the
+/// partition; conversion never reconstructs a group or joins by fragment ID.
+struct TextFlowFragment<'a, T> {
+    payload: T,
+    rect: measure::Rect,
+    text_end_px: f64,
+    paragraphs: Vec<FontResolvedParagraph<'a>>,
+    gap: Option<TextSpacing>,
     context: Context,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PositionedParagraph<'a> {
+    paragraph: FontResolvedParagraph<'a>,
+    position: ParagraphPosition,
+}
+impl stage::Sealed for PositionedParagraph<'_> {}
+impl ContentStage for PositionedParagraph<'_> {
+    type Picture = UncomparedPicture;
+}
+
+struct PositionedFlowFragment<'a, T> {
+    payload: T,
+    context: Context,
+    paragraphs: Vec<PositionedParagraph<'a>>,
 }
 
 #[derive(Clone, Copy)]
@@ -1425,95 +2009,241 @@ impl SlotFrame {
         }
     }
 }
-struct SlotPositioning {
+struct SlotPositioning<'a> {
     frame: SlotFrame,
-    paragraphs: BTreeMap<String, Vec<ParagraphPosition>>,
+    groups: Vec<SlotGroup<PositionedParagraph<'a>>>,
 }
 
-fn position_slot(
-    page: FontResolvedPage<'_>,
-    slot: FontResolvedSlot<'_>,
+enum PendingGroup<'a> {
+    Text(Vec<TextFlowFragment<'a, FontResolvedFragment<'a>>>),
+    Content(Box<FragmentOverrides<ContentOverrides<PositionedParagraph<'a>>>>),
+}
+
+enum PositionedNativeSource<'a> {
+    Table(measure::FontResolvedTable<'a>),
+    Picture {
+        rect: measure::Rect,
+        alt: &'a str,
+        src: &'a ResolvedImagePath,
+        opacity: f64,
+        crop: Option<measure::ValidatedSourceCrop>,
+        corner_radius: measure::MeasuredCornerRadius,
+    },
+    Raster {
+        rect: measure::Rect,
+    },
+}
+
+fn position_slot<'a>(
+    page: FontResolvedPage<'a>,
+    slot: FontResolvedSlot<'a>,
     context: &Context,
-) -> Result<SlotPositioning> {
-    // Validate the slot independently so conversion failures retain the slot
-    // location, even when the text's first line later establishes shape y.
-    let checked_frame = context.check(
-        slot.frame()
-            .map(|r| Rect::from_px(r).and_then(Rect::require_positive_size))
-            .transpose(),
-    )?;
-    let mut text = Vec::new();
-    let mut has_text = false;
-    let mut unsupported = None;
-    for fragment in slot.fragments() {
-        let location = measure::fragment_location(
-            page.slide(),
-            page.step(),
-            slot.name().as_str(),
-            fragment.id(),
-        );
-        let kind = match fragment.content() {
-            FontResolvedContent::Text(content) => {
-                has_text = true;
-                text.push(TextFlowFragment {
-                    id: fragment.id(),
-                    text: content,
-                    context: Context {
-                        layout: context.layout.clone(),
-                        location,
-                    },
-                });
-                continue;
-            }
-            FontResolvedContent::FramelessText => {
-                has_text = true;
-                continue;
-            }
-            FontResolvedContent::Table(_) => super::super::slide::UnsupportedContent::Table,
-            FontResolvedContent::Picture { .. } => super::super::slide::UnsupportedContent::Picture,
-            FontResolvedContent::Raster => super::super::slide::UnsupportedContent::Raster,
-        };
-        unsupported.get_or_insert(super::super::slide::UnsupportedContentError {
-            location,
-            content: kind,
-        });
-    }
-    if has_text {
-        if let Some(error) = unsupported {
-            return Err(LayoutDerivationError::UnsupportedContent(error));
-        }
-    }
-    let Some(frame) = slot.frame() else {
+    capture: &PlannedCapture<'_>,
+) -> Result<SlotPositioning<'a>> {
+    // Validation permits a missing body only on an IR-empty slot.
+    let Some(body) = slot.frame() else {
         return Ok(SlotPositioning {
             frame: SlotFrame::Absent,
-            paragraphs: BTreeMap::new(),
+            groups: vec![],
         });
     };
-    // Pure non-text slots retain Task 12's design data and are refused by the
-    // text emitter; they never enter the text-flow walker.
-    if !has_text {
-        return Ok(SlotPositioning {
-            frame: checked_frame.map_or(SlotFrame::Absent, SlotFrame::Measured),
-            paragraphs: BTreeMap::new(),
-        });
+    let picture_slot = slot.source().contract().accepts == crate::domain::Accepts::Image;
+    let checked_frame = if picture_slot {
+        None
+    } else {
+        Some(context.check(Rect::from_px(body).and_then(Rect::require_positive_size))?)
+    };
+    let multi_code = slot
+        .source()
+        .fragments()
+        .iter()
+        .filter(|f| matches!(f.kind(), crate::domain::FragmentKind::Code))
+        .count()
+        > 1;
+    let mut pending = Vec::new();
+    let mut previous_end = None;
+    let mut previous_code = false;
+    let mut first_picture = true;
+    for fragment in slot.fragments() {
+        let context = Context {
+            layout: context.layout.clone(),
+            location: measure::fragment_location(
+                page.slide(),
+                page.step(),
+                slot.name().as_str(),
+                fragment.id(),
+            ),
+        };
+        let code =
+            multi_code && matches!(fragment.source().kind(), crate::domain::FragmentKind::Code);
+        let text = match fragment.content() {
+            FontResolvedContent::Text(text) => Some(text),
+            FontResolvedContent::FramelessText => None,
+            FontResolvedContent::Table(table) => {
+                pending.push(PendingGroup::Content(Box::new(position_content(
+                    PositionedNativeSource::Table(table),
+                    fragment,
+                    page,
+                    &context,
+                    capture,
+                    &mut first_picture,
+                )?)));
+                previous_end = None;
+                previous_code = false;
+                continue;
+            }
+            FontResolvedContent::Picture {
+                rect,
+                alt,
+                src,
+                opacity,
+                crop,
+                corner_radius,
+            } => {
+                pending.push(PendingGroup::Content(Box::new(position_content(
+                    PositionedNativeSource::Picture {
+                        rect,
+                        alt,
+                        src,
+                        opacity,
+                        crop,
+                        corner_radius,
+                    },
+                    fragment,
+                    page,
+                    &context,
+                    capture,
+                    &mut first_picture,
+                )?)));
+                previous_end = None;
+                previous_code = false;
+                continue;
+            }
+            FontResolvedContent::Raster { rect } => {
+                pending.push(PendingGroup::Content(Box::new(position_content(
+                    PositionedNativeSource::Raster { rect },
+                    fragment,
+                    page,
+                    &context,
+                    capture,
+                    &mut first_picture,
+                )?)));
+                previous_end = None;
+                previous_code = false;
+                continue;
+            }
+        };
+        let gap = text
+            .and_then(|text| {
+                text.paragraphs()
+                    .next()
+                    .map(|p| text.rect().y + p.space_before_px())
+            })
+            .zip(previous_end)
+            .map(|(top, end)| fragment_gap(top - end, &context))
+            .transpose()?;
+        let split = code || previous_code || gap == Some(None);
+        let extends = !split && matches!(pending.last(), Some(PendingGroup::Text(_)));
+        let flow = TextFlowFragment {
+            payload: fragment,
+            rect: text.map_or(body, |text| text.rect()),
+            text_end_px: text.map_or(0.0, |text| text.text_end_px()),
+            paragraphs: text.map_or_else(Vec::new, |text| text.paragraphs().collect()),
+            gap: if extends { gap.flatten() } else { None },
+            context,
+        };
+        if !flow.paragraphs.is_empty() {
+            previous_end = Some(flow.rect.y + flow.text_end_px);
+        }
+        match pending.last_mut() {
+            Some(PendingGroup::Text(fragments)) if extends => fragments.push(flow),
+            Some(PendingGroup::Text(_) | PendingGroup::Content(_)) | None => {
+                pending.push(PendingGroup::Text(vec![flow]))
+            }
+        }
+        previous_code = code;
     }
-    position_text(frame, text)
+    let split = pending.len() > 1 || multi_code;
+    let mut groups = Vec::new();
+    let mut has_placeholder = false;
+    let mut frame = if picture_slot || pending.is_empty() {
+        checked_frame.map_or(SlotFrame::Absent, SlotFrame::Measured)
+    } else {
+        SlotFrame::NoFirstLine
+    };
+    for group in pending {
+        match group {
+            PendingGroup::Content(fragment) => groups.push(SlotGroup::Content { fragment }),
+            PendingGroup::Text(fragments) => {
+                let positioned = position_text(
+                    body,
+                    fragments,
+                    if split {
+                        TextBottom::LastLine
+                    } else {
+                        TextBottom::Body
+                    },
+                )?;
+                let checked = positioned
+                    .frame
+                    .map(|(r, context)| {
+                        context.check(Rect::from_px(r).and_then(Rect::require_positive_size))
+                    })
+                    .transpose()?;
+                let fragments = positioned
+                    .fragments
+                    .into_iter()
+                    .map(|positioned| {
+                        position_fragment(
+                            positioned.payload,
+                            &positioned.context,
+                            TextContent {
+                                paragraphs: positioned.paragraphs,
+                            },
+                            None,
+                        )
+                    })
+                    .collect::<Result<_>>()?;
+                groups.push(if !has_placeholder {
+                    frame = checked.map_or(SlotFrame::NoFirstLine, SlotFrame::Measured);
+                    has_placeholder = true;
+                    SlotGroup::Placeholder { fragments }
+                } else if let Some(frame) = checked {
+                    SlotGroup::TextBox { fragments, frame }
+                } else {
+                    SlotGroup::EmptyText { fragments }
+                });
+            }
+        }
+    }
+    Ok(SlotPositioning { frame, groups })
 }
 
-fn fragment_gap(gap: f64, context: &Context) -> Result<TextSpacing> {
+/// None means a new flow. Tolerated Chrome layout rounding becomes a real zero;
+/// all finite/range checks still go through the shared numeric constructors.
+fn fragment_gap(gap: f64, context: &Context) -> Result<Option<TextSpacing>> {
+    // One Chrome layout unit exceeds half a unit of either output scale, so a
+    // gap below this tolerance necessarily converts below zero. It is a group
+    // boundary, not an emitted spacing value requiring a conversion.
     if gap.is_finite() && gap < -crate::pptx::TEXT_END_TOLERANCE_PX {
-        return Err(LayoutDerivationError::UnsupportedContent(
-            super::super::slide::UnsupportedContentError {
-                location: context.location.clone(),
-                content: super::super::slide::UnsupportedContent::NonVerticalTextFlow,
-            },
-        ));
+        return Ok(None);
     }
-    context.check(TextSpacing::from_px(if gap.is_finite() && gap < 0.0 {
-        0.0
-    } else {
-        gap
-    }))
+    Ok(Some(context.check(TextSpacing::from_px(
+        if gap.is_finite() && gap < 0.0 {
+            0.0
+        } else {
+            gap
+        },
+    ))?))
+}
+
+enum TextBottom {
+    Body,
+    LastLine,
+}
+struct TextPositioning<'a, T> {
+    frame: Option<(measure::Rect, Context)>,
+    fragments: Vec<PositionedFlowFragment<'a, T>>,
 }
 
 fn native_hanging(marker: Option<&measure::ListMarker>) -> f64 {
@@ -1522,18 +2252,19 @@ fn native_hanging(marker: Option<&measure::ListMarker>) -> f64 {
         .map_or(0.0, |m| m.hanging_px)
 }
 
-fn position_text(
+fn position_text<'a, T>(
     slot: measure::Rect,
-    fragments: Vec<TextFlowFragment<'_>>,
-) -> Result<SlotPositioning> {
+    fragments: Vec<TextFlowFragment<'a, T>>,
+    bottom: TextBottom,
+) -> Result<TextPositioning<'a, T>> {
     let mut left = 0.0_f64;
     let mut right = slot.w;
     let columns: Vec<Vec<_>> = fragments
         .iter()
         .map(|fragment| {
             fragment
-                .text
-                .paragraphs()
+                .paragraphs
+                .iter()
                 .map(|p| {
                     let (mut l, mut r) = (p.margin_left_px(), slot.w - p.margin_right_px());
                     if !p.soft_wrapped() {
@@ -1563,64 +2294,76 @@ fn position_text(
                 .collect()
         })
         .collect();
-    let mut first_top = None;
-    let mut previous_end = None;
-    let mut positions = BTreeMap::new();
-    for (fragment, columns) in fragments.iter().zip(columns) {
+    let mut bounds: Option<(f64, f64, Context)> = None;
+    let mut positioned = Vec::new();
+    for (fragment, columns) in fragments.into_iter().zip(columns) {
         let mut paragraphs = Vec::new();
-        let rect = fragment.text.rect();
-        for (index, (p, (l, r))) in fragment.text.paragraphs().zip(columns).enumerate() {
+        let rect = fragment.rect;
+        for (index, (p, (l, r))) in fragment.paragraphs.into_iter().zip(columns).enumerate() {
             let space_before = if index == 0 {
-                let top = rect.y + p.space_before_px();
-                if let Some(end) = previous_end {
-                    fragment_gap(top - end, &fragment.context)?
-                } else {
-                    first_top = Some((top, &fragment.context));
-                    TextSpacing::new(0).expect("first paragraph's spacing lives in shape y")
-                }
+                fragment.gap.unwrap_or(
+                    TextSpacing::new(0).expect("first paragraph's spacing lives in shape y"),
+                )
             } else {
                 fragment
                     .context
                     .check(TextSpacing::from_px(p.space_before_px()))?
             };
-            paragraphs.push(ParagraphPosition {
-                margin_left: fragment.context.check(ParagraphMargin::from_px(l - left))?,
-                margin_right: fragment
-                    .context
-                    .check(ParagraphMargin::from_px(right - r))?,
-                space_before,
-                votes_space_before: previous_end.is_some() || index != 0,
+            paragraphs.push(PositionedParagraph {
+                paragraph: p,
+                position: ParagraphPosition {
+                    margin_left: fragment.context.check(ParagraphMargin::from_px(l - left))?,
+                    margin_right: fragment
+                        .context
+                        .check(ParagraphMargin::from_px(right - r))?,
+                    space_before,
+                    votes_space_before: bounds.is_some() || index != 0,
+                },
             });
         }
-        if !paragraphs.is_empty() {
-            previous_end = Some(rect.y + fragment.text.text_end_px());
+        if let Some(first) = paragraphs.first() {
+            let extent = bounds.get_or_insert_with(|| {
+                (
+                    rect.y + first.paragraph.space_before_px(),
+                    0.0,
+                    fragment.context.clone(),
+                )
+            });
+            extent.1 = rect.y + fragment.text_end_px;
         }
-        positions.insert(fragment.id.to_owned(), paragraphs);
+        positioned.push(PositionedFlowFragment {
+            payload: fragment.payload,
+            context: fragment.context,
+            paragraphs,
+        });
     }
-    let Some((top, context)) = first_top else {
-        return Ok(SlotPositioning {
-            frame: SlotFrame::NoFirstLine,
-            paragraphs: positions,
+    let Some((top, last_end, context)) = bounds else {
+        return Ok(TextPositioning {
+            frame: None,
+            fragments: positioned,
         });
     };
-    if top >= slot.y + slot.h {
+    let end = match bottom {
+        TextBottom::Body => slot.y + slot.h,
+        TextBottom::LastLine => last_end,
+    };
+    if top >= end {
         return Err(LayoutDerivationError::FirstLineAtOrBelowSlotBottom {
-            layout: context.layout.clone(),
-            location: context.location.clone(),
+            layout: context.layout,
+            location: context.location,
         });
     }
-    let frame = context.check(
-        Rect::from_px(measure::Rect {
-            x: slot.x + left,
-            y: top,
-            w: right - left,
-            h: (slot.y + slot.h) - top,
-        })
-        .and_then(Rect::require_positive_size),
-    )?;
-    Ok(SlotPositioning {
-        frame: SlotFrame::Measured(frame),
-        paragraphs: positions,
+    Ok(TextPositioning {
+        frame: Some((
+            measure::Rect {
+                x: slot.x + left,
+                y: top,
+                w: right - left,
+                h: end - top,
+            },
+            context,
+        )),
+        fragments: positioned,
     })
 }
 
@@ -1790,12 +2533,7 @@ fn paragraph_style_overrides(
     }
 }
 
-fn paragraph_overrides(paragraph: ParagraphData, inherited: &TextStyles) -> ParagraphOverrides {
-    let defaults = inherited
-        .levels()
-        .find(|(level, _)| *level == paragraph.level)
-        .map(|(_, style)| style)
-        .expect("all used levels have defaults");
+fn paragraph_overrides(paragraph: ParagraphData, defaults: &TextStyle) -> ParagraphOverrides {
     let style = paragraph_style_overrides(&paragraph.properties, defaults);
     ParagraphOverrides {
         level: paragraph.level,
@@ -1900,24 +2638,34 @@ pub fn derive(capture: &PlannedCapture<'_>) -> Result<(DerivedLayouts, Vec<Captu
         let background = background_page.background;
         let mut placeholders = Vec::new();
         for (index, slot) in page.slots.iter().enumerate() {
-            let Some(frame) =
-                modal_frame(matching.iter().filter_map(|p| p.slots[index].frame.vote()))
-            else {
-                diagnostics.push(CaptureDiagnostic {
-                    location: MeasurementLocation::Deck,
-                    kind: DiagnosticKind::UnfilledSlot {
-                        layout: page.layout.as_str().into(),
-                        slot: slot.name.as_str().into(),
-                    },
-                });
+            let Some(frame) = modal_frame(
+                matching.iter().filter_map(|p| p.slots[index].frame.vote()),
+                slot.kind.into(),
+            ) else {
+                // A native-only slot needs no text placeholder, but its shapes
+                // still fill it. The unfilled note applies only to absence.
+                if !matching.iter().any(|p| {
+                    p.slots[index]
+                        .groups
+                        .iter()
+                        .any(|group| matches!(group, SlotGroup::Content { .. }))
+                }) {
+                    diagnostics.push(CaptureDiagnostic {
+                        location: MeasurementLocation::Deck,
+                        kind: DiagnosticKind::UnfilledSlot {
+                            layout: page.layout.as_str().into(),
+                            slot: slot.name.as_str().into(),
+                        },
+                    });
+                }
                 continue;
             };
             let content = match slot.kind {
-                PlaceholderKind::Picture => PlaceholderContent::Picture,
-                PlaceholderKind::Title | PlaceholderKind::Body => {
+                SlotPlaceholderKind::Picture => PlaceholderContent::Picture,
+                SlotPlaceholderKind::Title | SlotPlaceholderKind::Body => {
                     let paragraphs: Vec<_> = matching
                         .iter()
-                        .flat_map(|p| p.slots[index].paragraphs())
+                        .flat_map(|p| p.slots[index].voting_paragraphs())
                         .collect();
                     let max_level = pages
                         .iter()
@@ -1945,14 +2693,11 @@ pub fn derive(capture: &PlannedCapture<'_>) -> Result<(DerivedLayouts, Vec<Captu
                         })
                         .collect();
                     let styles = slot.context.check(TextStyles::new(first, deeper))?;
-                    if slot.kind == PlaceholderKind::Title {
+                    if slot.kind == SlotPlaceholderKind::Title {
                         PlaceholderContent::Title(styles)
                     } else {
                         PlaceholderContent::Body(styles)
                     }
-                }
-                PlaceholderKind::SlideNumber => {
-                    unreachable!("page numbers are separate from HTML slots")
                 }
             };
             placeholders.push(PlaceholderInput {
@@ -1962,7 +2707,11 @@ pub fn derive(capture: &PlannedCapture<'_>) -> Result<(DerivedLayouts, Vec<Captu
             });
         }
         let numbers: Vec<_> = matching.iter().filter_map(|p| p.number.as_ref()).collect();
-        let number = modal_frame(numbers.iter().map(|n| n.frame)).map(|frame| PageNumberInput {
+        let number = modal_frame(
+            numbers.iter().map(|n| n.frame),
+            PlaceholderKind::SlideNumber,
+        )
+        .map(|frame| PageNumberInput {
             frame,
             style: modal_style(numbers.iter().map(|n| &n.paragraph), &root),
         });
@@ -1994,7 +2743,7 @@ pub fn derive(capture: &PlannedCapture<'_>) -> Result<(DerivedLayouts, Vec<Captu
             page.slots
                 .iter()
                 .filter(|slot| {
-                    slot.kind == PlaceholderKind::Title
+                    slot.kind == SlotPlaceholderKind::Title
                         && layouts
                             .iter()
                             .find(|layout| layout.name() == &page.layout)
@@ -2002,7 +2751,7 @@ pub fn derive(capture: &PlannedCapture<'_>) -> Result<(DerivedLayouts, Vec<Captu
                                 layout.placeholders().iter().any(|p| p.name == slot.name)
                             })
                 })
-                .flat_map(SlotData::paragraphs)
+                .flat_map(SlotData::voting_paragraphs)
                 .filter(|p| p.level == ListLevel::One)
         }),
         &root,
@@ -2072,30 +2821,71 @@ pub fn derive(capture: &PlannedCapture<'_>) -> Result<(DerivedLayouts, Vec<Captu
                 .into_iter()
                 .map(|slot| {
                     let placeholder = layout.placeholders().iter().find(|p| p.name == slot.name);
-                    let geometry = slot_geometry(slot.frame, placeholder, &slot.context)?;
-                    let fragments = slot
-                        .fragments
+                    let geometry = match slot.kind {
+                        SlotPlaceholderKind::Picture => SlotGeometry::Content,
+                        SlotPlaceholderKind::Title | SlotPlaceholderKind::Body => slot_geometry(
+                            slot.frame,
+                            placeholder,
+                            &slot.context,
+                            slot.groups.len() > 1,
+                        )?,
+                    };
+                    let groups = slot
+                        .groups
                         .into_iter()
-                        .map(|fragment| FragmentOverrides {
-                            id: fragment.id,
-                            location: fragment.location,
-                            box_style: fragment.box_style,
-                            decorations: fragment.decorations,
-                            code: fragment.code,
-                            content: fragment.content.map(|p| {
-                                paragraph_overrides(
-                                    p,
-                                    placeholder
-                                        .and_then(|p| p.content.text_styles())
-                                        .expect("text fragment has a layout text placeholder"),
-                                )
-                            }),
+                        .map(|group| {
+                            let context = &slot.context;
+                            Ok(match group {
+                                SlotGroup::Placeholder { fragments } => SlotGroup::Placeholder {
+                                    fragments: compare_text_fragments(
+                                        fragments,
+                                        placeholder,
+                                        design.root_style(),
+                                        true,
+                                        context,
+                                    )?,
+                                },
+                                SlotGroup::TextBox { fragments, frame } => SlotGroup::TextBox {
+                                    fragments: compare_text_fragments(
+                                        fragments,
+                                        placeholder,
+                                        design.root_style(),
+                                        false,
+                                        context,
+                                    )?,
+                                    frame,
+                                },
+                                SlotGroup::EmptyText { fragments } => SlotGroup::EmptyText {
+                                    fragments: compare_text_fragments(
+                                        fragments,
+                                        placeholder,
+                                        design.root_style(),
+                                        false,
+                                        context,
+                                    )?,
+                                },
+                                SlotGroup::Content { fragment } => SlotGroup::Content {
+                                    fragment: Box::new((*fragment).try_map(|content| {
+                                        content.map(
+                                            |p| Ok(paragraph_overrides(p, design.root_style())),
+                                            |pending, frame| {
+                                                compare_picture(
+                                                    pending,
+                                                    frame,
+                                                    placeholder,
+                                                    context,
+                                                )
+                                            },
+                                        )
+                                    })?),
+                                },
+                            })
                         })
-                        .collect();
+                        .collect::<Result<_>>()?;
                     Ok(SlotOverrides {
                         name: slot.name,
                         geometry,
-                        fragments,
+                        groups,
                     })
                 })
                 .collect::<Result<_>>()?;
@@ -2113,8 +2903,9 @@ pub fn derive(capture: &PlannedCapture<'_>) -> Result<(DerivedLayouts, Vec<Captu
                         context.invariant(LayoutInvariant::MissingPageNumberDefaults)
                     })?;
                     Ok(PageNumberOverrides {
-                        transform: (geometry_key(number.frame) != geometry_key(defaults.frame))
-                            .then_some(number.frame),
+                        transform: (geometry_key(number.frame, PlaceholderKind::SlideNumber)
+                            != geometry_key(defaults.frame, PlaceholderKind::SlideNumber))
+                        .then_some(number.frame),
                         style: paragraph_style_overrides(
                             &number.paragraph.properties,
                             &defaults.style,
@@ -2158,6 +2949,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn missing_placeholder_level_is_a_located_error() {
+        let context = Context {
+            layout: "missing-level".into(),
+            location: MeasurementLocation::slot("one", 0, "body"),
+        };
+        let style = TextStyle {
+            font_size: FontSize::new(1800).unwrap(),
+            letter_spacing: LetterSpacing::new(0).unwrap(),
+            color: RgbColor::new(0x12, 0x34, 0x56),
+            bold: false,
+            italic: false,
+            fonts: FontPair {
+                latin: Typeface::new("Arial").unwrap(),
+                east_asian: Typeface::new("Arial").unwrap(),
+            },
+            alignment: TextAlignment::Left,
+            line_spacing: LineSpacing::new(2400).unwrap(),
+            space_before: TextSpacing::new(0).unwrap(),
+            indent: ParagraphIndent::default(),
+            bullet: Bullet::None,
+            bullet_color: None,
+        };
+        let placeholder = PlaceholderInput {
+            name: Name::new("body").unwrap(),
+            frame: Rect {
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 100,
+            },
+            content: PlaceholderContent::Body(TextStyles::new(style, vec![]).unwrap()),
+        };
+        let error =
+            placeholder_level_style(Some(&placeholder), ListLevel::Two, &context).unwrap_err();
+        assert_eq!(
+            error,
+            context.invariant(LayoutInvariant::MissingPlaceholderTextLevel)
+        );
+        let error = placeholder_level_style(None, ListLevel::One, &context).unwrap_err();
+        assert!(
+            error.to_string().contains("missing placeholder text level"),
+            "{error}"
+        );
+        assert!(error.to_string().contains("slot 'body'"), "{error}");
+    }
+
+    #[test]
     fn fragment_gap_tolerance_does_not_accept_nonfinite_values() {
         let context = Context {
             layout: "measurement".into(),
@@ -2187,7 +3025,7 @@ mod tests {
             width: 1,
             height: 1,
         };
-        let error = slot_geometry(SlotFrame::Measured(frame), None, &context).unwrap_err();
+        let error = slot_geometry(SlotFrame::Measured(frame), None, &context, false).unwrap_err();
         assert_eq!(
             error,
             context.invariant(LayoutInvariant::MissingSlotPlaceholder)

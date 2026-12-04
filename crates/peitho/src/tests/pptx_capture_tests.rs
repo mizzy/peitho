@@ -1,5 +1,13 @@
 use super::*;
 
+fn pptx_image_bytes<'a>(
+    root: &Path,
+    derived: &'a peitho_core::pptx::layout::DerivedLayouts,
+) -> miette::Result<peitho_core::pptx::ImageBytes<'a>> {
+    peitho_core::pptx::ImageBytes::load(derived, |src| fs::read(root.join(src.as_str())))
+        .into_diagnostic()
+}
+
 #[allow(dead_code)]
 #[path = "../../../peitho-core/tests/support/pptx_package.rs"]
 mod pptx_package_support;
@@ -59,71 +67,100 @@ fn chrome_paragraph_anchors(
     }))()"#, deadline)
 }
 
-/// Resolve slide overrides and layout defaults before reading paragraph anchors.
-fn xml_paragraph_anchors(slide: &str, layout: &str) -> Vec<(String, i64)> {
-    use roxmltree::Document;
-    let slide = Document::parse(slide).unwrap();
-    let layout = Document::parse(layout).unwrap();
+const PPTX_ANCHOR_TOLERANCE_EMU: i64 = 2;
+
+fn xml_inherited_shape<'a>(
+    shape: roxmltree::Node<'_, '_>,
+    layout: &'a roxmltree::Document<'a>,
+) -> Option<roxmltree::Node<'a, 'a>> {
+    let reference = shape.descendants().find(|n| n.has_tag_name("ph"))?;
+    layout.descendants().find(|n| {
+        n.has_tag_name("sp")
+            && n.descendants().any(|p| {
+                p.has_tag_name("ph")
+                    && p.attribute("type") == reference.attribute("type")
+                    && p.attribute("idx").unwrap_or("0")
+                        == reference.attribute("idx").unwrap_or("0")
+            })
+    })
+}
+
+fn xml_shape_frame(shape: roxmltree::Node<'_, '_>, layout: &roxmltree::Document<'_>) -> [i64; 4] {
+    let frame = shape
+        .descendants()
+        .find(|n| n.has_tag_name("xfrm"))
+        .or_else(|| {
+            xml_inherited_shape(shape, layout)?
+                .descendants()
+                .find(|n| n.has_tag_name("xfrm"))
+        })
+        .unwrap();
+    let off = frame.children().find(|n| n.has_tag_name("off")).unwrap();
+    let ext = frame.children().find(|n| n.has_tag_name("ext")).unwrap();
+    [
+        off.attribute("x").unwrap(),
+        off.attribute("y").unwrap(),
+        ext.attribute("cx").unwrap(),
+        ext.attribute("cy").unwrap(),
+    ]
+    .map(|value| value.parse().unwrap())
+}
+
+fn xml_horizontal_anchor(
+    paragraph: roxmltree::Node<'_, '_>,
+    defaults: roxmltree::Node<'_, '_>,
+    frame: [i64; 4],
+) -> (String, i64) {
+    let properties = paragraph.children().find(|n| n.has_tag_name("pPr"));
+    let property = |name| {
+        properties
+            .and_then(|p| p.attribute(name))
+            .or_else(|| defaults.attribute(name))
+    };
+    let left = frame[0] + property("marL").unwrap_or("0").parse::<i64>().unwrap();
+    let right = frame[0] + frame[2] - property("marR").unwrap_or("0").parse::<i64>().unwrap();
+    let (alignment, anchor) = match property("algn").unwrap_or("l") {
+        "l" => ("left", left),
+        "r" => ("right", right),
+        "ctr" => ("center", (left + right) / 2),
+        "just" => ("justify", left),
+        other => panic!("unexpected paragraph alignment {other}"),
+    };
+    (alignment.into(), anchor)
+}
+
+/// Resolve placeholder inheritance and the master's other/default style for a
+/// plain text box. Shared by the paragraph-column and mixed-content fixtures.
+fn xml_paragraph_anchors(slide: &str, layout: &str, master: &str) -> Vec<(String, i64)> {
+    let slide = roxmltree::Document::parse(slide).unwrap();
+    let layout = roxmltree::Document::parse(layout).unwrap();
+    let master = roxmltree::Document::parse(master).unwrap();
+    let other = master
+        .descendants()
+        .find(|n| n.has_tag_name("otherStyle"))
+        .unwrap();
     let mut anchors = Vec::new();
     for shape in slide.descendants().filter(|n| n.has_tag_name("sp")) {
         let Some(body) = shape.children().find(|n| n.has_tag_name("txBody")) else {
             continue;
         };
-        let index = shape
-            .descendants()
-            .find(|n| n.has_tag_name("ph"))
-            .unwrap()
-            .attribute("idx");
-        let inherited = layout
-            .descendants()
-            .find(|n| {
-                n.has_tag_name("sp")
-                    && n.descendants()
-                        .any(|p| p.has_tag_name("ph") && p.attribute("idx") == index)
-            })
-            .unwrap();
-        let frame = shape
-            .descendants()
-            .find(|n| n.has_tag_name("xfrm"))
-            .or_else(|| inherited.descendants().find(|n| n.has_tag_name("xfrm")))
-            .unwrap();
-        let x = frame
-            .children()
-            .find(|n| n.has_tag_name("off"))
-            .unwrap()
-            .attribute("x")
-            .unwrap()
-            .parse::<i64>()
-            .unwrap();
-        let width = frame
-            .children()
-            .find(|n| n.has_tag_name("ext"))
-            .unwrap()
-            .attribute("cx")
-            .unwrap()
-            .parse::<i64>()
-            .unwrap();
-        let defaults = inherited
-            .descendants()
-            .find(|n| n.has_tag_name("lvl1pPr"))
-            .unwrap();
+        let inherited = xml_inherited_shape(shape, &layout).unwrap_or(other);
+        let frame = xml_shape_frame(shape, &layout);
         for paragraph in body.children().filter(|n| n.has_tag_name("p")) {
-            let properties = paragraph.children().find(|n| n.has_tag_name("pPr"));
-            let property = |name| {
-                properties
-                    .and_then(|p| p.attribute(name))
-                    .or_else(|| defaults.attribute(name))
-            };
-            let left = x + property("marL").unwrap_or("0").parse::<i64>().unwrap();
-            let right = x + width - property("marR").unwrap_or("0").parse::<i64>().unwrap();
-            let (alignment, anchor) = match property("algn").unwrap_or("l") {
-                "l" => ("left", left),
-                "r" => ("right", right),
-                "ctr" => ("center", (left + right) / 2),
-                "just" => ("justify", left),
-                other => panic!("unexpected paragraph alignment {other}"),
-            };
-            anchors.push((alignment.into(), anchor));
+            let level = paragraph
+                .children()
+                .find(|n| n.has_tag_name("pPr"))
+                .and_then(|n| n.attribute("lvl"))
+                .unwrap_or("0")
+                .parse::<usize>()
+                .unwrap()
+                + 1;
+            let tag = format!("lvl{level}pPr");
+            let defaults = inherited
+                .descendants()
+                .find(|n| n.has_tag_name(tag.as_str()))
+                .unwrap();
+            anchors.push(xml_horizontal_anchor(paragraph, defaults, frame));
         }
     }
     anchors
@@ -133,9 +170,8 @@ fn xml_paragraph_anchors(slide: &str, layout: &str) -> Vec<(String, i64)> {
 #[ignore = "requires real Chrome; verifies paragraph anchors in intrinsic flex/grid containers"]
 fn pptx_paragraph_columns_preserve_chrome_anchors() {
     // Rounding bounds: right <= 1.5 EMU, centre <= 1.25 EMU plus integer division.
-    const ANCHOR_TOLERANCE_EMU: i64 = 2;
     use peitho_core::pptx::{
-        build_text,
+        build,
         capture::CapturePlan,
         layout,
         measure::{
@@ -220,7 +256,7 @@ fn pptx_paragraph_columns_preserve_chrome_anchors() {
                 for (fact, chrome) in facts.iter().zip(expected) {
                     assert_eq!(fact.0, chrome.0, "{}", page.key);
                     assert!(
-                        (fact.1 - chrome.1).abs() <= ANCHOR_TOLERANCE_EMU,
+                        (fact.1 - chrome.1).abs() <= PPTX_ANCHOR_TOLERANCE_EMU,
                         "{} measurement: {fact:?} vs Chrome {chrome:?}",
                         page.key
                     );
@@ -250,7 +286,8 @@ fn pptx_paragraph_columns_preserve_chrome_anchors() {
             let captured = cdp::execute_pptx_capture(client, plan, deadline)?;
             let (derived, _) =
                 layout::derive(&captured).map_err(|error| miette::miette!("{error}"))?;
-            let output = build_text(&derived).map_err(|error| miette::miette!("{error}"))?;
+            let output = build(&pptx_image_bytes(workspace.path(), &derived)?)
+                .map_err(|error| miette::miette!("{error}"))?;
             pptx_package_support::assert_package_structure(&output.bytes)
                 .map_err(|error| miette::miette!("{error}"))?;
             let mut zip = zip::ZipArchive::new(io::Cursor::new(&output.bytes)).into_diagnostic()?;
@@ -262,6 +299,7 @@ fn pptx_paragraph_columns_preserve_chrome_anchors() {
                     .unwrap();
                 text
             };
+            let master = read_part("ppt/slideMasters/slideMaster1.xml");
             for (index, expected) in chrome_anchors.iter().enumerate() {
                 let slide = read_part(&format!("ppt/slides/slide{}.xml", index + 1));
                 let rels = read_part(&format!("ppt/slides/_rels/slide{}.xml.rels", index + 1));
@@ -276,12 +314,12 @@ fn pptx_paragraph_columns_preserve_chrome_anchors() {
                     .attribute("Target")
                     .unwrap();
                 let layout = read_part(&format!("ppt/{}", target.strip_prefix("../").unwrap()));
-                let anchors = xml_paragraph_anchors(&slide, &layout);
+                let anchors = xml_paragraph_anchors(&slide, &layout, &master);
                 assert_eq!(anchors.len(), expected.len(), "slide {}", index + 1);
                 for (xml, chrome) in anchors.iter().zip(expected) {
                     assert_eq!(xml.0, chrome.0);
                     assert!(
-                        (xml.1 - chrome.1).abs() <= ANCHOR_TOLERANCE_EMU,
+                        (xml.1 - chrome.1).abs() <= PPTX_ANCHOR_TOLERANCE_EMU,
                         "slide {}: XML {xml:?} vs Chrome {chrome:?}",
                         index + 1
                     );
@@ -293,6 +331,708 @@ fn pptx_paragraph_columns_preserve_chrome_anchors() {
                             && n.descendants().any(|n| n.has_tag_name("xfrm"))),
                         "slide {} overrides a shared placeholder frame",
                         index + 1
+                    );
+                }
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+}
+
+fn mixed_slots_fixture_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pptx-mixed-slots/deck.md")
+}
+
+#[test]
+fn pptx_mixed_slots_fixture_builds_with_system_fonts() {
+    let artifacts = build_cli_artifacts(&mixed_slots_fixture_path(), BuildTarget::Public).unwrap();
+    let html = peitho_core::render_pptx_measure_document(&artifacts.rendered).unwrap();
+    for identity in [
+        "body:0",
+        "body:1",
+        "body:2",
+        "body:3",
+        "body:4",
+        "code:0",
+        "code:1",
+        "png:0",
+        "svg:0",
+        "columns:0",
+        "columns:1",
+        "geometry:0",
+        "geometry:1",
+        "geometry:2",
+        "spaced:0",
+        "clipped:0",
+        "circle:0",
+        "rounded:0",
+        "conflicting:0",
+        "dashed:0",
+        "row-border:0",
+    ] {
+        assert!(
+            html.contains(&format!("data-peitho-frag=\"{identity}\"")),
+            "{identity}"
+        );
+    }
+    assert_eq!(html.matches(" data-peitho-pptx-raster>").count(), 2);
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ChromeMixedShape {
+    kind: String,
+    fragment: String,
+    text: String,
+    frame: [i64; 4],
+    anchor: Option<(String, i64, i64)>,
+    columns: Vec<i64>,
+    rows: Vec<i64>,
+    cells: Vec<Option<(String, i64, i64)>>,
+    borders: Vec<Vec<ChromeCellBorder>>,
+    crop: Option<[i64; 4]>,
+    corner: Option<i64>,
+}
+#[derive(Debug, serde::Deserialize)]
+struct ChromeCellBorder {
+    width: i64,
+    color: String,
+}
+
+fn chrome_mixed_shapes(
+    client: &mut cdp::CdpClient,
+    deadline: Instant,
+    measured: &peitho_core::pptx::measure::PptxMeasurement,
+) -> miette::Result<Vec<ChromeMixedShape>> {
+    client.evaluate_json(&r#"((measured) => {
+        const slide = document.querySelector('section.peitho-slide');
+        const origin = slide.getBoundingClientRect();
+        const emu = px => Math.round(px * 9525);
+        const frame = element => { const r = element.getBoundingClientRect();
+            return [emu(r.left-origin.left),emu(r.top-origin.top),emu(r.width),emu(r.height)]; };
+        // Read horizontal ink before inserting a probe, as in the shared
+        // paragraph-column fixture. An out-of-flow inline probe reads the
+        // line-box top, including vertical-align:middle inside a table cell.
+        const anchor = element => {
+            if (!element.textContent.trim()) return null;
+            const range = document.createRange(); range.selectNodeContents(element);
+            const rects = Array.from(range.getClientRects()).filter(r => r.width>0 && r.height>0);
+            const line = rects.filter(r => r.top === rects[0].top);
+            const l = Math.min(...line.map(r=>r.left)), r = Math.max(...line.map(r=>r.right));
+            const computed = getComputedStyle(element).textAlign;
+            const align = computed === 'start' ? 'left' : computed === 'end' ? 'right' : computed;
+            const x = align === 'right' ? r : align === 'center' ? (l+r)/2 : l;
+            const probe = document.createElement('span');
+            probe.style.cssText = 'all:initial!important;position:absolute!important;display:inline!important;width:0!important;height:0!important;margin:0!important;padding:0!important;border:0!important;visibility:hidden!important';
+            element.prepend(probe);
+            const y = probe.getBoundingClientRect().top;
+            probe.remove();
+            return [align,emu(x-origin.left),emu(y-origin.top)];
+        };
+        const facts = [];
+        const api = document[Symbol.for('peitho.pptx.measure')];
+        const slots = Array.from(slide.querySelectorAll('[data-peitho-slot]'));
+        const seen = new Set();
+        for (const slot of slots) {
+            const name = slot.dataset.peithoSlot;
+            if (seen.has(name)) continue;
+            seen.add(name);
+            const inline = slot.dataset.peithoAccepts === 'inline';
+            const roots = inline ? [slot] : slots.filter(s=>s.dataset.peithoSlot === name)
+                .flatMap(s=>s.matches('[data-peitho-frag]') ? [s] : Array.from(s.querySelectorAll('[data-peitho-frag]')));
+            let firstText = true;
+            for (const root of roots) {
+                const fragment = inline ? `${slot.dataset.peithoSlot}:0` : root.dataset.peithoFrag;
+                const fact = {kind:'',fragment,text:root.textContent.trim(),frame:frame(root),anchor:null,columns:[],rows:[],cells:[],borders:[],crop:null,corner:null};
+                const decision = measured.pages[0].slots.flatMap(s=>s.fragments).find(f=>f.id===fragment).content;
+                if (decision.kind === 'raster') {
+                    const captured = JSON.parse(api.isolateRaster({key:slide.dataset.slideKey,step:Number(slide.dataset.peithoStep),fragment}));
+                    fact.frame = [emu(captured.clip.x-origin.left),emu(captured.clip.y-origin.top),emu(captured.clip.width),emu(captured.clip.height)];
+                    api.restoreRaster();
+                    fact.kind = 'pic';
+                } else if (root.matches('table')) {
+                    fact.kind = 'graphicFrame';
+                    fact.columns = Array.from(root.rows[0].cells,c=>emu(c.getBoundingClientRect().width));
+                    fact.rows = Array.from(root.rows,r=>emu(r.getBoundingClientRect().height));
+                    fact.cells = Array.from(root.rows).flatMap(r=>Array.from(r.cells,c=>anchor(c)));
+                    fact.borders = Array.from(root.rows).flatMap(row=>Array.from(row.cells,cell=> {
+                        const style = getComputedStyle(cell);
+                        return ['Left','Top','Right','Bottom'].map(side=>({width:emu(parseFloat(style[`border${side}Width`])),
+                            color:style[`border${side}Color`].match(/\d+/g).slice(0,3).map(n=>Number(n).toString(16).padStart(2,'0')).join('').toUpperCase()}));
+                    }));
+                } else if (slot.dataset.peithoAccepts === 'image') {
+                    fact.kind = 'pic';
+                    const image = root.matches('img') ? root : root.querySelector('img');
+                    const style = getComputedStyle(image), r = image.getBoundingClientRect();
+                    const inset = ['Left','Top','Right','Bottom'].map(side=>parseFloat(style[`border${side}Width`])+parseFloat(style[`padding${side}`]));
+                    const x = r.left+inset[0], y = r.top+inset[1];
+                    const w = r.width-inset[0]-inset[2], h = r.height-inset[1]-inset[3];
+                    fact.frame = [emu(x-origin.left),emu(y-origin.top),emu(w),emu(h)];
+                    const radius = style.borderTopLeftRadius.endsWith('%')
+                        ? parseFloat(style.borderTopLeftRadius)/100*r.width : parseFloat(style.borderTopLeftRadius);
+                    fact.corner = Math.round(Math.min(Math.min(w,h)/2,Math.max(0,radius-inset[0]))/Math.min(w,h)*100000);
+                    if (style.objectFit === 'cover') {
+                        // Fixture: a 400x200 source in a 100x100 content clip at
+                        // 25% 75%. Chrome supplies the actual content box/size.
+                        const scale = Math.max(w/image.naturalWidth,h/image.naturalHeight);
+                        const sourceW = image.naturalWidth*scale, sourceH = image.naturalHeight*scale;
+                        const [px,py] = style.objectPosition.split(' ').map(v=>parseFloat(v)/100);
+                        fact.crop = [Math.round((sourceW-w)*px/sourceW*100000),
+                            Math.round((sourceH-h)*py/sourceH*100000),
+                            Math.round((sourceW-w)*(1-px)/sourceW*100000),
+                            Math.round((sourceH-h)*(1-py)/sourceH*100000)];
+                    }
+                } else {
+                    fact.kind = firstText ? 'placeholder' : 'textbox'; firstText = false;
+                    fact.anchor = anchor(root.matches('pre') ? root.querySelector('code') : root);
+                }
+                facts.push(fact);
+            }
+        }
+        return facts;
+    })(__MEASUREMENT__)"#.replace("__MEASUREMENT__", &serde_json::to_string(measured).into_diagnostic()?), deadline)
+}
+
+fn assert_emu_near(actual: i64, expected: i64, context: &str) {
+    // Each emitted value is rounded once; adding two coordinates or resolving
+    // a centre introduces at most 2 EMU of error (the paragraph-column bound).
+    assert!(
+        (actual - expected).abs() <= PPTX_ANCHOR_TOLERANCE_EMU,
+        "{context}: XML {actual} vs Chrome {expected}"
+    );
+}
+
+#[test]
+#[ignore = "requires real Chrome; verifies native tables, pictures and mixed-slot anchors"]
+fn pptx_mixed_slots_preserve_chrome_frames_anchors_and_source_order() {
+    use peitho_core::domain::FragmentKind;
+    use peitho_core::pptx::{
+        build,
+        capture::CapturePlan,
+        layout,
+        measure::{validate_measurement, PptxMeasurement},
+    };
+    use std::io::Read;
+    let chrome =
+        chrome_test_util::test_chrome_path().expect("Chrome is required for the mixed-slot test");
+    let artifacts = build_cli_artifacts(&mixed_slots_fixture_path(), BuildTarget::Public).unwrap();
+    let html = peitho_core::render_pptx_measure_document(&artifacts.rendered).unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    write_export_workspace(
+        &test_output_root(workspace.path(), &artifacts),
+        &artifacts,
+        "index.html",
+        &html,
+    )
+    .unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    let url = file_url(&workspace.path().join("index.html")).unwrap();
+    run_chrome_cdp_with_timeout(
+        &chrome,
+        profile.path(),
+        CHROME_ONE_SHOT_TIMEOUT,
+        CdpExportKind::Pptx,
+        |client, deadline| {
+            let ratio = artifacts.rendered.settings().aspect_ratio();
+            client.set_device_metrics(
+                cdp::DeviceMetrics::new(ratio.width(), ratio.height(), 1.0)?,
+                deadline,
+            )?;
+            client.page_enable(deadline)?;
+            client.page_navigate(&url, deadline)?;
+            client.wait_for_attribute_ready(
+                "data-peitho-pptx-ready",
+                "PPTX mixed slots",
+                deadline,
+            )?;
+            let json: String = client.evaluate_json(
+                "document[Symbol.for('peitho.pptx.measure')]({timeoutMs:30000})",
+                deadline,
+            )?;
+            let measured: PptxMeasurement = serde_json::from_str(&json).into_diagnostic()?;
+            let fitted = measured.pages[0]
+                .slots
+                .iter()
+                .flat_map(|slot| &slot.fragments)
+                .find(|fragment| fragment.id == "geometry:2")
+                .unwrap();
+            assert!(
+                matches!(
+                    &fitted.content,
+                    peitho_core::pptx::measure::MeasuredContent::Picture {
+                        crop: None,
+                        corner_radius,
+                        ..
+                    } if corner_radius.px == 9.0
+                ),
+                "fractional contain must remain a native rounded picture: {fitted:?}"
+            );
+            for id in ["spaced:0", "clipped:0", "rounded:0", "conflicting:0"] {
+                let fragment = measured.pages[0].slots.iter().flat_map(|s| &s.fragments).find(|f| f.id == id).unwrap();
+                assert!(matches!(fragment.content, peitho_core::pptx::measure::MeasuredContent::Raster { .. }), "{id}: {fragment:?}");
+            }
+            let circle = measured.pages[0].slots.iter().flat_map(|s| &s.fragments).find(|f| f.id == "circle:0").unwrap();
+            assert!(matches!(&circle.content, peitho_core::pptx::measure::MeasuredContent::Picture { corner_radius, .. } if corner_radius.px == 4.5));
+            let facts = chrome_mixed_shapes(client, deadline, &measured)?;
+            assert_eq!(
+                facts
+                    .iter()
+                    .map(|f| f.fragment.as_str())
+                    .collect::<Vec<_>>(),
+                [
+                    "title:0",
+                    "body:0",
+                    "body:1",
+                    "body:2",
+                    "body:3",
+                    "body:4",
+                    "code:0",
+                    "code:1",
+                    "png:0",
+                    "svg:0",
+                    "columns:0",
+                    "columns:1",
+                    "geometry:0",
+                    "geometry:1",
+                    "geometry:2",
+                    "spaced:0",
+                    "clipped:0",
+                    "circle:0",
+                    "rounded:0",
+                    "conflicting:0",
+                    "dashed:0",
+                    "row-border:0"
+                ]
+            );
+            assert!(!facts[4].text.is_empty(), "math fixture must have DOM text");
+            for id in ["dashed:0", "row-border:0"] {
+                let content = &measured.pages[0].slots.iter().flat_map(|s| &s.fragments)
+                    .find(|f| f.id == id).unwrap().content;
+                assert_eq!(serde_json::to_value(content).unwrap(),
+                    serde_json::json!({"kind":"raster", "tableReason":"unsupportedCellBorders"}), "{id}");
+            }
+            let table = &facts[2];
+            assert!(
+                table.rows[1] > table.rows[0],
+                "fixture needs a taller neighbour for the middle cell"
+            );
+            assert!(
+                table.cells[2].as_ref().unwrap().2 > table.cells[3].as_ref().unwrap().2,
+                "middle alignment was not measured"
+            );
+            assert!(
+                table.cells.last().unwrap().is_none(),
+                "fixture needs an empty cell"
+            );
+            assert_eq!(
+                facts[10].anchor.as_ref().unwrap().2,
+                facts[11].anchor.as_ref().unwrap().2,
+                "column fragments must overlap vertically"
+            );
+            let plan = CapturePlan::new(
+                validate_measurement(&artifacts.rendered, &measured)
+                    .map_err(cdp::measurement_error)?,
+                1.0,
+            )
+            .map_err(cdp::measurement_error)?;
+            let captured = cdp::execute_pptx_capture(client, plan, deadline)?;
+            let (derived, derivation_diagnostics) =
+                layout::derive(&captured).map_err(|error| miette::miette!("{error}"))?;
+            let output = build(&pptx_image_bytes(workspace.path(), &derived)?)
+                .map_err(|error| miette::miette!("{error}"))?;
+            for (id, cause) in [
+                ("spaced:0", "its cells do not tile the table box"),
+                ("rounded:0", "the table is clipped or transformed by CSS"),
+                ("conflicting:0", "adjacent cells draw different borders on one edge"),
+                ("dashed:0", "its borders cannot be represented as table cell borders"),
+                ("row-border:0", "its borders cannot be represented as table cell borders"),
+            ] {
+                let table_notes: Vec<_> = captured.diagnostics.iter().chain(&derivation_diagnostics).chain(&output.diagnostics)
+                    .filter(|diagnostic| matches!(&diagnostic.location, peitho_core::pptx::measure::MeasurementLocation::Fragment { fragment, .. } if fragment == id))
+                    .map(|diagnostic| peitho::labels::render_pptx_diagnostic(diagnostic, LabelStyle::PLAIN)).collect();
+                assert_eq!(table_notes.len(), 1, "{id}: {table_notes:?}");
+                assert_eq!(table_notes[0].matches("note:").count(), 1);
+                assert!(table_notes[0].ends_with(&format!("table was exported as an image because {cause}")), "{id}: {table_notes:?}");
+            }
+            pptx_package_support::assert_package_valid(&output.bytes)
+                .map_err(|error| miette::miette!("{error}"))?;
+            let mut zip = zip::ZipArchive::new(io::Cursor::new(&output.bytes)).into_diagnostic()?;
+            let mut read = |name: &str| {
+                let mut text = String::new();
+                zip.by_name(name)
+                    .unwrap()
+                    .read_to_string(&mut text)
+                    .unwrap();
+                text
+            };
+            let slide = read("ppt/slides/slide1.xml");
+            let layout_xml = read("ppt/slideLayouts/slideLayout1.xml");
+            let master_xml = read("ppt/slideMasters/slideMaster1.xml");
+            let doc = roxmltree::Document::parse(&slide).unwrap();
+            let layout_doc = roxmltree::Document::parse(&layout_xml).unwrap();
+            let master = roxmltree::Document::parse(&master_xml).unwrap();
+            let defaults = master
+                .descendants()
+                .find(|n| n.has_tag_name("otherStyle"))
+                .unwrap()
+                .descendants()
+                .find(|n| n.has_tag_name("lvl1pPr"))
+                .unwrap();
+            let tree = doc
+                .descendants()
+                .find(|n| n.has_tag_name("spTree"))
+                .unwrap();
+            let shapes: Vec<_> = tree
+                .children()
+                .filter(|n| {
+                    n.has_tag_name("pic")
+                        || n.has_tag_name("graphicFrame")
+                        || (n.has_tag_name("sp") && n.children().any(|c| c.has_tag_name("txBody")))
+                })
+                .collect();
+            assert_eq!(shapes.len(), facts.len());
+            let horizontal = xml_paragraph_anchors(&slide, &layout_xml, &master_xml);
+            let expected_horizontal: Vec<_> =
+                facts.iter().filter_map(|f| f.anchor.as_ref()).collect();
+            assert_eq!(horizontal.len(), expected_horizontal.len());
+            for (actual, expected) in horizontal.iter().zip(expected_horizontal) {
+                assert_eq!(actual.0, expected.0);
+                assert_emu_near(actual.1, expected.1, "text horizontal anchor");
+            }
+            let source_page = captured.measurement.pages().next().unwrap();
+            for (shape, fact) in shapes.iter().zip(&facts) {
+                let kind = if shape.has_tag_name("sp") {
+                    if shape
+                        .descendants()
+                        .any(|n| n.attribute("txBox") == Some("1"))
+                    {
+                        "textbox"
+                    } else {
+                        "placeholder"
+                    }
+                } else {
+                    shape.tag_name().name()
+                };
+                assert_eq!(kind, fact.kind, "{} source order", fact.fragment);
+                let frame = xml_shape_frame(*shape, &layout_doc);
+                if let Some(anchor) = &fact.anchor {
+                    let text: String = shape
+                        .descendants()
+                        .filter(|n| n.has_tag_name("t"))
+                        .filter_map(|n| n.text())
+                        .collect();
+                    assert_eq!(
+                        text.trim(),
+                        fact.text.trim(),
+                        "{} source text",
+                        fact.fragment
+                    );
+                    assert_emu_near(frame[1], anchor.2, &format!("{} first line", fact.fragment));
+                } else {
+                    for (actual, expected) in frame.iter().zip(fact.frame) {
+                        assert_emu_near(*actual, expected, &format!("{} frame", fact.fragment));
+                    }
+                }
+                if fact.fragment == "body:0" {
+                    let own_transform = shape.children().find(|n| n.has_tag_name("spPr")).unwrap()
+                        .children().find(|n| n.has_tag_name("xfrm")).expect("mixed body placeholder needs its own transform");
+                    let first = &measured.pages[0].slots.iter().find(|s| s.name == "body").unwrap().fragments[0];
+                    let peitho_core::pptx::measure::MeasuredContent::Text { paragraphs, text_end_px } = &first.content else { panic!("text") };
+                    let height = ((text_end_px - paragraphs[0].space_before_px) * 9525.0).round() as i64;
+                    assert_eq!(own_transform.children().find(|n| n.has_tag_name("ext")).unwrap().attribute("cy").unwrap().parse::<i64>().unwrap(), height);
+                    assert!(frame[1]+frame[3] <= facts[2].frame[1], "placeholder overlaps its following table");
+                }
+                if fact.fragment == "spaced:0" {
+                    assert_eq!(kind, "pic");
+                    assert!(!shape.descendants().any(|n| n.has_tag_name("ph")), "non-tiling table must be a free raster");
+                }
+                if fact.fragment == "circle:0" {
+                    assert!(shape.descendants().any(|n| n.has_tag_name("prstGeom") && n.attribute("prst") == Some("roundRect")));
+                    assert!(shape.descendants().any(|n| n.attribute("name") == Some("adj") && n.attribute("fmla") == Some("val 50000")));
+                }
+                if kind == "graphicFrame" {
+                    let columns: Vec<_> = shape
+                        .descendants()
+                        .filter(|n| n.has_tag_name("gridCol"))
+                        .map(|n| n.attribute("w").unwrap().parse::<i64>().unwrap())
+                        .collect();
+                    let rows: Vec<_> = shape
+                        .descendants()
+                        .filter(|n| n.has_tag_name("tr"))
+                        .collect();
+                    assert_eq!(columns.len(), fact.columns.len());
+                    assert_eq!(rows.len(), fact.rows.len());
+                    assert_eq!(columns.iter().sum::<i64>(), frame[2], "table columns must fill the graphic frame exactly");
+                    assert_eq!(rows.iter().map(|row| row.attribute("h").unwrap().parse::<i64>().unwrap()).sum::<i64>(), frame[3], "table rows must fill the graphic frame exactly");
+                    for (a, b) in columns.iter().zip(&fact.columns) {
+                        assert_emu_near(*a, *b, "table column");
+                    }
+                    let mut y = frame[1];
+                    let mut cell_index = 0;
+                    for (row, expected_height) in rows.iter().zip(&fact.rows) {
+                        let height = row.attribute("h").unwrap().parse::<i64>().unwrap();
+                        assert_emu_near(height, *expected_height, "table row");
+                        let mut x = frame[0];
+                        for (cell, width) in row
+                            .children()
+                            .filter(|n| n.has_tag_name("tc"))
+                            .zip(&columns)
+                        {
+                            let pr = cell.children().find(|n| n.has_tag_name("tcPr")).unwrap();
+                            assert_eq!(pr.attribute("anchor"), Some("t"));
+                            let margin = |name| pr.attribute(name).unwrap().parse::<i64>().unwrap();
+                            for (tag, side) in [("lnL", 0), ("lnR", 2), ("lnT", 1), ("lnB", 3)] {
+                                let own = &fact.borders[cell_index][side];
+                                let columns = fact.columns.len();
+                                let adjacent = match side {
+                                    0 if cell_index % columns > 0 => Some((cell_index - 1, 2)),
+                                    2 if cell_index % columns + 1 < columns => Some((cell_index + 1, 0)),
+                                    1 if cell_index >= columns => Some((cell_index - columns, 3)),
+                                    3 if cell_index + columns < fact.cells.len() => Some((cell_index + columns, 1)),
+                                    _ => None,
+                                };
+                                // Chrome paints the one-sided header/row rule. Both
+                                // facing DrawingML sides must carry that same rule.
+                                let expected = if own.width > 0 { own } else {
+                                    adjacent.map_or(own, |(cell, side)| &fact.borders[cell][side])
+                                };
+                                let line = pr.children().find(|n| n.has_tag_name(tag)).unwrap();
+                                if expected.width == 0 {
+                                    assert!(line.children().any(|n| n.has_tag_name("noFill")));
+                                } else {
+                                    assert_emu_near(line.attribute("w").unwrap().parse().unwrap(), expected.width,
+                                        &format!("cell {cell_index} border side {side}"));
+                                    assert_eq!(line.descendants().find(|n| n.has_tag_name("srgbClr")).unwrap().attribute("val"), Some(expected.color.as_str()));
+                                }
+                            }
+                            if let Some(expected) = &fact.cells[cell_index] {
+                                let paragraph =
+                                    cell.descendants().find(|n| n.has_tag_name("p")).unwrap();
+                                let anchor = xml_horizontal_anchor(
+                                    paragraph,
+                                    defaults,
+                                    [
+                                        x + margin("marL"),
+                                        y + margin("marT"),
+                                        width - margin("marL") - margin("marR"),
+                                        height,
+                                    ],
+                                );
+                                assert_eq!(anchor.0, expected.0);
+                                assert_emu_near(anchor.1, expected.1, "cell horizontal anchor");
+                                assert_emu_near(y + margin("marT"), expected.2, "cell first line");
+                            } else {
+                                assert!(cell
+                                    .descendants()
+                                    .filter(|n| n.has_tag_name("p"))
+                                    .all(|p| !p.children().any(|n| n.is_element())));
+                            }
+                            cell_index += 1;
+                            x += width;
+                        }
+                        y += height;
+                    }
+                    assert_eq!(cell_index, fact.cells.len());
+                }
+                if kind == "pic" {
+                    let placeholder = shape
+                        .descendants()
+                        .any(|n| n.has_tag_name("ph") && n.attribute("type") == Some("pic"));
+                    assert_eq!(
+                        placeholder,
+                        ["png:0", "svg:0", "geometry:0", "clipped:0", "circle:0"].contains(&fact.fragment.as_str())
+                    );
+                    let source = source_page
+                        .slots()
+                        .flat_map(|slot| slot.fragments())
+                        .find(|fragment| fragment.id() == fact.fragment)
+                        .unwrap()
+                        .source()
+                        .kind();
+                    let descr = shape
+                        .descendants()
+                        .find(|n| n.has_tag_name("cNvPr"))
+                        .unwrap()
+                        .attribute("descr");
+                    match source {
+                        FragmentKind::Image { alt, .. } => assert_eq!(
+                            descr,
+                            Some(alt.as_str()),
+                            "{} IR image alt text",
+                            fact.fragment
+                        ),
+                        FragmentKind::Table
+                        | FragmentKind::Math { .. }
+                        | FragmentKind::EmbedCard { .. }
+                        | FragmentKind::GenericEmbedCard { .. } => assert_eq!(
+                            descr,
+                            Some(""),
+                            "{} raster has no IR alt text",
+                            fact.fragment
+                        ),
+                        other => panic!("{} unexpected picture source: {other:?}", fact.fragment),
+                    }
+                }
+                if let Some(corner) = fact.corner {
+                    let geometry = shape
+                        .descendants()
+                        .find(|n| n.has_tag_name("prstGeom"))
+                        .unwrap();
+                    assert_eq!(
+                        geometry.attribute("prst"),
+                        Some(if corner == 0 { "rect" } else { "roundRect" })
+                    );
+                    if corner > 0 {
+                        let adj = geometry
+                            .descendants()
+                            .find(|n| n.attribute("name") == Some("adj"))
+                            .unwrap()
+                            .attribute("fmla")
+                            .unwrap()
+                            .strip_prefix("val ")
+                            .unwrap()
+                            .parse()
+                            .unwrap();
+                        assert_emu_near(adj, corner, "picture radius adjustment");
+                    }
+                    let crop = shape.descendants().find(|n| n.has_tag_name("srcRect"));
+                    match fact.crop {
+                        Some(expected) => {
+                            let crop = crop.expect("cover image requires source crop");
+                            for (side, expected) in ["l", "t", "r", "b"].iter().zip(expected) {
+                                assert_emu_near(
+                                    crop.attribute(*side).unwrap().parse().unwrap(),
+                                    expected,
+                                    "picture source crop",
+                                );
+                            }
+                            assert_eq!(expected, [12500, 0, 37500, 0], "known fixture source crop");
+                        }
+                        None => assert!(crop.is_none(), "no source crop on a fitted image"),
+                    }
+                }
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+#[ignore = "requires real Chrome; verifies the tour's collapsed header rule"]
+fn pptx_tour_collapsed_header_rule_stays_native_on_both_facing_sides() {
+    use peitho_core::pptx::{
+        build,
+        capture::CapturePlan,
+        layout,
+        measure::{validate_measurement, MeasuredContent, PptxMeasurement},
+    };
+    let chrome =
+        chrome_test_util::test_chrome_path().expect("Chrome is required for the tour test");
+    let deck = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/peitho-tour/deck.md");
+    let artifacts = build_cli_artifacts(&deck, BuildTarget::Public).unwrap();
+    let html = peitho_core::render_pptx_measure_document(&artifacts.rendered).unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    write_export_workspace(
+        &test_output_root(workspace.path(), &artifacts),
+        &artifacts,
+        "index.html",
+        &html,
+    )
+    .unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    let url = file_url(&workspace.path().join("index.html")).unwrap();
+    run_chrome_cdp_with_timeout(
+        &chrome,
+        profile.path(),
+        CHROME_ONE_SHOT_TIMEOUT,
+        CdpExportKind::Pptx,
+        |client, deadline| {
+            let ratio = artifacts.rendered.settings().aspect_ratio();
+            client.set_device_metrics(
+                cdp::DeviceMetrics::new(ratio.width(), ratio.height(), 1.0)?,
+                deadline,
+            )?;
+            client.page_enable(deadline)?;
+            client.page_navigate(&url, deadline)?;
+            client.wait_for_attribute_ready(
+                "data-peitho-pptx-ready",
+                "PPTX tour table",
+                deadline,
+            )?;
+            let json: String = client.evaluate_json(
+                "document[Symbol.for('peitho.pptx.measure')]({timeoutMs:30000})",
+                deadline,
+            )?;
+            let measured: PptxMeasurement = serde_json::from_str(&json).into_diagnostic()?;
+            let index = measured
+                .pages
+                .iter()
+                .position(|p| p.key == "gfm-body")
+                .unwrap();
+            assert_eq!(index, 6, "the regression covers the tour's actual slide 7");
+            let table = measured.pages[index]
+                .slots
+                .iter()
+                .flat_map(|s| &s.fragments)
+                .find(|f| f.id == "body:0")
+                .unwrap();
+            let MeasuredContent::Table { rows, .. } = &table.content else {
+                panic!("tour table must stay native: {table:?}")
+            };
+            let rule = rows[0].cells[0].borders[3]
+                .as_ref()
+                .expect("header bottom rule");
+            assert_eq!(rule.width_px, 2.0);
+            assert!(
+                rows[1].cells[0].borders[1].is_none(),
+                "the next row has no authored top rule"
+            );
+            let plan = CapturePlan::new(
+                validate_measurement(&artifacts.rendered, &measured)
+                    .map_err(cdp::measurement_error)?,
+                1.0,
+            )
+            .map_err(cdp::measurement_error)?;
+            let captured = cdp::execute_pptx_capture(client, plan, deadline)?;
+            let (derived, _) = layout::derive(&captured).map_err(|e| miette::miette!("{e}"))?;
+            let output = build(&pptx_image_bytes(workspace.path(), &derived)?)
+                .map_err(|e| miette::miette!("{e}"))?;
+            let mut zip = zip::ZipArchive::new(io::Cursor::new(output.bytes)).into_diagnostic()?;
+            let mut xml = String::new();
+            zip.by_name("ppt/slides/slide7.xml")
+                .unwrap()
+                .read_to_string(&mut xml)
+                .unwrap();
+            let doc = roxmltree::Document::parse(&xml).unwrap();
+            let cells: Vec<_> = doc
+                .descendants()
+                .filter(|n| n.has_tag_name("tcPr"))
+                .collect();
+            assert_eq!(cells.len(), 8);
+            for column in 0..2 {
+                for (cell, side) in [(column, "lnB"), (column + 2, "lnT")] {
+                    let line = cells[cell]
+                        .children()
+                        .find(|n| n.has_tag_name(side))
+                        .unwrap();
+                    assert_eq!(line.attribute("w"), Some("19050"));
+                    assert_eq!(
+                        line.descendants()
+                            .find(|n| n.has_tag_name("srgbClr"))
+                            .unwrap()
+                            .attribute("val"),
+                        Some("38BDF8")
+                    );
+                    assert_eq!(
+                        line.descendants()
+                            .find(|n| n.has_tag_name("alpha"))
+                            .unwrap()
+                            .attribute("val")
+                            .unwrap()
+                            .parse::<u32>()
+                            .unwrap(),
+                        (rule.color.a * 100_000.0).round() as u32
                     );
                 }
             }
@@ -402,7 +1142,7 @@ fn pptx_plan_dump() {
                                 .collect(),
                             FontResolvedContent::FramelessText
                             | FontResolvedContent::Picture { .. }
-                            | FontResolvedContent::Raster => Vec::new(),
+                            | FontResolvedContent::Raster { .. } => Vec::new(),
                         };
                         for paragraph in paragraphs {
                             for run in paragraph.runs() {
@@ -479,10 +1219,10 @@ fn pptx_plan_dump() {
 }
 
 #[test]
-#[ignore = "manual editable PPTX text package; requires PEITHO_PPTX_MEASURE_DECK and PEITHO_PPTX_MEASURE_OUT"]
-fn pptx_text_package_dump() {
+#[ignore = "manual editable PPTX package; requires PEITHO_PPTX_MEASURE_DECK and PEITHO_PPTX_MEASURE_OUT"]
+fn pptx_package_dump() {
     use peitho_core::pptx::{
-        build_text,
+        build,
         capture::CapturePlan,
         layout,
         measure::{validate_measurement, PptxMeasurement},
@@ -492,11 +1232,13 @@ fn pptx_text_package_dump() {
         std::env::var_os("PEITHO_PPTX_MEASURE_DECK"),
         std::env::var_os("PEITHO_PPTX_MEASURE_OUT"),
     ) else {
-        eprintln!("Skipping pptx_text_package_dump: set PEITHO_PPTX_MEASURE_DECK and PEITHO_PPTX_MEASURE_OUT");
+        eprintln!(
+            "Skipping pptx_package_dump: set PEITHO_PPTX_MEASURE_DECK and PEITHO_PPTX_MEASURE_OUT"
+        );
         return;
     };
-    let chrome = chrome_test_util::test_chrome_path()
-        .expect("Chrome is required for pptx_text_package_dump");
+    let chrome =
+        chrome_test_util::test_chrome_path().expect("Chrome is required for pptx_package_dump");
     let (deck, out) = (PathBuf::from(deck), PathBuf::from(out));
     let artifacts = build_cli_artifacts(&deck, BuildTarget::Public).unwrap();
     let html = peitho_core::render_pptx_measure_document(&artifacts.rendered).unwrap();
@@ -523,11 +1265,7 @@ fn pptx_text_package_dump() {
             )?;
             client.page_enable(deadline)?;
             client.page_navigate(&url, deadline)?;
-            client.wait_for_attribute_ready(
-                "data-peitho-pptx-ready",
-                "PPTX text package",
-                deadline,
-            )?;
+            client.wait_for_attribute_ready("data-peitho-pptx-ready", "PPTX package", deadline)?;
             client.ensure_status_succeeded(
                 "document.documentElement.getAttribute('data-peitho-pptx-error')",
                 "PPTX initialization",
@@ -545,7 +1283,8 @@ fn pptx_text_package_dump() {
             let captured = cdp::execute_pptx_capture(client, plan, deadline)?;
             let (derived, derivation_diagnostics) =
                 layout::derive(&captured).map_err(|error| miette::miette!("{error}"))?;
-            let output = build_text(&derived).map_err(|error| miette::miette!("{error}"))?;
+            let output = build(&pptx_image_bytes(&out, &derived)?)
+                .map_err(|error| miette::miette!("{error}"))?;
             let (bytes, emission_diagnostics) = (output.bytes, output.diagnostics);
             fs::write(out.join("deck.pptx"), bytes).into_diagnostic()?;
             for diagnostic in captured
@@ -777,7 +1516,7 @@ fn capture_pixels(
         .filter(|fragment| {
             matches!(
                 fragment.content,
-                peitho_core::pptx::measure::MeasuredContent::Raster {}
+                peitho_core::pptx::measure::MeasuredContent::Raster { .. }
             )
         })
         .collect();

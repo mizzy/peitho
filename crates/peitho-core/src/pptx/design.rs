@@ -370,6 +370,9 @@ bounded_value!(
     "Opacity in 1/1000-percent units.",
     "alpha {} is outside 0..=100000"
 );
+impl Alpha {
+    pub const OPAQUE: Self = Self(100000);
+}
 bounded_value!(
     CornerAdjustment,
     u32,
@@ -377,6 +380,34 @@ bounded_value!(
     "A rounded rectangle's radius as a fraction of its shorter side.",
     "corner adjustment {} is outside 0..=50000"
 );
+bounded_value!(
+    CropInset,
+    u32,
+    0..=99999,
+    "A source crop inset in 1/1000-percent units.",
+    "source crop inset {} is outside 0..=99999"
+);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SourceCrop([CropInset; 4]);
+impl SourceCrop {
+    pub fn from_measurement(
+        crop: super::measure::ValidatedSourceCrop,
+    ) -> std::result::Result<Self, InvalidDesignValue> {
+        let [l, t, r, b] = crop.fractions().map(CropInset::from_fraction);
+        let sides = [l?, t?, r?, b?];
+        if sides[0].get() + sides[2].get() >= 100000 || sides[1].get() + sides[3].get() >= 100000 {
+            return Err(InvalidDesignValue::new(
+                "source crop must leave a positive image after conversion".into(),
+            ));
+        }
+        Ok(Self(sides))
+    }
+    pub fn sides(self) -> [CropInset; 4] {
+        self.0
+    }
+}
+
 bounded_value!(
     Baseline,
     i32,
@@ -386,16 +417,37 @@ bounded_value!(
 );
 
 impl CornerAdjustment {
-    pub(super) fn for_frame(radius: EmuExtent, frame: Rect) -> Self {
+    pub const ZERO: Self = Self(0);
+    pub fn from_radius(
+        radius: EmuExtent,
+        frame: Rect,
+    ) -> std::result::Result<Self, InvalidDesignValue> {
         let side = frame.width.min(frame.height);
-        let value = if side == 0 {
-            0
-        } else {
-            // CSS limits corner radii to half the box's shorter side.
-            ((u64::from(radius.get()) * 100000 + u64::from(side) / 2) / u64::from(side)).min(50000)
-                as u32
-        };
-        Self::new(value).expect("clamped corner adjustment")
+        if side == 0 {
+            return Err(InvalidDesignValue::new(
+                "picture corner requires a positive frame".into(),
+            ));
+        }
+        // Radius and side cross the px/EMU boundary independently. An odd
+        // side may therefore have a rounded half-radius one half EMU above it.
+        if u64::from(radius.get()) * 2 > u64::from(side) + 1 {
+            return Err(InvalidDesignValue::new(
+                "picture corner radius exceeds half the short side beyond EMU rounding".into(),
+            ));
+        }
+        let value =
+            ((u64::from(radius.get()) * 100000 + u64::from(side) / 2) / u64::from(side)).min(50000);
+        Self::new(value as u32)
+    }
+
+    pub(super) fn for_frame(
+        radius: EmuExtent,
+        frame: Rect,
+    ) -> std::result::Result<Self, InvalidDesignValue> {
+        // Box paint accepts authored CSS radii; CSS limits their used value.
+        // Pictures already carry the page's used radius and must be checked.
+        let used = radius.get().min(frame.width.min(frame.height).div_ceil(2));
+        Self::from_radius(EmuExtent::new(used)?, frame)
     }
 }
 
@@ -425,6 +477,7 @@ measurement_constructor!(EmuExtent, u32, from_px, 9525.0, "EMU extent");
 measurement_constructor!(ParagraphMargin, u32, from_px, 9525.0, "paragraph margin");
 measurement_constructor!(FirstLineIndent, i32, from_px, 9525.0, "first-line indent");
 measurement_constructor!(LineWidth, u32, from_px, 9525.0, "line width");
+measurement_constructor!(CropInset, u32, from_fraction, 100000.0, "source crop inset");
 measurement_constructor!(CellMargin, u32, from_px, 9525.0, "cell margin");
 measurement_constructor!(Alpha, u32, from_fraction, 100000.0, "alpha");
 

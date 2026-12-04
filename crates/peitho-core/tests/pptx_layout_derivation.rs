@@ -88,18 +88,19 @@ fn pptx_boxless_fragment_frame_remains_absent_through_derivation() {
     let measured = m::measurement(vec![page]);
     let captured = capture(&deck, &measured);
     let derived = layout::derive(&captured).unwrap().0;
-    let layout::ContentOverrides::BoxlessText =
-        derived.pages()[0].slots()[0].fragments()[0].content()
-    else {
-        panic!("non-text-bearing boxless text retained")
-    };
+    assert!(derived.pages()[0].slots()[0]
+        .text_fragments()
+        .next()
+        .unwrap()
+        .content()
+        .paragraphs()
+        .is_empty());
     assert_eq!(derived.pages()[0].slots()[0].paragraphs().count(), 0);
 }
 
 #[test]
 fn pptx_visible_content_variants_carry_required_frames() {
-    // Keep native tables/pictures/raster design coverage in independent slots:
-    // text mixed with non-text now requires Task 14's shape split.
+    // Framed native tables, pictures and rasters retain their measured frames.
     let source = m::RICH.replace(
         "Text with `code` and [link](https://example.com).\n\n> Quote.\n\n",
         "",
@@ -111,18 +112,30 @@ fn pptx_visible_content_variants_carry_required_frames() {
         fragment.id = format!("body:{index}");
     }
     let captured = capture(&deck, &measured);
-    let derived = layout::derive(&captured).unwrap().0;
+    let (derived, diagnostics) = layout::derive(&captured).unwrap();
+    assert!(
+        !diagnostics.iter().any(|d| matches!(&d.kind,
+        peitho_core::pptx::capture::DiagnosticKind::UnfilledSlot { slot, .. } if slot=="body")),
+        "native-only content fills its slot without needing a text placeholder"
+    );
     for (slot, fragment) in [(0, 0), (1, 0), (1, 1), (2, 0), (3, 0), (3, 1)] {
-        let content = &derived.pages()[0].slots()[slot].fragments()[fragment];
-        let frame: Rect = match content.content() {
-            layout::ContentOverrides::Text { paragraphs } => {
-                assert!(!paragraphs.is_empty());
-                content.box_style().frame().unwrap()
+        let slot_data = &derived.pages()[0].slots()[slot];
+        let frame: Rect = if let Some(text) = slot_data
+            .text_fragments()
+            .find(|f| f.id() == measured.pages[0].slots[slot].fragments[fragment].id)
+        {
+            assert!(!text.content().paragraphs().is_empty());
+            text.box_style().frame().unwrap()
+        } else {
+            let content = slot_data
+                .content_fragments()
+                .find(|f| f.id() == measured.pages[0].slots[slot].fragments[fragment].id)
+                .unwrap();
+            match content.content() {
+                layout::ContentOverrides::Table { frame, .. }
+                | layout::ContentOverrides::Picture { frame, .. }
+                | layout::ContentOverrides::Raster { frame, .. } => *frame,
             }
-            layout::ContentOverrides::Table { frame, .. }
-            | layout::ContentOverrides::Picture { frame, .. }
-            | layout::ContentOverrides::Raster { frame, .. } => *frame,
-            layout::ContentOverrides::BoxlessText => panic!("visible content requires a frame"),
         };
         assert_eq!(
             frame,
@@ -723,7 +736,7 @@ fn pptx_image_only_deck_uses_the_resolved_root_style() {
     let measured = m::measurement(vec![json!({
         "key":"slide-1", "step":0, "pageNumber":null,
         "rootStyle":{"style":root,"align":"right","linePitchPx":37.5},
-        "slots":[m::slot("image",vec![m::fragment("image:0",json!({"kind":"picture","src":"assets/0123456789abcdef-native.png"}))])]
+        "slots":[m::slot("image",vec![m::fragment("image:0",json!({"kind":"picture","crop":null,"cornerRadius":{"px":0},"src":"assets/0123456789abcdef-native.png","opacity":1.0}))])]
     })]);
     let captured = capture(&deck, &measured);
     let derived = layout::derive(&captured).unwrap().0;
@@ -868,5 +881,51 @@ fn pptx_missing_background_invariant_has_a_page_location() {
     captured.images = first.images;
     assert!(
         matches!(layout::derive(&captured).unwrap_err(),layout::LayoutDerivationError::Invariant {location:MeasurementLocation::Page {key,step:0},kind:layout::LayoutInvariant::MissingBackgroundCapture,..} if key=="two")
+    );
+}
+
+#[test]
+fn pptx_picture_corner_adjustment_accepts_half_side_with_emu_rounding_only() {
+    use design::{CornerAdjustment, EmuExtent};
+    for (side, radius) in [(100, 50), (85725, 42863)] {
+        let frame = Rect {
+            x: 0,
+            y: 0,
+            width: side,
+            height: side,
+        };
+        assert_eq!(
+            CornerAdjustment::from_radius(EmuExtent::new(radius).unwrap(), frame)
+                .unwrap()
+                .get(),
+            50000
+        );
+        assert!(CornerAdjustment::from_radius(EmuExtent::new(radius + 1).unwrap(), frame).is_err());
+    }
+}
+
+#[test]
+fn pptx_mixed_placeholder_uses_its_group_height_even_when_layout_matches() {
+    let measured = m::mixed();
+    let deck = m::render(m::MIXED);
+    let captured = capture(&deck, &measured);
+    let (derived, _) = layout::derive(&captured).unwrap();
+    let body = &derived.pages()[0].slots()[1];
+    assert!(body.groups().len() > 1);
+    let layout::SlotGeometry::Override(frame) = body.geometry() else {
+        panic!("a mixed placeholder must have its own measured height");
+    };
+    let peitho_core::pptx::measure::MeasuredContent::Text {
+        paragraphs,
+        text_end_px,
+    } = &measured.pages[0].slots[1].fragments[0].content
+    else {
+        panic!("text")
+    };
+    assert_eq!(
+        frame.height,
+        design::EmuExtent::from_px(text_end_px - paragraphs[0].space_before_px)
+            .unwrap()
+            .get()
     );
 }

@@ -8,13 +8,12 @@ mod support;
 use std::io::{Cursor, Read, Write};
 
 use peitho_core::pptx::{
-    build_text,
+    build,
     capture::{CaptureDiagnostic, CapturePlan, DiagnosticKind},
     design::{self, ListLevel},
     layout::{self, DerivedLayouts},
     measure::{validate_measurement, MeasurementLocation, PptxMeasurement},
-    slide::{SlideEmissionError, UnsupportedContent, UnsupportedContentError},
-    TextPackageError,
+    ImageBytes,
 };
 use roxmltree::{Document, Node};
 use serde_json::{json, Value};
@@ -45,13 +44,13 @@ fn derive(source: &str, measured: &PptxMeasurement) -> DerivedLayouts {
 }
 
 fn package(derived: &DerivedLayouts) -> (Vec<u8>, Vec<CaptureDiagnostic>) {
-    let output = build_text(derived).unwrap();
+    let output = build(&m::image_bytes(derived)).unwrap();
     let result = (output.bytes, output.diagnostics);
     support::assert_package_valid(&result.0).unwrap();
     if let Some(directory) = std::env::var_os("PPTX_ARTIFACT_DIR") {
         let directory = std::path::PathBuf::from(directory);
         std::fs::create_dir_all(&directory).unwrap();
-        let name = format!("text-{}.pptx", derived.pages()[0].page().key);
+        let name = format!("slide-{}.pptx", derived.pages()[0].page().key);
         std::fs::write(directory.join(name), &result.0).unwrap();
     }
     result
@@ -722,68 +721,801 @@ fn assert_marker_variants() {
 }
 
 #[test]
-fn pptx_slide_refuses_non_text_with_typed_fragment_context() {
-    let layout::LayoutDerivationError::UnsupportedContent(error) =
-        derive_result(m::RICH, &m::rich()).unwrap_err()
-    else {
-        panic!("typed content error before positioning")
+fn pptx_mixed_slot_keeps_every_group_and_editable_table() {
+    let edge_frame = |rect: peitho_core::pptx::measure::Rect| {
+        let emu = |px| design::EmuOffset::from_px(px).unwrap().get();
+        design::Rect {
+            x: emu(rect.x),
+            y: emu(rect.y),
+            width: emu(rect.x + rect.w).abs_diff(emu(rect.x)),
+            height: emu(rect.y + rect.h).abs_diff(emu(rect.y)),
+        }
     };
-    assert!(
-        matches!(&error,UnsupportedContentError{location:MeasurementLocation::Fragment{key,slot,fragment,..},content:UnsupportedContent::Table} if key=="rich" && slot=="body" && fragment=="body:2")
+    let measured = m::mixed();
+    let derived = derive(m::MIXED, &measured);
+    for (slot, wire) in derived.pages()[0]
+        .slots()
+        .iter()
+        .zip(&measured.pages[0].slots)
+    {
+        let accounted: Vec<_> = slot
+            .groups()
+            .iter()
+            .flat_map(|group| {
+                group
+                    .text_fragments()
+                    .iter()
+                    .map(|f| f.id())
+                    .chain(group.content_fragment().into_iter().map(|f| f.id()))
+            })
+            .collect();
+        assert_eq!(
+            accounted,
+            wire.fragments
+                .iter()
+                .map(|f| f.id.as_str())
+                .collect::<Vec<_>>()
+        );
+        for fragment in slot.content_fragments() {
+            let wire = wire
+                .fragments
+                .iter()
+                .find(|f| f.id == fragment.id())
+                .unwrap();
+            let layout::ContentOverrides::Table { frame, table } = fragment.content() else {
+                continue;
+            };
+            assert_eq!(*frame, edge_frame(wire.rect.unwrap()));
+            let peitho_core::pptx::measure::MeasuredContent::Table { rows, .. } = &wire.content
+            else {
+                unreachable!()
+            };
+            for (row, measured_row) in table.rows().iter().zip(rows) {
+                for (cell, measured_cell) in row.cells().iter().zip(&measured_row.cells) {
+                    assert_eq!(cell.frame(), edge_frame(measured_cell.rect));
+                    for paragraph in cell.paragraphs() {
+                        assert_eq!(paragraph.style().space_before().map_or(0, |v| v.get()), 0);
+                    }
+                }
+            }
+        }
+    }
+    let (bytes, _) = package(&derived);
+    let slide = xml(&bytes, "ppt/slides/slide1.xml");
+    let doc = Document::parse(&slide).unwrap();
+    let tree = doc
+        .descendants()
+        .find(|n| n.has_tag_name("spTree"))
+        .unwrap();
+    let shapes: Vec<_> = tree.children().filter(|n| n.is_element()).skip(2).collect();
+    let first_body = shapes
+        .iter()
+        .find(|shape| {
+            shape
+                .descendants()
+                .any(|node| node.has_tag_name("t") && node.text() == Some("Before."))
+        })
+        .unwrap();
+    let transform = first_body
+        .children()
+        .find(|n| n.has_tag_name("spPr"))
+        .unwrap()
+        .children()
+        .find(|n| n.has_tag_name("xfrm"))
+        .expect("mixed placeholder owns its transform");
+    let layout::SlotGeometry::Override(group_frame) = derived.pages()[0].slots()[1].geometry()
+    else {
+        panic!("mixed group frame")
+    };
+    assert_eq!(
+        transform
+            .children()
+            .find(|n| n.has_tag_name("ext"))
+            .unwrap()
+            .attribute("cy")
+            .unwrap()
+            .parse::<u32>()
+            .unwrap(),
+        group_frame.height
     );
-    assert!(error.to_string().contains("body:2"));
-    let mut picture = m::page("picture", 0, vec![], vec![]);
-    picture["slots"][3]["fragments"] = json!([m::fragment(
-        "image:0",
-        json!({"kind":"picture","src":"assets/0123456789abcdef-native.png"})
-    )]);
-    let raster = m::page(
-        "raster",
-        0,
-        vec![m::fragment("body:0", json!({"kind":"raster"}))],
-        vec![],
+    assert_eq!(
+        shapes
+            .iter()
+            .map(|n| n.tag_name().name())
+            .collect::<Vec<_>>(),
+        [
+            "sp",
+            "sp",
+            "sp",
+            "sp",
+            "graphicFrame",
+            "sp",
+            "pic",
+            "sp",
+            "sp",
+            "sp",
+            "pic",
+            "pic",
+            "pic",
+            "pic",
+            "pic",
+            "pic"
+        ]
     );
-    let codes = m::page(
-        "codes",
-        0,
-        vec![],
-        vec![
-            m::fragment("code:0", m::text("a")),
-            m::fragment("code:1", m::text("b")),
-        ],
+    let text: Vec<_> = shapes
+        .iter()
+        .filter(|n| n.descendants().any(|t| t.has_tag_name("t")))
+        .map(|n| {
+            n.descendants()
+                .filter(|t| t.has_tag_name("t"))
+                .filter_map(|n| n.text())
+                .collect::<String>()
+        })
+        .collect();
+    assert_eq!(
+        text,
+        [
+            "mixed",
+            "Before.",
+            "HeadOtherCell",
+            "Between.",
+            "After.",
+            "first code",
+            "second code"
+        ]
     );
-    for (source, page, kind, slot) in [
-        (
-            "# Picture\n\n![Alt](native.png)\n",
-            picture,
-            UnsupportedContent::Picture,
-            "image",
-        ),
-        (
-            "# Raster\n\n```math\nx^2\n```\n",
-            raster,
-            UnsupportedContent::Raster,
-            "body",
-        ),
-        (
-            "# Codes\n\n```\na\n```\n\n```\nb\n```\n",
-            codes,
-            UnsupportedContent::IndependentCodeBlock,
-            "code",
-        ),
+    let table = shapes
+        .iter()
+        .find(|n| n.has_tag_name("graphicFrame"))
+        .unwrap();
+    assert_eq!(
+        table
+            .descendants()
+            .filter(|n| n.has_tag_name("gridCol"))
+            .map(|n| n.attribute("w").unwrap())
+            .collect::<Vec<_>>(),
+        ["2859881", "2859881"]
+    );
+    assert_eq!(
+        table
+            .descendants()
+            .filter(|n| n.has_tag_name("tr"))
+            .map(|n| n.attribute("h").unwrap())
+            .collect::<Vec<_>>(),
+        ["347662", "388144"]
+    );
+    let cells: Vec<_> = table
+        .descendants()
+        .filter(|n| n.has_tag_name("tc"))
+        .collect();
+    assert_eq!(cells.len(), 4);
+    for cell in &cells {
+        assert_eq!(
+            cell.children()
+                .filter(|n| n.is_element())
+                .map(|n| n.tag_name().name())
+                .collect::<Vec<_>>(),
+            ["txBody", "tcPr"]
+        );
+        let pr = cell.children().find(|n| n.has_tag_name("tcPr")).unwrap();
+        assert_eq!(pr.attribute("anchor"), Some("t"));
+        assert_eq!(pr.attribute("marL"), Some("11906"));
+        assert_eq!(pr.attribute("marR"), Some("35719"));
+        assert_eq!(pr.attribute("marB"), Some("39291"));
+    }
+    assert!(slide.contains("marT=\"73819\"")); // padding + the middle cell's first-line offset
+    assert!(slide.contains("<a:p/>"));
+    assert!(slide.contains("<a:alpha val=\"33333\"/>"));
+    assert!(slide.contains("<a:alphaModFix amt=\"33333\"/>"));
+    assert!(!slide.contains("xml:space"));
+    assert_eq!(shapes.iter().filter(|n| n.has_tag_name("pic")).count(), 7);
+    assert_eq!(
+        shapes
+            .iter()
+            .filter(|n| n
+                .descendants()
+                .any(|p| p.has_tag_name("cNvSpPr") && p.attribute("txBox") == Some("1")))
+            .count(),
+        3
+    );
+    assert_eq!(bytes, package(&derived).0);
+    let pictures: Vec<_> = shapes.iter().filter(|n| n.has_tag_name("pic")).collect();
+    let media = |index: usize| {
+        pictures[index]
+            .descendants()
+            .find(|n| n.has_tag_name("blip"))
+            .unwrap()
+            .attribute((
+                "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+                "embed",
+            ))
+            .unwrap()
+    };
+    assert_eq!(
+        media(1),
+        media(6),
+        "identical native bytes share one media relationship"
+    );
+    let rels = xml(&bytes, "ppt/slides/_rels/slide1.xml.rels");
+    let rels = Document::parse(&rels).unwrap();
+    let mut archive = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
+    for (index, name, extension) in [
+        (1, "native.png", "png"),
+        (2, "native.jpg", "jpeg"),
+        (3, "native.gif", "gif"),
     ] {
-        let derived = derive(source, &m::measurement(vec![page]));
-        let TextPackageError::Slide(error) = build_text(&derived).unwrap_err() else {
-            panic!("typed content error")
+        let target = rels
+            .descendants()
+            .find(|n| n.attribute("Id") == Some(media(index)))
+            .unwrap()
+            .attribute("Target")
+            .unwrap();
+        assert!(target.ends_with(extension), "{target}");
+        let mut stored = Vec::new();
+        archive
+            .by_name(&format!("ppt/{}", target.strip_prefix("../").unwrap()))
+            .unwrap()
+            .read_to_end(&mut stored)
+            .unwrap();
+        match name {
+            "native.png" => assert_eq!(stored,m::capture_png(2,2,true).bytes()),
+            "native.jpg" => assert_eq!(stored,include_bytes!("fixtures/youtube-thumbnail.jpg")),
+            "native.gif" => assert_eq!(stored,b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;"),
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn pptx_empty_table_cell_emits_one_empty_paragraph() {
+    // The page can report a single zero-run/empty-run paragraph in an empty
+    // cell, as well as no paragraphs. Both are the same editable empty cell.
+    let derived = derive(m::RICH, &m::rich());
+    let (bytes, _) = package(&derived);
+    let slide = xml(&bytes, "ppt/slides/slide1.xml");
+    let doc = Document::parse(&slide).unwrap();
+    let empty = doc.descendants().rfind(|n| n.has_tag_name("tc")).unwrap();
+    let paragraphs: Vec<_> = empty
+        .descendants()
+        .filter(|n| n.has_tag_name("p"))
+        .collect();
+    assert_eq!(paragraphs.len(), 1);
+    assert_eq!(&slide[paragraphs[0].range()], "<a:p/>");
+}
+
+#[test]
+fn pptx_padding_only_empty_rows_and_columns_keep_the_table_frame() {
+    use peitho_core::pptx::measure::MeasuredContent;
+    for empty_row in [true, false] {
+        let mut measured = m::mixed();
+        let fragment = &mut measured.pages[0].slots[1].fragments[1];
+        let MeasuredContent::Table { columns, rows } = &mut fragment.content else {
+            panic!("table fixture")
         };
+        let source = if empty_row {
+            for cell in &mut rows[1].cells {
+                cell.paragraphs.clear();
+                cell.rect.h = cell.padding.t + cell.padding.b;
+            }
+            rows[1].height_px = 6.625;
+            fragment.rect.as_mut().unwrap().h = 43.125;
+            m::MIXED.replace("| Cell |       |", "|      |       |")
+        } else {
+            columns[1] = 5.0;
+            for row in rows {
+                row.cells[1].paragraphs.clear();
+                row.cells[1].rect.w = 5.0;
+            }
+            fragment.rect.as_mut().unwrap().w = 305.25;
+            m::MIXED.replace("| Head | Other |", "| Head |       |")
+        };
+        let derived = derive(&source, &measured);
+        let (bytes, _) = package(&derived);
+        let slide = xml(&bytes, "ppt/slides/slide1.xml");
+        let doc = Document::parse(&slide).unwrap();
+        let table = doc
+            .descendants()
+            .find(|n| n.has_tag_name("graphicFrame"))
+            .unwrap();
+        let ext = table.descendants().find(|n| n.has_tag_name("ext")).unwrap();
+        for (tag, attr, extent) in [("gridCol", "w", "cx"), ("tr", "h", "cy")] {
+            let sum: i64 = table
+                .descendants()
+                .filter(|n| n.has_tag_name(tag))
+                .map(|n| n.attribute(attr).unwrap().parse::<i64>().unwrap())
+                .sum();
+            assert_eq!(sum, ext.attribute(extent).unwrap().parse::<i64>().unwrap());
+        }
+    }
+}
+
+#[test]
+fn pptx_table_grid_and_frame_share_rounded_edges() {
+    use peitho_core::pptx::measure::MeasuredContent;
+    for (x, y) in [(0.0, 0.0), (20.125, 120.375), (-0.125, -0.125)] {
+        let mut measured = m::mixed();
+        let fragment = &mut measured.pages[0].slots[1].fragments[1];
+        let MeasuredContent::Table { columns, rows } = &mut fragment.content else {
+            panic!("table fixture")
+        };
+        *columns = vec![285.25, 285.25];
+        fragment.rect = Some(peitho_core::pptx::measure::Rect {
+            x,
+            y,
+            w: 570.5,
+            h: 72.5,
+        });
+        for (r, row) in rows.iter_mut().enumerate() {
+            row.height_px = 36.25;
+            for (c, cell) in row.cells.iter_mut().enumerate() {
+                cell.rect = peitho_core::pptx::measure::Rect {
+                    x: x + c as f64 * 285.25,
+                    y: y + r as f64 * 36.25,
+                    w: 285.25,
+                    h: 36.25,
+                };
+            }
+        }
+        let derived = derive(m::MIXED, &measured);
+        let (bytes, _) = package(&derived);
+        let slide = xml(&bytes, "ppt/slides/slide1.xml");
+        let doc = Document::parse(&slide).unwrap();
+        let table = doc
+            .descendants()
+            .find(|n| n.has_tag_name("graphicFrame"))
+            .unwrap();
+        let ext = table.descendants().find(|n| n.has_tag_name("ext")).unwrap();
+        for (tag, attr, extent, origin, span) in [
+            ("gridCol", "w", "cx", x, 285.25),
+            ("tr", "h", "cy", y, 36.25),
+        ] {
+            let emu = |px| design::EmuOffset::from_px(px).unwrap().get();
+            let edges: Vec<_> = (0..=2).map(|i| emu(origin + f64::from(i) * span)).collect();
+            let expected: Vec<_> = edges
+                .windows(2)
+                .map(|e| i64::from(e[1]) - i64::from(e[0]))
+                .collect();
+            let actual: Vec<_> = table
+                .descendants()
+                .filter(|n| n.has_tag_name(tag))
+                .map(|n| n.attribute(attr).unwrap().parse::<i64>().unwrap())
+                .collect();
+            assert_eq!(actual, expected, "{tag} at {origin}");
+            assert_eq!(
+                actual.iter().sum::<i64>(),
+                ext.attribute(extent).unwrap().parse::<i64>().unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn pptx_cell_margins_use_the_positioned_text_frame_on_every_side() {
+    let mut measured = m::mixed();
+    let peitho_core::pptx::measure::MeasuredContent::Table { rows, .. } =
+        &mut measured.pages[0].slots[1].fragments[1].content
+    else {
+        panic!("table")
+    };
+    let p = &mut rows[0].cells[0].paragraphs[0];
+    p.margin_left_px = -0.5;
+    p.margin_right_px = -0.25;
+    p.soft_wrapped = true;
+    let derived = derive(m::MIXED, &measured);
+    let (bytes, _) = package(&derived);
+    let slide = xml(&bytes, "ppt/slides/slide1.xml");
+    let doc = Document::parse(&slide).unwrap();
+    let pr = doc.descendants().find(|n| n.has_tag_name("tcPr")).unwrap();
+    assert_eq!(pr.attribute("marL"), Some("7144")); // (1.25 - 0.5) px
+    assert_eq!(pr.attribute("marR"), Some("33338")); // (3.75 - 0.25) px
+}
+
+#[test]
+fn pptx_only_the_first_image_in_a_slot_inherits_the_picture_placeholder() {
+    let derived = derive(m::MIXED, &m::mixed());
+    let (bytes, _) = package(&derived);
+    let slide = xml(&bytes, "ppt/slides/slide1.xml");
+    let doc = Document::parse(&slide).unwrap();
+    let images: Vec<_> = doc
+        .descendants()
+        .filter(|n| n.has_tag_name("pic"))
+        .filter(|n| {
+            n.descendants()
+                .any(|p| p.has_tag_name("cNvPr") && p.attribute("descr") != Some(""))
+        })
+        .collect();
+    assert_eq!(images.len(), 6);
+    assert!(images[0].descendants().any(|n| n.has_tag_name("ph")));
+    for image in &images[1..] {
         assert!(
-            matches!(&error,SlideEmissionError::UnsupportedContent(UnsupportedContentError{content,location:MeasurementLocation::Fragment{slot:actual,..}}) if *content==kind && actual==slot)
+            !image.descendants().any(|n| n.has_tag_name("ph")),
+            "later image owns its frame"
+        );
+        assert!(image.descendants().any(|n| n.has_tag_name("xfrm")));
+    }
+}
+
+#[test]
+fn pptx_cell_borders_keep_four_distinct_sides() {
+    // All four sides are outer edges of a single cell, so no shared edge can
+    // disguise a left/right or top/bottom mapping error.
+    let source = m::MIXED.replace(
+        "| Head | Other |\n| ---- | ----- |\n| Cell |       |",
+        "| Head |\n| ---- |",
+    );
+    let mut measured = m::mixed();
+    let peitho_core::pptx::measure::MeasuredContent::Table { columns, rows } =
+        &mut measured.pages[0].slots[1].fragments[1].content
+    else {
+        panic!("table")
+    };
+    let borders = [
+        rows[0].cells[0].borders[0].clone(),
+        rows[0].cells[0].borders[1].clone(),
+        rows[0].cells[1].borders[2].clone(),
+        rows[0].cells[0].borders[3].clone(),
+    ];
+    columns.truncate(1);
+    rows.truncate(1);
+    rows[0].cells.truncate(1);
+    rows[0].cells[0].borders = borders;
+    let frame = measured.pages[0].slots[1].fragments[1]
+        .rect
+        .as_mut()
+        .unwrap();
+    frame.w = 300.25;
+    frame.h = 36.5;
+    let derived = derive(&source, &measured);
+    let (bytes, _) = package(&derived);
+    let slide = xml(&bytes, "ppt/slides/slide1.xml");
+    let doc = Document::parse(&slide).unwrap();
+    let pr = doc.descendants().find(|n| n.has_tag_name("tcPr")).unwrap();
+    for (tag, width, color) in [
+        ("lnL", 4763, "010203"),
+        ("lnR", 7144, "070809"),
+        ("lnT", 9525, "0A0B0C"),
+        ("lnB", 11906, "040506"),
+    ] {
+        let border = pr.children().find(|n| n.has_tag_name(tag)).unwrap();
+        assert_eq!(
+            border.attribute("w").unwrap().parse::<i64>().unwrap(),
+            width
+        );
+        assert_eq!(
+            border
+                .descendants()
+                .find(|n| n.has_tag_name("srgbClr"))
+                .unwrap()
+                .attribute("val"),
+            Some(color)
         );
     }
 }
 
 #[test]
-fn pptx_text_package_pairs_each_page_with_its_derived_layout() {
+fn pptx_shared_cell_edges_emit_the_same_resolved_line_on_both_sides() {
+    for (horizontal, reversed, both) in [
+        (true, false, false),
+        (true, true, false),
+        (true, false, true),
+        (false, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        let mut measured = m::mixed();
+        let peitho_core::pptx::measure::MeasuredContent::Table { rows, .. } =
+            &mut measured.pages[0].slots[1].fragments[1].content
+        else {
+            panic!("table")
+        };
+        let mut line = rows[0].cells[0].borders[0].clone().unwrap();
+        line.color.a = 0.5;
+        for row in rows.iter_mut() {
+            for cell in &mut row.cells {
+                cell.borders = [None, None, None, None];
+            }
+        }
+        let side = if horizontal { 2 } else { 3 };
+        let opposite = if horizontal { 0 } else { 1 };
+        if !reversed || both {
+            rows[0].cells[0].borders[side] = Some(line.clone());
+        }
+        if reversed || both {
+            rows[usize::from(!horizontal)].cells[usize::from(horizontal)].borders[opposite] =
+                Some(line);
+        }
+        let derived = derive(m::MIXED, &measured);
+        let (bytes, _) = package(&derived);
+        let slide = xml(&bytes, "ppt/slides/slide1.xml");
+        let doc = Document::parse(&slide).unwrap();
+        let cells: Vec<_> = doc
+            .descendants()
+            .filter(|n| n.has_tag_name("tcPr"))
+            .collect();
+        let first = cells[0]
+            .children()
+            .find(|n| n.has_tag_name(if horizontal { "lnR" } else { "lnB" }))
+            .unwrap();
+        let second = cells[if horizontal { 1 } else { 2 }]
+            .children()
+            .find(|n| n.has_tag_name(if horizontal { "lnL" } else { "lnT" }))
+            .unwrap();
+        let signature = |line: roxmltree::Node<'_, '_>| {
+            (
+                line.attribute("w").map(str::to_owned),
+                line.descendants()
+                    .find(|n| n.has_tag_name("srgbClr"))
+                    .and_then(|n| n.attribute("val"))
+                    .map(str::to_owned),
+                line.descendants()
+                    .find(|n| n.has_tag_name("alpha"))
+                    .and_then(|n| n.attribute("val"))
+                    .map(str::to_owned),
+            )
+        };
+        assert_eq!(
+            signature(first),
+            signature(second),
+            "horizontal={horizontal}, reversed={reversed}, both={both}"
+        );
+        assert_eq!(signature(first).0.as_deref(), Some("4763"));
+        assert_eq!(signature(first).1.as_deref(), Some("010203"));
+        assert_eq!(signature(first).2.as_deref(), Some("50000"));
+    }
+}
+
+#[test]
+fn pptx_table_cell_padding_uses_its_wire_body_origin() {
+    let mut measured = m::mixed();
+    let peitho_core::pptx::measure::MeasuredContent::Table { rows, .. } =
+        &mut measured.pages[0].slots[1].fragments[1].content
+    else {
+        unreachable!()
+    };
+    // A cell's wire margins and first-line offset are relative to its own
+    // padding-inset body, regardless of where that cell sits in the table.
+    for row in rows {
+        for cell in &mut row.cells {
+            cell.rect.x += 0.375;
+            cell.rect.y += 0.625;
+        }
+    }
+    let frame = measured.pages[0].slots[1].fragments[1]
+        .rect
+        .as_mut()
+        .unwrap();
+    frame.x += 0.375;
+    frame.y += 0.625;
+    let derived = derive(m::MIXED, &measured);
+    let layout::ContentOverrides::Table { table, .. } = derived.pages()[0].slots()[1]
+        .content_fragments()
+        .next()
+        .unwrap()
+        .content()
+    else {
+        unreachable!()
+    };
+    let cell = &table.rows()[0].cells()[0];
+    assert_eq!(
+        cell.padding()[0].get(),
+        design::CellMargin::from_px(1.25).unwrap().get()
+    );
+    assert_eq!(
+        cell.padding()[1].get(),
+        design::CellMargin::from_px(3.0).unwrap().get()
+    );
+    assert_eq!(
+        cell.padding()[2].get(),
+        design::CellMargin::from_px(3.75).unwrap().get()
+    );
+    assert_eq!(
+        cell.padding()[3].get(),
+        design::CellMargin::from_px(4.125).unwrap().get()
+    );
+    package(&derived);
+}
+
+#[test]
+fn pptx_later_groups_and_cells_use_master_defaults_and_never_vote_into_the_placeholder() {
+    let mut measured = m::mixed();
+    for index in [0, 2, 4] {
+        let paragraph = match &mut measured.pages[0].slots[1].fragments[index].content {
+            peitho_core::pptx::measure::MeasuredContent::Text { paragraphs, .. } => {
+                &mut paragraphs[0]
+            }
+            _ => unreachable!(),
+        };
+        paragraph.align = peitho_core::pptx::measure::TextAlign::Center;
+        paragraph.runs[0].style.size_px = 40.25;
+        paragraph.runs[0].style.bold = true;
+        paragraph.runs[0].style.letter_spacing_px = 0.125;
+    }
+    let derived = derive(m::MIXED, &measured);
+    let style = derived
+        .design()
+        .first_layout()
+        .placeholders()
+        .iter()
+        .find(|p| p.name.as_str() == "body")
+        .unwrap()
+        .content
+        .text_styles()
+        .unwrap()
+        .first();
+    assert_eq!(style.font_size.get(), 3019);
+    let (bytes, _) = package(&derived);
+    let slide = xml(&bytes, "ppt/slides/slide1.xml");
+    let doc = Document::parse(&slide).unwrap();
+    let before = run(shape(&doc, "body"), "Before.");
+    assert!(!before.descendants().any(|n| n.has_tag_name("rPr")));
+    for text in ["Between.", "After."] {
+        let box_shape = doc
+            .descendants()
+            .find(|n| {
+                n.has_tag_name("sp")
+                    && n.descendants()
+                        .any(|t| t.has_tag_name("t") && t.text() == Some(text))
+            })
+            .unwrap();
+        assert!(!box_shape.descendants().any(|n| n.has_tag_name("ph")));
+        assert!(box_shape
+            .descendants()
+            .any(|n| n.has_tag_name("pPr") && n.attribute("algn") == Some("ctr")));
+        let properties = run(box_shape, text)
+            .children()
+            .find(|n| n.has_tag_name("rPr"))
+            .unwrap();
+        assert_eq!(properties.attribute("sz"), Some("3019"));
+        assert_eq!(properties.attribute("b"), Some("1"));
+        assert_eq!(properties.attribute("spc"), Some("9"));
+        assert!(
+            !properties.descendants().any(|n| n.has_tag_name("latin")),
+            "unchanged master font is inherited"
+        );
+    }
+    assert_eq!(
+        doc.descendants()
+            .rfind(|n| n.has_tag_name("tc"))
+            .unwrap()
+            .children()
+            .find(|n| n.has_tag_name("txBody"))
+            .unwrap()
+            .children()
+            .filter(|n| n.has_tag_name("p"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn pptx_converted_image_slots_require_every_planned_capture_and_report_notes() {
+    use peitho_core::pptx::capture::CaptureOperation;
+    let deck = m::render(m::MIXED);
+    let measured = m::mixed();
+    for missing in ["image:3", "image:4"] {
+        let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+        assert_eq!(
+            plan.operations()
+                .filter_map(|op| match op {
+                    CaptureOperation::Raster(r) => Some(r.id.fragment.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            ["body:3", "image:3", "image:4"]
+        );
+        let mut results = m::capture_results(&plan);
+        let id = results
+            .rasters
+            .keys()
+            .find(|id| id.fragment == missing)
+            .unwrap()
+            .clone();
+        results.rasters.remove(&id);
+        let error = plan.complete(results).unwrap_err();
+        assert!(
+            matches!(error.location,MeasurementLocation::Fragment {ref slot,ref fragment,line:Some(_),..} if slot=="image" && fragment==missing)
+        );
+        assert!(error.message.contains("missing raster PNG"));
+    }
+    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let results = m::capture_results(&plan);
+    let captured = plan.complete(results).unwrap();
+    let notes: Vec<_> = captured
+        .diagnostics
+        .iter()
+        .filter(|d| d.kind == DiagnosticKind::RasterizedFragment)
+        .collect();
+    assert_eq!(notes.len(), 3);
+    assert!(notes
+        .iter()
+        .all(|d| d.severity() == peitho_core::pptx::capture::DiagnosticSeverity::Note));
+    let derived = layout::derive(&captured).unwrap().0;
+    package(&derived);
+}
+
+#[test]
+fn pptx_picture_placeholder_comparison_includes_height_after_conversion() {
+    let source = "# One\n\n![Alt & quoted](native.png)\n\n---\n\n# Two\n\n![Alt](native.png)\n\n---\n\n# Three\n\n![Alt](native.png)\n";
+    let pages = ["one", "two", "three"]
+        .into_iter()
+        .zip([50.25, 50.250001, 51.25])
+        .map(|(key, height)| {
+            let mut page = m::page(key, 0, vec![], vec![]);
+            let mut image = m::fragment(
+                "image:0",
+                json!({"kind":"picture","crop":null,"cornerRadius":{"px":0},"src":"assets/0123456789abcdef-native.png","opacity":1.0}),
+            );
+            image["rect"] = json!({"x":30.125,"y":450.25,"w":100.5,"h":height});
+            page["slots"][3]["frame"] = image["rect"].clone();
+            page["slots"][3]["fragments"] = json!([image]);
+            page
+        })
+        .collect();
+    let derived = derive(source, &m::measurement(pages));
+    let (bytes, _) = package(&derived);
+    for index in 1..=3 {
+        let slide = xml(&bytes, &format!("ppt/slides/slide{index}.xml"));
+        let doc = Document::parse(&slide).unwrap();
+        let pic = doc.descendants().find(|n| n.has_tag_name("pic")).unwrap();
+        assert_eq!(
+            pic.descendants().any(|n| n.has_tag_name("xfrm")),
+            index == 3
+        );
+        assert!(pic
+            .descendants()
+            .any(|n| n.has_tag_name("ph") && n.attribute("type") == Some("pic")));
+        if index == 1 {
+            assert!(pic
+                .descendants()
+                .any(|n| n.attribute("descr") == Some("Alt & quoted")));
+        }
+    }
+}
+
+#[test]
+fn pptx_slide_emits_every_previously_refused_content_variant() {
+    let derived = derive(m::RICH, &m::rich());
+    let (bytes, _) = package(&derived);
+    let slide = xml(&bytes, "ppt/slides/slide1.xml");
+    let doc = Document::parse(&slide).unwrap();
+    assert_eq!(
+        doc.descendants().filter(|n| n.has_tag_name("tbl")).count(),
+        1
+    );
+    assert_eq!(
+        doc.descendants().filter(|n| n.has_tag_name("pic")).count(),
+        4
+    );
+    assert_eq!(
+        doc.descendants().filter(|n| n.has_tag_name("tc")).count(),
+        4
+    );
+    for text in [
+        "Text with code and link.",
+        "Quote.",
+        "Example",
+        "fn main() {}",
+        "Cell",
+    ] {
+        assert!(
+            doc.descendants()
+                .any(|n| n.has_tag_name("t") && n.text() == Some(text)),
+            "{text}"
+        );
+    }
+    let picture = doc
+        .descendants()
+        .find(|n| {
+            n.has_tag_name("pic") && n.descendants().any(|p| p.attribute("descr") == Some("PNG"))
+        })
+        .unwrap();
+    assert!(picture.descendants().any(|n| n.has_tag_name("ph")
+        && n.attribute("type") == Some("pic")
+        && n.attribute("idx") == Some("3")));
+}
+
+#[test]
+fn pptx_package_pairs_each_page_with_its_derived_layout() {
     let source =
         "<!-- {\"layout\":\"a\"} -->\n# One\n\n---\n\n<!-- {\"layout\":\"b\"} -->\n# Two\n";
     let deck = m::render_with_layouts(source, "", &["a", "b"]);
@@ -798,7 +1530,7 @@ fn pptx_text_package_pairs_each_page_with_its_derived_layout() {
     }
     let capture = plan.complete(results).unwrap();
     let derived = layout::derive(&capture).unwrap().0;
-    let output = build_text(&derived).unwrap();
+    let output = build(&m::image_bytes(&derived)).unwrap();
     support::assert_package_valid(&output.bytes).unwrap();
     for i in 1..=2 {
         let rels = xml(
@@ -872,7 +1604,7 @@ fn pptx_fragment_origin_positions_padded_and_centered_text() {
 }
 
 #[test]
-fn pptx_refuses_non_vertical_fragment_flow() {
+fn pptx_overlapping_fragments_become_independent_text_shapes() {
     let mut page = m::page(
         "columns",
         0,
@@ -885,15 +1617,45 @@ fn pptx_refuses_non_vertical_fragment_flow() {
     page["slots"][1]["frame"] = json!({"x":0,"y":0,"w":600,"h":400});
     page["slots"][1]["fragments"][0]["rect"] = json!({"x":0,"y":100,"w":200,"h":50});
     page["slots"][1]["fragments"][1]["rect"] = json!({"x":300,"y":100,"w":200,"h":50});
-    let error = derive_result(
+    page["slots"][1]["fragments"][1]["content"]["paragraphs"][0]["marginLeftPx"] = json!(300);
+    let derived = derive(
         "# Columns\n\nFirst.\n\nSecond.\n",
         &m::measurement(vec![page]),
-    )
-    .unwrap_err();
-    assert!(
-        matches!(error,layout::LayoutDerivationError::UnsupportedContent(UnsupportedContentError {
-        location: MeasurementLocation::Fragment{ref key,ref slot,ref fragment,..},content:UnsupportedContent::NonVerticalTextFlow
-    }) if key=="columns" && slot=="body" && fragment=="body:1")
+    );
+    assert!(matches!(
+        derived.pages()[0].slots()[1].groups(),
+        [
+            layout::SlotGroup::Placeholder { .. },
+            layout::SlotGroup::TextBox { .. }
+        ]
+    ));
+    let (bytes, _) = package(&derived);
+    let slide = xml(&bytes, "ppt/slides/slide1.xml");
+    let doc = Document::parse(&slide).unwrap();
+    let boxes: Vec<_> = doc
+        .descendants()
+        .filter(|n| {
+            n.has_tag_name("sp")
+                && n.descendants().any(|n| {
+                    n.has_tag_name("t") && [Some("First."), Some("Second.")].contains(&n.text())
+                })
+        })
+        .collect();
+    assert_eq!(boxes.len(), 2);
+    assert!(boxes[0].descendants().any(|n| n.has_tag_name("ph")));
+    assert!(!boxes[1].descendants().any(|n| n.has_tag_name("ph")));
+    assert!(boxes[1]
+        .descendants()
+        .any(|n| n.attribute("txBox") == Some("1")));
+    assert_eq!(
+        derived.design().first_layout().placeholders()[1].frame.y,
+        952500
+    );
+    assert_eq!(
+        derived.design().first_layout().placeholders()[1]
+            .frame
+            .height,
+        288703
     );
 }
 
@@ -1785,15 +2547,11 @@ fn pptx_fractional_touching_fragments_share_the_text_end_tolerance() {
             &m::measurement(vec![page]),
         );
         if gap < -1.0 / 64.0 {
-            assert!(matches!(
-                result,
-                Err(layout::LayoutDerivationError::UnsupportedContent(
-                    UnsupportedContentError {
-                        content: UnsupportedContent::NonVerticalTextFlow,
-                        ..
-                    }
-                ))
-            ));
+            let derived = result.unwrap();
+            let (bytes, _) = package(&derived);
+            let slide = xml(&bytes, "ppt/slides/slide1.xml");
+            assert_eq!(slide.matches("txBox=\"1\"").count(), 1);
+            assert_eq!(derived.pages()[0].slots()[1].groups().len(), 2);
         } else {
             let derived = result.unwrap();
             let style = derived.design().first_layout().placeholders()[1]
@@ -2411,4 +3169,316 @@ fn pptx_only_adjacent_ordered_lists_with_matching_scheme_and_start_warn() {
         };
         assert_eq!(numbering_starts(&bytes, 1), expected);
     }
+}
+
+#[test]
+fn pptx_picture_crop_and_inner_radius_emit_checked_drawingml_units() {
+    let mut value = serde_json::to_value(m::mixed()).unwrap();
+    value["pages"][0]["slots"][3]["fragments"][0]["content"]["crop"] =
+        json!({"l":0.125,"t":0.0,"r":0.375,"b":0.0});
+    value["pages"][0]["slots"][3]["fragments"][0]["content"]["cornerRadius"] = json!({"px":10.05});
+    let measured = serde_json::from_value(value).unwrap();
+    let derived = derive(m::MIXED, &measured);
+    let (bytes, _) = package(&derived);
+    let slide = xml(&bytes, "ppt/slides/slide1.xml");
+    let doc = Document::parse(&slide).unwrap();
+    let pictures: Vec<_> = doc
+        .descendants()
+        .filter(|n| n.has_tag_name("pic"))
+        .collect();
+    let native = pictures[1];
+    let crop = native
+        .descendants()
+        .find(|n| n.has_tag_name("srcRect"))
+        .unwrap();
+    for (side, value) in [("l", "12500"), ("t", "0"), ("r", "37500"), ("b", "0")] {
+        assert_eq!(crop.attribute(side), Some(value));
+    }
+    assert!(native
+        .descendants()
+        .any(|n| n.has_tag_name("prstGeom") && n.attribute("prst") == Some("roundRect")));
+    assert!(native.descendants().any(|n| n.has_tag_name("gd")
+        && n.attribute("name") == Some("adj")
+        && n.attribute("fmla") == Some("val 20000")));
+    assert!(pictures[2..]
+        .iter()
+        .all(|pic| !pic.descendants().any(|n| n.has_tag_name("srcRect"))));
+}
+
+#[test]
+fn pptx_text_groups_own_only_text_fragments() {
+    let derived = derive(m::MIXED, &m::mixed());
+    for group in derived.pages()[0].slots()[1].groups() {
+        if let layout::SlotGroup::Placeholder { fragments }
+        | layout::SlotGroup::TextBox { fragments, .. }
+        | layout::SlotGroup::EmptyText { fragments } = group
+        {
+            for fragment in fragments {
+                let _: &[layout::ParagraphOverrides] = fragment.content().paragraphs();
+            }
+        }
+    }
+}
+
+#[test]
+fn pptx_picture_placement_distinguishes_free_geometry_from_inheritance() {
+    let derived = derive(m::MIXED, &m::mixed());
+    assert_eq!(
+        derived.pages()[0].slots()[3].geometry(),
+        layout::SlotGeometry::Content
+    );
+    let pictures: Vec<_> = derived.pages()[0].slots()[3]
+        .content_fragments()
+        .filter_map(|fragment| match fragment.content() {
+            layout::ContentOverrides::Picture { picture, .. } => Some(picture),
+            _ => None,
+        })
+        .collect();
+    assert!(matches!(
+        pictures[0],
+        layout::PicturePlacement::Placeholder { .. }
+    ));
+    assert!(matches!(pictures[1], layout::PicturePlacement::Free { .. }));
+}
+
+#[test]
+fn pptx_cell_text_that_leaves_the_cell_has_a_located_margin_error() {
+    let mut measured = m::mixed();
+    let peitho_core::pptx::measure::MeasuredContent::Table { rows, .. } =
+        &mut measured.pages[0].slots[1].fragments[1].content
+    else {
+        panic!("table")
+    };
+    rows[0].cells[0].paragraphs[0].margin_left_px = -10.0;
+    let deck = m::render(m::MIXED);
+    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let results = m::capture_results(&plan);
+    let captured = plan.complete(results).unwrap();
+    let error = layout::derive(&captured).unwrap_err();
+    assert!(
+        matches!(error, layout::LayoutDerivationError::Conversion { location: MeasurementLocation::Fragment { ref fragment, .. }, .. } if fragment == "body:1")
+    );
+    assert!(error.to_string().contains("cell margin"), "{error}");
+}
+
+#[test]
+fn pptx_two_image_slot_votes_only_its_first_captured_picture() {
+    let source = "# Two\n\n![Captured](converted.webp)\n\n![Native](native.png)\n";
+    let mut page = m::page("two", 0, vec![], vec![]);
+    page["slots"][3] = m::slot(
+        "image",
+        vec![
+            m::fragment("image:0", json!({"kind":"raster"})),
+            m::fragment(
+                "image:1",
+                json!({"kind":"picture","src":"assets/0123456789abcdef-native.png","opacity":1.0,"crop":null,"cornerRadius":{"px":0}}),
+            ),
+        ],
+    );
+    page["slots"][3]["frame"] = json!({"x":0,"y":0,"w":1200,"h":700});
+    page["slots"][3]["fragments"][1]["rect"] = json!({"x":800,"y":400,"w":100,"h":80});
+    let measured = m::measurement(vec![page]);
+    let derived = derive(source, &measured);
+    let placeholder = derived
+        .design()
+        .first_layout()
+        .placeholders()
+        .iter()
+        .find(|p| p.name.as_str() == "image")
+        .unwrap();
+    assert_eq!(
+        placeholder.frame,
+        design::Rect {
+            x: 152400,
+            y: 304800,
+            width: 5905500,
+            height: 1143000
+        }
+    );
+    let (bytes, _) = package(&derived);
+    let slide = xml(&bytes, "ppt/slides/slide1.xml");
+    let doc = Document::parse(&slide).unwrap();
+    let pictures: Vec<_> = doc
+        .descendants()
+        .filter(|n| n.has_tag_name("pic"))
+        .collect();
+    assert_eq!(pictures.len(), 2);
+    assert!(pictures[0].descendants().any(|n| n.has_tag_name("ph")));
+    assert!(!pictures[0].descendants().any(|n| n.has_tag_name("xfrm")));
+    assert!(!pictures[1].descendants().any(|n| n.has_tag_name("ph")));
+    assert!(pictures[1]
+        .descendants()
+        .any(|n| n.has_tag_name("off") && n.attribute("x") == Some("7620000")));
+}
+
+#[test]
+fn pptx_crop_that_rounds_away_the_source_is_a_located_conversion_error() {
+    let mut measured = m::mixed();
+    let peitho_core::pptx::measure::MeasuredContent::Picture { crop, .. } =
+        &mut measured.pages[0].slots[3].fragments[0].content
+    else {
+        panic!("picture")
+    };
+    *crop = Some(peitho_core::pptx::measure::MeasuredSourceCrop {
+        l: 0.499999,
+        t: 0.0,
+        r: 0.499999,
+        b: 0.0,
+    });
+    let deck = m::render(m::MIXED);
+    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let results = m::capture_results(&plan);
+    let error = layout::derive(&plan.complete(results).unwrap()).unwrap_err();
+    assert!(
+        matches!(error,layout::LayoutDerivationError::Conversion { location:MeasurementLocation::Fragment { ref fragment,.. },.. } if fragment == "image:0")
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("source crop must leave a positive image after conversion"),
+        "{error}"
+    );
+}
+
+#[test]
+fn pptx_image_set_reads_only_derived_native_fragments_and_deduplicates_sources() {
+    let source = m::MIXED.replace("same.png", "native.png");
+    let mut measured = m::mixed();
+    if let peitho_core::pptx::measure::MeasuredContent::Picture { src, .. } =
+        &mut measured.pages[0].slots[3].fragments[5].content
+    {
+        *src = "assets/0123456789abcdef-native.png".into();
+    }
+    measured.pages[0].slots[3].fragments[1].content =
+        peitho_core::pptx::measure::MeasuredContent::Raster { table_reason: None };
+    let derived = derive(&source, &measured);
+    let mut reads = Vec::new();
+    let images = ImageBytes::load(&derived, |src| {
+        reads.push(src.as_str().to_owned());
+        Ok(if src.as_str().ends_with("native.gif") {
+            b"GIF89a".to_vec()
+        } else {
+            m::capture_png(2, 2, true).bytes().to_vec()
+        })
+    })
+    .unwrap();
+    assert_eq!(
+        reads,
+        [
+            "assets/0123456789abcdef-native.png",
+            "assets/0123456789abcdef-native.gif"
+        ]
+    );
+    support::assert_package_valid(&build(&images).unwrap().bytes).unwrap();
+}
+
+#[test]
+fn pptx_image_set_attaches_the_native_fragment_to_read_and_magic_errors() {
+    use peitho_core::pptx::InvalidImageBytes;
+    let derived = derive(m::MIXED, &m::mixed());
+    let error = ImageBytes::load(&derived, |_| {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "missing fixture",
+        ))
+    })
+    .unwrap_err();
+    assert!(
+        matches!(&error, InvalidImageBytes::Read { location: MeasurementLocation::Fragment { key, slot, fragment, line: Some(_), .. }, .. } if key == "mixed" && slot == "image" && fragment == "image:0")
+    );
+    assert!(error.to_string().contains("missing fixture"), "{error}");
+    for (name, fragment) in [
+        ("native.png", "image:0"),
+        ("native.jpg", "image:1"),
+        ("native.gif", "image:2"),
+    ] {
+        let error = ImageBytes::load(&derived, |src| {
+            if src.as_str().ends_with(name) {
+                Ok(b"bad magic".to_vec())
+            } else {
+                m::read_image_bytes(src)
+            }
+        })
+        .unwrap_err();
+        assert!(
+            matches!(&error, InvalidImageBytes::UnsupportedSignature { location: MeasurementLocation::Fragment { key, slot, fragment: id, line: Some(_), .. }, .. } if key == "mixed" && slot == "image" && id == fragment),
+            "{error}"
+        );
+        let message = error.to_string();
+        assert!(message.contains("convert the file"), "{message}");
+        assert!(message.contains("real extension"), "{message}");
+        assert!(message.contains("captured as an image"), "{message}");
+    }
+}
+
+#[test]
+fn pptx_native_image_bytes_determine_media_names_and_content_types() {
+    let derived = derive(m::MIXED, &m::mixed());
+    for (extension, content_type, bytes) in [
+        (
+            "png",
+            "image/png",
+            m::capture_png(2, 2, true).bytes().to_vec(),
+        ),
+        (
+            "jpeg",
+            "image/jpeg",
+            include_bytes!("fixtures/youtube-thumbnail.jpg").to_vec(),
+        ),
+        ("gif", "image/gif", b"GIF87a\x01\x00\x01\x00".to_vec()),
+        ("gif", "image/gif", b"GIF89a\x01\x00\x01\x00".to_vec()),
+    ] {
+        let images = ImageBytes::load(&derived, |_| Ok(bytes.clone()))
+            .expect("a native signature may differ from the source extension");
+        let output = build(&images).unwrap();
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&output.bytes)).unwrap();
+        let names: Vec<_> = zip
+            .file_names()
+            .filter(|name| {
+                name.starts_with("ppt/media/") && name.ends_with(&format!(".{extension}"))
+            })
+            .map(str::to_owned)
+            .collect();
+        let mut found = false;
+        for name in names {
+            let mut packaged = Vec::new();
+            std::io::Read::read_to_end(&mut zip.by_name(&name).unwrap(), &mut packaged).unwrap();
+            found |= packaged == bytes;
+        }
+        assert!(
+            found,
+            "detected {extension} part must retain the supplied bytes"
+        );
+        let types = xml(&output.bytes, "[Content_Types].xml");
+        assert!(
+            types.contains(&format!(
+                "Extension=\"{extension}\" ContentType=\"{content_type}\""
+            )),
+            "{types}"
+        );
+    }
+}
+
+#[test]
+fn pptx_picture_corner_over_range_remains_a_located_conversion_error() {
+    let mut measured = m::mixed();
+    let image = &mut measured.pages[0].slots[3].fragments[0];
+    image.rect = Some(peitho_core::pptx::measure::Rect {
+        x: 0.0,
+        y: 0.0,
+        w: 9.0,
+        h: 9.0,
+    });
+    let peitho_core::pptx::measure::MeasuredContent::Picture { corner_radius, .. } =
+        &mut image.content
+    else {
+        panic!("picture")
+    };
+    corner_radius.px = 4.6;
+    let error = derive_result(m::MIXED, &measured).unwrap_err();
+    assert!(
+        matches!(&error, layout::LayoutDerivationError::Conversion { location: MeasurementLocation::Fragment { key, fragment, line: Some(_), .. }, .. } if key == "mixed" && fragment == "image:0"),
+        "{error}"
+    );
+    assert!(error.to_string().contains("half the short side"), "{error}");
 }

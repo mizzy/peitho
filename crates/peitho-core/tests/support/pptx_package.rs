@@ -228,11 +228,23 @@ struct Relationship {
     target: Option<String>,
 }
 
+fn schema_root() -> PathBuf {
+    // Both including crates live directly under the workspace's crates directory.
+    let schemas = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("including crate must have a parent directory")
+        .join("peitho-core/tests/ooxml-xsd");
+    assert!(
+        schemas.is_dir(),
+        "OOXML schema directory not found: {}",
+        schemas.display()
+    );
+    schemas
+}
+
 /// Run structural and XSD checks using peitho-core's vendored schemas.
-/// Other crates use [`assert_package_valid_with`] with an explicit schema root.
 pub fn assert_package_valid(bytes: &[u8]) -> Result<(), String> {
-    let schemas = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/ooxml-xsd");
-    assert_package_valid_with(bytes, &schemas)
+    assert_package_valid_with(bytes, &schema_root())
 }
 
 /// Run both independent checks, retaining diagnostics from each half.
@@ -249,15 +261,12 @@ pub fn assert_package_valid_with(bytes: &[u8], schema_root: &Path) -> Result<(),
 /// Validate every XML part offline, independently of the structural checker.
 /// Only the byte-pinned core properties have no schema; binary media have no XML.
 ///
-/// Resolves this crate's `tests/ooxml-xsd` through `CARGO_MANIFEST_DIR` and is for
-/// peitho-core tests only. Other crates must call [`assert_package_xsd_with`]
-/// with an explicit schema root.
+/// Resolves peitho-core's vendored schemas regardless of which crate includes this module.
 pub fn assert_package_xsd(bytes: &[u8]) -> Result<(), String> {
-    let schemas = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/ooxml-xsd");
-    assert_package_xsd_with(bytes, &schemas)
+    assert_package_xsd_with(bytes, &schema_root())
 }
 
-/// Validate with an explicit absolute schema root, including from other crates.
+/// Validate with an explicit absolute schema root.
 pub fn assert_package_xsd_with(bytes: &[u8], schema_root: &Path) -> Result<(), String> {
     let parts = package_parts(bytes)?;
     let mut failures = Vec::new();

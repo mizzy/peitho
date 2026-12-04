@@ -301,6 +301,9 @@ pub enum DiagnosticKind {
         slot: String,
     },
     RasterizedFragment,
+    RasterizedTable {
+        reason: super::measure::TableRasterReason,
+    },
     Decoration {
         kind: PptxDecorationKind,
         detail: Option<String>,
@@ -345,6 +348,7 @@ impl CaptureDiagnostic {
     pub fn severity(&self) -> DiagnosticSeverity {
         match self.kind {
             DiagnosticKind::RasterizedFragment
+            | DiagnosticKind::RasterizedTable { .. }
             | DiagnosticKind::UnfilledSlot { .. }
             | DiagnosticKind::Decoration { .. }
             | DiagnosticKind::PlainTextLink { .. }
@@ -494,7 +498,7 @@ impl<'a> CapturePlan<'a> {
                             }
                         }
                         ValidatedContent::FramelessText | ValidatedContent::Picture { .. } => (),
-                        ValidatedContent::Raster => {
+                        ValidatedContent::Raster { table_reason, .. } => {
                             rasters.push(RasterCapture {
                                 id: PptxRasterIdentity {
                                     key: key.into(),
@@ -505,7 +509,12 @@ impl<'a> CapturePlan<'a> {
                             });
                             diagnostics.push(CaptureDiagnostic {
                                 location,
-                                kind: DiagnosticKind::RasterizedFragment,
+                                kind: match table_reason {
+                                    Some(reason) => {
+                                        DiagnosticKind::RasterizedTable { reason: *reason }
+                                    }
+                                    None => DiagnosticKind::RasterizedFragment,
+                                },
                             });
                         }
                     }
@@ -975,6 +984,7 @@ pub(super) fn deduplicate_diagnostics(diagnostics: &mut Vec<CaptureDiagnostic>) 
             diagnostic.kind,
             DiagnosticKind::AdjacentOrderedLists
                 | DiagnosticKind::RasterizedFragment
+                | DiagnosticKind::RasterizedTable { .. }
                 | DiagnosticKind::PlainTextLink { .. }
                 | DiagnosticKind::Decoration { .. }
                 | DiagnosticKind::ListLevelClamped { .. }

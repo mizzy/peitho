@@ -43,7 +43,7 @@ function layout() {
     fontWeight: "400", fontStyle: "normal", color: "rgb(17, 34, 51)", letterSpacing: "normal",
     textDecorationLine: "none", verticalAlign: "baseline", whiteSpace: "normal",
     whiteSpaceCollapse: "collapse", position: "static", transform: "none",
-    translate: "none", rotate: "none", scale: "none",
+    translate: "none", rotate: "none", scale: "none", objectFit: "fill", objectPosition: "50% 50%",
     columnCount: "auto", columnWidth: "auto",
     backgroundColor: "rgba(0, 0, 0, 0)", backgroundImage: "none", boxShadow: "none",
     backgroundClip: "border-box", webkitBackgroundClip: "border-box", borderImageSource: "none",
@@ -62,6 +62,22 @@ function layout() {
     paddingLeft: "0px", paddingTop: "0px", paddingRight: "0px", paddingBottom: "0px", paddingInlineStart: "0px",
     marginLeft: "0px", marginTop: "0px", marginRight: "0px", marginBottom: "0px",
     "--peitho-canvas-width": "1280px", "--peitho-canvas-height": "720px"
+  };
+  const tableBox = (element: Element): DOMRect | undefined => {
+    const table = element.closest("table");
+    if (!table || !element.matches("table,tr,td,th")) return undefined;
+    const rows = Array.from(table.rows);
+    const widths = Array.from(rows[0]?.cells ?? [], cell => boxes.get(cell)?.width ?? 200);
+    const heights = rows.map(row => boxes.get(row)?.height ?? Math.max(30, ...Array.from(row.cells, cell => boxes.get(cell)?.height ?? 30)));
+    const first = boxes.get(rows[0]?.cells[0]) ?? boxes.get(rows[0]) ?? rect(110,220,200,30);
+    const index = element.matches("tr") ? rows.indexOf(element as HTMLTableRowElement)
+      : element.matches("td,th") ? rows.indexOf(element.parentElement as HTMLTableRowElement) : 0;
+    const y = first.y + heights.slice(0,index).reduce((a,b)=>a+b,0);
+    const width = widths.reduce((a,b)=>a+b,0);
+    if (element.matches("table")) return rect(first.x,first.y,width,heights.reduce((a,b)=>a+b,0));
+    if (element.matches("tr")) return rect(first.x,y,width,heights[index]);
+    const column = (element as HTMLTableCellElement).cellIndex;
+    return rect(first.x+widths.slice(0,column).reduce((a,b)=>a+b,0),y,widths[column],heights[index]);
   };
   vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
     if (isProbe(this)) {
@@ -92,7 +108,7 @@ function layout() {
       const startBottom = extent?.startBottom ?? top;
       return rect(box.left, align === "top" ? top : role === "start-bottom" ? startBottom : bottom, 0, 0);
     }
-    const box = boxes.get(this) ?? rect(110, 220, 200, 30);
+    const box = boxes.get(this) ?? tableBox(this) ?? rect(110, 220, 200, 30);
     const width = this.querySelector(":scope > [data-peitho-measure-probe=slot-frame]") ? probedWidths.get(this) : undefined;
     return width === undefined ? box : rect(box.x, box.y, width, box.height);
   });
@@ -141,6 +157,11 @@ function layout() {
     } }) as unknown as CSSStyleDeclaration;
   });
   const colors: Record<string, number[]> = {
+    "rgb(69, 103, 137)": [69, 103, 137, 255],
+    "rgb(238, 243, 248)": [238, 243, 248, 255],
+    "rgb(255, 255, 255)": [255, 255, 255, 255],
+    "rgb(255, 0, 0)": [255, 0, 0, 255],
+    "rgb(153, 153, 153)": [153, 153, 153, 255],
     "rgb(20, 40, 60)": [20, 40, 60, 255],
     "rgb(17, 34, 51)": [17, 34, 51, 255], "rgb(0, 0, 0)": [0, 0, 0, 255],
     "rgba(0, 0, 0, 0)": [0, 0, 0, 0], "oklch(0.5 0.1 250 / 0.5)": [49, 102, 154, 128],
@@ -166,9 +187,9 @@ function layout() {
     }
   } as unknown as CanvasRenderingContext2D);
   Object.defineProperty(document, "fonts", { configurable: true, value: { ready: Promise.resolve() } });
-  const image = (element: HTMLImageElement, complete: boolean, width = 100): void => {
+  const image = (element: HTMLImageElement, complete: boolean, width = 100, height = 100): void => {
     Object.defineProperties(element, { complete: { configurable: true, value: complete }, naturalWidth: {
-      configurable: true, value: width } });
+      configurable: true, value: width }, naturalHeight: { configurable: true, value: height } });
   };
   return { boxes, probedWidths, lines, styles, pseudos, rangeRects, image, probeBoxes, probeReads };
 }
@@ -895,10 +916,15 @@ it.each(["root", "decoration", "cell"])("border images never transfer a %s borde
   const fragment = measurement.pages[0].slots[0].fragments[0];
   if (scenario === "root") expect(fragment.box.ownership).toBe("background");
   expect(fragment.decorations).toEqual([]);
-  if (fragment.content.kind === "table") expect(fragment.content.rows[0].cells[0].borders).toEqual([null, null, null, null]);
+  if (scenario === "cell") {
+    expect(fragment.content).toEqual({ kind: "raster", tableReason: "unsupportedCellBorders" });
+    api.isolatePptxRaster(document, { key: "intro", step: 3, fragment: "body:0" });
+    api.restorePptxRaster(document);
+  }
   const result = JSON.parse(api.preparePptxBackground(document, { key: "intro", step: 3 }));
-  expect(result.diagnostics).toContainEqual({ key: "intro", step: 3, slot: "body", fragment: "body:0", kind: "border-image" });
-  expect(element.style.borderLeftColor).toBe("rgb(0, 0, 0)");
+  if (scenario === "cell") expect(result.diagnostics).toEqual([]);
+  else expect(result.diagnostics).toContainEqual({ key: "intro", step: 3, slot: "body", fragment: "body:0", kind: "border-image" });
+  expect(element.style.borderLeftColor).toBe(scenario === "cell" ? "transparent" : "rgb(0, 0, 0)");
 });
 
 it("a dropped inner capture rule is a located error", async () => {
@@ -1634,13 +1660,13 @@ it("capture fails with fragment context if an inline boundary was removed", asyn
   await expect(api.measurePptx(document)).rejects.toThrow(/PptxCaptureStateError.*background/i);
 });
 
-it("native table cells retain unsupported decoration while removing their measured fill and borders", async () => {
+it("native table cells retain outer shadows while removing their measured fill and solid borders", async () => {
   const browser = layout();
   const slide = fixture(`<table data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">`
     + `<tbody><tr><td>Cell</td></tr></tbody></table>`);
   const cell = slide.querySelector<HTMLElement>("td")!;
   browser.styles.set(cell, { backgroundColor: "rgb(255, 255, 0)", boxShadow: "0px 0px 4px black",
-    borderLeftStyle: "dashed", borderLeftWidth: "2px", borderRightStyle: "solid", borderRightWidth: "3px" });
+    borderLeftStyle: "solid", borderLeftWidth: "2px", borderRightStyle: "solid", borderRightWidth: "3px" });
   const api = await captureApi();
   await api.measurePptx(document);
   const result = JSON.parse(api.preparePptxBackground(document, { key: "intro", step: 3 }));
@@ -1648,11 +1674,11 @@ it("native table cells retain unsupported decoration while removing their measur
   expect(cell.style.color).toBe("");
   expect(cell.style.backgroundColor).toBe("transparent");
   expect(cell.style.borderRightColor).toBe("transparent");
-  expect(cell.style.borderLeftColor).toBe("rgb(0, 0, 0)");
+  expect(cell.style.borderLeftColor).toBe("transparent");
   expect(cell.style.borderLeftWidth).toBe("");
   expect(cell.style.boxShadow).toBe("0px 0px 4px black");
   expect(result.diagnostics).toContainEqual({ key: "intro", step: 3, slot: "body", fragment: "body:0", kind: "shadow" });
-  expect(result.diagnostics.map((entry: { kind: string }) => entry.kind)).toEqual(["shadow", "border"]);
+  expect(result.diagnostics.map((entry: { kind: string }) => entry.kind)).toEqual(["shadow"]);
 });
 
 it.each([
@@ -2360,9 +2386,10 @@ it("line probes measure a middle-aligned collapsed-border cell against the paddi
     browser.styles.set(cell, { paddingTop: "10px", paddingLeft: "8px", borderTopWidth: "2px",
       borderLeftWidth: "2px", verticalAlign: "middle" });
   }
+  browser.boxes.set(three, rect(310, 468.5, 200, 138.5));
   browser.probeBoxes.set(one, { top: 523.5, bottom: 564 });
   browser.probeBoxes.set(three, { top: 483, bottom: 604.5 });
-  browser.lines.set(three.firstChild!, [rect(110, 485, 100, 35), rect(110, 525.5, 100, 35), rect(110, 566, 100, 35)]);
+  browser.lines.set(three.firstChild!, [rect(310, 485, 100, 35), rect(310, 525.5, 100, 35), rect(310, 566, 100, 35)]);
   const content = (await measured()).pages[0].slots[0].fragments[0].content;
   expect(content).toMatchObject({ rows: [{ cells: [
     { paragraphs: [{ spaceBeforePx: 45, marginLeftPx: 2, linePitchPx: 40.5 }] },
@@ -3528,7 +3555,7 @@ it("measures native table dimensions, editable cell runs, padding, fill and inde
   const cell = row2.cells[0];
   browser.styles.set(cell, { paddingLeft: "1.25px", paddingTop: "2.5px", paddingRight: "3.75px", paddingBottom: "4px",
     backgroundColor: "rgb(255, 255, 0)", borderTopStyle: "solid", borderTopWidth: "1.5px",
-      borderLeftStyle: "dashed", borderLeftWidth: "2px" });
+      borderLeftStyle: "solid", borderLeftWidth: "2px" });
   browser.styles.set(cell.querySelector("b")!, { fontWeight: "700" });
   browser.styles.set(cell.querySelector("sub")!, { verticalAlign: "sub" });
   const result = (await measured()).pages[0].slots[0].fragments[0].content;
@@ -3538,7 +3565,7 @@ it("measures native table dimensions, editable cell runs, padding, fill and inde
   expect(result.rows.map(({ heightPx }) => heightPx)).toEqual([35.5, 42.25]);
   expect(result.rows[1].cells[0]).toMatchObject({ padding: { l: 1.25, t: 2.5, r: 3.75, b: 4 }, fill: { r: 255,
     g: 255, b: 0, a: 1 },
-    borders: [null, { widthPx: 1.5 }, null, null], paragraphs: [{ level: 0, list: null, runs: [
+    borders: [{ widthPx: 2 }, { widthPx: 1.5 }, null, null], paragraphs: [{ level: 0, list: null, runs: [
       { text: "Cell", href: "relative", style: { bold: true } }, { text: "2", style: { baselineShift: "sub" } }
     ] }] });
   expect(result.rows[1].cells[1].paragraphs).toMatchObject([{ runs: [] }]);
@@ -3570,10 +3597,110 @@ it("reports the exact picture src attribute and explicitly marked rasters withou
     + `<img data-peitho-frag="image:1" data-peitho-pptx-raster src="assets/0123456789abcdef-converted.svg">`
     + `<div data-peitho-frag="image:2" data-peitho-pptx-raster>Math DOM is not editable text</div></div>`);
   for (const image of slide.querySelectorAll("img")) browser.image(image, true);
+  browser.styles.set(slide, { opacity: "0.5" });
+  browser.styles.set(slide.querySelector("img")!, { opacity: "0.666666" });
   const result = await measured();
   expect(result.pages[0].slots[0].fragments.map(({ content }) => content)).toEqual([
-    { kind: "picture", src: "assets/0123456789abcdef-native.png" }, { kind: "raster" }, { kind: "raster" }
+    { kind: "picture", src: "assets/0123456789abcdef-native.png", opacity: 0.333333, crop: null, cornerRadius: { px: 0 } }, { kind: "raster" }, { kind: "raster" }
   ]);
+});
+
+it.each([
+  { fit: "fill", box: { x: 20, y: 30, w: 100, h: 100 }, crop: null },
+  { fit: "contain", box: { x: 20, y: 67.5, w: 100, h: 50 }, crop: null },
+  { fit: "cover", box: { x: 20, y: 30, w: 100, h: 100 }, crop: { l: 0.125, t: 0, r: 0.375, b: 0 } },
+  { fit: "none", box: { x: 20, y: 30, w: 100, h: 100 }, crop: { l: 0.1875, t: 0.375, r: 0.5625, b: 0.125 } },
+  { fit: "scale-down", box: { x: 20, y: 67.5, w: 100, h: 50 }, crop: null }
+])("reports the painted replaced content for bordered padded object-fit $fit", async ({ fit, box, crop }) => {
+  const browser = layout();
+  const slide = fixture('<img src="a.png" data-peitho-slot="image" data-peitho-accepts="image" data-peitho-frag="image:0">');
+  const image = slide.querySelector("img")!;
+  browser.image(image, true, 400, 200);
+  browser.boxes.set(slide, rect(100, 200, 1280, 720));
+  browser.boxes.set(image, rect(110, 220, 120, 120));
+  browser.styles.set(image, { objectFit: fit, objectPosition: "25% 75%",
+    ...Object.fromEntries(["Left", "Top", "Right", "Bottom"].flatMap(side =>
+      [[`border${side}Width`, "2px"], [`padding${side}`, "8px"]])) });
+  const fragment = (await measured()).pages[0].slots[0].fragments[0];
+  expect(fragment.rect).toEqual(box);
+  expect(fragment.content).toMatchObject({ kind: "picture", crop, cornerRadius: { px: 0 } });
+  expect(fragment.box.ownership).toBe("background");
+});
+
+it.each(["contain", "cover"])("keeps the tour's fractional bordered rounded %s image native without a tiny crop", async (fit) => {
+  const browser = layout();
+  const slide = fixture('<img src="tour.png" data-peitho-slot="image" data-peitho-accepts="image" data-peitho-frag="image:0">');
+  const image = slide.querySelector("img")!;
+  browser.image(image, true, 2880, 1620);
+  browser.boxes.set(slide, rect(0, 0, 1280, 720));
+  browser.boxes.set(image, rect(300.828125, 13242.578125, 678.328125, 382.421875));
+  browser.styles.set(image, { maxWidth: "100%", maxHeight: "100%", objectFit: fit,
+    boxShadow: "0px 2px 8px black",
+    ...Object.fromEntries(["Left", "Top", "Right", "Bottom"].flatMap(side =>
+      [[`border${side}Width`, "1px"], [`border${side}Style`, "solid"]])),
+    ...Object.fromEntries(["TopLeft", "TopRight", "BottomRight", "BottomLeft"].map(corner =>
+      [`border${corner}Radius`, "10px"])) });
+  const fragment = (await measured()).pages[0].slots[0].fragments[0];
+  expect(fragment.content).toMatchObject({ kind: "picture", crop: null, cornerRadius: { px: 9 } });
+  expect(fragment.rect).toEqual({ x: 301.828125, y: 13243.578125, w: 676.328125, h: 380.421875 });
+});
+
+it.each([0, 10])("ignores pure floating-point noise in a fitted picture with radius %spx", async (radius) => {
+  const browser = layout();
+  const slide = fixture('<img src="a.png" data-peitho-slot="image" data-peitho-accepts="image" data-peitho-frag="image:0">');
+  const image = slide.querySelector("img")!;
+  browser.image(image, true, 2880, 1620);
+  browser.boxes.set(slide, rect(0, 0, 1280, 720));
+  browser.boxes.set(image, rect(300.828125, 13242.578125, 102.1, 58.30625));
+  browser.styles.set(image, { objectFit: "contain",
+    ...Object.fromEntries(["Left", "Top", "Right", "Bottom"].map(side => [`border${side}Width`, "1px"])),
+    ...Object.fromEntries(["TopLeft", "TopRight", "BottomRight", "BottomLeft"].map(corner =>
+      [`border${corner}Radius`, `${radius}px`])) });
+  const fragment = (await measured()).pages[0].slots[0].fragments[0];
+  expect(fragment.content).toMatchObject({ kind: "picture", crop: null, cornerRadius: { px: Math.max(0, radius - 1) } });
+  expect(fragment.rect).toEqual({ x: 301.828125, y: 13243.578125, w: 100.1, h: 56.30625 });
+});
+
+it("rasterizes a rounded contain image with a real 5px letterbox", async () => {
+  const browser = layout();
+  const slide = fixture('<img src="a.png" data-peitho-slot="image" data-peitho-accepts="image" data-peitho-frag="image:0">');
+  const image = slide.querySelector("img")!;
+  browser.image(image, true, 100, 100);
+  browser.boxes.set(image, rect(110, 220, 112, 102));
+  browser.styles.set(image, { objectFit: "contain",
+    ...Object.fromEntries(["Left", "Top", "Right", "Bottom"].map(side => [`border${side}Width`, "1px"])),
+    ...Object.fromEntries(["TopLeft", "TopRight", "BottomRight", "BottomLeft"].map(corner =>
+      [`border${corner}Radius`, "10px"])) });
+  expect((await measured()).pages[0].slots[0].fragments[0].content.kind).toBe("raster");
+});
+
+it.each([
+  { radii: ["30px", "30px", "30px", "30px"], kind: "picture", radius: 20 },
+  { radii: ["30px", "20px", "30px", "30px"], kind: "raster", radius: null },
+  { radii: ["30px 20px", "30px 20px", "30px 20px", "30px 20px"], kind: "raster", radius: null }
+])("classifies the image clip once: $radii", async ({ radii, kind, radius }) => {
+  const browser = layout();
+  const slide = fixture('<img src="a.png" data-peitho-slot="image" data-peitho-accepts="image" data-peitho-frag="image:0">');
+  const image = slide.querySelector("img")!;
+  browser.image(image, true);
+  browser.boxes.set(image, rect(110, 220, 120, 120));
+  browser.styles.set(image, { paddingLeft: "8px", paddingTop: "8px", paddingRight: "8px", paddingBottom: "8px",
+    borderLeftWidth: "2px", borderTopWidth: "2px", borderRightWidth: "2px", borderBottomWidth: "2px",
+    ...Object.fromEntries(["TopLeft", "TopRight", "BottomRight", "BottomLeft"].map((corner, i) => [`border${corner}Radius`, radii[i]])) });
+  const fragment = (await measured()).pages[0].slots[0].fragments[0];
+  expect(fragment.content.kind).toBe(kind);
+  if (radius !== null) expect(fragment.content).toMatchObject({ cornerRadius: { px: radius } });
+});
+
+it.each(["spacing", "table-border"])("rasterizes a table whose cells do not tile its frame: %s", async (reason) => {
+  const browser = layout();
+  const slide = fixture('<table data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0"><tr><td>Cell</td></tr></table>');
+  const table = slide.querySelector("table")!;
+  browser.boxes.set(table, rect(110, 220, 204, 34));
+  browser.boxes.set(table.rows[0], rect(112, 222, 200, 30));
+  browser.boxes.set(table.rows[0].cells[0], rect(112, 222, 200, 30));
+  browser.styles.set(table, reason === "spacing" ? { borderSpacing: "2px" } : { borderLeftWidth: "2px", borderTopWidth: "2px", borderRightWidth: "2px", borderBottomWidth: "2px" });
+  expect((await measured()).pages[0].slots[0].fragments[0].content.kind).toBe("raster");
 });
 
 it("transfers solid blockquote bars and code-line bands separately from the fragment box", async () => {
@@ -4393,4 +4520,368 @@ it("reports softWrapped when an oversized inline makes line grouping ambiguous",
   browser.lines.set(paragraph.querySelector("span")!.firstChild!, [rect(110, 200, 100, 100)]);
   browser.lines.set(paragraph.lastChild!, [rect(210, 220, 40, 18), rect(110, 260, 80, 18)]);
   expect(paragraphs(await measured())[0].softWrapped).toBe(true);
+});
+
+const unsupportedImageClips: Array<Record<string, string>> = [
+  { clipPath: "inset(5px)" }, { maskImage: "linear-gradient(black, transparent)" },
+  { filter: "blur(2px)" }, { transform: "matrix(1, 0, 0, 1, 1, 0)" }, { scale: "2" },
+  { translate: "1px 0px" }, { rotate: "10deg" }, { webkitMaskImage: "url(mask.png)" }
+];
+it.each(unsupportedImageClips)("uses the existing raster path for unsupported image clips/effects: %o", async (css) => {
+  const browser = layout();
+  const slide = fixture('<img src="a.png" data-peitho-slot="image" data-peitho-accepts="image" data-peitho-frag="image:0">');
+  const image = slide.querySelector("img")!;
+  browser.image(image, true);
+  browser.styles.set(image, css);
+  expect((await measured()).pages[0].slots[0].fragments[0].content.kind).toBe("raster");
+});
+
+it("scale-down preserves a smaller natural image at a non-default object-position", async () => {
+  const browser = layout();
+  const slide = fixture('<img src="a.png" data-peitho-slot="image" data-peitho-accepts="image" data-peitho-frag="image:0">');
+  const image = slide.querySelector("img")!;
+  browser.image(image, true, 40, 20);
+  browser.boxes.set(slide, rect(100,200,1280,720));
+  browser.boxes.set(image, rect(110,220,100,100));
+  browser.styles.set(image, { objectFit:"scale-down", objectPosition:"25% 75%" });
+  const fragment = (await measured()).pages[0].slots[0].fragments[0];
+  expect(fragment.rect).toEqual({ x:25, y:80, w:40, h:20 });
+  expect(fragment.content).toMatchObject({ crop:null });
+});
+
+it("a native image's pixels disappear from the background while its box paint stays", async () => {
+  const browser = layout();
+  const slide = fixture('<img src="a.png" data-peitho-slot="image" data-peitho-accepts="image" data-peitho-frag="image:0">');
+  const image = slide.querySelector("img")!;
+  browser.image(image,true);
+  const css = { borderLeftWidth:"2px",borderLeftStyle:"solid",borderLeftColor:"rgb(17, 34, 51)",
+    backgroundColor:"rgb(20, 40, 60)",boxShadow:"0px 0px 4px black" };
+  browser.styles.set(image,css);
+  image.style.cssText = 'border-left:2px solid rgb(17,34,51);background-color:rgb(20,40,60);box-shadow:0px 0px 4px black';
+  const api = await captureApi();
+  await api.measurePptx(document);
+  api.preparePptxBackground(document,{key:"intro",step:3});
+  expect(image.style.objectPosition).toBe("1000000000px 1000000000px");
+  expect(image.style.borderLeftColor).toBe("rgb(17, 34, 51)");
+  expect(image.style.backgroundColor).toBe("rgb(20, 40, 60)");
+  expect(image.style.boxShadow).toBe("0px 0px 4px black");
+});
+
+it.each(["none", "scale-down"].flatMap(fit => ["calc(100% - 10px) calc(100% - 20px)"].map(position => ({fit,position}))))("resolves image edge offsets and overflowing $fit: $position", async ({fit,position}) => {
+  const browser = layout();
+  const slide = fixture('<img src="a.png" data-peitho-slot="image" data-peitho-accepts="image" data-peitho-frag="image:0">');
+  const image = slide.querySelector("img")!;
+  browser.image(image,true,200,200);
+  browser.boxes.set(slide,rect(100,200,1280,720));
+  browser.boxes.set(image,rect(110,220,100,100));
+  browser.styles.set(image,{objectFit:fit,objectPosition:position});
+  const fragment = (await measured()).pages[0].slots[0].fragments[0];
+  expect(fragment.rect).toEqual({x:10,y:20,w:90,h:80});
+  expect(fragment.content).toMatchObject({crop:fit === "none" ? {l:0.55,t:0.6,r:0,b:0} : {l:0.1,t:0.2,r:0,b:0}});
+});
+
+it.each([{delta:1/64,kind:"table"},{delta:1/64+0.001,kind:"raster"}])("table tiling uses the shared Chrome layout tolerance: $delta", async ({delta,kind}) => {
+  const browser = layout();
+  const slide = fixture('<table data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0"><tr><td>Cell</td></tr></table>');
+  const table = slide.querySelector("table")!;
+  browser.boxes.set(table,rect(110,220,200+delta,30));
+  browser.boxes.set(table.rows[0],rect(110,220,200,30));
+  browser.boxes.set(table.rows[0].cells[0],rect(110,220,200,30));
+  expect((await measured()).pages[0].slots[0].fragments[0].content.kind).toBe(kind);
+});
+
+it("keeps existing raster card box ownership when the card contains an img", async () => {
+  const browser = layout();
+  const slide = fixture('<div data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0" data-peitho-pptx-raster><img src="card.png"></div>');
+  const card = slide.querySelector("div")!;
+  browser.image(slide.querySelector("img")!,true);
+  browser.styles.set(card,{backgroundColor:"rgb(17, 34, 51)"});
+  const fragment = (await measured()).pages[0].slots[0].fragments[0];
+  expect(fragment.content.kind).toBe("raster");
+  expect(fragment.box.ownership).toBe("shape");
+});
+
+
+const unsupportedImagePainting: Array<Record<string, string>> = [
+  { overflowX: "visible", overflowY: "visible" }, { objectViewBox: "inset(10%)" },
+  { content: 'url("other.png")' }, { content: '"replacement"' }, { content: "none" }
+];
+it.each(unsupportedImagePainting)("rasterizes unsupported replaced-image painting: %o", async css => {
+  const browser = layout();
+  const slide = fixture('<img src="a.png" data-peitho-slot="image" data-peitho-accepts="image" data-peitho-frag="image:0">');
+  const image = slide.querySelector("img")!;
+  browser.image(image, true);
+  browser.styles.set(image, css);
+  expect((await measured()).pages[0].slots[0].fragments[0].content.kind).toBe("raster");
+});
+
+it.each(["mystery", "Contain", ""])("rejects unknown computed object-fit %s", async objectFit => {
+  const browser = layout();
+  const slide = fixture('<img src="a.png" data-peitho-slot="image" data-peitho-accepts="image" data-peitho-frag="image:0">');
+  const image = slide.querySelector("img")!;
+  browser.image(image, true);
+  browser.styles.set(image, { objectFit });
+  await expect(measured()).rejects.toThrow("Unsupported computed image fit");
+});
+
+// Authored keywords are resolved by Chrome, which jsdom cannot emulate.
+it.each(["center", "left top", "right 10px bottom 20px", "10px 20px 30px", "10px", ""])("rejects non-computed object-position %s", async objectPosition => {
+  const browser = layout();
+  const slide = fixture('<img src="a.png" data-peitho-slot="image" data-peitho-accepts="image" data-peitho-frag="image:0">');
+  const image = slide.querySelector("img")!;
+  browser.image(image, true);
+  browser.styles.set(image, { objectPosition });
+  await expect(measured()).rejects.toThrow(/Unsupported computed image (position|length)/);
+});
+
+type AncestorImageClip = { css: Record<string, string>; box: number[]; kind: string };
+const ancestorImageClips: AncestorImageClip[] = [
+  ...["hidden", "clip", "scroll", "auto"].flatMap((overflow): AncestorImageClip[] => [
+    { css: { overflowX: overflow }, box: [110, 220, 80, 100], kind: "raster" },
+    { css: { overflowY: overflow }, box: [110, 220, 100, 80], kind: "raster" },
+    { css: { overflowX: overflow, overflowY: overflow }, box: [100, 210, 120, 120], kind: "picture" },
+    { css: { overflowX: overflow, borderTopLeftRadius: "16px" }, box: [100, 210, 120, 120], kind: "raster" }
+  ]),
+  ...["paint", "layout paint", "strict", "content"].map(contain =>
+    ({ css: { contain }, box: [110, 220, 80, 100], kind: "raster" })),
+  { css: { contain: "paint" }, box: [100, 210, 120, 120], kind: "picture" },
+  { css: { contain: "layout" }, box: [110, 220, 80, 100], kind: "picture" },
+  { css: { contentVisibility: "auto" }, box: [110, 220, 80, 100], kind: "raster" },
+  { css: { contentVisibility: "hidden" }, box: [110, 220, 80, 100], kind: "raster" },
+  { css: { contentVisibility: "auto" }, box: [100, 210, 120, 120], kind: "picture" },
+  { css: { contentVisibility: "visible" }, box: [110, 220, 80, 100], kind: "picture" },
+  { css: { overflowX: "hidden", borderLeftWidth: "5px" }, box: [110, 220, 110, 100], kind: "raster" },
+  // The clip uses the padding box, including padding rather than subtracting it.
+  { css: { overflowX: "hidden", paddingLeft: "20px", paddingRight: "20px" }, box: [110, 220, 100, 100], kind: "picture" },
+  { css: { overflowX: "hidden" }, box: [110, 200, 100, 80], kind: "picture" },
+  { css: { borderTopLeftRadius: "16px" }, box: [100, 210, 120, 120], kind: "picture" },
+  ...unsupportedImageClips.map(css => ({ css, box: [100, 210, 120, 120], kind: "raster" }))
+];
+it.each(ancestorImageClips)("classifies ancestor clips once: %o", async ({css, box, kind}) => {
+  const browser = layout();
+  const slide = fixture('<div class="outer"><div class="frame"><img src="a.png" data-peitho-slot="image" data-peitho-accepts="image" data-peitho-frag="image:0"></div></div>');
+  const image = slide.querySelector("img")!;
+  browser.image(image, true);
+  browser.boxes.set(image, rect(110, 220, 100, 100));
+  const frame = slide.querySelector(".outer")!;
+  browser.boxes.set(frame, rect(box[0], box[1], box[2], box[3]));
+  browser.styles.set(frame, css);
+  expect((await measured()).pages[0].slots[0].fragments[0].content.kind).toBe(kind);
+});
+
+it("checks clip effects on the slide root too", async () => {
+  const browser = layout();
+  const slide = fixture('<img src="a.png" data-peitho-slot="image" data-peitho-accepts="image" data-peitho-frag="image:0">');
+  browser.image(slide.querySelector("img")!, true);
+  browser.styles.set(slide, { clipPath: "inset(1px)" });
+  expect((await measured()).pages[0].slots[0].fragments[0].content.kind).toBe("raster");
+});
+
+
+it("checks the painted image rect rather than the larger replaced element against ancestor clips", async () => {
+  const browser = layout();
+  const slide = fixture('<div class="frame"><img src="a.png" data-peitho-slot="image" data-peitho-accepts="image" data-peitho-frag="image:0"></div>');
+  const image = slide.querySelector("img")!;
+  const frame = slide.querySelector(".frame")!;
+  browser.image(image, true, 400, 200);
+  browser.boxes.set(image, rect(110, 220, 100, 100));
+  browser.styles.set(image, { objectFit: "contain" });
+  browser.boxes.set(frame, rect(110, 245, 100, 50));
+  browser.styles.set(frame, { overflowX: "hidden", overflowY: "hidden" });
+  const fragment = (await measured()).pages[0].slots[0].fragments[0];
+  expect(fragment.content.kind).toBe("picture");
+  expect(fragment.rect).toMatchObject({ w: 100, h: 50 });
+});
+
+
+const identityImageTransforms: Array<Record<string, string>> = [
+  { transform: "matrix(1, 0, 0, 1, 0, 0)" },
+  { transform: "matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)" },
+  { translate: "0px 0%" }, { rotate: "x 0deg" }, { scale: "1 1 1" }
+];
+it.each(["image", "ancestor"].flatMap(target => identityImageTransforms.map(css => ({target, css}))))("keeps identity picture transforms native on the $target: $css", async ({target, css}) => {
+  const browser = layout();
+  const slide = fixture('<div class="frame"><img src="a.png" data-peitho-slot="image" data-peitho-accepts="image" data-peitho-frag="image:0"></div>');
+  const image = slide.querySelector("img")!;
+  browser.image(image, true);
+  browser.styles.set(target === "image" ? image : slide.querySelector(".frame")!, css);
+  expect((await measured()).pages[0].slots[0].fragments[0].content.kind).toBe("picture");
+});
+
+it.each(["10px", "10px 20px 30px", ""])("locates the unsupported computed image position: %s", async objectPosition => {
+  const browser = layout();
+  const slide = fixture('<img src="a.png" data-peitho-slot="image" data-peitho-accepts="image" data-peitho-frag="image:0">');
+  const image = slide.querySelector("img")!;
+  browser.image(image, true);
+  browser.styles.set(image, { objectPosition });
+  await expect(measured()).rejects.toThrow(`PPTX page intro step 3 slot image fragment image:0: Unsupported computed image position: ${objectPosition}`);
+});
+
+const unsupportedTableEffects: Array<Record<string, string>> = [
+  { overflowX: "hidden", overflowY: "hidden", borderTopLeftRadius: "12px" },
+  { clipPath: "inset(1px)" }, { maskImage: "linear-gradient(black, transparent)" },
+  { webkitMaskImage: "url(mask.png)" }, { filter: "blur(1px)" },
+  { transform: "matrix(0.8, 0, 0, 0.8, 0, 0)" }, { scale: "0.8" },
+  { rotate: "5deg" }, { translate: "1px" }
+];
+it.each(["table", "wrapper", "slide"].flatMap(target => unsupportedTableEffects.map(css => ({ target, css }))))(
+  "rasterizes table CSS effects on the $target: $css", async ({ target, css }) => {
+    const browser = layout();
+    const slide = fixture('<div class="frame"><table data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0"><tr><th>Head</th></tr></table></div>');
+    const element = target === "slide" ? slide : slide.querySelector(target === "table" ? "table" : ".frame")!;
+    browser.boxes.set(element, rect(110, 220, 200, 30));
+    browser.styles.set(element, css);
+    expect((await measured()).pages[0].slots[0].fragments[0].content).toEqual({ kind: "raster", tableReason: "clippedOrTransformed" });
+  }
+);
+
+it.each(["horizontal", "vertical"].flatMap(axis => [
+  { collapse: "collapse", change: {}, kind: "table", reason: undefined },
+  { collapse: "separate", change: {}, kind: "raster", reason: "separateCellBorders" },
+  ...["collapse", "separate"].flatMap(collapse => [
+    { collapse, change: { Width: "3px" }, kind: "raster", reason: "conflictingCellBorders" },
+    { collapse, change: { Color: "rgb(20, 40, 60)" }, kind: "raster", reason: "conflictingCellBorders" },
+    { collapse, change: { Color: "rgb(17 34 51 / 0.01)" }, kind: "raster", reason: "conflictingCellBorders" },
+    { collapse, change: { Style: "dashed" }, kind: "raster", reason: "unsupportedCellBorders" },
+    { collapse, change: { Style: "none" }, kind: "table", reason: undefined },
+    { collapse, change: { Style: "hidden" }, kind: collapse === "collapse" ? "raster" : "table",
+      reason: collapse === "collapse" ? "unsupportedCellBorders" : undefined },
+    { collapse, change: { Width: "0px" }, kind: "table", reason: undefined },
+    { collapse, change: { Color: "rgb(17 34 51 / 0)" }, kind: "table", reason: undefined }
+  ])
+].map(test => ({ axis, ...test }))))("classifies shared $axis borders: $collapse $change", async ({ axis, collapse, change, kind, reason }) => {
+  const browser = layout();
+  const slide = fixture('<table data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0"><tr><th>A</th><th>B</th></tr><tr><td>C</td><td>D</td></tr></table>');
+  const table = slide.querySelector("table")!;
+  browser.styles.set(table, { borderCollapse: collapse });
+  const first = table.rows[0].cells[0];
+  const second = axis === "horizontal" ? table.rows[0].cells[1] : table.rows[1].cells[0];
+  const firstSide = axis === "horizontal" ? "Right" : "Bottom";
+  const secondSide = axis === "horizontal" ? "Left" : "Top";
+  const line = { Width: "2px", Style: "solid", Color: "rgb(17, 34, 51)" };
+  browser.styles.set(first, Object.fromEntries(Object.entries(line).map(([key, value]) => [`border${firstSide}${key}`, value])));
+  browser.styles.set(second, Object.fromEntries(Object.entries({ ...line, ...change }).map(([key, value]) => [`border${secondSide}${key}`, value])));
+  const content = (await measured()).pages[0].slots[0].fragments[0].content;
+  expect(content.kind).toBe(kind);
+  if (reason) expect(content).toEqual({ kind: "raster", tableReason: reason });
+});
+
+it.each(["dashed", "dotted", "double", "groove", "ridge", "inset", "outset"].flatMap(style =>
+  ["collapse", "separate"].map(collapse => ({ style, collapse }))))(
+  "rasterizes filled cells with $style borders in $collapse mode", async ({ style, collapse }) => {
+    const browser = layout();
+    const slide = fixture('<table data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0"><tr><td>A</td><td>B</td></tr></table>');
+    browser.styles.set(slide.querySelector("table")!, { borderCollapse: collapse });
+    for (const cell of slide.querySelectorAll("td")) browser.styles.set(cell, {
+      backgroundColor: "rgb(238, 243, 248)",
+      ...Object.fromEntries(["Left", "Top", "Right", "Bottom"].flatMap(side => [
+        [`border${side}Style`, style], [`border${side}Width`, "2px"], [`border${side}Color`, "rgb(69, 103, 137)"]
+      ]))
+    });
+    const api = await captureApi();
+    const content = JSON.parse(await api.measurePptx(document)).pages[0].slots[0].fragments[0].content;
+    expect(content).toEqual({ kind: "raster", tableReason: "unsupportedCellBorders" });
+    api.isolatePptxRaster(document, { key: "intro", step: 3, fragment: "body:0" });
+    api.restorePptxRaster(document);
+    const background = JSON.parse(api.preparePptxBackground(document, { key: "intro", step: 3 }));
+    expect(background.diagnostics).toEqual([]);
+  }
+);
+
+const unsupportedCellPaint: Array<Record<string, string>> = [
+  { boxShadow: "inset 0px 0px 4px black" },
+  { boxShadow: "0px 1px 2px black, rgb(0, 0, 0) 0px 0px 4px inset" },
+  { outlineStyle: "solid", outlineWidth: "2px" },
+  { backgroundImage: "linear-gradient(white, black)" },
+  { backgroundImage: "url(cell.png)" },
+  { borderImageSource: "url(border.png)" }
+];
+it.each(unsupportedCellPaint)("rasterizes cell paint that native fills would cover: %o", async css => {
+  const browser = layout();
+  const slide = fixture('<table data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0"><tr><td>A</td></tr></table>');
+  browser.styles.set(slide.querySelector("td")!, { backgroundColor: "rgb(255, 255, 255)", ...css });
+  expect((await measured()).pages[0].slots[0].fragments[0].content)
+    .toEqual({ kind: "raster", tableReason: "unsupportedCellBorders" });
+});
+
+it.each(["table", "tr", "thead", "tbody", "tfoot", "col", "colgroup"].flatMap(target =>
+  ["collapse", "separate"].map(collapse => ({ target, collapse }))))(
+  "classifies borders on $target in $collapse mode", async ({ target, collapse }) => {
+    const browser = layout();
+    const slide = fixture('<table data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">'
+      + '<colgroup><col><col></colgroup><thead><tr><th>A</th><th>B</th></tr></thead>'
+      + '<tbody><tr><td>C</td><td>D</td></tr></tbody><tfoot><tr><td>E</td><td>F</td></tr></tfoot></table>');
+    const table = slide.querySelector("table")!;
+    browser.styles.set(table, { borderCollapse: collapse });
+    const element = slide.querySelector(target)!;
+    browser.styles.set(element, { ...browser.styles.get(element), borderBottomStyle: "solid",
+      borderBottomWidth: target === "table" ? "3px" : "1px", borderBottomColor: "rgb(20, 40, 60)" });
+    for (const cell of table.querySelectorAll("th,td")) browser.styles.set(cell, { backgroundColor: "rgb(255, 255, 255)",
+      ...(target === "table" ? { borderBottomStyle: "solid", borderBottomWidth: "1px" } : {}) });
+    const content = (await measured()).pages[0].slots[0].fragments[0].content;
+    if (collapse === "collapse") expect(content).toEqual({ kind: "raster", tableReason: "unsupportedCellBorders" });
+    else expect(content.kind).toBe("table");
+  }
+);
+
+it.each(["table", "tr", "thead", "tbody", "tfoot", "col", "colgroup"])(
+  "rasterizes a collapsed cell line suppressed by hidden on %s", async target => {
+    const browser = layout();
+    const slide = fixture('<table data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">'
+      + '<colgroup><col><col></colgroup><thead><tr><th>A</th><th>B</th></tr></thead>'
+      + '<tbody><tr><td>C</td><td>D</td></tr></tbody><tfoot><tr><td>E</td><td>F</td></tr></tfoot></table>');
+    const table = slide.querySelector("table")!;
+    browser.styles.set(table, { borderCollapse: "collapse" });
+    const element = slide.querySelector(target)!;
+    const column = ["col", "colgroup"].includes(target);
+    const side = column ? "Right" : "Bottom";
+    if (column) browser.boxes.set(element, rect(110, 220, target === "col" ? 200 : 400, 90));
+    else if (["thead", "tbody", "tfoot"].includes(target)) {
+      browser.boxes.set(element, rect(110, 220 + ["thead", "tbody", "tfoot"].indexOf(target) * 30, 400, 30));
+    }
+    browser.styles.set(element, { ...browser.styles.get(element), [`border${side}Style`]: "hidden" });
+    const r = target === "table" || target === "tfoot" ? 2 : target === "tbody" ? 1 : 0;
+    const c = target === "colgroup" ? 1 : 0;
+    browser.styles.set(table.rows[r].cells[c], { [`border${side}Style`]: "solid", [`border${side}Width`]: "1px" });
+    expect((await measured()).pages[0].slots[0].fragments[0].content)
+      .toEqual({ kind: "raster", tableReason: "unsupportedCellBorders" });
+  }
+);
+
+it("keeps the base theme's identical solid collapsed cell borders native", async () => {
+  const browser = layout();
+  const slide = fixture('<table data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0"><tr><th>A</th><th>B</th></tr><tr><td>C</td><td>D</td></tr></table>');
+  browser.styles.set(slide.querySelector("table")!, { borderCollapse: "collapse" });
+  for (const cell of slide.querySelectorAll("th,td")) browser.styles.set(cell, {
+    backgroundColor: "rgb(255, 255, 255)",
+    ...Object.fromEntries(["Left", "Top", "Right", "Bottom"].flatMap(side => [
+      [`border${side}Style`, "solid"], [`border${side}Width`, "1px"]
+    ]))
+  });
+  expect((await measured()).pages[0].slots[0].fragments[0].content.kind).toBe("table");
+});
+
+it("rasterizes a collapsed red table border outside solid gray cell borders", async () => {
+  const browser = layout();
+  const slide = fixture('<table data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0"><tr><td>A</td><td>B</td></tr></table>');
+  const table = slide.querySelector("table")!;
+  const borders = (width: string, color: string): Record<string, string> => Object.fromEntries(
+    ["Left", "Top", "Right", "Bottom"].flatMap(side => [
+      [`border${side}Style`, "solid"], [`border${side}Width`, width], [`border${side}Color`, color]
+    ]));
+  browser.styles.set(table, { borderCollapse: "collapse", ...borders("3px", "rgb(255, 0, 0)") });
+  for (const cell of table.querySelectorAll("td")) browser.styles.set(cell, borders("1px", "rgb(153, 153, 153)"));
+  expect((await measured()).pages[0].slots[0].fragments[0].content)
+    .toEqual({ kind: "raster", tableReason: "unsupportedCellBorders" });
+});
+
+it("keeps hidden and invisible borders native when no carried line is suppressed", async () => {
+  const browser = layout();
+  const slide = fixture('<table data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0"><tr><td>A</td><td>B</td></tr></table>');
+  const table = slide.querySelector("table")!;
+  browser.styles.set(table, { borderCollapse: "collapse", borderTopStyle: "hidden" });
+  browser.styles.set(table.rows[0].cells[0], { borderRightStyle: "hidden", borderLeftStyle: "dashed", borderLeftWidth: "0px" });
+  browser.styles.set(table.rows[0].cells[1], { borderLeftStyle: "hidden", borderRightStyle: "dotted",
+    borderRightWidth: "2px", borderRightColor: "rgba(0, 0, 0, 0)", borderBottomStyle: "solid", borderBottomWidth: "1px" });
+  expect((await measured()).pages[0].slots[0].fragments[0].content.kind).toBe("table");
 });

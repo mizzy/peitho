@@ -447,11 +447,106 @@ pub fn rich() -> PptxMeasurement {
     p["slots"][3]["fragments"] = json!([
         fragment(
             "image:0",
-            json!({"kind": "picture", "src": "assets/0123456789abcdef-native.png"})
+            json!({"kind": "picture", "crop":null, "cornerRadius":{"px":0}, "opacity": 1.0, "src": "assets/0123456789abcdef-native.png"})
         ),
         fragment("image:1", json!({"kind": "raster"})),
         fragment("image:2", json!({"kind": "raster"})),
     ]);
     p["pageNumber"] = json!({"rect": rect(), "text": "1 / 1", "style": style(), "align":"right", "linePitchPx":23.25});
+    p["slots"][1]["fragments"][2]["rect"]["w"] = json!(600.0);
+    p["slots"][1]["fragments"][2]["rect"]["h"] = json!(77.25);
+    // Cells use their own measured row/column boxes, not the table's box.
+    let table_rect = p["slots"][1]["fragments"][2]["rect"].clone();
+    let mut y = table_rect["y"].as_f64().unwrap();
+    for row in p["slots"][1]["fragments"][2]["content"]["rows"]
+        .as_array_mut()
+        .unwrap()
+    {
+        let h = row["heightPx"].as_f64().unwrap();
+        let mut x = table_rect["x"].as_f64().unwrap();
+        for (cell, w) in row["cells"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .zip([300.25, 299.75])
+        {
+            cell["rect"] = json!({"x":x,"y":y,"w":w,"h":h});
+            x += w;
+        }
+        y += h;
+    }
     measurement(vec![p])
+}
+
+pub const MIXED: &str = "# Mixed\n\nBefore.\n\n| Head | Other |\n| ---- | ----- |\n| Cell |       |\n\nBetween.\n\n```math\nx^2\n```\n\nAfter.\n\n```\nfirst code\n```\n\n```\nsecond code\n```\n\n![PNG](native.png)\n\n![JPEG](native.jpg)\n\n![GIF](native.gif)\n\n![SVG](converted.svg)\n\n![WebP](converted.webp)\n\n![Again](same.png)\n";
+
+pub fn mixed() -> PptxMeasurement {
+    let cell = |value: &str, x: f64, y: f64, h: f64, align: &str, top: f64| {
+        let mut p = paragraph(value);
+        p["align"] = json!(align);
+        p["spaceBeforePx"] = json!(top);
+        p["marginLeftPx"] = json!(0.5);
+        p["marginRightPx"] = json!(0.5);
+        p["runs"][0]["style"]["color"] = color(90, 80, 70, 0.123456);
+        p["runs"][0]["style"]["highlight"] = color(200, 100, 50, 0.333333);
+        json!({"rect":{"x":x,"y":y,"w":300.25,"h":h},
+            "padding":{"l":1.25,"t":2.5,"r":3.75,"b":4.125},
+            "fill":color(250,240,230,0.333333),
+            "borders":[
+                if x == 20.125 { json!({"widthPx":0.5,"color":color(1,2,3,1.0)}) } else { Value::Null },
+                if y == 120.375 { json!({"widthPx":1.0,"color":color(10,11,12,1.0)}) } else { Value::Null },
+                if x == 320.375 { json!({"widthPx":0.75,"color":color(7,8,9,1.0)}) } else { Value::Null },
+                {"widthPx":1.25,"color":color(4,5,6,0.5)}],
+            "paragraphs":if value.is_empty() { vec![] } else { vec![p] }})
+    };
+    let table = json!({"kind":"table","columns":[300.25,300.25],"rows":[
+        {"heightPx":36.5,"cells":[cell("Head",20.125,120.375,36.5,"left",0.5),cell("Other",320.375,120.375,36.5,"center",5.25)]},
+        {"heightPx":40.75,"cells":[cell("Cell",20.125,156.875,40.75,"right",0.5),cell("",320.375,156.875,40.75,"left",0.0)]}
+    ]});
+    let mut body = vec![
+        fragment("body:0", text("Before.")),
+        fragment("body:1", table),
+        fragment("body:2", text("Between.")),
+        fragment("body:3", json!({"kind":"raster"})),
+        fragment("body:4", text("After.")),
+    ];
+    for (f, y) in body.iter_mut().zip([60.25, 120.375, 220.25, 270.0, 400.5]) {
+        f["rect"] =
+            json!({"x":20.125,"y":y,"w":600.5,"h":if f["id"] == "body:1" {77.25} else {30.5}});
+    }
+    let mut codes = vec![
+        fragment("code:0", text("first code")),
+        fragment("code:1", text("second code")),
+    ];
+    for (f, y) in codes.iter_mut().zip([80.25, 160.75]) {
+        f["rect"] = json!({"x":700.125,"y":y,"w":500.25,"h":60.5});
+        f["box"] = json!({"fill":color(230,240,250,1.0),"border":{"widthPx":1.25,"color":color(1,2,3,1.0)},"radiusPx":4.5,"ownership":"shape"});
+    }
+    let mut p = page("mixed", 0, body, codes);
+    p["slots"][1]["frame"] = json!({"x":20.125,"y":50,"w":600.5,"h":600});
+    p["slots"][2]["frame"] = json!({"x":700.125,"y":50,"w":500.25,"h":600});
+    p["slots"][3]["frame"] = json!({"x":30.125,"y":450.25,"w":100.5,"h":50.25});
+    p["slots"][3]["fragments"] = json!(["native.png","native.jpg","native.gif","converted.svg","converted.webp","same.png"].iter().enumerate().map(|(i,name)| {
+        let content = if i == 3 || i == 4 {json!({"kind":"raster"})} else {json!({"kind":"picture","crop":null,"cornerRadius":{"px":0},"opacity":0.333333,"src":format!("assets/0123456789abcdef-{name}")})};
+        let mut f = fragment(&format!("image:{i}"),content);
+        f["rect"] = json!({"x":30.125 + i as f64 * 110.5,"y":450.25,"w":100.5,"h":50.25});
+        f
+    }).collect::<Vec<_>>());
+    measurement(vec![p])
+}
+
+/// Fixture byte reader; selection and deduplication belong to core.
+pub fn image_bytes(
+    derived: &peitho_core::pptx::layout::DerivedLayouts,
+) -> peitho_core::pptx::ImageBytes<'_> {
+    peitho_core::pptx::ImageBytes::load(derived, read_image_bytes).unwrap()
+}
+
+pub fn read_image_bytes(src: &ResolvedImagePath) -> std::io::Result<Vec<u8>> {
+    match src.as_str() {
+        "assets/0123456789abcdef-native.png" | "assets/0123456789abcdef-same.png" => Ok(capture_png(2, 2, true).bytes().to_vec()),
+        "assets/0123456789abcdef-native.jpg" => Ok(include_bytes!("../fixtures/youtube-thumbnail.jpg").to_vec()),
+        "assets/0123456789abcdef-native.gif" => Ok(b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;".to_vec()),
+        _ => Err(std::io::Error::new(std::io::ErrorKind::NotFound, src.as_str())),
+    }
 }

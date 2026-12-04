@@ -692,6 +692,7 @@ ${rules.join("\n")}
   var PARAGRAPH = "p,h1,h2,h3,h4,h5,h6,pre,figcaption,td,th";
   var BLOCK = `${PARAGRAPH},ul,ol,li,blockquote,table,thead,tbody,tfoot,tr,div,figure`;
   var CELL_PADDING_ROUNDING_PX = 1 / 32;
+  var GEOMETRY_TOLERANCE_PX = 1 / 64;
   var SIDES = ["Left", "Top", "Right", "Bottom"];
   function isContentSized(container, actual, probeWidth, contentBox, cache) {
     let contentSized = cache.get(container);
@@ -1202,9 +1203,12 @@ ${rules.join("\n")}
           throw new Error("picture fragment root must contain exactly one img");
         }
         let content;
+        let pictureRect;
         if (raster) content = { kind: "raster" };
         else if (source.roots.length === 1 && element.matches("table")) {
-          content = this.table(element, walker);
+          const table = element;
+          const tableReason = this.tableRasterReason(table);
+          content = tableReason === null ? this.table(table, walker) : { kind: "raster", tableReason };
         } else if (images.length) {
           if (!source.roots.every((root) => root.matches("img") || root.querySelector("img"))) {
             throw new Error("picture fragment roots must contain exactly one img");
@@ -1214,7 +1218,18 @@ ${rules.join("\n")}
           }
           const src = images[0].getAttribute("src");
           if (src === null) throw new Error("picture img is missing src");
-          content = { kind: "picture", src };
+          const picture = this.picture(images[0]);
+          if (picture === null) content = { kind: "raster" };
+          else {
+            pictureRect = picture.rect;
+            content = {
+              kind: "picture",
+              src,
+              opacity: this.opacity(images[0]),
+              crop: picture.crop,
+              cornerRadius: { px: picture.radius }
+            };
+          }
         } else {
           content = { kind: "text", paragraphs: walker.read(source), textEndPx: 0 };
         }
@@ -1228,17 +1243,20 @@ ${rules.join("\n")}
         }
         const bounds = union(rects);
         const hidden = walker.unpainted || source.roots.some((root) => !this.painted(root));
-        const rect = hidden || bounds === null || bounds.w <= 0 || bounds.h <= 0 ? null : bounds;
+        const painted = pictureRect ?? bounds;
+        const rect = hidden || painted === null || painted.w <= 0 || painted.h <= 0 ? null : painted;
         if (content.kind === "text") {
           if (rect === null) content.paragraphs = [];
           else content.textEndPx = walker.place(rect);
         }
+        const box = rect === null || source.ranges.length || source.roots.length !== 1 ? this.emptyBox() : this.box(element);
+        if (rect !== null && images.length && (!raster || imageSlot)) box.ownership = "background";
         const measured = {
           id: source.id,
           rect,
-          box: rect === null || source.ranges.length || source.roots.length !== 1 ? this.emptyBox() : this.box(element),
+          box,
           content,
-          decorations: rect === null || raster ? [] : this.decorations(source)
+          decorations: rect === null || content.kind === "raster" || images.length ? [] : this.decorations(source)
         };
         if (this.fragmentClipsText) this.clipTextFragments.add(measured);
         if (source.roots.length === 1) {
@@ -1589,6 +1607,201 @@ ${rules.join("\n")}
     emptyBox() {
       return { fill: null, border: null, radiusPx: 0, ownership: "shape" };
     }
+    /** The single native-table classifier; raster reasons stay attached to the wire value. */
+    tableRasterReason(table) {
+      if (this.clippedOrTransformed(this.rect(table), table)) return "clippedOrTransformed";
+      const collapsed = this.style(table).borderCollapse === "collapse";
+      const edges = (element) => {
+        const css = this.style(element);
+        return SIDES.map((side) => {
+          const width = px(css[`border${side}Width`], `cell border-${side} width`);
+          const style = css[`border${side}Style`];
+          const color = this.color(css[`border${side}Color`], this.opacity(element));
+          return { hidden: style === "hidden", line: this.painted(element) && width > 0 && !["none", "hidden"].includes(style) && color.a > 0 ? { width, style, color } : null };
+        });
+      };
+      let unsupportedPaint = false;
+      const rows = Array.from(table.rows, (row) => Array.from(row.cells));
+      const lines = rows.map((row) => row.map((cell) => {
+        const css = this.style(cell);
+        unsupportedPaint ||= css.backgroundImage !== "none" || /\binset\b/.test(css.boxShadow) || this.borderImage(cell) || this.clipText(cell) || this.affected(cell);
+        const borders = edges(cell);
+        unsupportedPaint ||= borders.some(({ line }) => line && line.style !== "solid");
+        return borders;
+      }));
+      const structural = collapsed ? [table, ...table.querySelectorAll("tr,thead,tbody,tfoot,col,colgroup")].filter((element) => element.closest("table") === table).map((element) => ({ element, borders: edges(element) })) : [];
+      if (unsupportedPaint || structural.some(({ borders }) => borders.some(({ line }) => line))) {
+        return "unsupportedCellBorders";
+      }
+      if (!this.tableTiles(table)) return "nonTilingCells";
+      const segments = (element) => {
+        const { x, y, w, h } = this.rect(element);
+        return [[x, y, y + h], [y, x, x + w], [x + w, y, y + h], [y + h, x, x + w]];
+      };
+      const hidden = structural.flatMap(({ element, borders }) => borders.flatMap((edge, side) => edge.hidden ? [{ side, segment: segments(element)[side] }] : []));
+      for (const [r, row] of lines.entries()) {
+        for (const [c, cell] of row.entries()) {
+          if (hidden.length) {
+            const sides = segments(rows[r][c]);
+            if (hidden.some(({ side, segment: [at, start, end] }) => cell.some(({ line }, i) => line && i % 2 === side % 2 && Math.abs(sides[i][0] - at) <= GEOMETRY_TOLERANCE_PX && Math.min(sides[i][2], end) - Math.max(sides[i][1], start) > GEOMETRY_TOLERANCE_PX))) {
+              return "unsupportedCellBorders";
+            }
+          }
+          for (const [edge, facing] of [[cell[2], row[c + 1]?.[0]], [cell[3], lines[r + 1]?.[c]?.[1]]]) {
+            if (collapsed && (edge?.hidden && facing?.line || edge?.line && facing?.hidden)) {
+              return "unsupportedCellBorders";
+            }
+            const line = edge?.line, opposite = facing?.line;
+            if (!line || !opposite) continue;
+            if (JSON.stringify(line) !== JSON.stringify(opposite)) return "conflictingCellBorders";
+            if (!collapsed) return "separateCellBorders";
+          }
+        }
+      }
+      return null;
+    }
+    /** Native cells must tile the entire frame. */
+    tableTiles(table) {
+      const frame = this.rect(table);
+      const rows = Array.from(table.rows);
+      const near = (a, b) => Math.abs(a - b) <= GEOMETRY_TOLERANCE_PX;
+      let y = frame.y;
+      const columns = Array.from(rows[0]?.cells ?? [], (cell) => this.rect(cell).w);
+      if (!columns.length || !near(columns.reduce((a, b) => a + b, 0), frame.w)) return false;
+      for (const row of rows) {
+        const rowRect = this.rect(row);
+        if (!near(rowRect.y, y) || !near(rowRect.h, this.rect(row.cells[0]).h) || row.cells.length !== columns.length) return false;
+        let x = frame.x;
+        for (const [i, cell] of Array.from(row.cells).entries()) {
+          const r = this.rect(cell);
+          if (!near(r.x, x) || !near(r.y, y) || !near(r.w, columns[i]) || !near(r.h, rowRect.h)) return false;
+          x += r.w;
+        }
+        if (!near(x, frame.x + frame.w)) return false;
+        y += rowRect.h;
+      }
+      return near(y, frame.y + frame.h);
+    }
+    /** One clip/transform walk for native content, including the starting box. */
+    clippedOrTransformed(painted, start) {
+      const identity = (raw) => {
+        if (!raw || raw === "none") return true;
+        const matrix = raw.match(/^matrix(3d)?\(([^)]*)\)$/);
+        if (!matrix) return false;
+        const expected = matrix[1] ? [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1] : [1, 0, 0, 1, 0, 0];
+        const values = matrix[2].split(",").map(Number);
+        return values.length === expected.length && values.every((value, i) => value === expected[i]);
+      };
+      const neutral = (raw, scale = false) => !raw || raw === "none" || raw.trim().split(/\s+/).every((value) => /^[+-]?(?:\d*\.)?\d+(?:px|%)?$/.test(value) && Number.parseFloat(value) === (scale ? value.endsWith("%") ? 100 : 1 : 0));
+      const unrotated = (raw) => !raw || raw === "none" || /^[+-]?0(?:\.0+)?(?:deg|rad|grad|turn)$/.test(raw.trim().split(/\s+/).at(-1));
+      for (let ancestor = start; ancestor; ancestor = ancestor.parentElement) {
+        const css = this.style(ancestor);
+        if ([css.clipPath, css.maskImage, css.webkitMaskImage, css.filter].some((v) => v && v !== "none") || !identity(css.transform) || !neutral(css.translate) || !unrotated(css.rotate) || !neutral(css.scale, true)) return true;
+        const paintContainment = /(?:^|\s)(?:paint|strict|content)(?:\s|$)/.test(css.contain) || ["auto", "hidden"].includes(css.contentVisibility);
+        const clips = (axis) => paintContainment || ["hidden", "clip", "scroll", "auto"].includes(axis);
+        const clipX = clips(css.overflowX), clipY = clips(css.overflowY);
+        if ((ancestor !== start || !start.matches("img")) && (clipX || clipY)) {
+          const borderBox = this.rect(ancestor);
+          const left = borderBox.x + px(css.borderLeftWidth, "ancestor border-left");
+          const top = borderBox.y + px(css.borderTopWidth, "ancestor border-top");
+          const right = borderBox.x + borderBox.w - px(css.borderRightWidth, "ancestor border-right");
+          const bottom = borderBox.y + borderBox.h - px(css.borderBottomWidth, "ancestor border-bottom");
+          const rounded = [
+            css.borderTopLeftRadius,
+            css.borderTopRightRadius,
+            css.borderBottomRightRadius,
+            css.borderBottomLeftRadius
+          ].some((raw) => raw.trim().split(/\s+/).some((value) => Number.parseFloat(value) !== 0));
+          if (rounded || clipX && (painted.x < left || painted.x + painted.w > right) || clipY && (painted.y < top || painted.y + painted.h > bottom)) return true;
+        }
+        if (ancestor === this.slide) break;
+      }
+      return false;
+    }
+    /** Resolve the replaced content and its content clip exactly once, before capture. */
+    picture(image) {
+      const style = this.style(image);
+      const viewBox = style.getPropertyValue("object-view-box");
+      if (viewBox && viewBox !== "none" || style.content && style.content !== "normal" || [style.overflowX, style.overflowY].some((v) => v && !["clip", "hidden"].includes(v))) return null;
+      const border = this.rect(image);
+      const content = this.contentBox(image);
+      if (content.w <= 0 || content.h <= 0) return { rect: content, crop: null, radius: 0 };
+      const length = (raw, basis) => {
+        const value = raw.trim();
+        if (value === "0") return 0;
+        if (/^[+-]?(?:\d*\.)?\d+(?:px|%)$/.test(value)) {
+          return Number.parseFloat(value) * (value.endsWith("%") ? basis / 100 : 1);
+        }
+        if (value.startsWith("calc(") && value.endsWith(")")) {
+          const terms = value.slice(5, -1).replace(/\s+/g, "").match(/[+-]?(?:\d*\.)?\d+(?:px|%)/g);
+          if (terms && terms.join("").replace(/^\+/, "") === value.slice(5, -1).replace(/\s+/g, "").replace(/^\+/, "")) {
+            return terms.reduce((sum, term) => sum + length(term, basis), 0);
+          }
+        }
+        throw new Error(`Unsupported computed image length: ${raw}`);
+      };
+      const corners = [
+        style.borderTopLeftRadius,
+        style.borderTopRightRadius,
+        style.borderBottomRightRadius,
+        style.borderBottomLeftRadius
+      ].map((raw) => {
+        const parts = raw.trim().match(/calc\([^)]*\)|\S+/g);
+        return [length(parts[0], border.w), length(parts[1] ?? parts[0], border.h)];
+      });
+      const factor = Math.min(1, ...[
+        [border.w, corners[0][0] + corners[1][0]],
+        [border.w, corners[3][0] + corners[2][0]],
+        [border.h, corners[0][1] + corners[3][1]],
+        [border.h, corners[1][1] + corners[2][1]]
+      ].filter(([, sum]) => sum > 0).map(([side, sum]) => side / sum));
+      const insets = [
+        content.x - border.x,
+        content.y - border.y,
+        border.x + border.w - content.x - content.w,
+        border.y + border.h - content.y - content.h
+      ];
+      const inner = corners.map(([rx, ry], i) => [
+        Math.max(0, rx * factor - insets[i === 0 || i === 3 ? 0 : 2]),
+        Math.max(0, ry * factor - insets[i < 2 ? 1 : 3])
+      ]);
+      const radius = inner[0][0];
+      if (inner.some(([rx, ry]) => Math.abs(rx - radius) > 1e-8 || Math.abs(ry - radius) > 1e-8)) return null;
+      const fit = style.objectFit;
+      if (!["fill", "contain", "cover", "none", "scale-down"].includes(fit)) {
+        throw new Error(`Unsupported computed image fit: ${fit}`);
+      }
+      let w = content.w, h = content.h;
+      if (fit !== "fill") {
+        if (!(image.naturalWidth > 0 && image.naturalHeight > 0)) throw new Error("Image has no natural size");
+        const contain = Math.min(w / image.naturalWidth, h / image.naturalHeight);
+        const scale = fit === "cover" ? Math.max(w / image.naturalWidth, h / image.naturalHeight) : fit === "none" ? 1 : fit === "scale-down" ? Math.min(1, contain) : contain;
+        w = image.naturalWidth * scale;
+        h = image.naturalHeight * scale;
+      }
+      const position = style.objectPosition.match(/calc\([^)]*\)|\S+/g);
+      if (position?.length !== 2) throw new Error(`Unsupported computed image position: ${style.objectPosition}`);
+      const offsets = [length(position[0], content.w - w), length(position[1], content.h - h)];
+      const x = content.x + offsets[0], y = content.y + offsets[1];
+      const painted = {
+        x: Math.max(x, content.x),
+        y: Math.max(y, content.y),
+        w: Math.max(0, Math.min(x + w, content.x + content.w) - Math.max(x, content.x)),
+        h: Math.max(0, Math.min(y + h, content.y + content.h) - Math.max(y, content.y))
+      };
+      const cropPx = {
+        l: Math.max(0, content.x - x),
+        t: Math.max(0, content.y - y),
+        r: Math.max(0, x + w - content.x - content.w),
+        b: Math.max(0, y + h - content.y - content.h)
+      };
+      const crop = Object.values(cropPx).some((v) => v > GEOMETRY_TOLERANCE_PX) ? { l: cropPx.l / w, t: cropPx.t / h, r: cropPx.r / w, b: cropPx.b / h } : null;
+      const near = (a, b) => Math.abs(a - b) <= GEOMETRY_TOLERANCE_PX;
+      const fillsContent = near(painted.x, content.x) && near(painted.y, content.y) && near(painted.x + painted.w, content.x + content.w) && near(painted.y + painted.h, content.y + content.h);
+      if (radius > 0 && !fillsContent) return null;
+      if (this.clippedOrTransformed(painted, image)) return null;
+      return { rect: fillsContent ? content : painted, crop, radius };
+    }
     table(table, walker) {
       const rows = Array.from(table.rows);
       const content = {
@@ -1599,7 +1812,7 @@ ${rules.join("\n")}
           cells: Array.from(row.cells, (cell) => {
             const style = this.style(cell);
             const fill = this.fill(cell);
-            const borders = this.borders(cell);
+            const borders = this.borders(cell).map((border) => border && border.color.a > 0 ? border : null);
             if (fill) this.transfer(cell, "background-color");
             borders.forEach((border, index) => {
               if (border) this.transfer(cell, `border-${SIDES[index].toLowerCase()}-color`);

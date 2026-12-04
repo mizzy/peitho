@@ -11747,7 +11747,7 @@ contexts:
             .filter(|fragment| {
                 matches!(
                     fragment.content,
-                    peitho_core::pptx::measure::MeasuredContent::Raster {}
+                    peitho_core::pptx::measure::MeasuredContent::Raster { .. }
                 )
             })
             .enumerate()

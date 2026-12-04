@@ -1,63 +1,26 @@
-//! Editable slide text from checked, layout-relative derivation output.
+//! Editable slide shapes from checked, layout-relative derivation output.
 
 use std::fmt;
 
 use super::{
     capture::{CaptureDiagnostic, DiagnosticKind},
-    design::{Bullet, LayoutParts, ListLevel, Placeholder, Rect, RgbColor},
+    design::{
+        Alpha, Bullet, CornerAdjustment, LayoutParts, ListLevel, Name, Placeholder, Rect, RgbColor,
+        SourceCrop,
+    },
     layout::{
         transform, xml_attribute, xml_text_lossy, BorderInput, BoxInput, ContentOverrides,
         DecorationInput, PageOverrides, ParagraphOverrides, RunOverrides, RunStyleOverrides,
-        SlotGeometry, GROUP,
+        SlotGeometry, SlotGroup, TableOverrides, GROUP,
     },
     links::{LinkTarget, PlainTextReason},
     master::color_xml,
     measure::{DecorationOwnership, MeasurementLocation},
-    package::{MediaKind, Package, SlideHandle},
+    package::{MediaKind, Package, PartWriter, SlideHandle},
 };
-
-/// Content that requires independent shapes beyond a text placeholder.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UnsupportedContent {
-    Table,
-    Picture,
-    Raster,
-    IndependentCodeBlock,
-    NonVerticalTextFlow,
-}
-
-impl fmt::Display for UnsupportedContent {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Table => "table",
-            Self::Picture => "picture",
-            Self::Raster => "raster picture",
-            Self::IndependentCodeBlock => "code block requiring an independent text box",
-            Self::NonVerticalTextFlow => "text fragments outside one vertical flow",
-        })
-    }
-}
-
-/// Shared refusal for content that needs Task 14's independent shapes.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct UnsupportedContentError {
-    pub location: MeasurementLocation,
-    pub content: UnsupportedContent,
-}
-impl fmt::Display for UnsupportedContentError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{}: slide text emission cannot emit {} yet",
-            self.location, self.content
-        )
-    }
-}
-impl std::error::Error for UnsupportedContentError {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SlideEmissionError {
-    UnsupportedContent(UnsupportedContentError),
     MissingPlaceholder { location: MeasurementLocation },
     MissingFrame { location: MeasurementLocation },
     InvalidFragmentLocation { location: MeasurementLocation },
@@ -66,30 +29,21 @@ pub enum SlideEmissionError {
 impl fmt::Display for SlideEmissionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::UnsupportedContent(error) => error.fmt(f),
-            Self::MissingPlaceholder { location } => {
-                write!(
-                    f,
-                    "{location}: text has no placeholder in the attached layout"
-                )
-            }
-            Self::MissingFrame { location } => {
-                write!(f, "{location}: text has no shape frame")
-            }
-            Self::InvalidFragmentLocation { location } => {
-                write!(
-                    f,
-                    "{location}: internal invariant: text requires a fragment location"
-                )
-            }
+            Self::MissingPlaceholder { location } => write!(
+                f,
+                "{location}: content has no placeholder in the attached layout"
+            ),
+            Self::MissingFrame { location } => write!(f, "{location}: text has no shape frame"),
+            Self::InvalidFragmentLocation { location } => write!(
+                f,
+                "{location}: internal invariant: text requires a fragment location"
+            ),
         }
     }
 }
-
 impl std::error::Error for SlideEmissionError {}
 
 /// One emission session retains structured diagnostics across all page copies.
-/// The page is borrowed so its page-number override remains available to callers.
 #[derive(Default)]
 pub(crate) struct SlideEmitter {
     diagnostics: Vec<CaptureDiagnostic>,
@@ -100,114 +54,201 @@ impl SlideEmitter {
         self.diagnostics
     }
 
-    /// Attach a complete text slide to this layout's own handle. All validation
-    /// and XML preparation precede package mutation.
+    /// Resolve every shape/media input before mutating the package. The group
+    /// partition and all style/geometry comparisons belong solely to derivation.
     pub(crate) fn emit<'package>(
         &mut self,
         package: &mut Package<'package>,
         layout: &LayoutParts<'package>,
-        page: &PageOverrides,
+        page: &PageOverrides<std::sync::Arc<super::NativeImage>>,
     ) -> Result<SlideHandle<'package>, SlideEmissionError> {
         let mut shapes = Vec::new();
         for slot in page.slots() {
-            let mut fragments = Vec::new();
-            // Every content variant is examined, even in a slot without a frame.
-            for fragment in slot.fragments() {
-                let unsupported = |content| {
-                    SlideEmissionError::UnsupportedContent(UnsupportedContentError {
-                        location: fragment.location().clone(),
-                        content,
+            let placeholder = || {
+                layout
+                    .placeholders()
+                    .iter()
+                    .find(|p| p.name() == slot.name())
+                    .ok_or_else(|| SlideEmissionError::MissingPlaceholder {
+                        location: MeasurementLocation::slot(
+                            &page.page().key,
+                            page.page().step,
+                            slot.name().as_str(),
+                        ),
                     })
-                };
-                let paragraphs = match fragment.content() {
-                    ContentOverrides::Text { paragraphs } => paragraphs.as_slice(),
-                    ContentOverrides::BoxlessText => &[],
-                    ContentOverrides::Table { .. } => {
-                        return Err(unsupported(UnsupportedContent::Table))
-                    }
-                    ContentOverrides::Picture { .. } => {
-                        return Err(unsupported(UnsupportedContent::Picture))
-                    }
-                    ContentOverrides::Raster { .. } => {
-                        return Err(unsupported(UnsupportedContent::Raster))
-                    }
-                };
-                if fragment.is_code() && slot.fragments().len() > 1 {
-                    return Err(unsupported(UnsupportedContent::IndependentCodeBlock));
-                }
-                fragments.push(TextFragment {
-                    paragraphs,
-                    box_style: fragment.box_style(),
-                    decorations: fragment.decorations(),
-                    location: FragmentLocation::new(fragment.location())?,
-                });
-            }
-            if fragments.is_empty()
-                || (slot.geometry() == SlotGeometry::NoPlaceholder
-                    && fragments
-                        .iter()
-                        .all(|fragment| fragment.paragraphs.is_empty()))
-            {
-                continue;
-            }
-            let location = || {
-                MeasurementLocation::slot(&page.page().key, page.page().step, slot.name().as_str())
             };
-            let placeholder = layout
-                .placeholders()
-                .iter()
-                .find(|p| p.name() == slot.name())
-                .ok_or_else(|| SlideEmissionError::MissingPlaceholder {
-                    location: location(),
-                })?;
-            let transform = match slot.geometry() {
-                SlotGeometry::Inherited => None,
-                SlotGeometry::Override(frame) => Some(frame),
-                SlotGeometry::NoFrame | SlotGeometry::NoPlaceholder => {
-                    return Err(SlideEmissionError::MissingFrame {
-                        location: location(),
-                    });
+            for group in slot.groups() {
+                match group {
+                    SlotGroup::Placeholder { fragments } => {
+                        let fragments = text_fragments(fragments)?;
+                        if fragments.iter().all(|f| f.paragraphs.is_empty())
+                            && slot.geometry() == SlotGeometry::NoPlaceholder
+                        {
+                            continue;
+                        }
+                        let transform = match slot.geometry() {
+                            SlotGeometry::Inherited => None,
+                            SlotGeometry::Override(frame) => Some(frame),
+                            SlotGeometry::NoFrame
+                            | SlotGeometry::NoPlaceholder
+                            | SlotGeometry::Content => {
+                                return Err(SlideEmissionError::MissingFrame {
+                                    location: MeasurementLocation::slot(
+                                        &page.page().key,
+                                        page.page().step,
+                                        slot.name().as_str(),
+                                    ),
+                                })
+                            }
+                        };
+                        shapes.push(Shape::Text(TextShape {
+                            target: TextTarget::Placeholder {
+                                placeholder: placeholder()?,
+                                transform,
+                            },
+                            fragments,
+                        }));
+                    }
+                    SlotGroup::TextBox { fragments, frame } => {
+                        shapes.push(Shape::Text(TextShape {
+                            target: TextTarget::Box {
+                                frame: *frame,
+                                name: slot.name(),
+                            },
+                            fragments: text_fragments(fragments)?,
+                        }))
+                    }
+                    SlotGroup::EmptyText { .. } => (), // Explicit, positionless IR accounting.
+                    SlotGroup::Content { fragment } => {
+                        let location = FragmentLocation::new(fragment.location())?;
+                        match fragment.content() {
+                            ContentOverrides::Table { frame, table } => shapes.push(Shape::Table {
+                                frame: *frame,
+                                table,
+                                location,
+                            }),
+                            ContentOverrides::Picture {
+                                src,
+                                opacity,
+                                crop,
+                                corner,
+                                picture,
+                                ..
+                            } => {
+                                shapes.push(Shape::Picture(PictureShape {
+                                    media: PictureMedia::Native(src),
+                                    transform: picture.transform(),
+                                    placeholder: if picture.inherits_placeholder() {
+                                        Some(placeholder()?)
+                                    } else {
+                                        None
+                                    },
+                                    crop: *crop,
+                                    corner: *corner,
+                                    alt: picture.alt(),
+                                    opacity: *opacity,
+                                    location,
+                                }));
+                            }
+                            ContentOverrides::Raster {
+                                png,
+                                placement,
+                                picture,
+                                ..
+                            } => {
+                                let (transform, inherited, alt) = match picture {
+                                    Some(picture) => (
+                                        picture.transform(),
+                                        if picture.inherits_placeholder() {
+                                            Some(placeholder()?)
+                                        } else {
+                                            None
+                                        },
+                                        picture.alt(),
+                                    ),
+                                    None => (Some(*placement), None, ""),
+                                };
+                                shapes.push(Shape::Picture(PictureShape {
+                                    media: PictureMedia::Capture(png),
+                                    transform,
+                                    placeholder: inherited,
+                                    crop: None,
+                                    corner: CornerAdjustment::ZERO,
+                                    alt,
+                                    opacity: Alpha::OPAQUE,
+                                    location,
+                                }));
+                            }
+                        }
+                    }
                 }
-            };
-            shapes.push(TextShape {
-                placeholder,
-                transform,
-                fragments,
-            });
+            }
         }
-
         let mut diagnostics = Vec::new();
         let mut xml = String::from(GROUP);
         let mut ids = ShapeIds::default();
-        // All representable decoration is below all editable text. Keeping the
-        // box at its original frame also preserves padding above the first line.
-        for shape in &shapes {
-            for fragment in &shape.fragments {
-                if let Some(frame) = fragment.box_style.frame() {
-                    if fragment.box_style.ownership() == DecorationOwnership::Shape
-                        && (fragment.box_style.fill().is_some()
-                            || fragment.box_style.border().is_some())
-                    {
-                        xml.push_str(&box_shape(ids.next(), frame, fragment.box_style));
-                    }
+        // Every fragment's box/decoration is below all slot groups, even when
+        // its editable content is a table or picture instead of text.
+        for slot in page.slots() {
+            for group in slot.groups() {
+                for fragment in group.text_fragments() {
+                    fragment_decoration(&mut xml, &mut ids, fragment);
                 }
-                for decoration in fragment.decorations {
-                    xml.push_str(&decoration_shape(ids.next(), decoration));
+                if let Some(fragment) = group.content_fragment() {
+                    fragment_decoration(&mut xml, &mut ids, fragment);
                 }
             }
         }
-        for shape in shapes {
-            shape.write(&mut xml, ids.next(), &mut diagnostics);
-        }
+
         let handle = package.add_slide(layout.handle(), |writer| {
             let background = page.background().map_or_else(String::new, |png| {
                 let (_, id) = writer.add_media(png.as_slice(), MediaKind::Png);
                 format!("<p:bg><p:bgPr><a:blipFill><a:blip r:embed=\"{id}\"/><a:stretch><a:fillRect/></a:stretch></a:blipFill><a:effectLst/></p:bgPr></p:bg>")
             });
+            for shape in shapes {
+                let id = ids.next();
+                match shape {
+                    Shape::Text(shape) => shape.write(&mut xml, id, &mut diagnostics),
+                    Shape::Table { frame, table, location } => table_xml(&mut xml, id, frame, table, &location, &mut diagnostics),
+                    Shape::Picture(picture) => picture.write(&mut xml, id, writer, &mut diagnostics),
+                }
+            }
             format!("<p:cSld>{background}<p:spTree>{xml}</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>")
         });
         self.diagnostics.extend(diagnostics);
         Ok(handle)
+    }
+}
+
+fn text_fragments(
+    fragments: &[super::layout::FragmentOverrides<super::layout::TextContent>],
+) -> Result<Vec<TextFragment<'_>>, SlideEmissionError> {
+    fragments
+        .iter()
+        .map(|f| {
+            Ok(TextFragment {
+                paragraphs: f.content().paragraphs(),
+                location: FragmentLocation::new(f.location())?,
+            })
+        })
+        .collect()
+}
+
+fn fragment_decoration<C>(
+    xml: &mut String,
+    ids: &mut ShapeIds,
+    fragment: &super::layout::FragmentOverrides<C>,
+) {
+    let box_style = fragment.box_style();
+    if let Some(frame) = box_style.frame() {
+        if box_style.ownership() == DecorationOwnership::Shape
+            && (box_style.fill().is_some() || box_style.border().is_some())
+        {
+            xml.push_str(&box_shape(ids.next(), frame, box_style));
+        }
+    }
+    for decoration in fragment.decorations() {
+        xml.push_str(&decoration_shape(ids.next(), decoration));
     }
 }
 
@@ -228,17 +269,63 @@ impl ShapeIds {
     }
 }
 
-/// A text shape cannot exist without its attached layout's placeholder.
-struct TextShape<'a> {
-    placeholder: &'a Placeholder,
-    transform: Option<Rect>,
-    fragments: Vec<TextFragment<'a>>,
+enum Shape<'a> {
+    Text(TextShape<'a>),
+    Table {
+        frame: Rect,
+        table: &'a TableOverrides,
+        location: FragmentLocation<'a>,
+    },
+    Picture(PictureShape<'a>),
 }
 
+/// Each shape has either its own frame or this attached layout's placeholder.
+enum TextTarget<'a> {
+    Placeholder {
+        placeholder: &'a Placeholder,
+        transform: Option<Rect>,
+    },
+    Box {
+        frame: Rect,
+        name: &'a Name,
+    },
+}
+struct TextShape<'a> {
+    target: TextTarget<'a>,
+    fragments: Vec<TextFragment<'a>>,
+}
 struct TextFragment<'a> {
     paragraphs: &'a [ParagraphOverrides],
-    box_style: &'a BoxInput,
-    decorations: &'a [DecorationInput],
+    location: FragmentLocation<'a>,
+}
+
+/// A signature-checked native image or capture PNG.
+enum PictureMedia<'a> {
+    Native(&'a super::NativeImage),
+    Capture(&'a super::design::PngBytes),
+}
+impl PictureMedia<'_> {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Native(image) => image.bytes(),
+            Self::Capture(png) => png.as_slice(),
+        }
+    }
+    fn kind(&self) -> MediaKind {
+        match self {
+            Self::Native(image) => image.kind(),
+            Self::Capture(_) => MediaKind::Png,
+        }
+    }
+}
+struct PictureShape<'a> {
+    media: PictureMedia<'a>,
+    transform: Option<Rect>,
+    placeholder: Option<&'a Placeholder>,
+    alt: &'a str,
+    opacity: Alpha,
+    crop: Option<SourceCrop>,
+    corner: CornerAdjustment,
     location: FragmentLocation<'a>,
 }
 
@@ -267,12 +354,34 @@ impl<'a> FragmentLocation<'a> {
 
 impl TextShape<'_> {
     fn write(&self, xml: &mut String, id: u32, diagnostics: &mut Vec<CaptureDiagnostic>) {
-        let reference = self.placeholder.reference_xml();
-        let frame = self.transform.map_or_else(
+        let (reference, frame, nonvisual, name) = match &self.target {
+            TextTarget::Placeholder {
+                placeholder,
+                transform: frame,
+            } => (
+                placeholder.reference_xml(),
+                *frame,
+                "<p:cNvSpPr><a:spLocks noGrp=\"1\"/></p:cNvSpPr>",
+                xml_attribute(placeholder.name()).to_string(),
+            ),
+            TextTarget::Box { frame, name } => (
+                String::new(),
+                Some(*frame),
+                "<p:cNvSpPr txBox=\"1\"/>",
+                format!("{} group {id}", xml_attribute(*name)),
+            ),
+        };
+        let frame = frame.map_or_else(
             || "<p:spPr/>".into(),
-            |frame| format!("<p:spPr>{}</p:spPr>", transform(frame)),
+            |frame| {
+                let paint = match self.target {
+                    TextTarget::Placeholder { .. } => "",
+                    TextTarget::Box { .. } => "<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom><a:noFill/><a:ln><a:noFill/></a:ln>",
+                };
+                format!("<p:spPr>{}{paint}</p:spPr>", transform(frame))
+            },
         );
-        xml.push_str(&format!("<p:sp><p:nvSpPr><p:cNvPr id=\"{id}\" name=\"{}\"/><p:cNvSpPr><a:spLocks noGrp=\"1\"/></p:cNvSpPr><p:nvPr>{reference}</p:nvPr></p:nvSpPr>{frame}<p:txBody><a:bodyPr wrap=\"square\" anchor=\"t\" lIns=\"0\" tIns=\"0\" rIns=\"0\" bIns=\"0\"><a:noAutofit/></a:bodyPr><a:lstStyle/>", xml_attribute(self.placeholder.name())));
+        xml.push_str(&format!("<p:sp><p:nvSpPr><p:cNvPr id=\"{id}\" name=\"{name}\"/>{nonvisual}<p:nvPr>{reference}</p:nvPr></p:nvSpPr>{frame}<p:txBody><a:bodyPr wrap=\"square\" anchor=\"t\" lIns=\"0\" tIns=\"0\" rIns=\"0\" bIns=\"0\"><a:noAutofit/></a:bodyPr><a:lstStyle/>"));
         let mut count = 0;
         for fragment in &self.fragments {
             for paragraph in fragment.paragraphs {
@@ -314,6 +423,96 @@ fn paragraph_xml(
         run_xml(xml, run, location.measured, diagnostics);
     }
     xml.push_str("</a:p>");
+}
+
+fn table_xml(
+    xml: &mut String,
+    id: u32,
+    frame: Rect,
+    table: &TableOverrides,
+    location: &FragmentLocation<'_>,
+    diagnostics: &mut Vec<CaptureDiagnostic>,
+) {
+    xml.push_str(&format!("<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id=\"{id}\" name=\"Table {id}\"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x=\"{}\" y=\"{}\"/><a:ext cx=\"{}\" cy=\"{}\"/></p:xfrm><a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/table\"><a:tbl><a:tblPr/><a:tblGrid>", frame.x, frame.y, frame.width, frame.height));
+    for column in table.columns() {
+        xml.push_str(&format!("<a:gridCol w=\"{}\"/>", column.get()));
+    }
+    xml.push_str("</a:tblGrid>");
+    for row in table.rows() {
+        // DrawingML treats this measured height as a minimum. No compensation
+        // is applied for a tall line or the cell's measured first-line inset.
+        xml.push_str(&format!("<a:tr h=\"{}\">", row.height().get()));
+        for cell in row.cells() {
+            xml.push_str("<a:tc><a:txBody><a:bodyPr wrap=\"square\" lIns=\"0\" tIns=\"0\" rIns=\"0\" bIns=\"0\"><a:noAutofit/></a:bodyPr><a:lstStyle/>");
+            if cell.paragraphs().is_empty() {
+                xml.push_str("<a:p/>");
+            } else {
+                for paragraph in cell.paragraphs() {
+                    paragraph_xml(xml, paragraph, location, diagnostics);
+                }
+            }
+            let [l, t, r, b] = cell.padding();
+            xml.push_str(&format!(
+                "</a:txBody><a:tcPr marL=\"{}\" marT=\"{}\" marR=\"{}\" marB=\"{}\" anchor=\"t\">",
+                l.get(),
+                t.get(),
+                r.get(),
+                b.get()
+            ));
+            for (tag, index) in [("lnL", 0), ("lnR", 2), ("lnT", 1), ("lnB", 3)] {
+                xml.push_str(&border_tag(cell.borders()[index].as_ref(), tag));
+            }
+            xml.push_str(&fill(cell.fill()));
+            xml.push_str("</a:tcPr></a:tc>");
+        }
+        xml.push_str("</a:tr>");
+    }
+    xml.push_str("</a:tbl></a:graphicData></a:graphic></p:graphicFrame>");
+}
+
+impl PictureShape<'_> {
+    fn write(
+        &self,
+        xml: &mut String,
+        id: u32,
+        writer: &mut PartWriter<'_, '_>,
+        diagnostics: &mut Vec<CaptureDiagnostic>,
+    ) {
+        let (_, relationship) = writer.add_media(self.media.bytes(), self.media.kind());
+        let reference = self
+            .placeholder
+            .map_or_else(String::new, Placeholder::reference_xml);
+        let alt = xml_text_lossy(self.alt, |characters| {
+            if !characters.is_empty() {
+                diagnostics.push(CaptureDiagnostic {
+                    location: self.location.measured.clone(),
+                    kind: DiagnosticKind::ForbiddenXmlCharacters { characters },
+                });
+            }
+        });
+        let frame = self.transform.map_or_else(String::new, transform);
+        let alpha = if self.opacity.get() == 100000 {
+            String::new()
+        } else {
+            format!("<a:alphaModFix amt=\"{}\"/>", self.opacity.get())
+        };
+        let crop = self.crop.map_or_else(String::new, |crop| {
+            let [l, t, r, b] = crop.sides();
+            format!(
+                "<a:srcRect l=\"{}\" t=\"{}\" r=\"{}\" b=\"{}\"/>",
+                l.get(),
+                t.get(),
+                r.get(),
+                b.get()
+            )
+        });
+        let geometry = if self.corner.get() == 0 {
+            "<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom>".into()
+        } else {
+            format!("<a:prstGeom prst=\"roundRect\"><a:avLst><a:gd name=\"adj\" fmla=\"val {}\"/></a:avLst></a:prstGeom>",self.corner.get())
+        };
+        xml.push_str(&format!("<p:pic><p:nvPicPr><p:cNvPr id=\"{id}\" name=\"Picture {id}\" descr=\"{alt}\"/><p:cNvPicPr><a:picLocks noChangeAspect=\"1\"/></p:cNvPicPr><p:nvPr>{reference}</p:nvPr></p:nvPicPr><p:blipFill><a:blip r:embed=\"{relationship}\">{alpha}</a:blip>{crop}<a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr>{frame}{geometry}<a:noFill/><a:ln><a:noFill/></a:ln></p:spPr></p:pic>"));
+    }
 }
 
 fn paragraph_properties(paragraph: &ParagraphOverrides) -> String {
@@ -463,11 +662,15 @@ fn fill(color: Option<RgbColor>) -> String {
 }
 
 fn border(border: Option<&BorderInput>) -> String {
+    border_tag(border, "ln")
+}
+
+fn border_tag(border: Option<&BorderInput>, tag: &str) -> String {
     border.map_or_else(
-        || "<a:ln><a:noFill/></a:ln>".into(),
+        || format!("<a:{tag}><a:noFill/></a:{tag}>"),
         |border| {
             format!(
-                "<a:ln w=\"{}\">{}<a:prstDash val=\"solid\"/></a:ln>",
+                "<a:{tag} w=\"{}\">{}<a:prstDash val=\"solid\"/></a:{tag}>",
                 border.width().get(),
                 fill(Some(border.color()))
             )

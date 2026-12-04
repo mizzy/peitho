@@ -405,11 +405,16 @@ fn assert_converted_native_content() {
     let captured = planned_capture(&deck, &measured);
     let derived = layout::derive(&captured).unwrap().0;
     let page = &derived.pages()[0];
-    let ContentOverrides::Table { table, .. } = &page.slots()[1].fragments()[0].content() else {
+    let ContentOverrides::Table { table, .. } = &page.slots()[1]
+        .content_fragments()
+        .next()
+        .unwrap()
+        .content()
+    else {
         panic!("table retained")
     };
     assert_eq!(table.columns()[0].get(), 2859881);
-    assert_eq!(table.rows()[0].height().get(), 347663);
+    assert_eq!(table.rows()[0].height().get(), 347662);
     assert_eq!(table.rows()[0].cells()[0].padding()[0].get(), 11906);
     assert_eq!(
         table.rows()[0].cells()[0].borders()[1]
@@ -420,16 +425,30 @@ fn assert_converted_native_content() {
         14288
     );
     assert_eq!(
-        page.slots()[2].fragments()[0].box_style().radius().get(),
+        page.slots()[2]
+            .text_fragments()
+            .next()
+            .unwrap()
+            .box_style()
+            .radius()
+            .get(),
         42863
     );
     assert!(matches!(
-        page.slots()[3].fragments()[0].content(),
+        page.slots()[3]
+            .content_fragments()
+            .next()
+            .unwrap()
+            .content(),
         ContentOverrides::Picture { .. }
     ));
     let ContentOverrides::Raster {
         frame, placement, ..
-    } = &page.slots()[3].fragments()[1].content()
+    } = &page.slots()[3]
+        .content_fragments()
+        .nth(1)
+        .unwrap()
+        .content()
     else {
         panic!("raster retained")
     };
@@ -439,8 +458,7 @@ fn assert_converted_native_content() {
         *placement, *frame,
         "ink clip survives separately from border box"
     );
-    // A text-only slot still retains its independent decorations. Mixing it
-    // with the native table above is refused before text-flow positioning.
+    // Text retains independent decoration alongside native content shapes.
     let deck = m::render("# Quote\n\n> Quote.\n");
     let mut measured = m::measurement(vec![m::page(
         "quote",
@@ -453,7 +471,10 @@ fn assert_converted_native_content() {
     let captured = planned_capture(&deck, &measured);
     let derived = layout::derive(&captured).unwrap().0;
     assert_eq!(
-        derived.pages()[0].slots()[1].fragments()[0]
+        derived.pages()[0].slots()[1]
+            .text_fragments()
+            .next()
+            .unwrap()
             .decorations()
             .len(),
         1
