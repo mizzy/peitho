@@ -7,6 +7,7 @@ import type { PptxCaptureClip } from "../../../bindings/PptxCaptureClip";
 import type { PptxDecorationDiagnostic } from "../../../bindings/PptxDecorationDiagnostic";
 import type { PptxBackgroundPreparation } from "../../../bindings/PptxBackgroundPreparation";
 import type { PptxRasterPreparation } from "../../../bindings/PptxRasterPreparation";
+import type { Rect } from "../../../bindings/Rect";
 
 export type { PptxPageIdentity, PptxRasterIdentity, PptxCaptureClip,
   PptxDecorationDiagnostic, PptxBackgroundPreparation, PptxRasterPreparation };
@@ -111,7 +112,8 @@ function findPage(state: CaptureState, identity: PptxPageIdentity): RecordedPage
 function rectValues(rect: DOMRect): number[] { return [rect.left, rect.top, rect.width, rect.height]; }
 
 /** Snapshot while measuring, including node identity and both axes of content geometry. */
-export function recordCaptureGuard(page: RecordedPage, label: string, source: Element | Range, shallow = false): void {
+export function recordCaptureGuard(page: RecordedPage, label: string, source: Element | Range, shallow = false,
+  nativeFrame?: () => Rect | null): void {
   const element = source instanceof Element ? source : null;
   const range = element ? element.ownerDocument.createRange() : source as Range;
   if (element) range.selectNodeContents(element);
@@ -132,11 +134,21 @@ export function recordCaptureGuard(page: RecordedPage, label: string, source: El
   const expected = nodes.map((node) => ({ node, parent: node.parentNode,
     data: node.nodeType === Node.TEXT_NODE || node.nodeType === Node.COMMENT_NODE ? node.nodeValue : null,
     annotations: node instanceof Element ? new Map(Array.from(node.attributes, ({ name, value }) => [name, value])) : null }));
-  const read = (): number[][] => [
-    ...(element ? [rectValues(element.getBoundingClientRect())] : []),
-    ...(element === page.slide ? [[page.slide.scrollWidth, page.slide.scrollHeight]] : []),
-    ...(shallow ? [] : Array.from(range.getClientRects(), rectValues))
-  ];
+  const read = (): number[][] => {
+    let frame: Rect | null | undefined;
+    try { frame = nativeFrame?.(); }
+    catch (error) {
+      fail("PptxCaptureLayoutError", `${label}: capture changed measured layout; native frame is invalid: ${String(error)}`);
+    }
+    return [
+      // Native tables use the same cell-grid geometry as the wire. Keep the DOM
+      // border-box snapshot too: capture owns paint beyond the grid's outer edges.
+      ...(frame ? [[frame.x, frame.y, frame.w, frame.h]] : []),
+      ...(element ? [rectValues(element.getBoundingClientRect())] : []),
+      ...(element === page.slide ? [[page.slide.scrollWidth, page.slide.scrollHeight]] : []),
+      ...(shallow ? [] : Array.from(range.getClientRects(), rectValues))
+    ];
+  };
   page.guards.push({ label, read, before: read(), checkNodes() {
     for (const { node, parent: expectedParent, data, annotations } of expected) {
       if (!node.isConnected || node.parentNode !== expectedParent || (!shallow && !page.slide.contains(node))
@@ -202,12 +214,16 @@ function allowAttribute(page: RecordedPage, element: Element, name: string): voi
   allowed.set(name, element.getAttribute(name));
 }
 
+function disableTransitions(style: CSSStyleDeclaration): void {
+  // Running transitions outrank even inline !important. Disabling the transition
+  // itself makes capture paint changes and probes immediate; animations are untouched.
+  style.setProperty("transition", "none", "important");
+}
+
 function set(page: RecordedPage, element: Element, property: string, value: string): void {
   const style = (element as HTMLElement | SVGElement).style;
   if (!style) fail("PptxCaptureDomError", `cannot style measured ${element.tagName}`);
-  // Running transitions outrank even inline !important. Do this before every
-  // paint mutation and leave it disabled on restore; animations are untouched.
-  style.setProperty("transition", "none", "important");
+  disableTransitions(style);
   style.setProperty(property, value, "important");
   allowAttribute(page, element, "style");
 }
@@ -347,6 +363,40 @@ function stylesheet(page: RecordedPage, rules: string[]): HTMLStyleElement {
 
 function styleRules(node: HTMLStyleElement): string {
   return Array.from(node.sheet?.cssRules ?? [], (rule) => rule.cssText).join("\n");
+}
+
+/** A synchronous probe uses capture's transition suppression and first CSS layer. */
+export function withoutPptxTransitions<T>(page: RecordedPage, run: () => T): T {
+  const doc = page.slide.ownerDocument;
+  const declaration = doc.createElement("span").style;
+  disableTransitions(declaration);
+  const injected = stylesheet(page, [`*, ::before, ::after, ::marker { ${declaration.cssText} }`]);
+  const originals = new Map<Element, string>();
+  const flush = (): void => { doc.documentElement.getBoundingClientRect(); };
+  try {
+    // Inline !important outranks even the first layer. Preserve complete style
+    // attributes so probing cannot rewrite authored shorthand/longhand values.
+    for (const element of doc.querySelectorAll<HTMLElement | SVGElement>("[style]")) {
+      const style = element.style;
+      if (!style || !Array.from(style).some(property => (property === "transition" || property.startsWith("transition-"))
+        && style.getPropertyPriority(property) === "important")) continue;
+      originals.set(element, element.getAttribute("style")!);
+      disableTransitions(style);
+    }
+    flush();
+    return run();
+  } finally {
+    try {
+      // The probe has restored its attribute. Commit those final values while
+      // transitions are still disabled, then restore the original cascade.
+      flush();
+    } finally {
+      for (const [element, original] of originals) element.setAttribute("style", original);
+      injected.remove();
+      page.styleNodes.delete(injected);
+    }
+    flush();
+  }
 }
 
 /** Terminal paint-only mutation of one measured page. Returns JSON for CDP. */

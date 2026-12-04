@@ -452,6 +452,10 @@ fn chrome_mixed_shapes(
                     fact.kind = 'pic';
                 } else if (root.matches('table')) {
                     fact.kind = 'graphicFrame';
+                    const cells = Array.from(root.rows).flatMap(row=>Array.from(row.cells,c=>c.getBoundingClientRect()));
+                    const l = Math.min(...cells.map(c=>c.left)), t = Math.min(...cells.map(c=>c.top));
+                    const r = Math.max(...cells.map(c=>c.right)), b = Math.max(...cells.map(c=>c.bottom));
+                    fact.frame = [emu(l-origin.left),emu(t-origin.top),emu(r-l),emu(b-t)];
                     fact.columns = Array.from(root.rows[0].cells,c=>emu(c.getBoundingClientRect().width));
                     fact.rows = Array.from(root.rows,r=>emu(r.getBoundingClientRect().height));
                     fact.cells = Array.from(root.rows).flatMap(r=>Array.from(r.cells,c=>anchor(c)));
@@ -1283,8 +1287,9 @@ fn pptx_package_dump() {
             let captured = cdp::execute_pptx_capture(client, plan, deadline)?;
             let (derived, derivation_diagnostics) =
                 layout::derive(&captured).map_err(|error| miette::miette!("{error}"))?;
-            let output = build(&pptx_image_bytes(&out, &derived)?)
-                .map_err(|error| miette::miette!("{error}"))?;
+            // Loading keeps each page's retained IR notes attached to its assets.
+            let loaded_pages = pptx_image_bytes(&out, &derived)?;
+            let output = build(&loaded_pages).map_err(|error| miette::miette!("{error}"))?;
             let (bytes, emission_diagnostics) = (output.bytes, output.diagnostics);
             fs::write(out.join("deck.pptx"), bytes).into_diagnostic()?;
             for diagnostic in captured
@@ -2074,4 +2079,296 @@ pub(super) fn run_unloadable_font_probe() {
         }
         Ok(())
     }).unwrap();
+}
+
+fn links_numbers_notes_fixture_path(final_mode: bool) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/pptx-links-numbers-notes")
+        .join(if final_mode {
+            "deck-final.md"
+        } else {
+            "deck.md"
+        })
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ChromeTableGrid {
+    key: String,
+    step: usize,
+    frame: [i64; 4],
+    paint: PptxTestClip,
+    before_end: i64,
+    after_top: i64,
+}
+
+#[test]
+fn pptx_links_numbers_notes_fixture_builds_with_system_fonts() {
+    for final_mode in [false, true] {
+        let path = links_numbers_notes_fixture_path(final_mode);
+        let artifacts = build_cli_artifacts(&path, BuildTarget::Public).unwrap();
+        let html = peitho_core::render_pptx_measure_document(&artifacts.rendered).unwrap();
+        // Pulldown escapes brackets in hrefs, preserving percent signs and hashes.
+        for href in [
+            "https://example.com/a%5B1%5D?q=%5Bx%5D",
+            "https://example.com/%zz",
+            "https://example.com/#a#b",
+        ] {
+            assert!(
+                html.contains(&format!("href=\"{href}\"")),
+                "missing rendered href {href}"
+            );
+        }
+        assert!(!html.contains("Speaker line one."));
+        assert_eq!(
+            artifacts.rendered.slides()[0].notes(),
+            Some("Speaker line one.\n\nSpeaker line three.")
+        );
+        assert!(artifacts.rendered.slides()[1].page_number_hidden());
+        assert_eq!(artifacts.rendered.slides()[0].reveal_steps(), 1);
+        assert_eq!(artifacts.rendered.slides().len(), 3);
+        assert!(!html.contains("fonts.googleapis.com"));
+    }
+    let steps = fs::read_to_string(links_numbers_notes_fixture_path(false)).unwrap();
+    let final_source = fs::read_to_string(links_numbers_notes_fixture_path(true)).unwrap();
+    assert_eq!(
+        steps.replacen("public_reveal: steps", "public_reveal: final", 1),
+        final_source
+    );
+}
+
+#[test]
+#[ignore = "requires real Chrome; verifies links, page-number geometry, and IR notes in steps and final modes"]
+fn pptx_links_numbers_notes_preserve_chrome_facts_in_both_modes() {
+    use peitho_core::pptx::{
+        build,
+        capture::{CapturePlan, DiagnosticKind},
+        layout,
+        measure::{validate_measurement, MeasurementLocation, PptxMeasurement},
+    };
+    use std::io::Read;
+    const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let chrome =
+        chrome_test_util::test_chrome_path().expect("Chrome is required for links/numbers/notes");
+    for final_mode in [false, true] {
+        let artifacts = build_cli_artifacts(
+            &links_numbers_notes_fixture_path(final_mode),
+            BuildTarget::Public,
+        )
+        .unwrap();
+        let html = peitho_core::render_pptx_measure_document(&artifacts.rendered).unwrap();
+        assert!(!html.contains("Speaker line one."));
+        let workspace = tempfile::tempdir().unwrap();
+        write_export_workspace(
+            &test_output_root(workspace.path(), &artifacts),
+            &artifacts,
+            "index.html",
+            &html,
+        )
+        .unwrap();
+        let profile = tempfile::tempdir().unwrap();
+        let url = file_url(&workspace.path().join("index.html")).unwrap();
+        run_chrome_cdp_with_timeout(&chrome,profile.path(),CHROME_ONE_SHOT_TIMEOUT,CdpExportKind::Pptx,|client,deadline| {
+            let ratio = artifacts.rendered.settings().aspect_ratio();
+            client.set_device_metrics(cdp::DeviceMetrics::new(ratio.width(),ratio.height(),1.0)?,deadline)?;
+            client.page_enable(deadline)?;
+            client.page_navigate(&url,deadline)?;
+            client.wait_for_attribute_ready("data-peitho-pptx-ready","PPTX links/numbers/notes",deadline)?;
+            let json: String = client.evaluate_json("document[Symbol.for('peitho.pptx.measure')]({timeoutMs:30000})",deadline)?;
+            let measured: PptxMeasurement = serde_json::from_str(&json).into_diagnostic()?;
+            // Independent DOM facts: native geometry comes from the cell union,
+            // while the whole table paint (including the half-border outside it)
+            // must disappear from the background PNG.
+            let table_facts: Vec<ChromeTableGrid> = client.evaluate_json(r#"Array.from(document.querySelectorAll('section.peitho-slide[data-slide-key="links"]')).map(slide => {
+                const table = slide.querySelector('table[data-peitho-frag="body:2"]');
+                const origin = slide.getBoundingClientRect(), box = table.getBoundingClientRect();
+                const cells = Array.from(table.rows).flatMap(row=>Array.from(row.cells,c=>c.getBoundingClientRect()));
+                const l = Math.min(...cells.map(c=>c.left)), t = Math.min(...cells.map(c=>c.top));
+                const r = Math.max(...cells.map(c=>c.right)), b = Math.max(...cells.map(c=>c.bottom));
+                return {key:slide.dataset.slideKey,step:Number(slide.dataset.peithoStep),
+                    frame:[l-origin.left,t-origin.top,r-l,b-t].map(px=>Math.round(px*9525)),
+                    paint:{x:box.left-origin.left,y:box.top-origin.top,width:box.width,height:box.height},
+                    before_end:Math.round((table.previousElementSibling.getBoundingClientRect().bottom-origin.top)*9525),
+                    after_top:Math.round((table.nextElementSibling.getBoundingClientRect().top-origin.top)*9525)};
+            })"#,deadline)?;
+            assert_eq!(table_facts.len(),if final_mode {1} else {2});
+            for page in measured.pages.iter().filter(|page| page.key == "links") {
+                let table = page.slots.iter().flat_map(|slot| &slot.fragments).find(|fragment| fragment.id == "body:2").expect("links table fragment");
+                let peitho_core::pptx::measure::MeasuredContent::Table { rows, .. } = &table.content else {
+                    panic!("links table must stay native at step {}: {:?}", page.step, table.content);
+                };
+                assert!(rows[0].cells.iter().all(|cell| cell.fill.as_ref().is_some_and(|fill| (fill.r,fill.g,fill.b,fill.a)==(238,243,248,1.0))), "filled header must stay native");
+                let fact = table_facts.iter().find(|f| f.key==page.key && f.step==page.step).unwrap();
+                let rect = table.rect.unwrap();
+                for (actual,expected) in [rect.x,rect.y,rect.w,rect.h].map(|px|(px*9525.0).round() as i64).into_iter().zip(fact.frame) {
+                    assert_emu_near(actual,expected,"measured table cell grid");
+                }
+                assert_eq!(rect.x-fact.paint.x,0.5,"collapsed left half-border");
+                assert_eq!(rect.y-fact.paint.y,0.5,"collapsed top half-border");
+                assert_eq!(fact.paint.width-rect.w,1.0,"collapsed horizontal half-borders");
+                assert_eq!(fact.paint.height-rect.h,1.0,"collapsed vertical half-borders");
+            }
+            // Independent pseudo-style facts before capture hides the numbers.
+            let facts: Vec<(String,usize,Option<[i64;4]>)> = client.evaluate_json(r#"Array.from(document.querySelectorAll('section.peitho-slide')).map(slide => {
+                const key = slide.dataset.slideKey;
+                const step = Number(slide.dataset.peithoStep);
+                if (!slide.hasAttribute('data-peitho-page-number')) return [key,step,null];
+                const s = getComputedStyle(slide,'::after');
+                const root = getComputedStyle(slide);
+                const px = value => parseFloat(value);
+                const l = px(s.paddingLeft) + px(s.borderLeftWidth);
+                const r = px(s.paddingRight) + px(s.borderRightWidth);
+                const t = px(s.paddingTop) + px(s.borderTopWidth);
+                const b = px(s.paddingBottom) + px(s.borderBottomWidth);
+                return [key,step,[px(root.borderLeftWidth)+px(s.left)+px(s.marginLeft)+l,
+                    px(root.borderTopWidth)+px(s.top)+px(s.marginTop)+t,
+                    px(s.width)-l-r,px(s.height)-t-b].map(value=>Math.round(value*9525))];
+            })"#,deadline)?;
+            assert_eq!(measured.pages.len(),if final_mode {3} else {4});
+            assert_eq!(facts.len(),measured.pages.len());
+            for (page,(key,step,fact)) in measured.pages.iter().zip(&facts) {
+                assert_eq!((&page.key,page.step),(key,*step));
+                assert_eq!(page.page_number.is_some(),fact.is_some());
+                if let (Some(number),Some(fact)) = (&page.page_number,fact) {
+                    let logical = if key == "links" { "1" } else { "3" };
+                    assert_eq!(number.text.prefix, format!("Day {logical} · "));
+                    assert_eq!(number.text.number, logical);
+                    assert_eq!(number.text.suffix, "");
+                    let rect = number.rect;
+                    for (actual,expected) in [rect.x,rect.y,rect.w,rect.h].map(|px|(px*9525.0).round() as i64).into_iter().zip(fact) {
+                        assert!((actual-expected).abs()<=PPTX_ANCHOR_TOLERANCE_EMU,"{key} step {step}: measured {actual}, Chrome {expected}");
+                    }
+                }
+            }
+            let plan = CapturePlan::new(validate_measurement(&artifacts.rendered,&measured).map_err(cdp::measurement_error)?,1.0).map_err(cdp::measurement_error)?;
+            let captured = cdp::execute_pptx_capture(client,plan,deadline)?;
+            for fact in &table_facts {
+                let (_,background) = captured.images.backgrounds().iter().find(|(id,_)| id.key==fact.key && id.step==fact.step).unwrap();
+                let pixels = PptxTestPixels::decode(background.png.bytes())?;
+                let scale = f64::from(pixels.width)/measured.canvas.w;
+                // One extra pixel includes antialiasing beyond every outer edge.
+                // This checks every cell border and the header fill, not just ink
+                // inside the smaller native frame.
+                for y in (fact.paint.y*scale).floor() as u32-1..((fact.paint.y+fact.paint.height)*scale).ceil() as u32+1 {
+                    for x in (fact.paint.x*scale).floor() as u32-1..((fact.paint.x+fact.paint.width)*scale).ceil() as u32+1 {
+                        assert_eq!(pixels.pixel(x,y),[255,255,255,255],"table paint remains in background: {} step {} at {x},{y}",fact.key,fact.step);
+                    }
+                }
+            }
+            let plain: Vec<_> = captured.diagnostics.iter().filter(|d|matches!(d.kind,DiagnosticKind::PlainTextLink{..})).collect();
+            assert_eq!(plain.len(),7,"{plain:?}");
+            for expected in ["../table", "#table"] {
+                assert!(plain.iter().any(|diagnostic| {
+                    matches!(&diagnostic.location, MeasurementLocation::Fragment { key, slot, fragment, .. } if key == "links" && slot == "body" && fragment == "body:2")
+                        && matches!(&diagnostic.kind, DiagnosticKind::PlainTextLink { href, .. } if href == expected)
+                }), "missing table link diagnostic for {expected}: {plain:?}");
+            }
+            for (i,diagnostic) in plain.iter().enumerate() {
+                let DiagnosticKind::PlainTextLink{href,reason} = &diagnostic.kind else {panic!("plain link")};
+                let MeasurementLocation::Fragment{key,slot,fragment,..} = &diagnostic.location else {panic!("fragment location")};
+                assert_eq!(key,"links");
+                assert!(plain.iter().skip(i+1).all(|other| {
+                    let same_fragment = matches!(&other.location,MeasurementLocation::Fragment{key:k,slot:s,fragment:f,..} if k==key && s==slot && f==fragment);
+                    !same_fragment || other.kind != (DiagnosticKind::PlainTextLink{href:href.clone(),reason:*reason})
+                }));
+                assert!(peitho::labels::render_pptx_diagnostic(diagnostic,LabelStyle::PLAIN).contains("note:"));
+            }
+            let (derived,_) = layout::derive(&captured).map_err(|e|miette::miette!("{e}"))?;
+            let loaded_pages = pptx_image_bytes(workspace.path(),&derived)?;
+            let output = build(&loaded_pages).map_err(|e|miette::miette!("{e}"))?;
+            pptx_package_support::assert_package_valid(&output.bytes).map_err(|e|miette::miette!("{e}"))?;
+            let mut zip = zip::ZipArchive::new(io::Cursor::new(&output.bytes)).into_diagnostic()?;
+            let mut read = |name: &str| {
+                let mut text = String::new();
+                zip.by_name(name).unwrap().read_to_string(&mut text).unwrap();
+                text
+            };
+            let layout = read("ppt/slideLayouts/slideLayout1.xml");
+            let layout = roxmltree::Document::parse(&layout).unwrap();
+            let mut note_index = 0;
+            for (i,(page,(_,_,fact))) in measured.pages.iter().zip(&facts).enumerate() {
+                let physical = i+1;
+                let slide = read(&format!("ppt/slides/slide{physical}.xml"));
+                let doc = roxmltree::Document::parse(&slide).unwrap();
+                let number = doc.descendants().find(|n|n.has_tag_name("sp") && n.descendants().any(|n|n.has_tag_name("ph") && n.attribute("type")==Some("sldNum")));
+                assert_eq!(number.is_some(),page.key!="hidden");
+                if let Some(number) = number {
+                    assert_eq!(number.descendants().any(|n|n.has_tag_name("fld")),final_mode);
+                    let text: String = number.descendants().filter(|n|n.has_tag_name("t")).filter_map(|n|n.text()).collect();
+                    let logical = if page.key=="links" {"1"} else {"3"};
+                    assert_eq!(text,format!("Day {logical} · {logical}"));
+                    if final_mode {
+                        let field = number.descendants().find(|n|n.has_tag_name("fld")).unwrap();
+                        assert_eq!(field.descendants().find(|n|n.has_tag_name("t")).unwrap().text(),Some(logical));
+                        let children: Vec<_> = field.parent().unwrap().children().filter(|n|n.has_tag_name("r") || n.has_tag_name("fld")).collect();
+                        assert!(children[0].has_tag_name("r"));
+                        assert_eq!(children[0].descendants().find(|n|n.has_tag_name("t")).unwrap().text(),Some(format!("Day {logical} · ").as_str()));
+                        assert_eq!(children[1],field);
+                    }
+                    for (actual,expected) in xml_shape_frame(number,&layout).into_iter().zip(fact.unwrap()) {
+                        assert!((actual-expected).abs()<=PPTX_ANCHOR_TOLERANCE_EMU,"{page:?}: emitted {actual}, Chrome {expected}");
+                    }
+                }
+                let relationships = read(&format!("ppt/slides/_rels/slide{physical}.xml.rels"));
+                let rels = roxmltree::Document::parse(&relationships).unwrap();
+                if page.key=="links" {
+                    let targets: Vec<_> = rels.descendants().filter(|n|n.attribute("Type")==Some(&format!("{R}/hyperlink"))).map(|n| {assert_eq!(n.attribute("TargetMode"),Some("External")); n.attribute("Target").unwrap()}).collect();
+                    for expected in ["https://example.com/body","mailto:speaker@example.com","https://example.com/cell","mailto:cell@example.com","tel:+1234",
+                        "https://example.com/a%5B1%5D?q=%5Bx%5D","https://example.com/%25zz","https://example.com/#a%23b"] { assert!(targets.contains(&expected),"missing {expected}"); }
+                    assert!(targets.iter().all(|t|t.starts_with("https:") || t.starts_with("mailto:") || t.starts_with("tel:")));
+                    let links: Vec<_> = doc.descendants().filter(|n|n.has_tag_name("hlinkClick")).collect();
+                    assert!(links.len()>=8);
+                    for link in links {
+                        assert!(link.attribute((R,"id")).is_some_and(|id|!id.is_empty()));
+                        assert!(link.descendants().any(|n|n.has_tag_name(("http://schemas.microsoft.com/office/drawing/2018/hyperlinkcolor","hlinkClr")) && n.attribute("val")==Some("tx")));
+                    }
+                    let table = doc.descendants().find(|n|n.has_tag_name("tbl")).unwrap();
+                    assert_eq!(table.descendants().filter(|n|n.has_tag_name("hlinkClick")).count(),2);
+                    let graphic = table.ancestors().find(|n|n.has_tag_name("graphicFrame")).unwrap();
+                    let frame = xml_shape_frame(graphic,&layout);
+                    let fact = table_facts.iter().find(|f|f.key==page.key && f.step==page.step).unwrap();
+                    for (actual,expected) in frame.into_iter().zip(fact.frame) {
+                        assert_emu_near(actual,expected,"emitted table cell grid");
+                    }
+                    let sum = |tag: &str,attr: &str| table.descendants().filter(|n|n.has_tag_name(tag))
+                        .map(|n|n.attribute(attr).unwrap().parse::<i64>().unwrap()).sum::<i64>();
+                    assert_eq!(sum("gridCol","w"),frame[2],"grid columns must fill the frame");
+                    assert_eq!(sum("tr","h"),frame[3],"grid rows must fill the frame");
+                    let before = graphic.prev_siblings().find(|n|n.has_tag_name("sp")).unwrap();
+                    let after = graphic.next_siblings().find(|n|n.has_tag_name("sp")).unwrap();
+                    let before = xml_shape_frame(before,&layout);
+                    let after = xml_shape_frame(after,&layout);
+                    assert_emu_near(frame[1]-before[1]-before[3],fact.frame[1]-fact.before_end,"text end to table grid gap");
+                    assert_emu_near(after[1]-frame[1]-frame[3],fact.after_top-fact.frame[1]-fact.frame[3],"table grid to following text gap");
+                    // DrawingML centres these outer cell strokes on the grid edge.
+                    for cell in table.descendants().filter(|n|n.has_tag_name("tc")) {
+                        for tag in ["lnL","lnT","lnR","lnB"] {
+                            let line = cell.descendants().find(|n|n.has_tag_name(tag)).unwrap();
+                            assert_emu_near(line.attribute("w").unwrap().parse().unwrap(),9525,"cell border width");
+                        }
+                    }
+                    if page.step==1 {
+                        let later = doc.descendants().find(|n|n.has_tag_name("sp") && n.descendants().any(|n|n.has_tag_name("t") && n.text()==Some("Later"))).unwrap();
+                        assert!(later.descendants().any(|n|n.has_tag_name("hlinkClick")));
+                    }
+                }
+                let notes_rel = rels.descendants().find(|n|n.attribute("Type")==Some(&format!("{R}/notesSlide")));
+                if page.key=="closing" {assert!(notes_rel.is_none()); continue;}
+                note_index+=1;
+                assert_eq!(notes_rel.unwrap().attribute("Target"),Some(format!("../notesSlides/notesSlide{note_index}.xml").as_str()));
+                let notes = read(&format!("ppt/notesSlides/notesSlide{note_index}.xml"));
+                let notes_doc = roxmltree::Document::parse(&notes).unwrap();
+                let paragraphs: Vec<_> = notes_doc.descendants().filter(|n|n.has_tag_name("p")).map(|p|p.descendants().filter(|n|n.has_tag_name("t")).filter_map(|n|n.text()).collect::<String>()).collect();
+                assert_eq!(paragraphs,if page.key=="links" {vec!["Speaker line one.","","Speaker line three."]} else {vec!["Hidden notes."]});
+                let notes_rels = read(&format!("ppt/notesSlides/_rels/notesSlide{note_index}.xml.rels"));
+                assert!(notes_rels.contains("../notesMasters/notesMaster1.xml"));
+                assert!(notes_rels.contains(&format!("../slides/slide{physical}.xml")));
+            }
+            assert_eq!(note_index,if final_mode {2} else {3});
+            if let Some(directory) = std::env::var_os("PPTX_ARTIFACT_DIR") {
+                fs::create_dir_all(&directory).into_diagnostic()?;
+                fs::write(PathBuf::from(directory).join(if final_mode {"chrome-links-numbers-notes-final.pptx"} else {"chrome-links-numbers-notes-steps.pptx"}),&output.bytes).into_diagnostic()?;
+            }
+            Ok(())
+        }).unwrap();
+    }
 }

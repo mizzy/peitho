@@ -16,7 +16,7 @@ pub(super) const GROUP: &str = concat!(
     "<a:chOff x=\"0\" y=\"0\"/><a:chExt cx=\"0\" cy=\"0\"/></a:xfrm></p:grpSpPr>"
 );
 
-const SLIDE_NUMBER_FIELD_ID: &str = "{7D01B867-1873-4EE1-85C6-786748B35920}";
+pub(super) const SLIDE_NUMBER_FIELD_ID: &str = "{7D01B867-1873-4EE1-85C6-786748B35920}";
 
 /// PresentationML `ST_PlaceholderType`, including the notes-only slide image.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -190,7 +190,7 @@ mod sealed {
     impl XmlValue for super::Name {}
     impl XmlValue for super::Typeface {}
     impl XmlValue for super::BulletCharacter {}
-    impl XmlValue for url::Url {}
+    impl XmlValue for super::super::links::RelationshipTarget {}
     impl XmlValue for super::super::package::InternalRelationshipPath {}
 }
 
@@ -212,7 +212,7 @@ impl XmlValue for BulletCharacter {
         self.get().to_string().into()
     }
 }
-impl XmlValue for url::Url {
+impl XmlValue for super::links::RelationshipTarget {
     fn xml_value(&self) -> std::borrow::Cow<'_, str> {
         self.as_str().into()
     }

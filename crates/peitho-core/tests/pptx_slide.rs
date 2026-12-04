@@ -341,7 +341,12 @@ fn assert_text_styles_and_geometry() {
     assert!(body
         .descendants()
         .any(|n| n.has_tag_name("t") && n.text() == Some("  <&\"'\t  ")));
-    assert!(!slide.contains("hlinkClick"));
+    assert_eq!(
+        body.descendants()
+            .filter(|n| n.has_tag_name("hlinkClick"))
+            .count(),
+        1
+    );
     assert!(!slide.contains("xml:space"));
     assert!(!slide.contains("mc:Ignorable"));
     assert!(!slide.contains('\n'));
@@ -3481,4 +3486,676 @@ fn pptx_picture_corner_over_range_remains_a_located_conversion_error() {
         "{error}"
     );
     assert!(error.to_string().contains("half the short side"), "{error}");
+}
+
+const HYPERLINK_COLOUR: &str = "<a:extLst><a:ext uri=\"{A12FA001-AC4F-418D-AE19-62706E023703}\"><ahyp:hlinkClr xmlns:ahyp=\"http://schemas.microsoft.com/office/drawing/2018/hyperlinkcolor\" val=\"tx\"/></a:ext></a:extLst>";
+
+fn assert_hyperlink_colour(xml: &str) {
+    let doc = Document::parse(xml).unwrap();
+    let links: Vec<_> = doc
+        .descendants()
+        .filter(|n| n.has_tag_name("hlinkClick"))
+        .collect();
+    assert!(!links.is_empty());
+    for link in links {
+        assert!(xml[link.range()].contains(HYPERLINK_COLOUR));
+    }
+}
+
+#[test]
+fn pptx_raw_inline_html_href_is_encoded_at_the_relationship_boundary() {
+    let mut content = m::text("Link");
+    content["paragraphs"][0]["runs"][0]["href"] = json!("https://x/?a|b");
+    let measured = m::measurement(vec![m::page(
+        "links",
+        0,
+        vec![m::fragment("body:0", content)],
+        vec![],
+    )]);
+    // Layout HTML bypasses Markdown's destination escaping. Its raw ancestor
+    // anchor supplies the href measured on the body text.
+    let deck = m::render_with_layout_sources(
+        "# Links\n\nLink\n",
+        "",
+        &[(
+            "measurement",
+            r#"<section>
+<h1><slot name="title" accepts="inline" arity="1"></slot></h1>
+<a href="https://x/?a|b"><slot name="body" accepts="blocks" arity="0..*"></slot></a>
+<slot name="code" accepts="code" arity="0..*"></slot>
+<slot name="image" accepts="image" arity="0..*"></slot>
+</section>"#,
+        )],
+    );
+    assert!(peitho_core::render_pptx_measure_document(&deck)
+        .unwrap()
+        .contains("href=\"https://x/?a|b\""));
+    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let results = m::capture_results(&plan);
+    let captured = plan.complete(results).unwrap();
+    let derived = layout::derive(&captured).unwrap().0;
+    let (bytes, _) = package(&derived);
+    let relationships = xml(&bytes, "ppt/slides/_rels/slide1.xml.rels");
+    let rels = Document::parse(&relationships).unwrap();
+    assert!(rels
+        .descendants()
+        .any(|node| node.attribute("Target") == Some("https://x/?a%7Cb")));
+    support::assert_package_valid(&bytes).unwrap();
+}
+
+#[test]
+fn pptx_links_numbers_and_notes_are_wired() {
+    const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    for steps in [false, true] {
+        let derived = derive(
+            &m::links_numbers_notes_source(steps),
+            &m::links_numbers_notes(steps),
+        );
+        let (bytes, _) = package(&derived);
+        if let Some(directory) = std::env::var_os("PPTX_ARTIFACT_DIR") {
+            let name = if steps {
+                "links-numbers-notes-steps.pptx"
+            } else {
+                "links-numbers-notes-final.pptx"
+            };
+            std::fs::write(std::path::PathBuf::from(directory).join(name), &bytes).unwrap();
+        }
+        let slide = xml(&bytes, "ppt/slides/slide1.xml");
+        assert_hyperlink_colour(&slide);
+        let relationships = xml(&bytes, "ppt/slides/_rels/slide1.xml.rels");
+        let rels = Document::parse(&relationships).unwrap();
+        let targets: Vec<_> = rels
+            .descendants()
+            .filter(|n| n.attribute("Type") == Some(&format!("{R}/hyperlink")))
+            .map(|n| {
+                assert_eq!(n.attribute("TargetMode"), Some("External"));
+                n.attribute("Target").unwrap()
+            })
+            .collect();
+        for (_, encoded) in m::URL_PROBES {
+            assert_eq!(targets.iter().filter(|&&t| t == encoded).count(), 1);
+        }
+        for target in [
+            "mailto:speaker@example.com",
+            "https://example.com/cell",
+            "tel:+1234",
+            "https://example.com/code",
+        ] {
+            assert!(targets.contains(&target));
+        }
+        assert!(targets
+            .iter()
+            .all(|t| !["../deck", "#local", "custom:target"].contains(t)));
+        let doc = Document::parse(&slide).unwrap();
+        for text in ["Relative", "Fragment", "Unsupported"] {
+            let plain = run(shape(&doc, "body"), text);
+            assert!(!plain.descendants().any(|n| n.has_tag_name("hlinkClick")));
+        }
+        let links: Vec<_> = doc
+            .descendants()
+            .filter(|n| n.has_tag_name("hlinkClick"))
+            .collect();
+        assert_eq!(
+            links[0].attribute((R, "id")),
+            links[m::URL_PROBES.len() + 1].attribute((R, "id"))
+        );
+        for link in &links {
+            assert!(!link.attribute((R, "id")).unwrap().is_empty());
+        }
+        let count = if steps { 4 } else { 3 };
+        for physical in 1..=count {
+            let slide = xml(&bytes, &format!("ppt/slides/slide{physical}.xml"));
+            let doc = Document::parse(&slide).unwrap();
+            if physical == count - 1 {
+                assert!(!doc
+                    .descendants()
+                    .any(|n| n.has_tag_name("ph") && n.attribute("type") == Some("sldNum")));
+                continue;
+            }
+            let number = shape(&doc, "Slide number");
+            assert_eq!(number.descendants().any(|n| n.has_tag_name("fld")), !steps);
+            let text: String = number
+                .descendants()
+                .filter(|n| n.has_tag_name("t"))
+                .filter_map(|n| n.text())
+                .collect();
+            assert_eq!(text, if physical == count { "3 / 3" } else { "1 / 3" });
+            for field in number.descendants().filter(|n| n.has_tag_name("fld")) {
+                let id = field.attribute("id").unwrap();
+                assert_eq!(id.len(), 38);
+                assert!(id.starts_with('{') && id.ends_with('}'));
+                for (i, c) in id[1..37].chars().enumerate() {
+                    assert!(if [8, 13, 18, 23].contains(&i) {
+                        c == '-'
+                    } else {
+                        c.is_ascii_digit() || ('A'..='F').contains(&c)
+                    });
+                }
+                assert_eq!(field.attribute("type"), Some("slidenum"));
+                assert_eq!(
+                    field
+                        .children()
+                        .filter(Node::is_element)
+                        .map(|n| n.tag_name().name())
+                        .collect::<Vec<_>>(),
+                    ["rPr", "pPr", "t"]
+                );
+            }
+            if physical == 1 {
+                assert!(!number.descendants().any(|n| n.has_tag_name("xfrm")));
+                assert!(!number
+                    .descendants()
+                    .any(|n| n.has_tag_name("lnSpc") || n.attribute("sz").is_some()));
+            } else if physical == count {
+                assert!(number
+                    .descendants()
+                    .any(|n| n.attribute("x") == Some("10384631")));
+                assert!(number
+                    .descendants()
+                    .any(|n| n.attribute("sz") == Some("1913")));
+                assert!(number
+                    .descendants()
+                    .any(|n| n.attribute("algn") == Some("ctr")));
+            }
+            assert!(!slide.contains("xml:space") && !slide.contains("mc:Ignorable"));
+        }
+        for note in 1..count {
+            let notes = xml(&bytes, &format!("ppt/notesSlides/notesSlide{note}.xml"));
+            let doc = Document::parse(&notes).unwrap();
+            let body = shape(&doc, "Notes body");
+            let p: Vec<_> = body.descendants().filter(|n| n.has_tag_name("p")).collect();
+            if note < count - 1 {
+                assert_eq!(p.len(), 3);
+                assert_eq!(
+                    p[0].descendants()
+                        .find(|n| n.has_tag_name("t"))
+                        .unwrap()
+                        .text(),
+                    Some("First <&> note")
+                );
+                assert!(!p[1].children().any(|n| n.is_element()));
+                assert_eq!(
+                    p[2].descendants()
+                        .find(|n| n.has_tag_name("t"))
+                        .unwrap()
+                        .text(),
+                    Some("Second note")
+                );
+            } else {
+                assert!(notes.contains("Hidden notes"));
+            }
+            assert!(body.descendants().any(|n| n.has_tag_name("ph")
+                && n.attribute("type") == Some("body")
+                && n.attribute("idx") == Some("1")));
+            let rels = xml(
+                &bytes,
+                &format!("ppt/notesSlides/_rels/notesSlide{note}.xml.rels"),
+            );
+            assert!(rels.contains("../notesMasters/notesMaster1.xml"));
+            assert!(rels.contains(&format!("../slides/slide{note}.xml")));
+        }
+        let mut zip = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
+        assert!(zip
+            .by_name(&format!("ppt/notesSlides/notesSlide{count}.xml"))
+            .is_err());
+        let output = build(&m::image_bytes(&derived)).unwrap();
+        assert_eq!(bytes, output.bytes);
+    }
+}
+
+#[test]
+fn pptx_hyperlink_colour_assertion_detects_lax_extension_mutations() {
+    let derived = derive(
+        &m::links_numbers_notes_source(false),
+        &m::links_numbers_notes(false),
+    );
+    let (bytes, _) = package(&derived);
+    let slide = xml(&bytes, "ppt/slides/slide1.xml");
+    assert_hyperlink_colour(&slide);
+    for (from, to) in [
+        ("2018/hyperlinkcolor", "2018/wrong"),
+        ("ahyp:hlinkClr", "ahyp:wrong"),
+        ("val=\"tx\"", "val=\"wrong\""),
+        (
+            "A12FA001-AC4F-418D-AE19-62706E023703",
+            "A12FA001-AC4F-418D-AE19-62706E023704",
+        ),
+    ] {
+        let changed = slide.replace(from, to);
+        let mutated = replace_part(&bytes, "ppt/slides/slide1.xml", &changed);
+        support::assert_package_valid(&mutated).unwrap();
+        assert!(std::panic::catch_unwind(|| assert_hyperlink_colour(&changed)).is_err());
+    }
+}
+
+#[test]
+fn pptx_hyperlinks_require_nonempty_resolving_ids() {
+    let derived = derive(
+        &m::links_numbers_notes_source(false),
+        &m::links_numbers_notes(false),
+    );
+    let (bytes, _) = package(&derived);
+    let slide = xml(&bytes, "ppt/slides/slide1.xml");
+    let doc = Document::parse(&slide).unwrap();
+    let link = doc
+        .descendants()
+        .find(|n| n.has_tag_name("hlinkClick"))
+        .unwrap();
+    let attr = link.attributes().find(|a| a.name() == "id").unwrap();
+    for replacement in ["", "r:id=\"\"", "r:id=\"missing\""] {
+        let range = attr.range();
+        let changed = format!(
+            "{}{}{}",
+            &slide[..range.start],
+            replacement,
+            &slide[range.end..]
+        );
+        let invalid = replace_part(&bytes, "ppt/slides/slide1.xml", &changed);
+        assert!(support::assert_package_structure(&invalid).is_err());
+        if replacement.is_empty() {
+            support::assert_package_xsd(&invalid).unwrap();
+        }
+    }
+}
+
+#[test]
+fn pptx_steps_without_copies_keep_number_fields_and_absent_measurements_stay_absent() {
+    let source = "---\npublic_reveal: steps\npage_numbers: current\n---\n# One\n\n---\n\n# Two\n";
+    let mut one = m::page("one", 0, vec![], vec![]);
+    one["pageNumber"] = json!({"rect":m::rect(),"text":{"prefix":"","number":"1","suffix":""},"style":m::style(),"align":"right","linePitchPx":23.25});
+    let measured = m::measurement(vec![one, m::page("two", 0, vec![], vec![])]);
+    let deck = m::render(source);
+    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let mut captures = m::capture_results(&plan);
+    for background in captures.backgrounds.values_mut() {
+        background.diagnostics.clear();
+    }
+    assert!(plan
+        .complete(captures)
+        .unwrap()
+        .diagnostics
+        .iter()
+        .any(|d| matches!(d.kind, DiagnosticKind::MissingPageNumber { .. })));
+    let derived = derive(source, &measured);
+    let (bytes, _) = package(&derived);
+    assert!(xml(&bytes, "ppt/slides/slide1.xml").contains("type=\"slidenum\""));
+    assert!(!xml(&bytes, "ppt/slides/slide2.xml").contains("type=\"sldNum\""));
+}
+
+#[test]
+fn pptx_notes_are_bound_to_their_own_derivation_and_logical_slide() {
+    for notes in ["First derivation", "Second derivation"] {
+        let source =
+            format!("# Same\n\n<!-- {notes} -->\n\n---\n\n# Other\n\n<!-- Other notes -->\n");
+        let measured = m::measurement(vec![
+            m::page("same", 0, vec![], vec![]),
+            m::page("other", 0, vec![], vec![]),
+        ]);
+        let derived = derive(&source, &measured);
+        let (bytes, _) = package(&derived);
+        assert!(xml(&bytes, "ppt/notesSlides/notesSlide1.xml").contains(notes));
+        assert!(xml(&bytes, "ppt/notesSlides/notesSlide2.xml").contains("Other notes"));
+    }
+}
+
+#[test]
+fn pptx_character_removals_cover_body_code_cells_and_notes_once_per_logical_fragment_across_step_copies(
+) {
+    let source = "---\npublic_reveal: steps\n---\n# Characters\n\nBody.\n\n| Head |\n| ---- |\n| Cell |\n\n```\nCode\n```\n\n::: {reveal}\n\nLater.\n\n:::\n\n<!-- Note\u{b}\u{c}\u{fffe}\u{ffff} <&> -->\n";
+    let bad = "bad\u{b}\u{c}\u{fffe}\u{ffff} <&>\t";
+    let mut measured = m::links_numbers_notes(true);
+    measured.pages.truncate(2);
+    for page in &mut measured.pages {
+        page.key = "characters".into();
+        page.page_number = None;
+        page.slots[1].fragments.retain(|f| f.id != "body:2");
+        for fragment in &mut page.slots[1].fragments {
+            if fragment.id == "body:3" {
+                fragment.id = "body:2".into();
+            }
+        }
+        for slot in &mut page.slots {
+            for fragment in &mut slot.fragments {
+                use peitho_core::pptx::measure::MeasuredContent;
+                match &mut fragment.content {
+                    MeasuredContent::Text { paragraphs, .. } => {
+                        for p in paragraphs {
+                            for r in &mut p.runs {
+                                r.text = bad.into();
+                                r.href = None;
+                            }
+                        }
+                    }
+                    MeasuredContent::Table { rows, .. } => {
+                        for row in rows {
+                            for cell in &mut row.cells {
+                                for p in &mut cell.paragraphs {
+                                    for r in &mut p.runs {
+                                        r.text = bad.into();
+                                        r.href = None;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+        }
+    }
+    let derived = derive(source, &measured);
+    let (bytes, diagnostics) = package(&derived);
+    let removals: Vec<_> = diagnostics
+        .iter()
+        .filter(|d| matches!(d.kind, DiagnosticKind::ForbiddenXmlCharacters { .. }))
+        .collect();
+    assert_eq!(removals.len(), 6, "{removals:?}");
+    for d in &removals {
+        assert_eq!(
+            d.kind,
+            DiagnosticKind::ForbiddenXmlCharacters {
+                characters: vec!['\u{b}', '\u{c}', '\u{fffe}', '\u{ffff}']
+            }
+        );
+        assert!(
+            matches!(&d.location,MeasurementLocation::Fragment{key,..}|MeasurementLocation::NotesBody{key,..} if key=="characters")
+        );
+    }
+    assert!(removals
+        .iter()
+        .any(|d| d.location.to_string() == "slide 'characters' step 0, speaker notes"));
+    let notes = xml(&bytes, "ppt/notesSlides/notesSlide1.xml");
+    assert!(notes.contains("Note &lt;&amp;&gt;"));
+    assert_eq!(notes, xml(&bytes, "ppt/notesSlides/notesSlide2.xml"));
+}
+
+#[test]
+fn pptx_page_numbers_use_logical_literals_throughout_files_with_step_copies() {
+    let derived = derive(
+        &m::links_numbers_notes_source(true),
+        &m::links_numbers_notes(true),
+    );
+    let (bytes, _) = package(&derived);
+    for (physical, expected) in [(1, "1 / 3"), (2, "1 / 3"), (4, "3 / 3")] {
+        let slide = xml(&bytes, &format!("ppt/slides/slide{physical}.xml"));
+        let doc = Document::parse(&slide).unwrap();
+        let number = shape(&doc, "Slide number");
+        assert!(!number.descendants().any(|n| n.has_tag_name("fld")));
+        assert_eq!(
+            number
+                .descendants()
+                .filter(|n| n.has_tag_name("t"))
+                .filter_map(|n| n.text())
+                .collect::<String>(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn pptx_page_number_modes_preserve_the_same_prefix_logical_number_and_suffix() {
+    for steps in [false, true] {
+        let mut measured = m::links_numbers_notes(steps);
+        for page in &mut measured.pages {
+            if let Some(number) = &mut page.page_number {
+                number.text.prefix = "Day 1 · ".into();
+                number.text.suffix = " / 3 (1)".into();
+            }
+        }
+        let derived = derive(&m::links_numbers_notes_source(steps), &measured);
+        let (bytes, _) = package(&derived);
+        for (index, page) in measured.pages.iter().enumerate() {
+            let Some(expected) = &page.page_number else {
+                continue;
+            };
+            let slide = xml(&bytes, &format!("ppt/slides/slide{}.xml", index + 1));
+            let doc = Document::parse(&slide).unwrap();
+            let number = shape(&doc, "Slide number");
+            assert_eq!(
+                number
+                    .descendants()
+                    .filter(|n| n.has_tag_name("t"))
+                    .filter_map(|n| n.text())
+                    .collect::<String>(),
+                format!("Day 1 · {} / 3 (1)", expected.text.number)
+            );
+            assert_eq!(number.descendants().any(|n| n.has_tag_name("fld")), !steps);
+        }
+    }
+}
+
+#[test]
+fn pptx_page_number_fields_preserve_the_measured_prefix_and_total_suffix() {
+    let source = "---\npage_numbers: current_of_total\n---\n# One\n";
+    let mut p = m::page("one", 0, vec![], vec![]);
+    p["pageNumber"] = json!({"rect":m::rect(),"text":{"prefix":"Day 1 · ","number":"1","suffix":" / 1"},"style":m::style(),"align":"right","linePitchPx":23.25});
+    let measured = m::measurement(vec![p]);
+    let derived = derive(source, &measured);
+    let (bytes, _) = package(&derived);
+    let slide = xml(&bytes, "ppt/slides/slide1.xml");
+    let doc = Document::parse(&slide).unwrap();
+    let number = shape(&doc, "Slide number");
+    let field = number
+        .descendants()
+        .find(|n| n.has_tag_name("fld"))
+        .unwrap();
+    assert_eq!(
+        field
+            .descendants()
+            .find(|n| n.has_tag_name("t"))
+            .unwrap()
+            .text(),
+        Some("1")
+    );
+    assert_eq!(
+        number
+            .descendants()
+            .filter(|n| n.has_tag_name("t"))
+            .filter_map(|n| n.text())
+            .collect::<Vec<_>>(),
+        ["Day 1 · ", "1", " / 1"]
+    );
+}
+
+#[test]
+fn pptx_page_number_measurement_number_must_equal_its_logical_number() {
+    let deck = m::render("---\npage_numbers: current\n---\n# One\n");
+    for number in ["", "2", "11", "01", "1 / 3"] {
+        let mut p = m::page("one", 0, vec![], vec![]);
+        p["pageNumber"] = json!({"rect":m::rect(),"text":{"prefix":"Day 1 · ","number":number,"suffix":" / 1"},"style":m::style(),"align":"right","linePitchPx":23.25});
+        let measured = m::measurement(vec![p]);
+        let error = validate_measurement(&deck, &measured).unwrap_err();
+        assert!(matches!(
+            error.location,
+            MeasurementLocation::PageNumber { .. }
+        ));
+        assert!(error.message.contains("logical page number"), "{error}");
+    }
+}
+
+#[test]
+fn pptx_styled_runs_of_one_link_share_one_relationship() {
+    const HREF: &str = "https://example.com/styled";
+    const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let mut bold = m::run("a");
+    bold["href"] = json!(HREF);
+    bold["style"]["bold"] = json!(true);
+    let mut normal = m::run(" b");
+    normal["href"] = json!(HREF);
+    let mut paragraph = m::paragraph("");
+    paragraph["runs"] = json!([bold, normal]);
+    let measured = m::measurement(vec![m::page(
+        "links",
+        0,
+        vec![m::fragment(
+            "body:0",
+            json!({"kind":"text","paragraphs":[paragraph]}),
+        )],
+        vec![],
+    )]);
+    let derived = derive(
+        "# Links\n\n[**a** b](https://example.com/styled)\n",
+        &measured,
+    );
+    let (bytes, _) = package(&derived);
+    let slide = xml(&bytes, "ppt/slides/slide1.xml");
+    let doc = Document::parse(&slide).unwrap();
+    let links: Vec<_> = shape(&doc, "body")
+        .descendants()
+        .filter(|node| node.has_tag_name("hlinkClick"))
+        .collect();
+    assert_eq!(links.len(), 2);
+    let id = links[0].attribute((R, "id")).unwrap();
+    assert_eq!(links[1].attribute((R, "id")), Some(id));
+    assert_eq!(
+        run(shape(&doc, "body"), "a")
+            .descendants()
+            .find(|node| node.has_tag_name("rPr"))
+            .unwrap()
+            .attribute("b"),
+        Some("1")
+    );
+    assert_eq!(
+        run(shape(&doc, "body"), " b")
+            .descendants()
+            .find(|node| node.has_tag_name("rPr"))
+            .unwrap()
+            .attribute("b")
+            .unwrap_or("0"),
+        "0"
+    );
+    let relationships = xml(&bytes, "ppt/slides/_rels/slide1.xml.rels");
+    let doc = Document::parse(&relationships).unwrap();
+    let relationships: Vec<_> = doc
+        .descendants()
+        .filter(|node| node.attribute("Type") == Some(&format!("{R}/hyperlink")))
+        .collect();
+    assert_eq!(relationships.len(), 1);
+    assert_eq!(relationships[0].attribute("Id"), Some(id));
+    assert_eq!(relationships[0].attribute("Target"), Some(HREF));
+    assert_eq!(relationships[0].attribute("TargetMode"), Some("External"));
+}
+
+#[test]
+fn pptx_plain_links_are_reported_once_per_logical_fragment() {
+    let deck = m::render(&m::links_numbers_notes_source(true));
+    let measured = m::links_numbers_notes(true);
+    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let results = m::capture_results(&plan);
+    let captured = plan.complete(results).unwrap();
+    let links: Vec<_> = captured
+        .diagnostics
+        .iter()
+        .filter(|d| matches!(d.kind, DiagnosticKind::PlainTextLink { .. }))
+        .collect();
+    assert_eq!(links.len(), 3, "{links:?}");
+    for link in links {
+        assert!(
+            matches!(&link.location,MeasurementLocation::Fragment{key,step:0,slot,fragment,..} if key=="links" && slot=="body" && fragment=="body:0")
+        );
+        assert_eq!(
+            link.severity(),
+            peitho_core::pptx::capture::DiagnosticSeverity::Note
+        );
+    }
+}
+
+#[test]
+fn pptx_alt_text_uses_the_shared_character_removal_sink() {
+    let source = m::MIXED.replace("![PNG]", "![Alt\u{b}\u{c}\u{fffe}\u{ffff} <&>]");
+    let derived = derive(&source, &m::mixed());
+    let (bytes, diagnostics) = package(&derived);
+    let note = diagnostics.iter().find(|d|matches!(&d.location,MeasurementLocation::Fragment{slot,fragment,..} if slot=="image" && fragment=="image:0")).unwrap();
+    assert_eq!(
+        note.kind,
+        DiagnosticKind::ForbiddenXmlCharacters {
+            characters: vec!['\u{b}', '\u{c}', '\u{fffe}', '\u{ffff}']
+        }
+    );
+    assert!(xml(&bytes, "ppt/slides/slide1.xml").contains("descr=\"Alt &lt;&amp;&gt;\""));
+}
+
+#[test]
+fn pptx_exports_without_links_numbers_or_notes_keep_existing_fixture_bytes() {
+    use sha2::{Digest, Sha256};
+    // Captured from the pre-Task-15 implementation in an isolated HEAD archive.
+    for (source, measured, expected) in [
+        (
+            m::BASELINE,
+            m::baseline(),
+            "fd03e014dae98a0f9cfbee80cbf267c2a7cb0279747bf84ce9a845f841b056c6",
+        ),
+        (
+            m::MIXED,
+            m::mixed(),
+            "ecd4619e4bda8dd6ba6c49278ace83e6047963d7ffcbcdfa9bbd0bcb7840271d",
+        ),
+    ] {
+        let derived = derive(source, &measured);
+        let (bytes, _) = package(&derived);
+        let hash: String = Sha256::digest(&bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(hash, expected);
+    }
+}
+
+#[test]
+fn pptx_page_number_inheritance_compares_once_converted_geometry_and_style() {
+    let source = "---\npage_numbers: current\n---\n# One\n\n---\n\n# Two\n";
+    let mut pages = Vec::new();
+    for (index, key) in ["one", "two"].into_iter().enumerate() {
+        let mut p = m::page(key, 0, vec![], vec![]);
+        p["pageNumber"] = json!({"rect":m::rect(),"text":{"prefix":"","number":(index+1).to_string(),"suffix":""},"style":m::style(),"align":"right","linePitchPx":23.25});
+        if index == 1 {
+            p["pageNumber"]["rect"]["x"] = json!(20.500001);
+            p["pageNumber"]["rect"]["y"] = json!(40.250001);
+            p["pageNumber"]["rect"]["w"] = json!(600.000001);
+            p["pageNumber"]["style"]["sizePx"] = json!(24.500001);
+        }
+        pages.push(p);
+    }
+    let derived = derive(source, &m::measurement(pages));
+    let (bytes, _) = package(&derived);
+    for physical in 1..=2 {
+        let slide = xml(&bytes, &format!("ppt/slides/slide{physical}.xml"));
+        let doc = Document::parse(&slide).unwrap();
+        let number = shape(&doc, "Slide number");
+        assert!(!number.descendants().any(|n| n.has_tag_name("xfrm")));
+        let properties = number
+            .descendants()
+            .find(|n| n.has_tag_name("rPr"))
+            .unwrap();
+        assert_eq!(properties.attributes().len(), 0);
+        assert!(!properties.children().any(|n| n.is_element()));
+        assert!(!number.descendants().any(|n| n.has_tag_name("lnSpc")));
+    }
+}
+
+#[test]
+fn pptx_step_copies_without_numbers_still_force_literals_on_other_slides() {
+    let source = m::links_numbers_notes_source(true).replacen(
+        "# Links",
+        "<!-- {\"page_number\":false} -->\n# Links",
+        1,
+    );
+    let mut measured = m::links_numbers_notes(true);
+    for page in &mut measured.pages[..2] {
+        page.page_number = None;
+    }
+    let derived = derive(&source, &measured);
+    let (bytes, _) = package(&derived);
+    let slide = xml(&bytes, "ppt/slides/slide4.xml");
+    let doc = Document::parse(&slide).unwrap();
+    let number = shape(&doc, "Slide number");
+    assert!(!number.descendants().any(|n| n.has_tag_name("fld")));
+    assert_eq!(
+        number
+            .descendants()
+            .filter(|n| n.has_tag_name("t"))
+            .filter_map(|n| n.text())
+            .collect::<String>(),
+        "3 / 3"
+    );
 }

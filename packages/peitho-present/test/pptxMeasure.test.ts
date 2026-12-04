@@ -142,6 +142,15 @@ function layout() {
         content: pseudo === "::marker" ? "normal" : "none", ...pseudos.get(element)?.[pseudo] } : styles.get(element))
     };
     const read = (property: string): string => {
+      // Chrome flattens attr() and adjacent strings in computed content.
+      if (property === "content" && (values.content ?? "").includes("attr(")) {
+        const expanded = values.content.replace(/attr\(([\w-]+)\)/g,
+          (_, name: string) => JSON.stringify(element.getAttribute(name) ?? ""));
+        const strings = Array.from(expanded.matchAll(/"(?:\\.|[^"\\])*"/g));
+        if (expanded.replace(/"(?:\\.|[^"\\])*"/g, "").trim() === "") {
+          return JSON.stringify(strings.map(match => JSON.parse(match[0]) as string).join(""));
+        }
+      }
       // Chrome's computed styles are live across the capture color probe.
       if ((pseudo === "::first-letter" || pseudo === "::first-line")
         && (property === "color" || property === "webkitTextFillColor")) {
@@ -981,12 +990,12 @@ it.each([false, true])("page numbers transfer only the measured pseudo (decorati
   slide.setAttribute("data-peitho-page-number", "3");
   slide.setAttribute("data-peitho-page-total", "12");
   browser.pseudos.set(slide, { "::before": { content: '"ornament"' }, "::after": {
-    content: '"3 / 12"', position: "absolute", left: "0px", top: "0px", width: "80px", height: "20px",
+    content: 'attr(data-peitho-page-number) " / 12"', position: "absolute", left: "0px", top: "0px", width: "80px", height: "20px",
     backgroundColor: decoration ? "rgb(255, 255, 0)" : "rgba(0, 0, 0, 0)"
   } });
   const api = await captureApi();
   const measurement: PptxMeasurement = JSON.parse(await api.measurePptx(document));
-  expect(measurement.pages[0].pageNumber?.text).toBe("3 / 12");
+  expect(measurement.pages[0].pageNumber?.text).toEqual({ prefix: "", number: "3", suffix: " / 12" });
   const result = JSON.parse(api.preparePptxBackground(document, { key: "intro", step: 3 }));
   expect(slide.getAttribute("data-peitho-page-number")).toBe("3");
   expect(slide.getAttribute("data-peitho-page-total")).toBe("12");
@@ -1005,7 +1014,7 @@ it.each(["content-box", "border-box"])("page numbers measure content geometry, a
   slide.setAttribute("data-peitho-page-number", "3");
   browser.styles.set(slide, { position: "relative", borderLeftWidth: "2px", borderTopWidth: "3px" });
   browser.pseudos.set(slide, { "::after": {
-    content: '"3"', position: "absolute", left: "100px", top: "600px",
+    content: 'attr(data-peitho-page-number)', position: "absolute", left: "100px", top: "600px",
     width: "80px", height: "40px", boxSizing, marginLeft: "5px", marginTop: "7px",
     paddingLeft: "11px", paddingTop: "13px", paddingRight: "17px", paddingBottom: "3px",
     borderLeftWidth: "2px", borderTopWidth: "3px", borderRightWidth: "4px", borderBottomWidth: "5px",
@@ -1013,7 +1022,7 @@ it.each(["content-box", "border-box"])("page numbers measure content geometry, a
   } });
   const result = await measured();
   expect(result.pages[0].pageNumber).toMatchObject({
-    text: "3", align: "right", linePitchPx: 23.25,
+    text: { prefix: "", number: "3", suffix: "" }, align: "right", linePitchPx: 23.25,
     rect: { x: 120, y: 626, w: boxSizing === "content-box" ? 80 : 46, h: boxSizing === "content-box" ? 40 : 16 }
   });
 });
@@ -3113,10 +3122,10 @@ it("refuses raster isolation for a fragment without a measured box", async () =>
     .toThrow(/slot body fragment body:0: no measured box/);
 });
 
-it("reports an empty href verbatim", async () => {
+it.each(["", "https://x/?a|b", "mailto:a b@example.com?subject=x y", "tel:+1 234"])("reports the raw inline href verbatim: %s", async href => {
   layout(); fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" '
-    + 'data-peitho-frag="body:0"><a href="">text</a></p>');
-  expect(paragraphs(await measured())[0].runs[0].href).toBe("");
+    + `data-peitho-frag="body:0"><a href="${href}">text</a></p>`);
+  expect(paragraphs(await measured())[0].runs[0].href).toBe(href);
 });
 
 it("bounds inline highlight backgrounds at the paragraph block", async () => {
@@ -3784,8 +3793,151 @@ it("preserves effective opacity, inherited decoration, full font stacks and inli
 });
 
 const numberStyle = { position: "absolute", left: "1150.25px", top: "680.5px", width: "80px", height: "22.5px",
-  content: '"3" " / " "12"',
+  content: 'attr(data-peitho-page-number) " / " "12"',
   fontSize: "18px", color: "oklch(0.5 0.1 250 / 0.5)" };
+
+it.each([false, true])("sentinel suppresses transitions across value-specific rules and flushes the restored attribute (inline important: %s)", async inlineImportant => {
+  const browser = layout();
+  const slide = fixture("", [{ key: "intro", step: 3 }]);
+  slide.setAttribute("data-peitho-page-number", "1");
+  if (inlineImportant) slide.style.setProperty("transition", "all 1s", "important");
+  const originalStyle = slide.getAttribute("style");
+  const theme = document.createElement("style");
+  theme.textContent = `
+    .peitho-slide { color: rgb(255, 0, 0); transition: all 1s; }
+    .peitho-slide::after { content: attr(data-peitho-page-number); color: rgb(255, 0, 0);
+      position: absolute; left: 0px; top: 0px; width: 40px; height: 20px; margin-left: 0px; transition: all 1s; }
+    [data-peitho-page-number="1"] { color: rgb(17, 34, 51); }
+    [data-peitho-page-number="1"]::after { color: rgb(17, 34, 51); left: 100px; width: 80px; margin-left: 8px; }
+  `;
+  document.head.append(theme);
+  // jsdom does not implement pseudo layout or transitions. Model a style flush
+  // starting a transition after either attribute change, unless the cascade
+  // disables it. Cached computed styles remain live, as they do in Chromium.
+  const actual = { color: "rgb(17, 34, 51)", left: "100px", width: "80px", marginLeft: "8px" };
+  const alternate = { color: "rgb(255, 0, 0)", left: "0px", width: "40px", marginLeft: "0px" };
+  browser.pseudos.set(slide, { "::after": { ...numberStyle, ...actual,
+    content: "attr(data-peitho-page-number)", top: "0px", height: "20px", transition: "all 1s" } });
+  let lastAttribute = "1";
+  let transitioning = false;
+  let restoredFlushes = 0;
+  const transitionDisabled = (): boolean => (!inlineImportant || slide.style.transition === "none")
+    && Array.from(document.querySelectorAll<HTMLStyleElement>("style[data-peitho-pptx-capture]"))
+      .some(node => node.textContent?.includes("transition: none !important"));
+  const flush = (): void => {
+    const attribute = slide.getAttribute("data-peitho-page-number")!;
+    if (attribute !== lastAttribute) {
+      transitioning ||= !transitionDisabled();
+      if (attribute === "1" && transitionDisabled()) restoredFlushes++;
+      lastAttribute = attribute;
+    }
+  };
+  const readStyle = vi.mocked(window.getComputedStyle).getMockImplementation()!;
+  vi.spyOn(window, "getComputedStyle").mockImplementation((element, pseudo) => {
+    flush();
+    const base = readStyle(element, pseudo);
+    if (element !== slide || (pseudo && pseudo !== "::after")) return base;
+    return new Proxy(base, { get(target, property: string) {
+      flush();
+      const values = transitioning || slide.getAttribute("data-peitho-page-number") !== "1" ? alternate : actual;
+      if (property === "color" || (pseudo && ["left", "width", "marginLeft"].includes(property))) return values[property as keyof typeof values];
+      return Reflect.get(target, property);
+    } });
+  });
+  const readRect = vi.mocked(Element.prototype.getBoundingClientRect).getMockImplementation()!;
+  vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
+    flush();
+    const box = readRect.call(this);
+    return transitioning && this === slide ? rect(box.x, box.y, box.width / 2, box.height) : box;
+  });
+  const mutations: MutationRecord[] = [];
+  const observer = new MutationObserver(records => mutations.push(...records));
+  observer.observe(slide, { attributes: true, attributeFilter: ["data-peitho-page-number"], attributeOldValue: true });
+  try {
+    const api = await captureApi();
+    const result: PptxMeasurement = JSON.parse(await api.measurePptx(document));
+    expect(result.pages[0].rootStyle.style.color).toEqual({ r: 17, g: 34, b: 51, a: 1 });
+    expect(result.pages[0].pageNumber).toMatchObject({ text: { prefix: "", number: "1", suffix: "" },
+      style: { color: { r: 17, g: 34, b: 51, a: 1 } }, rect: { x: 108, y: 0, w: 80, h: 20 } });
+    expect(transitioning).toBe(false);
+    expect(restoredFlushes).toBe(1);
+    expect(slide.getAttribute("data-peitho-page-number")).toBe("1");
+    expect(slide.getAttribute("style")).toBe(originalStyle);
+    mutations.push(...observer.takeRecords());
+    expect(mutations.map(record => record.oldValue)).toEqual(["1", expect.stringContaining("peitho-page-number")]);
+    expect(document.head.querySelector("style[data-peitho-pptx-capture]")).toBeNull();
+    // Guard rects must still match after the suppression stylesheet is gone.
+    api.preparePptxBackground(document, { key: "intro", step: 3 });
+  } finally {
+    observer.disconnect();
+    theme.remove();
+  }
+});
+
+it.each([
+  { number: "2", total: "3", content: '"Day 2 · " attr(data-peitho-page-number)',
+    text: { prefix: "Day 2 · ", number: "2", suffix: "" } },
+  { number: "3", total: "3", content: 'attr(data-peitho-page-number) " / " attr(data-peitho-page-total)',
+    text: { prefix: "", number: "3", suffix: " / 3" } },
+  { number: "3", total: "3", content: '"3 of 3: " attr(data-peitho-page-number) " / " attr(data-peitho-page-total)',
+    text: { prefix: "3 of 3: ", number: "3", suffix: " / 3" } }
+])("sentinel identifies the exact attr boundary across step copies: $content", async ({ number, total, content, text }) => {
+  const browser = layout();
+  const slide = fixture("", [{ key: "intro", step: 3 }, { key: "intro", step: 4 }]);
+  slide.setAttribute("data-peitho-page-number", number);
+  slide.setAttribute("data-peitho-page-total", total);
+  const copy = slide.cloneNode(true) as HTMLElement;
+  copy.setAttribute("data-peitho-step", "4");
+  slide.after(copy);
+  for (const element of [slide, copy]) browser.pseudos.set(element, { "::after": { ...numberStyle, content } });
+  const swaps = [vi.spyOn(slide, "setAttribute"), vi.spyOn(copy, "setAttribute")];
+  const readRect = vi.mocked(Element.prototype.getBoundingClientRect).getMockImplementation()!;
+  vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
+    for (const element of [slide, copy]) expect(element.getAttribute("data-peitho-page-number")).toBe(number);
+    return readRect.call(this);
+  });
+  const api = await captureApi();
+  const result: PptxMeasurement = JSON.parse(await api.measurePptx(document));
+  expect(result.pages.map(page => page.pageNumber?.text)).toEqual([text, text]);
+  for (const swap of swaps) expect(swap.mock.calls.some(([name, value]) =>
+    name === "data-peitho-page-number" && value !== number)).toBe(true);
+  api.preparePptxBackground(document, { key: "intro", step: 3 });
+  expect(copy.getAttribute("data-peitho-page-number")).toBe(number);
+});
+
+it.each([
+  'attr(data-peitho-page-number) " + " attr(data-peitho-page-number)',
+  '"3 / 3"',
+  'counter(page)',
+  'attr(data-peitho-page-number) " / " counter(pages)'
+])("sentinel leaves ambiguous or unevaluable page numbers in the background: %s", async content => {
+  const browser = layout();
+  const slide = fixture("");
+  slide.setAttribute("data-peitho-page-number", "3");
+  browser.pseudos.set(slide, { "::after": { ...numberStyle, content } });
+  const api = await captureApi();
+  expect(JSON.parse(await api.measurePptx(document)).pages[0].pageNumber).toBeNull();
+  expect(slide.getAttribute("data-peitho-page-number")).toBe("3");
+  api.preparePptxBackground(document, { key: "intro", step: 3 });
+  expect(pseudoRule(slide, "::after")).toBeUndefined();
+});
+
+it("sentinel restores the attribute when the fresh computed-content read throws", async () => {
+  const browser = layout();
+  const slide = fixture("");
+  slide.setAttribute("data-peitho-page-number", "3");
+  browser.pseudos.set(slide, { "::after": { ...numberStyle, content: 'attr(data-peitho-page-number)' } });
+  const readStyle = vi.mocked(window.getComputedStyle).getMockImplementation()!;
+  vi.spyOn(window, "getComputedStyle").mockImplementation((element, pseudo) => {
+    if (pseudo && element === slide && slide.getAttribute("data-peitho-page-number") !== "3") {
+      throw new Error("sentinel read failed");
+    }
+    return readStyle(element, pseudo);
+  });
+  await expect(measurePptx(document)).rejects.toThrow("sentinel read failed");
+  expect(slide.getAttribute("data-peitho-page-number")).toBe("3");
+  expect(document.head.querySelector("style[data-peitho-pptx-capture]")).toBeNull();
+});
 
 it.each([
   { position: "static", transform: "matrix(1, 0, 0, 1, 0, 0)", measurable: true },
@@ -3799,7 +3951,7 @@ it.each([
   browser.pseudos.set(slide, { "::after": numberStyle });
   const number = (await measured()).pages[0].pageNumber;
   if (measurable) {
-    expect(number).toMatchObject({ text: "3 / 12", rect: { x: 1150.25, y: 680.5, w: 80, h: 22.5 } });
+    expect(number).toMatchObject({ text: { prefix: "", number: "3", suffix: " / 12" }, rect: { x: 1150.25, y: 680.5, w: 80, h: 22.5 } });
   } else {
     expect(number).toBeNull();
   }
@@ -3812,7 +3964,7 @@ it("measures only root page-number pseudo-elements in the supported used-pixel q
   browser.styles.set(slide, { borderLeftWidth: "2px", borderTopWidth: "3px", opacity: "0.5" });
   browser.pseudos.set(slide, { "::before": { ...numberStyle, position: "static" }, "::after": { ...numberStyle,
     opacity: "0.5" } });
-  expect((await measured()).pages[0].pageNumber).toMatchObject({ text: "3 / 12", rect: { x: 1152.25, y: 683.5,
+  expect((await measured()).pages[0].pageNumber).toMatchObject({ text: { prefix: "", number: "3", suffix: " / 12" }, rect: { x: 1152.25, y: 683.5,
     w: 80, h: 22.5 },
     style: { sizePx: 18, color: { r: 49, g: 102, b: 154, a: 128 / 255 * 0.25 }, highlight: null } });
   slide.removeAttribute("data-peitho-page-number");
@@ -3835,7 +3987,7 @@ it("selects the unique measurable pseudo containing the root page number", async
   browser.pseudos.set(slide, {
     "::before": { ...numberStyle, content: '"Decoration"' }, "::after": numberStyle
   });
-  expect((await measured()).pages[0].pageNumber?.text).toBe("3 / 12");
+  expect((await measured()).pages[0].pageNumber?.text).toEqual({ prefix: "", number: "3", suffix: " / 12" });
 });
 
 it("reports null for ambiguous measurable page-number pseudos", async () => {
@@ -3847,18 +3999,18 @@ it("reports null for ambiguous measurable page-number pseudos", async () => {
   expect(document.documentElement.getAttribute("data-peitho-pptx-measured")).toBe("true");
 });
 
-it.each([2, 6, 20, 26])("matches page %s as a whole numeric token alongside a year footer", async (number) => {
+it.each([2, 6, 20, 26])("selects page %s by its attr dependency alongside a literal year footer", async (number) => {
   const browser = layout();
   const slide = fixture("");
   slide.setAttribute("data-peitho-page-number", String(number));
   browser.pseudos.set(slide, {
     "::before": { ...numberStyle, content: '"RubyKaigi 2026"' },
-    "::after": { ...numberStyle, content: `"${number} / 30"` }
+    "::after": { ...numberStyle, content: 'attr(data-peitho-page-number) " / 30"' }
   });
-  expect((await measured()).pages[0].pageNumber?.text).toBe(`${number} / 30`);
+  expect((await measured()).pages[0].pageNumber?.text).toEqual({ prefix: "", number: String(number), suffix: " / 30" });
 });
 
-it.each(["23", "32", "1234"])("does not match page 3 inside the numeric token %s", async (text) => {
+it.each(["23", "32", "1234"])("does not infer a page-number attribute from literal digits: %s", async (text) => {
   const browser = layout();
   const slide = fixture("");
   slide.setAttribute("data-peitho-page-number", "3");
@@ -3866,7 +4018,7 @@ it.each(["23", "32", "1234"])("does not match page 3 inside the numeric token %s
   expect((await measured()).pages[0].pageNumber).toBeNull();
 });
 
-it("uses the page total token to distinguish two candidates containing the page token", async () => {
+it("distinguishes an attr number from literal current and total numbers", async () => {
   const browser = layout();
   const slide = fixture("");
   slide.setAttribute("data-peitho-page-number", "3");
@@ -3874,16 +4026,17 @@ it("uses the page total token to distinguish two candidates containing the page 
   browser.pseudos.set(slide, {
     "::before": { ...numberStyle, content: '"3 / 123"' }, "::after": numberStyle
   });
-  expect((await measured()).pages[0].pageNumber?.text).toBe("3 / 12");
+  expect((await measured()).pages[0].pageNumber?.text).toEqual({ prefix: "", number: "3", suffix: " / 12" });
 });
 
-it.each(["3", "3 / 123", "3 / 112", "3 / 9"])("requires a whole page total token when supplied: %s", async (text) => {
+it.each(["", " / 123", " / 112", " / 9"])("keeps the total attribute literal and permits theme suffixes: %s", async (suffix) => {
   const browser = layout();
   const slide = fixture("");
   slide.setAttribute("data-peitho-page-number", "3");
   slide.setAttribute("data-peitho-page-total", "12");
-  browser.pseudos.set(slide, { "::after": { ...numberStyle, content: `"${text}"` } });
-  expect((await measured()).pages[0].pageNumber).toBeNull();
+  browser.pseudos.set(slide, { "::after": { ...numberStyle,
+    content: `attr(data-peitho-page-number) "${suffix}"` } });
+  expect((await measured()).pages[0].pageNumber?.text).toEqual({ prefix: "", number: "3", suffix });
 });
 
 it("includes only measurable matching pseudos in the page-number ambiguity check", async () => {
@@ -3893,7 +4046,7 @@ it("includes only measurable matching pseudos in the page-number ambiguity check
   browser.pseudos.set(slide, {
     "::before": { ...numberStyle, transform: "matrix(1, 0, 0, 1, 10, 0)" }, "::after": numberStyle
   });
-  expect((await measured()).pages[0].pageNumber?.text).toBe("3 / 12");
+  expect((await measured()).pages[0].pageNumber?.text).toEqual({ prefix: "", number: "3", suffix: " / 12" });
 });
 
 it.each([
@@ -3925,7 +4078,7 @@ it.each([{ direction: "rtl" }, { textAlign: "-webkit-center" }, { display: "flex
     slide.setAttribute("data-peitho-page-number", "3");
     browser.pseudos.set(slide, { "::before": { ...numberStyle, ...override }, "::after": numberStyle });
     const api = await captureApi();
-    expect(JSON.parse(await api.measurePptx(document)).pages[0].pageNumber.text).toBe("3 / 12");
+    expect(JSON.parse(await api.measurePptx(document)).pages[0].pageNumber.text).toEqual({ prefix: "", number: "3", suffix: " / 12" });
     api.preparePptxBackground(document, { key: "intro", step: 3 });
     expect(captureRules()).not.toMatch(/::before\s*\{/);
     expect(captureRules()).toMatch(/::after\s*\{/);
@@ -4848,7 +5001,137 @@ it.each(["table", "tr", "thead", "tbody", "tfoot", "col", "colgroup"])(
   }
 );
 
-it("keeps the base theme's identical solid collapsed cell borders native", async () => {
+/** Chrome's default-theme 3x3 table: collapsed outer paint extends 0.5px past the grid. */
+function collapsedGridFixture(left = 1, bottom = 1) {
+  const browser = layout();
+  const slide = fixture('<table data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">'
+    + '<tr><th>A</th><th>B</th><th>C</th></tr><tr><td>D</td><td>E</td><td>F</td></tr>'
+    + '<tr><td>G</td><td>H</td><td>I</td></tr></table>');
+  browser.boxes.set(slide, rect(0, 0, 1280, 720));
+  const table = slide.querySelector("table")!;
+  browser.styles.set(table, { borderCollapse: "collapse" });
+  const grid = { x: 72.5, y: 155.297, w: 1135, h: 172.5 };
+  browser.boxes.set(table, rect(grid.x-left/2, grid.y-0.5, grid.w+left/2+0.5, grid.h+0.5+bottom/2));
+  const widths = [362.031, 340.094, 432.875];
+  for (const [r, row] of Array.from(table.rows).entries()) {
+    let x = grid.x;
+    const y = grid.y + r*57.5;
+    browser.boxes.set(row, rect(x, y, grid.w, 57.5));
+    for (const [c, cell] of Array.from(row.cells).entries()) {
+      browser.boxes.set(cell, rect(x, y, widths[c], 57.5));
+      browser.lines.set(cell.firstChild!, [rect(x+13, y+9, 30, 30)]);
+      browser.styles.set(cell, {
+        backgroundColor: r === 0 ? "rgb(238, 243, 248)" : "rgba(0, 0, 0, 0)",
+        paddingLeft: "12px", paddingRight: "12px", paddingTop: "8px", paddingBottom: "8px",
+        ...Object.fromEntries(["Left", "Top", "Right", "Bottom"].flatMap(side => [
+          [`border${side}Style`, "solid"],
+          [`border${side}Width`, `${side === "Left" && c === 0 ? left : side === "Bottom" && r === 2 ? bottom : 1}px`],
+          [`border${side}Color`, "rgb(69, 103, 137)"]
+        ]))
+      });
+      x += widths[c];
+    }
+  }
+  return { browser, table, grid };
+}
+
+it("uses the Chrome-measured default-theme cell grid as the native table frame", async () => {
+  const { grid } = collapsedGridFixture();
+  const fragment = (await measured()).pages[0].slots[0].fragments[0];
+  expect(fragment.content.kind).toBe("table");
+  expect(fragment.rect).toEqual({ ...grid, h: expect.closeTo(grid.h, 10) });
+  if (fragment.content.kind !== "table") throw new Error("native table required");
+  expect(fragment.content.columns.reduce((a, b) => a+b, 0)).toBe(grid.w);
+  expect(fragment.content.rows.reduce((a, b) => a+b.heightPx, 0)).toBe(grid.h);
+});
+
+it("allows each collapsed outer side half of its own widest border", async () => {
+  const { browser, table, grid } = collapsedGridFixture(2, 4);
+  // The widest outer line need not be on the first cell of that side.
+  for (const cell of [table.rows[0].cells[0], table.rows[2].cells[0]]) {
+    browser.styles.set(cell, { ...browser.styles.get(cell), borderLeftWidth: "1px" });
+  }
+  for (const cell of [table.rows[2].cells[0], table.rows[2].cells[1]]) {
+    browser.styles.set(cell, { ...browser.styles.get(cell), borderBottomWidth: "1px" });
+  }
+  const fragment = (await measured()).pages[0].slots[0].fragments[0];
+  expect(fragment.content.kind).toBe("table");
+  expect(fragment.rect).toEqual({ ...grid, h: expect.closeTo(grid.h, 10) });
+});
+
+it.each([1/64, 1/64+0.001])("shares one tolerance for the collapsed outer slack: %s", async extra => {
+  const { browser, table } = collapsedGridFixture(2, 4);
+  const box = table.getBoundingClientRect();
+  browser.boxes.set(table, rect(box.x-extra, box.y, box.width+extra, box.height));
+  expect((await measured()).pages[0].slots[0].fragments[0].content.kind)
+    .toBe(extra <= 1/64 ? "table" : "raster");
+});
+
+it.each(["left", "top", "right", "bottom"])("rasterizes table padding beyond the collapsed %s border slack", async side => {
+  const { browser, table } = collapsedGridFixture(2, 4);
+  const box = table.getBoundingClientRect();
+  browser.styles.set(table, { borderCollapse: "collapse", [`padding${side[0].toUpperCase()}${side.slice(1)}`]: "1px" });
+  browser.boxes.set(table, rect(box.x-(side === "left" ? 1 : 0), box.y-(side === "top" ? 1 : 0),
+    box.width+(["left", "right"].includes(side) ? 1 : 0), box.height+(["top", "bottom"].includes(side) ? 1 : 0)));
+  expect((await measured()).pages[0].slots[0].fragments[0].content)
+    .toEqual({ kind: "raster", tableReason: "nonTilingCells" });
+});
+
+it("hides all native collapsed cell paint while retaining layout and the grid frame", async () => {
+  const { table, grid } = collapsedGridFixture();
+  const api = await captureApi();
+  const value: PptxMeasurement = JSON.parse(await api.measurePptx(document));
+  expect(value.pages[0].slots[0].fragments[0].rect).toEqual({ ...grid, h: expect.closeTo(grid.h, 10) });
+  api.preparePptxBackground(document, { key: "intro", step: 3 });
+  for (const cell of table.querySelectorAll<HTMLElement>("th,td")) {
+    for (const side of ["left", "top", "right", "bottom"]) {
+      expect(cell.style.getPropertyValue(`border-${side}-color`)).toBe("transparent");
+      expect(cell.style.getPropertyValue(`border-${side}-width`)).toBe("");
+    }
+  }
+  for (const cell of table.querySelectorAll<HTMLElement>("th")) expect(cell.style.backgroundColor).toBe("transparent");
+});
+
+it("guards the native cell grid even when the table border box is unchanged", async () => {
+  const { browser, table } = collapsedGridFixture();
+  const api = await captureApi();
+  await api.measurePptx(document);
+  const cell = table.rows[0].cells[0];
+  const box = cell.getBoundingClientRect();
+  browser.boxes.set(cell, rect(box.x-0.25, box.y, box.width+0.25, box.height));
+  expect(() => api.preparePptxBackground(document, { key: "intro", step: 3 }))
+    .toThrow(/PptxCaptureLayoutError.*fragment body:0.*layout/);
+});
+
+it("keeps each native grid guard in its own page's coordinates after measuring later pages", async () => {
+  const { browser, grid } = collapsedGridFixture();
+  const records = document.querySelector("#peitho-pptx-pages")!;
+  records.textContent = JSON.stringify([...JSON.parse(records.textContent!), { key: "closing", step: 0, slots: [] }]);
+  const later = document.createElement("section");
+  later.className = "peitho-slide";
+  later.setAttribute("data-slide-key", "closing");
+  later.setAttribute("data-peitho-step", "0");
+  document.body.append(later);
+  browser.boxes.set(later, rect(20, 900, 1280, 720));
+  const api = await captureApi();
+  const value: PptxMeasurement = JSON.parse(await api.measurePptx(document));
+  expect(value.pages[0].slots[0].fragments[0].rect).toEqual({ ...grid, h: expect.closeTo(grid.h, 10) });
+  expect(() => api.preparePptxBackground(document, { key: "intro", step: 3 })).not.toThrow();
+  expect(() => api.preparePptxBackground(document, { key: "closing", step: 0 })).not.toThrow();
+});
+
+it("reports a non-finite native grid as a located capture layout change", async () => {
+  const { browser, table } = collapsedGridFixture();
+  const api = await captureApi();
+  await api.measurePptx(document);
+  const cell = table.rows[0].cells[0];
+  const box = cell.getBoundingClientRect();
+  browser.boxes.set(cell, rect(Number.NaN, box.y, box.width, box.height));
+  expect(() => api.preparePptxBackground(document, { key: "intro", step: 3 }))
+    .toThrow(/PptxCaptureLayoutError.*fragment body:0/);
+});
+
+it("keeps identical solid collapsed cell borders native when the table and grid boxes coincide", async () => {
   const browser = layout();
   const slide = fixture('<table data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0"><tr><th>A</th><th>B</th></tr><tr><td>C</td><td>D</td></tr></table>');
   browser.styles.set(slide.querySelector("table")!, { borderCollapse: "collapse" });

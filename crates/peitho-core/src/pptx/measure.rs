@@ -194,6 +194,10 @@ pub struct MeasuredFragment {
     /// requires a rect if any expected IR paragraph/cell is text-bearing or the
     /// IR requires Table, Picture or Raster content. Native pictures use their
     /// painted replaced-content rect after object-fit/object-position and clipping.
+    /// Native tables use the union of their cell rects (the cell grid), whose
+    /// edges centre the cell borders, excluding collapsed half-border outsets.
+    /// The page checks the table box's permitted collapsed-border slack and
+    /// keeps DOM border boxes privately for capture paint ownership and guards.
     /// Other element roots use the union of their border boxes. Range fragments keep
     /// glyph bounds horizontally and exact line-box extents vertically, measured
     /// by temporary out-of-flow START/END probes at direct-child segment edges
@@ -326,6 +330,7 @@ pub enum MeasuredContent {
         paragraphs: Vec<MeasuredParagraph>,
     },
     Table {
+        /// The fragment rect is the cell grid, never the table's border box.
         /// Finite, strictly positive widths, one per retained IR column.
         columns: Vec<f64>,
         /// Exactly the retained IR rows, including the header row.
@@ -788,11 +793,31 @@ pub struct MeasuredDecoration {
 pub struct MeasuredPageNumber {
     /// Pseudo-element content box, excluding its padding and borders.
     pub rect: Rect,
-    /// Non-empty pseudo-element text. Content is reported once, outside style.
-    pub text: String,
+    /// Exact attr(page-number) boundary measured by the page.
+    pub text: MeasuredPageNumberText,
     pub style: MeasuredRunStyle,
     pub align: TextAlign,
     pub line_pitch_px: f64,
+}
+
+#[cfg_attr(any(test, feature = "ts-bindings"), derive(ts_rs::TS))]
+#[cfg_attr(
+    any(test, feature = "ts-bindings"),
+    ts(export, export_to = "../../bindings/")
+)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MeasuredPageNumberText {
+    pub prefix: String,
+    pub number: String,
+    /// Includes any literal page total; PowerPoint has no total-pages field.
+    pub suffix: String,
+}
+
+impl MeasuredPageNumberText {
+    pub(crate) fn plain_text(&self) -> String {
+        format!("{}{}{}", self.prefix, self.number, self.suffix)
+    }
 }
 
 /// Exporter-side font resolution, bound to the exact set of used CSS family lists.
@@ -819,6 +844,10 @@ pub enum MeasurementLocation {
         step: usize,
     },
     PageNumber {
+        key: String,
+        step: usize,
+    },
+    NotesBody {
         key: String,
         step: usize,
     },
@@ -852,6 +881,13 @@ impl MeasurementLocation {
         }
     }
 
+    pub(crate) fn notes_body(key: &str, step: usize) -> Self {
+        Self::NotesBody {
+            key: key.into(),
+            step,
+        }
+    }
+
     pub(crate) fn error(&self, message: impl Into<String>) -> InvalidMeasurement {
         InvalidMeasurement {
             location: self.clone(),
@@ -867,6 +903,7 @@ impl fmt::Display for MeasurementLocation {
             Self::Deck => f.write_str("deck"),
             Self::Page { key, step } => write!(f, "slide '{key}' step {step}"),
             Self::PageNumber { key, step } => write!(f, "slide '{key}' step {step}, page number"),
+            Self::NotesBody { key, step } => write!(f, "slide '{key}' step {step}, speaker notes"),
             Self::Slot { key, step, slot } => write!(f, "slide '{key}' step {step}, slot '{slot}'"),
             Self::Fragment {
                 key,
@@ -1004,6 +1041,25 @@ impl<'a> ValidatedFragment<'a> {
     }
     pub fn content(&self) -> &ValidatedContent<'a> {
         &self.content
+    }
+
+    /// All editable runs in fragment order, including table cells in row-major
+    /// order. Consumers that need every run must use this exhaustive walker.
+    pub fn runs(&self) -> impl Iterator<Item = &ValidatedRun<'a>> {
+        let (paragraphs, rows) = match self.content() {
+            ValidatedContent::Text { paragraphs, .. } => (paragraphs.as_slice(), &[][..]),
+            ValidatedContent::Table { rows, .. } => (&[][..], rows.as_slice()),
+            ValidatedContent::FramelessText
+            | ValidatedContent::Picture { .. }
+            | ValidatedContent::Raster { .. } => (&[][..], &[][..]),
+        };
+        paragraphs
+            .iter()
+            .chain(
+                rows.iter()
+                    .flat_map(|row| row.cells().flat_map(|cell| cell.paragraphs())),
+            )
+            .flat_map(ValidatedParagraph::runs)
     }
 }
 
@@ -1184,6 +1240,26 @@ impl<'a> ValidatedRun<'a> {
 struct PairedPageNumber<'a> {
     measured: &'a MeasuredPageNumber,
     family: usize,
+    text: PageNumberText<'a>,
+}
+
+/// The page's exact split, with its number checked against the logical slide.
+#[derive(Clone, Copy, Debug)]
+pub struct PageNumberText<'a> {
+    prefix: &'a str,
+    current: &'a str,
+    suffix: &'a str,
+}
+impl<'a> PageNumberText<'a> {
+    pub fn prefix(self) -> &'a str {
+        self.prefix
+    }
+    pub fn current(self) -> &'a str {
+        self.current
+    }
+    pub fn suffix(self) -> &'a str {
+        self.suffix
+    }
 }
 
 #[derive(Debug)]
@@ -1310,6 +1386,7 @@ impl<'a> FontResolvedPage<'a> {
             .map(|number| FontResolvedPageNumber {
                 measured: number.measured,
                 font: &self.fonts[number.family],
+                text: number.text,
             })
     }
 }
@@ -1597,6 +1674,7 @@ impl<'a> FontResolvedRun<'a> {
 pub struct FontResolvedPageNumber<'a> {
     measured: &'a MeasuredPageNumber,
     font: &'a FontResolution,
+    text: PageNumberText<'a>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1615,6 +1693,9 @@ impl<'a> FontResolvedRootStyle<'a> {
 }
 
 impl<'a> FontResolvedPageNumber<'a> {
+    pub fn text(&self) -> PageNumberText<'a> {
+        self.text
+    }
     pub fn measured(&self) -> &'a MeasuredPageNumber {
         self.measured
     }
@@ -1887,12 +1968,28 @@ fn validate_page<'a>(
         }
         validate_rect(number.rect, "page number rect", &location)?;
         positive(number.line_pitch_px, "page number line pitch", &location)?;
-        nonempty(&number.text, "page number text", &location)?;
+        let current = slide
+            .index()
+            .checked_add(1)
+            .ok_or_else(|| location.error("logical page number overflow"))?
+            .to_string();
+        if number.text.number != current {
+            return Err(location.error(format!(
+                "page number must equal its logical page number: expected {current:?}, got {:?}",
+                number.text.number
+            )));
+        }
+        let text = PageNumberText {
+            prefix: &number.text.prefix,
+            current: &number.text.number,
+            suffix: &number.text.suffix,
+        };
         let style = &number.style;
         validate_style(style, &location)?;
         Some(PairedPageNumber {
             measured: number,
             family: register_family(&style.font_family, &location, families),
+            text,
         })
     } else {
         None
@@ -2122,6 +2219,31 @@ fn validate_content<'a>(
                     > TEXT_END_TOLERANCE_PX
             {
                 return Err(location.error("native table columns and rows must tile its frame within one Chrome layout unit"));
+            }
+            let grid_edges = rows.iter().flat_map(|row| &row.cells).fold(
+                [
+                    f64::INFINITY,
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                    f64::NEG_INFINITY,
+                ],
+                |[l, t, r, b], cell| {
+                    [
+                        l.min(cell.rect.x),
+                        t.min(cell.rect.y),
+                        r.max(cell.rect.x + cell.rect.w),
+                        b.max(cell.rect.y + cell.rect.h),
+                    ]
+                },
+            );
+            if grid_edges
+                .into_iter()
+                .zip([rect.x, rect.y, rect.x + rect.w, rect.y + rect.h])
+                .any(|(actual, expected)| (actual - expected).abs() > TEXT_END_TOLERANCE_PX)
+            {
+                return Err(location.error(
+                    "native table frame must equal its cell grid within one Chrome layout unit",
+                ));
             }
             // A wire value cannot smuggle two competing owners for one native edge.
             let horizontal = rows.iter().flat_map(|row| {

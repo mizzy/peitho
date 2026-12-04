@@ -33,6 +33,7 @@ textEndPx: number,
  */
 paragraphs: Array<MeasuredParagraph>, } | { "kind": "table", 
 /**
+ * The fragment rect is the cell grid, never the table's border box.
  * Finite, strictly positive widths, one per retained IR column.
  */
 columns: Array<number>, 

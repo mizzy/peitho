@@ -264,8 +264,7 @@ fn pptx_master_defaults_follow_modal_root_and_level_one_title_styles() {
 fn pptx_step_page_number_without_voting_defaults_is_a_located_invariant() {
     let deck = m::render("---\npublic_reveal: steps\npage_numbers: current\n---\n# One\n\n::: {reveal}\n\nLater.\n\n:::\n");
     let mut first = m::page("one", 0, vec![], vec![]);
-    first["pageNumber"] =
-        json!({"rect":m::rect(),"text":"1","style":m::style(),"align":"right","linePitchPx":30});
+    first["pageNumber"] = json!({"rect":m::rect(),"text":{"prefix":"","number":"1","suffix":""},"style":m::style(),"align":"right","linePitchPx":30});
     let measured = m::measurement(vec![
         first,
         m::page(
@@ -772,7 +771,7 @@ fn pptx_page_number_metrics_use_checked_values_and_allow_independent_overrides()
     let deck = m::render("---\npage_numbers: current\n---\n# One\n\n---\n\n# Two\n\n---\n\n# Three\n\n---\n\n# Four\n");
     let mut pages: Vec<_> = ["one", "two", "three", "four"].into_iter().enumerate().map(|(i,key)| {
         let mut page = m::page(key,0,vec![],vec![]);
-        page["pageNumber"] = json!({"rect":{"x":100,"y":600,"w":80,"h":24},"text":(i+1).to_string(),"style":m::style(),"align":"right","linePitchPx":23.25});
+        page["pageNumber"] = json!({"rect":{"x":100,"y":600,"w":80,"h":24},"text":{"prefix":"","number":(i+1).to_string(),"suffix":""},"style":m::style(),"align":"right","linePitchPx":23.25});
         page
     }).collect();
     pages[2]["pageNumber"]["rect"] = json!({"x":110,"y":610,"w":90,"h":28});
@@ -791,7 +790,7 @@ fn pptx_page_number_metrics_use_checked_values_and_allow_independent_overrides()
     assert!(
         number.style().alignment().is_none()
             && number.style().line_spacing().is_none()
-            && number.run().style().font_size().is_none()
+            && number.run_style().font_size().is_none()
     );
     let number = derived.pages()[2].page_number().unwrap();
     assert_eq!(
@@ -800,7 +799,7 @@ fn pptx_page_number_metrics_use_checked_values_and_allow_independent_overrides()
     );
     assert_eq!(number.style().alignment(), Some(TextAlignment::Center));
     assert_eq!(number.style().line_spacing().unwrap().get(), 2438);
-    assert_eq!(number.run().style().font_size().unwrap().get(), 1350);
+    assert_eq!(number.run_style().font_size().unwrap().get(), 1350);
     assert!(derived.pages()[3]
         .page_number()
         .unwrap()

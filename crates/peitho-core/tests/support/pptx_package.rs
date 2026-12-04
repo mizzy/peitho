@@ -555,6 +555,12 @@ pub fn assert_package_structure(bytes: &[u8]) -> Result<(), String> {
                 ));
             }
             let target = attribute(node, "Target")?;
+            if kind == format!("{R}/hyperlink") && node.attribute("TargetMode") != Some("External")
+            {
+                return Err(format!(
+                    "hyperlink relationship requires TargetMode=\"External\" in {name}: {id}"
+                ));
+            }
             let target = match node.attribute("TargetMode") {
                 Some("External") => None,
                 None | Some("Internal") => Some(resolve_target(&source, target)?),
@@ -665,6 +671,11 @@ pub fn assert_package_structure(bytes: &[u8]) -> Result<(), String> {
         let mut listed_relationships = BTreeSet::new();
         let mut nonvisual_ids = BTreeSet::new();
         for node in document.descendants().filter(Node::is_element) {
+            if node.has_tag_name((A, "hlinkClick"))
+                && node.attribute((R, "id")).is_none_or(str::is_empty)
+            {
+                return Err(format!("hlinkClick requires a non-empty r:id in {name}"));
+            }
             // Shape IDs are unique within a part, across namespace prefixes and
             // non-visual property kinds (including DrawingML pictures).
             if node.tag_name().name() == "cNvPr" && node.tag_name().namespace().is_some() {

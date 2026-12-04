@@ -6,12 +6,13 @@ use super::{
     capture::{CaptureDiagnostic, DiagnosticKind},
     design::{
         Alpha, Bullet, CornerAdjustment, LayoutParts, ListLevel, Name, Placeholder, Rect, RgbColor,
-        SourceCrop,
+        SourceCrop, NOTES_BODY_NAME,
     },
     layout::{
         transform, xml_attribute, xml_text_lossy, BorderInput, BoxInput, ContentOverrides,
-        DecorationInput, PageOverrides, ParagraphOverrides, RunOverrides, RunStyleOverrides,
-        SlotGeometry, SlotGroup, TableOverrides, GROUP,
+        DecorationInput, PageNumberContent, PageNumberOverrides, PageOverrides, ParagraphOverrides,
+        ParagraphStyleOverrides, RunOverrides, RunStyleOverrides, SlotGeometry, SlotGroup,
+        TableOverrides, GROUP, SLIDE_NUMBER_FIELD_ID,
     },
     links::{LinkTarget, PlainTextReason},
     master::color_xml,
@@ -24,6 +25,7 @@ pub enum SlideEmissionError {
     MissingPlaceholder { location: MeasurementLocation },
     MissingFrame { location: MeasurementLocation },
     InvalidFragmentLocation { location: MeasurementLocation },
+    NotesAlreadyPresent { location: MeasurementLocation },
 }
 
 impl fmt::Display for SlideEmissionError {
@@ -38,6 +40,9 @@ impl fmt::Display for SlideEmissionError {
                 f,
                 "{location}: internal invariant: text requires a fragment location"
             ),
+            Self::NotesAlreadyPresent { location } => {
+                write!(f, "{location}: slide already has notes")
+            }
         }
     }
 }
@@ -61,6 +66,7 @@ impl SlideEmitter {
         package: &mut Package<'package>,
         layout: &LayoutParts<'package>,
         page: &PageOverrides<std::sync::Arc<super::NativeImage>>,
+        notes_body_reference: &str,
     ) -> Result<SlideHandle<'package>, SlideEmissionError> {
         let mut shapes = Vec::new();
         for slot in page.slots() {
@@ -185,6 +191,20 @@ impl SlideEmitter {
             }
         }
         let mut diagnostics = Vec::new();
+        let number = page
+            .page_number()
+            .map(|number| {
+                layout
+                    .page_number()
+                    .map(|placeholder| (number, placeholder))
+                    .ok_or_else(|| SlideEmissionError::MissingPlaceholder {
+                        location: MeasurementLocation::PageNumber {
+                            key: page.page().key.clone(),
+                            step: page.page().step,
+                        },
+                    })
+            })
+            .transpose()?;
         let mut xml = String::from(GROUP);
         let mut ids = ShapeIds::default();
         // Every fragment's box/decoration is below all slot groups, even when
@@ -208,13 +228,28 @@ impl SlideEmitter {
             for shape in shapes {
                 let id = ids.next();
                 match shape {
-                    Shape::Text(shape) => shape.write(&mut xml, id, &mut diagnostics),
-                    Shape::Table { frame, table, location } => table_xml(&mut xml, id, frame, table, &location, &mut diagnostics),
+                    Shape::Text(shape) => shape.write(&mut xml, id, writer, &mut diagnostics),
+                    Shape::Table { frame, table, location } => table_xml(&mut xml, id, frame, table, &location, writer, &mut diagnostics),
                     Shape::Picture(picture) => picture.write(&mut xml, id, writer, &mut diagnostics),
                 }
             }
+            if let Some((number, placeholder)) = number {
+                page_number_xml(&mut xml, ids.next(), number, placeholder, &MeasurementLocation::PageNumber {
+                    key: page.page().key.clone(), step: page.page().step,
+                }, &mut diagnostics);
+            }
             format!("<p:cSld>{background}<p:spTree>{xml}</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>")
         });
+        if let Some(notes) = page.notes() {
+            let location = MeasurementLocation::notes_body(&page.page().key, page.page().step);
+            package
+                .add_notes(handle, |_| {
+                    notes_xml(notes, notes_body_reference, &location, &mut diagnostics)
+                })
+                .map_err(|super::package::NotesAlreadyPresent| {
+                    SlideEmissionError::NotesAlreadyPresent { location }
+                })?;
+        }
         self.diagnostics.extend(diagnostics);
         Ok(handle)
     }
@@ -353,7 +388,13 @@ impl<'a> FragmentLocation<'a> {
 }
 
 impl TextShape<'_> {
-    fn write(&self, xml: &mut String, id: u32, diagnostics: &mut Vec<CaptureDiagnostic>) {
+    fn write(
+        &self,
+        xml: &mut String,
+        id: u32,
+        writer: &mut PartWriter<'_, '_>,
+        diagnostics: &mut Vec<CaptureDiagnostic>,
+    ) {
         let (reference, frame, nonvisual, name) = match &self.target {
             TextTarget::Placeholder {
                 placeholder,
@@ -385,7 +426,7 @@ impl TextShape<'_> {
         let mut count = 0;
         for fragment in &self.fragments {
             for paragraph in fragment.paragraphs {
-                paragraph_xml(xml, paragraph, &fragment.location, diagnostics);
+                paragraph_xml(xml, paragraph, &fragment.location, writer, diagnostics);
                 count += 1;
             }
         }
@@ -400,6 +441,7 @@ fn paragraph_xml(
     xml: &mut String,
     paragraph: &ParagraphOverrides,
     location: &FragmentLocation<'_>,
+    writer: &mut PartWriter<'_, '_>,
     diagnostics: &mut Vec<CaptureDiagnostic>,
 ) {
     if let Some(list) = paragraph.list() {
@@ -417,10 +459,10 @@ fn paragraph_xml(
         }
     }
     xml.push_str("<a:p>");
-    let properties = paragraph_properties(paragraph);
+    let properties = paragraph_properties(paragraph.style(), paragraph.level());
     xml.push_str(&properties);
     for run in paragraph.runs() {
-        run_xml(xml, run, location.measured, diagnostics);
+        run_xml(xml, run, location.measured, writer, diagnostics);
     }
     xml.push_str("</a:p>");
 }
@@ -431,6 +473,7 @@ fn table_xml(
     frame: Rect,
     table: &TableOverrides,
     location: &FragmentLocation<'_>,
+    writer: &mut PartWriter<'_, '_>,
     diagnostics: &mut Vec<CaptureDiagnostic>,
 ) {
     xml.push_str(&format!("<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id=\"{id}\" name=\"Table {id}\"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x=\"{}\" y=\"{}\"/><a:ext cx=\"{}\" cy=\"{}\"/></p:xfrm><a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/table\"><a:tbl><a:tblPr/><a:tblGrid>", frame.x, frame.y, frame.width, frame.height));
@@ -448,7 +491,7 @@ fn table_xml(
                 xml.push_str("<a:p/>");
             } else {
                 for paragraph in cell.paragraphs() {
-                    paragraph_xml(xml, paragraph, location, diagnostics);
+                    paragraph_xml(xml, paragraph, location, writer, diagnostics);
                 }
             }
             let [l, t, r, b] = cell.padding();
@@ -515,11 +558,10 @@ impl PictureShape<'_> {
     }
 }
 
-fn paragraph_properties(paragraph: &ParagraphOverrides) -> String {
-    let style = paragraph.style();
+fn paragraph_properties(style: &ParagraphStyleOverrides, level: ListLevel) -> String {
     let mut attributes = String::new();
-    if paragraph.level() != ListLevel::One {
-        attributes.push_str(&format!(" lvl=\"{}\"", paragraph.level().number() - 1));
+    if level != ListLevel::One {
+        attributes.push_str(&format!(" lvl=\"{}\"", level.number() - 1));
     }
     if let Some(alignment) = style.alignment() {
         attributes.push_str(&format!(" algn=\"{}\"", alignment.as_str()));
@@ -584,16 +626,20 @@ fn run_xml(
     xml: &mut String,
     run: &RunOverrides,
     location: &MeasurementLocation,
+    writer: &mut PartWriter<'_, '_>,
     diagnostics: &mut Vec<CaptureDiagnostic>,
 ) {
-    // Task 15 adds the hyperlink element for each link target.
-    let text = match run.link() {
-        None => run.text(),
-        Some(LinkTarget::External(_)) => run.text(),
-        Some(LinkTarget::PlainText(PlainTextReason::Relative)) => run.text(),
-        Some(LinkTarget::PlainText(PlainTextReason::UnsupportedScheme)) => run.text(),
+    let hyperlink = match run.link() {
+        None
+        | Some(LinkTarget::PlainText(
+            PlainTextReason::Relative | PlainTextReason::UnsupportedScheme,
+        )) => String::new(),
+        Some(LinkTarget::External(external)) => {
+            let id = writer.add_external_hyperlink(&external.relationship_target());
+            format!("<a:hlinkClick r:id=\"{id}\"><a:extLst><a:ext uri=\"{{A12FA001-AC4F-418D-AE19-62706E023703}}\"><ahyp:hlinkClr xmlns:ahyp=\"http://schemas.microsoft.com/office/drawing/2018/hyperlinkcolor\" val=\"tx\"/></a:ext></a:extLst></a:hlinkClick>")
+        }
     };
-    let escaped = xml_text_lossy(text, |characters| {
+    let escaped = xml_text_lossy(run.text(), |characters| {
         if !characters.is_empty() {
             diagnostics.push(CaptureDiagnostic {
                 location: location.clone(),
@@ -605,11 +651,11 @@ fn run_xml(
         xml.push_str("<a:br/>");
     }
     xml.push_str("<a:r>");
-    xml.push_str(&run_properties(run.style()));
+    xml.push_str(&run_properties(run.style(), &hyperlink));
     xml.push_str(&format!("<a:t>{escaped}</a:t></a:r>"));
 }
 
-fn run_properties(style: &RunStyleOverrides) -> String {
+fn run_properties(style: &RunStyleOverrides, hyperlink: &str) -> String {
     let mut attributes = String::new();
     if let Some(size) = style.font_size() {
         attributes.push_str(&format!(" sz=\"{}\"", size.get()));
@@ -645,6 +691,7 @@ fn run_properties(style: &RunStyleOverrides) -> String {
     if let Some(font) = style.east_asian() {
         children.push_str(&format!("<a:ea typeface=\"{}\"/>", xml_attribute(font)));
     }
+    children.push_str(hyperlink);
     if attributes.is_empty() && children.is_empty() {
         String::new()
     } else if children.is_empty() {
@@ -652,6 +699,90 @@ fn run_properties(style: &RunStyleOverrides) -> String {
     } else {
         format!("<a:rPr{attributes}>{children}</a:rPr>")
     }
+}
+
+fn page_number_xml(
+    xml: &mut String,
+    id: u32,
+    number: &PageNumberOverrides,
+    placeholder: &Placeholder,
+    location: &MeasurementLocation,
+    diagnostics: &mut Vec<CaptureDiagnostic>,
+) {
+    let reference = placeholder.reference_xml();
+    let name = xml_attribute(placeholder.name());
+    let frame = number.transform().map_or_else(String::new, transform);
+    let paragraph = paragraph_properties(number.style(), ListLevel::One);
+    let properties = run_properties(number.run_style(), "");
+    xml.push_str(&format!("<p:sp><p:nvSpPr><p:cNvPr id=\"{id}\" name=\"{name}\"/><p:cNvSpPr><a:spLocks noGrp=\"1\"/></p:cNvSpPr><p:nvPr>{reference}</p:nvPr></p:nvSpPr><p:spPr>{frame}</p:spPr><p:txBody><a:bodyPr wrap=\"square\" anchor=\"t\" lIns=\"0\" tIns=\"0\" rIns=\"0\" bIns=\"0\"><a:noAutofit/></a:bodyPr><a:lstStyle/><a:p>{paragraph}"));
+    let mut text = |value: &str| {
+        xml_text_lossy(value, |characters| {
+            if !characters.is_empty() {
+                diagnostics.push(CaptureDiagnostic {
+                    location: location.clone(),
+                    kind: DiagnosticKind::ForbiddenXmlCharacters { characters },
+                });
+            }
+        })
+    };
+    match number.content() {
+        PageNumberContent::Literal(parts) => {
+            xml.push_str(&format!(
+                "<a:r>{properties}<a:t>{}</a:t></a:r>",
+                text(&parts.plain_text())
+            ));
+        }
+        PageNumberContent::Field(parts) => {
+            let (prefix, current, suffix) = (parts.prefix(), parts.current(), parts.suffix());
+            if !prefix.is_empty() {
+                xml.push_str(&format!(
+                    "<a:r>{properties}<a:t>{}</a:t></a:r>",
+                    text(prefix)
+                ));
+            }
+            let field_properties = if properties.is_empty() {
+                "<a:rPr/>"
+            } else {
+                &properties
+            };
+            xml.push_str(&format!("<a:fld id=\"{SLIDE_NUMBER_FIELD_ID}\" type=\"slidenum\">{field_properties}<a:pPr/><a:t>{}</a:t></a:fld>", text(current)));
+            if !suffix.is_empty() {
+                xml.push_str(&format!(
+                    "<a:r>{properties}<a:t>{}</a:t></a:r>",
+                    text(suffix)
+                ));
+            }
+        }
+    }
+    xml.push_str("</a:p></p:txBody></p:sp>");
+}
+
+fn notes_xml(
+    notes: &str,
+    reference: &str,
+    location: &MeasurementLocation,
+    diagnostics: &mut Vec<CaptureDiagnostic>,
+) -> String {
+    let mut paragraphs = String::new();
+    // CRLF, LF and lone CR are line boundaries. split retains the empty body
+    // and every blank/trailing paragraph.
+    let normalized = notes.replace("\r\n", "\n").replace('\r', "\n");
+    for line in normalized.split('\n') {
+        let text = xml_text_lossy(line, |characters| {
+            if !characters.is_empty() {
+                diagnostics.push(CaptureDiagnostic {
+                    location: location.clone(),
+                    kind: DiagnosticKind::ForbiddenXmlCharacters { characters },
+                });
+            }
+        });
+        if line.is_empty() {
+            paragraphs.push_str("<a:p/>");
+        } else {
+            paragraphs.push_str(&format!("<a:p><a:r><a:t>{text}</a:t></a:r></a:p>"));
+        }
+    }
+    format!("<p:cSld><p:spTree>{GROUP}<p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"{NOTES_BODY_NAME}\"/><p:cNvSpPr/><p:nvPr>{reference}</p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/>{paragraphs}</p:txBody></p:sp></p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>")
 }
 
 fn fill(color: Option<RgbColor>) -> String {
@@ -710,6 +841,40 @@ fn decoration_shape(id: u32, decoration: &DecorationInput) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_notes_have_a_paragraph_and_blank_lines_remain_paragraphs() {
+        let location = MeasurementLocation::notes_body("notes", 0);
+        for (text, paragraphs) in [("", 1), ("\n", 2), ("first\r\n\r\nlast\n", 4)] {
+            let mut diagnostics = Vec::new();
+            let xml = notes_xml(
+                text,
+                "<p:ph type=\"body\" idx=\"1\"/>",
+                &location,
+                &mut diagnostics,
+            );
+            assert_eq!(xml.matches("<a:p").count(), paragraphs);
+            assert!(xml.contains("<a:p/>"));
+            assert!(!xml.contains("&#13;"));
+            assert!(diagnostics.is_empty());
+        }
+    }
+
+    #[test]
+    fn notes_preserve_inline_whitespace_and_split_all_line_boundaries() {
+        let mut diagnostics = Vec::new();
+        let xml = notes_xml(
+            "\t <&> \rnext\r\n\nlast\r",
+            "<p:ph type=\"body\" idx=\"1\"/>",
+            &MeasurementLocation::notes_body("notes", 0),
+            &mut diagnostics,
+        );
+        assert!(xml.contains("<a:t>&#9; &lt;&amp;&gt; </a:t>"));
+        assert!(!xml.contains("&#13;"));
+        assert_eq!(xml.matches("<a:p>").count(), 3);
+        assert_eq!(xml.matches("<a:p/>").count(), 2);
+        assert!(diagnostics.is_empty());
+    }
 
     #[test]
     fn paragraph_location_rejects_non_fragment_context() {

@@ -108,7 +108,7 @@ fn pptx_layout_modes_inherit_and_override_deterministically() {
     }
     // Enabled measured numbers contribute their own geometry and resolved style.
     for (i, page) in pages.iter_mut().enumerate().take(2) {
-        page["pageNumber"] = json!({"rect": {"x":1100.5,"y":680,"w":40,"h":20 + i}, "text":(i+1).to_string(),"style":m::style(),"align":"right","linePitchPx":23.25});
+        page["pageNumber"] = json!({"rect": {"x":1100.5,"y":680,"w":40,"h":20 + i}, "text":{"prefix":"","number":(i+1).to_string(),"suffix":""},"style":m::style(),"align":"right","linePitchPx":23.25});
     }
     let measured = m::measurement(pages);
     let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
@@ -735,7 +735,7 @@ fn make_package() -> Vec<u8> {
                 let (media, image_id) = body.add_media(b"shared image bytes", MediaKind::Png);
                 shared_media = Some(media);
                 let hyperlink_id = body.add_external_hyperlink(
-                    &url::Url::parse("https://example.com/?a=1&b=\"two\"").unwrap(),
+                    &relationship_target("https://example.com/?a=1&b=\"two\"").unwrap(),
                 );
                 format!(
                     "<p:cSld name=\"first slide\"><a:blip r:embed=\"{image_id}\"/><a:hlinkClick r:id=\"{hyperlink_id}\"/></p:cSld>"
@@ -779,8 +779,8 @@ fn make_all_kinds_package() -> Vec<u8> {
                     let (_, id) = body.add_media(bytes, kind);
                     xml.push_str(&format!("<a:blip r:embed=\"{id}\"/>"));
                 }
-                let hyperlink =
-                    body.add_external_hyperlink(&url::Url::parse("https://example.com/").unwrap());
+                let hyperlink = body
+                    .add_external_hyperlink(&relationship_target("https://example.com/").unwrap());
                 xml.push_str(&format!("<a:hlinkClick r:id=\"{hyperlink}\"/></p:cSld>"));
                 xml
             });
@@ -1655,8 +1655,9 @@ fn pptx_package_checker_rejects_relationship_ids_captured_from_another_part() {
             ),
             |mut package, _, layout| {
                 package.add_slide(layout, |body| {
-                    let id = body
-                        .add_external_hyperlink(&url::Url::parse("https://example.com/").unwrap());
+                    let id = body.add_external_hyperlink(
+                        &relationship_target("https://example.com/").unwrap(),
+                    );
                     captured_id = Some(id);
                     format!("<p:cSld><a:hlinkClick r:id=\"{id}\"/></p:cSld>")
                 });
@@ -1733,7 +1734,7 @@ fn pptx_package_checker_rejects_foreign_image_ids_despite_local_relationships() 
                         body.add_media(b"second slide image", MediaKind::Png).1
                     } else {
                         body.add_external_hyperlink(
-                            &url::Url::parse("https://example.com/").unwrap(),
+                            &relationship_target("https://example.com/").unwrap(),
                         )
                     };
                     let local_xml = if local_image {
@@ -1782,7 +1783,7 @@ fn pptx_package_checker_binds_drawing_attributes_to_relationship_types() {
                 package.add_slide(layout, |body| {
                     let id = if tag == "blip" {
                         body.add_external_hyperlink(
-                            &url::Url::parse("https://example.com/").unwrap(),
+                            &relationship_target("https://example.com/").unwrap(),
                         )
                     } else {
                         body.add_media(b"image", MediaKind::Png).1
@@ -2305,9 +2306,10 @@ fn pptx_package_deduplicates_media_by_bytes_and_kind() {
 #[test]
 fn pptx_package_serializes_parsed_external_hyperlinks() {
     let targets = [
-        url::Url::parse("https://example.com/a b/\u{0001}?a=1&b=\"two\"").unwrap(),
-        url::Url::parse("mailto:speaker@example.com").unwrap(),
-        url::Url::parse("data:text/plain,\u{000b}\u{000c}\u{fffe}\u{ffff}?a=1&b=two").unwrap(),
+        relationship_target("https://example.com/a b/\u{0001}?a=1&b=\"two\"").unwrap(),
+        relationship_target("mailto:speaker@example.com").unwrap(),
+        relationship_target("https://example.com/\u{000b}\u{000c}\u{fffe}\u{ffff}?a=1&b=two")
+            .unwrap(),
     ];
     let bytes = Package::build(
         DesignBodies::new(
@@ -2341,6 +2343,53 @@ fn pptx_package_serializes_parsed_external_hyperlinks() {
         assert_eq!(relationship.attribute("TargetMode"), Some("External"));
         assert_eq!(relationship.attribute("Target"), Some(target.as_str()));
     }
+}
+
+#[test]
+fn pptx_relationship_targets_encode_userinfo_path_query_and_fragment_preserving_host_and_port() {
+    let pairs = [
+        (
+            "https://example.com/a[1]?q=[x]",
+            "https://example.com/a%5B1%5D?q=%5Bx%5D",
+        ),
+        ("https://example.com/%zz", "https://example.com/%25zz"),
+        ("https://example.com/#a#b", "https://example.com/#a%23b"),
+        ("https://[::1]:8080/a[1]", "https://[::1]:8080/a%5B1%5D"),
+        (
+            "https://user:pass@[::1]:8080/%5b?x=%aF&y=%#z%20#[]",
+            "https://user:pass@[::1]:8080/%5b?x=%aF&y=%25#z%20%23%5B%5D",
+        ),
+        (
+            "mailto:a@example.com?subject=[x]%zz#first#second",
+            "mailto:a@example.com?subject=%5Bx%5D%25zz#first%23second",
+        ),
+        ("tel:+1234", "tel:+1234"),
+    ];
+    let bytes = Package::build(
+        DesignBodies::new(
+            DesignXml::default(),
+            |body| {
+                for (raw, _) in pairs {
+                    let target = relationship_target(raw).unwrap();
+                    let id = body.add_external_hyperlink(&target);
+                    assert_eq!(body.add_external_hyperlink(&target), id);
+                }
+                SplitXml::default()
+            },
+            |_| "<p:cSld/>",
+            |_| NOTES_MASTER,
+        ),
+        |package, _, _| package.finish().unwrap(),
+    );
+    let parts = entries(&bytes);
+    let relationships = xml(&parts, "ppt/slideMasters/_rels/slideMaster1.xml.rels");
+    let doc = Document::parse(&relationships).unwrap();
+    let actual: Vec<_> = doc
+        .descendants()
+        .filter(|n| n.attribute("Type") == Some(&format!("{R}/hyperlink")))
+        .map(|n| n.attribute("Target").unwrap())
+        .collect();
+    assert_eq!(actual, pairs.map(|(_, encoded)| encoded));
 }
 
 #[test]
@@ -4327,4 +4376,76 @@ fn background_item(text: &str) -> serde_json::Value {
     let mut item = measurement_fixtures::item(text, 0, true, None);
     item["list"]["marker"] = serde_json::json!({"style":"none"});
     item
+}
+
+#[test]
+fn pptx_package_checker_requires_a_click_hyperlink_id_even_when_xsd_does_not() {
+    for replacement in [
+        "<a:hlinkClick/>",
+        "<a:hlinkClick r:id=\"\"/>",
+        "<a:hlinkClick r:id=\"missing\"/>",
+    ] {
+        let bytes = change_xml(&make_package(), "ppt/slides/slide1.xml", |body| {
+            let doc = Document::parse(body).unwrap();
+            let range = doc
+                .descendants()
+                .find(|n| n.has_tag_name("hlinkClick"))
+                .unwrap()
+                .range();
+            format!(
+                "{}{}{}",
+                &body[..range.start],
+                replacement,
+                &body[range.end..]
+            )
+        });
+        let error = assert_package_structure(&bytes)
+            .expect_err("click hyperlinks must have a resolving, nonempty relationship ID");
+        assert!(
+            error.contains("hlinkClick") || error.contains("unresolved relationship"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn pptx_package_checker_requires_external_mode_for_click_hyperlinks() {
+    let original = make_package();
+    assert_package_structure(&original).unwrap();
+    for mode in ["", " TargetMode=\"Internal\""] {
+        let bytes = change_xml(&original, "ppt/slides/_rels/slide1.xml.rels", |body| {
+            let doc = Document::parse(body).unwrap();
+            let relationship = doc
+                .descendants()
+                .find(|node| node.attribute("Type") == Some(&format!("{R}/hyperlink")))
+                .unwrap();
+            let range = relationship.range();
+            let replacement = body[range.clone()].replace(" TargetMode=\"External\"", mode);
+            assert_ne!(replacement, &body[range.clone()]);
+            format!(
+                "{}{}{}",
+                &body[..range.start],
+                replacement,
+                &body[range.end..]
+            )
+        });
+        let error = assert_package_structure(&bytes).expect_err("click hyperlink must be external");
+        assert!(
+            error.contains("hyperlink") && error.contains("TargetMode=\"External\""),
+            "{error}"
+        );
+    }
+}
+
+fn relationship_target(
+    href: &str,
+) -> Result<peitho_core::pptx::links::RelationshipTarget, url::ParseError> {
+    match peitho_core::pptx::links::classify_link(href)? {
+        peitho_core::pptx::links::LinkTarget::External(external) => {
+            Ok(external.relationship_target())
+        }
+        peitho_core::pptx::links::LinkTarget::PlainText(reason) => {
+            panic!("external fixture target: {reason:?}")
+        }
+    }
 }

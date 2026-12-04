@@ -231,6 +231,10 @@ fn pptx_root_style_and_page_number_metrics_are_required_and_validated() {
         ("/pages/0/rootStyle", "linePitchPx"),
         ("/pages/0/pageNumber", "align"),
         ("/pages/0/pageNumber", "linePitchPx"),
+        ("/pages/0/pageNumber", "text"),
+        ("/pages/0/pageNumber/text", "prefix"),
+        ("/pages/0/pageNumber/text", "number"),
+        ("/pages/0/pageNumber/text", "suffix"),
     ] {
         let mut bad = value.clone();
         bad.pointer_mut(pointer)
@@ -268,6 +272,26 @@ fn pptx_root_style_and_page_number_metrics_are_required_and_validated() {
             location,
             "font family",
         );
+    }
+}
+
+#[test]
+fn pptx_page_number_split_is_a_closed_wire_contract_without_token_inference() {
+    let deck = render(RICH);
+    let mut value = serde_json::to_value(rich()).unwrap();
+    // Adjacent digits and repeated literal numbers do not affect the boundary.
+    value["pages"][0]["pageNumber"]["text"] =
+        json!({"prefix":"Day 1 · 1", "number":"1", "suffix":"1 / 1"});
+    let measured: PptxMeasurement = serde_json::from_value(value.clone()).unwrap();
+    validate_measurement(&deck, &measured).unwrap();
+    for text in [
+        json!("Day 1 · 1 / 1"),
+        json!({"prefix":"", "number":1, "suffix":""}),
+        json!({"prefix":"", "number":"1", "suffix":"", "position":0}),
+    ] {
+        let mut bad = value.clone();
+        bad["pages"][0]["pageNumber"]["text"] = text;
+        assert!(serde_json::from_value::<PptxMeasurement>(bad).is_err());
     }
 }
 
@@ -996,9 +1020,9 @@ fn pptx_totality_validates_tables_picture_sources_and_nested_payloads() {
             },
         ),
         (
-            "/pages/0/pageNumber/text",
+            "/pages/0/pageNumber/text/number",
             json!(""),
-            "page number text",
+            "logical page number",
             MeasurementLocation::PageNumber {
                 key: "rich".into(),
                 step: 0,
@@ -3170,6 +3194,11 @@ fn pptx_capture_backgrounds_follow_all_pages_rasters_and_translate_ink_clips() {
     let mut pages = vec![rich().pages.remove(0), rich().pages.remove(0)];
     pages[0].key = "first".into();
     pages[1].key = "second".into();
+    for (index, page) in pages.iter_mut().enumerate() {
+        let text = &mut page.page_number.as_mut().unwrap().text;
+        text.number = (index + 1).to_string();
+        text.suffix = " / 2".into();
+    }
     let measured = PptxMeasurement {
         canvas: rich().canvas,
         pages,
@@ -3334,6 +3363,133 @@ fn pptx_capture_preserves_distinct_decoration_details_and_locates_relative_links
         .diagnostics
         .iter()
         .any(|d| matches!(d.kind, DiagnosticKind::MissingPageNumber { .. })));
+}
+
+#[test]
+fn pptx_fragment_run_walker_includes_every_native_table_cell_in_order() {
+    let deck = render(RICH);
+    let mut measured = rich();
+    let MeasuredContent::Table { rows, .. } = &mut measured.pages[0].slots[1].fragments[2].content
+    else {
+        panic!("native table fixture")
+    };
+    let mut second_run = rows[0].cells[0].paragraphs[0].runs[0].clone();
+    rows[0].cells[0].paragraphs[0].runs[0].text = "He".into();
+    second_run.text = "ad".into();
+    rows[0].cells[0].paragraphs[0].runs.push(second_run);
+    let validated = validate_measurement(&deck, &measured).unwrap();
+    let runs: Vec<_> = validated
+        .pages()
+        .next()
+        .unwrap()
+        .slots()
+        .flat_map(|slot| slot.fragments())
+        .map(|fragment| {
+            (
+                fragment.id(),
+                fragment.runs().map(|run| run.text()).collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        runs,
+        [
+            ("title:0", vec!["rich"]),
+            ("body:0", vec!["Text with code and link."]),
+            ("body:1", vec!["Quote."]),
+            ("body:2", vec!["He", "ad", "Other", "Cell", ""]),
+            ("body:3", vec![]),
+            ("code:0", vec!["Example", "fn main() {}"]),
+            ("image:0", vec![]),
+            ("image:1", vec![]),
+            ("image:2", vec![]),
+        ]
+    );
+}
+
+#[test]
+fn pptx_table_plain_links_are_located_once_per_logical_fragment() {
+    for steps in [false, true] {
+        let source = format!(
+            "---\npublic_reveal: {}\n---\n# Links\n\n[Body](../table)\n\n\
+             | [Relative](../table) | [Fragment](#table) |\n\
+             | --- | --- |\n\
+             | [Relative **again**](../table) | [Fragment](#table) |\n\n\
+             | [Relative](../table) | [Fragment](#table) |\n\
+             | --- | --- |\n\
+             | [Relative **again**](../table) | [Fragment](#table) |\n\n\
+             ::: {{reveal}}\n\nLater.\n\n:::\n",
+            if steps { "steps" } else { "final" }
+        );
+        let linked = |text: &str, href: &str| {
+            let mut value = run(text);
+            value["href"] = json!(href);
+            value
+        };
+        let mut body = paragraph("");
+        body["runs"] = json!([linked("Body", "../table")]);
+        // Reuse only the native fixture's tiling geometry; links repeat across
+        // cells, split styled runs, fragments and physical reveal pages.
+        let mut table = serde_json::to_value(&rich().pages[0].slots[1].fragments[2]).unwrap();
+        table["id"] = json!("body:1");
+        for row in table["content"]["rows"].as_array_mut().unwrap() {
+            row["cells"][0]["paragraphs"] = json!([paragraph("")]);
+            row["cells"][0]["paragraphs"][0]["runs"] = json!([linked("Relative", "../table")]);
+            row["cells"][1]["paragraphs"] = json!([paragraph("")]);
+            row["cells"][1]["paragraphs"][0]["runs"] = json!([linked("Fragment", "#table")]);
+        }
+        let mut styled = linked("again", "../table");
+        styled["style"]["bold"] = json!(true);
+        table["content"]["rows"][1]["cells"][0]["paragraphs"][0]["runs"] =
+            json!([linked("Relative ", "../table"), styled]);
+        let mut other_table = table.clone();
+        other_table["id"] = json!("body:2");
+        let body = vec![
+            fragment("body:0", json!({"kind":"text", "paragraphs":[body]})),
+            table,
+            other_table,
+        ];
+        let mut revealed = body.clone();
+        revealed.push(fragment("body:3", text("Later.")));
+        let mut pages = Vec::new();
+        if steps {
+            pages.push(page("links", 0, body, vec![]));
+        }
+        pages.push(page("links", 1, revealed, vec![]));
+        let deck = render(&source);
+        let measured = measurement(pages);
+        let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+        let results = capture_results(&plan);
+        let captured = plan.complete(results).unwrap();
+        let links: Vec<_> = captured
+            .diagnostics
+            .iter()
+            .filter(|d| matches!(d.kind, DiagnosticKind::PlainTextLink { .. }))
+            .collect();
+        let first_step = usize::from(!steps);
+        let expected = [
+            ("body:0", 6, "../table"),
+            ("body:1", 8, "../table"),
+            ("body:1", 8, "#table"),
+            ("body:2", 12, "../table"),
+            ("body:2", 12, "#table"),
+        ];
+        assert_eq!(links.len(), expected.len(), "{links:?}");
+        for (diagnostic, (fragment, line, href)) in links.into_iter().zip(expected) {
+            assert_eq!(
+                diagnostic.location,
+                at_fragment("links", first_step, "body", fragment, Some(line))
+            );
+            assert_eq!(
+                diagnostic.kind,
+                DiagnosticKind::PlainTextLink {
+                    href: href.into(),
+                    reason: PlainTextReason::Relative,
+                }
+            );
+            assert_eq!(diagnostic.severity(), DiagnosticSeverity::Note);
+        }
+    }
 }
 
 #[test]
@@ -3528,6 +3684,26 @@ fn pptx_run_validation_rejects_malformed_absolute_links_with_source_locations() 
             );
         }
     }
+}
+
+#[test]
+fn pptx_run_validation_rejects_encoded_authority_with_source_location() {
+    let deck = render(BASELINE);
+    let mut measured = baseline();
+    let MeasuredContent::Text { paragraphs, .. } =
+        &mut measured.pages[0].slots[1].fragments[0].content
+    else {
+        panic!("text fixture")
+    };
+    // Markdown's href escaping can produce this authority; it is not a valid URL.
+    let href = "https://%5B::1%5D:8080/a";
+    paragraphs[0].runs[0].href = Some(href.into());
+    reject(
+        &deck,
+        &measured,
+        at_fragment("intro", 0, "body", "body:0", Some(3)),
+        &format!("invalid link {href:?}: invalid international domain name"),
+    );
 }
 
 #[test]
@@ -4117,9 +4293,11 @@ fn pptx_capture_counts_only_enabled_pages_without_measured_numbers() {
         ));
         let mut measured = baseline();
         let number: MeasuredPageNumber =
-            serde_json::from_value(json!({"rect":rect(), "text":"1", "style":style(), "align":"right", "linePitchPx":23.25})).unwrap();
+            serde_json::from_value(json!({"rect":rect(), "text":{"prefix":"","number":"1","suffix":""}, "style":style(), "align":"right", "linePitchPx":23.25})).unwrap();
         for &index in measured_pages {
-            measured.pages[index].page_number = Some(number.clone());
+            let mut number = number.clone();
+            number.text.number = (index + 1).to_string();
+            measured.pages[index].page_number = Some(number);
         }
         let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
         let results = capture_results(&plan);
@@ -4953,6 +5131,96 @@ fn pptx_empty_cells_allow_zero_content_size_and_reject_padding_beyond_the_cell()
             "{error}"
         );
     }
+}
+
+#[test]
+fn pptx_native_table_frame_is_the_cell_grid_including_collapsed_outer_edges() {
+    use peitho_core::pptx::measure::ValidatedContent;
+    let source = "# Grid\n\n| A | B | C |\n| --- | --- | --- |\n| D | E | F |\n| G | H | I |\n";
+    let deck = render(source);
+    for (left, bottom) in [(1.0, 1.0), (2.0, 4.0)] {
+        let columns = [362.031, 340.094, 432.875];
+        let rows: Vec<_> = ["ABC", "DEF", "GHI"].iter().enumerate().map(|(r, text)| {
+            let mut x = 72.5;
+            let cells: Vec<_> = text.chars().enumerate().map(|(c, text)| {
+                let borders: Vec<_> = [if c == 0 { left } else { 1.0 }, 1.0, 1.0, if r == 2 { bottom } else { 1.0 }]
+                    .into_iter().map(|width| json!({"widthPx":width,"color":color(69,103,137,1.0)})).collect();
+                let cell = json!({"rect":{"x":x,"y":155.297+r as f64*57.5,"w":columns[c],"h":57.5},
+                    "padding":{"l":12,"t":8,"r":12,"b":8},"fill":null,"borders":borders,
+                    "paragraphs":[paragraph(&text.to_string())]});
+                x += columns[c];
+                cell
+            }).collect();
+            json!({"heightPx":57.5,"cells":cells})
+        }).collect();
+        let mut table = fragment(
+            "body:0",
+            json!({"kind":"table","columns":columns,"rows":rows}),
+        );
+        table["rect"] = json!({"x":72.5,"y":155.297,"w":1135,"h":172.5});
+        let measured = measurement(vec![page("grid", 0, vec![table], vec![])]);
+        let validated = validate_measurement(&deck, &measured).unwrap();
+        let table = validated
+            .pages()
+            .next()
+            .unwrap()
+            .slots()
+            .find(|s| s.name().as_str() == "body")
+            .unwrap()
+            .fragments()
+            .next()
+            .unwrap();
+        let ValidatedContent::Table { rect, .. } = table.content() else {
+            panic!("native table")
+        };
+        assert_eq!(Some(*rect), table.rect());
+        assert_eq!(
+            (rect.x, rect.y, rect.w, rect.h),
+            (72.5, 155.297, 1135.0, 172.5)
+        );
+        // The collapsed CSS border box is never the native frame, even though
+        // each outer line extends half its width beyond the cell grid.
+        for side in ["left", "top", "right", "bottom"] {
+            let mut border_box = measured.clone();
+            let frame = border_box.pages[0].slots[1].fragments[0]
+                .rect
+                .as_mut()
+                .unwrap();
+            match side {
+                "left" => {
+                    frame.x -= left / 2.0;
+                    frame.w += left / 2.0;
+                }
+                "top" => {
+                    frame.y -= 0.5;
+                    frame.h += 0.5;
+                }
+                "right" => frame.w += 0.5,
+                "bottom" => frame.h += bottom / 2.0,
+                _ => unreachable!(),
+            }
+            let error = validate_measurement(&deck, &border_box).unwrap_err();
+            assert!(error.to_string().contains("body:0"), "{error}");
+            assert!(error.to_string().contains("tile"), "{error}");
+        }
+    }
+}
+
+#[test]
+fn pptx_native_table_frame_must_equal_the_cell_union_with_one_shared_tolerance() {
+    let deck = render(MIXED);
+    let mut measured = mixed();
+    let MeasuredContent::Table { rows, .. } = &mut measured.pages[0].slots[1].fragments[1].content
+    else {
+        panic!("table")
+    };
+    // Each local check is within 1/64px, but their combined outer-edge error
+    // exceeds it. The frame must still equal the actual union of all cells.
+    rows[1].cells[1].rect.y += 0.01;
+    rows[1].cells[1].rect.h += 0.01;
+    let error = validate_measurement(&deck, &measured).unwrap_err();
+    assert!(error.to_string().contains("body:1"), "{error}");
+    assert!(error.to_string().contains("cell grid"), "{error}");
 }
 
 #[test]

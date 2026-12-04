@@ -287,7 +287,7 @@ var PeithoPptxMeasure = (() => {
   function rectValues(rect) {
     return [rect.left, rect.top, rect.width, rect.height];
   }
-  function recordCaptureGuard(page, label, source, shallow = false) {
+  function recordCaptureGuard(page, label, source, shallow = false, nativeFrame) {
     const element = source instanceof Element ? source : null;
     const range = element ? element.ownerDocument.createRange() : source;
     if (element) range.selectNodeContents(element);
@@ -311,11 +311,22 @@ var PeithoPptxMeasure = (() => {
       data: node.nodeType === Node.TEXT_NODE || node.nodeType === Node.COMMENT_NODE ? node.nodeValue : null,
       annotations: node instanceof Element ? new Map(Array.from(node.attributes, ({ name, value }) => [name, value])) : null
     }));
-    const read = () => [
-      ...element ? [rectValues(element.getBoundingClientRect())] : [],
-      ...element === page.slide ? [[page.slide.scrollWidth, page.slide.scrollHeight]] : [],
-      ...shallow ? [] : Array.from(range.getClientRects(), rectValues)
-    ];
+    const read = () => {
+      let frame;
+      try {
+        frame = nativeFrame?.();
+      } catch (error) {
+        fail("PptxCaptureLayoutError", `${label}: capture changed measured layout; native frame is invalid: ${String(error)}`);
+      }
+      return [
+        // Native tables use the same cell-grid geometry as the wire. Keep the DOM
+        // border-box snapshot too: capture owns paint beyond the grid's outer edges.
+        ...frame ? [[frame.x, frame.y, frame.w, frame.h]] : [],
+        ...element ? [rectValues(element.getBoundingClientRect())] : [],
+        ...element === page.slide ? [[page.slide.scrollWidth, page.slide.scrollHeight]] : [],
+        ...shallow ? [] : Array.from(range.getClientRects(), rectValues)
+      ];
+    };
     page.guards.push({ label, read, before: read(), checkNodes() {
       for (const { node, parent: expectedParent, data, annotations } of expected) {
         if (!node.isConnected || node.parentNode !== expectedParent || !shallow && !page.slide.contains(node) || data !== null && node.nodeValue !== data) {
@@ -371,10 +382,13 @@ var PeithoPptxMeasure = (() => {
     if (!allowed) page.mutations.set(element, allowed = /* @__PURE__ */ new Map());
     allowed.set(name, element.getAttribute(name));
   }
+  function disableTransitions(style) {
+    style.setProperty("transition", "none", "important");
+  }
   function set(page, element, property, value) {
     const style = element.style;
     if (!style) fail("PptxCaptureDomError", `cannot style measured ${element.tagName}`);
-    style.setProperty("transition", "none", "important");
+    disableTransitions(style);
     style.setProperty(property, value, "important");
     allowAttribute(page, element, "style");
   }
@@ -480,6 +494,35 @@ ${rules.join("\n")}
   }
   function styleRules(node) {
     return Array.from(node.sheet?.cssRules ?? [], (rule) => rule.cssText).join("\n");
+  }
+  function withoutPptxTransitions(page, run) {
+    const doc = page.slide.ownerDocument;
+    const declaration = doc.createElement("span").style;
+    disableTransitions(declaration);
+    const injected = stylesheet(page, [`*, ::before, ::after, ::marker { ${declaration.cssText} }`]);
+    const originals = /* @__PURE__ */ new Map();
+    const flush = () => {
+      doc.documentElement.getBoundingClientRect();
+    };
+    try {
+      for (const element of doc.querySelectorAll("[style]")) {
+        const style = element.style;
+        if (!style || !Array.from(style).some((property) => (property === "transition" || property.startsWith("transition-")) && style.getPropertyPriority(property) === "important")) continue;
+        originals.set(element, element.getAttribute("style"));
+        disableTransitions(style);
+      }
+      flush();
+      return run();
+    } finally {
+      try {
+        flush();
+      } finally {
+        for (const [element, original] of originals) element.setAttribute("style", original);
+        injected.remove();
+        page.styleNodes.delete(injected);
+      }
+      flush();
+    }
   }
   function preparePptxBackground(doc, identity) {
     const state = ready(doc, true);
@@ -1125,10 +1168,10 @@ ${rules.join("\n")}
     rect(element) {
       return this.relative(element.getBoundingClientRect());
     }
-    relative(rect) {
+    relative(rect, origin = this.origin) {
       const values = [rect.left, rect.top, rect.width, rect.height];
       if (values.some((value) => !Number.isFinite(value))) throw new Error("Non-finite DOM rectangle");
-      return { x: rect.left - this.origin.left, y: rect.top - this.origin.top, w: rect.width, h: rect.height };
+      return { x: rect.left - origin.left, y: rect.top - origin.top, w: rect.width, h: rect.height };
     }
     generatesBox(element) {
       if (["contents", "none"].includes(this.style(element).display) || !element.getClientRects().length) return false;
@@ -1203,12 +1246,14 @@ ${rules.join("\n")}
           throw new Error("picture fragment root must contain exactly one img");
         }
         let content;
-        let pictureRect;
+        let nativeRect;
         if (raster) content = { kind: "raster" };
         else if (source.roots.length === 1 && element.matches("table")) {
           const table = element;
-          const tableReason = this.tableRasterReason(table);
+          const grid = this.tableGrid(table);
+          const tableReason = this.tableRasterReason(table, grid);
           content = tableReason === null ? this.table(table, walker) : { kind: "raster", tableReason };
+          if (tableReason === null && grid !== null) nativeRect = grid;
         } else if (images.length) {
           if (!source.roots.every((root) => root.matches("img") || root.querySelector("img"))) {
             throw new Error("picture fragment roots must contain exactly one img");
@@ -1221,7 +1266,7 @@ ${rules.join("\n")}
           const picture = this.picture(images[0]);
           if (picture === null) content = { kind: "raster" };
           else {
-            pictureRect = picture.rect;
+            nativeRect = picture.rect;
             content = {
               kind: "picture",
               src,
@@ -1243,7 +1288,7 @@ ${rules.join("\n")}
         }
         const bounds = union(rects);
         const hidden = walker.unpainted || source.roots.some((root) => !this.painted(root));
-        const painted = pictureRect ?? bounds;
+        const painted = nativeRect ?? bounds;
         const rect = hidden || painted === null || painted.w <= 0 || painted.h <= 0 ? null : painted;
         if (content.kind === "text") {
           if (rect === null) content.paragraphs = [];
@@ -1504,7 +1549,14 @@ ${rules.join("\n")}
         }
       }
       const label = `PPTX page ${this.capturePage.key} step ${this.capturePage.step} slot ${this.captureSlot} fragment ${source.id}`;
-      for (const root of source.roots) recordCaptureGuard(this.capturePage, label, root);
+      const origin = this.origin;
+      for (const root of source.roots) recordCaptureGuard(
+        this.capturePage,
+        label,
+        root,
+        false,
+        measured.content.kind === "table" ? () => this.tableGrid(root, origin) : void 0
+      );
       for (const range of source.ranges) recordCaptureGuard(this.capturePage, label, range);
       const records = [];
       const fragment = {
@@ -1608,7 +1660,7 @@ ${rules.join("\n")}
       return { fill: null, border: null, radiusPx: 0, ownership: "shape" };
     }
     /** The single native-table classifier; raster reasons stay attached to the wire value. */
-    tableRasterReason(table) {
+    tableRasterReason(table, grid) {
       if (this.clippedOrTransformed(this.rect(table), table)) return "clippedOrTransformed";
       const collapsed = this.style(table).borderCollapse === "collapse";
       const edges = (element) => {
@@ -1633,7 +1685,7 @@ ${rules.join("\n")}
       if (unsupportedPaint || structural.some(({ borders }) => borders.some(({ line }) => line))) {
         return "unsupportedCellBorders";
       }
-      if (!this.tableTiles(table)) return "nonTilingCells";
+      if (!this.tableTiles(table, grid, collapsed)) return "nonTilingCells";
       const segments = (element) => {
         const { x, y, w, h } = this.rect(element);
         return [[x, y, y + h], [y, x, x + w], [x + w, y, y + h], [y + h, x, x + w]];
@@ -1660,15 +1712,33 @@ ${rules.join("\n")}
       }
       return null;
     }
-    /** Native cells must tile the entire frame. */
-    tableTiles(table) {
-      const frame = this.rect(table);
+    /** The single native table frame definition, also read by the capture guard. */
+    tableGrid(table, origin = this.origin) {
+      return union(Array.from(table.rows).flatMap((row) => Array.from(row.cells, (cell) => this.relative(cell.getBoundingClientRect(), origin))));
+    }
+    /** Cells tile the grid; only collapsed outer strokes may grow the table box. */
+    tableTiles(table, frame, collapsed) {
+      if (frame === null) return false;
       const rows = Array.from(table.rows);
       const near = (a, b) => Math.abs(a - b) <= GEOMETRY_TOLERANCE_PX;
+      const outer = [
+        rows.flatMap((row) => Array.from(row.cells).slice(0, 1)),
+        Array.from(rows[0]?.cells ?? []),
+        rows.flatMap((row) => Array.from(row.cells).slice(-1)),
+        Array.from(rows.at(-1)?.cells ?? [])
+      ];
+      const slack = outer.map((cells, side) => collapsed ? Math.max(0, ...cells.map((cell) => {
+        const css = this.style(cell);
+        return ["none", "hidden"].includes(css[`border${SIDES[side]}Style`]) ? 0 : px(css[`border${SIDES[side]}Width`], "collapsed outer border width") / 2;
+      })) : 0);
+      const box = this.rect(table);
+      const outsets = [frame.x - box.x, frame.y - box.y, box.x + box.w - frame.x - frame.w, box.y + box.h - frame.y - frame.h];
+      if (outsets.some((value, side) => value < -GEOMETRY_TOLERANCE_PX || value > slack[side] + GEOMETRY_TOLERANCE_PX)) return false;
       let y = frame.y;
       const columns = Array.from(rows[0]?.cells ?? [], (cell) => this.rect(cell).w);
       if (!columns.length || !near(columns.reduce((a, b) => a + b, 0), frame.w)) return false;
       for (const row of rows) {
+        if (!row.cells.length) return false;
         const rowRect = this.rect(row);
         if (!near(rowRect.y, y) || !near(rowRect.h, this.rect(row.cells[0]).h) || row.cells.length !== columns.length) return false;
         let x = frame.x;
@@ -2127,10 +2197,29 @@ ${rules.join("\n")}
       }
       return align;
     }
+    pageNumberText(pseudo, number) {
+      const original = quotedContent(this.pseudoStyle(this.slide, pseudo).content);
+      if (original === null) return null;
+      let sentinel = "\uE000peitho-page-number\uE001";
+      while (original.includes(sentinel)) sentinel += "\uE001";
+      const marked = withoutPptxTransitions(this.capturePage, () => {
+        try {
+          this.slide.setAttribute("data-peitho-page-number", sentinel);
+          return quotedContent(this.win.getComputedStyle(this.slide, pseudo).content);
+        } finally {
+          this.slide.setAttribute("data-peitho-page-number", number);
+        }
+      });
+      if (marked === null) return null;
+      const parts = marked.split(sentinel);
+      if (parts.length !== 2) return null;
+      const [prefix, suffix] = parts;
+      if (prefix + number + suffix !== original) return null;
+      return { prefix, number, suffix };
+    }
     pageNumber() {
       const number = this.slide.getAttribute("data-peitho-page-number");
       if (number === null || !number.trim()) return null;
-      const total = this.slide.getAttribute("data-peitho-page-total");
       const rootStyle = this.style(this.slide);
       const candidates = [];
       for (const pseudo of ["::before", "::after"]) {
@@ -2142,8 +2231,8 @@ ${rules.join("\n")}
         if ([style.transform, style.translate, style.rotate, style.scale].some((value) => value && value !== "none")) continue;
         const values = [style.left, style.top, style.width, style.height];
         if (values.some((value) => !/^-?(?:\d+(?:\.\d*)?|\.\d+)px$/.test(value))) continue;
-        const text = quotedContent(style.content);
-        if (text === null || !hasNumericToken(text, number) || total !== null && !hasNumericToken(text, total)) continue;
+        const text = this.pageNumberText(pseudo, number);
+        if (text === null) continue;
         const [left, top, width, height] = values.map((value) => px(value, "page number geometry"));
         const extras = SIDES.map((side) => px(style[`padding${side}`], "page number padding") + px(style[`border${side}Width`], "page number border"));
         const contentWidth = width - (style.boxSizing === "border-box" ? extras[0] + extras[2] : 0);
@@ -2178,9 +2267,6 @@ ${rules.join("\n")}
       return candidate.measured;
     }
   };
-  function hasNumericToken(text, value) {
-    return /^\d+$/.test(value) && (text.match(/\d+/g)?.includes(value) ?? false);
-  }
   function quotedContent(content) {
     let rest = content.trim();
     let result = "";

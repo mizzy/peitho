@@ -165,6 +165,15 @@ pub struct DerivedLayouts {
 /// use peitho_core::pptx::layout::PageOverrides;
 /// fn discard_slots(mut page: PageOverrides) { page.slots.clear(); }
 /// ```
+///
+/// Retained notes cannot be reassigned by position or slide name:
+///
+/// ```compile_fail
+/// use peitho_core::pptx::layout::PageOverrides;
+/// fn replace_notes(mut page: PageOverrides, notes: String) {
+///     page.notes = Some(notes);
+/// }
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PageOverrides<I = ResolvedImagePath> {
     page: PptxPageIdentity,
@@ -174,13 +183,45 @@ pub struct PageOverrides<I = ResolvedImagePath> {
     slots: Vec<SlotOverrides<I>>,
     /// Absence explicitly suppresses the number on this page.
     page_number: Option<PageNumberOverrides>,
+    /// Retained IR notes travel with this very page through native-asset loading.
+    notes: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PageNumberOverrides {
     transform: Option<Rect>,
     style: ParagraphStyleOverrides,
-    run: RunOverrides,
+    run_style: RunStyleOverrides,
+    content: PageNumberContent,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PageNumberContent {
+    Field(PageNumberText),
+    Literal(PageNumberText),
+}
+
+/// Both page-number modes retain only this exact measured text split.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageNumberText {
+    prefix: String,
+    current: String,
+    suffix: String,
+}
+
+impl PageNumberText {
+    pub fn prefix(&self) -> &str {
+        &self.prefix
+    }
+    pub fn current(&self) -> &str {
+        &self.current
+    }
+    pub fn suffix(&self) -> &str {
+        &self.suffix
+    }
+    pub fn plain_text(&self) -> String {
+        format!("{}{}{}", self.prefix, self.current, self.suffix)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -567,6 +608,9 @@ impl<I> PageOverrides<I> {
     pub fn page_number(&self) -> Option<&PageNumberOverrides> {
         self.page_number.as_ref()
     }
+    pub fn notes(&self) -> Option<&str> {
+        self.notes.as_deref()
+    }
 }
 
 impl PageOverrides {
@@ -651,19 +695,23 @@ impl PageOverrides {
             background: self.background.clone(),
             slots,
             page_number: self.page_number.clone(),
+            notes: self.notes.clone(),
         })
     }
 }
 
 impl PageNumberOverrides {
+    pub fn content(&self) -> &PageNumberContent {
+        &self.content
+    }
     pub fn transform(&self) -> Option<Rect> {
         self.transform
     }
     pub fn style(&self) -> &ParagraphStyleOverrides {
         &self.style
     }
-    pub fn run(&self) -> &RunOverrides {
-        &self.run
+    pub fn run_style(&self) -> &RunStyleOverrides {
+        &self.run_style
     }
 }
 
@@ -980,12 +1028,14 @@ impl SlotData {
 struct NumberData {
     frame: Rect,
     paragraph: ParagraphData,
+    content: PageNumberContent,
 }
 struct PageData<'a> {
     id: PptxPageIdentity,
     layout: Name,
     slots: Vec<SlotData>,
     number: Option<NumberData>,
+    notes: Option<String>,
     background: &'a PngImage,
     hash: PixelHash,
     fully_revealed: bool,
@@ -1670,12 +1720,11 @@ fn position_content<'a>(
 ) -> Result<FragmentOverrides<ContentOverrides<PositionedParagraph<'a>>>> {
     let content = match source {
         PositionedNativeSource::Table(table) => {
-            let x = table_axis(table.rect().x, table.columns().iter().copied(), context)?;
-            let y = table_axis(
-                table.rect().y,
-                table.rows().map(|row| row.height_px()),
-                context,
-            )?;
+            // Measurement and validation define this as the cell grid. The
+            // collapsed CSS border box must never enter frame or cell positioning.
+            let grid = table.rect();
+            let x = table_axis(grid.x, table.columns().iter().copied(), context)?;
+            let y = table_axis(grid.y, table.rows().map(|row| row.height_px()), context)?;
             let frame = context.check(
                 Rect {
                     x: x.origin,
@@ -2430,6 +2479,11 @@ fn convert_page<'a>(
             };
             let measured = number.measured();
             Ok(NumberData {
+                content: PageNumberContent::Field(PageNumberText {
+                    prefix: number.text().prefix().into(),
+                    current: number.text().current().into(),
+                    suffix: number.text().suffix().into(),
+                }),
                 frame: context
                     .check(Rect::from_px(measured.rect).and_then(Rect::require_positive_size))?,
                 paragraph: ParagraphData {
@@ -2438,7 +2492,7 @@ fn convert_page<'a>(
                     votes_space_before: false,
                     properties: text_properties(measured.align, measured.line_pitch_px, &context)?,
                     runs: vec![RunData {
-                        text: measured.text.clone(),
+                        text: measured.text.plain_text(),
                         break_before: 0,
                         link: None,
                         style: convert_style(&measured.style, number.font(), &context)?,
@@ -2476,6 +2530,7 @@ fn convert_page<'a>(
             .collect::<Result<_>>()?,
         id,
         number,
+        notes: page.slide().notes().map(str::to_owned),
         background: &background.png,
         hash: background.png.pixel_hash(),
         fully_revealed: page.step() == page.slide().reveal_steps(),
@@ -2489,28 +2544,31 @@ fn difference<T: Eq + Clone>(actual: &T, inherited: &T) -> Option<T> {
 }
 
 fn run_overrides(run: RunData, inherited: &TextStyle) -> RunOverrides {
-    let style = run.style;
     RunOverrides {
         text: run.text,
         break_before: run.break_before,
         link: run.link,
-        style: RunStyleOverrides {
-            font_size: difference(&style.font_size, &inherited.font_size),
-            color: difference(&style.color, &inherited.color),
-            bold: difference(&style.bold, &inherited.bold),
-            italic: difference(&style.italic, &inherited.italic),
-            latin: difference(&style.fonts.latin, &inherited.fonts.latin),
-            east_asian: difference(&style.fonts.east_asian, &inherited.fonts.east_asian),
-            underline: style.underline,
-            strike: style.strike,
-            letter_spacing: difference(&style.letter_spacing, &inherited.letter_spacing),
-            baseline_shift: match style.baseline_shift {
-                BaselineShift::None => None,
-                BaselineShift::Super => Some(Baseline::new(30000).expect("superscript baseline")),
-                BaselineShift::Sub => Some(Baseline::new(-25000).expect("subscript baseline")),
-            },
-            highlight: style.highlight,
+        style: run_style_overrides(run.style, inherited),
+    }
+}
+
+fn run_style_overrides(style: RunStyle, inherited: &TextStyle) -> RunStyleOverrides {
+    RunStyleOverrides {
+        font_size: difference(&style.font_size, &inherited.font_size),
+        color: difference(&style.color, &inherited.color),
+        bold: difference(&style.bold, &inherited.bold),
+        italic: difference(&style.italic, &inherited.italic),
+        latin: difference(&style.fonts.latin, &inherited.fonts.latin),
+        east_asian: difference(&style.fonts.east_asian, &inherited.fonts.east_asian),
+        underline: style.underline,
+        strike: style.strike,
+        letter_spacing: difference(&style.letter_spacing, &inherited.letter_spacing),
+        baseline_shift: match style.baseline_shift {
+            BaselineShift::None => None,
+            BaselineShift::Super => Some(Baseline::new(30000).expect("superscript baseline")),
+            BaselineShift::Sub => Some(Baseline::new(-25000).expect("subscript baseline")),
         },
+        highlight: style.highlight,
     }
 }
 
@@ -2605,6 +2663,9 @@ pub fn derive(capture: &PlannedCapture<'_>) -> Result<(DerivedLayouts, Vec<Captu
     if pages.is_empty() {
         return Err(LayoutDerivationError::NoUsedLayout);
     }
+    // A nonfinal page can exist only when the validated export expands steps.
+    // PowerPoint recomputes fields from physical position, for the whole file.
+    let has_step_copies = pages.iter().any(|page| !page.fully_revealed);
     let deck_context = Context {
         layout: String::new(),
         location: MeasurementLocation::Deck,
@@ -2903,6 +2964,12 @@ pub fn derive(capture: &PlannedCapture<'_>) -> Result<(DerivedLayouts, Vec<Captu
                         context.invariant(LayoutInvariant::MissingPageNumberDefaults)
                     })?;
                     Ok(PageNumberOverrides {
+                        content: match number.content {
+                            PageNumberContent::Field(text) if has_step_copies => {
+                                PageNumberContent::Literal(text)
+                            }
+                            content => content,
+                        },
                         transform: (geometry_key(number.frame, PlaceholderKind::SlideNumber)
                             != geometry_key(defaults.frame, PlaceholderKind::SlideNumber))
                         .then_some(number.frame),
@@ -2910,13 +2977,14 @@ pub fn derive(capture: &PlannedCapture<'_>) -> Result<(DerivedLayouts, Vec<Captu
                             &number.paragraph.properties,
                             &defaults.style,
                         ),
-                        run: run_overrides(
+                        run_style: run_style_overrides(
                             number
                                 .paragraph
                                 .runs
                                 .into_iter()
                                 .next()
-                                .expect("number run"),
+                                .expect("number run")
+                                .style,
                             &defaults.style,
                         ),
                     })
@@ -2932,6 +3000,7 @@ pub fn derive(capture: &PlannedCapture<'_>) -> Result<(DerivedLayouts, Vec<Captu
                 },
                 slots,
                 page_number,
+                notes: page.notes,
             })
         })
         .collect::<Result<_>>()?;

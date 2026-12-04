@@ -215,7 +215,7 @@ impl<'package> PartWriter<'_, 'package> {
 
     /// An external relationship has no corresponding package part.
     ///
-    /// Hyperlinks require a parsed URL:
+    /// Hyperlinks require a classified and OPC-encoded target:
     ///
     /// ```compile_fail
     /// use peitho_core::pptx::package::{DesignBodies, DesignXml, Package, SplitXml};
@@ -225,7 +225,20 @@ impl<'package> PartWriter<'_, 'package> {
     /// }, |_| "<p:cSld/>", |_| "");
     /// Package::build(design, |package, _, _| package.finish().unwrap());
     /// ```
-    pub fn add_external_hyperlink(&mut self, target: &url::Url) -> RelationshipId {
+    ///
+    /// A parsed URL alone cannot bypass the closed scheme classification or
+    /// the single relationship-target conversion:
+    ///
+    /// ```compile_fail
+    /// use peitho_core::pptx::package::PartWriter;
+    /// fn bypass(writer: &mut PartWriter<'_, '_>, url: &url::Url) {
+    ///     writer.add_external_hyperlink(url);
+    /// }
+    /// ```
+    pub fn add_external_hyperlink(
+        &mut self,
+        target: &super::links::RelationshipTarget,
+    ) -> RelationshipId {
         self.registry.relate(
             Some(self.owner),
             RelationshipKind::Hyperlink,
@@ -767,7 +780,7 @@ impl RelationshipKind {
 #[derive(PartialEq, Eq)]
 enum Target {
     Internal(PartId),
-    External(url::Url),
+    External(super::links::RelationshipTarget),
 }
 
 struct Relationship {

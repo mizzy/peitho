@@ -146,9 +146,10 @@ mod tests {
     }
 }
 
-/// Complete native assets bound directly into one derivation's pages. Core
-/// selects the native fragments; the caller only reads the resolved paths it is
-/// given. Build accepts these loaded pages without a separate derivation input.
+/// Complete native assets and retained notes bound to one derivation's pages.
+/// Core selects the native fragments; the caller only reads the resolved paths
+/// it is given. Build accepts these loaded pages without another derivation or
+/// independently supplied notes, so neither can be paired with the wrong page.
 #[derive(Clone, Debug)]
 pub struct ImageBytes<'a> {
     derived: &'a layout::DerivedLayouts,
@@ -297,7 +298,12 @@ pub fn build(images: &ImageBytes<'_>) -> Result<PptxOutput, PackageBuildError> {
                     .nth(page.layout_index())
                     .expect("derived layout index");
                 emitter
-                    .emit(&mut package, layout, page)
+                    .emit(
+                        &mut package,
+                        layout,
+                        page,
+                        &parts.notes_body_reference_xml(),
+                    )
                     .map_err(PackageBuildError::Slide)?;
             }
             let bytes = package.finish().map_err(PackageBuildError::Package)?;
