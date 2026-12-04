@@ -13,6 +13,75 @@ mod fixtures;
 #[path = "support/pptx_package.rs"]
 mod support;
 
+#[path = "support/pptx_measure.rs"]
+// The shared measurement fixtures retain the public BuildError API.
+#[allow(clippy::result_large_err)]
+mod m;
+
+#[test]
+fn pptx_xsd_mixed_shapes_enforce_integer_geometry_cell_order_and_colour() {
+    use peitho_core::pptx::{build, capture::CapturePlan, layout, measure::validate_measurement};
+    let deck = m::render(m::MIXED);
+    let measured = m::mixed();
+    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let results = m::capture_results(&plan);
+    let captured = plan.complete(results).unwrap();
+    let derived = layout::derive(&captured).unwrap().0;
+    let bytes = build(&m::image_bytes(&derived)).unwrap().bytes;
+    support::assert_package_valid(&bytes).unwrap();
+    fixtures::save_artifact("xsd-mixed.pptx", &bytes);
+    for (tag, attribute, value) in [
+        ("off", "x", "1.5"),
+        ("ext", "cx", "1.5"),
+        ("ext", "cy", "-1"),
+        ("gridCol", "w", "1.5"),
+        ("tr", "h", "1.5"),
+        ("tcPr", "marL", "1.5"),
+        ("tcPr", "marT", "1.5"),
+        ("tcPr", "marR", "1.5"),
+        ("tcPr", "marB", "1.5"),
+        ("alpha", "val", "1.5"),
+        ("srgbClr", "val", "FFF"),
+    ] {
+        let invalid = change_part(&bytes, "ppt/slides/slide1.xml", |xml| {
+            let doc = Document::parse(xml).unwrap();
+            let node = doc.descendants().find(|n| n.has_tag_name(tag)).unwrap();
+            let attr = node.attributes().find(|a| a.name() == attribute).unwrap();
+            let range = attr.range_value();
+            format!("{}{}{}", &xml[..range.start], value, &xml[range.end..])
+        });
+        support::assert_package_structure(&invalid).unwrap();
+        assert!(
+            support::assert_package_xsd(&invalid).is_err(),
+            "{tag}/@{attribute}={value}"
+        );
+    }
+    let invalid = change_part(&bytes, "ppt/slides/slide1.xml", |xml| {
+        let doc = Document::parse(xml).unwrap();
+        let cell = doc.descendants().find(|n| n.has_tag_name("tc")).unwrap();
+        let body = cell
+            .children()
+            .find(|n| n.has_tag_name("txBody"))
+            .unwrap()
+            .range();
+        let properties = cell
+            .children()
+            .find(|n| n.has_tag_name("tcPr"))
+            .unwrap()
+            .range();
+        format!(
+            "{}{}{}{}",
+            &xml[..body.start],
+            &xml[properties.clone()],
+            &xml[body],
+            &xml[properties.end..]
+        )
+    });
+    assert!(support::assert_package_xsd(&invalid)
+        .unwrap_err()
+        .contains("slide1.xml"));
+}
+
 fn change_part(bytes: &[u8], path: &str, change: impl FnOnce(&str) -> String) -> Vec<u8> {
     change_part_bytes(bytes, path, |content| {
         change(std::str::from_utf8(content).unwrap()).into_bytes()

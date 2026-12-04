@@ -18,7 +18,6 @@ use super::{
     capture::{CaptureDiagnostic, DiagnosticKind},
     design::{BulletStart, Typeface},
     links::{classify_link, LinkTarget},
-    package::MediaKind,
     pptx_kind, PptxImageKind, TEXT_END_TOLERANCE_PX,
 };
 
@@ -60,10 +59,13 @@ pub(crate) fn measurement_fragments<'a>(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ContentKind {
+pub(crate) enum ContentKind<'a> {
     Text,
     Table,
-    Picture(MediaKind),
+    Picture {
+        src: &'a ResolvedImagePath,
+        alt: &'a str,
+    },
     Raster,
 }
 
@@ -71,7 +73,7 @@ pub(crate) enum ContentKind {
 /// exhaustive IR classification, including the PPTX image-format accessor.
 pub(crate) fn measurement_content_kind(
     source: &SourceFragment<ResolvedImagePath>,
-) -> Result<ContentKind, &'static str> {
+) -> Result<ContentKind<'_>, &'static str> {
     match source.kind() {
         FragmentKind::Heading { .. }
         | FragmentKind::Paragraph
@@ -81,8 +83,8 @@ pub(crate) fn measurement_content_kind(
         | FragmentKind::Blockquote
         | FragmentKind::Footnotes { .. } => Ok(ContentKind::Text),
         FragmentKind::Table => Ok(ContentKind::Table),
-        FragmentKind::Image { src, .. } => match pptx_kind(src) {
-            Some(PptxImageKind::Native(kind)) => Ok(ContentKind::Picture(kind)),
+        FragmentKind::Image { src, alt } => match pptx_kind(src) {
+            Some(PptxImageKind::Native) => Ok(ContentKind::Picture { src, alt }),
             Some(PptxImageKind::NeedsCapture) => Ok(ContentKind::Raster),
             None => Err("unsupported resolved image extension"),
         },
@@ -190,8 +192,9 @@ pub struct MeasuredFragment {
     /// Explicit null for a fragment without a visible box. Non-null geometry
     /// must be finite with strictly positive width and height. A visible fragment
     /// requires a rect if any expected IR paragraph/cell is text-bearing or the
-    /// IR requires Table, Picture or Raster content.
-    /// Element roots use the union of their border boxes. Range fragments keep
+    /// IR requires Table, Picture or Raster content. Native pictures use their
+    /// painted replaced-content rect after object-fit/object-position and clipping.
+    /// Other element roots use the union of their border boxes. Range fragments keep
     /// glyph bounds horizontally and exact line-box extents vertically, measured
     /// by temporary out-of-flow START/END probes at direct-child segment edges
     /// inside the Range boundary comments. START selects its probe line's top
@@ -300,7 +303,7 @@ pub struct MeasuredBorder {
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 /// One IR fragment's visible content. Raster is required for Math, EmbedCard,
 /// GenericEmbedCard and capture-only images (SVG/WebP), with no embedded image
-/// data. Native PNG/JPEG/GIF images require Picture; text and tables stay editable.
+/// data. The page may also classify unsupported image clips or table CSS as Raster.
 /// Empty IR cells in top-level tables may have zero paragraphs. Cells nested in
 /// a list or blockquote always contribute exactly one paragraph each, even when empty.
 pub enum MeasuredContent {
@@ -332,11 +335,95 @@ pub enum MeasuredContent {
         /// Exactly the retained resolved `assets/<hash>-<name>` string.
         /// Only native PNG/JPEG/GIF images are pictures; capture formats use Raster.
         src: String,
+        // Effective CSS opacity, including ancestors. Raster PNG pixels
+        // already contain opacity and must not receive it again at emission.
+        opacity: f64,
+        #[serde(deserialize_with = "required_option")]
+        crop: Option<MeasuredSourceCrop>,
+        #[serde(rename = "cornerRadius")]
+        corner_radius: MeasuredCornerRadius,
     },
-    /// Math/cards and images whose resolved path requires capture, never editable
-    /// text, native tables, or native PNG/JPEG/GIF pictures. No embedded image data.
-    // A unit variant would let serde accept unknown fields in this payload.
-    Raster {},
+    /// Required captures or unsupported native geometry. Never editable text.
+    /// No embedded image data. A table must report its specific raster reason;
+    /// every other fragment must omit it.
+    Raster {
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            rename = "tableReason"
+        )]
+        #[cfg_attr(any(test, feature = "ts-bindings"), ts(optional))]
+        table_reason: Option<TableRasterReason>,
+    },
+}
+
+/// The page's single table classifier retains why native DrawingML is insufficient.
+#[cfg_attr(any(test, feature = "ts-bindings"), derive(ts_rs::TS))]
+#[cfg_attr(
+    any(test, feature = "ts-bindings"),
+    ts(export, export_to = "../../bindings/")
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TableRasterReason {
+    NonTilingCells,
+    ClippedOrTransformed,
+    ConflictingCellBorders,
+    SeparateCellBorders,
+    UnsupportedCellBorders,
+}
+
+/// Fractions of the uncropped source image, checked together by validation.
+#[cfg_attr(any(test, feature = "ts-bindings"), derive(ts_rs::TS))]
+#[cfg_attr(
+    any(test, feature = "ts-bindings"),
+    ts(export, export_to = "../../bindings/")
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeasuredSourceCrop {
+    pub l: f64,
+    pub t: f64,
+    pub r: f64,
+    pub b: f64,
+}
+
+/// The page-resolved circular radius of the image's content clip, in CSS px.
+#[cfg_attr(any(test, feature = "ts-bindings"), derive(ts_rs::TS))]
+#[cfg_attr(
+    any(test, feature = "ts-bindings"),
+    ts(export, export_to = "../../bindings/")
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeasuredCornerRadius {
+    pub px: f64,
+}
+
+/// A crop with four finite source fractions and a positive remaining image.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ValidatedSourceCrop(MeasuredSourceCrop);
+impl ValidatedSourceCrop {
+    pub fn fractions(self) -> [f64; 4] {
+        let c = self.0;
+        [c.l, c.t, c.r, c.b]
+    }
+    fn new(
+        crop: MeasuredSourceCrop,
+        location: &MeasurementLocation,
+    ) -> Result<Self, InvalidMeasurement> {
+        if [crop.l, crop.t, crop.r, crop.b]
+            .iter()
+            .any(|v| !v.is_finite() || !(0.0..1.0).contains(v))
+            || crop.l + crop.r >= 1.0
+            || crop.t + crop.b >= 1.0
+        {
+            return Err(
+                location.error("picture crop fractions must be in [0,1), with l+r<1 and t+b<1")
+            );
+        }
+        Ok(Self(crop))
+    }
 }
 
 #[cfg_attr(any(test, feature = "ts-bindings"), derive(ts_rs::TS))]
@@ -646,7 +733,9 @@ pub struct MeasuredCell {
     /// Explicit null or a measured solid sRGB color.
     #[serde(deserialize_with = "required_option")]
     pub fill: Option<MeasuredColor>,
-    /// Four independent solid borders in left, top, right, bottom order.
+    /// Solid borders in left, top, right, bottom order. Facing native cell borders
+    /// must be equal when both are present; either or both may be None.
+    /// Derivation resolves both sides to the same border.
     pub borders: [Option<MeasuredBorder>; 4],
     /// Top-level table cells have at most one paragraph. Non-whitespace IR text,
     /// code or a rendered footnote reference requires one; other cells may report zero.
@@ -928,14 +1017,22 @@ pub enum ValidatedContent<'a> {
     /// Text-less IR with no visible box: no paragraphs, offsets or line end.
     FramelessText,
     Table {
+        rect: Rect,
         columns: &'a [f64],
         rows: Vec<ValidatedRow<'a>>,
     },
     Picture {
+        rect: Rect,
+        alt: &'a str,
+        crop: Option<ValidatedSourceCrop>,
+        corner_radius: MeasuredCornerRadius,
         src: &'a ResolvedImagePath,
-        kind: MediaKind,
+        opacity: f64,
     },
-    Raster,
+    Raster {
+        rect: Rect,
+        table_reason: Option<TableRasterReason>,
+    },
 }
 
 #[derive(Debug)]
@@ -1278,17 +1375,32 @@ impl<'a> FontResolvedFragment<'a> {
                 fonts: self.fonts,
             }),
             ValidatedContent::FramelessText => FontResolvedContent::FramelessText,
-            ValidatedContent::Table { columns, rows } => {
-                FontResolvedContent::Table(FontResolvedTable {
-                    columns,
-                    rows,
-                    fonts: self.fonts,
-                })
-            }
-            ValidatedContent::Picture { src, kind } => {
-                FontResolvedContent::Picture { src, kind: *kind }
-            }
-            ValidatedContent::Raster => FontResolvedContent::Raster,
+            ValidatedContent::Table {
+                rect,
+                columns,
+                rows,
+            } => FontResolvedContent::Table(FontResolvedTable {
+                rect: *rect,
+                columns,
+                rows,
+                fonts: self.fonts,
+            }),
+            ValidatedContent::Picture {
+                rect,
+                alt,
+                crop,
+                corner_radius,
+                src,
+                opacity,
+            } => FontResolvedContent::Picture {
+                rect: *rect,
+                alt,
+                crop: *crop,
+                corner_radius: *corner_radius,
+                src,
+                opacity: *opacity,
+            },
+            ValidatedContent::Raster { rect, .. } => FontResolvedContent::Raster { rect: *rect },
         }
     }
 }
@@ -1299,10 +1411,16 @@ pub enum FontResolvedContent<'a> {
     FramelessText,
     Table(FontResolvedTable<'a>),
     Picture {
+        rect: Rect,
+        alt: &'a str,
+        crop: Option<ValidatedSourceCrop>,
+        corner_radius: MeasuredCornerRadius,
         src: &'a ResolvedImagePath,
-        kind: MediaKind,
+        opacity: f64,
     },
-    Raster,
+    Raster {
+        rect: Rect,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1331,12 +1449,16 @@ impl<'a> FontResolvedText<'a> {
 
 #[derive(Clone, Copy, Debug)]
 pub struct FontResolvedTable<'a> {
+    rect: Rect,
     columns: &'a [f64],
     rows: &'a [ValidatedRow<'a>],
     fonts: &'a [FontResolution],
 }
 
 impl<'a> FontResolvedTable<'a> {
+    pub fn rect(&self) -> Rect {
+        self.rect
+    }
     pub fn columns(&self) -> &'a [f64] {
         self.columns
     }
@@ -1706,12 +1828,7 @@ fn validate_page<'a>(
             match measured.rect {
                 Some(rect) => validate_rect(rect, "fragment rect", &location)?,
                 None if requires_positive_rect => {
-                    return Err(location.error(
-                        "fragment's content is hidden or has no box in this layout's CSS \
-                         (display: none, visibility: hidden, opacity: 0, or zero size), \
-                         which a PPTX export cannot represent. Change the layout's CSS \
-                         so the fragment's content is visible and has a positive-size box",
-                    ));
+                    return Err(hidden_content(&location));
                 }
                 None => {}
             }
@@ -1801,6 +1918,17 @@ fn validate_page<'a>(
     })
 }
 
+fn hidden_content(location: &MeasurementLocation) -> InvalidMeasurement {
+    location.error("fragment's content is hidden or has no box in this layout's CSS (display: none, visibility: hidden, opacity: 0, or zero size), which a PPTX export cannot represent. Change the layout's CSS so the fragment's content is visible and has a positive-size box")
+}
+
+fn visible_content_rect(
+    rect: Option<Rect>,
+    location: &MeasurementLocation,
+) -> Result<Rect, InvalidMeasurement> {
+    rect.ok_or_else(|| hidden_content(location))
+}
+
 fn validate_content<'a>(
     source: &'a SourceFragment<ResolvedImagePath>,
     content: &'a MeasuredContent,
@@ -1817,6 +1945,15 @@ fn validate_content<'a>(
         ))
     };
     let kind = measurement_content_kind(source).map_err(|message| location.error(message))?;
+    if matches!(
+        content,
+        MeasuredContent::Raster {
+            table_reason: Some(_)
+        }
+    ) && !matches!(kind, ContentKind::Table)
+    {
+        return Err(location.error("only a table raster may carry a table reason"));
+    }
     match kind {
         ContentKind::Text => {
             let MeasuredContent::Text {
@@ -1871,6 +2008,15 @@ fn validate_content<'a>(
             })
         }
         ContentKind::Table => {
+            let rect = visible_content_rect(rect, location)?;
+            if let MeasuredContent::Raster { table_reason } = content {
+                let reason = table_reason
+                    .ok_or_else(|| location.error("a table raster requires a table reason"))?;
+                return Ok(ValidatedContent::Raster {
+                    rect,
+                    table_reason: Some(reason),
+                });
+            }
             let MeasuredContent::Table { columns, rows } = content else {
                 return Err(wrong_kind());
             };
@@ -1901,14 +2047,28 @@ fn validate_content<'a>(
                 return Err(location.error("retained IR table has inconsistent cell dimensions"));
             }
             let mut paired_rows = Vec::with_capacity(rows.len());
+            let mut y = rect.y;
             for (row_index, row) in rows.iter().enumerate() {
                 positive(row.height_px, "table row height", location)?;
                 if row.cells.len() != columns.len() {
                     return Err(location.error("table row has wrong cell count"));
                 }
                 let mut cells = Vec::with_capacity(row.cells.len());
+                let mut x = rect.x;
                 for (column_index, cell) in row.cells.iter().enumerate() {
                     validate_rect(cell.rect, "cell rect", location)?;
+                    if [
+                        (cell.rect.x, x),
+                        (cell.rect.y, y),
+                        (cell.rect.w, columns[column_index]),
+                        (cell.rect.h, row.height_px),
+                    ]
+                    .into_iter()
+                    .any(|(actual, expected)| (actual - expected).abs() > TEXT_END_TOLERANCE_PX)
+                    {
+                        return Err(location.error("native table cell rect must tile its column and row at the accumulated origin within one Chrome layout unit"));
+                    }
+                    x += cell.rect.w;
                     for padding in [
                         cell.padding.l,
                         cell.padding.t,
@@ -1916,6 +2076,11 @@ fn validate_content<'a>(
                         cell.padding.b,
                     ] {
                         nonnegative(padding, "cell padding", location)?;
+                    }
+                    if cell.padding.l + cell.padding.r - cell.rect.w > TEXT_END_TOLERANCE_PX
+                        || cell.padding.t + cell.padding.b - cell.rect.h > TEXT_END_TOLERANCE_PX
+                    {
+                        return Err(location.error("cell padding exceeds its frame"));
                     }
                     validate_color(cell.fill.as_ref(), location)?;
                     for border in &cell.borders {
@@ -1941,33 +2106,98 @@ fn validate_content<'a>(
                         )?,
                     });
                 }
+                if (x - rect.x - rect.w).abs() > TEXT_END_TOLERANCE_PX {
+                    return Err(location.error(
+                        "native table cells must tile the row width within one Chrome layout unit",
+                    ));
+                }
+                y += row.height_px;
                 paired_rows.push(ValidatedRow {
                     measured: row,
                     cells,
                 });
             }
+            if (columns.iter().sum::<f64>() - rect.w).abs() > TEXT_END_TOLERANCE_PX
+                || (rows.iter().map(|r| r.height_px).sum::<f64>() - rect.h).abs()
+                    > TEXT_END_TOLERANCE_PX
+            {
+                return Err(location.error("native table columns and rows must tile its frame within one Chrome layout unit"));
+            }
+            // A wire value cannot smuggle two competing owners for one native edge.
+            let horizontal = rows.iter().flat_map(|row| {
+                row.cells
+                    .iter()
+                    .zip(row.cells.iter().skip(1))
+                    .map(|(left, right)| (&left.borders[2], &right.borders[0]))
+            });
+            let vertical = rows
+                .iter()
+                .zip(rows.iter().skip(1))
+                .flat_map(|(above, below)| {
+                    above
+                        .cells
+                        .iter()
+                        .zip(&below.cells)
+                        .map(|(above, below)| (&above.borders[3], &below.borders[1]))
+                });
+            for (line, opposite) in horizontal.chain(vertical) {
+                if let (Some(line), Some(opposite)) = (line, opposite) {
+                    if line != opposite {
+                        return Err(location.error("native table facing cell borders must be equal when both are present; either or both may be none"));
+                    }
+                }
+            }
             Ok(ValidatedContent::Table {
+                rect,
                 columns,
                 rows: paired_rows,
             })
         }
-        ContentKind::Picture(kind) => {
-            let FragmentKind::Image { src, .. } = source.kind() else {
-                unreachable!("only an IR image classifies as a native picture")
-            };
-            let MeasuredContent::Picture { src: measured_src } = content else {
+        ContentKind::Picture { src, alt } => {
+            let rect = visible_content_rect(rect, location)?;
+            if matches!(content, MeasuredContent::Raster { .. }) {
+                return Ok(ValidatedContent::Raster {
+                    rect,
+                    table_reason: None,
+                });
+            }
+            let MeasuredContent::Picture {
+                src: measured_src,
+                opacity,
+                crop,
+                corner_radius,
+            } = content
+            else {
                 return Err(wrong_kind());
             };
             if measured_src != src.as_str() {
                 return Err(location.error("picture source differs from resolved IR asset"));
             }
-            Ok(ValidatedContent::Picture { src, kind })
+            finite(*opacity, "picture opacity", location)?;
+            if !(0.0..=1.0).contains(opacity) {
+                return Err(location.error("picture opacity must be in 0..=1"));
+            }
+            nonnegative(corner_radius.px, "picture corner radius", location)?;
+            let crop = crop
+                .map(|c| ValidatedSourceCrop::new(c, location))
+                .transpose()?;
+            Ok(ValidatedContent::Picture {
+                rect,
+                alt,
+                crop,
+                corner_radius: *corner_radius,
+                src,
+                opacity: *opacity,
+            })
         }
         ContentKind::Raster => {
-            if !matches!(content, MeasuredContent::Raster {}) {
+            if !matches!(content, MeasuredContent::Raster { .. }) {
                 return Err(wrong_kind());
             }
-            Ok(ValidatedContent::Raster)
+            Ok(ValidatedContent::Raster {
+                rect: visible_content_rect(rect, location)?,
+                table_reason: None,
+            })
         }
     }
 }

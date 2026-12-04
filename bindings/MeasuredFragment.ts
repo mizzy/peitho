@@ -9,8 +9,9 @@ export type MeasuredFragment = { id: string,
  * Explicit null for a fragment without a visible box. Non-null geometry
  * must be finite with strictly positive width and height. A visible fragment
  * requires a rect if any expected IR paragraph/cell is text-bearing or the
- * IR requires Table, Picture or Raster content.
- * Element roots use the union of their border boxes. Range fragments keep
+ * IR requires Table, Picture or Raster content. Native pictures use their
+ * painted replaced-content rect after object-fit/object-position and clipping.
+ * Other element roots use the union of their border boxes. Range fragments keep
  * glyph bounds horizontally and exact line-box extents vertically, measured
  * by temporary out-of-flow START/END probes at direct-child segment edges
  * inside the Range boundary comments. START selects its probe line's top

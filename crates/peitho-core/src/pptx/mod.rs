@@ -12,6 +12,24 @@ pub mod slide;
 /// One browser layout unit of tolerance for measured text ends and cross-fragment gaps.
 pub(super) const TEXT_END_TOLERANCE_PX: f64 = 1.0 / 64.0;
 
+/// Placeholder kinds that can originate in an HTML slot. Page numbers have a
+/// separate measured path and cannot enter slot derivation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotPlaceholderKind {
+    Title,
+    Body,
+    Picture,
+}
+impl From<SlotPlaceholderKind> for design::PlaceholderKind {
+    fn from(kind: SlotPlaceholderKind) -> Self {
+        match kind {
+            SlotPlaceholderKind::Title => Self::Title,
+            SlotPlaceholderKind::Body => Self::Body,
+            SlotPlaceholderKind::Picture => Self::Picture,
+        }
+    }
+}
+
 /// Implements the design spec's "Mapping rules": the text-bearing slot named
 /// `title` is the title placeholder; other text slots are body placeholders.
 /// Image slots are picture placeholders regardless of their name. Derivation
@@ -19,15 +37,15 @@ pub(super) const TEXT_END_TOLERANCE_PX: f64 = 1.0 / 64.0;
 pub fn slot_placeholder_kind(
     name: &crate::domain::SlotName,
     accepts: crate::domain::Accepts,
-) -> design::PlaceholderKind {
+) -> SlotPlaceholderKind {
     use crate::domain::Accepts;
     match accepts {
-        Accepts::Image => design::PlaceholderKind::Picture,
+        Accepts::Image => SlotPlaceholderKind::Picture,
         Accepts::Inline | Accepts::Blocks | Accepts::Text | Accepts::Code | Accepts::List => {
             if name.as_str() == "title" {
-                design::PlaceholderKind::Title
+                SlotPlaceholderKind::Title
             } else {
-                design::PlaceholderKind::Body
+                SlotPlaceholderKind::Body
             }
         }
     }
@@ -35,7 +53,7 @@ pub fn slot_placeholder_kind(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PptxImageKind {
-    Native(package::MediaKind),
+    Native,
     NeedsCapture,
 }
 
@@ -46,9 +64,7 @@ pub(crate) fn pptx_kind(src: &crate::domain::ResolvedImagePath) -> Option<PptxIm
         .to_str()?
         .to_ascii_lowercase();
     match extension.as_str() {
-        "png" => Some(PptxImageKind::Native(package::MediaKind::Png)),
-        "jpg" | "jpeg" => Some(PptxImageKind::Native(package::MediaKind::Jpeg)),
-        "gif" => Some(PptxImageKind::Native(package::MediaKind::Gif)),
+        "png" | "jpg" | "jpeg" | "gif" => Some(PptxImageKind::Native),
         "svg" | "webp" => Some(PptxImageKind::NeedsCapture),
         _ => None,
     }
@@ -57,10 +73,26 @@ pub(crate) fn pptx_kind(src: &crate::domain::ResolvedImagePath) -> Option<PptxIm
 #[cfg(test)]
 mod tests {
     use super::{
-        design::PlaceholderKind, package::MediaKind, pptx_kind, slot_placeholder_kind,
-        PptxImageKind,
+        pptx_kind, slot_placeholder_kind, PptxImageKind, SlotPlaceholderKind as PlaceholderKind,
     };
     use crate::domain::{Accepts, RawImagePath, ResolvedImagePath, SlotName};
+
+    #[test]
+    fn page_and_core_geometry_tolerances_are_identical() {
+        let page = include_str!("../../../../packages/peitho-present/src/pptxMeasure.ts");
+        let expression = page
+            .lines()
+            .find_map(|line| line.strip_prefix("const GEOMETRY_TOLERANCE_PX = "))
+            .expect("page geometry tolerance constant")
+            .strip_suffix(';')
+            .unwrap();
+        let (numerator, denominator) = expression
+            .split_once('/')
+            .expect("page tolerance is a numeric fraction");
+        let page_tolerance =
+            numerator.trim().parse::<f64>().unwrap() / denominator.trim().parse::<f64>().unwrap();
+        assert_eq!(page_tolerance, super::TEXT_END_TOLERANCE_PX);
+    }
 
     #[test]
     fn slot_placeholder_classification_follows_name_and_contract() {
@@ -89,10 +121,10 @@ mod tests {
     #[test]
     fn pptx_image_accessor_covers_every_supported_extension() {
         let expected = [
-            ("png", PptxImageKind::Native(MediaKind::Png)),
-            ("jpg", PptxImageKind::Native(MediaKind::Jpeg)),
-            ("jpeg", PptxImageKind::Native(MediaKind::Jpeg)),
-            ("gif", PptxImageKind::Native(MediaKind::Gif)),
+            ("png", PptxImageKind::Native),
+            ("jpg", PptxImageKind::Native),
+            ("jpeg", PptxImageKind::Native),
+            ("gif", PptxImageKind::Native),
             ("svg", PptxImageKind::NeedsCapture),
             ("webp", PptxImageKind::NeedsCapture),
         ];
@@ -114,7 +146,113 @@ mod tests {
     }
 }
 
-/// The text-only seed of the complete exporter: package bytes and emission notes.
+/// Complete native assets bound directly into one derivation's pages. Core
+/// selects the native fragments; the caller only reads the resolved paths it is
+/// given. Build accepts these loaded pages without a separate derivation input.
+#[derive(Clone, Debug)]
+pub struct ImageBytes<'a> {
+    derived: &'a layout::DerivedLayouts,
+    pages: Vec<layout::PageOverrides<std::sync::Arc<NativeImage>>>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct NativeImage {
+    bytes: Vec<u8>,
+    kind: package::MediaKind,
+}
+impl NativeImage {
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+    pub(crate) fn kind(&self) -> package::MediaKind {
+        self.kind
+    }
+}
+
+#[derive(Debug)]
+pub enum InvalidImageBytes {
+    Read {
+        location: measure::MeasurementLocation,
+        source: crate::ResolvedImagePath,
+        error: std::io::Error,
+    },
+    UnsupportedSignature {
+        location: measure::MeasurementLocation,
+        source: crate::ResolvedImagePath,
+    },
+}
+impl std::fmt::Display for InvalidImageBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Read {
+                location,
+                source,
+                error,
+            } => write!(
+                f,
+                "{location}: reading resolved image '{}': {error}",
+                source.as_str()
+            ),
+            Self::UnsupportedSignature { location, source } => write!(
+                f,
+                "{location}: resolved image '{}' has no supported PNG, JPEG or GIF signature; convert the file to PNG, JPEG or GIF, or give it its real extension so it is captured as an image",
+                source.as_str()
+            ),
+        }
+    }
+}
+impl std::error::Error for InvalidImageBytes {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Read { error, .. } => Some(error),
+            Self::UnsupportedSignature { .. } => None,
+        }
+    }
+}
+
+impl<'a> ImageBytes<'a> {
+    pub fn load(
+        derived: &'a layout::DerivedLayouts,
+        mut read: impl FnMut(&crate::ResolvedImagePath) -> std::io::Result<Vec<u8>>,
+    ) -> Result<Self, InvalidImageBytes> {
+        let mut images = std::collections::BTreeMap::<String, std::sync::Arc<NativeImage>>::new();
+        let mut load = |src: &crate::ResolvedImagePath, location: &measure::MeasurementLocation| {
+            if let Some(image) = images.get(src.as_str()) {
+                return Ok(image.clone());
+            }
+            let bytes = read(src).map_err(|error| InvalidImageBytes::Read {
+                location: location.clone(),
+                source: src.clone(),
+                error,
+            })?;
+            // Extensions decide only whether the page needs a native image or
+            // a browser capture. Validated bytes alone decide package media kind.
+            let kind = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                package::MediaKind::Png
+            } else if bytes.starts_with(b"\xff\xd8\xff") {
+                package::MediaKind::Jpeg
+            } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+                package::MediaKind::Gif
+            } else {
+                return Err(InvalidImageBytes::UnsupportedSignature {
+                    location: location.clone(),
+                    source: src.clone(),
+                });
+            };
+            let image = std::sync::Arc::new(NativeImage { bytes, kind });
+            images.insert(src.as_str().to_owned(), image.clone());
+            Ok(image)
+        };
+        let pages = derived
+            .pages()
+            .iter()
+            .map(|page| page.load_images(&mut load))
+            .collect::<Result<_, _>>()?;
+        Ok(Self { derived, pages })
+    }
+}
+
+/// Package bytes and structured emission diagnostics.
 #[derive(Debug)]
 pub struct PptxOutput {
     pub bytes: Vec<u8>,
@@ -122,12 +260,12 @@ pub struct PptxOutput {
 }
 
 #[derive(Debug)]
-pub enum TextPackageError {
+pub enum PackageBuildError {
     Design(crate::BuildError),
     Slide(slide::SlideEmissionError),
     Package(zip::result::ZipError),
 }
-impl std::fmt::Display for TextPackageError {
+impl std::fmt::Display for PackageBuildError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Design(e) => e.fmt(f),
@@ -136,7 +274,7 @@ impl std::fmt::Display for TextPackageError {
         }
     }
 }
-impl std::error::Error for TextPackageError {
+impl std::error::Error for PackageBuildError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(match self {
             Self::Design(e) => e,
@@ -146,27 +284,28 @@ impl std::error::Error for TextPackageError {
     }
 }
 
-/// Build design and text slides from one derivation within one package scope.
+/// Build design and slides from one derivation within one package scope.
 /// Pages and inherited placeholders cannot be paired across separate designs.
-pub fn build_text(derived: &layout::DerivedLayouts) -> Result<PptxOutput, TextPackageError> {
+pub fn build(images: &ImageBytes<'_>) -> Result<PptxOutput, PackageBuildError> {
+    let derived = images.derived;
     design::build(derived.design(), |mut package, parts| {
         let build = || {
             let mut emitter = slide::SlideEmitter::default();
-            for page in derived.pages() {
+            for page in &images.pages {
                 let layout = parts
                     .layouts()
                     .nth(page.layout_index())
                     .expect("derived layout index");
                 emitter
                     .emit(&mut package, layout, page)
-                    .map_err(TextPackageError::Slide)?;
+                    .map_err(PackageBuildError::Slide)?;
             }
-            let bytes = package.finish().map_err(TextPackageError::Package)?;
+            let bytes = package.finish().map_err(PackageBuildError::Package)?;
             let mut diagnostics = emitter.into_diagnostics();
             capture::deduplicate_diagnostics(&mut diagnostics);
             Ok(PptxOutput { bytes, diagnostics })
         };
         Ok(build())
     })
-    .map_err(TextPackageError::Design)?
+    .map_err(PackageBuildError::Design)?
 }

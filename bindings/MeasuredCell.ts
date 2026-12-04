@@ -11,7 +11,9 @@ export type MeasuredCell = { rect: Rect, padding: MeasuredPadding,
  */
 fill: MeasuredColor | null, 
 /**
- * Four independent solid borders in left, top, right, bottom order.
+ * Solid borders in left, top, right, bottom order. Facing native cell borders
+ * must be equal when both are present; either or both may be None.
+ * Derivation resolves both sides to the same border.
  */
 borders: [MeasuredBorder | null, MeasuredBorder | null, MeasuredBorder | null, MeasuredBorder | null], 
 /**

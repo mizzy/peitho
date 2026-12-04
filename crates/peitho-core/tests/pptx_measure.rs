@@ -531,7 +531,7 @@ fn pptx_totality_rejects_missing_extra_duplicate_and_wrong_kind() {
     reject(&deck, &bad, at_slot("intro", 0, "body"), "slot order");
 
     let mut bad = m.clone();
-    bad.pages[0].slots[2].fragments[0].content = MeasuredContent::Raster {};
+    bad.pages[0].slots[2].fragments[0].content = MeasuredContent::Raster { table_reason: None };
     reject(
         &deck,
         &bad,
@@ -841,17 +841,17 @@ fn pptx_totality_validates_tables_picture_sources_and_nested_payloads() {
     let m = rich();
     assert!(validate_measurement(&deck, &m).is_ok());
 
-    let mut bad = m.clone();
-    bad.pages[0].slots[3].fragments[0].content = MeasuredContent::Raster {};
-    reject(
-        &deck,
-        &bad,
-        at_fragment("rich", 0, "image", "image:0", Some(22)),
-        "content kind",
-    );
+    let mut css_raster = m.clone();
+    css_raster.pages[0].slots[3].fragments[0].content =
+        MeasuredContent::Raster { table_reason: None };
+    validate_measurement(&deck, &css_raster)
+        .expect("page-classified image clips use the raster path");
     for (index, extension) in [(1, "svg"), (2, "webp")] {
         let mut bad = m.clone();
         bad.pages[0].slots[3].fragments[index].content = MeasuredContent::Picture {
+            crop: None,
+            corner_radius: peitho_core::pptx::measure::MeasuredCornerRadius { px: 0.0 },
+            opacity: 1.0,
             src: format!("assets/0123456789abcdef-converted.{extension}"),
         };
         reject(
@@ -869,6 +869,9 @@ fn pptx_totality_validates_tables_picture_sources_and_nested_payloads() {
     }
     let mut bad = m.clone();
     bad.pages[0].slots[3].fragments[0].content = MeasuredContent::Picture {
+        crop: None,
+        corner_radius: peitho_core::pptx::measure::MeasuredCornerRadius { px: 0.0 },
+        opacity: 1.0,
         src: "assets/another.png".into(),
     };
     reject(
@@ -1095,6 +1098,9 @@ fn pptx_svg_picture_is_rejected_and_empty_table_cells_are_valid() {
     let deck = render(RICH);
     let mut m = rich();
     m.pages[0].slots[3].fragments[1].content = MeasuredContent::Picture {
+        crop: None,
+        corner_radius: peitho_core::pptx::measure::MeasuredCornerRadius { px: 0.0 },
+        opacity: 1.0,
         src: "assets/0123456789abcdef-converted.svg".into(),
     };
     reject(
@@ -1103,7 +1109,7 @@ fn pptx_svg_picture_is_rejected_and_empty_table_cells_are_valid() {
         at_fragment("rich", 0, "image", "image:1", Some(24)),
         "content kind",
     );
-    m.pages[0].slots[3].fragments[1].content = MeasuredContent::Raster {};
+    m.pages[0].slots[3].fragments[1].content = MeasuredContent::Raster { table_reason: None };
     if let MeasuredContent::Table { rows, .. } = &mut m.pages[0].slots[1].fragments[2].content {
         rows[1].cells[1].paragraphs.clear();
     }
@@ -1111,6 +1117,32 @@ fn pptx_svg_picture_is_rejected_and_empty_table_cells_are_valid() {
         validate_measurement(&deck, &m).is_ok(),
         "empty cells need no measured paragraphs"
     );
+}
+
+#[test]
+fn pptx_native_picture_opacity_is_required_finite_and_bounded() {
+    let deck = render(RICH);
+    for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.01, 1.01] {
+        let mut measured = rich();
+        let MeasuredContent::Picture { opacity, .. } =
+            &mut measured.pages[0].slots[3].fragments[0].content
+        else {
+            unreachable!()
+        };
+        *opacity = value;
+        reject(
+            &deck,
+            &measured,
+            at_fragment("rich", 0, "image", "image:0", Some(22)),
+            "picture opacity",
+        );
+    }
+    let mut value = serde_json::to_value(rich()).unwrap();
+    value["pages"][0]["slots"][3]["fragments"][0]["content"]
+        .as_object_mut()
+        .unwrap()
+        .remove("opacity");
+    reject_wire(value, "missing field `opacity`");
 }
 
 #[test]
@@ -1838,10 +1870,7 @@ fn pptx_alignment_is_resolved_to_physical_directions() {
 
 #[test]
 fn pptx_content_pairing_preserves_empty_structure_and_picture_policy() {
-    use peitho_core::pptx::{
-        measure::{FontResolvedContent, ValidatedContent},
-        package::MediaKind,
-    };
+    use peitho_core::pptx::measure::{FontResolvedContent, ValidatedContent};
     let source = RICH
         .replace("fn main() {}\n```", "\n```")
         .replace("| Cell |       |", "|      |       |");
@@ -1858,7 +1887,7 @@ fn pptx_content_pairing_preserves_empty_structure_and_picture_policy() {
     let paired = validate_measurement(&deck, &m).unwrap();
     let page = paired.pages().next().unwrap();
     let body = page.slots().nth(1).unwrap();
-    let ValidatedContent::Table { columns, rows } = body.fragments().nth(2).unwrap().content()
+    let ValidatedContent::Table { columns, rows, .. } = body.fragments().nth(2).unwrap().content()
     else {
         panic!("validated table")
     };
@@ -1881,15 +1910,13 @@ fn pptx_content_pairing_preserves_empty_structure_and_picture_policy() {
     assert_eq!(paragraphs.len(), 2);
     assert_eq!(paragraphs[1].runs().len(), 0);
     let images = page.slots().nth(3).unwrap();
-    let ValidatedContent::Picture { src, kind } = images.fragments().next().unwrap().content()
-    else {
+    let ValidatedContent::Picture { src, .. } = images.fragments().next().unwrap().content() else {
         panic!("validated native picture")
     };
     assert_eq!(src.as_str(), "assets/0123456789abcdef-native.png");
-    assert_eq!(*kind, MediaKind::Png);
     assert!(matches!(
         images.fragments().nth(1).unwrap().content(),
-        ValidatedContent::Raster
+        ValidatedContent::Raster { .. }
     ));
 
     let plan = CapturePlan::new(paired, 1.0).unwrap();
@@ -1926,11 +1953,10 @@ fn pptx_content_pairing_preserves_empty_structure_and_picture_policy() {
     assert_eq!(text.paragraphs().len(), 2);
     assert_eq!(text.paragraphs().nth(1).unwrap().runs().len(), 0);
     let image = page.slots().nth(3).unwrap().fragments().next().unwrap();
-    let FontResolvedContent::Picture { src, kind } = image.content() else {
+    let FontResolvedContent::Picture { src, .. } = image.content() else {
         panic!("resolved native picture")
     };
     assert_eq!(src.as_str(), "assets/0123456789abcdef-native.png");
-    assert_eq!(kind, MediaKind::Png);
     assert!(matches!(
         page.slots()
             .nth(3)
@@ -1939,7 +1965,7 @@ fn pptx_content_pairing_preserves_empty_structure_and_picture_policy() {
             .nth(1)
             .unwrap()
             .content(),
-        FontResolvedContent::Raster
+        FontResolvedContent::Raster { .. }
     ));
 }
 
@@ -2579,6 +2605,11 @@ fn pptx_zero_size_rects_reject_text_bearing_ir_and_non_text_content() {
             vec![fragment("body:0", content)],
             vec![],
         )]);
+        let mut m = m;
+        if key == "table" {
+            // The copied cell geometry and its table frame share one origin.
+            m.pages[0].slots[1].fragments[0].rect = rich().pages[0].slots[1].fragments[2].rect;
+        }
         validate_measurement(&deck, &m).unwrap();
         for (w, h) in [(0.0, 100.0), (600.0, 0.0), (0.0, 0.0)] {
             let mut bad = m.clone();
@@ -4721,4 +4752,323 @@ fn pptx_frameless_text_rejects_paragraph_positions_and_text_end() {
             .content(),
         peitho_core::pptx::measure::ValidatedContent::FramelessText
     ));
+}
+
+#[test]
+fn pptx_picture_crop_fractions_are_validated_at_the_wire_boundary() {
+    let deck = render(RICH);
+    let mut value = serde_json::to_value(rich()).unwrap();
+    let content = &mut value["pages"][0]["slots"][3]["fragments"][0]["content"];
+    content["crop"] = json!({"l":0.125,"t":0.0,"r":0.375,"b":0.0});
+    content["cornerRadius"] = json!({"px":4.0});
+    let measured: PptxMeasurement = serde_json::from_value(value.clone()).unwrap();
+    validate_measurement(&deck, &measured).unwrap();
+    for crop in [
+        json!({"l":-0.1,"t":0,"r":0,"b":0}),
+        json!({"l":1,"t":0,"r":0,"b":0}),
+        json!({"l":0.5,"t":0,"r":0.5,"b":0}),
+        json!({"l":0,"t":0.6,"r":0,"b":0.4}),
+    ] {
+        let mut bad = value.clone();
+        bad["pages"][0]["slots"][3]["fragments"][0]["content"]["crop"] = crop;
+        let measured: PptxMeasurement = serde_json::from_value(bad).unwrap();
+        let error = validate_measurement(&deck, &measured).unwrap_err();
+        assert!(error.to_string().contains("crop"), "{error}");
+        assert!(error.to_string().contains("image:0"), "{error}");
+    }
+}
+
+#[test]
+fn pptx_crop_rejects_nonfinite_and_out_of_bounds_fractions_on_every_side() {
+    let deck = render(RICH);
+    for side in 0..4 {
+        for value in [-0.001, 1.0, f64::NAN, f64::INFINITY] {
+            let mut measured = rich();
+            let mut crop = peitho_core::pptx::measure::MeasuredSourceCrop {
+                l: 0.0,
+                t: 0.0,
+                r: 0.0,
+                b: 0.0,
+            };
+            match side {
+                0 => crop.l = value,
+                1 => crop.t = value,
+                2 => crop.r = value,
+                _ => crop.b = value,
+            }
+            let MeasuredContent::Picture { crop: target, .. } =
+                &mut measured.pages[0].slots[3].fragments[0].content
+            else {
+                panic!("picture")
+            };
+            *target = Some(crop);
+            let error = validate_measurement(&deck, &measured).unwrap_err();
+            assert!(error.message.contains("crop fractions"), "{error}");
+            assert!(error.location.to_string().contains("image:0"), "{error}");
+        }
+    }
+}
+
+#[test]
+fn pptx_table_sums_share_the_chrome_layout_tolerance() {
+    let deck = render(MIXED);
+    for delta in [1.0 / 64.0, -(1.0 / 64.0), 1.0 / 64.0 + 0.001] {
+        let mut measured = mixed();
+        measured.pages[0].slots[1].fragments[1]
+            .rect
+            .as_mut()
+            .unwrap()
+            .w += delta;
+        let result = validate_measurement(&deck, &measured);
+        assert_eq!(result.is_ok(), delta.abs() <= 1.0 / 64.0);
+    }
+}
+
+#[test]
+fn pptx_native_tables_must_tile_their_frame() {
+    let deck = render(MIXED);
+    for dimension in ["w", "h"] {
+        let mut measured = mixed();
+        let rect = measured.pages[0].slots[1].fragments[1]
+            .rect
+            .as_mut()
+            .unwrap();
+        if dimension == "w" {
+            rect.w += 2.0;
+        } else {
+            rect.h += 2.0;
+        }
+        let error = validate_measurement(&deck, &measured).unwrap_err();
+        assert!(error.to_string().contains("tile"), "{error}");
+        assert!(error.to_string().contains("body:1"), "{error}");
+    }
+}
+
+#[test]
+fn pptx_hidden_nontext_content_uses_the_located_author_refusal() {
+    let deck = render(MIXED);
+    for (slot, index) in [(1, 1), (1, 3), (3, 0), (3, 3)] {
+        let mut measured = mixed();
+        let fragment = &mut measured.pages[0].slots[slot].fragments[index];
+        let id = fragment.id.clone();
+        fragment.rect = None;
+        let error = validate_measurement(&deck, &measured).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("fragment's content is hidden or has no box"),
+            "{error}"
+        );
+        assert!(error.to_string().contains(&id), "{error}");
+    }
+}
+
+#[test]
+fn pptx_table_raster_notes_keep_each_typed_reason_once_per_logical_fragment() {
+    use peitho_core::pptx::measure::TableRasterReason;
+    for reason in [
+        TableRasterReason::NonTilingCells,
+        TableRasterReason::ClippedOrTransformed,
+        TableRasterReason::ConflictingCellBorders,
+        TableRasterReason::SeparateCellBorders,
+    ] {
+        let source = RICH
+            .replacen("---\n", "---\npublic_reveal: steps\n", 1)
+            .replace("# Rich", "# Rich\n\n::: {reveal}\n\nLater.\n\n:::");
+        let deck = render(&source);
+        let mut measured = rich();
+        let mut first = measured.pages[0].clone();
+        first.step = 0;
+        first.slots[1].fragments[2].content = MeasuredContent::Raster {
+            table_reason: Some(reason),
+        };
+        let mut final_page = first.clone();
+        final_page.step = 1;
+        // The revealed paragraph is the first body fragment in the retained IR.
+        for fragment in &mut first.slots[1].fragments {
+            let index = fragment
+                .id
+                .split(':')
+                .nth(1)
+                .unwrap()
+                .parse::<usize>()
+                .unwrap();
+            fragment.id = format!("body:{}", index + 1);
+        }
+        for fragment in &mut final_page.slots[1].fragments {
+            let index = fragment
+                .id
+                .split(':')
+                .nth(1)
+                .unwrap()
+                .parse::<usize>()
+                .unwrap();
+            fragment.id = format!("body:{}", index + 1);
+        }
+        let mut revealed = fragment("body:0", text("Later."));
+        revealed["content"]["textEndPx"] = json!(30.31);
+        let revealed = serde_json::from_value(revealed).unwrap();
+        final_page.slots[1].fragments.insert(0, revealed);
+        measured.pages = vec![first, final_page];
+        let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+        let mut results = capture_results(&plan);
+        for background in results.backgrounds.values_mut() {
+            background.diagnostics.clear();
+        }
+        let completed = plan.complete(results).unwrap();
+        let notes: Vec<_> = completed
+            .diagnostics
+            .iter()
+            .filter(|d| matches!(d.kind, DiagnosticKind::RasterizedTable { .. }))
+            .collect();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].kind, DiagnosticKind::RasterizedTable { reason });
+        assert_eq!(
+            notes[0].severity(),
+            peitho_core::pptx::capture::DiagnosticSeverity::Note
+        );
+        assert!(notes[0].location.to_string().contains("body:3"));
+    }
+}
+
+#[test]
+fn pptx_empty_cells_allow_zero_content_size_and_reject_padding_beyond_the_cell() {
+    let deck = render(RICH);
+    for horizontal in [true, false] {
+        let mut measured = rich();
+        let MeasuredContent::Table { rows, .. } =
+            &mut measured.pages[0].slots[1].fragments[2].content
+        else {
+            panic!("table")
+        };
+        let cell = &mut rows[1].cells[1];
+        if horizontal {
+            cell.padding.l = cell.rect.w + 1.0;
+        } else {
+            cell.padding.t = cell.rect.h + 1.0;
+        }
+        let error = validate_measurement(&deck, &measured).unwrap_err();
+        assert!(
+            error.message.contains("cell padding exceeds its frame"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn pptx_native_table_cells_tile_their_columns_rows_and_accumulated_origins() {
+    let deck = render(MIXED);
+    for field in ["x", "y", "w", "h"] {
+        for delta in [1.0 / 64.0, -(1.0 / 64.0), 1.0 / 64.0 + 0.001] {
+            let mut measured = mixed();
+            let MeasuredContent::Table { rows, .. } =
+                &mut measured.pages[0].slots[1].fragments[1].content
+            else {
+                panic!("table")
+            };
+            let rect = &mut rows[1].cells[1].rect;
+            match field {
+                "x" => rect.x += delta,
+                "y" => rect.y += delta,
+                "w" => rect.w += delta,
+                "h" => rect.h += delta,
+                _ => unreachable!(),
+            }
+            let result = validate_measurement(&deck, &measured);
+            assert_eq!(
+                result.is_ok(),
+                delta.abs() <= 1.0 / 64.0,
+                "{field}: {delta}: {result:?}"
+            );
+            if let Err(error) = result {
+                assert!(error.to_string().contains("body:1"), "{error}");
+                assert!(error.to_string().contains("tile"), "{error}");
+            }
+        }
+    }
+}
+
+#[test]
+fn pptx_native_table_cell_width_rounding_cannot_accumulate_past_the_frame() {
+    let deck = render(MIXED);
+    let mut measured = mixed();
+    let MeasuredContent::Table { rows, .. } = &mut measured.pages[0].slots[1].fragments[1].content
+    else {
+        panic!("table")
+    };
+    rows[0].cells[0].rect.w += 0.01;
+    rows[0].cells[1].rect.x += 0.01;
+    rows[0].cells[1].rect.w += 0.01;
+    let error = validate_measurement(&deck, &measured).unwrap_err();
+    assert!(error.to_string().contains("body:1"), "{error}");
+    assert!(error.to_string().contains("tile"), "{error}");
+}
+
+#[test]
+fn pptx_native_tables_reject_conflicting_facing_borders() {
+    let deck = render(MIXED);
+    for horizontal in [true, false] {
+        for difference in ["width", "color", "alpha"] {
+            let mut measured = mixed();
+            let MeasuredContent::Table { rows, .. } =
+                &mut measured.pages[0].slots[1].fragments[1].content
+            else {
+                panic!("table")
+            };
+            let line = rows[0].cells[0].borders[0].clone().unwrap();
+            for row in rows.iter_mut() {
+                for cell in &mut row.cells {
+                    cell.borders = [None, None, None, None];
+                }
+            }
+            rows[0].cells[0].borders[if horizontal { 2 } else { 3 }] = Some(line.clone());
+            let mut conflicting = line;
+            match difference {
+                "width" => conflicting.width_px += 1.0,
+                "color" => conflicting.color.r += 1,
+                "alpha" => conflicting.color.a = 0.5,
+                _ => unreachable!(),
+            }
+            if horizontal {
+                rows[0].cells[1].borders[0] = Some(conflicting);
+            } else {
+                rows[1].cells[0].borders[1] = Some(conflicting);
+            }
+            let error = validate_measurement(&deck, &measured).unwrap_err();
+            assert!(
+                error.message.contains("facing cell borders"),
+                "{horizontal} {difference}: {error}"
+            );
+            assert!(error.location.to_string().contains("body:1"), "{error}");
+        }
+    }
+}
+
+#[test]
+fn pptx_table_raster_reasons_are_required_and_reserved_for_tables() {
+    let deck = render(MIXED);
+    for (slot, fragment, reason, valid) in [
+        (1, 1, None, false),
+        (1, 1, Some("nonTilingCells"), true),
+        (1, 1, Some("clippedOrTransformed"), true),
+        (1, 1, Some("conflictingCellBorders"), true),
+        (1, 1, Some("separateCellBorders"), true),
+        (1, 1, Some("unsupportedCellBorders"), true),
+        (3, 0, Some("clippedOrTransformed"), false),
+        (1, 3, Some("nonTilingCells"), false),
+    ] {
+        let mut value = serde_json::to_value(mixed()).unwrap();
+        let mut raster = json!({"kind":"raster"});
+        if let Some(reason) = reason {
+            raster["tableReason"] = json!(reason);
+        }
+        value["pages"][0]["slots"][slot]["fragments"][fragment]["content"] = raster;
+        let measured = serde_json::from_value(value).expect("typed table reason must deserialize");
+        let result = validate_measurement(&deck, &measured);
+        assert_eq!(
+            result.is_ok(),
+            valid,
+            "{slot}/{fragment} {reason:?}: {result:?}"
+        );
+    }
 }

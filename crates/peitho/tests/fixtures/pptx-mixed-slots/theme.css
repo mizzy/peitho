@@ -1,0 +1,68 @@
+.peitho-slide {
+  box-sizing: border-box;
+  width: var(--peitho-canvas-width, 1280px);
+  height: var(--peitho-canvas-height, 720px);
+  padding: 0;
+  overflow: hidden;
+  background: white;
+  color: #123456;
+  font: 24px/32px Arial, sans-serif;
+  font-kerning: none;
+}
+h1, p, pre, figure { margin: 0; font: inherit; }
+h1 { position: absolute; left: 40.125px; top: 24.25px; width: 1160.5px; }
+main { position: absolute; left: 40.125px; top: 90.25px; width: 570.5px; }
+.slot-body > * + * { margin-top: 8.25px; }
+table { border-collapse: separate; border-spacing: 0; table-layout: fixed; width: 570.5px; }
+th, td { padding: 5.25px 7.5px 6.75px 8.125px; border: 0; border-bottom: 1px solid #456789; background: #eef3f8; }
+th { text-align: left; font-weight: bold; }
+td:first-child { text-align: center; vertical-align: middle; }
+td:last-child { text-align: right; vertical-align: top; }
+aside { position: absolute; left: 660.125px; top: 90.25px; width: 300.5px; }
+pre { margin-bottom: 12.25px; padding: 5.25px 9.125px; border: 1.25px solid #456789; border-radius: 4.5px; background: #eaf0f8; }
+pre code { display: block; font: 20px/28px monospace; }
+figure { position: absolute; left: 1010.125px; width: 150.5px; }
+figure.png { top: 90.25px; }
+figure.svg { top: 220.75px; }
+figure img { display: block; width: 150.5px; height: 80.25px; }
+.slot-png { display: block; opacity: 0.666666; }
+.slot-svg { display: block; }
+.columns { position: absolute; left: 660.125px; top: 450.25px; width: 550.5px; }
+.slot-columns { display: grid; grid-template-columns: 250.25px 270.25px; column-gap: 30px; }
+.slot-columns p:last-child { text-align: right; }
+
+/* Distinct outer sides preserve the four-side mapping check. Inner rules have one owner. */
+th:first-child, td:first-child { border-left: 1px solid #123456; }
+th:last-child, td:last-child { border-right: 3px solid #345678; }
+th { border-top: 2px solid #234567; border-bottom: 4px solid #456789; }
+figure.png img { box-sizing: content-box; width: 120px; height: 70px; border: 2px solid #345678; padding: 6px 10px 8px 12px; }
+.picture-geometry { position: absolute; left: 40.125px; top: 550.25px; width: 1100.5px; height: 120.421875px; }
+.slot-geometry { display: flex; align-items: flex-start; gap: 24.25px; height: 100%; }
+.slot-geometry img { display: block; box-sizing: content-box; width: 100px; height: 100px; }
+.slot-geometry img:first-child { object-fit: cover; object-position: 25% 75%; }
+.slot-geometry img:nth-child(2) { object-fit: fill; border: 2px solid #234567; padding: 6px; border-radius: 28px; }
+.slot-geometry img:last-child { width: auto; height: auto; max-width: 100%; max-height: 100%; object-fit: contain; border: 1px solid #234567; border-radius: 10px; box-shadow: 0 2px 8px #345678; }
+
+.non-tiling { position: absolute; left: 660.125px; top: 285.25px; width: 300px; }
+.non-tiling table { width: 300px; border-collapse: separate; border-spacing: 6px 8px; }
+.rounded-ancestor { position: absolute; left: 1010.125px; top: 335.25px; width: 150.5px; height: 40px; border-radius: 16px; overflow: hidden; }
+.slot-clipped { display: block; }
+.slot-clipped img { display: block; width: 100%; height: auto; }
+.small-circle { position: absolute; left: 1010.125px; top: 420.25px; width: 9px; height: 9px; }
+.slot-circle img { display: block; width: 9px; height: 9px; border-radius: 50%; }
+
+.rounded-table { position: absolute; left: 660.125px; top: 360.25px; width: 130px; }
+.rounded-table table { width: 130px; border-radius: 12px; overflow: hidden; }
+.rounded-table th { background: #234; }
+.conflicting-table { position: absolute; left: 800.125px; top: 360.25px; width: 160px; }
+.conflicting-table table { width: 160px; }
+.conflicting-table th:first-child, .conflicting-table td:first-child { border-right: 3px solid #345678; }
+.conflicting-table th:last-child, .conflicting-table td:last-child { border-left: 1px solid #123456; }
+
+.dashed-table, .row-border-table { position: absolute; top: 440.25px; font-size: 16px; line-height: 24px; }
+.dashed-table { left: 40.125px; width: 250px; }
+.row-border-table { left: 330.125px; width: 270px; }
+.dashed-table table, .row-border-table table { width: 100%; border-collapse: collapse; }
+.dashed-table th, .dashed-table td { padding: 4px; background: #eef3f8; border: 2px dashed #456789; }
+.row-border-table th, .row-border-table td { padding: 4px; background: #fff; border: 0; }
+.row-border-table tr { border-bottom: 1px solid #ccc; }

@@ -80,6 +80,7 @@ pub fn render_pptx_diagnostic(
 ) -> String {
     use peitho_core::pptx::capture::{DiagnosticKind, DiagnosticSeverity, FontScript};
     use peitho_core::pptx::links::PlainTextReason;
+    use peitho_core::pptx::measure::TableRasterReason;
     let label = match diagnostic.severity() {
         DiagnosticSeverity::Note => style.note(),
         DiagnosticSeverity::Warning => style.warning(),
@@ -92,6 +93,16 @@ pub fn render_pptx_diagnostic(
             format!("removed characters forbidden in XML 1.0: {characters}")
         }
         DiagnosticKind::UnfilledSlot { layout, slot } => format!("layout {layout:?}, slot {slot:?}: no slide fills this slot; no placeholder is created"),
+        DiagnosticKind::RasterizedTable { reason } => {
+            let cause = match reason {
+                TableRasterReason::NonTilingCells => "its cells do not tile the table box",
+                TableRasterReason::ClippedOrTransformed => "the table is clipped or transformed by CSS",
+                TableRasterReason::ConflictingCellBorders => "adjacent cells draw different borders on one edge",
+                TableRasterReason::SeparateCellBorders => "adjacent cells draw separate borders on one edge",
+                TableRasterReason::UnsupportedCellBorders => "its borders cannot be represented as table cell borders",
+            };
+            format!("table was exported as an image because {cause}")
+        },
         DiagnosticKind::RasterizedFragment => "content is rasterized as a picture".into(),
         DiagnosticKind::Decoration { kind, detail } => {
             use peitho_core::pptx::capture::PptxDecorationKind;
@@ -164,6 +175,47 @@ fn decoration_name(kind: peitho_core::pptx::capture::PptxDecorationKind) -> &'st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rasterized_table_notes_report_the_typed_cause_once() {
+        use peitho_core::pptx::{
+            capture::{CaptureDiagnostic, DiagnosticKind},
+            measure::{MeasurementLocation, TableRasterReason},
+        };
+        for (reason, cause) in [
+            (
+                TableRasterReason::NonTilingCells,
+                "its cells do not tile the table box",
+            ),
+            (
+                TableRasterReason::ClippedOrTransformed,
+                "the table is clipped or transformed by CSS",
+            ),
+            (
+                TableRasterReason::ConflictingCellBorders,
+                "adjacent cells draw different borders on one edge",
+            ),
+            (
+                TableRasterReason::SeparateCellBorders,
+                "adjacent cells draw separate borders on one edge",
+            ),
+            (
+                TableRasterReason::UnsupportedCellBorders,
+                "its borders cannot be represented as table cell borders",
+            ),
+        ] {
+            let diagnostic = CaptureDiagnostic {
+                location: MeasurementLocation::Deck,
+                kind: DiagnosticKind::RasterizedTable { reason },
+            };
+            let rendered = render_pptx_diagnostic(&diagnostic, LabelStyle::PLAIN);
+            assert_eq!(
+                rendered,
+                format!("note: deck: table was exported as an image because {cause}")
+            );
+            assert_eq!(rendered.matches("note:").count(), 1);
+        }
+    }
 
     #[test]
     fn pptx_unfilled_slot_note_names_the_layout_and_slot() {
@@ -248,6 +300,7 @@ mod tests {
         };
         let cases = [
             (DiagnosticKind::RasterizedFragment, false, "rasterized"),
+            (DiagnosticKind::RasterizedTable { reason: peitho_core::pptx::measure::TableRasterReason::NonTilingCells }, false, "table was exported as an image because its cells do not tile the table box"),
             (DiagnosticKind::Decoration { kind: PptxDecorationKind::Shadow, detail: Some("paint detail".into()) }, false, "shadow remains in the background: paint detail"),
             (DiagnosticKind::Decoration { kind: PptxDecorationKind::ClipText, detail: None }, false, "editing the text in PowerPoint"),
             (DiagnosticKind::PlainTextLink { href: "#local".into(), reason: PlainTextReason::Relative }, false, "link \"#local\" is kept as plain text"),
