@@ -882,6 +882,13 @@ enum ExportCommand {
         #[arg(short, long, help = "Output path (default: <INPUT stem>.pdf)")]
         out: Option<PathBuf>,
     },
+    /// Export an editable PowerPoint presentation.
+    Pptx {
+        #[arg(default_value = "deck.md")]
+        input: PathBuf,
+        #[arg(short, long, help = "Output path (default: <INPUT stem>.pptx)")]
+        out: Option<PathBuf>,
+    },
     /// Export one scrollable HTML page with every slide.
     Html {
         #[arg(default_value = "deck.md")]
@@ -1087,6 +1094,7 @@ fn run() -> miette::Result<()> {
         }
         Command::Export { command } => match command {
             ExportCommand::Pdf { input, out } => export_pdf(input, out),
+            ExportCommand::Pptx { input, out } => export_pptx(input, out),
             ExportCommand::Html {
                 input,
                 out,
@@ -1128,19 +1136,155 @@ fn export_pdf(input: PathBuf, out: Option<PathBuf>) -> miette::Result<()> {
     let artifacts = build_artifacts(&input)?;
     let out = out.unwrap_or_else(|| input.with_extension("pdf"));
     let out = OutputFile::new(&out, &artifacts.input_paths)?;
-    let tmp = tempfile::tempdir().into_diagnostic()?;
-    let workspace = OutputRoot::new(tmp.path(), &artifacts.input_paths)?;
-    emit_pdf_workspace(&workspace, &artifacts)?;
-    let chrome = locate_chrome()?;
-    if let Err(err) = run_chrome_print(&chrome, tmp.path(), &out) {
-        return Err(keep_workspace_for_error(tmp, err));
-    }
+    with_export_workspace(
+        &artifacts,
+        |workspace| emit_pdf_workspace(workspace, &artifacts),
+        |chrome, workspace| run_chrome_print(chrome, workspace, &out),
+    )?;
     println!(
         "exported {} slide(s) to {}",
         artifacts.slide_count,
         out.path().display()
     );
     Ok(())
+}
+
+fn export_pptx(input: PathBuf, out: Option<PathBuf>) -> miette::Result<()> {
+    let artifacts = build_artifacts(&input)?;
+    let out = out.unwrap_or_else(|| input.with_extension("pptx"));
+    let out = OutputFile::new(&out, &artifacts.input_paths)?;
+    let pages = with_export_workspace(
+        &artifacts,
+        |workspace| {
+            let html = core(peitho_core::render_pptx_measure_document(
+                &artifacts.rendered,
+            ))?;
+            write_export_workspace(workspace, &artifacts, "pptx-measure.html", &html)
+        },
+        |chrome, workspace| {
+            run_chrome_pptx_with_timeout(
+                chrome,
+                workspace,
+                &artifacts,
+                &out,
+                CHROME_ONE_SHOT_TIMEOUT,
+            )
+        },
+    )?;
+    println!("exported {pages} slide(s) to {}", out.path().display());
+    Ok(())
+}
+
+/// Retain PDF/PPTX workspaces only for a Chrome run or a later export failure.
+fn with_export_workspace<T>(
+    artifacts: &BuildArtifacts,
+    emit: impl FnOnce(&OutputRoot) -> miette::Result<()>,
+    export: impl FnOnce(&Path, &Path) -> miette::Result<T>,
+) -> miette::Result<T> {
+    let tmp = tempfile::tempdir().into_diagnostic()?;
+    let workspace = OutputRoot::new(tmp.path(), &artifacts.input_paths)?;
+    emit(&workspace)?;
+    let chrome = locate_chrome()?;
+    export(&chrome, tmp.path()).map_err(|error| keep_workspace_for_error(tmp, error))
+}
+
+/// Render the builder's sole diagnostics stream completely before publishing bytes.
+fn write_pptx_output(
+    output: peitho_core::pptx::PptxOutput,
+    style: LabelStyle,
+    diagnostics: &mut dyn Write,
+    write: impl FnOnce(&[u8]) -> miette::Result<()>,
+) -> miette::Result<()> {
+    for diagnostic in &output.diagnostics {
+        writeln!(
+            diagnostics,
+            "{}",
+            peitho::labels::render_pptx_diagnostic(diagnostic, style)
+        )
+        .into_diagnostic()?;
+    }
+    diagnostics.flush().into_diagnostic()?;
+    write(&output.bytes)
+}
+
+fn read_pptx_asset(
+    workspace: &Path,
+    assets: &[peitho_core::ResolvedImageAsset],
+    src: &peitho_core::ResolvedImagePath,
+) -> io::Result<Vec<u8>> {
+    if !assets.iter().any(|asset| asset.dist_rel == *src) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "image is not a resolved build asset",
+        ));
+    }
+    let root = fs::canonicalize(workspace)?;
+    let assets_root = fs::canonicalize(root.join("assets"))?;
+    let path = fs::canonicalize(root.join(src.as_str()))?;
+    if !assets_root.starts_with(&root) || !path.starts_with(&assets_root) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "resolved image is outside the emitted workspace assets",
+        ));
+    }
+    fs::read(path)
+}
+
+#[derive(Debug)]
+struct PptxPackageDiagnostic(peitho_core::pptx::PackageBuildError);
+
+impl fmt::Display for PptxPackageDiagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use peitho_core::pptx::PackageBuildError;
+        match &self.0 {
+            PackageBuildError::Derivation(error) => error.fmt(f),
+            PackageBuildError::Image(error) => error.fmt(f),
+            PackageBuildError::Design(error) => f.write_str(&error.headline()),
+            PackageBuildError::Slide(error) => error.fmt(f),
+            PackageBuildError::Package(error) => error.fmt(f),
+        }
+    }
+}
+
+impl Error for PptxPackageDiagnostic {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+impl miette::Diagnostic for PptxPackageDiagnostic {
+    fn help(&self) -> Option<Box<dyn fmt::Display + '_>> {
+        use peitho_core::pptx::PackageBuildError;
+        match &self.0 {
+            PackageBuildError::Design(error) => {
+                if error.help.is_empty() {
+                    None
+                } else {
+                    Some(Box::new(&error.help))
+                }
+            }
+            PackageBuildError::Derivation(_)
+            | PackageBuildError::Image(_)
+            | PackageBuildError::Slide(_)
+            | PackageBuildError::Package(_) => None,
+        }
+    }
+}
+
+fn pptx_package_error(error: peitho_core::pptx::PackageBuildError) -> miette::Report {
+    miette::Report::new(PptxPackageDiagnostic(error))
+}
+
+fn build_pptx_output(
+    workspace: &Path,
+    artifacts: &BuildArtifacts,
+    captured: &peitho_core::pptx::capture::PlannedCapture<'_>,
+) -> miette::Result<peitho_core::pptx::PptxOutput> {
+    let images = peitho_core::pptx::ImageBytes::load(captured, |src| {
+        read_pptx_asset(workspace, &artifacts.image_assets, src)
+    })
+    .map_err(pptx_package_error)?;
+    peitho_core::pptx::build(&images).map_err(pptx_package_error)
 }
 
 fn export_html(
@@ -1628,7 +1772,38 @@ fn keep_workspace_for_error(tmp: tempfile::TempDir, err: miette::Report) -> miet
         Some(inner) => format!("{inner}\n{kept_note}"),
         None => kept_note,
     };
-    miette::miette!(help = help, "{err}")
+    let message = err.to_string();
+    miette::Report::new(ExportDiagnostic {
+        source: err,
+        message,
+        help,
+    })
+}
+
+/// Add export context without flattening a located error or its source chain.
+#[derive(Debug)]
+struct ExportDiagnostic {
+    source: miette::Report,
+    message: String,
+    help: String,
+}
+
+impl fmt::Display for ExportDiagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl Error for ExportDiagnostic {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
+impl miette::Diagnostic for ExportDiagnostic {
+    fn help(&self) -> Option<Box<dyn fmt::Display + '_>> {
+        (!self.help.is_empty()).then(|| Box::new(&self.help) as Box<dyn fmt::Display>)
+    }
 }
 
 fn rebuild_once_for_watch(
@@ -3196,6 +3371,12 @@ fn render_embed_with_chrome(
 }
 
 const CHROME_ONE_SHOT_TIMEOUT: Duration = Duration::from_secs(60);
+// The page applies this timeout twice in sequence: document load, then
+// fonts/images. Both phases (2 * 20 s) must fit inside a fresh 60 s CDP budget
+// so the page's informative readiness error arrives before CDP times out.
+const PPTX_MEASUREMENT_PAGE_TIMEOUT: Duration = Duration::from_secs(20);
+const _: () =
+    assert!(2 * PPTX_MEASUREMENT_PAGE_TIMEOUT.as_millis() < CHROME_ONE_SHOT_TIMEOUT.as_millis());
 
 /// Give Chrome a brief chance to shut down cleanly after the complete PDF has
 /// been written. Chrome 149 on macOS can linger after waking GoogleUpdater, so
@@ -3860,6 +4041,108 @@ fn run_chrome_print_with_timeout(
     )
 }
 
+fn with_pptx_capture<T>(
+    client: &mut cdp::CdpClient,
+    url: &str,
+    artifacts: &BuildArtifacts,
+    readiness_deadline: Instant,
+    operation_timeout: Duration,
+    // Raw JSON hooks support the manual pptx_plan_dump diagnostic utility.
+    measurement_ready: impl FnOnce(&str) -> miette::Result<()>,
+    use_capture: impl FnOnce(&str, &peitho_core::pptx::capture::PlannedCapture<'_>) -> miette::Result<T>,
+) -> miette::Result<T> {
+    use peitho_core::pptx::{
+        capture::CapturePlan,
+        measure::{validate_measurement, PptxMeasurement},
+    };
+
+    let ratio = artifacts.rendered.settings().aspect_ratio();
+    let scale = 2.0;
+    client.set_device_metrics(
+        cdp::DeviceMetrics::new(ratio.width(), ratio.height(), scale)?,
+        readiness_deadline,
+    )?;
+    client.page_enable(readiness_deadline)?;
+    client.navigate_to(url, "PPTX workspace", readiness_deadline)?;
+    cdp::wait_for_pptx_ready(client, readiness_deadline)?;
+    // Chrome startup, navigation and readiness consume the initial budget.
+    // Measurement starts a fresh budget, just like each capture operation.
+    let deadline = cdp::pptx_operation_deadline(operation_timeout);
+    let timeout_ms = PPTX_MEASUREMENT_PAGE_TIMEOUT.as_millis();
+    let json: String = client.evaluate_json(
+        &format!("document[Symbol.for('peitho.pptx.measure')]({{timeoutMs:{timeout_ms}}})"),
+        deadline,
+    )?;
+    measurement_ready(&json)?;
+    let measurement: PptxMeasurement = serde_json::from_str(&json).into_diagnostic()?;
+    let validated =
+        validate_measurement(&artifacts.rendered, &measurement).map_err(cdp::measurement_error)?;
+    let plan = CapturePlan::new(validated, scale).map_err(cdp::measurement_error)?;
+    let captured = cdp::execute_pptx_capture(client, plan, operation_timeout)?;
+    use_capture(&json, &captured)
+}
+
+fn pptx_export_error(error: miette::Report) -> miette::Report {
+    let message = format!("PPTX export failed\ncaused by: {error}");
+    let help = diagnostics::report_help(&error).unwrap_or_default();
+    miette::Report::new(ExportDiagnostic {
+        source: error,
+        message,
+        help,
+    })
+}
+
+fn run_chrome_pptx_with_timeout(
+    chrome: &Path,
+    workspace: &Path,
+    artifacts: &BuildArtifacts,
+    out: &OutputFile,
+    timeout: Duration,
+) -> miette::Result<usize> {
+    let profile = workspace.join("chrome-profile");
+    let url = file_url(&workspace.join("pptx-measure.html"))?;
+    let (pages, output) = run_chrome_cdp_with_timeout(
+        chrome,
+        &profile,
+        timeout,
+        CdpExportKind::Pptx,
+        |client, deadline| {
+            with_pptx_capture(
+                client,
+                &url,
+                artifacts,
+                deadline,
+                timeout,
+                |_| Ok(()),
+                |_, captured| {
+                    let pages = captured.measurement().pages().count();
+                    // The capture borrows the measurement, so build here but propagate
+                    // Rust-side errors after Chrome's shutdown without CDP context.
+                    Ok((pages, build_pptx_output(workspace, artifacts, captured)))
+                },
+            )
+        },
+    )?;
+    output
+        .and_then(|output| {
+            write_pptx_output(
+                output,
+                LabelStyle::for_stderr(),
+                &mut io::stderr().lock(),
+                |bytes| {
+                    let path = absolute_path_for_output(out.path())?;
+                    out.write(bytes).into_diagnostic().map_err(|error| {
+                        let message =
+                            format!("failed to write PPTX output at {}: {error}", path.display());
+                        error.wrap_err(message)
+                    })
+                },
+            )
+        })
+        .map_err(pptx_export_error)?;
+    Ok(pages)
+}
+
 fn run_chrome_capture_with_timeout(
     chrome: &Path,
     capture: &Path,
@@ -3892,7 +4175,6 @@ fn run_chrome_capture_with_timeout(
 enum CdpExportKind {
     Pdf,
     Og,
-    #[cfg(test)]
     Pptx,
 }
 
@@ -3901,7 +4183,6 @@ impl CdpExportKind {
         match self {
             Self::Pdf => "PDF",
             Self::Og => "OG PNG",
-            #[cfg(test)]
             Self::Pptx => "PPTX",
         }
     }
@@ -3910,7 +4191,6 @@ impl CdpExportKind {
         match self {
             Self::Pdf => "ordered PDF printing",
             Self::Og => "ordered OG PNG capture",
-            #[cfg(test)]
             Self::Pptx => "ordered PPTX capture",
         }
     }
@@ -3919,19 +4199,18 @@ impl CdpExportKind {
         match self {
             Self::Pdf => "if an export workspace was kept, inspect its pdf.html and the Chrome stderr above",
             Self::Og => "inspect the Chrome stderr above; check the selected slide for layout script errors and fonts or images that failed to load",
-            #[cfg(test)]
-            Self::Pptx => "inspect the kept index.html, measurement.json, capture JSON and Chrome stderr",
+            Self::Pptx => "if an export workspace was kept, inspect its pptx-measure.html, assets and the Chrome stderr above",
         }
     }
 }
 
-fn run_chrome_cdp_with_timeout(
+fn run_chrome_cdp_with_timeout<T>(
     chrome: &Path,
     profile: &Path,
     timeout: Duration,
     kind: CdpExportKind,
-    export: impl FnOnce(&mut cdp::CdpClient, Instant) -> miette::Result<()>,
-) -> miette::Result<()> {
+    export: impl FnOnce(&mut cdp::CdpClient, Instant) -> miette::Result<T>,
+) -> miette::Result<T> {
     fs::create_dir_all(profile).into_diagnostic()?;
     let args = chrome_export_args(profile);
     let deadline = Instant::now() + timeout;
@@ -3942,16 +4221,16 @@ fn run_chrome_cdp_with_timeout(
         })?;
         let discovered_url = cdp::fetch_page_websocket_url(port, deadline)?;
         let mut client = cdp::CdpClient::connect(port, &discovered_url, deadline)?;
-        export(&mut client, deadline)?;
+        let output = export(&mut client, deadline)?;
         best_effort_cdp_shutdown(
             &mut process,
             POST_PRINT_SHUTDOWN_GRACE,
             |shutdown_deadline| client.browser_close(shutdown_deadline),
         );
-        Ok(())
+        Ok(output)
     })();
     match result {
-        Ok(()) => Ok(()),
+        Ok(output) => Ok(output),
         Err(err) => Err(cdp_export_error(&mut process, err, kind)),
     }
 }
@@ -4132,11 +4411,19 @@ fn cdp_export_error(
             format!("\ncleanup error: failed to kill and reap Chrome: {cleanup_err}")
         })
         .unwrap_or_default();
-    miette::miette!(
-        help = kind.help(),
+    let message = format!(
         "Chrome {} export failed\ncaused by: {err}\nstderr: {stderr}{cleanup}",
         kind.label()
-    )
+    );
+    let help = match diagnostics::report_help(&err) {
+        Some(inner) => format!("{inner}\n{}", kind.help()),
+        None => kind.help().to_owned(),
+    };
+    miette::Report::new(ExportDiagnostic {
+        source: err,
+        message,
+        help,
+    })
 }
 
 fn absolute_path_for_output(out: &Path) -> miette::Result<PathBuf> {
@@ -6163,6 +6450,7 @@ fn layout_name(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod pptx_export_tests;
     use base64::Engine as _;
     use chrono::TimeZone;
     use lol_html::{doc_comments, element, rewrite_str, RewriteStrSettings};
@@ -11367,7 +11655,7 @@ contexts:
                 assert_eq!(out, Some(PathBuf::from("out.pdf")));
             }
             Command::Export {
-                command: ExportCommand::Html { .. },
+                command: ExportCommand::Html { .. } | ExportCommand::Pptx { .. },
             } => panic!("expected export pdf command"),
             Command::Build { .. }
             | Command::Lint { .. }
@@ -15539,7 +15827,7 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
                 assert_eq!(input, PathBuf::from("deck.md"));
             }
             Command::Export {
-                command: ExportCommand::Html { .. },
+                command: ExportCommand::Html { .. } | ExportCommand::Pptx { .. },
             } => panic!("expected export pdf command"),
             Command::Build { .. }
             | Command::Lint { .. }

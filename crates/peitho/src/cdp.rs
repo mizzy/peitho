@@ -14,7 +14,10 @@ use serde_json::{json, Value};
 use tungstenite::{protocol::WebSocketConfig, Message, WebSocket};
 
 mod pptx;
-pub use pptx::{execute_pptx_capture, measurement_error, PptxMeasurementDiagnostic};
+pub use pptx::{
+    execute_pptx_capture, measurement_error, pptx_operation_deadline, wait_for_pptx_ready,
+    PptxMeasurementDiagnostic,
+};
 
 pub const DEVTOOLS_PORT_FILE: &str = "DevToolsActivePort";
 const HTTP_RESPONSE_LIMIT: usize = 1024 * 1024;
@@ -559,7 +562,7 @@ impl CdpClient {
         self.navigate_to(url, "PDF workspace", deadline)
     }
 
-    fn navigate_to(&mut self, url: &str, label: &str, deadline: Instant) -> miette::Result<()> {
+    pub fn navigate_to(&mut self, url: &str, label: &str, deadline: Instant) -> miette::Result<()> {
         let result = self.call("Page.navigate", json!({ "url": url }), deadline)?;
         if let Some(error_text) = result.get("errorText").and_then(Value::as_str) {
             if !error_text.is_empty() {
@@ -1276,8 +1279,8 @@ mod tests {
         }
         assert_eq!(scripts, [FontScript::Latin, FontScript::EastAsian]);
         steps.extend(pptx_executor_discard_steps());
-        with_cdp_peer(steps, |client, deadline| {
-            let captured = execute_pptx_capture(client, plan, deadline).unwrap();
+        with_cdp_peer(steps, |client, _| {
+            let captured = execute_pptx_capture(client, plan, Duration::from_secs(5)).unwrap();
             let fragment = captured
                 .measurement()
                 .pages()
@@ -1388,8 +1391,8 @@ mod tests {
                 1
             );
             steps.extend(pptx_executor_discard_steps());
-            with_cdp_peer(steps, |client, deadline| {
-                let error = execute_pptx_capture(client, plan, deadline).unwrap_err();
+            with_cdp_peer(steps, |client, _| {
+                let error = execute_pptx_capture(client, plan, Duration::from_secs(5)).unwrap_err();
                 let message = error.to_string();
                 assert!(
                     message.contains(match failure {
@@ -1572,6 +1575,215 @@ mod tests {
         )
     }
 
+    fn pptx_successful_operation_steps(
+        operation: peitho_core::pptx::capture::CaptureOperation<'_>,
+    ) -> Vec<CdpStep> {
+        use peitho_core::pptx::capture::CaptureOperation;
+        let mut steps = vec![pptx_status_step(None)];
+        let null = json!({"result":{"result":{"type":"object","subtype":"null","value":null}}});
+        match operation {
+            CaptureOperation::Probe(probe) => steps.extend([
+                CdpStep::evaluation(
+                    &pptx::font_probe_expression(probe),
+                    json!({"result":{"result":{"type":"boolean","value":true}}}),
+                ),
+                CdpStep::result(
+                    "DOM.querySelector",
+                    json!({"nodeId":1,"selector":pptx::FONT_PROBE_SELECTOR}),
+                    json!({"nodeId":2}),
+                ),
+                CdpStep::result(
+                    "CSS.getPlatformFontsForNode",
+                    json!({"nodeId":2}),
+                    json!({"fonts":[{"familyName":"Actual","isCustomFont":false,"glyphCount":5}]}),
+                ),
+                CdpStep::evaluation(pptx::REMOVE_FONT_PROBE, null),
+            ]),
+            CaptureOperation::Raster(_) | CaptureOperation::Background(_) => {
+                let (expression, preparation, width, height) = match operation {
+                    CaptureOperation::Raster(raster) => {
+                        let identity = serde_json::to_string(&raster.id).unwrap();
+                        (
+                            format!("document[Symbol.for('peitho.pptx.measure')].isolateRaster({identity})"),
+                            json!({"key":"title","step":0,"fragment":"body:0","clip":{"x":0,"y":0,"width":600,"height":100},"rect":{"x":0,"y":0,"width":600,"height":100},"overflow":[]}),
+                            600, 100,
+                        )
+                    }
+                    CaptureOperation::Background(background) => {
+                        let identity = serde_json::to_string(&background.id).unwrap();
+                        (
+                            format!("document[Symbol.for('peitho.pptx.measure')].prepareBackground({identity})"),
+                            json!({"key":"title","step":0,"clip":{"x":0,"y":0,"width":1280,"height":720},"diagnostics":[]}),
+                            1280, 720,
+                        )
+                    }
+                    CaptureOperation::Probe(_) => unreachable!(),
+                };
+                steps.push(CdpStep::evaluation(
+                    &expression,
+                    json!({"result":{"result":{"type":"string","value":preparation.to_string()}}}),
+                ));
+                let raster = matches!(operation, CaptureOperation::Raster(_));
+                if raster {
+                    steps.push(CdpStep::result(
+                        "Emulation.setDefaultBackgroundColorOverride",
+                        json!({"color":{"r":0,"g":0,"b":0,"a":0}}),
+                        json!({}),
+                    ));
+                }
+                let mut png = Vec::new();
+                {
+                    let mut writer = png::Encoder::new(&mut png, width, height)
+                        .write_header()
+                        .unwrap();
+                    writer
+                        .write_image_data(&vec![0; (width * height) as usize])
+                        .unwrap();
+                }
+                steps.push(CdpStep::result(
+                    "Page.captureScreenshot",
+                    PngCaptureRequest::new(
+                        ScreenshotClip::new(0.0, 0.0, f64::from(width), f64::from(height)).unwrap(),
+                    )
+                    .parameters(),
+                    json!({"data":base64::engine::general_purpose::STANDARD.encode(png)}),
+                ));
+                if raster {
+                    steps.extend([
+                        CdpStep::evaluation(
+                            "document[Symbol.for('peitho.pptx.measure')].restoreRaster()",
+                            null,
+                        ),
+                        CdpStep::result(
+                            "Emulation.setDefaultBackgroundColorOverride",
+                            json!({}),
+                            json!({}),
+                        ),
+                    ]);
+                }
+            }
+        }
+        steps.push(pptx_status_step(None));
+        steps
+    }
+
+    #[test]
+    fn pptx_executor_refreshes_timeout_for_each_operation() {
+        use peitho_core::pptx::{capture::CapturePlan, measure::validate_measurement};
+        let (deck, measured) = pptx_executor_raster_fixture();
+        let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+        let timeout = Duration::from_secs(3);
+        let mut steps = pptx_executor_start_steps();
+        assert_eq!(plan.operations().count(), 3);
+        for operation in plan.operations() {
+            let mut operation_steps = pptx_successful_operation_steps(operation);
+            // Include both status checks in the operation's budget. Each
+            // operation has 1.8 s for capture/decode beyond the 1.2 s delay;
+            // three operations exceed the 3 s budget.
+            operation_steps[0].delay = Duration::from_millis(600);
+            let last = operation_steps.len() - 1;
+            operation_steps[last].delay = Duration::from_millis(600);
+            steps.extend(operation_steps);
+        }
+        steps.extend(pptx_executor_discard_steps());
+        with_cdp_peer(steps, |client, _| {
+            let started = Instant::now();
+            let captured = execute_pptx_capture(client, plan, timeout).unwrap();
+            assert_eq!(captured.measurement().pages().count(), 1);
+            assert!(started.elapsed() > timeout);
+        });
+    }
+
+    #[test]
+    fn pptx_executor_refreshes_timeout_for_successful_discard() {
+        use peitho_core::pptx::{capture::CapturePlan, measure::validate_measurement};
+        let deck = pptx_executor_test_deck();
+        let measured = pptx_executor_test_measurement();
+        let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+        let timeout = Duration::from_secs(10);
+        let mut steps = pptx_executor_start_steps();
+        for operation in plan.operations() {
+            steps.extend(pptx_successful_operation_steps(operation));
+        }
+        // Spend at least 80% of the last operation's budget in its final
+        // status check, leaving 2 s for capture/decode on a loaded runner.
+        steps.last_mut().unwrap().delay = Duration::from_secs(8);
+        let mut discard = pptx_executor_discard_steps();
+        // Disposal needs more than that operation's remaining budget.
+        discard[0].delay = Duration::from_secs(3);
+        steps.extend(discard);
+        with_cdp_peer(steps, |client, _| {
+            let captured = execute_pptx_capture(client, plan, timeout).unwrap();
+            assert_eq!(captured.measurement().pages().count(), 1);
+        });
+    }
+
+    #[test]
+    fn pptx_executor_operation_timeout_keeps_its_location_once() {
+        use peitho_core::pptx::{
+            capture::{CaptureOperation, CapturePlan},
+            measure::validate_measurement,
+        };
+        // A pending pre/post check or restore must share the operation's
+        // deadline, just like the font probe and screenshot themselves.
+        for (operation_index, pending_index) in [
+            (0, 0),
+            (0, 1),
+            (0, 4),
+            (0, 5),
+            (1, 3),
+            (1, 4),
+            (1, 5),
+            (1, 6),
+            (2, 2),
+        ] {
+            let (deck, measured) = pptx_executor_raster_fixture();
+            let plan =
+                CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+            let mut steps = pptx_executor_start_steps();
+            let mut expected = None;
+            for (index, operation) in plan.operations().enumerate() {
+                let mut operation_steps = pptx_successful_operation_steps(operation);
+                if index == operation_index {
+                    let location = match operation {
+                        CaptureOperation::Probe(probe) => probe.id.location.clone(),
+                        CaptureOperation::Raster(raster) => raster.location.clone(),
+                        CaptureOperation::Background(background) => background.id.location(),
+                    };
+                    let context = match operation {
+                        CaptureOperation::Probe(probe) => format!(
+                            "font probe {:?} {:?} {}: ",
+                            probe.id.css_family, probe.id.script, probe.id.variant,
+                        ),
+                        _ => String::new(),
+                    };
+                    let cleanup = match (operation_index, pending_index) {
+                        (0, 4) => "removing the PPTX font probe: ",
+                        (1, 4) => "restoring raster isolation: ",
+                        (1, 5) => "resetting the capture background: ",
+                        _ => "",
+                    };
+                    expected = Some(format!(
+                        "{location}: {context}{cleanup}timed out waiting for Chrome CDP method {}",
+                        operation_steps[pending_index].method,
+                    ));
+                    operation_steps.truncate(pending_index + 1);
+                    operation_steps[pending_index].response = None;
+                    steps.extend(operation_steps);
+                    break;
+                }
+                steps.extend(operation_steps);
+            }
+            with_cdp_peer(steps, |client, _| {
+                // Earlier operations have seconds to finish. Only the selected
+                // command never receives a response, independent of scheduling.
+                let timeout = Duration::from_secs(2);
+                let error = execute_pptx_capture(client, plan, timeout).unwrap_err();
+                assert_eq!(error.to_string(), expected.unwrap());
+            });
+        }
+    }
+
     #[test]
     fn pptx_executor_fixture_has_one_probe_and_one_background() {
         use peitho_core::pptx::{
@@ -1719,8 +1931,8 @@ mod tests {
                 }
             }
             steps.extend(pptx_executor_discard_steps());
-            with_cdp_peer(steps, |client, deadline| {
-                let error = execute_pptx_capture(client, plan, deadline).unwrap_err();
+            with_cdp_peer(steps, |client, _| {
+                let error = execute_pptx_capture(client, plan, Duration::from_secs(5)).unwrap_err();
                 let message = error.to_string();
                 assert_eq!(
                     message.matches("slide 'title' step 0").count(),
@@ -1807,6 +2019,7 @@ mod tests {
         method: &'static str,
         params: Value,
         response: Option<Value>,
+        delay: Duration,
     }
 
     impl CdpStep {
@@ -1815,6 +2028,7 @@ mod tests {
                 method,
                 params,
                 response: Some(json!({"result": result})),
+                delay: Duration::ZERO,
             }
         }
 
@@ -1823,6 +2037,7 @@ mod tests {
                 method: "Runtime.evaluate",
                 params: json!({"expression": expression, "returnByValue": true, "awaitPromise": true}),
                 response: Some(response),
+                delay: Duration::ZERO,
             }
         }
 
@@ -1831,6 +2046,7 @@ mod tests {
                 method: "Runtime.evaluate",
                 params: json!({"expression": expression, "returnByValue": true}),
                 response: Some(response),
+                delay: Duration::ZERO,
             }
         }
     }
@@ -1887,6 +2103,7 @@ mod tests {
                     return;
                 };
                 response["id"] = request["id"].clone();
+                thread::sleep(step.delay);
                 socket
                     .send(Message::Text(response.to_string().into()))
                     .unwrap();
@@ -1905,6 +2122,55 @@ mod tests {
             // peer waiting for EOF before we join its thread.
         }));
         finish_cdp_peer(client_result, peer.join());
+    }
+
+    #[test]
+    fn export_navigation_errors_name_the_workspace_and_preserve_pdf_and_og_text() {
+        for (kind, expected) in [
+            (
+                "pdf",
+                "Chrome failed to navigate to PDF workspace: navigation sentinel",
+            ),
+            (
+                "pptx",
+                "Chrome failed to navigate to PPTX workspace: navigation sentinel",
+            ),
+            (
+                "og",
+                "Chrome failed to navigate to OG capture page: navigation sentinel",
+            ),
+        ] {
+            let mut steps = Vec::new();
+            if kind == "og" {
+                steps.extend([
+                    CdpStep::result(
+                        "Emulation.setDeviceMetricsOverride",
+                        json!({"width":800,"height":600,"deviceScaleFactor":1,"mobile":false}),
+                        json!({}),
+                    ),
+                    CdpStep::result("Page.enable", json!({}), json!({})),
+                ]);
+            }
+            steps.push(CdpStep::result(
+                "Page.navigate",
+                json!({"url":"file:///workspace.html"}),
+                json!({"errorText":"navigation sentinel"}),
+            ));
+            with_cdp_peer(steps, |client, deadline| {
+                let error = match kind {
+                    "pdf" => client
+                        .page_navigate("file:///workspace.html", deadline)
+                        .unwrap_err(),
+                    "pptx" => client
+                        .navigate_to("file:///workspace.html", "PPTX workspace", deadline)
+                        .unwrap_err(),
+                    _ => client
+                        .capture_og_png("file:///workspace.html", 800, 600, deadline)
+                        .unwrap_err(),
+                };
+                assert_eq!(error.to_string(), expected);
+            });
+        }
     }
 
     fn finish_cdp_peer(client_result: thread::Result<()>, peer_result: thread::Result<()>) {
@@ -1961,6 +2227,7 @@ mod tests {
                     response: Some(
                         json!({"error": {"code": -32601, "message": "Method not found"}}),
                     ),
+                    delay: Duration::ZERO,
                 },
                 CdpStep::result(
                     "Browser.getVersion",
@@ -2164,6 +2431,7 @@ mod tests {
                     method,
                     params,
                     response: None,
+                    delay: Duration::ZERO,
                 }],
                 |client, _| {
                     let started = Instant::now();
@@ -2194,6 +2462,7 @@ mod tests {
                     method: "Runtime.evaluate",
                     params: json!({"expression": PDF_FLATTENED_EXPRESSION, "returnByValue": true}),
                     response: None,
+                    delay: Duration::ZERO,
                 },
             ],
             |client, _| {
@@ -2217,6 +2486,7 @@ mod tests {
                     method,
                     params,
                     response: Some(json!({"error": {"code": -32000, "message": "Capture failed"}})),
+                    delay: Duration::ZERO,
                 }],
                 |client, deadline| {
                     let err = if method == "Page.captureScreenshot" {

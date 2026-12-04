@@ -5,11 +5,30 @@ use predicates::prelude::*;
 use tempfile::tempdir;
 
 mod util;
+#[cfg(unix)]
+use util::fake_chrome;
 use util::test_chrome_path;
+
+#[test]
+fn export_pdf_missing_chrome_does_not_retain_workspace() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("deck.md"), "# Source\n").unwrap();
+    Command::cargo_bin("peitho")
+        .unwrap()
+        .current_dir(dir.path())
+        .env("PEITHO_CHROME_PATH", dir.path().join("missing-chrome"))
+        .args(["export", "pdf"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "Chrome not found at PEITHO_CHROME_PATH=",
+        ))
+        .stderr(predicate::str::contains("workspace kept").not());
+    assert!(!dir.path().join("deck.pdf").exists());
+}
 
 #[cfg(unix)]
 fn assert_pdf_output_refused_before_chrome(output: &str) {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempdir().unwrap();
     let deck = b"# Source\n";
     let css = b".peitho-slide { color: black; }";
@@ -18,13 +37,7 @@ fn assert_pdf_output_refused_before_chrome(output: &str) {
     fs::write(dir.path().join("css/theme.css"), css).unwrap();
     fs::create_dir(dir.path().join("fonts")).unwrap();
     fs::write(dir.path().join("fonts/source.woff2"), b"font").unwrap();
-    let fake = dir.path().join("fake-chrome");
-    fs::write(
-        &fake,
-        "#!/bin/sh\nprintf called > chrome-started\nexit 23\n",
-    )
-    .unwrap();
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    let fake = fake_chrome(dir.path());
     Command::cargo_bin("peitho")
         .unwrap()
         .current_dir(dir.path())
@@ -47,19 +60,12 @@ fn assert_pdf_output_refused_before_chrome(output: &str) {
 #[cfg(unix)]
 #[test]
 fn export_pdf_normal_destination_reaches_chrome() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempdir().unwrap();
     let source = b"---\ncss: .\n---\n# Source\n";
     fs::write(dir.path().join("deck.md"), source).unwrap();
     let css = b".peitho-slide { color: black; }";
     fs::write(dir.path().join("theme.css"), css).unwrap();
-    let fake = dir.path().join("fake-chrome");
-    fs::write(
-        &fake,
-        "#!/bin/sh\nprintf called > chrome-started\nexit 23\n",
-    )
-    .unwrap();
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    let fake = fake_chrome(dir.path());
     Command::cargo_bin("peitho")
         .unwrap()
         .current_dir(dir.path())

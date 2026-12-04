@@ -11,38 +11,7 @@ const OUTPUT_COMMANDS: [&[&str]; 2] = [&["export", "html"], &["build"]];
 const OVERLAP_HELP: &str =
     "choose an output directory outside the deck's sources, e.g. the default";
 
-#[derive(Debug, PartialEq, Eq)]
-enum TreeEntry {
-    Directory,
-    File(Vec<u8>),
-    Symlink(std::path::PathBuf),
-}
-
-fn snapshot(root: &std::path::Path) -> std::collections::BTreeMap<std::path::PathBuf, TreeEntry> {
-    fn visit(
-        root: &std::path::Path,
-        dir: &std::path::Path,
-        result: &mut std::collections::BTreeMap<std::path::PathBuf, TreeEntry>,
-    ) {
-        for entry in fs::read_dir(dir).unwrap() {
-            let entry = entry.unwrap();
-            let path = entry.path();
-            let kind = entry.file_type().unwrap();
-            let value = if kind.is_symlink() {
-                TreeEntry::Symlink(fs::read_link(&path).unwrap())
-            } else if kind.is_dir() {
-                visit(root, &path, result);
-                TreeEntry::Directory
-            } else {
-                TreeEntry::File(fs::read(&path).unwrap())
-            };
-            result.insert(path.strip_prefix(root).unwrap().to_path_buf(), value);
-        }
-    }
-    let mut result = std::collections::BTreeMap::new();
-    visit(root, root, &mut result);
-    result
-}
+use util::snapshot;
 
 #[test]
 fn overlapping_output_is_refused_before_any_mutation() {

@@ -1,14 +1,6 @@
 use super::*;
 use peitho_core::pptx::test_support::PlannedCaptureTestExt;
 
-fn pptx_image_bytes(
-    root: &Path,
-    capture: &peitho_core::pptx::capture::PlannedCapture<'_>,
-) -> miette::Result<peitho_core::pptx::ImageBytes> {
-    peitho_core::pptx::ImageBytes::load(capture, |src| fs::read(root.join(src.as_str())))
-        .into_diagnostic()
-}
-
 #[allow(dead_code)]
 #[path = "../../../peitho-core/tests/support/pptx_package.rs"]
 mod pptx_package_support;
@@ -172,7 +164,6 @@ fn xml_paragraph_anchors(slide: &str, layout: &str, master: &str) -> Vec<(String
 fn pptx_paragraph_columns_preserve_chrome_anchors() {
     // Rounding bounds: right <= 1.5 EMU, centre <= 1.25 EMU plus integer division.
     use peitho_core::pptx::{
-        build,
         capture::CapturePlan,
         measure::{
             validate_measurement, ListMarkerKind, MeasuredContent, PptxMeasurement, TextAlign,
@@ -208,11 +199,7 @@ fn pptx_paragraph_columns_preserve_chrome_anchors() {
             )?;
             client.page_enable(deadline)?;
             client.page_navigate(&url, deadline)?;
-            client.wait_for_attribute_ready(
-                "data-peitho-pptx-ready",
-                "PPTX paragraph columns",
-                deadline,
-            )?;
+            cdp::wait_for_pptx_ready(client, deadline)?;
             let json: String = client.evaluate_json(
                 "document[Symbol.for('peitho.pptx.measure')]({timeoutMs:30000})",
                 deadline,
@@ -283,9 +270,8 @@ fn pptx_paragraph_columns_preserve_chrome_anchors() {
                 1.0,
             )
             .map_err(cdp::measurement_error)?;
-            let captured = cdp::execute_pptx_capture(client, plan, deadline)?;
-            let output = build(&pptx_image_bytes(workspace.path(), &captured)?)
-                .map_err(|error| miette::miette!("{error}"))?;
+            let captured = cdp::execute_pptx_capture(client, plan, CHROME_ONE_SHOT_TIMEOUT)?;
+            let output = build_pptx_output(workspace.path(), &artifacts, &captured)?;
             pptx_package_support::assert_package_structure(&output.bytes)
                 .map_err(|error| miette::miette!("{error}"))?;
             let mut zip = zip::ZipArchive::new(io::Cursor::new(&output.bytes)).into_diagnostic()?;
@@ -509,7 +495,6 @@ fn assert_emu_near(actual: i64, expected: i64, context: &str) {
 fn pptx_mixed_slots_preserve_chrome_frames_anchors_and_source_order() {
     use peitho_core::domain::FragmentKind;
     use peitho_core::pptx::{
-        build,
         capture::CapturePlan,
         measure::{validate_measurement, PptxMeasurement},
     };
@@ -541,11 +526,7 @@ fn pptx_mixed_slots_preserve_chrome_frames_anchors_and_source_order() {
             )?;
             client.page_enable(deadline)?;
             client.page_navigate(&url, deadline)?;
-            client.wait_for_attribute_ready(
-                "data-peitho-pptx-ready",
-                "PPTX mixed slots",
-                deadline,
-            )?;
+            cdp::wait_for_pptx_ready(client, deadline)?;
             let json: String = client.evaluate_json(
                 "document[Symbol.for('peitho.pptx.measure')]({timeoutMs:30000})",
                 deadline,
@@ -636,9 +617,8 @@ fn pptx_mixed_slots_preserve_chrome_frames_anchors_and_source_order() {
                 1.0,
             )
             .map_err(cdp::measurement_error)?;
-            let captured = cdp::execute_pptx_capture(client, plan, deadline)?;
-            let output = build(&pptx_image_bytes(workspace.path(), &captured)?)
-                .map_err(|error| miette::miette!("{error}"))?;
+            let captured = cdp::execute_pptx_capture(client, plan, CHROME_ONE_SHOT_TIMEOUT)?;
+            let output = build_pptx_output(workspace.path(), &artifacts, &captured)?;
             for (id, cause) in [
                 ("spaced:0", "its cells do not tile the table box"),
                 ("rounded:0", "the table is clipped or transformed by CSS"),
@@ -921,7 +901,6 @@ fn pptx_mixed_slots_preserve_chrome_frames_anchors_and_source_order() {
 #[ignore = "requires real Chrome; verifies the tour's collapsed header rule"]
 fn pptx_tour_collapsed_header_rule_stays_native_on_both_facing_sides() {
     use peitho_core::pptx::{
-        build,
         capture::CapturePlan,
         measure::{validate_measurement, MeasuredContent, PptxMeasurement},
     };
@@ -953,11 +932,7 @@ fn pptx_tour_collapsed_header_rule_stays_native_on_both_facing_sides() {
             )?;
             client.page_enable(deadline)?;
             client.page_navigate(&url, deadline)?;
-            client.wait_for_attribute_ready(
-                "data-peitho-pptx-ready",
-                "PPTX tour table",
-                deadline,
-            )?;
+            cdp::wait_for_pptx_ready(client, deadline)?;
             let json: String = client.evaluate_json(
                 "document[Symbol.for('peitho.pptx.measure')]({timeoutMs:30000})",
                 deadline,
@@ -992,9 +967,8 @@ fn pptx_tour_collapsed_header_rule_stays_native_on_both_facing_sides() {
                 1.0,
             )
             .map_err(cdp::measurement_error)?;
-            let captured = cdp::execute_pptx_capture(client, plan, deadline)?;
-            let output = build(&pptx_image_bytes(workspace.path(), &captured)?)
-                .map_err(|e| miette::miette!("{e}"))?;
+            let captured = cdp::execute_pptx_capture(client, plan, CHROME_ONE_SHOT_TIMEOUT)?;
+            let output = build_pptx_output(workspace.path(), &artifacts, &captured)?;
             let mut zip = zip::ZipArchive::new(io::Cursor::new(output.bytes)).into_diagnostic()?;
             let mut xml = String::new();
             zip.by_name("ppt/slides/slide7.xml")
@@ -1044,14 +1018,11 @@ fn pptx_tour_collapsed_header_rule_stays_native_on_both_facing_sides() {
 // PEITHO_PPTX_MEASURE_OUT=/tmp/pptx-plan cargo test -p peitho \
 // --bin peitho tests::pptx_capture_tests::pptx_plan_dump -- --ignored --exact --nocapture
 #[test]
-#[ignore = "manual PPTX capture plan dump; requires PEITHO_PPTX_MEASURE_DECK and PEITHO_PPTX_MEASURE_OUT"]
+#[ignore = "manual Chrome PPTX plan dump; requires PEITHO_PPTX_MEASURE_DECK and PEITHO_PPTX_MEASURE_OUT"]
 fn pptx_plan_dump() {
     use peitho_core::pptx::{
-        capture::{CapturePlan, PngImage, PptxCaptureClip, PptxPageIdentity},
-        measure::{
-            validate_measurement, FontResolution, FontResolvedContent, PptxMeasurement,
-            ResolvedFont,
-        },
+        capture::{PngImage, PptxCaptureClip, PptxPageIdentity},
+        measure::{FontResolution, FontResolvedContent, ResolvedFont},
     };
 
     let (Some(deck), Some(out)) = (
@@ -1083,210 +1054,117 @@ fn pptx_plan_dump() {
         CHROME_ONE_SHOT_TIMEOUT,
         CdpExportKind::Pptx,
         |client, deadline| {
-            let ratio = artifacts.rendered.settings().aspect_ratio();
-            let device_scale = 2.0;
-            client.set_device_metrics(
-                cdp::DeviceMetrics::new(ratio.width(), ratio.height(), device_scale)?,
+            with_pptx_capture(
+                client,
+                &url,
+                &artifacts,
                 deadline,
-            )?;
-            client.page_enable(deadline)?;
-            client.page_navigate(&url, deadline)?;
-            client.wait_for_attribute_ready(
-                "data-peitho-pptx-ready",
-                "PPTX measurement",
-                deadline,
-            )?;
-            client.ensure_status_succeeded(
-                "document.documentElement.getAttribute('data-peitho-pptx-error')",
-                "PPTX initialization",
-                deadline,
-            )?;
-            let json: String = client.evaluate_json(
-                "document[Symbol.for('peitho.pptx.measure')]({ timeoutMs: 30000 })",
-                deadline,
-            )?;
-            fs::write(out.join("measurement.json"), &json).into_diagnostic()?;
-            let measured: PptxMeasurement =
-                serde_json::from_str(&json).into_diagnostic()?;
-            let validated = validate_measurement(&artifacts.rendered, &measured)
-                .map_err(cdp::measurement_error)?;
-            let plan = CapturePlan::new(validated, device_scale)
-                .map_err(cdp::measurement_error)?;
-            let captured = cdp::execute_pptx_capture(client, plan, deadline)?;
-
-            let font_json = |font: &ResolvedFont| {
-                serde_json::json!({"family": font.family.as_str(), "custom": font.custom})
-            };
-            let mut fonts = BTreeMap::new();
-            let mut record_font = |font: &FontResolution| {
-                fonts.insert(
-                    font.css_family.clone(),
-                    serde_json::json!({
-                        "latin": font_json(&font.latin),
-                        "eastAsian": font.east_asian.as_ref().map(font_json),
-                    }),
-                );
-            };
-            for page in captured.measurement().pages() {
-                for slot in page.slots() {
-                    for fragment in slot.fragments() {
-                        let paragraphs: Vec<_> = match fragment.content() {
-                            FontResolvedContent::Text(text) => text.paragraphs().collect(),
-                            FontResolvedContent::Table(table) => table
-                                .rows()
-                                .flat_map(|row| row.cells())
-                                .flat_map(|cell| cell.paragraphs())
-                                .collect(),
-                            FontResolvedContent::FramelessText
-                            | FontResolvedContent::Picture { .. }
-                            | FontResolvedContent::Raster { .. } => Vec::new(),
-                        };
-                        for paragraph in paragraphs {
-                            for run in paragraph.runs() {
-                                record_font(run.font());
+                CHROME_ONE_SHOT_TIMEOUT,
+                |json| fs::write(out.join("measurement.json"), json).into_diagnostic(),
+                |_, captured| {
+                    let font_json = |font: &ResolvedFont| {
+                        serde_json::json!({"family": font.family.as_str(), "custom": font.custom})
+                    };
+                    let mut fonts = BTreeMap::new();
+                    let mut record_font = |font: &FontResolution| {
+                        fonts.insert(
+                            font.css_family.clone(),
+                            serde_json::json!({
+                                "latin": font_json(&font.latin),
+                                "eastAsian": font.east_asian.as_ref().map(font_json),
+                            }),
+                        );
+                    };
+                    for page in captured.measurement().pages() {
+                        for slot in page.slots() {
+                            for fragment in slot.fragments() {
+                                let paragraphs: Vec<_> = match fragment.content() {
+                                    FontResolvedContent::Text(text) => text.paragraphs().collect(),
+                                    FontResolvedContent::Table(table) => table
+                                        .rows()
+                                        .flat_map(|row| row.cells())
+                                        .flat_map(|cell| cell.paragraphs())
+                                        .collect(),
+                                    FontResolvedContent::FramelessText
+                                    | FontResolvedContent::Picture { .. }
+                                    | FontResolvedContent::Raster { .. } => Vec::new(),
+                                };
+                                for paragraph in paragraphs {
+                                    for run in paragraph.runs() {
+                                        record_font(run.font());
+                                    }
+                                }
                             }
                         }
+                        if let Some(number) = page.page_number() {
+                            record_font(number.font());
+                        }
                     }
-                }
-                if let Some(number) = page.page_number() {
-                    record_font(number.font());
-                }
-            }
-            fs::write(
-                out.join("fonts.json"),
-                serde_json::to_vec_pretty(&fonts).into_diagnostic()?,
-            )
-            .into_diagnostic()?;
-            let mut diagnostics = fs::File::create(out.join("diagnostics.txt"))
-                .into_diagnostic()?;
-            for diagnostic in captured.diagnostics() {
-                let line = peitho::labels::render_pptx_diagnostic(diagnostic, LabelStyle::PLAIN);
-                writeln!(diagnostics, "{}", line.replace('\r', "\\r").replace('\n', "\\n"))
+                    fs::write(
+                        out.join("fonts.json"),
+                        serde_json::to_vec_pretty(&fonts).into_diagnostic()?,
+                    )
                     .into_diagnostic()?;
-            }
+                    let mut diagnostics =
+                        fs::File::create(out.join("diagnostics.txt")).into_diagnostic()?;
+                    for diagnostic in captured.diagnostics() {
+                        let line =
+                            peitho::labels::render_pptx_diagnostic(diagnostic, LabelStyle::PLAIN);
+                        writeln!(
+                            diagnostics,
+                            "{}",
+                            line.replace('\r', "\\r").replace('\n', "\\n")
+                        )
+                        .into_diagnostic()?;
+                    }
 
-            let mut images = Vec::new();
-            let mut write_png = |file: String,
-                                 identity: serde_json::Value,
-                                 clip: PptxCaptureClip,
-                                 png: &PngImage|
-             -> miette::Result<()> {
-                fs::write(out.join(&file), png.bytes()).into_diagnostic()?;
-                images.push(serde_json::json!({
-                    "file": file,
-                    "identity": identity,
-                    "clip": clip,
-                    "pixelHash": format!("{:?}", png.pixel_hash()),
-                    "width": png.width(),
-                    "height": png.height(),
-                }));
-                Ok(())
-            };
-            for (index, (identity, raster)) in captured.images().rasters().iter().enumerate() {
-                write_png(
-                    format!("raster-{index}.png"),
-                    serde_json::to_value(identity).into_diagnostic()?,
-                    raster.clip(),
-                    raster.png(),
-                )?;
-            }
-            for (page_index, page) in captured.measurement().pages().enumerate() {
-                let identity = PptxPageIdentity {
-                    key: page.slide().key().as_str().into(),
-                    step: page.step(),
-                };
-                let background = &captured.images().backgrounds()[&identity];
-                write_png(
-                    format!("background-{page_index}.png"),
-                    serde_json::to_value(&identity).into_diagnostic()?,
-                    background.clip,
-                    &background.png,
-                )?;
-            }
-            fs::write(
-                out.join("images.json"),
-                serde_json::to_vec_pretty(&images).into_diagnostic()?,
+                    let mut images = Vec::new();
+                    let mut write_png = |file: String,
+                                         identity: serde_json::Value,
+                                         clip: PptxCaptureClip,
+                                         png: &PngImage|
+                     -> miette::Result<()> {
+                        fs::write(out.join(&file), png.bytes()).into_diagnostic()?;
+                        images.push(serde_json::json!({
+                            "file": file,
+                            "identity": identity,
+                            "clip": clip,
+                            "pixelHash": format!("{:?}", png.pixel_hash()),
+                            "width": png.width(),
+                            "height": png.height(),
+                        }));
+                        Ok(())
+                    };
+                    for (index, (identity, raster)) in captured.images().rasters().iter().enumerate() {
+                        write_png(
+                            format!("raster-{index}.png"),
+                            serde_json::to_value(identity).into_diagnostic()?,
+                            raster.clip(),
+                            raster.png(),
+                        )?;
+                    }
+                    for (page_index, page) in captured.measurement().pages().enumerate() {
+                        let identity = PptxPageIdentity {
+                            key: page.slide().key().as_str().into(),
+                            step: page.step(),
+                        };
+                        let background = &captured.images().backgrounds()[&identity];
+                        write_png(
+                            format!("background-{page_index}.png"),
+                            serde_json::to_value(&identity).into_diagnostic()?,
+                            background.clip,
+                            &background.png,
+                        )?;
+                    }
+                    fs::write(
+                        out.join("images.json"),
+                        serde_json::to_vec_pretty(&images).into_diagnostic()?,
+                    )
+                    .into_diagnostic()?;
+                    println!("Wrote PPTX capture plan artifacts to {}", out.display());
+                    Ok(())
+                },
             )
-            .into_diagnostic()?;
-            println!("Wrote PPTX capture plan artifacts to {}", out.display());
-            Ok(())
-        },
-    )
-    .unwrap();
-}
-
-#[test]
-#[ignore = "manual editable PPTX package; requires PEITHO_PPTX_MEASURE_DECK and PEITHO_PPTX_MEASURE_OUT"]
-fn pptx_package_dump() {
-    use peitho_core::pptx::{
-        build,
-        capture::CapturePlan,
-        measure::{validate_measurement, PptxMeasurement},
-    };
-
-    let (Some(deck), Some(out)) = (
-        std::env::var_os("PEITHO_PPTX_MEASURE_DECK"),
-        std::env::var_os("PEITHO_PPTX_MEASURE_OUT"),
-    ) else {
-        eprintln!(
-            "Skipping pptx_package_dump: set PEITHO_PPTX_MEASURE_DECK and PEITHO_PPTX_MEASURE_OUT"
-        );
-        return;
-    };
-    let chrome =
-        chrome_test_util::test_chrome_path().expect("Chrome is required for pptx_package_dump");
-    let (deck, out) = (PathBuf::from(deck), PathBuf::from(out));
-    let artifacts = build_cli_artifacts(&deck, BuildTarget::Public).unwrap();
-    let html = peitho_core::render_pptx_measure_document(&artifacts.rendered).unwrap();
-    write_export_workspace(
-        &test_output_root(&out, &artifacts),
-        &artifacts,
-        "index.html",
-        &html,
-    )
-    .unwrap();
-    let profile = tempfile::tempdir().unwrap();
-    let url = file_url(&out.join("index.html")).unwrap();
-    run_chrome_cdp_with_timeout(
-        &chrome,
-        profile.path(),
-        CHROME_ONE_SHOT_TIMEOUT,
-        CdpExportKind::Pptx,
-        |client, deadline| {
-            let ratio = artifacts.rendered.settings().aspect_ratio();
-            let scale = 2.0;
-            client.set_device_metrics(
-                cdp::DeviceMetrics::new(ratio.width(), ratio.height(), scale)?,
-                deadline,
-            )?;
-            client.page_enable(deadline)?;
-            client.page_navigate(&url, deadline)?;
-            client.wait_for_attribute_ready("data-peitho-pptx-ready", "PPTX package", deadline)?;
-            client.ensure_status_succeeded(
-                "document.documentElement.getAttribute('data-peitho-pptx-error')",
-                "PPTX initialization",
-                deadline,
-            )?;
-            let json: String = client.evaluate_json(
-                "document[Symbol.for('peitho.pptx.measure')]({timeoutMs:30000})",
-                deadline,
-            )?;
-            let measured: PptxMeasurement = serde_json::from_str(&json).into_diagnostic()?;
-            let validated = validate_measurement(&artifacts.rendered, &measured)
-                .map_err(|error| miette::miette!("{error}"))?;
-            let plan =
-                CapturePlan::new(validated, scale).map_err(|error| miette::miette!("{error}"))?;
-            let captured = cdp::execute_pptx_capture(client, plan, deadline)?;
-            let loaded_pages = pptx_image_bytes(&out, &captured)?;
-            let output = build(&loaded_pages).map_err(|error| miette::miette!("{error}"))?;
-            for diagnostic in &output.diagnostics {
-                eprintln!(
-                    "{}",
-                    peitho::labels::render_pptx_diagnostic(diagnostic, LabelStyle::PLAIN)
-                );
-            }
-            fs::write(out.join("deck.pptx"), output.bytes).into_diagnostic()?;
-            Ok(())
         },
     )
     .unwrap();
@@ -1416,7 +1294,7 @@ fn capture_pixels(
     )?;
     client.page_enable(deadline)?;
     client.page_navigate(url, deadline)?;
-    client.wait_for_attribute_ready("data-peitho-pptx-ready", "PPTX pixel regression", deadline)?;
+    cdp::wait_for_pptx_ready(client, deadline)?;
     client.ensure_status_succeeded(
         "document.documentElement.getAttribute('data-peitho-pptx-error')",
         "PPTX initialization",
@@ -1905,7 +1783,7 @@ pub(super) fn run_capture_plan() {
         client.set_device_metrics(cdp::DeviceMetrics::new(ratio.width(), ratio.height(), device_scale)?, deadline)?;
         client.page_enable(deadline)?;
         client.page_navigate(&url, deadline)?;
-        client.wait_for_attribute_ready("data-peitho-pptx-ready", "PPTX executor fixture", deadline)?;
+        cdp::wait_for_pptx_ready(client, deadline)?;
         // The pixel fixture remains independent of font downloads. This test
         // adds the same local web font as Task 9, before measuring the deck.
         let css = serde_json::to_string(&format!("@font-face {{ font-family: 'Playfair Display'; src: url(data:font/woff2;base64,{font}) format('woff2'); }} .capture-pixels {{ font-family: 'Missing Capture Family', 'Playfair Display', sans-serif !important; font-size:24px; line-height:33.5px; text-align:center; }} .capture-pixels::after {{ content:attr(data-peitho-page-number); position:absolute; left:1100px; top:650px; width:80px; height:40px; box-sizing:border-box; padding:5px 11px 3px 7px; border:2px solid; font-size:18px; line-height:23.5px; text-align:right; }}")).unwrap();
@@ -1924,7 +1802,7 @@ pub(super) fn run_capture_plan() {
             assert!((actual-expected).abs()<0.02,"page-number content geometry: {actual} vs {expected}");
         }
         let plan = CapturePlan::new(validate_measurement(&artifacts.rendered, &measured).map_err(cdp::measurement_error)?, device_scale).map_err(cdp::measurement_error)?;
-        let captured = cdp::execute_pptx_capture(client, plan, deadline)?;
+        let captured = cdp::execute_pptx_capture(client, plan, CHROME_ONE_SHOT_TIMEOUT)?;
         assert_eq!(captured.images().backgrounds().len(), measured.pages.len());
         assert_eq!(captured.images().rasters().len(), 1);
         for raster in captured.images().rasters().values() {
@@ -1983,7 +1861,7 @@ pub(super) fn run_unloadable_font_probe() {
         for slide_language in [None, Some("ja")] {
             client.page_enable(deadline)?;
             client.page_navigate(&url, deadline)?;
-            client.wait_for_attribute_ready("data-peitho-pptx-ready", "PPTX unloadable font fixture", deadline)?;
+            cdp::wait_for_pptx_ready(client, deadline)?;
             let language = serde_json::to_string(&slide_language).unwrap();
             let setup: serde_json::Value = client.evaluate_json(&format!(r#"(async () => {{
                 const slide = document.querySelector('section.peitho-slide');
@@ -2029,7 +1907,7 @@ pub(super) fn run_unloadable_font_probe() {
             let japanese = client.dom_query_selector(root, r#"[data-peitho-frag="body:6"]"#, deadline)?;
             let deck_fonts = client.platform_fonts_for_node(japanese, deadline)?;
             client.ensure_status_succeeded("document.documentElement.getAttribute('data-peitho-pptx-error')", "PPTX unloadable font probe", deadline)?;
-            let captured = cdp::execute_pptx_capture(client, plan, deadline)?;
+            let captured = cdp::execute_pptx_capture(client, plan, CHROME_ONE_SHOT_TIMEOUT)?;
             let mut variants = Vec::new();
             for (probe, report) in captured.probe_reports() {
                     assert!(!report.fonts.is_empty());
@@ -2122,7 +2000,6 @@ fn pptx_links_numbers_notes_fixture_builds_with_system_fonts() {
 #[ignore = "requires real Chrome; verifies links, page-number geometry, and IR notes in steps and final modes"]
 fn pptx_links_numbers_notes_preserve_chrome_facts_in_both_modes() {
     use peitho_core::pptx::{
-        build,
         capture::{CapturePlan, DiagnosticKind},
         measure::{validate_measurement, MeasurementLocation, PptxMeasurement},
     };
@@ -2153,7 +2030,7 @@ fn pptx_links_numbers_notes_preserve_chrome_facts_in_both_modes() {
             client.set_device_metrics(cdp::DeviceMetrics::new(ratio.width(),ratio.height(),1.0)?,deadline)?;
             client.page_enable(deadline)?;
             client.page_navigate(&url,deadline)?;
-            client.wait_for_attribute_ready("data-peitho-pptx-ready","PPTX links/numbers/notes",deadline)?;
+            cdp::wait_for_pptx_ready(client, deadline)?;
             let json: String = client.evaluate_json("document[Symbol.for('peitho.pptx.measure')]({timeoutMs:30000})",deadline)?;
             let measured: PptxMeasurement = serde_json::from_str(&json).into_diagnostic()?;
             // Independent DOM facts: native geometry comes from the cell union,
@@ -2221,7 +2098,7 @@ fn pptx_links_numbers_notes_preserve_chrome_facts_in_both_modes() {
                 }
             }
             let plan = CapturePlan::new(validate_measurement(&artifacts.rendered,&measured).map_err(cdp::measurement_error)?,1.0).map_err(cdp::measurement_error)?;
-            let captured = cdp::execute_pptx_capture(client,plan,deadline)?;
+            let captured = cdp::execute_pptx_capture(client, plan, CHROME_ONE_SHOT_TIMEOUT)?;
             for fact in &table_facts {
                 let (_,background) = captured.images().backgrounds().iter().find(|(id,_)| id.key==fact.key && id.step==fact.step).unwrap();
                 let pixels = PptxTestPixels::decode(background.png.bytes())?;
@@ -2253,8 +2130,7 @@ fn pptx_links_numbers_notes_preserve_chrome_facts_in_both_modes() {
                 }));
                 assert!(peitho::labels::render_pptx_diagnostic(diagnostic,LabelStyle::PLAIN).contains("note:"));
             }
-            let loaded_pages = pptx_image_bytes(workspace.path(),&captured)?;
-            let output = build(&loaded_pages).map_err(|e|miette::miette!("{e}"))?;
+            let output = build_pptx_output(workspace.path(), &artifacts, &captured)?;
             pptx_package_support::assert_package_valid(&output.bytes).map_err(|e|miette::miette!("{e}"))?;
             let mut zip = zip::ZipArchive::new(io::Cursor::new(&output.bytes)).into_diagnostic()?;
             let mut read = |name: &str| {

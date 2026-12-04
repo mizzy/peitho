@@ -1,4 +1,38 @@
-use std::{env, path::PathBuf};
+// Shared helpers are compiled independently by each integration test.
+
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+};
+
+#[cfg(unix)]
+#[allow(dead_code)]
+pub fn fake_chrome(root: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = root.join("fake-chrome");
+    fs::write(
+        &path,
+        "#!/bin/sh\nprintf called > chrome-started\nprintf 'fake Chrome failure\\n' >&2\nexit 23\n",
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+#[allow(dead_code)]
+pub fn remove_retained_workspace(stderr: &str) {
+    let path = stderr
+        .lines()
+        .find_map(|line| line.split_once("workspace kept at ").map(|(_, path)| path))
+        .expect("failed Chrome exports must retain their workspace");
+    let path = Path::new(path);
+    assert!(
+        path.is_dir(),
+        "workspace was not retained: {}",
+        path.display()
+    );
+    fs::remove_dir_all(path).unwrap();
+}
 
 // Each integration-test crate compiles this shared module independently.
 #[allow(dead_code)]
@@ -11,6 +45,7 @@ pub fn workspace_root() -> PathBuf {
         .to_owned()
 }
 
+#[allow(dead_code)]
 pub fn test_chrome_path() -> Option<PathBuf> {
     if let Some(path) = env::var_os("PEITHO_CHROME_PATH").map(PathBuf::from) {
         if path.is_file() {
@@ -47,4 +82,41 @@ fn find_in_path(program: &str) -> Option<PathBuf> {
         let candidate = dir.join(program);
         candidate.is_file().then_some(candidate)
     })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum TreeEntry {
+    Directory,
+    File(Vec<u8>),
+    Symlink(std::path::PathBuf),
+}
+
+#[allow(dead_code)]
+pub fn snapshot(
+    root: &std::path::Path,
+) -> std::collections::BTreeMap<std::path::PathBuf, TreeEntry> {
+    fn visit(
+        root: &std::path::Path,
+        dir: &std::path::Path,
+        result: &mut std::collections::BTreeMap<std::path::PathBuf, TreeEntry>,
+    ) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let kind = entry.file_type().unwrap();
+            let value = if kind.is_symlink() {
+                TreeEntry::Symlink(fs::read_link(&path).unwrap())
+            } else if kind.is_dir() {
+                visit(root, &path, result);
+                TreeEntry::Directory
+            } else {
+                TreeEntry::File(fs::read(&path).unwrap())
+            };
+            result.insert(path.strip_prefix(root).unwrap().to_path_buf(), value);
+        }
+    }
+    let mut result = std::collections::BTreeMap::new();
+    visit(root, root, &mut result);
+    result
 }

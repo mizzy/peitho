@@ -1,6 +1,6 @@
 //! Execute the pure plan against an already measured private document.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use peitho_core::pptx::{
     capture::{
@@ -99,32 +99,42 @@ fn probe_font(
             .collect::<miette::Result<Vec<_>>>()?;
         Ok(FontProbeReport { fonts })
     })();
-    let cleanup = client
-        .evaluate_json::<serde_json::Value>(REMOVE_FONT_PROBE, deadline)
-        .map(|_| ());
-    finish_with_cleanup(result, cleanup, "removing the PPTX font probe")
+    cleanup_before_deadline(result, deadline, "removing the PPTX font probe", || {
+        client
+            .evaluate_json::<serde_json::Value>(REMOVE_FONT_PROBE, deadline)
+            .map(|_| ())
+    })
 }
 
 /// Preserve the concrete error itself, including errors with no own source.
 #[derive(Debug)]
-struct PptxCaptureSource<E>(E);
+struct PptxCaptureSource<E> {
+    error: E,
+    help: Option<String>,
+}
 
 impl<E: std::fmt::Display> std::fmt::Display for PptxCaptureSource<E> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
+        self.error.fmt(f)
     }
 }
 
 impl<E: std::error::Error + 'static> std::error::Error for PptxCaptureSource<E> {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.0)
+        Some(&self.error)
     }
 }
 
-impl<E: std::error::Error + 'static> miette::Diagnostic for PptxCaptureSource<E> {}
+impl<E: std::error::Error + 'static> miette::Diagnostic for PptxCaptureSource<E> {
+    fn help(&self) -> Option<Box<dyn std::fmt::Display + '_>> {
+        self.help
+            .as_ref()
+            .map(|help| Box::new(help) as Box<dyn std::fmt::Display>)
+    }
+}
 
 fn capture_error<E: std::error::Error + Send + Sync + 'static>(error: E) -> miette::Report {
-    miette::Report::new(PptxCaptureSource(error))
+    miette::Report::new(PptxCaptureSource { error, help: None })
 }
 
 /// Keep the core error and its location inspectable across the miette boundary.
@@ -156,39 +166,74 @@ pub fn measurement_error(error: InvalidMeasurement) -> miette::Report {
     miette::Report::new(PptxMeasurementDiagnostic(error))
 }
 
+/// Reuse the shared readiness deadline and narrow navigation-context retries,
+/// checking terminal document errors on every poll, even before readiness.
+pub fn wait_for_pptx_ready(client: &mut CdpClient, deadline: Instant) -> miette::Result<()> {
+    super::wait_for_readiness_with(
+        deadline,
+        "PPTX measurement",
+        "data-peitho-pptx-ready",
+        |deadline| {
+            client.ensure_status_succeeded(ERROR_EXPRESSION, "PPTX initialization", deadline)?;
+            client.attribute_ready(
+                "document.documentElement?.getAttribute('data-peitho-pptx-ready') ?? null",
+                "PPTX measurement",
+                deadline,
+            )
+        },
+    )
+}
+
+/// Start a fresh CDP budget for a PPTX measurement, setup, capture or discard.
+pub fn pptx_operation_deadline(timeout: Duration) -> Instant {
+    Instant::now() + timeout
+}
+
 /// Runs probes, transparent raster captures/restores, then terminal backgrounds.
-/// The measurement document is navigated away on success or failure; its capture
-/// state is never reused. The caller owns Chrome's usual shutdown lifecycle.
+/// Setup and successful disposal each start a fresh budget. After a failure,
+/// discard the document only while the failed phase's deadline permits.
+/// The caller owns Chrome's usual shutdown lifecycle.
 pub fn execute_pptx_capture<'a>(
     client: &mut CdpClient,
     plan: CapturePlan<'a>,
-    deadline: Instant,
+    operation_timeout: Duration,
 ) -> miette::Result<PlannedCapture<'a>> {
+    let mut deadline = pptx_operation_deadline(operation_timeout);
     let result = (|| {
         client.dom_enable(deadline)?;
         client.css_enable(deadline)?;
         let root = client.dom_document(deadline)?;
-        plan.execute(&mut CdpCapture {
+        let mut executor = CdpCapture {
             client,
             root,
             deadline,
-        })
-        .map_err(execution_error)
+            operation_timeout,
+        };
+        let result = plan.execute(&mut executor).map_err(execution_error);
+        deadline = executor.deadline;
+        result
     })();
-    let discarded = discard_document(client, deadline);
-    finish_with_cleanup(
+    // Successful disposal gets its own budget. A failed phase keeps its
+    // deadline; if exhausted, the caller kills throwaway Chrome instead.
+    if result.is_ok() {
+        deadline = pptx_operation_deadline(operation_timeout);
+    }
+    cleanup_before_deadline(
         result,
-        discarded,
+        deadline,
         "discarding the PPTX measurement document",
+        || discard_document(client, deadline),
     )
 }
 
 fn execution_error(error: CaptureExecutionError<OperationError>) -> miette::Report {
-    let message = error.to_string();
-    match error {
-        CaptureExecutionError::Measurement(error) => measurement_error(error),
-        CaptureExecutionError::Capture { source, .. } => source.source.wrap_err(message),
-    }
+    let help = match &error {
+        CaptureExecutionError::Measurement(error) => error.help.clone(),
+        CaptureExecutionError::Capture { source, .. } => {
+            source.source.help().map(|help| help.to_string())
+        }
+    };
+    miette::Report::new(PptxCaptureSource { error, help })
 }
 
 fn discard_document(client: &mut CdpClient, deadline: Instant) -> miette::Result<()> {
@@ -217,70 +262,63 @@ struct CdpCapture<'a> {
     client: &'a mut CdpClient,
     root: NodeId,
     deadline: Instant,
+    operation_timeout: Duration,
 }
 
 impl CaptureExecutor for CdpCapture<'_> {
     type Error = OperationError;
 
     fn probe(&mut self, probe: &FontProbe) -> Result<FontProbeReport, Self::Error> {
-        capture_operation(
-            self.client,
-            CaptureOperation::Probe(probe),
-            self.deadline,
-            |client| probe_font(client, self.root, probe, self.deadline),
-        )
+        let root = self.root;
+        self.capture_operation(CaptureOperation::Probe(probe), |client, deadline| {
+            probe_font(client, root, probe, deadline)
+        })
     }
 
     fn raster(&mut self, raster: &RasterCapture) -> Result<RasterPng, Self::Error> {
-        let deadline = self.deadline;
-        capture_operation(
-            self.client,
-            CaptureOperation::Raster(raster),
-            deadline,
-            |client| {
-                let identity = serde_json::to_string(&raster.id).map_err(capture_error)?;
-                let preparation: PptxRasterPreparation = page_json(
-                    client,
-                    &format!(
-                        "document[Symbol.for('peitho.pptx.measure')].isolateRaster({identity})"
-                    ),
-                    deadline,
-                )?;
-                if preparation.key != raster.id.key
-                    || preparation.step != raster.id.step
-                    || preparation.fragment != raster.id.fragment
-                {
-                    return Err(miette::miette!(
-                        "isolateRaster returned a different page/fragment identity"
-                    ));
-                }
-                client.set_transparent_capture_background(true, deadline)?;
-                let captured = capture_png(client, preparation.clip, deadline);
-                let restored = client
-                    .evaluate_json::<serde_json::Value>(
-                        "document[Symbol.for('peitho.pptx.measure')].restoreRaster()",
-                        deadline,
-                    )
-                    .map(|_| ());
-                let captured =
-                    finish_with_cleanup(captured, restored, "restoring raster isolation");
-                let reset = client.set_transparent_capture_background(false, deadline);
-                let png = finish_with_cleanup(captured, reset, "resetting the capture background")?;
-                Ok(RasterPng {
-                    clip: preparation.clip,
-                    png,
-                })
-            },
-        )
+        self.capture_operation(CaptureOperation::Raster(raster), |client, deadline| {
+            let identity = serde_json::to_string(&raster.id).map_err(capture_error)?;
+            let preparation: PptxRasterPreparation = page_json(
+                client,
+                &format!("document[Symbol.for('peitho.pptx.measure')].isolateRaster({identity})"),
+                deadline,
+            )?;
+            if preparation.key != raster.id.key
+                || preparation.step != raster.id.step
+                || preparation.fragment != raster.id.fragment
+            {
+                return Err(miette::miette!(
+                    "isolateRaster returned a different page/fragment identity"
+                ));
+            }
+            client.set_transparent_capture_background(true, deadline)?;
+            let captured = capture_png(client, preparation.clip, deadline);
+            let captured =
+                cleanup_before_deadline(captured, deadline, "restoring raster isolation", || {
+                    client
+                        .evaluate_json::<serde_json::Value>(
+                            "document[Symbol.for('peitho.pptx.measure')].restoreRaster()",
+                            deadline,
+                        )
+                        .map(|_| ())
+                });
+            let png = cleanup_before_deadline(
+                captured,
+                deadline,
+                "resetting the capture background",
+                || client.set_transparent_capture_background(false, deadline),
+            )?;
+            Ok(RasterPng {
+                clip: preparation.clip,
+                png,
+            })
+        })
     }
 
     fn background(&mut self, background: &BackgroundCapture) -> Result<BackgroundPng, Self::Error> {
-        let deadline = self.deadline;
-        capture_operation(
-            self.client,
+        self.capture_operation(
             CaptureOperation::Background(background),
-            deadline,
-            |client| {
+            |client, deadline| {
                 let identity = serde_json::to_string(&background.id).map_err(capture_error)?;
                 let preparation: PptxBackgroundPreparation = page_json(
                     client,
@@ -305,20 +343,26 @@ impl CaptureExecutor for CdpCapture<'_> {
     }
 }
 
-fn capture_operation<T>(
-    client: &mut CdpClient,
-    operation: CaptureOperation<'_>,
-    deadline: Instant,
-    run: impl FnOnce(&mut CdpClient) -> miette::Result<T>,
-) -> Result<T, OperationError> {
-    client
-        .ensure_status_succeeded(ERROR_EXPRESSION, "PPTX capture document", deadline)
-        .map_err(|error| operation_error(operation, error))?;
-    let result = run(client).map_err(|error| operation_error(operation, error))?;
-    client
-        .ensure_status_succeeded(ERROR_EXPRESSION, "PPTX capture document", deadline)
-        .map_err(|error| operation_error(operation, error))?;
-    Ok(result)
+impl CdpCapture<'_> {
+    fn capture_operation<T>(
+        &mut self,
+        operation: CaptureOperation<'_>,
+        run: impl FnOnce(&mut CdpClient, Instant) -> miette::Result<T>,
+    ) -> Result<T, OperationError> {
+        // Each operation starts a fresh budget. Status checks, capture
+        // commands and restore/cleanup all share this operation's deadline.
+        self.deadline = pptx_operation_deadline(self.operation_timeout);
+        let deadline = self.deadline;
+        self.client
+            .ensure_status_succeeded(ERROR_EXPRESSION, "PPTX capture document", deadline)
+            .map_err(|error| operation_error(operation, error))?;
+        let result =
+            run(self.client, deadline).map_err(|error| operation_error(operation, error))?;
+        self.client
+            .ensure_status_succeeded(ERROR_EXPRESSION, "PPTX capture document", deadline)
+            .map_err(|error| operation_error(operation, error))?;
+        Ok(result)
+    }
 }
 
 // Retain operation context separately until core adds the location. The final
@@ -379,6 +423,20 @@ fn capture_png(
     PngImage::decode(png.as_ref().to_vec()).map_err(capture_error)
 }
 
+fn cleanup_before_deadline<T>(
+    result: miette::Result<T>,
+    deadline: Instant,
+    action: &str,
+    cleanup: impl FnOnce() -> miette::Result<()>,
+) -> miette::Result<T> {
+    // Keep a deadline failure intact instead of adding errors from cleanup
+    // commands that cannot run. Chrome and its profile are discarded anyway.
+    if result.is_err() && Instant::now() >= deadline {
+        return result;
+    }
+    finish_with_cleanup(result, cleanup(), action)
+}
+
 fn finish_with_cleanup<T>(
     result: miette::Result<T>,
     cleanup: miette::Result<()>,
@@ -425,6 +483,9 @@ mod tests {
             location: probe.id.location.clone(),
             source,
         });
+        assert!(error
+            .chain()
+            .any(|source| source.is::<CaptureExecutionError<OperationError>>()));
         let message = error.to_string();
         assert_eq!(
             message.matches("slide 'title' step 0").count(),
@@ -441,12 +502,16 @@ mod tests {
             source: operation_error(CaptureOperation::Probe(&probe), miette::miette!("inner")),
         });
         assert_eq!(
-            error.chain().map(ToString::to_string).collect::<Vec<_>>(),
-            [
-                "slide 'title' step 0: font probe \"Brand, sans-serif\" Latin normal 400: inner",
-                "inner",
-            ],
+            error.to_string(),
+            "slide 'title' step 0: font probe \"Brand, sans-serif\" Latin normal 400: inner",
         );
+        // The terminal renders only the report. Retain the concrete core and
+        // operation errors as sources rather than erasing those layers.
+        assert!(error
+            .chain()
+            .any(|source| source.is::<CaptureExecutionError<OperationError>>()));
+        assert!(error.chain().any(|source| source.is::<OperationError>()));
+        assert_eq!(error.chain().last().unwrap().to_string(), "inner");
     }
 
     #[test]
@@ -476,6 +541,9 @@ mod tests {
             help: None,
         };
         let error = execution_error(CaptureExecutionError::Measurement(invalid.clone()));
+        assert!(error
+            .chain()
+            .any(|source| source.is::<CaptureExecutionError<OperationError>>()));
         assert_eq!(error.to_string().matches("slide 'title' step 0").count(), 1);
         assert!(error
             .chain()
@@ -500,6 +568,28 @@ mod tests {
     }
 
     #[test]
+    fn operation_error_keeps_inner_help_once_with_location_once() {
+        let location = MeasurementLocation::Page {
+            key: "title".into(),
+            step: 0,
+        };
+        for context in [None, Some("font probe sentinel".into())] {
+            let source = miette::miette!(help = "operation help sentinel", "operation failed")
+                .wrap_err("inner context");
+            let error = execution_error(CaptureExecutionError::Capture {
+                location: location.clone(),
+                source: OperationError { context, source },
+            });
+            let help = error.help().unwrap().to_string();
+            assert_eq!(help, "operation help sentinel");
+            let rendered = format!("{error}\n  = help: {help}");
+            assert_eq!(rendered.matches("operation help sentinel").count(), 1);
+            assert_eq!(rendered.matches(&location.to_string()).count(), 1);
+            assert!(error.chain().any(|source| source.is::<OperationError>()));
+        }
+    }
+
+    #[test]
     fn plan_error_keeps_the_structured_core_source_even_when_cleanup_fails() {
         let invalid = InvalidMeasurement {
             location: MeasurementLocation::Fragment {
@@ -519,7 +609,21 @@ mod tests {
             } else {
                 Ok(())
             };
-            let error = finish_with_cleanup(result, cleanup, "discarding document").unwrap_err();
+            let error = cleanup_before_deadline(
+                result,
+                pptx_operation_deadline(Duration::from_secs(5)),
+                "discarding document",
+                || cleanup,
+            )
+            .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                if cleanup_fails {
+                    format!("{invalid}; discarding document: navigation failed")
+                } else {
+                    invalid.to_string()
+                },
+            );
             assert_eq!(
                 error.downcast_ref::<PptxMeasurementDiagnostic>().unwrap().0,
                 invalid
@@ -529,6 +633,18 @@ mod tests {
                 .any(|source| source.downcast_ref::<InvalidMeasurement>() == Some(&invalid)));
             assert_eq!(error.to_string().matches("slide 'intro' step 1").count(), 1);
         }
+    }
+
+    #[test]
+    fn expired_failure_skips_cleanup_and_keeps_the_original_error() {
+        let error = cleanup_before_deadline::<()>(
+            Err(miette::miette!("operation timeout sentinel")),
+            Instant::now(),
+            "cleanup must not run",
+            || panic!("must not attempt cleanup after the failed operation's deadline"),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "operation timeout sentinel");
     }
 
     #[test]

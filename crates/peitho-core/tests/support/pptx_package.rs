@@ -228,12 +228,13 @@ struct Relationship {
     target: Option<String>,
 }
 
-fn schema_root() -> PathBuf {
-    // Both including crates live directly under the workspace's crates directory.
-    let schemas = Path::new(env!("CARGO_MANIFEST_DIR"))
+/// Resolve the vendored schemas from the workspace of either including crate.
+pub fn schema_root() -> PathBuf {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
-        .expect("including crate must have a parent directory")
-        .join("peitho-core/tests/ooxml-xsd");
+        .and_then(Path::parent)
+        .expect("including crate must be under workspace/crates");
+    let schemas = workspace.join("crates/peitho-core/tests/ooxml-xsd");
     assert!(
         schemas.is_dir(),
         "OOXML schema directory not found: {}",
