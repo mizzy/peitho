@@ -660,6 +660,10 @@ fn plain_screenshot(
             .args([
                 "--headless=new",
                 "--disable-gpu",
+                // Linux CI measured identical ink bounds and zero shift, but LCD colour
+                // fringes only in the opaque plain capture; transparent rasters use
+                // greyscale antialiasing.
+                "--disable-lcd-text",
                 "--no-sandbox",
                 "--remote-debugging-port=0",
             ])
