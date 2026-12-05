@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
     fs,
-    io::{Cursor, Read},
+    io::{Cursor, Read, Write},
 };
 
 use assert_cmd::Command;
@@ -549,6 +549,7 @@ struct RasterPixels {
     height: f64,
     info: png::OutputInfo,
     pixels: Vec<u8>,
+    png: Vec<u8>,
 }
 
 fn raster_pixels(
@@ -618,6 +619,7 @@ fn decode_pixels(png: &[u8], left: f64, top: f64, width: f64, height: f64) -> Ra
         height,
         info,
         pixels,
+        png: png.to_vec(),
     }
 }
 
@@ -748,20 +750,116 @@ impl RasterPixels {
     }
 }
 
+fn pixel_diagnostics(
+    test_name: &str,
+    raster: &RasterPixels,
+    plain: Option<&RasterPixels>,
+    region: peitho_core::pptx::measure::Rect,
+    counts: &str,
+) -> String {
+    let (left, top, right, bottom) = (
+        (region.x * 2.0).floor() as i32,
+        (region.y * 2.0).floor() as i32,
+        ((region.x + region.w) * 2.0).ceil() as i32,
+        ((region.y + region.h) * 2.0).ceil() as i32,
+    );
+    let mut colored = [0usize; 2];
+    let mut ink = [0usize; 2];
+    let mut bounds = [None; 3];
+    let mut dx = [0usize; 7];
+    let mut dy = [0usize; 7];
+    let include = |bounds: &mut Option<(i32, i32, i32, i32)>, x, y| {
+        let b = bounds.get_or_insert((x, y, x + 1, y + 1));
+        *b = (b.0.min(x), b.1.min(y), b.2.max(x + 1), b.3.max(y + 1));
+    };
+    // Match the comparisons' channel tolerance, including exact white backgrounds.
+    let tolerance = if plain.is_some() { 4 } else { 0 };
+    let differs = |a: [u8; 3], b: [u8; 3]| (0..3).any(|c| a[c].abs_diff(b[c]) > tolerance);
+    for y in top..bottom {
+        for x in left..right {
+            let actual = raster.on_white_at_device_pixel(x, y);
+            let expected = plain.map_or([255; 3], |p| p.on_white_at_device_pixel(x, y));
+            for (index, pixel) in [actual, expected].iter().enumerate() {
+                if pixel.iter().max().unwrap() - pixel.iter().min().unwrap() > 8 {
+                    colored[index] += 1;
+                }
+                if pixel.iter().any(|c| *c < 200) {
+                    ink[index] += 1;
+                    include(&mut bounds[index], x, y);
+                }
+            }
+            if differs(actual, expected) {
+                include(&mut bounds[2], x, y);
+            }
+            // Positive offsets move the raster right/down in the fixed region.
+            for (index, offset) in (-3..=3).enumerate() {
+                dx[index] += usize::from(differs(
+                    raster.on_white_at_device_pixel(x - offset, y),
+                    expected,
+                ));
+                dy[index] += usize::from(differs(
+                    raster.on_white_at_device_pixel(x, y - offset),
+                    expected,
+                ));
+            }
+        }
+    }
+    // Prefer the smallest movement when multiple offsets have the same count.
+    let best = |histogram: [usize; 7]| {
+        (-3_i32..=3)
+            .zip(histogram)
+            .min_by_key(|(offset, different)| (*different, offset.abs()))
+            .unwrap()
+    };
+    let placement = (raster.left, raster.top, raster.width, raster.height);
+    let reference = if plain.is_some() {
+        "screenshot"
+    } else {
+        "white"
+    };
+    let diagnostics = format!(
+        "region={region:?}, placement={placement:?}, scale=2; {counts}; \
+         device_region=({left}, {top}, {right}, {bottom}), bbox=(left,top,right_exclusive,bottom_exclusive); \
+         raster(colored={}, ink={}, ink_bbox={:?}), plain({reference}, colored={}, ink={}, ink_bbox={:?}); \
+         different_bbox={:?}, different>{tolerance}; raster_shift(-3..=3): dx={dx:?}, best_dx(offset,different)={:?}, dy={dy:?}, best_dy(offset,different)={:?}",
+        colored[0], ink[0], bounds[0], colored[1], ink[1], bounds[1], bounds[2], best(dx), best(dy),
+    );
+    let Some(dir) = std::env::var_os("PEITHO_TEST_ARTIFACT_DIR") else {
+        return diagnostics;
+    };
+    let dir = std::path::Path::new(&dir);
+    fs::create_dir_all(dir).unwrap();
+    // Background checks use white as the reference; retain the paired captures.
+    if let Some(plain) = plain {
+        fs::write(dir.join(format!("{test_name}-raster.png")), &raster.png).unwrap();
+        fs::write(dir.join(format!("{test_name}-plain.png")), &plain.png).unwrap();
+    }
+    // Preserve counts from each comparison, including individual marker rows.
+    let mut report = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(format!("{test_name}.txt")))
+        .unwrap();
+    writeln!(report, "{diagnostics}").unwrap();
+    diagnostics
+}
+
 fn assert_same_ink(
+    test_name: &str,
     raster: &RasterPixels,
     plain: &RasterPixels,
     region: peitho_core::pptx::measure::Rect,
-) {
-    assert_same_ink_with_context(raster, plain, region, "");
+) -> String {
+    assert_same_ink_with_context(test_name, raster, plain, region, "")
 }
 
 fn assert_same_ink_with_context(
+    test_name: &str,
     raster: &RasterPixels,
     plain: &RasterPixels,
     region: peitho_core::pptx::measure::Rect,
     context: &str,
-) {
+) -> String {
     let mut different = 0;
     let mut total = 0;
     let mut ink = 0;
@@ -784,34 +882,52 @@ fn assert_same_ink_with_context(
             total += 1;
         }
     }
-    let placement = (raster.left, raster.top, raster.width, raster.height);
-    assert!(ink > 100, "plain screenshot must contain ink: region={region:?}, placement={placement:?}, ink={ink}, total={total}; {context}");
+    let context = pixel_diagnostics(
+        test_name,
+        raster,
+        Some(plain),
+        region,
+        &format!("different={different}, total={total}, max_difference={max_difference}, plain_ink={ink}; {context}"),
+    );
+    assert!(
+        ink > 100,
+        "plain screenshot must contain ink: ink={ink}, total={total}; {context}"
+    );
     // Permit a few antialiasing rounding differences, never a shifted or
     // differently sized glyph. Include the area outside the PNG to detect crops.
     assert!(different * 1000 <= total && max_difference <= 24,
-        "raster differs from plain 2x screenshot: {different}/{total} device pixels, maximum channel difference {max_difference}, region={region:?}, placement={placement:?}, plain_ink={ink}; {context}");
+        "raster differs from plain 2x screenshot: {different}/{total} device pixels, maximum channel difference {max_difference}; {context}");
+    context
 }
 
 #[test]
 #[ignore = "requires real Chrome and xmllint"]
 fn export_pptx_wrapping_inline_slot_is_one_faithful_picture() {
-    assert_inline_slot_picture("", false);
+    assert_inline_slot_picture(
+        "export_pptx_wrapping_inline_slot_is_one_faithful_picture",
+        "",
+        false,
+    );
 }
 
 #[test]
 #[ignore = "requires real Chrome and xmllint"]
 fn export_pptx_wrapping_inline_slot_keeps_per_line_background_boxes() {
-    assert_inline_slot_picture(".slot-title { background: #ff0; }", false);
+    assert_inline_slot_picture(
+        "export_pptx_wrapping_inline_slot_keeps_per_line_background_boxes",
+        ".slot-title { background: #ff0; }",
+        false,
+    );
 }
 
 #[test]
 #[ignore = "requires real Chrome and xmllint"]
 fn export_pptx_wrapping_inline_slot_captures_ancestor_gradient_text_once() {
-    assert_inline_slot_picture("h1 { background: linear-gradient(90deg, red, blue); background-clip: text; color: transparent; }", true);
+    assert_inline_slot_picture("export_pptx_wrapping_inline_slot_captures_ancestor_gradient_text_once", "h1 { background: linear-gradient(90deg, red, blue); background-clip: text; color: transparent; }", true);
 }
 
-fn assert_inline_slot_picture(extra_css: &str, emphasis: bool) -> PlainScreenshot {
-    assert_inline_slot_picture_with_static(extra_css, emphasis, false)
+fn assert_inline_slot_picture(test_name: &str, extra_css: &str, emphasis: bool) -> PlainScreenshot {
+    assert_inline_slot_picture_with_static(test_name, extra_css, emphasis, false)
 }
 
 #[test]
@@ -1032,10 +1148,16 @@ fn export_pptx_css_clipped_native_image_keeps_main_terminal_note() {
 #[test]
 #[ignore = "requires real Chrome and xmllint"]
 fn export_pptx_slot_raster_discards_ancestor_text_decorators() {
-    assert_inline_slot_picture_with_static("h1 { text-decoration: underline; }", false, true);
+    assert_inline_slot_picture_with_static(
+        "export_pptx_slot_raster_discards_ancestor_text_decorators",
+        "h1 { text-decoration: underline; }",
+        false,
+        true,
+    );
 }
 
 fn assert_inline_slot_picture_with_static(
+    test_name: &str,
     extra_css: &str,
     emphasis: bool,
     static_text: bool,
@@ -1118,14 +1240,15 @@ h1 { position:absolute; left:100px; top:100px; width:300px; margin:0; font:20px/
     } else {
         plain.region
     };
-    assert_same_ink(&raster, &plain.pixels, region);
-    assert_blank_package_backgrounds(&bytes, region);
+    assert_same_ink(test_name, &raster, &plain.pixels, region);
+    assert_blank_package_backgrounds(test_name, &bytes, region);
     plain
 }
 
 #[test]
 #[ignore = "requires real Chrome and xmllint"]
 fn export_pptx_raster_list_item_keeps_outside_marker_ink() {
+    let test_name = "export_pptx_raster_list_item_keeps_outside_marker_ink";
     let chrome = util::test_chrome_path().expect("Chrome is required for raster marker pixels");
     let dir = tempdir().unwrap();
     let output = dir.path().join("list.pptx");
@@ -1168,10 +1291,10 @@ fn export_pptx_raster_list_item_keeps_outside_marker_ink() {
         w: plain.region.w + 40.0,
         ..plain.region
     };
-    assert_same_ink(&raster, &plain.pixels, region);
+    let context = assert_same_ink(test_name, &raster, &plain.pixels, region);
     assert!(
         raster.width <= plain.region.w + 40.0 + 2.0 && raster.height <= plain.region.h + 2.0,
-        "raster {}x{} exceeds list region {:?} plus marker column",
+        "raster {}x{} exceeds list region {:?} plus marker column; {context}",
         raster.width,
         raster.height,
         plain.region
@@ -1195,20 +1318,36 @@ fn export_pptx_raster_list_item_keeps_outside_marker_ink() {
         };
         let plain_ink = marker_ink(&plain.pixels);
         let raster_ink = marker_ink(&raster);
+        let context = pixel_diagnostics(
+            test_name,
+            &raster,
+            Some(&plain.pixels),
+            peitho_core::pptx::measure::Rect {
+                x: f64::from(marker_right - 40) / 2.0,
+                y: f64::from(top) / 2.0,
+                w: 20.0,
+                h: f64::from(bottom - top) / 2.0,
+            },
+            &format!("marker_row={row}, window={:?}, threshold=100, plain_ink={plain_ink}, raster_ink={raster_ink}", (marker_right - 40, top, marker_right, bottom)),
+        );
         assert!(
             plain_ink > 5,
-            "plain screenshot has no outside marker ink at device y={top}..{bottom}: {plain_ink}"
+            "plain screenshot has no outside marker ink at device y={top}..{bottom}: {plain_ink}; {context}"
         );
         assert_eq!(
             raster_ink, plain_ink,
-            "outside marker ink differs from the plain screenshot at device y={top}..{bottom}"
+            "outside marker ink differs from the plain screenshot at device y={top}..{bottom}; {context}"
         );
     }
 }
 
 // The test decks have a white layout background. Any title pixels left in a
 // full-page PNG would double the slot glyphs when the picture is composited.
-fn assert_blank_package_backgrounds(bytes: &[u8], region: peitho_core::pptx::measure::Rect) {
+fn assert_blank_package_backgrounds(
+    test_name: &str,
+    bytes: &[u8],
+    region: peitho_core::pptx::measure::Rect,
+) {
     let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
     let mut backgrounds = 0;
     for index in 0..zip.len() {
@@ -1223,12 +1362,19 @@ fn assert_blank_package_backgrounds(bytes: &[u8], region: peitho_core::pptx::mea
             continue;
         }
         backgrounds += 1;
+        let context = pixel_diagnostics(
+            test_name,
+            &pixels,
+            None,
+            region,
+            &format!("background={}, expected=white", entry.name()),
+        );
         for y in (region.y * 2.0).floor() as i32..((region.y + region.h) * 2.0).ceil() as i32 {
             for x in (region.x * 2.0).floor() as i32..((region.x + region.w) * 2.0).ceil() as i32 {
                 assert_eq!(
                     pixels.on_white_at_device_pixel(x, y),
                     [255; 3],
-                    "slot ink remained in background at {x},{y}"
+                    "slot ink remained in background at {x},{y}; {context}"
                 );
             }
         }
@@ -1239,6 +1385,7 @@ fn assert_blank_package_backgrounds(bytes: &[u8], region: peitho_core::pptx::mea
 #[test]
 #[ignore = "requires real Chrome and xmllint"]
 fn export_pptx_decimal_leading_zero_markers_are_complete_and_tightly_trimmed() {
+    let test_name = "export_pptx_decimal_leading_zero_markers_are_complete_and_tightly_trimmed";
     let chrome = util::test_chrome_path().expect("Chrome is required for marker trimming");
     let dir = tempdir().unwrap();
     fs::create_dir(dir.path().join("layouts")).unwrap();
@@ -1313,15 +1460,27 @@ fn export_pptx_decimal_leading_zero_markers_are_complete_and_tightly_trimmed() {
     let raster_ink = ink_in_window(&raster);
     let placement = (raster.left, raster.top, raster.width, raster.height);
     let context = format!("region={region:?}, source_region={:?}, window={window:?}, threshold=100, scale=2, plain_ink={plain_ink}, raster_ink={raster_ink}, placement={placement:?}, png={}x{}", plain.region, raster.info.width, raster.info.height);
+    let marker_context = pixel_diagnostics(
+        test_name,
+        &raster,
+        Some(&plain.pixels),
+        peitho_core::pptx::measure::Rect {
+            x: f64::from(window.0) / 2.0,
+            y: f64::from(window.1) / 2.0,
+            w: f64::from(window.2 - window.0) / 2.0,
+            h: f64::from(window.3 - window.1) / 2.0,
+        },
+        &context,
+    );
     assert!(
         plain_ink > 0,
-        "plain screenshot has no 10. marker ink in the assertion window; {context}"
+        "plain screenshot has no 10. marker ink in the assertion window; {marker_context}"
     );
     assert_eq!(
         raster_ink, plain_ink,
-        "10. marker ink differs from the plain screenshot; {context}"
+        "10. marker ink differs from the plain screenshot; {marker_context}"
     );
-    assert_same_ink_with_context(&raster, &plain.pixels, region, &context);
+    let context = assert_same_ink_with_context(test_name, &raster, &plain.pixels, region, &context);
     let channels = raster.info.color_type.samples();
     assert_eq!(channels, 4, "expected RGBA capture; {context}");
     let (mut left, mut top, mut right, mut bottom) = (raster.info.width, raster.info.height, 0, 0);
