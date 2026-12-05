@@ -175,7 +175,7 @@ struct MeasureFragment<'a> {
     slot: &'a str,
     id: String,
     source: &'a SourceFragment<ResolvedImagePath>,
-    raster: bool,
+    content: ContentKind<'a>,
 }
 
 struct MeasureSlot<'a> {
@@ -198,11 +198,10 @@ impl<'a> MeasureSlot<'a> {
                     slot: name.as_str(),
                     id,
                     source: fragment,
-                    raster: false,
+                    content: ContentKind::Text,
                 };
-                annotation.raster = measurement_content_kind(fragment)
-                    .map_err(|message| annotation.error(message))?
-                    == ContentKind::Raster;
+                annotation.content = measurement_content_kind(fragment)
+                    .map_err(|message| annotation.error(message))?;
                 Ok(annotation)
             })
             .collect::<Result<Vec<_>>>()?;
@@ -254,10 +253,21 @@ impl MeasureFragment<'_> {
         format!(
             r#" data-peitho-frag="{}"{}"#,
             self.id,
-            if self.raster {
-                " data-peitho-pptx-raster"
-            } else {
-                ""
+            match &self.content {
+                ContentKind::Raster {
+                    reason: Some(reason),
+                } => format!(
+                    " data-peitho-pptx-raster=\"{}\"",
+                    encode_double_quoted_attribute(
+                        &serde_json::to_string(&crate::pptx::measure::RasterReason::Fragment(
+                            reason.clone()
+                        ))
+                        .expect("raster reason serializes")
+                    )
+                ),
+                ContentKind::Raster { reason: None } => " data-peitho-pptx-raster".into(),
+                ContentKind::Text | ContentKind::Table | ContentKind::Picture { .. } =>
+                    String::new(),
             }
         )
     }
@@ -2910,6 +2920,9 @@ pub fn render_pptx_measure_document(deck: &Deck<Rendered>) -> Result<String> {
     struct SlotRecord<'a> {
         name: &'a str,
         empty: bool,
+        /// IR authority, independent of tables injected by layout scripts.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        tables: Vec<String>,
     }
 
     let settings = deck.settings();
@@ -2919,9 +2932,13 @@ pub fn render_pptx_measure_document(deck: &Deck<Rendered>) -> Result<String> {
             key: slide.key().as_str(),
             step,
             slots: measurement_slots(slide)
-                .map(|(name, _, empty)| SlotRecord {
+                .map(|(name, source, empty)| SlotRecord {
                     name: name.as_str(),
                     empty,
+                    tables: measurement_fragments(name, source)
+                        .filter(|(_, fragment)| matches!(fragment.kind(), FragmentKind::Table))
+                        .map(|(id, _)| id)
+                        .collect(),
                 })
                 .collect(),
         })
@@ -9092,6 +9109,21 @@ Paragraph after heading.
     }
 
     #[test]
+    fn pptx_page_records_identify_ir_tables_independently_of_layout_scripts() {
+        let deck = render_checked_deck_with_layout(
+            "# Table\n\n| Head |\n| --- |\n| Cell |\n",
+            title_body_layout(),
+        );
+        let document = render_pptx_measure_document(&deck).unwrap();
+        let records = pptx_page_records(&document);
+        assert_eq!(
+            records[0]["slots"][1]["tables"],
+            serde_json::json!(["body:0"])
+        );
+        assert!(records[0]["slots"][0].get("tables").is_none());
+    }
+
+    #[test]
     fn pptx_measure_page_records_distinguish_deleted_and_reveal_hidden_slots() {
         let deck = render_checked_deck_with_layout("---\npublic_reveal: steps\n---\n# Reveal\n\n::: {reveal}\n\nFuture.\n\n:::\n\n---\n# Plain\n\n---\n# Emphasis\n\n```rust {|1@2|2@1}\nlet a = 1;\nlet b = 2;\n```", title_body_code_layout());
         let document = render_pptx_measure_document(&deck).unwrap();
@@ -9173,7 +9205,7 @@ Paragraph after heading.
             slot: "body",
             id: "body:0".into(),
             source: &source,
-            raster: false,
+            content: ContentKind::Text,
         };
         let events = || {
             std::iter::once(BodyMarkdownEvent {

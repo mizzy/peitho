@@ -479,7 +479,13 @@ measurement_constructor!(ParagraphMargin, u32, from_px, 9525.0, "paragraph margi
 measurement_constructor!(FirstLineIndent, i32, from_px, 9525.0, "first-line indent");
 measurement_constructor!(LineWidth, u32, from_px, 9525.0, "line width");
 measurement_constructor!(CropInset, u32, from_fraction, 100000.0, "source crop inset");
-measurement_constructor!(CellMargin, u32, from_px, 9525.0, "cell margin");
+measurement_constructor!(
+    CellMargin,
+    u32,
+    from_px,
+    super::EMU_PER_CSS_PX,
+    "cell margin"
+);
 measurement_constructor!(Alpha, u32, from_fraction, 100000.0, "alpha");
 
 impl BulletStart {

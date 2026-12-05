@@ -1,0 +1,19 @@
+<section>
+  <h1><slot name="title" accepts="inline" arity="1"></slot></h1>
+  <div class="items"><slot name="items" accepts="list" arity="1..*"></slot></div>
+  <style>
+    .peitho-slide { display: block; padding: 0; background: white; color: black; font: 20px/40px monospace; }
+    .items { position: absolute; left: 120px; top: 140px; }
+    .items ul { margin: 0; padding: 0; list-style: disc outside; }
+  </style>
+  <script>
+    {
+      const root = document.currentScript.closest("section");
+      const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      svg.setAttribute("width", "20");
+      svg.setAttribute("height", "10");
+      svg.innerHTML = '<path d="M0 5 L20 5" stroke="red" stroke-width="4"/>';
+      root.querySelector("li").append(svg);
+    }
+  </script>
+</section>

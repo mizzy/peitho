@@ -328,18 +328,42 @@ pub fn capture_png_color(width: u32, height: u32, rgba: bool, color: [u8; 4]) ->
     PngImage::decode(bytes).unwrap()
 }
 
+pub fn raster_clip() -> PptxCaptureClip {
+    PptxCaptureClip {
+        x: 16.0,
+        y: 32.0,
+        width: 620.0,
+        height: 120.0,
+    }
+}
+
+pub fn raster_preparation(
+    id: &peitho_core::pptx::capture::PptxRasterIdentity,
+    clip: PptxCaptureClip,
+) -> peitho_core::pptx::capture::PptxRasterPreparation {
+    peitho_core::pptx::capture::PptxRasterPreparation {
+        key: id.key.clone(),
+        step: id.step,
+        fragment: id.fragment.clone(),
+        clip,
+        rect: clip,
+        overflow: vec![],
+        trim: false,
+    }
+}
+
+pub fn raster_png(
+    id: &peitho_core::pptx::capture::PptxRasterIdentity,
+    clip: PptxCaptureClip,
+    png: PngImage,
+) -> RasterPng {
+    RasterPng::from_capture(&raster_preparation(id, clip), png.bytes().to_vec()).unwrap()
+}
+
 pub fn capture_results(plan: &CapturePlan<'_>) -> CaptureResults {
     capture_results_with(
         plan,
-        |_| RasterPng {
-            clip: PptxCaptureClip {
-                x: 16.0,
-                y: 32.0,
-                width: 620.0,
-                height: 120.0,
-            },
-            png: capture_png(620, 120, true),
-        },
+        |raster| raster_png(&raster.id, raster_clip(), capture_png(620, 120, true)),
         |background| BackgroundPng {
             clip: PptxCaptureClip {
                 x: 0.0,

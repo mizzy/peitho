@@ -1,3 +1,4 @@
+import type { FragmentRasterReason } from "../../../bindings/FragmentRasterReason";
 /** Out-of-flow probes read line-box static positions at direct-child segment edges. */
 export type ParagraphSource = { element: Element; nodes: Node[]; range?: Range; code: boolean };
 export type LineBox = { top: number; bottom: number; linePitchPx: number };
@@ -69,29 +70,32 @@ function probe(context: Context, probes: HTMLSpanElement[], role: ProbeRole): HT
   return element;
 }
 
-function segment({ source }: LineBoxInput, context: Context): { start: Node | null; end: Node | null; range: Range } {
+type Segment = { start: Node | null; end: Node | null; range: Range };
+type InspectedSegment = { kind: "native"; segment: Segment } | { kind: "raster"; reason: FragmentRasterReason };
+class InlineProbeRewrap extends Error {}
+
+function segment({ source }: LineBoxInput, context: Context): InspectedSegment {
   const { element, nodes } = source;
   if (["flex", "inline-flex", "grid", "inline-grid"].includes(context.style(element).display)) {
-    throw new Error("text directly inside a flex or grid container is not supported by pptx export; "
-      + "wrap it in an element");
+    return { kind: "raster", reason: { kind: "flexOrGrid" } };
   }
   for (let ancestor: Element | null = element;
     ancestor && ancestor !== context.slide; ancestor = ancestor.parentElement) {
     const style = context.style(ancestor);
     if (style.columnCount !== "auto" || style.columnWidth !== "auto") {
-      throw new Error("multi-column text is not supported by pptx export");
+      return { kind: "raster", reason: { kind: "multiColumn" } };
     }
   }
   if (source.range) {
     // Measurement.slot() rejects nested boundary comments: both endpoints are direct slot-child offsets.
     const range = source.range.cloneRange();
-    return { start: element.childNodes[range.startOffset] ?? null,
-      end: element.childNodes[range.endOffset] ?? null, range };
+    return { kind: "native", segment: { start: element.childNodes[range.startOffset] ?? null,
+      end: element.childNodes[range.endOffset] ?? null, range } };
   }
   const range = context.doc.createRange();
   range.setStartBefore(nodes[0]);
   range.setEndAfter(nodes.at(-1)!);
-  return { start: nodes[0], end: nodes.at(-1)!.nextSibling, range };
+  return { kind: "native", segment: { start: nodes[0], end: nodes.at(-1)!.nextSibling, range } };
 }
 
 /**
@@ -117,17 +121,28 @@ export function guardMeasurementProbes<T>(ranges: Range[], guards: Element[],
     .some((value, side) => !Number.isFinite(value) || value !== rootRects[index][side]))
     || ranges.some((range, index) => changed(contentRects(range), rangeRects[index]))
     || context.slide.scrollHeight !== scrollHeight) {
-    throw new Error(context.inlineSlot
-      ? "measurement probe changed layout at an inline-slot fragment edge "
-        + "(a line that only just fits re-wrapped when the shaping run was split); "
-        + "give the slot a little more room or keep one fragment per inline slot"
-      : "measurement probe changed layout");
+    if (context.inlineSlot) throw new InlineProbeRewrap("measurement probe changed layout at an inline-slot fragment edge");
+    throw new Error("measurement probe changed layout");
   }
   return result;
 }
 
-export function measureLineBoxes(pending: LineBoxInput[], guards: Element[], context: Context): LineBox[] {
-  const segments = pending.map((entry) => entry.hasText ? segment(entry, context) : undefined);
+export type InspectedLines = { kind: "native"; boxes: LineBox[] } | { kind: "raster"; reason: FragmentRasterReason };
+
+/** Native emission consumes the inspected geometry; it never probes again. */
+export function measureLineBoxes(inspected: InspectedLines): LineBox[] {
+  if (inspected.kind === "raster") throw new Error(`native text classifier invariant: ${inspected.reason.kind}`);
+  return inspected.boxes;
+}
+
+export function inspectLineBoxes(pending: LineBoxInput[], guards: Element[], context: Context): InspectedLines {
+  const segments: (Segment | undefined)[] = [];
+  for (const entry of pending) {
+    if (!entry.hasText) { segments.push(undefined); continue; }
+    const inspected = segment(entry, context);
+    if (inspected.kind === "raster") return inspected;
+    segments.push(inspected.segment);
+  }
   const empty = pending.map(({ source, noLine }, index) => segments[index]
     ? undefined : context.emptyBox(source, noLine));
   const probes: HTMLSpanElement[] = [];
@@ -146,16 +161,17 @@ export function measureLineBoxes(pending: LineBoxInput[], guards: Element[], con
           return { top, startBottom, bottom };
         });
       });
-    return pending.map(({ source, rects, excludedRects, glyphs }, index) => {
+    const boxes: LineBox[] = [];
+    for (const [index, { source, rects, excludedRects, glyphs }] of pending.entries()) {
       const pair = pairs[index];
-      if (!pair) return empty[index]!;
+      if (!pair) { boxes.push(empty[index]!); continue; }
       if (Object.values(pair).some((element) => !element.getClientRects().length)) {
         throw new Error("measurement probe is not rendered");
       }
       const { count } = textLineGeometry(rects, excludedRects);
       const ordinary = rects.find((rect) => rect.height > 0);
       const domFirst = glyphs.find((rect) => rect.height > 0);
-      if (!count || !domFirst) throw new Error("measurement probe found no glyph lines");
+      if (!count || !domFirst) return { kind: "raster", reason: { kind: "noGlyphInk" } };
       const first = ordinary ?? domFirst;
       const T = pair.top.getBoundingClientRect().top;
       const B = pair.startBottom.getBoundingClientRect().top;
@@ -169,17 +185,22 @@ export function measureLineBoxes(pending: LineBoxInput[], guards: Element[], con
       const domOnProbeLine = domFirst.top + domFirst.height / 2 < B;
       if (source.range && B - T > 0.5 && excludedRects.includes(domFirst)
         && (!ordinary || domOnProbeLine !== (midpoint < B))) {
-        throw new Error("an inline-slot fragment begins with a shifted inline whose line cannot be determined");
+        return { kind: "raster", reason: { kind: "ambiguousInlineStart" } };
       }
       const midLine = (B - T > 0.5) && (midpoint < B);
       if (source.range && count > 1 && midLine) {
-        throw new Error("an inline-slot fragment that starts mid-line and wraps is not supported by pptx export");
+        return { kind: "raster", reason: { kind: "inlineMidLineWrap" } };
       }
       const top = (midpoint < B || B - T <= 0.5 ? T : B) - context.originTop;
       const bottom = pair.bottom.getBoundingClientRect().top - context.originTop;
       if (bottom < top) throw new Error("measurement probe end precedes start");
-      return { top, bottom, linePitchPx: (bottom - top) / count };
-    });
+      if (bottom === top) return { kind: "raster", reason: { kind: "zeroLineExtent" } };
+      boxes.push({ top, bottom, linePitchPx: (bottom - top) / count });
+    }
+    return { kind: "native", boxes };
+  } catch (error) {
+    if (error instanceof InlineProbeRewrap) return { kind: "raster", reason: { kind: "inlineProbeRewrap" } };
+    throw error;
   } finally {
     for (const element of probes) element.remove();
   }

@@ -80,7 +80,7 @@ pub fn render_pptx_diagnostic(
 ) -> String {
     use peitho_core::pptx::capture::{DiagnosticKind, DiagnosticSeverity, FontScript};
     use peitho_core::pptx::links::PlainTextReason;
-    use peitho_core::pptx::measure::TableRasterReason;
+    use peitho_core::pptx::measure::{FragmentRasterReason, TableRasterReason};
     let label = match diagnostic.severity() {
         DiagnosticSeverity::Note => style.note(),
         DiagnosticSeverity::Warning => style.warning(),
@@ -103,7 +103,16 @@ pub fn render_pptx_diagnostic(
             };
             format!("table was exported as an image because {cause}")
         },
-        DiagnosticKind::RasterizedFragment => "content is rasterized as a picture".into(),
+        DiagnosticKind::RasterizedFragment { reason: None | Some(FragmentRasterReason::UnsupportedPicturePainting) } => "content is rasterized as a picture".into(),
+        DiagnosticKind::RasterizedFragment { reason: Some(reason) } => {
+            let detail = fragment_raster_reason(reason);
+            format!("content was exported as an image because {detail}")
+        },
+        DiagnosticKind::RasterizedSlot { reasons } => {
+            let causes = reasons.iter().map(|trigger| format!("fragment '{}': {}", trigger.fragment, fragment_raster_reason(&trigger.reason))).collect::<Vec<_>>().join("; ");
+            format!("the whole slot was exported as one image because {causes}")
+        },
+        DiagnosticKind::HiddenFragment => "content is hidden by the layout's CSS and was not exported".into(),
         DiagnosticKind::Decoration { kind, detail } => {
             use peitho_core::pptx::capture::PptxDecorationKind;
             let mut message = if *kind == PptxDecorationKind::ClipText {
@@ -172,9 +181,86 @@ fn decoration_name(kind: peitho_core::pptx::capture::PptxDecorationKind) -> &'st
     }
 }
 
+fn fragment_raster_reason(reason: &peitho_core::pptx::measure::FragmentRasterReason) -> String {
+    use peitho_core::pptx::measure::FragmentRasterReason;
+    match reason {
+        FragmentRasterReason::EmbeddedElement { tag } => {
+            format!("it contains an embedded <{tag}> element")
+        }
+        FragmentRasterReason::UnseparableMarkerPaint => {
+            "its retained list marker paint cannot be separated from item text".into()
+        }
+        FragmentRasterReason::NonLeftListMarker => {
+            "a native list marker requires left-aligned paragraph text".into()
+        }
+        FragmentRasterReason::MultipleCellParagraphs => {
+            "a table cell contains multiple paragraphs".into()
+        }
+        FragmentRasterReason::TextLeavingCell => "text leaves its table cell".into(),
+        FragmentRasterReason::RightToLeft => {
+            "right-to-left text cannot be represented as native text".into()
+        }
+        FragmentRasterReason::UnsupportedAlignment { value } => {
+            format!("text-align {value:?} cannot be represented as native text")
+        }
+        FragmentRasterReason::TextAlignLast { value } => {
+            format!("text-align-last {value:?} cannot be represented as native text")
+        }
+        FragmentRasterReason::PartiallyHidden => "CSS hides part of its content".into(),
+        FragmentRasterReason::FlexOrGrid => {
+            "its text is directly inside a flex or grid container".into()
+        }
+        FragmentRasterReason::MultiColumn => "its text uses multiple CSS columns".into(),
+        FragmentRasterReason::InlineMidLineWrap => {
+            "an inline fragment starts mid-line and wraps".into()
+        }
+        FragmentRasterReason::AmbiguousInlineStart => {
+            "a shifted inline makes its starting line ambiguous".into()
+        }
+        FragmentRasterReason::InlineProbeRewrap => {
+            "line measurement probes rewrap its inline text".into()
+        }
+        FragmentRasterReason::RawHtmlInContainer => {
+            "raw HTML inside a list or blockquote needs browser painting".into()
+        }
+        FragmentRasterReason::ThematicBreakInContainer => {
+            "a thematic break inside a list or blockquote needs browser painting".into()
+        }
+        FragmentRasterReason::BoxlessRoot => {
+            "its root has no box but its descendants are visible".into()
+        }
+        FragmentRasterReason::NoGlyphInk => {
+            "its glyphs have no measurable native line geometry".into()
+        }
+        FragmentRasterReason::ZeroLineExtent => "its text has a zero-height line box".into(),
+        FragmentRasterReason::UnsupportedPicturePainting => {
+            "its CSS painting cannot be represented as a native picture".into()
+        }
+        FragmentRasterReason::UnsupportedPictureGeometry { property, value } => {
+            format!("computed {property} {value:?} cannot be represented as a native picture")
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_css_clipped_picture_keeps_main_terminal_note() {
+        let diagnostic = peitho_core::pptx::capture::CaptureDiagnostic {
+            location: peitho_core::pptx::measure::MeasurementLocation::Deck,
+            kind: peitho_core::pptx::capture::DiagnosticKind::RasterizedFragment {
+                reason: Some(
+                    peitho_core::pptx::measure::FragmentRasterReason::UnsupportedPicturePainting,
+                ),
+            },
+        };
+        assert_eq!(
+            render_pptx_diagnostic(&diagnostic, LabelStyle::PLAIN),
+            "note: deck: content is rasterized as a picture"
+        );
+    }
 
     #[test]
     fn rasterized_table_notes_report_the_typed_cause_once() {
@@ -299,7 +385,7 @@ mod tests {
             custom: true,
         };
         let cases = [
-            (DiagnosticKind::RasterizedFragment, false, "rasterized"),
+            (DiagnosticKind::RasterizedFragment { reason: None }, false, "rasterized"),
             (DiagnosticKind::RasterizedTable { reason: peitho_core::pptx::measure::TableRasterReason::NonTilingCells }, false, "table was exported as an image because its cells do not tile the table box"),
             (DiagnosticKind::Decoration { kind: PptxDecorationKind::Shadow, detail: Some("paint detail".into()) }, false, "shadow remains in the background: paint detail"),
             (DiagnosticKind::Decoration { kind: PptxDecorationKind::ClipText, detail: None }, false, "editing the text in PowerPoint"),
@@ -353,7 +439,7 @@ mod tests {
                 fragment: "body:2".into(),
                 line: Some(12),
             },
-            kind: DiagnosticKind::RasterizedFragment,
+            kind: DiagnosticKind::RasterizedFragment { reason: None },
         };
         for style in [LabelStyle::PLAIN, LabelStyle::COLORED] {
             let rendered = render_pptx_diagnostic(&diagnostic, style);
@@ -485,6 +571,84 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn fragment_fallback_notes_explain_each_typed_reason_and_hidden_state() {
+        use peitho_core::pptx::{
+            capture::{CaptureDiagnostic, DiagnosticKind},
+            measure::{FragmentRasterReason, MeasurementLocation},
+        };
+        let location = MeasurementLocation::Fragment {
+            key: "fallback".into(),
+            step: 0,
+            slot: "body".into(),
+            fragment: "body:0".into(),
+            line: Some(3),
+        };
+        // One table supplies both fixtures and an exhaustive match. A new
+        // variant cannot silently miss the diagnostic wording test.
+        macro_rules! reasons {
+            ($fixtures:ident, $expected_fn:ident; $($pattern:pat => $value:expr => $expected:literal),* $(,)?) => {
+                fn $expected_fn(reason: &FragmentRasterReason) -> &'static str {
+                    match reason { $($pattern => $expected),* }
+                }
+                let $fixtures = [$($value),*];
+            }
+        }
+        reasons! { reasons, expected;
+            FragmentRasterReason::EmbeddedElement { .. } => FragmentRasterReason::EmbeddedElement { tag: "svg".into() } => "embedded <svg>",
+            FragmentRasterReason::UnseparableMarkerPaint => FragmentRasterReason::UnseparableMarkerPaint => "retained list marker paint",
+            FragmentRasterReason::NonLeftListMarker => FragmentRasterReason::NonLeftListMarker => "left-aligned paragraph",
+            FragmentRasterReason::MultipleCellParagraphs => FragmentRasterReason::MultipleCellParagraphs => "multiple paragraphs",
+            FragmentRasterReason::TextLeavingCell => FragmentRasterReason::TextLeavingCell => "text leaves its table cell",
+            FragmentRasterReason::RightToLeft => FragmentRasterReason::RightToLeft => "right-to-left",
+            FragmentRasterReason::UnsupportedAlignment { .. } => FragmentRasterReason::UnsupportedAlignment { value: "match-parent".into() } => "text-align \"match-parent\"",
+            FragmentRasterReason::TextAlignLast { .. } => FragmentRasterReason::TextAlignLast { value: "center".into() } => "text-align-last \"center\"",
+            FragmentRasterReason::PartiallyHidden => FragmentRasterReason::PartiallyHidden => "CSS hides part",
+            FragmentRasterReason::FlexOrGrid => FragmentRasterReason::FlexOrGrid => "flex or grid",
+            FragmentRasterReason::MultiColumn => FragmentRasterReason::MultiColumn => "multiple CSS columns",
+            FragmentRasterReason::InlineMidLineWrap => FragmentRasterReason::InlineMidLineWrap => "starts mid-line and wraps",
+            FragmentRasterReason::AmbiguousInlineStart => FragmentRasterReason::AmbiguousInlineStart => "starting line ambiguous",
+            FragmentRasterReason::InlineProbeRewrap => FragmentRasterReason::InlineProbeRewrap => "probes rewrap",
+            FragmentRasterReason::RawHtmlInContainer => FragmentRasterReason::RawHtmlInContainer => "raw HTML",
+            FragmentRasterReason::ThematicBreakInContainer => FragmentRasterReason::ThematicBreakInContainer => "thematic break",
+            FragmentRasterReason::BoxlessRoot => FragmentRasterReason::BoxlessRoot => "root has no box",
+            FragmentRasterReason::NoGlyphInk => FragmentRasterReason::NoGlyphInk => "no measurable native line geometry",
+            FragmentRasterReason::ZeroLineExtent => FragmentRasterReason::ZeroLineExtent => "zero-height line box",
+            FragmentRasterReason::UnsupportedPicturePainting => FragmentRasterReason::UnsupportedPicturePainting => "content is rasterized as a picture",
+            FragmentRasterReason::UnsupportedPictureGeometry { .. } => FragmentRasterReason::UnsupportedPictureGeometry { property: "object-position".into(), value: "min(10px, 20%) 50%".into() } => "computed object-position",
+        };
+        for reason in reasons {
+            let expected = expected(&reason);
+            let rendered = super::render_pptx_diagnostic(
+                &CaptureDiagnostic {
+                    location: location.clone(),
+                    kind: DiagnosticKind::RasterizedFragment {
+                        reason: Some(reason),
+                    },
+                },
+                LabelStyle::PLAIN,
+            );
+            for text in [
+                "note:",
+                "slide 'fallback'",
+                "slot 'body'",
+                "fragment 'body:0'",
+                expected,
+            ] {
+                assert!(rendered.contains(text), "{rendered}");
+            }
+        }
+        let rendered = super::render_pptx_diagnostic(
+            &CaptureDiagnostic {
+                location,
+                kind: DiagnosticKind::HiddenFragment,
+            },
+            LabelStyle::PLAIN,
+        );
+        assert!(rendered.starts_with("note:"));
+        assert!(rendered.contains("hidden by the layout's CSS and was not exported"));
     }
 
     #[test]

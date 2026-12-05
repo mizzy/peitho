@@ -10,7 +10,7 @@ use peitho_core::pptx::{
         RasterPng,
     },
     design::Typeface,
-    measure::{InvalidMeasurement, MeasurementLocation, ResolvedFont},
+    measure::{InvalidMeasurement, MeasurementLocation, PptxCanvas, ResolvedFont},
 };
 use serde::de::DeserializeOwned;
 
@@ -206,6 +206,7 @@ pub fn execute_pptx_capture<'a>(
         let mut executor = CdpCapture {
             client,
             root,
+            canvas: plan.canvas(),
             deadline,
             operation_timeout,
         };
@@ -227,6 +228,19 @@ pub fn execute_pptx_capture<'a>(
 }
 
 fn execution_error(error: CaptureExecutionError<OperationError>) -> miette::Report {
+    // A core preflight already owns its location and help. Promote it out of
+    // the transport wrapper so capture execution does not prepend that location.
+    let preflight = match &error {
+        CaptureExecutionError::Capture { location, source } if source.context.is_none() => source
+            .source
+            .downcast_ref::<PptxMeasurementDiagnostic>()
+            .filter(|diagnostic| diagnostic.0.location == *location)
+            .map(|diagnostic| diagnostic.0.clone()),
+        _ => None,
+    };
+    let error = preflight
+        .map(CaptureExecutionError::Measurement)
+        .unwrap_or(error);
     let help = match &error {
         CaptureExecutionError::Measurement(error) => error.help.clone(),
         CaptureExecutionError::Capture { source, .. } => {
@@ -261,6 +275,7 @@ fn discard_document(client: &mut CdpClient, deadline: Instant) -> miette::Result
 struct CdpCapture<'a> {
     client: &'a mut CdpClient,
     root: NodeId,
+    canvas: PptxCanvas,
     deadline: Instant,
     operation_timeout: Duration,
 }
@@ -292,7 +307,14 @@ impl CaptureExecutor for CdpCapture<'_> {
                 ));
             }
             client.set_transparent_capture_background(true, deadline)?;
-            let captured = capture_png(client, preparation.clip, deadline);
+            let captured = (|| {
+                let clip = preparation.clip;
+                let clip = ScreenshotClip::new(clip.x, clip.y, clip.width, clip.height)?;
+                let bytes =
+                    client.page_capture_screenshot(PngCaptureRequest::new(clip), deadline)?;
+                RasterPng::from_capture(&preparation, bytes.as_ref().to_vec())
+                    .map_err(capture_error)
+            })();
             let captured =
                 cleanup_before_deadline(captured, deadline, "restoring raster isolation", || {
                     client
@@ -302,20 +324,17 @@ impl CaptureExecutor for CdpCapture<'_> {
                         )
                         .map(|_| ())
                 });
-            let png = cleanup_before_deadline(
+            cleanup_before_deadline(
                 captured,
                 deadline,
                 "resetting the capture background",
                 || client.set_transparent_capture_background(false, deadline),
-            )?;
-            Ok(RasterPng {
-                clip: preparation.clip,
-                png,
-            })
+            )
         })
     }
 
     fn background(&mut self, background: &BackgroundCapture) -> Result<BackgroundPng, Self::Error> {
+        let canvas = self.canvas;
         self.capture_operation(
             CaptureOperation::Background(background),
             |client, deadline| {
@@ -332,6 +351,10 @@ impl CaptureExecutor for CdpCapture<'_> {
                         "prepareBackground returned a different page identity"
                     ));
                 }
+                preparation
+                    .clip
+                    .validate_background(canvas, &background.id.location())
+                    .map_err(measurement_error)?;
                 let png = capture_png(client, preparation.clip, deadline)?;
                 Ok(BackgroundPng {
                     clip: preparation.clip,
@@ -565,6 +588,50 @@ mod tests {
             error.help().unwrap().to_string(),
             "size .peitho-slide to the logical canvas"
         );
+    }
+
+    #[test]
+    fn background_preflight_keeps_the_core_error_help_and_location_once() {
+        let background = BackgroundCapture {
+            id: peitho_core::pptx::capture::PptxPageIdentity {
+                key: "title".into(),
+                step: 0,
+            },
+        };
+        let location = background.id.location();
+        let invalid = PptxCaptureClip {
+            x: 0.0,
+            y: 0.0,
+            width: 1280.0,
+            height: 0.0,
+        }
+        .validate_background(
+            PptxCanvas {
+                w: 1280.0,
+                h: 720.0,
+            },
+            &location,
+        )
+        .unwrap_err();
+        let error = execution_error(CaptureExecutionError::Capture {
+            location: location.clone(),
+            source: operation_error(
+                CaptureOperation::Background(&background),
+                measurement_error(invalid),
+            ),
+        });
+        assert_eq!(
+            error.to_string(),
+            "slide 'title' step 0: background PNG clip differs from the logical canvas"
+        );
+        assert!(error
+            .help()
+            .unwrap()
+            .to_string()
+            .contains("height: var(--peitho-canvas-height)"));
+        assert!(error
+            .chain()
+            .any(|source| source.is::<InvalidMeasurement>()));
     }
 
     #[test]

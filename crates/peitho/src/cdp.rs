@@ -1535,7 +1535,9 @@ mod tests {
         body.name = "body".into();
         body.fragments[0].id = "body:0".into();
         body.fragments[0].content = MeasuredContent::Raster {
-            table_reason: Some(TableRasterReason::NonTilingCells),
+            reason: Some(peitho_core::pptx::measure::RasterReason::Table(
+                TableRasterReason::NonTilingCells,
+            )),
         };
         measured.pages[0].slots.push(body);
         (deck, measured)
@@ -1780,6 +1782,54 @@ mod tests {
                 let timeout = Duration::from_secs(2);
                 let error = execute_pptx_capture(client, plan, timeout).unwrap_err();
                 assert_eq!(error.to_string(), expected.unwrap());
+            });
+        }
+    }
+
+    #[test]
+    fn pptx_executor_empty_background_reports_canvas_error_before_screenshot() {
+        use peitho_core::pptx::{
+            capture::{CaptureOperation, CapturePlan},
+            measure::{validate_measurement, InvalidMeasurement},
+        };
+        for (width, height) in [(960, 540), (1280, 0)] {
+            let deck = pptx_executor_test_deck();
+            let measured = pptx_executor_test_measurement();
+            let plan =
+                CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+            let mut steps = pptx_executor_start_steps();
+            for operation in plan.operations() {
+                if let CaptureOperation::Background(background) = operation {
+                    let identity = serde_json::to_string(&background.id).unwrap();
+                    steps.extend([
+                        pptx_status_step(None),
+                        CdpStep::evaluation(
+                            &format!("document[Symbol.for('peitho.pptx.measure')].prepareBackground({identity})"),
+                            json!({"result":{"result":{"type":"string","value":serde_json::to_string(&json!({
+                                "key":"title", "step":0, "clip":{"x":0,"y":0,"width":width,"height":height}, "diagnostics":[]
+                            })).unwrap()}}}),
+                        ),
+                    ]);
+                } else {
+                    steps.extend(pptx_successful_operation_steps(operation));
+                }
+            }
+            steps.extend(pptx_executor_discard_steps());
+            with_cdp_peer(steps, |client, _| {
+                let error =
+                    execute_pptx_capture(client, plan, Duration::from_secs(10)).unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    "slide 'title' step 0: background PNG clip differs from the logical canvas"
+                );
+                assert!(error
+                    .help()
+                    .unwrap()
+                    .to_string()
+                    .contains("height: var(--peitho-canvas-height)"));
+                assert!(error
+                    .chain()
+                    .any(|source| source.is::<InvalidMeasurement>()));
             });
         }
     }

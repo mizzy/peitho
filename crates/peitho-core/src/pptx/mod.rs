@@ -16,6 +16,29 @@ pub mod test_support;
 /// One browser layout unit of tolerance for measured text ends and cross-fragment gaps.
 pub(super) const TEXT_END_TOLERANCE_PX: f64 = 1.0 / 64.0;
 
+/// CSS pixels to DrawingML EMU. Exported to the page's cell-frame preflight.
+pub const EMU_PER_CSS_PX: f64 = 9525.0;
+/// Negative first-line gaps strictly inside this interval round to zero at the
+/// measurement seam; TextMeasurement.inspect and finish share this boundary.
+pub const CELL_PADDING_ROUNDING_PX: f64 = 1.0 / 32.0;
+
+#[cfg(test)]
+mod text_geometry_bindings {
+    #[test]
+    fn export_bindings_pptxtextgeometry() {
+        // ts-rs exports types, so these values use the same test lifecycle and
+        // configured export directory, including `cargo test export_bindings`.
+        let path = ts_rs::Config::from_env()
+            .out_dir()
+            .join("../../bindings/PptxTextGeometry.ts");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, format!(
+            "// Generated from peitho-core::pptx. Do not edit manually.\nexport const EMU_PER_CSS_PX = {};\nexport const CELL_PADDING_ROUNDING_PX = {};\n",
+            super::EMU_PER_CSS_PX, super::CELL_PADDING_ROUNDING_PX,
+        )).unwrap();
+    }
+}
+
 /// Placeholder kinds that can originate in an HTML slot. Page numbers have a
 /// separate measured path and cannot enter slot derivation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -53,6 +53,11 @@ ECMA-376 schemas in CI plus a LibreOffice visual E2E.
    rasterized per element by Chrome and placed as pictures at their measured
    rect. Every rasterization is listed as a `note:` at export time (never
    silent). Tables, footnotes, blockquotes, lists, and code stay editable text.
+   Amended 2026-12-05 (Issue #808): a fragment of any kind that the page
+   cannot measure as native content is rasterized alone, with a `note:`
+   naming the reason, and a fragment the layout's CSS hides exports nothing,
+   with a `note:`. Design record:
+   `docs/plans/2026-12-05-pptx-fragment-fallback.md`.
 2. **Reveal steps** follow `public_reveal`, exactly like PDF export: `final`
    (default) emits one fully revealed slide per Peitho slide; `steps` emits one
    pptx slide per step position 0..N. No new frontmatter key.
@@ -184,7 +189,8 @@ MeasuredFragment{ id, rect, box: BoxStyle, content: MeasuredContent, decorations
 BoxStyle        { fill: Option<MeasuredColor>, border: Option<MeasuredBorder>, radiusPx, ownership: Shape | Background }
 MeasuredBorder  { color: MeasuredColor, widthPx }
 MeasuredColor   { r, g, b, a }   // sRGB 8-bit channels, alpha 0..=1, normalized by the page script
-MeasuredContent = Text { paragraphs, textEndPx } | Table { columns, rows } | Picture { src } | Raster
+MeasuredContent = Text { paragraphs, textEndPx } | Table { columns, rows } | Picture { src } | Raster { reason: Option<RasterReason> } | SlotRaster | Hidden
+RasterReason    = Table(TableRasterReason) | Fragment(FragmentRasterReason)
 MeasuredParagraph { align: Left | Center | Right | Justify, level, list: Option<ListMarker>, marginLeftPx, marginRightPx, softWrapped, spaceBeforePx, linePitchPx, runs }
 MeasuredRun     { text, style: MeasuredRunStyle, href: Option<String>, breakBefore }
 MeasuredRunStyle{ fontFamily (CSS computed list), sizePx, color, bold, italic, underline, strike,
@@ -291,7 +297,10 @@ Contract decisions fixed here because `bindings/` freezes them (design review
   `marL/marT/marR/marB`.
 - **Fonts are resolved, not guessed.** See "Fonts".
 
-`Raster` carries no data; the CLI captures it by `id` with a clipped screenshot.
+`Raster` carries only its reason; the CLI captures it by `id` with a clipped
+screenshot. `SlotRaster` marks a fragment of an `inline` slot that is exported
+as one picture of the whole slot (`MeasuredSlot.raster`); `Hidden` marks a
+fragment the layout's CSS does not paint, which exports nothing.
 Code fragments are `Text` whose runs carry the computed color of each `hl-*`
 span (syntax highlighting is reproduced as per-run color, never an image);
 stepped/static code emphasis is whatever the computed style is at that page's

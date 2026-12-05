@@ -10,6 +10,10 @@ use tempfile::tempdir;
 
 mod util;
 
+#[allow(clippy::result_large_err)]
+#[path = "../../peitho-core/tests/support/pptx_measure.rs"]
+mod measurement_fixtures;
+
 #[allow(dead_code)]
 #[path = "../../peitho-core/tests/support/pptx_package.rs"]
 mod pptx_package_support;
@@ -223,7 +227,7 @@ fn package_xml(bytes: &[u8]) -> BTreeMap<String, String> {
         .filter_map(|index| {
             let mut part = zip.by_index(index).unwrap();
             let name = part.name().to_owned();
-            if !name.ends_with(".xml") {
+            if !name.ends_with(".xml") && !name.ends_with(".rels") {
                 return None;
             }
             let mut text = String::new();
@@ -234,10 +238,33 @@ fn package_xml(bytes: &[u8]) -> BTreeMap<String, String> {
 }
 
 fn slides(parts: &BTreeMap<String, String>) -> impl Iterator<Item = &str> {
-    parts
+    let mut slides: Vec<_> = parts
         .iter()
-        .filter(|(path, _)| path.starts_with("ppt/slides/slide") && path.ends_with(".xml"))
-        .map(|(_, xml)| xml.as_str())
+        .filter_map(|(path, xml)| {
+            let number = path
+                .strip_prefix("ppt/slides/slide")?
+                .strip_suffix(".xml")?
+                .parse::<usize>()
+                .ok()?;
+            Some((number, xml.as_str()))
+        })
+        .collect();
+    slides.sort_unstable_by_key(|(number, _)| *number);
+    slides.into_iter().map(|(_, xml)| xml)
+}
+
+#[test]
+fn slides_are_returned_in_presentation_order() {
+    let parts = BTreeMap::from([
+        ("ppt/slides/slide1.xml".into(), "first".into()),
+        ("ppt/slides/slide10.xml".into(), "tenth".into()),
+        ("ppt/slides/slide2.xml".into(), "second".into()),
+        ("ppt/slides/_rels/slide1.xml.rels".into(), "rels".into()),
+    ]);
+    assert_eq!(
+        slides(&parts).collect::<Vec<_>>(),
+        ["first", "second", "tenth"]
+    );
 }
 
 #[test]
@@ -366,4 +393,963 @@ fn export_pptx_public_filtering_retains_skipped_slides() {
     let text = slides(&parts).collect::<String>();
     assert!(text.contains("Published") && text.contains("Skipped"));
     assert!(!text.contains("Draft") && !text.contains("Live only"));
+}
+
+#[test]
+#[ignore = "requires real Chrome"]
+fn export_pptx_falls_back_per_fragment_and_reports_each_logical_fragment_once() {
+    let chrome = util::test_chrome_path().expect("Chrome is required for fragment fallback test");
+    let dir = tempdir().unwrap();
+    let output = dir.path().join("fallback.pptx");
+    let result = Command::cargo_bin("peitho")
+        .unwrap()
+        .env("PEITHO_CHROME_PATH", chrome)
+        .args(["export", "pptx"])
+        .arg(
+            util::workspace_root()
+                .join("crates/peitho/tests/fixtures/pptx-fragment-fallback/deck.md"),
+        )
+        .arg("-o")
+        .arg(&output)
+        .assert()
+        .success();
+    let bytes = fs::read(output).unwrap();
+    pptx_package_support::assert_package_valid_with(&bytes, &pptx_package_support::schema_root())
+        .unwrap();
+    let parts = package_xml(&bytes);
+    let slides: Vec<_> = slides(&parts).collect();
+    assert_eq!(slides.len(), 10);
+    for slide in &slides[..2] {
+        let doc = roxmltree::Document::parse(slide).unwrap();
+        assert_eq!(
+            doc.descendants().filter(|n| n.has_tag_name("pic")).count(),
+            1
+        );
+        assert!(slide.contains("Other text stays editable."));
+        assert!(!doc
+            .descendants()
+            .filter(|node| node.has_tag_name("t"))
+            .any(|node| node
+                .text()
+                .is_some_and(|text| text.contains("The marker stays visible."))));
+        assert_eq!(
+            doc.descendants()
+                .filter(|node| node.has_tag_name("pic"))
+                .flat_map(|node| node.descendants())
+                .filter(|node| node.has_tag_name("cNvPr")
+                    && node.attribute("descr") == Some("The marker stays visible."))
+                .count(),
+            1
+        );
+    }
+    for slide in &slides[2..] {
+        let doc = roxmltree::Document::parse(slide).unwrap();
+        assert_eq!(
+            doc.descendants().filter(|n| n.has_tag_name("pic")).count(),
+            0
+        );
+        assert!(!slide.contains("Hidden source code"));
+        assert!(!doc.descendants().any(|n| n.has_tag_name("cNvPr")
+            && n.attribute("name")
+                .is_some_and(|name| name.contains("code:0"))));
+        assert!(slide.contains("The replacement chart is layout content."));
+    }
+    let stderr = String::from_utf8_lossy(&result.get_output().stderr);
+    for (key, identity, reason) in [
+        ("svg-marker", "fragment 'body:0'", "embedded <svg>"),
+        (
+            "hidden-code",
+            "fragment 'code:0'",
+            "hidden by the layout's CSS and was not exported",
+        ),
+        (
+            "hidden-code-zero-size",
+            "fragment 'code:0'",
+            "hidden by the layout's CSS and was not exported",
+        ),
+        (
+            "hidden-code-visibility",
+            "fragment 'code:0'",
+            "hidden by the layout's CSS and was not exported",
+        ),
+        (
+            "hidden-code-opacity",
+            "fragment 'code:0'",
+            "hidden by the layout's CSS and was not exported",
+        ),
+    ] {
+        let notes: Vec<_> = stderr
+            .lines()
+            .filter(|line| {
+                line.starts_with("note:")
+                    && line.contains(&format!("slide '{key}'"))
+                    && line.contains(identity)
+                    && line.contains(reason)
+            })
+            .collect();
+        assert_eq!(notes.len(), 1, "{key}: {stderr}");
+    }
+}
+
+#[test]
+#[ignore = "requires real Chrome and xmllint"]
+fn export_pptx_live_showcase_reports_hidden_code_once_and_keeps_other_slides_editable() {
+    let chrome = util::test_chrome_path().expect("Chrome is required for live-showcase test");
+    let dir = tempdir().unwrap();
+    let output = dir.path().join("live-showcase.pptx");
+    let result = Command::cargo_bin("peitho")
+        .unwrap()
+        .env("PEITHO_CHROME_PATH", chrome)
+        .args(["export", "pptx"])
+        .arg(util::workspace_root().join("examples/live-showcase/deck.md"))
+        .arg("-o")
+        .arg(&output)
+        .assert()
+        .success();
+    let bytes = fs::read(output).unwrap();
+    pptx_package_support::assert_package_valid_with(&bytes, &pptx_package_support::schema_root())
+        .unwrap();
+    let parts = package_xml(&bytes);
+    let slides: Vec<_> = slides(&parts).collect();
+    assert_eq!(slides.len(), 4);
+    for (slide, title) in slides.iter().zip([
+        "Slides that move",
+        "Stars over the year",
+        "Run it on stage",
+        "How it works",
+    ]) {
+        let doc = roxmltree::Document::parse(slide).unwrap();
+        assert!(
+            doc.descendants()
+                .filter(|n| n.has_tag_name("t"))
+                .any(|n| n.text() == Some(title)),
+            "{slide}"
+        );
+    }
+    assert!(slides[0].contains("Markdown content, layout scripts, no framework."));
+    assert!(slides[2].contains("function"));
+    assert!(slides[3].contains("The Markdown holds only content"));
+    let stderr = String::from_utf8_lossy(&result.get_output().stderr);
+    assert_eq!(
+        stderr
+            .lines()
+            .filter(|line| line.starts_with("note:")
+                && line.contains("hidden by the layout's CSS and was not exported"))
+            .count(),
+        1,
+        "{stderr}"
+    );
+    assert!(!stderr.contains("no slide fills this slot"), "{stderr}");
+}
+
+struct RasterPixels {
+    left: f64,
+    top: f64,
+    width: f64,
+    height: f64,
+    info: png::OutputInfo,
+    pixels: Vec<u8>,
+}
+
+fn raster_pixels(
+    bytes: &[u8],
+    parts: &BTreeMap<String, String>,
+    picture: roxmltree::Node<'_, '_>,
+    slide: usize,
+) -> RasterPixels {
+    let transform = picture
+        .descendants()
+        .find(|n| n.has_tag_name("xfrm"))
+        .unwrap();
+    let off = transform
+        .children()
+        .find(|n| n.has_tag_name("off"))
+        .unwrap();
+    let ext = transform
+        .children()
+        .find(|n| n.has_tag_name("ext"))
+        .unwrap();
+    let px = |node: roxmltree::Node<'_, '_>, attr| {
+        node.attribute(attr).unwrap().parse::<f64>().unwrap() / 9525.0
+    };
+    let (left, top, width, height) = (px(off, "x"), px(off, "y"), px(ext, "cx"), px(ext, "cy"));
+    let blip = picture
+        .descendants()
+        .find(|n| n.has_tag_name("blip"))
+        .unwrap();
+    let embed = blip
+        .attribute((
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+            "embed",
+        ))
+        .unwrap();
+    let relationships =
+        roxmltree::Document::parse(&parts[&format!("ppt/slides/_rels/slide{slide}.xml.rels")])
+            .unwrap();
+    let target = relationships
+        .descendants()
+        .find(|n| n.attribute("Id") == Some(embed))
+        .unwrap()
+        .attribute("Target")
+        .unwrap();
+    let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+    let mut png = Vec::new();
+    zip.by_name(&format!("ppt/{}", target.strip_prefix("../").unwrap()))
+        .unwrap()
+        .read_to_end(&mut png)
+        .unwrap();
+    decode_pixels(&png, left, top, width, height)
+}
+
+fn decode_pixels(png: &[u8], left: f64, top: f64, width: f64, height: f64) -> RasterPixels {
+    let mut decoder = png::Decoder::new(Cursor::new(png));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().unwrap();
+    let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut pixels).unwrap();
+    assert!(matches!(
+        info.color_type,
+        png::ColorType::Rgb | png::ColorType::Rgba
+    ));
+    RasterPixels {
+        left,
+        top,
+        width,
+        height,
+        info,
+        pixels,
+    }
+}
+
+// Plain screenshots use the same Rust measurement document renderer and CDP
+// capture helpers as export, before any measurement or paint isolation mutates it.
+struct PlainScreenshot {
+    pixels: RasterPixels,
+    region: peitho_core::pptx::measure::Rect,
+}
+
+fn plain_screenshot(
+    chrome: &std::path::Path,
+    deck: &peitho_core::Deck<peitho_core::Rendered>,
+    selector: &str,
+) -> PlainScreenshot {
+    use peitho::cdp::{self, CdpClient, DeviceMetrics, PngCaptureRequest, ScreenshotClip};
+    use std::{
+        process::{Child, Command as ProcessCommand, Stdio},
+        time::{Duration, Instant},
+    };
+    struct Chrome(Child);
+    impl Drop for Chrome {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let dir = tempdir().unwrap();
+    let document = dir.path().join("plain.html");
+    fs::write(
+        &document,
+        peitho_core::render_pptx_measure_document(deck).unwrap(),
+    )
+    .unwrap();
+    let profile = dir.path().join("profile");
+    let mut chrome = Chrome(
+        ProcessCommand::new(chrome)
+            .args([
+                "--headless=new",
+                "--disable-gpu",
+                "--no-sandbox",
+                "--remote-debugging-port=0",
+            ])
+            .arg(format!("--user-data-dir={}", profile.display()))
+            .arg("about:blank")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let port = cdp::wait_for_devtools_port(&profile, deadline, || {
+        assert!(
+            chrome.0.try_wait().unwrap().is_none(),
+            "Chrome exited before DevTools was ready"
+        );
+        Ok(())
+    })
+    .unwrap();
+    let url = cdp::fetch_page_websocket_url(port, deadline).unwrap();
+    let mut client = CdpClient::connect(port, &url, deadline).unwrap();
+    client.page_enable(deadline).unwrap();
+    client
+        .set_device_metrics(DeviceMetrics::new(1280, 720, 2.0).unwrap(), deadline)
+        .unwrap();
+    client
+        .page_navigate(
+            url::Url::from_file_path(&document).unwrap().as_str(),
+            deadline,
+        )
+        .unwrap();
+    cdp::wait_for_pptx_ready(&mut client, deadline).unwrap();
+    let ready: bool = client.evaluate_json(r#"(async () => {
+        await document.fonts.ready;
+        await Promise.all([...document.images].map(image => image.complete ? Promise.resolve() : new Promise((resolve, reject) => {
+            image.addEventListener('load', resolve, {once:true}); image.addEventListener('error', reject, {once:true});
+        })));
+        return true;
+    })()"#, deadline).unwrap();
+    assert!(ready);
+    let region = client
+        .evaluate_json(
+            &format!(
+                r#"(() => {{
+                const rect = document.querySelector({}).getBoundingClientRect();
+                return {{x:rect.x, y:rect.y, w:rect.width, h:rect.height}};
+            }})()"#,
+                serde_json::to_string(selector).unwrap()
+            ),
+            deadline,
+        )
+        .unwrap();
+    let png = client
+        .page_capture_screenshot(
+            PngCaptureRequest::new(ScreenshotClip::new(0.0, 0.0, 1280.0, 720.0).unwrap()),
+            deadline,
+        )
+        .unwrap();
+    PlainScreenshot {
+        pixels: decode_pixels(png.as_ref(), 0.0, 0.0, 1280.0, 720.0),
+        region,
+    }
+}
+
+impl RasterPixels {
+    fn on_white_at_device_pixel(&self, x: i32, y: i32) -> [u8; 3] {
+        // Trimming at scale 2 can yield half-CSS-pixel frames. DrawingML rounds
+        // their extents to whole EMU, at most half an EMU on each axis.
+        let rounding = 1.0 / 9525.0 + 1e-9;
+        assert!((f64::from(self.info.width) - self.width * 2.0).abs() <= rounding);
+        assert!((f64::from(self.info.height) - self.height * 2.0).abs() <= rounding);
+        let x = x - (self.left * 2.0).round() as i32;
+        let y = y - (self.top * 2.0).round() as i32;
+        if x < 0 || y < 0 || x >= self.info.width as i32 || y >= self.info.height as i32 {
+            return [255; 3];
+        }
+        let channels = self.info.color_type.samples();
+        let index = (y as usize * self.info.width as usize + x as usize) * channels;
+        let pixel = &self.pixels[index..index + channels];
+        let alpha = if channels == 4 {
+            u32::from(pixel[3])
+        } else {
+            255
+        };
+        std::array::from_fn(|channel| {
+            ((u32::from(pixel[channel]) * alpha + 255 * (255 - alpha) + 127) / 255) as u8
+        })
+    }
+}
+
+fn assert_same_ink(
+    raster: &RasterPixels,
+    plain: &RasterPixels,
+    region: peitho_core::pptx::measure::Rect,
+) {
+    assert_same_ink_with_context(raster, plain, region, "");
+}
+
+fn assert_same_ink_with_context(
+    raster: &RasterPixels,
+    plain: &RasterPixels,
+    region: peitho_core::pptx::measure::Rect,
+    context: &str,
+) {
+    let mut different = 0;
+    let mut total = 0;
+    let mut ink = 0;
+    let mut max_difference = 0;
+    for y in (region.y * 2.0).floor() as i32..((region.y + region.h) * 2.0).ceil() as i32 {
+        for x in (region.x * 2.0).floor() as i32..((region.x + region.w) * 2.0).ceil() as i32 {
+            let actual = raster.on_white_at_device_pixel(x, y);
+            let expected = plain.on_white_at_device_pixel(x, y);
+            let delta = (0..3)
+                .map(|channel| actual[channel].abs_diff(expected[channel]))
+                .max()
+                .unwrap();
+            if delta > 4 {
+                different += 1;
+            }
+            if expected.iter().any(|channel| *channel < 200) {
+                ink += 1;
+            }
+            max_difference = max_difference.max(delta);
+            total += 1;
+        }
+    }
+    let placement = (raster.left, raster.top, raster.width, raster.height);
+    assert!(ink > 100, "plain screenshot must contain ink: region={region:?}, placement={placement:?}, ink={ink}, total={total}; {context}");
+    // Permit a few antialiasing rounding differences, never a shifted or
+    // differently sized glyph. Include the area outside the PNG to detect crops.
+    assert!(different * 1000 <= total && max_difference <= 24,
+        "raster differs from plain 2x screenshot: {different}/{total} device pixels, maximum channel difference {max_difference}, region={region:?}, placement={placement:?}, plain_ink={ink}; {context}");
+}
+
+#[test]
+#[ignore = "requires real Chrome and xmllint"]
+fn export_pptx_wrapping_inline_slot_is_one_faithful_picture() {
+    assert_inline_slot_picture("", false);
+}
+
+#[test]
+#[ignore = "requires real Chrome and xmllint"]
+fn export_pptx_wrapping_inline_slot_keeps_per_line_background_boxes() {
+    assert_inline_slot_picture(".slot-title { background: #ff0; }", false);
+}
+
+#[test]
+#[ignore = "requires real Chrome and xmllint"]
+fn export_pptx_wrapping_inline_slot_captures_ancestor_gradient_text_once() {
+    assert_inline_slot_picture("h1 { background: linear-gradient(90deg, red, blue); background-clip: text; color: transparent; }", true);
+}
+
+fn assert_inline_slot_picture(extra_css: &str, emphasis: bool) -> PlainScreenshot {
+    assert_inline_slot_picture_with_static(extra_css, emphasis, false)
+}
+
+#[test]
+#[ignore = "requires real Chrome"]
+fn export_pptx_non_canvas_theme_keeps_located_size_error_and_help() {
+    assert_theme_failure(
+        ".peitho-slide { width:960px; height:540px; margin:40px auto; }",
+        &[
+            "slide 'sized' step 0",
+            "background PNG clip differs from the logical canvas",
+            "width: var(--peitho-canvas-width)",
+            "height: var(--peitho-canvas-height)",
+        ],
+    );
+}
+
+#[test]
+#[ignore = "requires real Chrome"]
+fn export_pptx_zero_height_theme_keeps_main_frame_error() {
+    // d76c2e8's slotFrame skips the content-sized absolute slot, then rejects
+    // the zero-height slide before background canvas validation is reached.
+    assert_theme_failure(
+        ".peitho-slide { position:relative; width:var(--peitho-canvas-width); height:0; min-height:0; margin:0; padding:0; border:0; } .slot-body { position:absolute; left:80px; top:200px; }",
+        &[
+            "Chrome PPTX export failed",
+            "PPTX page sized step 0 slot body: Slot has no frame ancestor inside its slide",
+        ],
+    );
+}
+
+fn assert_theme_failure(css: &str, expected_messages: &[&str]) {
+    let chrome = util::test_chrome_path().expect("Chrome is required for theme size validation");
+    let dir = tempdir().unwrap();
+    fs::create_dir(dir.path().join("layouts")).unwrap();
+    fs::create_dir(dir.path().join("css")).unwrap();
+    fs::write(
+        dir.path().join("layouts/main.html"),
+        r#"<section><slot name="body" accepts="blocks" arity="1"></slot></section>"#,
+    )
+    .unwrap();
+    fs::write(dir.path().join("css/theme.css"), css).unwrap();
+    fs::write(
+        dir.path().join("deck.md"),
+        "---\nlayouts: layouts\ncss: css\n---\n<!-- {\"key\":\"sized\"} -->\nBody.\n",
+    )
+    .unwrap();
+    let output = dir.path().join("sized.pptx");
+    let result = Command::cargo_bin("peitho")
+        .unwrap()
+        .current_dir(dir.path())
+        .env("PEITHO_CHROME_PATH", chrome)
+        .args(["export", "pptx", "deck.md", "-o"])
+        .arg(&output)
+        .assert()
+        .failure();
+    let stderr = String::from_utf8_lossy(&result.get_output().stderr);
+    for &expected in expected_messages {
+        assert!(stderr.contains(expected), "missing {expected:?}: {stderr}");
+    }
+    assert!(
+        !output.exists(),
+        "a failed theme measurement must not emit a PPTX"
+    );
+}
+
+#[test]
+#[ignore = "requires real Chrome"]
+fn export_pptx_default_theme_overflow_keeps_last_paragraph_editable_without_hidden_note() {
+    let chrome = util::test_chrome_path().expect("Chrome is required for default theme overflow");
+    let dir = tempdir().unwrap();
+    let mut markdown = String::from("<!-- {\"key\":\"overflow\"} -->\n# Overflow\n\n");
+    for index in 0..40 {
+        markdown.push_str(&format!("Overflow paragraph {index}.\n\n"));
+    }
+    let last = "Last overflowing paragraph remains editable.";
+    markdown.push_str(last);
+    markdown.push('\n');
+    fs::write(dir.path().join("deck.md"), markdown).unwrap();
+    let output = dir.path().join("overflow.pptx");
+    let result = Command::cargo_bin("peitho")
+        .unwrap()
+        .current_dir(dir.path())
+        .env("PEITHO_CHROME_PATH", chrome)
+        .args(["export", "pptx", "deck.md", "-o"])
+        .arg(&output)
+        .assert()
+        .success();
+    let parts = package_xml(&fs::read(output).unwrap());
+    let doc = roxmltree::Document::parse(&parts["ppt/slides/slide1.xml"]).unwrap();
+    assert!(doc.descendants().any(|node| node.has_tag_name("sp")
+        && node
+            .descendants()
+            .any(|child| child.has_tag_name("t") && child.text() == Some(last))));
+    let messages = format!(
+        "{}{}",
+        String::from_utf8_lossy(&result.get_output().stdout),
+        String::from_utf8_lossy(&result.get_output().stderr),
+    );
+    assert!(
+        !messages.contains("hidden by the layout's CSS"),
+        "{messages}"
+    );
+}
+
+#[test]
+#[ignore = "requires real Chrome"]
+fn export_pptx_absolute_text_escapes_static_overflow_stage_and_stays_editable() {
+    assert_editable_text_under_wrapper(
+        ".stage { overflow:hidden; border-radius:24px; } .slot-body { position:absolute; top:200px; left:80px; width:1120px; }",
+    );
+}
+
+#[test]
+#[ignore = "requires real Chrome"]
+fn export_pptx_display_contents_overflow_wrapper_keeps_editable_text() {
+    assert_editable_text_under_wrapper(
+        ".stage { display:contents; overflow:hidden; } .slot-body { position:relative; top:200px; left:80px; width:1120px; }",
+    );
+}
+
+fn assert_editable_text_under_wrapper(wrapper_css: &str) {
+    let chrome = util::test_chrome_path().expect("Chrome is required for clip ancestry validation");
+    let dir = tempdir().unwrap();
+    fs::create_dir(dir.path().join("layouts")).unwrap();
+    fs::create_dir(dir.path().join("css")).unwrap();
+    fs::write(
+        dir.path().join("layouts/main.html"),
+        r#"<section><div class="stage"><slot name="body" accepts="blocks" arity="1..*"></slot></div></section>"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("css/theme.css"),
+        format!(".peitho-slide {{ position:relative; width:var(--peitho-canvas-width); height:var(--peitho-canvas-height); margin:0; padding:0; color:black; font:20px/30px sans-serif; }} p {{ margin:0; }} {wrapper_css}"),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("deck.md"),
+        "---\nlayouts: layouts\ncss: css\n---\n<!-- {\"key\":\"visible\"} -->\nVisible editable text.\n",
+    )
+    .unwrap();
+    let output = dir.path().join("visible.pptx");
+    let result = Command::cargo_bin("peitho")
+        .unwrap()
+        .current_dir(dir.path())
+        .env("PEITHO_CHROME_PATH", chrome)
+        .args(["export", "pptx", "deck.md", "-o"])
+        .arg(&output)
+        .assert()
+        .success();
+    let parts = package_xml(&fs::read(output).unwrap());
+    let doc = roxmltree::Document::parse(&parts["ppt/slides/slide1.xml"]).unwrap();
+    assert!(doc.descendants().any(|node| node.has_tag_name("sp")
+        && node.descendants().any(
+            |child| child.has_tag_name("t") && child.text() == Some("Visible editable text.")
+        )));
+    let stderr = String::from_utf8_lossy(&result.get_output().stderr);
+    assert!(!stderr.contains("hidden by the layout's CSS"), "{stderr}");
+    assert!(!stderr.contains("was exported as an image"), "{stderr}");
+}
+
+#[test]
+#[ignore = "requires real Chrome and xmllint"]
+fn export_pptx_css_clipped_native_image_keeps_main_terminal_note() {
+    let chrome = util::test_chrome_path().expect("Chrome is required for the legacy image note");
+    let dir = tempdir().unwrap();
+    fs::create_dir(dir.path().join("layouts")).unwrap();
+    fs::create_dir(dir.path().join("css")).unwrap();
+    fs::write(
+        dir.path().join("layouts/main.html"),
+        r#"<section><slot name="image" accepts="image" arity="1"></slot></section>"#,
+    )
+    .unwrap();
+    fs::write(dir.path().join("css/theme.css"),
+        ".peitho-slide { width:var(--peitho-canvas-width); height:var(--peitho-canvas-height); } img { width:200px; height:100px; clip-path:inset(10px); }").unwrap();
+    fs::write(
+        dir.path().join("picture.png"),
+        measurement_fixtures::capture_png(20, 20, false).bytes(),
+    )
+    .unwrap();
+    fs::write(dir.path().join("deck.md"),
+        "---\nlayouts: layouts\ncss: css\n---\n::: {slot=image}\n\n![Clipped image](picture.png)\n\n:::\n").unwrap();
+    let output = dir.path().join("clipped.pptx");
+    let result = Command::cargo_bin("peitho")
+        .unwrap()
+        .current_dir(dir.path())
+        .env("PEITHO_CHROME_PATH", chrome)
+        .args(["export", "pptx", "deck.md", "-o"])
+        .arg(&output)
+        .assert()
+        .success();
+    let stderr = String::from_utf8_lossy(&result.get_output().stderr);
+    let notes: Vec<_> = stderr
+        .lines()
+        .filter(|line| {
+            line.starts_with("note:")
+                && line.contains("fragment 'image:0'")
+                && line.contains("content is rasterized as a picture")
+        })
+        .collect();
+    assert_eq!(notes.len(), 1, "{stderr}");
+    assert!(
+        !stderr.contains("content was exported as an image because"),
+        "{stderr}"
+    );
+    let bytes = fs::read(output).unwrap();
+    pptx_package_support::assert_package_valid_with(&bytes, &pptx_package_support::schema_root())
+        .unwrap();
+    let parts = package_xml(&bytes);
+    let doc = roxmltree::Document::parse(&parts["ppt/slides/slide1.xml"]).unwrap();
+    assert_eq!(
+        doc.descendants()
+            .filter(|node| node.has_tag_name("pic"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+#[ignore = "requires real Chrome and xmllint"]
+fn export_pptx_slot_raster_discards_ancestor_text_decorators() {
+    assert_inline_slot_picture_with_static("h1 { text-decoration: underline; }", false, true);
+}
+
+fn assert_inline_slot_picture_with_static(
+    extra_css: &str,
+    emphasis: bool,
+    static_text: bool,
+) -> PlainScreenshot {
+    let chrome = util::test_chrome_path().expect("Chrome is required for inline slot pixels");
+    let dir = tempdir().unwrap();
+    fs::create_dir(dir.path().join("layouts")).unwrap();
+    fs::create_dir(dir.path().join("css")).unwrap();
+    let layout = format!(
+        r#"<section><h1>{}<slot name="title" accepts="inline" arity="0..*"></slot></h1></section>"#,
+        if static_text { "Static " } else { "" }
+    );
+    let css = r#"
+.peitho-slide { position:relative; width:var(--peitho-canvas-width); height:var(--peitho-canvas-height); display:block; padding:0; background:white; color:black; font:20px/40px monospace; }
+h1 { position:absolute; left:100px; top:100px; width:300px; margin:0; font:20px/40px monospace; }
+"#;
+    let css = format!("{css}\n{extra_css}");
+    fs::write(dir.path().join("layouts/main.html"), &layout).unwrap();
+    fs::write(dir.path().join("css/theme.css"), &css).unwrap();
+    let second = "A long second heading that wraps across several lines";
+    let first = if emphasis { "First *em*" } else { "First" };
+    let markdown = format!("---\nlayouts: layouts\ncss: css\n---\n::: {{slot=title}}\n\n# {first}\n\n## {second}\n\n:::\n");
+    fs::write(dir.path().join("deck.md"), &markdown).unwrap();
+    let output = dir.path().join("inline.pptx");
+    let result = Command::cargo_bin("peitho")
+        .unwrap()
+        .current_dir(dir.path())
+        .env("PEITHO_CHROME_PATH", &chrome)
+        .args(["export", "pptx", "deck.md", "-o"])
+        .arg(&output)
+        .assert()
+        .success();
+    let bytes = fs::read(output).unwrap();
+    pptx_package_support::assert_package_valid_with(&bytes, &pptx_package_support::schema_root())
+        .unwrap();
+    let parts = package_xml(&bytes);
+    let doc = roxmltree::Document::parse(&parts["ppt/slides/slide1.xml"]).unwrap();
+    assert!(!doc.descendants().any(|node| node.has_tag_name("t")));
+    let pictures: Vec<_> = doc
+        .descendants()
+        .filter(|node| node.has_tag_name("pic"))
+        .collect();
+    assert_eq!(pictures.len(), 1);
+    assert!(
+        !doc.descendants().any(|node| node.has_tag_name("sp")),
+        "slot paint must not emit extra rectangle shapes"
+    );
+    let first_plain = if emphasis { "First em" } else { "First" };
+    let alt = format!("{first_plain}\n{second}");
+    assert!(pictures[0]
+        .descendants()
+        .any(|node| node.has_tag_name("cNvPr") && node.attribute("descr") == Some(alt.as_str())));
+    let stderr = String::from_utf8_lossy(&result.get_output().stderr);
+    let notes: Vec<_> = stderr
+        .lines()
+        .filter(|line| {
+            line.starts_with("note:") && line.contains("whole slot was exported as one image")
+        })
+        .collect();
+    assert_eq!(notes.len(), 1, "{stderr}");
+    assert!(
+        notes[0].contains("title:1")
+            && notes[0].contains("mid-line")
+            && notes[0].contains("whole slot was exported as one image"),
+        "{stderr}"
+    );
+    let raster = raster_pixels(&bytes, &parts, pictures[0], 1);
+    let deck =
+        measurement_fixtures::render_with_layout_sources(&markdown, &css, &[("main", &layout)]);
+    let plain = plain_screenshot(&chrome, &deck, "[data-peitho-slot=title]");
+    // Wrapped lines below the static prefix contain only slot content. Compare
+    // their underline/glyph pixels and ensure the background does not duplicate
+    // them; the prefix's underline must remain layout-owned on the first line.
+    let region = if static_text {
+        peitho_core::pptx::measure::Rect {
+            y: plain.region.y + 40.0,
+            h: plain.region.h - 40.0,
+            ..plain.region
+        }
+    } else {
+        plain.region
+    };
+    assert_same_ink(&raster, &plain.pixels, region);
+    assert_blank_package_backgrounds(&bytes, region);
+    plain
+}
+
+#[test]
+#[ignore = "requires real Chrome and xmllint"]
+fn export_pptx_raster_list_item_keeps_outside_marker_ink() {
+    let chrome = util::test_chrome_path().expect("Chrome is required for raster marker pixels");
+    let dir = tempdir().unwrap();
+    let output = dir.path().join("list.pptx");
+    let fixture =
+        util::workspace_root().join("crates/peitho/tests/fixtures/pptx-fragment-fallback");
+    Command::cargo_bin("peitho")
+        .unwrap()
+        .env("PEITHO_CHROME_PATH", &chrome)
+        .args(["export", "pptx"])
+        .arg(fixture.join("list.md"))
+        .arg("-o")
+        .arg(&output)
+        .assert()
+        .success();
+    let bytes = fs::read(output).unwrap();
+    pptx_package_support::assert_package_valid_with(&bytes, &pptx_package_support::schema_root())
+        .unwrap();
+    let parts = package_xml(&bytes);
+    let doc = roxmltree::Document::parse(&parts["ppt/slides/slide1.xml"]).unwrap();
+    assert!(!doc
+        .descendants()
+        .filter(|node| node.has_tag_name("t"))
+        .any(|node| matches!(node.text(), Some("One" | "Two"))));
+    let pictures: Vec<_> = doc
+        .descendants()
+        .filter(|node| node.has_tag_name("pic"))
+        .collect();
+    assert_eq!(pictures.len(), 1);
+    let raster = raster_pixels(&bytes, &parts, pictures[0], 1);
+    let markdown = fs::read_to_string(fixture.join("list.md")).unwrap();
+    let layout = fs::read_to_string(fixture.join("layouts/list.html")).unwrap();
+    let deck = measurement_fixtures::render_with_layout_sources(
+        &markdown,
+        include_str!("../../../themes/base.css"),
+        &[("list", &layout)],
+    );
+    let plain = plain_screenshot(&chrome, &deck, ".items");
+    let region = peitho_core::pptx::measure::Rect {
+        x: plain.region.x - 40.0,
+        w: plain.region.w + 40.0,
+        ..plain.region
+    };
+    assert_same_ink(&raster, &plain.pixels, region);
+    assert!(
+        raster.width <= plain.region.w + 40.0 + 2.0 && raster.height <= plain.region.h + 2.0,
+        "raster {}x{} exceeds list region {:?} plus marker column",
+        raster.width,
+        raster.height,
+        plain.region
+    );
+    // Device pixels at scale 2, strictly left of the rendered list's box.
+    let marker_right = (plain.region.x * 2.0) as i32;
+    let list_top = (plain.region.y * 2.0) as i32;
+    for row in 0..2 {
+        let top = list_top + row * 80 + 20;
+        let bottom = list_top + (row + 1) * 80;
+        let marker_ink = |pixels: &RasterPixels| {
+            (top..bottom)
+                .flat_map(|y| (marker_right - 40..marker_right).map(move |x| (x, y)))
+                .filter(|&(x, y)| {
+                    pixels
+                        .on_white_at_device_pixel(x, y)
+                        .iter()
+                        .all(|channel| *channel < 100)
+                })
+                .count()
+        };
+        let plain_ink = marker_ink(&plain.pixels);
+        let raster_ink = marker_ink(&raster);
+        assert!(
+            plain_ink > 5,
+            "plain screenshot has no outside marker ink at device y={top}..{bottom}: {plain_ink}"
+        );
+        assert_eq!(
+            raster_ink, plain_ink,
+            "outside marker ink differs from the plain screenshot at device y={top}..{bottom}"
+        );
+    }
+}
+
+// The test decks have a white layout background. Any title pixels left in a
+// full-page PNG would double the slot glyphs when the picture is composited.
+fn assert_blank_package_backgrounds(bytes: &[u8], region: peitho_core::pptx::measure::Rect) {
+    let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+    let mut backgrounds = 0;
+    for index in 0..zip.len() {
+        let mut entry = zip.by_index(index).unwrap();
+        if !entry.name().starts_with("ppt/media/") || !entry.name().ends_with(".png") {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes).unwrap();
+        let pixels = decode_pixels(&bytes, 0.0, 0.0, 1280.0, 720.0);
+        if (pixels.info.width, pixels.info.height) != (2560, 1440) {
+            continue;
+        }
+        backgrounds += 1;
+        for y in (region.y * 2.0).floor() as i32..((region.y + region.h) * 2.0).ceil() as i32 {
+            for x in (region.x * 2.0).floor() as i32..((region.x + region.w) * 2.0).ceil() as i32 {
+                assert_eq!(
+                    pixels.on_white_at_device_pixel(x, y),
+                    [255; 3],
+                    "slot ink remained in background at {x},{y}"
+                );
+            }
+        }
+    }
+    assert!(backgrounds > 0);
+}
+
+#[test]
+#[ignore = "requires real Chrome and xmllint"]
+fn export_pptx_decimal_leading_zero_markers_are_complete_and_tightly_trimmed() {
+    let chrome = util::test_chrome_path().expect("Chrome is required for marker trimming");
+    let dir = tempdir().unwrap();
+    fs::create_dir(dir.path().join("layouts")).unwrap();
+    fs::create_dir(dir.path().join("css")).unwrap();
+    let layout = r#"<section><div class="items"><slot name="items" accepts="list" arity="1"></slot></div>
+<script>{
+ const root = document.currentScript.closest('section');
+ const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+ svg.setAttribute('width', '20'); svg.setAttribute('height', '10');
+ svg.innerHTML = '<path d="M0 5 L20 5" stroke="red" stroke-width="4"/>';
+ root.querySelector('li').append(svg);
+}</script></section>"#;
+    let css = ".peitho-slide { position:relative; width:var(--peitho-canvas-width); height:var(--peitho-canvas-height); background:white; color:black; font:20px/40px monospace; } .items { position:absolute; left:120px; top:80px; width:300px; } .items ol { margin:0; padding-left:0; list-style: decimal-leading-zero outside; }";
+    fs::write(dir.path().join("layouts/main.html"), layout).unwrap();
+    fs::write(dir.path().join("css/theme.css"), css).unwrap();
+    let items = (1..=12)
+        .map(|i| format!("{i}. Item {i}\n"))
+        .collect::<String>();
+    let markdown =
+        format!("---\nlayouts: layouts\ncss: css\n---\n::: {{slot=items}}\n\n{items}\n:::\n");
+    fs::write(dir.path().join("deck.md"), &markdown).unwrap();
+    let output = dir.path().join("markers.pptx");
+    Command::cargo_bin("peitho")
+        .unwrap()
+        .current_dir(dir.path())
+        .env("PEITHO_CHROME_PATH", &chrome)
+        .args(["export", "pptx", "deck.md", "-o"])
+        .arg(&output)
+        .assert()
+        .success();
+    let bytes = fs::read(&output).unwrap();
+    pptx_package_support::assert_package_valid_with(&bytes, &pptx_package_support::schema_root())
+        .unwrap();
+    let parts = package_xml(&bytes);
+    let doc = roxmltree::Document::parse(&parts["ppt/slides/slide1.xml"]).unwrap();
+    let pictures = doc
+        .descendants()
+        .filter(|n| n.has_tag_name("pic"))
+        .collect::<Vec<_>>();
+    let deck =
+        measurement_fixtures::render_with_layout_sources(&markdown, css, &[("main", layout)]);
+    let plain = plain_screenshot(&chrome, &deck, ".items");
+    let region = peitho_core::pptx::measure::Rect {
+        x: plain.region.x - 80.0,
+        w: plain.region.w + 80.0,
+        ..plain.region
+    };
+    // Keep the original hand-computed tenth-marker window and threshold. If
+    // Chrome itself paints no ink here, report that explicitly instead of
+    // blaming the crop. A single run shows both captures' counts and placement.
+    let window = (
+        (plain.region.x * 2.0) as i32 - 100,
+        (plain.region.y * 2.0) as i32 + 9 * 80,
+        (plain.region.x * 2.0) as i32,
+        (plain.region.y * 2.0) as i32 + 10 * 80,
+    );
+    let ink_in_window = |pixels: &RasterPixels| {
+        (window.1..window.3)
+            .flat_map(|y| (window.0..window.2).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                pixels
+                    .on_white_at_device_pixel(x, y)
+                    .iter()
+                    .any(|c| *c < 100)
+            })
+            .count()
+    };
+    let plain_ink = ink_in_window(&plain.pixels);
+    assert_eq!(pictures.len(), 1,
+        "region={region:?}, source_region={:?}, window={window:?}, threshold=100, scale=2, plain_ink={plain_ink}, raster_ink=unavailable, placement=unavailable: expected one picture", plain.region);
+    let raster = raster_pixels(&bytes, &parts, pictures[0], 1);
+    let raster_ink = ink_in_window(&raster);
+    let placement = (raster.left, raster.top, raster.width, raster.height);
+    let context = format!("region={region:?}, source_region={:?}, window={window:?}, threshold=100, scale=2, plain_ink={plain_ink}, raster_ink={raster_ink}, placement={placement:?}, png={}x{}", plain.region, raster.info.width, raster.info.height);
+    assert!(
+        plain_ink > 0,
+        "plain screenshot has no 10. marker ink in the assertion window; {context}"
+    );
+    assert_eq!(
+        raster_ink, plain_ink,
+        "10. marker ink differs from the plain screenshot; {context}"
+    );
+    assert_same_ink_with_context(&raster, &plain.pixels, region, &context);
+    let channels = raster.info.color_type.samples();
+    assert_eq!(channels, 4, "expected RGBA capture; {context}");
+    let (mut left, mut top, mut right, mut bottom) = (raster.info.width, raster.info.height, 0, 0);
+    for (index, pixel) in raster.pixels.chunks_exact(channels).enumerate() {
+        if pixel[3] == 0 {
+            continue;
+        }
+        let x = index as u32 % raster.info.width;
+        let y = index as u32 / raster.info.width;
+        left = left.min(x);
+        top = top.min(y);
+        right = right.max(x + 1);
+        bottom = bottom.max(y + 1);
+    }
+    let bounds = (left, top, right, bottom);
+    let horizontal_slack = raster.width - f64::from(right - left) / 2.0;
+    let vertical_slack = raster.height - f64::from(bottom - top) / 2.0;
+    assert!(
+        horizontal_slack <= 2.0,
+        "horizontal slack={horizontal_slack}, bounds={bounds:?}; {context}"
+    );
+    assert!(
+        vertical_slack <= 2.0,
+        "vertical slack={vertical_slack}, bounds={bounds:?}; {context}"
+    );
+    assert_eq!(
+        (left, top, right, bottom),
+        (0, 0, raster.info.width, raster.info.height),
+        "alpha bounds={bounds:?} must reach every PNG edge; {context}"
+    );
 }

@@ -591,7 +591,7 @@ fn pptx_mixed_slots_preserve_chrome_frames_anchors_and_source_order() {
                 let content = &measured.pages[0].slots.iter().flat_map(|s| &s.fragments)
                     .find(|f| f.id == id).unwrap().content;
                 assert_eq!(serde_json::to_value(content).unwrap(),
-                    serde_json::json!({"kind":"raster", "tableReason":"unsupportedCellBorders"}), "{id}");
+                    serde_json::json!({"kind":"raster", "reason":{"kind":"table","reason":"unsupportedCellBorders"}}), "{id}");
             }
             let table = &facts[2];
             assert!(
@@ -1085,7 +1085,8 @@ fn pptx_plan_dump() {
                                         .flat_map(|row| row.cells())
                                         .flat_map(|cell| cell.paragraphs())
                                         .collect(),
-                                    FontResolvedContent::FramelessText
+                                    FontResolvedContent::Hidden
+                                    | FontResolvedContent::FramelessText
                                     | FontResolvedContent::Picture { .. }
                                     | FontResolvedContent::Raster { .. } => Vec::new(),
                                 };
@@ -1819,7 +1820,7 @@ pub(super) fn run_capture_plan() {
         let japanese = font.east_asian.as_ref().expect("Japanese uses a separate probe");
         assert_ne!(japanese.family, font.latin.family);
         assert!(!japanese.custom);
-        assert!(captured.diagnostics().iter().any(|d| matches!(d.kind, DiagnosticKind::RasterizedFragment)));
+        assert!(captured.diagnostics().iter().any(|d| matches!(d.kind, DiagnosticKind::RasterizedFragment { .. })));
         assert!(captured.diagnostics().iter().any(|d| matches!(d.kind, DiagnosticKind::Decoration {..})));
         assert!(captured.diagnostics().iter().any(|d| matches!(&d.kind, DiagnosticKind::CustomFont {family} if family == "Playfair Display")));
         let discarded: String = client.evaluate_json("location.href", deadline)?;

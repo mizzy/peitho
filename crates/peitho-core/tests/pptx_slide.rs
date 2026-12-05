@@ -1446,7 +1446,7 @@ fn pptx_converted_image_slots_require_every_planned_capture_and_report_notes() {
     let notes: Vec<_> = captured
         .diagnostics()
         .iter()
-        .filter(|d| d.kind == DiagnosticKind::RasterizedFragment)
+        .filter(|d| matches!(d.kind, DiagnosticKind::RasterizedFragment { .. }))
         .collect();
     assert_eq!(notes.len(), 3);
     assert!(notes
@@ -3373,7 +3373,11 @@ fn pptx_image_set_reads_only_derived_native_fragments_and_deduplicates_sources()
         *src = "assets/0123456789abcdef-native.png".into();
     }
     measured.pages[0].slots[3].fragments[1].content =
-        peitho_core::pptx::measure::MeasuredContent::Raster { table_reason: None };
+        peitho_core::pptx::measure::MeasuredContent::Raster {
+            reason: Some(peitho_core::pptx::measure::RasterReason::Fragment(
+                peitho_core::pptx::measure::FragmentRasterReason::UnsupportedPicturePainting,
+            )),
+        };
     let derived = derive(&source, &measured);
     let mut reads = Vec::new();
     let images = test_support::load_images(&derived, |src| {

@@ -32,6 +32,10 @@ pub struct PngImage {
 impl PngImage {
     pub fn decode(bytes: Vec<u8>) -> Result<Self, InvalidPng> {
         let decoded = DecodedPixels::decode(&bytes)?;
+        Ok(Self::from_decoded(bytes, &decoded))
+    }
+
+    fn from_decoded(bytes: Vec<u8>, decoded: &DecodedPixels) -> Self {
         let mut hasher = Sha256::new();
         hasher.update(decoded.width.to_be_bytes());
         hasher.update(decoded.height.to_be_bytes());
@@ -46,12 +50,12 @@ impl PngImage {
             }
         }
         hasher.update(&normalized);
-        Ok(Self {
+        Self {
             bytes,
             width: decoded.width,
             height: decoded.height,
             hash: PixelHash(hasher.finalize().into()),
-        })
+        }
     }
 
     pub fn width(&self) -> u32 {
@@ -70,6 +74,109 @@ impl PngImage {
     /// Other captures retain neither decoded pixels nor a pixel histogram.
     pub(crate) fn decoded_pixels(&self) -> Result<DecodedPixels, InvalidPng> {
         DecodedPixels::decode(&self.bytes)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PixelBounds {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Decoded conservative captures have no PngImage/placement accessor. They must
+/// consume trim() before crossing into the placed-image type.
+#[derive(Clone, Debug)]
+pub(super) struct UntrimmedPng(DecodedPixels);
+
+impl UntrimmedPng {
+    pub fn decode(bytes: Vec<u8>) -> Result<Self, InvalidPng> {
+        DecodedPixels::decode(&bytes).map(Self)
+    }
+
+    pub(super) fn dimensions(&self) -> (u32, u32) {
+        (self.0.width, self.0.height)
+    }
+
+    pub(super) fn trim(self) -> Result<(PngImage, PixelBounds), InvalidPng> {
+        let mut pixels = self.0;
+        let mut left = pixels.width;
+        let mut top = pixels.height;
+        let (mut right, mut bottom) = (0, 0);
+        for (index, rgba) in pixels.rgba().enumerate() {
+            if rgba[3] == 0 {
+                continue;
+            }
+            let x = (index % pixels.width as usize) as u32;
+            let y = (index / pixels.width as usize) as u32;
+            left = left.min(x);
+            top = top.min(y);
+            right = right.max(x + 1);
+            bottom = bottom.max(y + 1);
+        }
+        if right <= left || bottom <= top {
+            return Err(InvalidPng(
+                "conservative raster capture is fully transparent".into(),
+            ));
+        }
+        let bounds = PixelBounds {
+            x: left,
+            y: top,
+            width: right - left,
+            height: bottom - top,
+        };
+        let stride = pixels.color_type.samples() * pixels.sample_bytes;
+        let mut cropped =
+            Vec::with_capacity(bounds.width as usize * bounds.height as usize * stride);
+        for y in top..bottom {
+            let start = (y as usize * pixels.width as usize + left as usize) * stride;
+            cropped.extend_from_slice(&pixels.bytes[start..start + bounds.width as usize * stride]);
+        }
+        pixels.width = bounds.width;
+        pixels.height = bounds.height;
+        pixels.bytes = cropped;
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, pixels.width, pixels.height);
+            encoder.set_color(pixels.color_type);
+            encoder.set_depth(if pixels.sample_bytes == 1 {
+                png::BitDepth::Eight
+            } else {
+                png::BitDepth::Sixteen
+            });
+            let mut writer = encoder
+                .write_header()
+                .map_err(|error| InvalidPng(error.to_string()))?;
+            writer
+                .write_image_data(&pixels.bytes)
+                .map_err(|error| InvalidPng(error.to_string()))?;
+        }
+        // Hash these same decoded samples; no second decode is needed.
+        Ok((PngImage::from_decoded(bytes, &pixels), bounds))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum RasterPixels {
+    Exact(PngImage),
+    NeedsTrim(UntrimmedPng),
+}
+
+impl RasterPixels {
+    pub(super) fn decode(bytes: Vec<u8>, trim: bool) -> Result<Self, InvalidPng> {
+        if trim {
+            UntrimmedPng::decode(bytes).map(Self::NeedsTrim)
+        } else {
+            PngImage::decode(bytes).map(Self::Exact)
+        }
+    }
+
+    pub(super) fn dimensions(&self) -> (u32, u32) {
+        match self {
+            Self::Exact(png) => (png.width(), png.height()),
+            Self::NeedsTrim(png) => png.dimensions(),
+        }
     }
 }
 
@@ -222,5 +329,68 @@ mod tests {
         .bytes;
         encoded.truncate(encoded.len() - 5);
         assert!(PngImage::decode(encoded).is_err());
+    }
+
+    #[test]
+    fn conservative_raster_trims_exact_alpha_bounds_without_losing_sixteen_bit_samples() {
+        let mut bytes = Vec::new();
+        let mut pixels = vec![0; 4 * 3 * 8];
+        // Nonzero RGB with zero alpha is not ink; even alpha=1 is ink.
+        pixels[..2].copy_from_slice(&u16::MAX.to_be_bytes());
+        for (x, y, alpha) in [(1, 1, 1u16), (2, 1, 65534)] {
+            let offset = (y * 4 + x) * 8;
+            pixels[offset..offset + 8].copy_from_slice(&[
+                0x12,
+                0x34,
+                0x56,
+                0x78,
+                0x9a,
+                0xbc,
+                (alpha >> 8) as u8,
+                alpha as u8,
+            ]);
+        }
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, 4, 3);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Sixteen);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&pixels)
+                .unwrap();
+        }
+        let (trimmed, bounds) = UntrimmedPng::decode(bytes).unwrap().trim().unwrap();
+        assert_eq!(
+            bounds,
+            PixelBounds {
+                x: 1,
+                y: 1,
+                width: 2,
+                height: 1
+            }
+        );
+        assert_eq!((trimmed.width(), trimmed.height()), (2, 1));
+        assert_eq!(
+            trimmed.decoded_pixels().unwrap().rgba().collect::<Vec<_>>(),
+            [[0x1234, 0x5678, 0x9abc, 1], [0x1234, 0x5678, 0x9abc, 65534]]
+        );
+    }
+
+    #[test]
+    fn conservative_raster_rejects_fully_transparent_pixels() {
+        let image = png(
+            png::ColorType::Rgba,
+            png::BitDepth::Eight,
+            &[9, 8, 7, 0],
+            None,
+            None,
+        );
+        assert!(UntrimmedPng::decode(image.bytes)
+            .unwrap()
+            .trim()
+            .unwrap_err()
+            .to_string()
+            .contains("fully transparent"));
     }
 }

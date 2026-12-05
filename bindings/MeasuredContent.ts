@@ -3,7 +3,7 @@ import type { MeasuredCornerRadius } from "./MeasuredCornerRadius";
 import type { MeasuredParagraph } from "./MeasuredParagraph";
 import type { MeasuredRow } from "./MeasuredRow";
 import type { MeasuredSourceCrop } from "./MeasuredSourceCrop";
-import type { TableRasterReason } from "./TableRasterReason";
+import type { RasterReason } from "./RasterReason";
 
 /**
  * One IR fragment's visible content. Raster is required for Math, EmbedCard,
@@ -17,8 +17,9 @@ export type MeasuredContent = { "kind": "text",
  * Distance from the fragment rect's top to the last paragraph's last
  * line-box bottom, measured by the paragraph-end probe. Zero for no
  * paragraphs or no visible box. A frameless fragment must report no
- * paragraphs and textEndPx = 0; validation retains it as FramelessText,
- * which has no positions. Otherwise finite and at least the sum of gaps
+ * paragraphs and textEndPx = 0. Validation retains IR-empty text as
+ * FramelessText; retained text emptied by the layout becomes Hidden.
+ * Otherwise finite and at least the sum of gaps
  * and minimum text-bearing line extents, within one Chrome layout unit.
  */
 textEndPx: number, 
@@ -45,4 +46,4 @@ rows: Array<MeasuredRow>, } | { "kind": "picture",
  * Exactly the retained resolved `assets/<hash>-<name>` string.
  * Only native PNG/JPEG/GIF images are pictures; capture formats use Raster.
  */
-src: string, opacity: number, crop: MeasuredSourceCrop | null, cornerRadius: MeasuredCornerRadius, } | { "kind": "raster", tableReason?: TableRasterReason, };
+src: string, opacity: number, crop: MeasuredSourceCrop | null, cornerRadius: MeasuredCornerRadius, } | { "kind": "hidden" } | { "kind": "slotRaster" } | { "kind": "raster", reason?: RasterReason, };

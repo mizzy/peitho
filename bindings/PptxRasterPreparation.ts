@@ -2,4 +2,9 @@
 import type { PptxCaptureClip } from "./PptxCaptureClip";
 import type { PptxRasterOverflow } from "./PptxRasterOverflow";
 
-export type PptxRasterPreparation = { key: string, step: number, fragment: string, clip: PptxCaptureClip, rect: PptxCaptureClip, overflow: Array<PptxRasterOverflow>, };
+export type PptxRasterPreparation = { key: string, step: number, fragment: string, clip: PptxCaptureClip, rect: PptxCaptureClip, overflow: Array<PptxRasterOverflow>, 
+/**
+ * CSSOM cannot measure an outside marker. Capture conservatively and trim
+ * its transparent pixels before the image can acquire a placement.
+ */
+trim?: boolean, };
