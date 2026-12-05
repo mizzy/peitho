@@ -98,12 +98,61 @@ fn pptx_boxless_empty_fragment_requires_explicit_null_and_never_zero_some() {
 }
 
 #[test]
+fn pptx_dom_emptied_text_is_hidden_but_ir_empty_text_stays_frameless() {
+    use peitho_core::pptx::measure::ValidatedContent;
+    for (source, key, hidden) in [
+        ("# Vanished\n", "vanished", true),
+        ("# \n", "slide-1", false),
+    ] {
+        let deck = render(source);
+        let mut p = page(key, 0, vec![], vec![]);
+        let f = &mut p["slots"][0]["fragments"][0];
+        f["rect"] = Value::Null;
+        f["box"] = json!({"fill":null,"border":null,"radiusPx":0,"ownership":"shape"});
+        f["decorations"] = json!([]);
+        f["content"] = json!({"kind":"text","paragraphs":[],"textEndPx":0});
+        let measured = measurement(vec![p]);
+        let validated = validate_measurement(&deck, &measured).unwrap();
+        let title = validated.pages().next().unwrap().slots().next().unwrap();
+        let content = title.fragments().next().unwrap().content();
+        assert!(if hidden {
+            matches!(content, ValidatedContent::Hidden)
+        } else {
+            matches!(content, ValidatedContent::FramelessText)
+        });
+        if hidden {
+            assert!(title.frame().is_none());
+        }
+        let plan = CapturePlan::new(validated, 1.0).unwrap();
+        assert!(!plan
+            .operations()
+            .any(|op| matches!(op, CaptureOperation::Raster(_))));
+        let mut results = capture_results(&plan);
+        for background in results.backgrounds.values_mut() {
+            background.diagnostics.clear();
+        }
+        let completed = plan.complete(results).unwrap();
+        assert_eq!(
+            completed
+                .diagnostics()
+                .iter()
+                .filter(|d| matches!(d.kind, DiagnosticKind::HiddenFragment))
+                .count(),
+            usize::from(hidden)
+        );
+    }
+}
+
+#[test]
 fn pptx_visible_text_and_nontext_content_require_a_nonnull_fragment_rect() {
     let deck = render(RICH);
     let value = serde_json::to_value(rich()).unwrap();
     for (slot_index, fragment_index) in [(0, 0), (1, 0), (1, 2), (1, 3), (2, 0), (3, 0), (3, 1)] {
         let mut bad = value.clone();
         bad["pages"][0]["slots"][slot_index]["fragments"][fragment_index]["rect"] = Value::Null;
+        let fragment = &mut bad["pages"][0]["slots"][slot_index]["fragments"][fragment_index];
+        fragment["box"] = json!({"fill":null,"border":null,"radiusPx":0,"ownership":"shape"});
+        fragment["decorations"] = json!([]);
         let measured: PptxMeasurement = serde_json::from_value(bad).unwrap();
         let error = validate_measurement(&deck, &measured).unwrap_err();
         let fragment = &measured.pages[0].slots[slot_index].fragments[fragment_index];
@@ -112,18 +161,10 @@ fn pptx_visible_text_and_nontext_content_require_a_nonnull_fragment_rect() {
             if key == "rich" && slot == &measured.pages[0].slots[slot_index].name && id == &fragment.id),
             "{error}"
         );
-        for message in [
-            "fragment's content is hidden or has no box",
-            "layout's CSS",
-            "display: none",
-            "visibility: hidden",
-            "opacity: 0",
-            "zero size",
-            "PPTX export cannot represent",
-            "Change the layout's CSS",
-        ] {
-            assert!(error.message.contains(message), "{error}");
-        }
+        assert!(
+            error.message.contains("requires a rect") || error.message.contains("frameless text"),
+            "{error}"
+        );
     }
 }
 
@@ -558,7 +599,7 @@ fn pptx_totality_rejects_missing_extra_duplicate_and_wrong_kind() {
     reject(&deck, &bad, at_slot("intro", 0, "body"), "slot order");
 
     let mut bad = m.clone();
-    bad.pages[0].slots[2].fragments[0].content = MeasuredContent::Raster { table_reason: None };
+    bad.pages[0].slots[2].fragments[0].content = MeasuredContent::Raster { reason: None };
     reject(
         &deck,
         &bad,
@@ -869,10 +910,20 @@ fn pptx_totality_validates_tables_picture_sources_and_nested_payloads() {
     assert!(validate_measurement(&deck, &m).is_ok());
 
     let mut css_raster = m.clone();
-    css_raster.pages[0].slots[3].fragments[0].content =
-        MeasuredContent::Raster { table_reason: None };
+    css_raster.pages[0].slots[3].fragments[0].content = MeasuredContent::Raster {
+        reason: Some(peitho_core::pptx::measure::RasterReason::Fragment(
+            peitho_core::pptx::measure::FragmentRasterReason::UnsupportedPicturePainting,
+        )),
+    };
     validate_measurement(&deck, &css_raster)
         .expect("page-classified image clips use the raster path");
+    css_raster.pages[0].slots[3].fragments[0].content = MeasuredContent::Raster { reason: None };
+    reject(
+        &deck,
+        &css_raster,
+        at_fragment("rich", 0, "image", "image:0", Some(22)),
+        "a native picture raster requires a picture reason",
+    );
     for (index, extension) in [(1, "svg"), (2, "webp")] {
         let mut bad = m.clone();
         bad.pages[0].slots[3].fragments[index].content = MeasuredContent::Picture {
@@ -1136,7 +1187,7 @@ fn pptx_svg_picture_is_rejected_and_empty_table_cells_are_valid() {
         at_fragment("rich", 0, "image", "image:1", Some(24)),
         "content kind",
     );
-    m.pages[0].slots[3].fragments[1].content = MeasuredContent::Raster { table_reason: None };
+    m.pages[0].slots[3].fragments[1].content = MeasuredContent::Raster { reason: None };
     if let MeasuredContent::Table { rows, .. } = &mut m.pages[0].slots[1].fragments[2].content {
         rows[1].cells[1].paragraphs.clear();
     }
@@ -2997,7 +3048,7 @@ fn pptx_capture_plan_accounts_for_backgrounds_rasters_and_diagnostics() {
             .count()
     };
     assert_eq!(
-        count(|kind| matches!(kind, DiagnosticKind::RasterizedFragment)),
+        count(|kind| matches!(kind, DiagnosticKind::RasterizedFragment { .. })),
         3
     );
     assert_eq!(
@@ -3222,8 +3273,10 @@ fn pptx_capture_backgrounds_follow_all_pages_rasters_and_translate_ink_clips() {
     let mut results = capture_results(&plan);
     for (id, raster) in &mut results.rasters {
         if id.key == "second" {
-            raster.clip.x += 20.25;
-            raster.clip.y += 1000.5;
+            let mut clip = raster.clip();
+            clip.x += 20.25;
+            clip.y += 1000.5;
+            *raster = raster_png(id, clip, capture_png(620, 120, true));
         }
     }
     let second = results
@@ -3266,15 +3319,25 @@ fn pptx_capture_rejects_invalid_geometry_and_foreign_decoration_diagnostics() {
         let mut results = capture_results(&plan);
         let expected = match case {
             "outside" => {
-                results.rasters.first_entry().unwrap().get_mut().clip.x = 2000.0;
+                let mut entry = results.rasters.first_entry().unwrap();
+                let mut clip = entry.get().clip();
+                clip.x = 2000.0;
+                let raster = raster_png(entry.key(), clip, capture_png(620, 120, true));
+                entry.insert(raster);
                 "outside"
             }
             "invalid clip" => {
-                results.rasters.first_entry().unwrap().get_mut().clip.x = f64::NAN;
+                let mut entry = results.rasters.first_entry().unwrap();
+                let mut clip = entry.get().clip();
+                clip.x = f64::NAN;
+                let raster = raster_png(entry.key(), clip, capture_png(620, 120, true));
+                entry.insert(raster);
                 "finite"
             }
             "size" => {
-                results.rasters.first_entry().unwrap().get_mut().png = capture_png(1, 1, true);
+                let mut entry = results.rasters.first_entry().unwrap();
+                let raster = raster_png(entry.key(), entry.get().clip(), capture_png(1, 1, true));
+                entry.insert(raster);
                 "dimensions"
             }
             "canvas" => {
@@ -4210,7 +4273,7 @@ fn pptx_planning_diagnostics_keep_first_reveal_location() {
     }
     let completed = plan.complete(results).unwrap();
     for predicate in [
-        (|kind: &DiagnosticKind| matches!(kind, DiagnosticKind::RasterizedFragment))
+        (|kind: &DiagnosticKind| matches!(kind, DiagnosticKind::RasterizedFragment { .. }))
             as fn(&DiagnosticKind) -> bool,
         |kind| matches!(kind, DiagnosticKind::PlainTextLink { .. }),
         |kind| matches!(kind, DiagnosticKind::Decoration { .. }),
@@ -5028,7 +5091,7 @@ fn pptx_native_tables_must_tile_their_frame() {
 }
 
 #[test]
-fn pptx_hidden_nontext_content_uses_the_located_author_refusal() {
+fn pptx_native_nontext_payload_cannot_masquerade_as_hidden_content() {
     let deck = render(MIXED);
     for (slot, index) in [(1, 1), (1, 3), (3, 0), (3, 3)] {
         let mut measured = mixed();
@@ -5039,7 +5102,7 @@ fn pptx_hidden_nontext_content_uses_the_located_author_refusal() {
         assert!(
             error
                 .to_string()
-                .contains("fragment's content is hidden or has no box"),
+                .contains("CSS-hidden content must report kind hidden"),
             "{error}"
         );
         assert!(error.to_string().contains(&id), "{error}");
@@ -5063,7 +5126,7 @@ fn pptx_table_raster_notes_keep_each_typed_reason_once_per_logical_fragment() {
         let mut first = measured.pages[0].clone();
         first.step = 0;
         first.slots[1].fragments[2].content = MeasuredContent::Raster {
-            table_reason: Some(reason),
+            reason: Some(peitho_core::pptx::measure::RasterReason::Table(reason)),
         };
         let mut final_page = first.clone();
         final_page.step = 1;
@@ -5333,7 +5396,7 @@ fn pptx_table_raster_reasons_are_required_and_reserved_for_tables() {
         let mut value = serde_json::to_value(mixed()).unwrap();
         let mut raster = json!({"kind":"raster"});
         if let Some(reason) = reason {
-            raster["tableReason"] = json!(reason);
+            raster["reason"] = json!({"kind":"table","reason":reason});
         }
         value["pages"][0]["slots"][slot]["fragments"][fragment]["content"] = raster;
         let measured = serde_json::from_value(value).expect("typed table reason must deserialize");
@@ -5343,5 +5406,460 @@ fn pptx_table_raster_reasons_are_required_and_reserved_for_tables() {
             valid,
             "{slot}/{fragment} {reason:?}: {result:?}"
         );
+    }
+}
+
+#[test]
+fn pptx_text_raster_reasons_are_checked_against_ir_kind() {
+    let deck = render(RICH);
+    for reason in [
+        json!({"kind":"rightToLeft"}),
+        json!({"kind":"unsupportedAlignment","value":"match-parent"}),
+        json!({"kind":"textAlignLast","value":"center"}),
+        json!({"kind":"partiallyHidden"}),
+        json!({"kind":"flexOrGrid"}),
+        json!({"kind":"multiColumn"}),
+    ] {
+        for (slot, fragment, valid) in [
+            (0, 0, false),
+            (1, 0, true),
+            (1, 2, true),
+            (2, 0, true),
+            (3, 0, false),
+            (3, 1, false),
+        ] {
+            let mut value = serde_json::to_value(rich()).unwrap();
+            value["pages"][0]["slots"][slot]["fragments"][fragment]["content"] =
+                json!({"kind":"raster","reason":{"kind":"fragment","reason":reason}});
+            let measured: PptxMeasurement = serde_json::from_value(value).unwrap();
+            assert_eq!(
+                validate_measurement(&deck, &measured).is_ok(),
+                valid,
+                "{reason:?} in slot {slot}"
+            );
+        }
+    }
+}
+
+#[test]
+fn pptx_embedded_elements_accept_script_replaced_pictures_but_not_table_contract_violations() {
+    let deck = render(RICH);
+    for (slot, index, tag, valid) in [
+        (1, 0, "table", true),
+        (1, 0, "svg", true),
+        (1, 2, "table", false),
+        (1, 2, "svg", true),
+        (3, 0, "canvas", true),
+        (3, 0, "img", true),
+    ] {
+        let mut value = serde_json::to_value(rich()).unwrap();
+        value["pages"][0]["slots"][slot]["fragments"][index]["content"] = json!({"kind":"raster",
+            "reason":{"kind":"fragment","reason":{"kind":"embeddedElement","tag":tag}}});
+        let measured = serde_json::from_value(value).unwrap();
+        assert_eq!(
+            validate_measurement(&deck, &measured).is_ok(),
+            valid,
+            "{slot}/{index}/{tag}"
+        );
+    }
+}
+
+#[test]
+fn pptx_conservative_raster_is_trimmed_before_placement_and_transparency_is_located() {
+    use peitho_core::pptx::capture::RasterPng;
+    let deck = render(RICH);
+    let measured = rich();
+    for (trim, scale) in [(false, 1), (true, 1), (true, 2)] {
+        let plan = CapturePlan::new(
+            validate_measurement(&deck, &measured).unwrap(),
+            f64::from(scale),
+        )
+        .unwrap();
+        let mut results = capture_results(&plan);
+        for (id, raster) in &mut results.rasters {
+            let clip = raster.clip();
+            *raster = raster_png(
+                id,
+                clip,
+                capture_png(clip.width as u32 * scale, clip.height as u32 * scale, true),
+            );
+        }
+        for background in results.backgrounds.values_mut() {
+            background.png = capture_png(
+                background.clip.width as u32 * scale,
+                background.clip.height as u32 * scale,
+                false,
+            );
+        }
+        let (id, raster) = results.rasters.first_key_value().unwrap();
+        let id = id.clone();
+        let clip = raster.clip();
+        let mut pixels = vec![0; (620 * 120 * 4 * scale * scale) as usize];
+        for y in 26 * scale..28 * scale {
+            for x in 14 * scale..18 * scale {
+                let index = ((y * 620 * scale + x) * 4) as usize;
+                pixels[index..index + 4].copy_from_slice(&[17, 34, 51, 128]);
+            }
+        }
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, 620 * scale, 120 * scale);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&pixels)
+                .unwrap();
+        }
+        let mut preparation = raster_preparation(&id, clip);
+        preparation.trim = trim;
+        results.rasters.insert(
+            id.clone(),
+            RasterPng::from_capture(&preparation, bytes.clone()).unwrap(),
+        );
+        let completed = plan.complete(results).unwrap();
+        let image = &completed.images().rasters()[&id];
+        if trim {
+            assert_eq!(
+                image.placement(),
+                peitho_core::pptx::measure::Rect {
+                    x: clip.x + 14.0,
+                    y: clip.y + 26.0,
+                    w: 4.0,
+                    h: 2.0
+                }
+            );
+            assert_eq!(
+                (image.png().width(), image.png().height()),
+                (4 * scale, 2 * scale)
+            );
+        } else {
+            assert_eq!(image.png().bytes(), bytes);
+            assert_eq!(image.clip(), clip);
+        }
+    }
+    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let mut results = capture_results(&plan);
+    let (id, raster) = results.rasters.first_key_value().unwrap();
+    let id = id.clone();
+    let transparent = capture_png_color(
+        raster.clip().width as u32,
+        raster.clip().height as u32,
+        true,
+        [1, 2, 3, 0],
+    );
+    let mut preparation = raster_preparation(&id, raster.clip());
+    preparation.trim = true;
+    results.rasters.insert(
+        id.clone(),
+        RasterPng::from_capture(&preparation, transparent.bytes().to_vec()).unwrap(),
+    );
+    let error = plan.complete(results).unwrap_err();
+    assert!(error.message.contains("fully transparent"), "{error}");
+    assert!(error.location.to_string().contains(&id.fragment), "{error}");
+}
+
+#[test]
+fn pptx_hidden_is_an_explicit_state_with_no_geometry_or_native_payload() {
+    let deck = render(RICH);
+    for (slot, index) in [(0, 0), (1, 0), (1, 2), (2, 0), (3, 0), (3, 1)] {
+        let mut value = serde_json::to_value(rich()).unwrap();
+        let fragment = &mut value["pages"][0]["slots"][slot]["fragments"][index];
+        fragment["content"] = json!({"kind":"hidden"});
+        fragment["rect"] = Value::Null;
+        fragment["box"] = json!({"fill":null,"border":null,"radiusPx":0,"ownership":"shape"});
+        fragment["decorations"] = json!([]);
+        let measured: PptxMeasurement = serde_json::from_value(value.clone()).unwrap();
+        validate_measurement(&deck, &measured).unwrap();
+        value["pages"][0]["slots"][slot]["fragments"][index]["rect"] = rect();
+        let measured: PptxMeasurement = serde_json::from_value(value).unwrap();
+        assert!(validate_measurement(&deck, &measured).is_err());
+    }
+}
+
+#[test]
+fn pptx_raster_reason_payloads_cannot_claim_native_features_or_the_wrong_ir_kind() {
+    let deck = render(RICH);
+    for (slot, index, reason) in [
+        (0, 0, json!({"kind":"embeddedElement","tag":"span"})),
+        (0, 0, json!({"kind":"unsupportedAlignment","value":"left"})),
+        (0, 0, json!({"kind":"textAlignLast","value":"auto"})),
+        (3, 0, json!({"kind":"rightToLeft"})),
+        (3, 0, json!({"kind":"multiColumn"})),
+        (3, 0, json!({"kind":"partiallyHidden"})),
+        (1, 0, json!({"kind":"inlineMidLineWrap"})),
+        (1, 2, json!({"kind":"embeddedElement","tag":"table"})),
+    ] {
+        let mut value = serde_json::to_value(rich()).unwrap();
+        value["pages"][0]["slots"][slot]["fragments"][index]["content"] =
+            json!({"kind":"raster","reason":{"kind":"fragment","reason":reason}});
+        let measured: PptxMeasurement = serde_json::from_value(value).unwrap();
+        assert!(
+            validate_measurement(&deck, &measured).is_err(),
+            "accepted {reason}"
+        );
+    }
+    let mut value = serde_json::to_value(rich()).unwrap();
+    value["pages"][0]["slots"][1]["fragments"][2]["content"] =
+        json!({"kind":"raster","tableReason":"nonTilingCells","reason":{"kind":"rightToLeft"}});
+    assert!(serde_json::from_value::<PptxMeasurement>(value).is_err());
+}
+
+#[test]
+fn pptx_picture_geometry_reasons_require_native_picture_ir_and_a_known_property() {
+    let deck = render(RICH);
+    for (slot, index, property, valid) in [
+        (3, 0, "object-position", true),
+        (0, 0, "object-position", false),
+        (3, 1, "object-position", false),
+        (1, 2, "object-position", false),
+        (3, 0, "color", false),
+    ] {
+        let mut value = serde_json::to_value(rich()).unwrap();
+        value["pages"][0]["slots"][slot]["fragments"][index]["content"] = json!({"kind":"raster",
+            "reason":{"kind":"fragment","reason":{"kind":"unsupportedPictureGeometry","property":property,"value":"min(10px, 20%) 50%"}}});
+        let measured: PptxMeasurement = serde_json::from_value(value).unwrap();
+        assert_eq!(validate_measurement(&deck, &measured).is_ok(), valid);
+    }
+}
+
+#[test]
+fn pptx_raster_wire_has_one_discriminated_reason() {
+    for reason in [
+        json!({"kind":"table","reason":"nonTilingCells"}),
+        json!({"kind":"fragment","reason":{"kind":"flexOrGrid"}}),
+    ] {
+        let wire = json!({"kind":"raster","reason":reason});
+        let measured: MeasuredContent = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(measured).unwrap(), wire);
+    }
+    for wire in [
+        json!({"kind":"raster","tableReason":"nonTilingCells","reason":{"kind":"rightToLeft"}}),
+        json!({"kind":"raster","reason":{"kind":"table","reason":"nonTilingCells","fragment":{"kind":"rightToLeft"}}}),
+    ] {
+        assert!(serde_json::from_value::<MeasuredContent>(wire).is_err());
+    }
+}
+
+#[test]
+fn pptx_raster_missing_geometry_keeps_source_location_and_author_help() {
+    let deck = render(BASELINE);
+    let content =
+        json!({"kind":"raster","reason":{"kind":"fragment","reason":{"kind":"boxlessRoot"}}});
+    let mut value = serde_json::to_value(baseline()).unwrap();
+    let fragment = &mut value["pages"][0]["slots"][1]["fragments"][0];
+    fragment["rect"] = Value::Null;
+    fragment["box"] = json!({"fill":null,"border":null,"radiusPx":0,"ownership":"shape"});
+    fragment["decorations"] = json!([]);
+    fragment["content"] = content;
+    let measured = serde_json::from_value(value).unwrap();
+    let error = validate_measurement(&deck, &measured).unwrap_err();
+    assert!(error.location.to_string().contains("body:0"));
+    assert!(
+        error
+            .help
+            .as_ref()
+            .is_some_and(|help| help.contains("layout's CSS")),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn inline_slot_raster_validation_is_total_and_all_or_none() {
+    let source = "::: {slot=title}\n\n# First\n\n## Second\n\n:::\n";
+    let inline = render_with_layout_sources(
+        source,
+        "",
+        &[(
+            "inline",
+            r#"<section><h1><slot name="title" accepts="inline" arity="1..*"></slot></h1></section>"#,
+        )],
+    );
+    let mut value = json!({"canvas":{"w":1280,"h":720},"pages":[{"key":"slide-1","step":0,"rootStyle":root_style(),"pageNumber":null,
+        "slots":[slot("title",vec![fragment("title:0",json!({"kind":"slotRaster"})),fragment("title:1",json!({"kind":"slotRaster"}))])]}]});
+    let slot = &mut value["pages"][0]["slots"][0];
+    slot["raster"] = json!({"rect":rect(),"reasons":[{"fragment":"title:1","reason":{"kind":"inlineMidLineWrap"}}]});
+    for fragment in slot["fragments"].as_array_mut().unwrap() {
+        fragment["rect"] = Value::Null;
+    }
+    let measured: PptxMeasurement = serde_json::from_value(value.clone()).unwrap();
+    let validated = validate_measurement(&inline, &measured).unwrap();
+    let mut with_box = value.clone();
+    with_box["pages"][0]["slots"][0]["raster"]["box"] =
+        with_box["pages"][0]["slots"][0]["fragments"][0]["box"].clone();
+    assert!(
+        serde_json::from_value::<PptxMeasurement>(with_box).is_err(),
+        "a slot picture has no native box"
+    );
+    let validated_slot = validated.pages().next().unwrap().slots().next().unwrap();
+    assert_eq!(validated_slot.fragments().len(), 0);
+    assert_eq!(validated_slot.raster().unwrap().fragments.len(), 2);
+    let plan = CapturePlan::new(validated, 2.0).unwrap();
+    let rasters: Vec<_> = plan
+        .operations()
+        .filter_map(|operation| {
+            if let CaptureOperation::Raster(raster) = operation {
+                Some(raster)
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(rasters.len(), 1);
+    assert_eq!(rasters[0].id.fragment, "title");
+    let mut native = text("First");
+    native["textEndPx"] = json!(30.31);
+    for (pointer, replacement, message) in [
+        (
+            "/pages/0/slots/0/raster",
+            Value::Null,
+            "requires a slot raster",
+        ),
+        (
+            "/pages/0/slots/0/raster/reasons",
+            json!([]),
+            "triggering reason",
+        ),
+        (
+            "/pages/0/slots/0/raster/reasons/0/fragment",
+            json!("title:9"),
+            "unknown slot raster triggering fragment",
+        ),
+        (
+            "/pages/0/slots/0/fragments/0/content",
+            native.clone(),
+            "all painted fragments",
+        ),
+        (
+            "/pages/0/slots/0/fragments/0/content",
+            json!({"kind":"raster","reason":{"kind":"fragment","reason":{"kind":"rightToLeft"}}}),
+            "all painted fragments",
+        ),
+        (
+            "/pages/0/slots/0/fragments/1/content",
+            json!({"kind":"hidden"}),
+            "trigger must belong to painted",
+        ),
+        (
+            "/pages/0/slots/0/fragments/0/rect",
+            rect(),
+            "independent geometry",
+        ),
+        (
+            "/pages/0/slots/0/fragments/0/box/fill",
+            color(1, 2, 3, 1.0),
+            "independent geometry",
+        ),
+        (
+            "/pages/0/slots/0/fragments/0/id",
+            json!("title:1"),
+            "duplicate fragment",
+        ),
+    ] {
+        let mut invalid = value.clone();
+        *invalid.pointer_mut(pointer).unwrap() = replacement;
+        let invalid: PptxMeasurement = serde_json::from_value(invalid).unwrap();
+        let error = validate_measurement(&inline, &invalid).unwrap_err();
+        assert!(error.message.contains(message), "{pointer}: {error}");
+    }
+    let mut missing = value.clone();
+    missing["pages"][0]["slots"][0]["fragments"]
+        .as_array_mut()
+        .unwrap()
+        .pop();
+    let missing: PptxMeasurement = serde_json::from_value(missing).unwrap();
+    assert!(validate_measurement(&inline, &missing)
+        .unwrap_err()
+        .message
+        .contains("missing fragment"));
+    let mut invalid_reason = value.clone();
+    invalid_reason["pages"][0]["slots"][0]["raster"]["reasons"][0]["reason"] =
+        json!({"kind":"table","reason":"nonTilingCells"});
+    assert!(serde_json::from_value::<PptxMeasurement>(invalid_reason).is_err());
+    let blocks = render_with_layout_sources(
+        source,
+        "",
+        &[(
+            "blocks",
+            r#"<section><slot name="title" accepts="blocks" arity="1..*"></slot></section>"#,
+        )],
+    );
+    assert!(validate_measurement(&blocks, &measured)
+        .unwrap_err()
+        .message
+        .contains("requires an inline slot"));
+    let mut mixed = value;
+    mixed["pages"][0]["slots"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("raster");
+    mixed["pages"][0]["slots"][0]["fragments"][0] = fragment("title:0", native);
+    mixed["pages"][0]["slots"][0]["fragments"][1] = fragment(
+        "title:1",
+        json!({"kind":"raster","reason":{"kind":"fragment","reason":{"kind":"inlineMidLineWrap"}}}),
+    );
+    let mixed: PptxMeasurement = serde_json::from_value(mixed).unwrap();
+    assert!(validate_measurement(&inline, &mixed)
+        .unwrap_err()
+        .message
+        .contains("inline fallback requires a slot raster"));
+}
+
+#[test]
+fn raster_preparation_owns_decoding_and_has_one_default_false_wire_flag() {
+    use peitho_core::pptx::capture::{PptxRasterPreparation, RasterPng};
+    let wire = json!({"key":"rich", "step":0, "fragment":"body:3",
+        "clip":{"x":16.0,"y":32.0,"width":620.0,"height":120.0},
+        "rect":{"x":16.0,"y":32.0,"width":620.0,"height":120.0},"overflow":[]});
+    let preparation: PptxRasterPreparation = serde_json::from_value(wire.clone()).unwrap();
+    assert!(!preparation.trim);
+    assert_eq!(serde_json::to_value(&preparation).unwrap(), wire);
+    let mut flagged = wire.clone();
+    flagged["trim"] = json!(true);
+    let preparation: PptxRasterPreparation = serde_json::from_value(flagged).unwrap();
+    assert!(preparation.trim);
+    let bytes = capture_png_color(620, 120, true, [0, 0, 0, 0])
+        .bytes()
+        .to_vec();
+    let raster = RasterPng::from_capture(&preparation, bytes).unwrap();
+    let deck = render(RICH);
+    let measured = rich();
+    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let mut results = capture_results(&plan);
+    let id = results.rasters.keys().next().unwrap().clone();
+    results.rasters.insert(id, raster);
+    assert!(plan
+        .complete(results)
+        .unwrap_err()
+        .message
+        .contains("fully transparent"));
+    let mut null = wire;
+    null["trim"] = Value::Null;
+    assert!(serde_json::from_value::<PptxRasterPreparation>(null).is_err());
+}
+
+#[test]
+fn measured_theme_canvas_mismatch_remains_located_and_has_help() {
+    let deck = render(RICH);
+    let measured = rich();
+    for (width, height) in [(960.0, 540.0), (1280.0, 0.0)] {
+        let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+        let mut results = capture_results(&plan);
+        let background = results.backgrounds.values_mut().next().unwrap();
+        background.clip.x = 160.0;
+        background.clip.y = 40.0;
+        background.clip.width = width;
+        background.clip.height = height;
+        let error = plan.complete(results).unwrap_err();
+        assert_eq!(error.location, at_page("rich", 0));
+        assert_eq!(
+            error.message,
+            "background PNG clip differs from the logical canvas"
+        );
+        assert!(error
+            .help
+            .unwrap()
+            .contains("width: var(--peitho-canvas-width)"));
     }
 }

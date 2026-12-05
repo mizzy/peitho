@@ -39,11 +39,12 @@ export type RecordedElement = {
   element: Element; paint: RecordedPaint[]; visibility: string; image: boolean;
   rasterContent: boolean; pseudos: RecordedPseudo[];
   color: string; pinColor: boolean;
-  marker: { paint: ListMarkerKind; pseudo: RecordedPseudo; retainedGlyph: boolean } | null;
+  marker: { paint: ListMarkerKind; pseudo: RecordedPseudo; retainedGlyph: boolean; owner: "native" | "background" | "raster"; capturePitch: number | null } | null;
 };
 export type RecordedFragment = {
-  slot: string; measured: MeasuredFragment; elements: RecordedElement[]; roots: Element[];
+  slot: string; target: "slot" | "fragment"; measured: MeasuredFragment; elements: RecordedElement[]; roots: Element[];
   diagnostics: PptxDecorationDiagnostic[]; rasterReady: boolean;
+  clipTextAncestors: Element[];
 };
 type GeometryGuard = { label: string; read(): number[][]; before: number[][]; checkNodes(): void };
 export type RecordedPage = PptxPageIdentity & {
@@ -70,6 +71,10 @@ function fail(name: string, detail: string): never {
 
 function stateError(detail: string): never { return fail("PptxCaptureStateError", detail); }
 function pageLabel(page: PptxPageIdentity): string { return `page ${page.key} step ${page.step}`; }
+function fragmentLabel(page: PptxPageIdentity, fragment: RecordedFragment): string {
+  return `${pageLabel(page)} slot ${fragment.slot}`
+    + (fragment.target === "slot" ? "" : ` fragment ${fragment.measured.id}`);
+}
 
 export function beginPptxMeasurement(doc: Document): RecordedPage[] {
   const prior = states.get(doc);
@@ -99,7 +104,10 @@ function ready(doc: Document, allowBackground = false): CaptureState {
   }
   if (!state || state.phase !== "measured") stateError("a successful measurement must run on this document first");
   const error = doc.documentElement.getAttribute(ERROR) ?? doc.documentElement.getAttribute("data-peitho-pptx-error");
-  if (error !== null) stateError(`document failed: ${error}`);
+  if (error !== null) {
+    try { state.raster?.restore(); } finally { state.raster = undefined; }
+    stateError(`document failed: ${error}`);
+  }
   return state;
 }
 
@@ -200,6 +208,7 @@ function mutation<T>(doc: Document, state: CaptureState, run: () => T): T {
     return result;
   }
   catch (error) {
+    try { state.raster?.restore(); } finally { state.raster = undefined; }
     state.phase = "failed";
     if (!doc.documentElement.hasAttribute(ERROR)) {
       doc.documentElement.setAttribute(ERROR, error instanceof Error ? error.message : String(error));
@@ -355,6 +364,7 @@ function stylesheet(page: RecordedPage, rules: string[]): HTMLStyleElement {
   const parsed = node.sheet?.cssRules;
   if (parsed?.length !== 1 || !("cssRules" in parsed[0])
     || (parsed[0] as CSSGroupingRule).cssRules.length !== rules.length) {
+    node.remove();
     fail("PptxCaptureDomError", `${pageLabel(page)}: capture stylesheet rule count differs; a rule did not parse or was blocked`);
   }
   page.styleNodes.set(node, { parent, next: node.nextSibling, text: node.textContent, rules: styleRules(node), present: true });
@@ -406,7 +416,7 @@ export function preparePptxBackground(doc: Document, identity: PptxPageIdentity)
   const page = findPage(state, identity);
   if (page.backgroundPrepared) stateError(`${pageLabel(page)}: background is already prepared`);
   const pending = page.fragments.find((fragment) => fragment.measured.content.kind === "raster" && !fragment.rasterReady);
-  if (pending) stateError(`${pageLabel(identity)} slot ${pending.slot} fragment ${pending.measured.id}: `
+  if (pending) stateError(`${fragmentLabel(identity, pending)}: `
     + "complete raster isolation/capture/restore before background preparation");
   state.backgroundStarted = true;
   return mutation(doc, state, () => {
@@ -414,7 +424,7 @@ export function preparePptxBackground(doc: Document, identity: PptxPageIdentity)
     checkCaptureGeometry(page);
     const rules: string[] = [];
     for (const fragment of page.fragments) {
-      const label = `${pageLabel(page)} slot ${fragment.slot} fragment ${fragment.measured.id}`;
+      const label = fragmentLabel(page, fragment);
       switch (fragment.measured.box.ownership) {
         case "shape": case "background": break;
         default: fail("PptxCaptureOwnershipError", `${label}: unknown box decoration ownership`);
@@ -425,7 +435,7 @@ export function preparePptxBackground(doc: Document, identity: PptxPageIdentity)
           pseudo.owner === "background" ? "keep" : "hide"));
         if (!record.rasterContent) rules.push(...hideTextPseudos(page, record.element));
         if (record.marker) {
-          if (record.marker.paint.style === "none") rules.push(pseudoRule(page, record.element, record.marker.pseudo, "keep"));
+          if (record.marker.owner === "background") rules.push(pseudoRule(page, record.element, record.marker.pseudo, "keep"));
           else {
             // ::marker restricts supported properties; color is required for its
             // native glyph. Only marker color changes, never element currentColor.
@@ -490,7 +500,7 @@ function overflow(element: Element, visible: Set<Element>, label: string): PptxR
     descendantsRect: unionClips(rects, label) };
 }
 
-function rasterClip(page: RecordedPage, rect: PptxCaptureClip, overflow: PptxRasterPreparation["overflow"], label: string): PptxCaptureClip {
+function rasterClip(page: RecordedPage, rect: PptxCaptureClip, overflow: PptxRasterPreparation["overflow"], markerPitch: number | null, label: string): PptxCaptureClip {
   // These are layout/glyph boxes only. Root decoration retained in the
   // background (shadow, border, outline, generated boxes) adds no extra outset.
   const bounds = unionClips([rect, ...overflow.flatMap((entry) =>
@@ -498,10 +508,13 @@ function rasterClip(page: RecordedPage, rect: PptxCaptureClip, overflow: PptxRas
   if (!bounds) fail("PptxCaptureClipError", `${label}: raster has no capture area`);
   // Whole CSS-pixel edges give exact device-pixel dimensions at integer scale
   // factors. Isolation keeps the extra fraction free of foreign paint.
-  const x = Math.max(Math.floor(bounds.x), page.clip.x);
-  const y = Math.max(Math.floor(bounds.y), page.clip.y);
-  const right = Math.min(Math.ceil(bounds.x + bounds.width), page.clip.x + page.clip.width);
-  const bottom = Math.min(Math.ceil(bounds.y + bounds.height), page.clip.y + page.clip.height);
+  // CSSOM exposes no outside-marker rectangle. Full slide width and one line
+  // pitch above/below the ink are conservative; Rust trims only flagged PNGs.
+  const x = markerPitch === null ? Math.max(Math.floor(bounds.x), page.clip.x) : page.clip.x;
+  const y = Math.max(Math.floor(bounds.y - (markerPitch ?? 0)), page.clip.y);
+  const right = markerPitch === null ? Math.min(Math.ceil(bounds.x + bounds.width), page.clip.x + page.clip.width)
+    : page.clip.x + page.clip.width;
+  const bottom = Math.min(Math.ceil(bounds.y + bounds.height + (markerPitch ?? 0)), page.clip.y + page.clip.height);
   if (right <= x || bottom <= y) fail("PptxCaptureClipError", `${label}: raster bounds lie outside the measured slide`);
   return { x, y, width: right - x, height: bottom - y };
 }
@@ -514,15 +527,16 @@ export function isolatePptxRaster(doc: Document, identity: PptxRasterIdentity): 
   const fragment = page.fragments.find((entry) => entry.measured.id === identity.fragment);
   if (!fragment) fail("PptxCaptureDomError", `${pageLabel(page)} fragment ${identity.fragment}: no measured fragment`);
   if (fragment.measured.content.kind !== "raster") {
-    stateError(`${pageLabel(page)} slot ${fragment.slot} fragment ${identity.fragment}: not a measured raster`);
+    stateError(`${fragmentLabel(page, fragment)}: not a measured raster`);
   }
   const measured = fragment.measured.rect;
-  if (measured === null) stateError(`${pageLabel(page)} slot ${fragment.slot} fragment ${identity.fragment}: no measured box`);
+  if (measured === null) stateError(`${fragmentLabel(page, fragment)}: no measured box`);
   return mutation(doc, state, () => {
     checkCaptureGeometry(page);
-    const label = `${pageLabel(page)} slot ${fragment.slot} fragment ${fragment.measured.id}`;
+    const label = fragmentLabel(page, fragment);
+    const { roots, elements } = fragment;
     const visible = new Set(page.isolation.filter(({ visibility }) => visibility === "visible").map(({ element }) => element));
-    const originalOverflow = fragment.roots.map((root) => overflow(root, visible, label));
+    const originalOverflow = roots.map((root) => overflow(root, visible, label));
     const originals = new Map<Element, { style: string | null; keep: string | null }>();
     const remember = (element: Element): void => {
       if (!originals.has(element)) originals.set(element, { style: element.getAttribute("style"), keep: element.getAttribute(CAPTURE_KEEP) });
@@ -530,13 +544,20 @@ export function isolatePptxRaster(doc: Document, identity: PptxRasterIdentity): 
     const rules: string[] = [];
     let injected: HTMLStyleElement | undefined;
     const rect = { x: page.clip.x + measured.x, y: page.clip.y + measured.y, width: measured.w, height: measured.h };
-    const clip = rasterClip(page, rect, originalOverflow, label);
+    const pitches = elements.flatMap(record => record.marker?.owner === "raster" && record.marker.capturePitch !== null
+      ? [record.marker.capturePitch] : []);
+    const trim = pitches.length > 0;
+    const clip = rasterClip(page, rect, originalOverflow, trim ? Math.max(...pitches) : null, label);
     const outside = page.outside.filter(({ element }) => {
       const bounds = captureClip(element);
       return bounds.x < clip.x + clip.width && bounds.x + bounds.width > clip.x
         && bounds.y < clip.y + clip.height && bounds.y + bounds.height > clip.y;
     });
     state.raster = { fragment, restore() {
+      if (injected) {
+        injected.remove();
+        page.styleNodes.get(injected)!.present = false;
+      }
       for (const [element, original] of originals) {
         if (original.style === null) element.removeAttribute("style");
         else element.setAttribute("style", original.style);
@@ -546,10 +567,6 @@ export function isolatePptxRaster(doc: Document, identity: PptxRasterIdentity): 
         // Restore with transitions disabled as well: restoring a fill/border
         // must finish immediately before the terminal background capture.
         set(page, element, "transition", "none");
-      }
-      if (injected) {
-        injected.remove();
-        page.styleNodes.get(injected)!.present = false;
       }
     } };
     // Measurement records only this page and overlapping outside elements. Other
@@ -567,26 +584,38 @@ export function isolatePptxRaster(doc: Document, identity: PptxRasterIdentity): 
         set(page, element, property, cleared(property));
       }
     }
-    for (const record of fragment.elements) {
+    // A layout ancestor can own the slot glyphs' background-clip:text mask.
+    // Hiding that owner would erase the only glyph paint in this picture.
+    for (const element of fragment.clipTextAncestors) {
+      remember(element);
+      set(page, element, "visibility", page.isolation.find(record => record.element === element)!.visibility);
+    }
+    for (const record of elements) {
       remember(record.element);
       set(page, record.element, "visibility", record.visibility);
       for (const pseudo of record.pseudos) rules.push(pseudoRule(page, record.element, pseudo,
         pseudo.owner === "raster" ? "keep" : "hide"));
+      // The complete item, including its marker, is visible. Do not create a
+      // ::marker rule here: Chrome can switch its built-in bullet painting when
+      // the pseudo acquires authored paint. No item text is hidden in a raster,
+      // so the background retained-marker colour restoration is unnecessary.
     }
-    for (const root of fragment.roots.length === 1 ? fragment.roots : []) {
-      const record = fragment.elements.find(({ element }) => element === root);
-      if (!record) fail("PptxCaptureDomError", `${pageLabel(page)} slot ${fragment.slot} fragment ${identity.fragment}: missing raster root`);
+    for (const root of roots.length === 1 ? roots : []) {
+      const record = elements.find(({ element }) => element === root);
+      if (!record) fail("PptxCaptureDomError", `${label}: missing raster root`);
+      // A raster list item owns its complete li box and marker together.
+      if (record.rasterContent) continue;
       for (const { property, owner } of record.paint) {
         if (!BOX_PAINT.includes(property)) continue;
         if (owner !== "shape" && owner !== "background") {
-          fail("PptxCaptureOwnershipError", `${pageLabel(page)} slot ${fragment.slot} fragment ${identity.fragment}: unknown raster box ownership`);
+          fail("PptxCaptureOwnershipError", `${label}: unknown raster box ownership`);
         }
         set(page, root, property, cleared(property));
       }
     }
     if (rules.length) injected = stylesheet(page, rules);
     checkCaptureGeometry(page);
-    const result: PptxRasterPreparation = { ...identity, clip, rect, overflow: originalOverflow };
+    const result: PptxRasterPreparation = { ...identity, clip, rect, overflow: originalOverflow, ...(trim ? { trim: true } : {}) };
     return JSON.stringify(result);
   });
 }
@@ -597,8 +626,7 @@ export function restorePptxRaster(doc: Document): null {
   mutation(doc, state, () => {
     const raster = state.raster!;
     const page = state.pages.find((entry) => entry.fragments.includes(raster.fragment))!;
-    checkCaptureGeometry(page);
-    raster.restore();
+    try { checkCaptureGeometry(page); } finally { raster.restore(); state.raster = undefined; }
     checkCaptureGeometry(page);
     raster.fragment.rasterReady = true;
     state.raster = undefined;

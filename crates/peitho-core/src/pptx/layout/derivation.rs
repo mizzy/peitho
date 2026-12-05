@@ -303,7 +303,7 @@ impl<P: ContentStage, I> SlotGroup<P, I> {
 pub enum SlotGeometry {
     Inherited,
     Override(Rect),
-    /// This IR-empty slot has no DOM frame on this page.
+    /// This slot exports no content and has no effective frame on this page.
     NoFrame,
     /// No logical slide fills this slot, so its layout has no placeholder.
     NoPlaceholder,
@@ -1007,7 +1007,9 @@ struct SlotData {
     kind: SlotPlaceholderKind,
     groups: Vec<SlotGroup<ParagraphData>>,
     context: Context,
+    has_hidden_fragments: bool,
 }
+
 impl SlotData {
     fn paragraphs(&self) -> impl Iterator<Item = &ParagraphData> {
         self.groups.iter().flat_map(SlotGroup::paragraphs)
@@ -1173,18 +1175,17 @@ fn compare_picture(
     placeholder: Option<&PlaceholderInput>,
     context: &Context,
 ) -> Result<PicturePlacement> {
-    Ok(match pending.target {
-        PictureTarget::Placeholder => {
-            let defaults = placeholder
-                .ok_or_else(|| context.invariant(LayoutInvariant::MissingSlotPlaceholder))?;
-            PicturePlacement::Placeholder {
-                alt: pending.alt,
-                transform: (geometry_key(frame, PlaceholderKind::Picture)
-                    != geometry_key(defaults.frame, PlaceholderKind::Picture))
-                .then_some(frame),
-            }
+    Ok(match (pending.target, placeholder) {
+        (PictureTarget::Placeholder, Some(defaults)) => PicturePlacement::Placeholder {
+            alt: pending.alt,
+            transform: (geometry_key(frame, PlaceholderKind::Picture)
+                != geometry_key(defaults.frame, PlaceholderKind::Picture))
+            .then_some(frame),
+        },
+        (PictureTarget::Placeholder, None) => {
+            return Err(context.invariant(LayoutInvariant::MissingSlotPlaceholder));
         }
-        PictureTarget::Free => PicturePlacement::Free {
+        (PictureTarget::Free, _) => PicturePlacement::Free {
             alt: pending.alt,
             frame,
         },
@@ -1610,9 +1611,30 @@ fn position_fragment<C>(
     content: C,
     native_frame: Option<Rect>,
 ) -> Result<FragmentOverrides<C>> {
-    let box_style = fragment.box_style();
-    let decorations = fragment
-        .decorations()
+    position_box(
+        fragment.id(),
+        fragment.rect(),
+        fragment.box_style(),
+        fragment.decorations(),
+        matches!(fragment.source().kind(), crate::domain::FragmentKind::Code),
+        context,
+        content,
+        native_frame,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn position_box<C>(
+    id: &str,
+    rect: Option<measure::Rect>,
+    box_style: &measure::BoxStyle,
+    measured_decorations: &[measure::MeasuredDecoration],
+    code: bool,
+    context: &Context,
+    content: C,
+    native_frame: Option<Rect>,
+) -> Result<FragmentOverrides<C>> {
+    let decorations = measured_decorations
         .iter()
         .map(|decoration| {
             let border = convert_border(decoration.border.as_ref(), context)?;
@@ -1634,17 +1656,15 @@ fn position_fragment<C>(
         native_frame
     } else {
         context.check(
-            fragment
-                .rect()
-                .map(|rect| {
-                    Rect::from_px(if owns_stroke {
-                        inset_stroke(rect, box_style.border.as_ref())
-                    } else {
-                        rect
-                    })
-                    .and_then(Rect::require_positive_size)
+            rect.map(|rect| {
+                Rect::from_px(if owns_stroke {
+                    inset_stroke(rect, box_style.border.as_ref())
+                } else {
+                    rect
                 })
-                .transpose(),
+                .and_then(Rect::require_positive_size)
+            })
+            .transpose(),
         )?
     };
     let centreline_radius = if owns_stroke {
@@ -1670,12 +1690,12 @@ fn position_fragment<C>(
             .unwrap_or(CornerAdjustment::ZERO),
     };
     let metadata = FragmentOverrides {
-        id: fragment.id().into(),
+        id: id.into(),
         location: context.location.clone(),
         box_style,
         decorations,
         content: (),
-        code: matches!(fragment.source().kind(), crate::domain::FragmentKind::Code),
+        code,
     };
     Ok(metadata.map(content))
 }
@@ -1784,6 +1804,12 @@ fn position_content<'a>(
                                 TextBottom::Body,
                             )?;
                             let text_frame = positioned.frame.map_or(body, |(frame, _)| frame);
+                            // Authority for pptxMeasure.ts::TextMeasurement.inspect:
+                            // first-line top must precede the padded body bottom
+                            // (position_text); these margins round to unsigned EMU.
+                            // Line bottoms never reject a cell: a:tr/@h is a minimum.
+                            // The page uses the exported pixel/EMU constant and
+                            // shares its first-line rounding with finish().
                             // Cell padding and first-line alignment live in cell margins.
                             let margins = [
                                 text_frame.x - rect.x,
@@ -1868,7 +1894,11 @@ fn position_content<'a>(
                 },
             })
         }
-        PositionedNativeSource::Raster { rect, capture_key } => {
+        PositionedNativeSource::Raster {
+            rect,
+            reason,
+            capture_key,
+        } => {
             let id = PptxRasterIdentity {
                 key: page.slide().key().as_str().into(),
                 step: page.step(),
@@ -1891,13 +1921,28 @@ fn position_content<'a>(
                     | crate::domain::FragmentKind::Paragraph
                     | crate::domain::FragmentKind::Text
                     | crate::domain::FragmentKind::Code
-                    | crate::domain::FragmentKind::Math { .. }
-                    | crate::domain::FragmentKind::EmbedCard { .. }
-                    | crate::domain::FragmentKind::GenericEmbedCard { .. }
                     | crate::domain::FragmentKind::Footnotes { .. }
                     | crate::domain::FragmentKind::List
                     | crate::domain::FragmentKind::Blockquote
                     | crate::domain::FragmentKind::Table
+                        if matches!(reason, Some(measure::RasterReason::Fragment(_))) =>
+                    {
+                        Some(UncomparedPicture {
+                            alt: raster_text(fragment.source()),
+                            target: PictureTarget::Free,
+                        })
+                    }
+                    crate::domain::FragmentKind::Heading { .. }
+                    | crate::domain::FragmentKind::Paragraph
+                    | crate::domain::FragmentKind::Text
+                    | crate::domain::FragmentKind::Code
+                    | crate::domain::FragmentKind::Footnotes { .. }
+                    | crate::domain::FragmentKind::List
+                    | crate::domain::FragmentKind::Blockquote
+                    | crate::domain::FragmentKind::Table
+                    | crate::domain::FragmentKind::Math { .. }
+                    | crate::domain::FragmentKind::EmbedCard { .. }
+                    | crate::domain::FragmentKind::GenericEmbedCard { .. }
                     | crate::domain::FragmentKind::SlotGroup { .. } => None,
                 },
             })
@@ -1911,6 +1956,28 @@ fn position_content<'a>(
     position_fragment(fragment, context, content, Some(frame))
 }
 
+fn raster_text(source: &crate::domain::SourceFragment<ResolvedImagePath>) -> String {
+    use crate::domain::FragmentKind;
+    match source.kind() {
+        FragmentKind::Heading { .. } | FragmentKind::Text => source.plain_text().into(),
+        FragmentKind::Code => source.code_text().into(),
+        FragmentKind::Footnotes { entries } => entries
+            .iter()
+            .map(|entry| crate::plain::body_fragment_text(entry.markdown()))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        FragmentKind::Paragraph
+        | FragmentKind::List
+        | FragmentKind::Blockquote
+        | FragmentKind::Table => crate::plain::body_fragment_text(source.markdown()),
+        FragmentKind::Math { .. }
+        | FragmentKind::EmbedCard { .. }
+        | FragmentKind::GenericEmbedCard { .. }
+        | FragmentKind::Image { .. }
+        | FragmentKind::SlotGroup { .. } => String::new(),
+    }
+}
+
 fn convert_slot(
     page: FontResolvedPage<'_, RasterKey, BackgroundKey>,
     slot: FontResolvedSlot<'_, RasterKey>,
@@ -1922,6 +1989,9 @@ fn convert_slot(
         groups: positioned,
     } = position_slot(page, slot, &context, capture)?;
     let kind = crate::pptx::slot_placeholder_kind(slot.name(), slot.source().contract().accepts);
+    let has_hidden_fragments = slot
+        .fragments()
+        .any(|f| matches!(f.content(), FontResolvedContent::Hidden));
     let groups = positioned
         .into_iter()
         .map(|group| {
@@ -2013,6 +2083,7 @@ fn convert_slot(
         kind,
         groups,
         context,
+        has_hidden_fragments,
     })
 }
 
@@ -2079,6 +2150,7 @@ enum PositionedNativeSource<'a> {
     },
     Raster {
         rect: measure::Rect,
+        reason: Option<&'a measure::RasterReason>,
         capture_key: RasterKey,
     },
 }
@@ -2089,7 +2161,7 @@ fn position_slot<'a>(
     context: &Context,
     capture: &PlannedCapture<'_>,
 ) -> Result<SlotPositioning<'a>> {
-    // Validation permits a missing body only on an IR-empty slot.
+    // Validation removes the body of IR-empty and entirely CSS-hidden slots.
     let Some(body) = slot.frame() else {
         return Ok(SlotPositioning {
             frame: SlotFrame::Absent,
@@ -2102,6 +2174,53 @@ fn position_slot<'a>(
     } else {
         Some(context.check(Rect::from_px(body).and_then(Rect::require_positive_size))?)
     };
+    if let Some(raster) = slot.raster() {
+        let rect = raster.measured.rect;
+        let frame = context.check(Rect::from_px(rect).and_then(Rect::require_positive_size))?;
+        let image = capture.raster(raster.capture_key);
+        let content = ContentOverrides::Raster {
+            frame,
+            id: PptxRasterIdentity {
+                key: page.slide().key().as_str().into(),
+                step: page.step(),
+                fragment: slot.name().as_str().into(),
+            },
+            png: context.check(PngBytes::new(image.png().bytes()))?,
+            placement: context
+                .check(Rect::from_px(image.placement()).and_then(Rect::require_positive_size))?,
+            picture: Some(UncomparedPicture {
+                alt: raster
+                    .fragments
+                    .iter()
+                    .filter(|fragment| !fragment.hidden)
+                    .map(|fragment| raster_text(fragment.source))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                target: PictureTarget::Free,
+            }),
+        };
+        let group = position_box(
+            slot.name().as_str(),
+            Some(rect),
+            &measure::BoxStyle {
+                fill: None,
+                border: None,
+                radius_px: 0.0,
+                ownership: measure::DecorationOwnership::Shape,
+            },
+            &[],
+            false,
+            context,
+            content,
+            Some(frame),
+        )?;
+        return Ok(SlotPositioning {
+            frame: SlotFrame::Absent,
+            groups: vec![SlotGroup::Content {
+                fragment: Box::new(group),
+            }],
+        });
+    }
     let multi_code = slot
         .source()
         .fragments()
@@ -2126,6 +2245,7 @@ fn position_slot<'a>(
         let code =
             multi_code && matches!(fragment.source().kind(), crate::domain::FragmentKind::Code);
         let text = match fragment.content() {
+            FontResolvedContent::Hidden => continue,
             FontResolvedContent::Text(text) => Some(text),
             FontResolvedContent::FramelessText => None,
             FontResolvedContent::Table(table) => {
@@ -2168,9 +2288,17 @@ fn position_slot<'a>(
                 previous_code = false;
                 continue;
             }
-            FontResolvedContent::Raster { rect, capture_key } => {
+            FontResolvedContent::Raster {
+                rect,
+                reason,
+                capture_key,
+            } => {
                 pending.push(PendingGroup::Content(Box::new(position_content(
-                    PositionedNativeSource::Raster { rect, capture_key },
+                    PositionedNativeSource::Raster {
+                        rect,
+                        reason,
+                        capture_key,
+                    },
                     fragment,
                     page,
                     &context,
@@ -2689,10 +2817,11 @@ pub(crate) fn derive(capture: &PlannedCapture<'_>) -> Result<DerivedLayouts> {
                 // A native-only slot needs no text placeholder, but its shapes
                 // still fill it. The unfilled note applies only to absence.
                 if !matching.iter().any(|p| {
-                    p.slots[index]
-                        .groups
-                        .iter()
-                        .any(|group| matches!(group, SlotGroup::Content { .. }))
+                    p.slots[index].has_hidden_fragments
+                        || p.slots[index]
+                            .groups
+                            .iter()
+                            .any(|group| matches!(group, SlotGroup::Content { .. }))
                 }) {
                     diagnostics.push(CaptureDiagnostic {
                         location: MeasurementLocation::Deck,
@@ -2883,15 +3012,16 @@ pub(crate) fn derive(capture: &PlannedCapture<'_>) -> Result<DerivedLayouts> {
                         .map(|group| {
                             let context = &slot.context;
                             Ok(match group {
-                                SlotGroup::Placeholder { fragments } => SlotGroup::Placeholder {
-                                    fragments: compare_text_fragments(
+                                SlotGroup::Placeholder { fragments } => {
+                                    let fragments = compare_text_fragments(
                                         fragments,
                                         placeholder,
                                         design.root_style(),
                                         true,
                                         context,
-                                    )?,
-                                },
+                                    )?;
+                                    SlotGroup::Placeholder { fragments }
+                                }
                                 SlotGroup::TextBox { fragments, frame } => SlotGroup::TextBox {
                                     fragments: compare_text_fragments(
                                         fragments,
@@ -3124,6 +3254,28 @@ mod tests {
                 .to_string()
                 .contains("slot frame has no layout placeholder"),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn picture_without_a_placeholder_is_a_located_invariant() {
+        let context = Context {
+            layout: "measurement".into(),
+            location: MeasurementLocation::slot("one", 0, "image"),
+        };
+        let frame = Rect {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+        };
+        let pending = UncomparedPicture {
+            alt: "image".into(),
+            target: PictureTarget::Placeholder,
+        };
+        assert_eq!(
+            compare_picture(pending, frame, None, &context).unwrap_err(),
+            context.invariant(LayoutInvariant::MissingSlotPlaceholder)
         );
     }
 

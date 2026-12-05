@@ -122,29 +122,31 @@ var PeithoPptxMeasure = (() => {
     probes.push(element);
     return element;
   }
+  var InlineProbeRewrap = class extends Error {
+  };
   function segment({ source }, context) {
     const { element, nodes } = source;
     if (["flex", "inline-flex", "grid", "inline-grid"].includes(context.style(element).display)) {
-      throw new Error("text directly inside a flex or grid container is not supported by pptx export; wrap it in an element");
+      return { kind: "raster", reason: { kind: "flexOrGrid" } };
     }
     for (let ancestor = element; ancestor && ancestor !== context.slide; ancestor = ancestor.parentElement) {
       const style = context.style(ancestor);
       if (style.columnCount !== "auto" || style.columnWidth !== "auto") {
-        throw new Error("multi-column text is not supported by pptx export");
+        return { kind: "raster", reason: { kind: "multiColumn" } };
       }
     }
     if (source.range) {
       const range2 = source.range.cloneRange();
-      return {
+      return { kind: "native", segment: {
         start: element.childNodes[range2.startOffset] ?? null,
         end: element.childNodes[range2.endOffset] ?? null,
         range: range2
-      };
+      } };
     }
     const range = context.doc.createRange();
     range.setStartBefore(nodes[0]);
     range.setEndAfter(nodes.at(-1));
-    return { start: nodes[0], end: nodes.at(-1).nextSibling, range };
+    return { kind: "native", segment: { start: nodes[0], end: nodes.at(-1).nextSibling, range } };
   }
   function guardMeasurementProbes(ranges, guards, context, read) {
     const vertical = (rect) => [rect.top, rect.height];
@@ -155,12 +157,26 @@ var PeithoPptxMeasure = (() => {
     const scrollHeight = context.slide.scrollHeight;
     const result = read();
     if (guards.some((element, index) => vertical(element.getBoundingClientRect()).some((value, side) => !Number.isFinite(value) || value !== rootRects[index][side])) || ranges.some((range, index) => changed(contentRects(range), rangeRects[index])) || context.slide.scrollHeight !== scrollHeight) {
-      throw new Error(context.inlineSlot ? "measurement probe changed layout at an inline-slot fragment edge (a line that only just fits re-wrapped when the shaping run was split); give the slot a little more room or keep one fragment per inline slot" : "measurement probe changed layout");
+      if (context.inlineSlot) throw new InlineProbeRewrap("measurement probe changed layout at an inline-slot fragment edge");
+      throw new Error("measurement probe changed layout");
     }
     return result;
   }
-  function measureLineBoxes(pending, guards, context) {
-    const segments = pending.map((entry) => entry.hasText ? segment(entry, context) : void 0);
+  function measureLineBoxes(inspected) {
+    if (inspected.kind === "raster") throw new Error(`native text classifier invariant: ${inspected.reason.kind}`);
+    return inspected.boxes;
+  }
+  function inspectLineBoxes(pending, guards, context) {
+    const segments = [];
+    for (const entry of pending) {
+      if (!entry.hasText) {
+        segments.push(void 0);
+        continue;
+      }
+      const inspected = segment(entry, context);
+      if (inspected.kind === "raster") return inspected;
+      segments.push(inspected.segment);
+    }
     const empty = pending.map(({ source, noLine }, index) => segments[index] ? void 0 : context.emptyBox(source, noLine));
     const probes = [];
     try {
@@ -182,33 +198,42 @@ var PeithoPptxMeasure = (() => {
           });
         }
       );
-      return pending.map(({ source, rects, excludedRects, glyphs }, index) => {
+      const boxes = [];
+      for (const [index, { source, rects, excludedRects, glyphs }] of pending.entries()) {
         const pair = pairs[index];
-        if (!pair) return empty[index];
+        if (!pair) {
+          boxes.push(empty[index]);
+          continue;
+        }
         if (Object.values(pair).some((element) => !element.getClientRects().length)) {
           throw new Error("measurement probe is not rendered");
         }
         const { count } = textLineGeometry(rects, excludedRects);
         const ordinary = rects.find((rect) => rect.height > 0);
         const domFirst = glyphs.find((rect) => rect.height > 0);
-        if (!count || !domFirst) throw new Error("measurement probe found no glyph lines");
+        if (!count || !domFirst) return { kind: "raster", reason: { kind: "noGlyphInk" } };
         const first = ordinary ?? domFirst;
         const T = pair.top.getBoundingClientRect().top;
         const B = pair.startBottom.getBoundingClientRect().top;
         const midpoint = first.top + first.height / 2;
         const domOnProbeLine = domFirst.top + domFirst.height / 2 < B;
         if (source.range && B - T > 0.5 && excludedRects.includes(domFirst) && (!ordinary || domOnProbeLine !== midpoint < B)) {
-          throw new Error("an inline-slot fragment begins with a shifted inline whose line cannot be determined");
+          return { kind: "raster", reason: { kind: "ambiguousInlineStart" } };
         }
         const midLine = B - T > 0.5 && midpoint < B;
         if (source.range && count > 1 && midLine) {
-          throw new Error("an inline-slot fragment that starts mid-line and wraps is not supported by pptx export");
+          return { kind: "raster", reason: { kind: "inlineMidLineWrap" } };
         }
         const top = (midpoint < B || B - T <= 0.5 ? T : B) - context.originTop;
         const bottom = pair.bottom.getBoundingClientRect().top - context.originTop;
         if (bottom < top) throw new Error("measurement probe end precedes start");
-        return { top, bottom, linePitchPx: (bottom - top) / count };
-      });
+        if (bottom === top) return { kind: "raster", reason: { kind: "zeroLineExtent" } };
+        boxes.push({ top, bottom, linePitchPx: (bottom - top) / count });
+      }
+      return { kind: "native", boxes };
+    } catch (error) {
+      if (error instanceof InlineProbeRewrap) return { kind: "raster", reason: { kind: "inlineProbeRewrap" } };
+      throw error;
     } finally {
       for (const element of probes) element.remove();
     }
@@ -250,6 +275,9 @@ var PeithoPptxMeasure = (() => {
   function pageLabel(page) {
     return `page ${page.key} step ${page.step}`;
   }
+  function fragmentLabel(page, fragment) {
+    return `${pageLabel(page)} slot ${fragment.slot}` + (fragment.target === "slot" ? "" : ` fragment ${fragment.measured.id}`);
+  }
   function beginPptxMeasurement(doc) {
     const prior = states.get(doc);
     if (prior?.backgroundStarted) stateError("background preparation is terminal; discard this document");
@@ -276,7 +304,14 @@ var PeithoPptxMeasure = (() => {
     }
     if (!state || state.phase !== "measured") stateError("a successful measurement must run on this document first");
     const error = doc.documentElement.getAttribute(ERROR) ?? doc.documentElement.getAttribute("data-peitho-pptx-error");
-    if (error !== null) stateError(`document failed: ${error}`);
+    if (error !== null) {
+      try {
+        state.raster?.restore();
+      } finally {
+        state.raster = void 0;
+      }
+      stateError(`document failed: ${error}`);
+    }
     return state;
   }
   function findPage(state, identity) {
@@ -370,6 +405,11 @@ var PeithoPptxMeasure = (() => {
       if (error !== null) stateError(`document failed: ${error}`);
       return result;
     } catch (error) {
+      try {
+        state.raster?.restore();
+      } finally {
+        state.raster = void 0;
+      }
       state.phase = "failed";
       if (!doc.documentElement.hasAttribute(ERROR)) {
         doc.documentElement.setAttribute(ERROR, error instanceof Error ? error.message : String(error));
@@ -487,6 +527,7 @@ ${rules.join("\n")}
     parent.prepend(node);
     const parsed = node.sheet?.cssRules;
     if (parsed?.length !== 1 || !("cssRules" in parsed[0]) || parsed[0].cssRules.length !== rules.length) {
+      node.remove();
       fail("PptxCaptureDomError", `${pageLabel(page)}: capture stylesheet rule count differs; a rule did not parse or was blocked`);
     }
     page.styleNodes.set(node, { parent, next: node.nextSibling, text: node.textContent, rules: styleRules(node), present: true });
@@ -530,14 +571,14 @@ ${rules.join("\n")}
     const page = findPage(state, identity);
     if (page.backgroundPrepared) stateError(`${pageLabel(page)}: background is already prepared`);
     const pending = page.fragments.find((fragment) => fragment.measured.content.kind === "raster" && !fragment.rasterReady);
-    if (pending) stateError(`${pageLabel(identity)} slot ${pending.slot} fragment ${pending.measured.id}: complete raster isolation/capture/restore before background preparation`);
+    if (pending) stateError(`${fragmentLabel(identity, pending)}: complete raster isolation/capture/restore before background preparation`);
     state.backgroundStarted = true;
     return mutation(doc, state, () => {
       page.backgroundPrepared = true;
       checkCaptureGeometry(page);
       const rules = [];
       for (const fragment of page.fragments) {
-        const label = `${pageLabel(page)} slot ${fragment.slot} fragment ${fragment.measured.id}`;
+        const label = fragmentLabel(page, fragment);
         switch (fragment.measured.box.ownership) {
           case "shape":
           case "background":
@@ -555,7 +596,7 @@ ${rules.join("\n")}
           ));
           if (!record.rasterContent) rules.push(...hideTextPseudos(page, record.element));
           if (record.marker) {
-            if (record.marker.paint.style === "none") rules.push(pseudoRule(page, record.element, record.marker.pseudo, "keep"));
+            if (record.marker.owner === "background") rules.push(pseudoRule(page, record.element, record.marker.pseudo, "keep"));
             else {
               rules.push(pseudoRule(page, record.element, record.marker.pseudo, "text"));
             }
@@ -625,13 +666,13 @@ ${rules.join("\n")}
       descendantsRect: unionClips(rects, label)
     };
   }
-  function rasterClip(page, rect, overflow2, label) {
+  function rasterClip(page, rect, overflow2, markerPitch, label) {
     const bounds = unionClips([rect, ...overflow2.flatMap((entry) => [entry.rect, ...entry.descendantsRect ? [entry.descendantsRect] : []])], label);
     if (!bounds) fail("PptxCaptureClipError", `${label}: raster has no capture area`);
-    const x = Math.max(Math.floor(bounds.x), page.clip.x);
-    const y = Math.max(Math.floor(bounds.y), page.clip.y);
-    const right = Math.min(Math.ceil(bounds.x + bounds.width), page.clip.x + page.clip.width);
-    const bottom = Math.min(Math.ceil(bounds.y + bounds.height), page.clip.y + page.clip.height);
+    const x = markerPitch === null ? Math.max(Math.floor(bounds.x), page.clip.x) : page.clip.x;
+    const y = Math.max(Math.floor(bounds.y - (markerPitch ?? 0)), page.clip.y);
+    const right = markerPitch === null ? Math.min(Math.ceil(bounds.x + bounds.width), page.clip.x + page.clip.width) : page.clip.x + page.clip.width;
+    const bottom = Math.min(Math.ceil(bounds.y + bounds.height + (markerPitch ?? 0)), page.clip.y + page.clip.height);
     if (right <= x || bottom <= y) fail("PptxCaptureClipError", `${label}: raster bounds lie outside the measured slide`);
     return { x, y, width: right - x, height: bottom - y };
   }
@@ -642,15 +683,16 @@ ${rules.join("\n")}
     const fragment = page.fragments.find((entry) => entry.measured.id === identity.fragment);
     if (!fragment) fail("PptxCaptureDomError", `${pageLabel(page)} fragment ${identity.fragment}: no measured fragment`);
     if (fragment.measured.content.kind !== "raster") {
-      stateError(`${pageLabel(page)} slot ${fragment.slot} fragment ${identity.fragment}: not a measured raster`);
+      stateError(`${fragmentLabel(page, fragment)}: not a measured raster`);
     }
     const measured = fragment.measured.rect;
-    if (measured === null) stateError(`${pageLabel(page)} slot ${fragment.slot} fragment ${identity.fragment}: no measured box`);
+    if (measured === null) stateError(`${fragmentLabel(page, fragment)}: no measured box`);
     return mutation(doc, state, () => {
       checkCaptureGeometry(page);
-      const label = `${pageLabel(page)} slot ${fragment.slot} fragment ${fragment.measured.id}`;
+      const label = fragmentLabel(page, fragment);
+      const { roots, elements } = fragment;
       const visible = new Set(page.isolation.filter(({ visibility }) => visibility === "visible").map(({ element }) => element));
-      const originalOverflow = fragment.roots.map((root) => overflow(root, visible, label));
+      const originalOverflow = roots.map((root) => overflow(root, visible, label));
       const originals = /* @__PURE__ */ new Map();
       const remember = (element) => {
         if (!originals.has(element)) originals.set(element, { style: element.getAttribute("style"), keep: element.getAttribute(CAPTURE_KEEP) });
@@ -658,12 +700,18 @@ ${rules.join("\n")}
       const rules = [];
       let injected;
       const rect = { x: page.clip.x + measured.x, y: page.clip.y + measured.y, width: measured.w, height: measured.h };
-      const clip = rasterClip(page, rect, originalOverflow, label);
+      const pitches = elements.flatMap((record) => record.marker?.owner === "raster" && record.marker.capturePitch !== null ? [record.marker.capturePitch] : []);
+      const trim = pitches.length > 0;
+      const clip = rasterClip(page, rect, originalOverflow, trim ? Math.max(...pitches) : null, label);
       const outside = page.outside.filter(({ element }) => {
         const bounds = captureClip(element);
         return bounds.x < clip.x + clip.width && bounds.x + bounds.width > clip.x && bounds.y < clip.y + clip.height && bounds.y + bounds.height > clip.y;
       });
       state.raster = { fragment, restore() {
+        if (injected) {
+          injected.remove();
+          page.styleNodes.get(injected).present = false;
+        }
         for (const [element, original] of originals) {
           if (original.style === null) element.removeAttribute("style");
           else element.setAttribute("style", original.style);
@@ -671,10 +719,6 @@ ${rules.join("\n")}
           else element.setAttribute(CAPTURE_KEEP, original.keep);
           allowAttribute(page, element, CAPTURE_KEEP);
           set(page, element, "transition", "none");
-        }
-        if (injected) {
-          injected.remove();
-          page.styleNodes.get(injected).present = false;
         }
       } };
       for (const record of [...page.isolation, ...outside]) {
@@ -688,7 +732,11 @@ ${rules.join("\n")}
           set(page, element, property, cleared(property));
         }
       }
-      for (const record of fragment.elements) {
+      for (const element of fragment.clipTextAncestors) {
+        remember(element);
+        set(page, element, "visibility", page.isolation.find((record) => record.element === element).visibility);
+      }
+      for (const record of elements) {
         remember(record.element);
         set(page, record.element, "visibility", record.visibility);
         for (const pseudo of record.pseudos) rules.push(pseudoRule(
@@ -698,20 +746,21 @@ ${rules.join("\n")}
           pseudo.owner === "raster" ? "keep" : "hide"
         ));
       }
-      for (const root of fragment.roots.length === 1 ? fragment.roots : []) {
-        const record = fragment.elements.find(({ element }) => element === root);
-        if (!record) fail("PptxCaptureDomError", `${pageLabel(page)} slot ${fragment.slot} fragment ${identity.fragment}: missing raster root`);
+      for (const root of roots.length === 1 ? roots : []) {
+        const record = elements.find(({ element }) => element === root);
+        if (!record) fail("PptxCaptureDomError", `${label}: missing raster root`);
+        if (record.rasterContent) continue;
         for (const { property, owner } of record.paint) {
           if (!BOX_PAINT.includes(property)) continue;
           if (owner !== "shape" && owner !== "background") {
-            fail("PptxCaptureOwnershipError", `${pageLabel(page)} slot ${fragment.slot} fragment ${identity.fragment}: unknown raster box ownership`);
+            fail("PptxCaptureOwnershipError", `${label}: unknown raster box ownership`);
           }
           set(page, root, property, cleared(property));
         }
       }
       if (rules.length) injected = stylesheet(page, rules);
       checkCaptureGeometry(page);
-      const result = { ...identity, clip, rect, overflow: originalOverflow };
+      const result = { ...identity, clip, rect, overflow: originalOverflow, ...trim ? { trim: true } : {} };
       return JSON.stringify(result);
     });
   }
@@ -721,8 +770,12 @@ ${rules.join("\n")}
     mutation(doc, state, () => {
       const raster = state.raster;
       const page = state.pages.find((entry) => entry.fragments.includes(raster.fragment));
-      checkCaptureGeometry(page);
-      raster.restore();
+      try {
+        checkCaptureGeometry(page);
+      } finally {
+        raster.restore();
+        state.raster = void 0;
+      }
       checkCaptureGeometry(page);
       raster.fragment.rasterReady = true;
       state.raster = void 0;
@@ -730,13 +783,22 @@ ${rules.join("\n")}
     return null;
   }
 
+  // ../../bindings/PptxTextGeometry.ts
+  var EMU_PER_CSS_PX = 9525;
+  var CELL_PADDING_ROUNDING_PX = 0.03125;
+
   // src/pptxMeasure.ts
   var MEASURED = "data-peitho-pptx-measured";
+  var NON_TEXT = "svg,canvas,video,audio,iframe,object,embed,input,select,textarea,button,progress,meter,img,picture";
   var PARAGRAPH = "p,h1,h2,h3,h4,h5,h6,pre,figcaption,td,th";
   var BLOCK = `${PARAGRAPH},ul,ol,li,blockquote,table,thead,tbody,tfoot,tr,div,figure`;
-  var CELL_PADDING_ROUNDING_PX = 1 / 32;
+  function cellFirstLineGap(top, bodyTop) {
+    const gap = top - bodyTop;
+    return gap < 0 && gap > -CELL_PADDING_ROUNDING_PX ? 0 : gap;
+  }
   var GEOMETRY_TOLERANCE_PX = 1 / 64;
   var SIDES = ["Left", "Top", "Right", "Bottom"];
+  var PICTURE_ROOT = "img";
   function isContentSized(container, actual, probeWidth, contentBox, cache) {
     let contentSized = cache.get(container);
     if (contentSized === void 0) {
@@ -765,12 +827,6 @@ ${rules.join("\n")}
     return contentSized;
   }
   var MeasurementError = class extends Error {
-  };
-  var PptxMarkerPaintError = class extends MeasurementError {
-    constructor(context, detail) {
-      super(`PptxMarkerPaintError: ${context}: ${detail}`);
-      this.name = "PptxMarkerPaintError";
-    }
   };
   var PptxUnsupportedContentError = class extends MeasurementError {
     constructor(context, tag) {
@@ -900,6 +956,7 @@ ${rules.join("\n")}
     capturePages;
     slotContentSized = /* @__PURE__ */ new WeakMap();
     styles = /* @__PURE__ */ new Map();
+    runRects = /* @__PURE__ */ new WeakMap();
     colors = /* @__PURE__ */ new Map();
     normalLineHeights = /* @__PURE__ */ new Map();
     collectedFragments = /* @__PURE__ */ new Set();
@@ -939,6 +996,19 @@ ${rules.join("\n")}
       }
       return style;
     }
+    /** One collector supplies paint inspection, paragraph planning and native
+     * line geometry, including br rects and skipped hidden whitespace. */
+    glyphRects(node) {
+      let boxes = this.runRects.get(node);
+      if (!boxes) {
+        const range = this.doc.createRange();
+        if (node.nodeType === Node.TEXT_NODE) range.selectNodeContents(node);
+        else range.selectNode(node);
+        boxes = Array.from(range.getClientRects());
+        this.runRects.set(node, boxes);
+      }
+      return boxes;
+    }
     read() {
       const node = this.doc.getElementById("peitho-pptx-pages");
       if (!node) throw new Error("Missing Rust page records: script#peitho-pptx-pages");
@@ -951,7 +1021,7 @@ ${rules.join("\n")}
       if (!Array.isArray(records) || records.some((record) => !record || typeof record !== "object" || typeof record.key !== "string" || !record.key.trim() || !Number.isSafeInteger(record.step) || record.step < 0 || !Array.isArray(record.slots) || record.slots.some((slot) => {
         if (!slot || typeof slot !== "object") return true;
         const declaration = slot;
-        return typeof declaration.name !== "string" || !declaration.name.trim() || typeof declaration.empty !== "boolean";
+        return typeof declaration.name !== "string" || !declaration.name.trim() || typeof declaration.empty !== "boolean" || declaration.tables !== void 0 && (!Array.isArray(declaration.tables) || declaration.tables.some((id) => typeof id !== "string" || !id.startsWith(`${declaration.name}:`)));
       }))) {
         throw new Error("Invalid Rust PPTX page records: expected an array of {key: string, step: non-negative safe integer, slots: [{name: string, empty: boolean}]}");
       }
@@ -1037,7 +1107,7 @@ ${rules.join("\n")}
             throw new Error("undeclared slot DOM element");
           });
         }
-        const orderedSlots = measuredSlots.map((slot, index) => Array.isArray(slot) ? this.slot(record.slots[index].name, slot) : slot);
+        const orderedSlots = measuredSlots.map((slot, index) => Array.isArray(slot) ? this.slot(record.slots[index].name, slot, record.slots[index].tables) : slot);
         this.checkFragmentsCollected();
         for (const { source, measured, slot } of this.pendingCaptures) {
           this.captureSlot = slot;
@@ -1087,7 +1157,7 @@ ${rules.join("\n")}
         current = walker.nextNode();
       }
     }
-    slot(name, roots) {
+    slot(name, roots, tables = []) {
       return this.within(`slot ${name}`, () => {
         this.captureSlot = name;
         const accepts = roots[0].getAttribute("data-peitho-accepts");
@@ -1101,7 +1171,7 @@ ${rules.join("\n")}
         const source = (id) => {
           let value = sources.get(id);
           if (!value) {
-            value = { id, roots: [], ranges: [] };
+            value = { id, roots: [], ranges: [], table: tables.includes(id) };
             sources.set(id, value);
           }
           return value;
@@ -1161,8 +1231,33 @@ ${rules.join("\n")}
         const imageSlot = accepts === "image";
         const frame = union(roots.map((root) => this.slotFrame(root, accepts === "inline", imageSlot)));
         if (frame === null) throw new Error("Slot has no DOM frame roots");
+        const pendingStart = this.pendingCaptures.length;
+        const transfersBefore = new Map([...this.transfers].map(([element, properties]) => [element, new Set(properties)]));
+        const decoratorsBefore = new Set(this.textDecorators);
         const fragments = Array.from(sources.values(), (fragment) => this.fragment(fragment, imageSlot, frame));
-        return { name, frame, fragments };
+        const reasons = fragments.flatMap((fragment) => {
+          if (accepts !== "inline" || fragment.content.kind !== "raster") return [];
+          if (fragment.content.reason?.kind !== "fragment") {
+            throw new Error("inline slot raster invariant: typed fragment reason required");
+          }
+          return [{ fragment: fragment.id, reason: fragment.content.reason.reason }];
+        });
+        if (accepts !== "inline" || !reasons.length) return { name, frame, fragments };
+        if (roots.length !== 1) {
+          throw new Error("inline slot raster invariant: one slot root and typed triggering reasons required");
+        }
+        this.pendingCaptures.splice(pendingStart);
+        this.transfers = transfersBefore;
+        this.textDecorators = decoratorsBefore;
+        const raster = this.fragment({ id: name, roots, ranges: [], scope: "slot" }, false, frame, true);
+        if (!raster.rect) throw new Error("inline slot raster invariant: missing slot ink bounds");
+        for (const fragment of fragments) if (fragment.content.kind !== "hidden") {
+          fragment.content = { kind: "slotRaster" };
+          fragment.rect = null;
+          fragment.box = this.emptyBox();
+          fragment.decorations = [];
+        }
+        return { name, frame, fragments, raster: { rect: raster.rect, reasons } };
       });
     }
     rect(element) {
@@ -1226,8 +1321,8 @@ ${rules.join("\n")}
         h: Math.max(0, rect.h - inset[1] - inset[3])
       };
     }
-    fragment(source, imageSlot, body) {
-      return this.within(`fragment ${source.id}`, () => {
+    fragment(source, imageSlot, body, slotRaster = false) {
+      return this.within(source.scope === "slot" ? "" : `fragment ${source.id}`, () => {
         this.fragmentClipsText = false;
         const guards = source.roots.length ? source.roots : Array.from(new Set(source.ranges.map((range) => {
           const node = range.commonAncestorContainer;
@@ -1238,64 +1333,67 @@ ${rules.join("\n")}
         const first = source.roots[0] ?? source.ranges[0]?.startContainer;
         const element = first.nodeType === Node.ELEMENT_NODE ? first : first.parentElement;
         const raster = source.roots.some((root) => root.hasAttribute("data-peitho-pptx-raster"));
-        if (!raster && source.roots.some((root) => root.matches("table") && source.roots.length !== 1 || root.querySelector("table") && !root.matches("table,li,blockquote,.peitho-footnotes"))) {
+        const images = source.roots.flatMap((root) => root.matches("img") ? [root] : Array.from(root.querySelectorAll("img")));
+        if (source.table && (source.roots.length !== 1 || !element.matches("table"))) {
           throw new Error("table fragment root must be the table element itself");
         }
-        const images = source.roots.flatMap((root) => root.matches("img") ? [root] : Array.from(root.querySelectorAll("img")));
-        if (imageSlot && !raster && !images.length) {
-          throw new Error("picture fragment root must contain exactly one img");
-        }
+        const rootRects = source.roots.filter((root) => this.generatesBox(root)).map((root) => this.rect(root));
+        const rangeRects = source.ranges.flatMap((range) => Array.from(range.getClientRects()).map((rect2) => this.relative(rect2)));
+        const bounds = union([...rootRects, ...rangeRects]);
+        const paint = this.fragmentPaint(source);
+        let decision = slotRaster ? { kind: "raster" } : this.classifyFragment(source, imageSlot, images, bounds, paint);
         let content;
         let nativeRect;
-        if (raster) content = { kind: "raster" };
-        else if (source.roots.length === 1 && element.matches("table")) {
-          const table = element;
-          const grid = this.tableGrid(table);
-          const tableReason = this.tableRasterReason(table, grid);
-          content = tableReason === null ? this.table(table, walker) : { kind: "raster", tableReason };
-          if (tableReason === null && grid !== null) nativeRect = grid;
-        } else if (images.length) {
-          if (!source.roots.every((root) => root.matches("img") || root.querySelector("img"))) {
-            throw new Error("picture fragment roots must contain exactly one img");
-          }
-          if (images.length !== 1) {
-            throw new Error(`expected exactly one picture img, found ${images.length}`);
-          }
+        if (decision.kind === "hidden") content = { kind: "hidden" };
+        else if (decision.kind === "raster") content = { ...decision };
+        else if (decision.frameless) content = { kind: "text", paragraphs: [], textEndPx: 0 };
+        else if (decision.picture) {
           const src = images[0].getAttribute("src");
           if (src === null) throw new Error("picture img is missing src");
-          const picture = this.picture(images[0]);
-          if (picture === null) content = { kind: "raster" };
-          else {
-            nativeRect = picture.rect;
-            content = {
-              kind: "picture",
-              src,
-              opacity: this.opacity(images[0]),
-              crop: picture.crop,
-              cornerRadius: { px: picture.radius }
-            };
-          }
+          const picture = decision.picture;
+          nativeRect = picture.rect;
+          content = {
+            kind: "picture",
+            src,
+            opacity: this.opacity(images[0]),
+            crop: picture.crop,
+            cornerRadius: { px: picture.radius }
+          };
         } else {
-          content = { kind: "text", paragraphs: walker.read(source), textEndPx: 0 };
+          const table = source.roots.length === 1 && element.matches("table") ? element : null;
+          const inspected = walker.inspect(table);
+          if (inspected.kind === "raster") {
+            decision = { kind: "raster", reason: { kind: "fragment", reason: inspected.reason } };
+            content = decision;
+          } else if (table) {
+            content = this.table(table, walker, inspected.plan);
+            nativeRect = decision.grid;
+          } else content = { kind: "text", paragraphs: walker.read(inspected.plan), textEndPx: 0 };
         }
-        const rects = source.roots.filter((root) => this.generatesBox(root)).map((root) => this.rect(root));
+        const rects = [...rootRects];
         for (const range of source.ranges) {
-          const geometry = walker.rangeGeometry.get(range);
+          const geometry = decision.kind === "native" ? walker.rangeGeometry.get(range) : void 0;
+          if (!geometry) {
+            rects.push(...Array.from(range.getClientRects()).map((rect2) => this.relative(rect2)));
+            continue;
+          }
           const boxes = geometry.rects;
           const bounds2 = union(boxes.map((rect2) => this.relative(rect2)));
           if (bounds2 === null) continue;
           rects.push(boxes.some((rect2) => rect2.height > 0) ? { ...bounds2, y: geometry.top, h: geometry.bottom - geometry.top } : bounds2);
         }
-        const bounds = union(rects);
-        const hidden = walker.unpainted || source.roots.some((root) => !this.painted(root));
-        const painted = nativeRect ?? bounds;
-        const rect = hidden || painted === null || painted.w <= 0 || painted.h <= 0 ? null : painted;
+        const painted = nativeRect ?? (decision.kind === "raster" && (!bounds || bounds.w <= 0 || bounds.h <= 0) ? paint.bounds : union(rects));
+        const rect = decision.kind === "hidden" || decision.kind === "native" && decision.frameless || painted === null || painted.w <= 0 || painted.h <= 0 ? null : painted;
         if (content.kind === "text") {
-          if (rect === null) content.paragraphs = [];
-          else content.textEndPx = walker.place(rect);
+          if (rect === null) {
+            if (decision.kind !== "native" || !decision.frameless) {
+              throw new Error("native text classifier invariant: non-empty fragment has no rect");
+            }
+          } else content.textEndPx = walker.place(rect);
         }
-        const box = rect === null || source.ranges.length || source.roots.length !== 1 ? this.emptyBox() : this.box(element);
-        if (rect !== null && images.length && (!raster || imageSlot)) box.ownership = "background";
+        const ownBox = rootRects.length === 1 && rootRects[0].w > 0 && rootRects[0].h > 0;
+        const box = slotRaster || rect === null || source.ranges.length || source.roots.length !== 1 || content.kind === "raster" && (!ownBox || this.style(element).display === "list-item") ? this.emptyBox() : this.box(element);
+        if (rect !== null && images.length && (imageSlot || !raster && source.roots.every((root) => root.matches(PICTURE_ROOT)))) box.ownership = "background";
         const measured = {
           id: source.id,
           rect,
@@ -1313,6 +1411,133 @@ ${rules.join("\n")}
         this.pendingCaptures.push({ source, measured, slot: this.captureSlot });
         return measured;
       });
+    }
+    /** Paint visibility is independent of the root's formatting box. Paragraph
+     * capabilities are inspected only by TextMeasurement's native source walk. */
+    fragmentPaint(source) {
+      const elements = /* @__PURE__ */ new Set();
+      const texts = [];
+      const visit = (node, range) => {
+        if (range && !range.intersectsNode(node)) return;
+        const element = node instanceof Element ? node : node.parentElement;
+        if (element.closest(REVEAL_HIDDEN)) return;
+        if (node.nodeType === Node.TEXT_NODE) {
+          if (node.nodeValue?.trim()) texts.push(node);
+          return;
+        }
+        if (!(node instanceof Element)) return;
+        elements.add(node);
+        for (const child of node.childNodes) visit(child, range);
+      };
+      source.roots.forEach((root) => visit(root));
+      for (const range of source.ranges) Array.from(range.startContainer.childNodes).forEach((node) => visit(node, range));
+      const rects = [];
+      let survivesClips = false;
+      const recordPaint = (rect, element, ownDecoration = false) => {
+        rects.push(rect);
+        survivesClips ||= this.paintSurvivesEmptyClips(element, ownDecoration);
+      };
+      const textPaint = texts.flatMap((text) => {
+        const element = text.parentElement;
+        if (!this.painted(element) || px(this.style(element).fontSize, "font-size") === 0) return [false];
+        const boxes = this.glyphRects(text).filter((rect) => rect.width > 0 && rect.height > 0);
+        if (!boxes.length && !text.data.replace(/\p{Default_Ignorable_Code_Point}/gu, "").trim()) return [];
+        boxes.forEach((rect) => recordPaint(this.relative(rect), element));
+        return [boxes.length > 0];
+      });
+      const embedded = [...elements].filter((element) => element.matches(NON_TEXT));
+      const embeddedPaint = embedded.map((element) => {
+        if (!this.painted(element)) return false;
+        const rect = this.rect(element);
+        if (rect.w <= 0 || rect.h <= 0) return false;
+        recordPaint(rect, element);
+        return true;
+      });
+      const contentSurvivesClips = survivesClips;
+      let decoration = false;
+      for (const element of elements) {
+        if (!this.painted(element)) continue;
+        const rect = this.rect(element);
+        if (rect.w <= 0 || rect.h <= 0) continue;
+        const css = this.style(element);
+        const paints = this.color(css.backgroundColor).a > 0 || css.backgroundImage !== "none" || css.boxShadow !== "none" || px(css.outlineWidth || "0px", "outline width") > 0 && !["none", "hidden"].includes(css.outlineStyle) && this.color(css.outlineColor).a > 0 || this.borderImage(element) || SIDES.some((side) => px(css[`border${side}Width`], "border width") > 0 && !["none", "hidden"].includes(css[`border${side}Style`]) && this.color(css[`border${side}Color`]).a > 0);
+        if (paints) {
+          recordPaint(rect, element, true);
+          decoration = true;
+        }
+        if (this.pseudos(element).some((pseudo) => this.pseudoPaints(element, pseudo))) {
+          recordPaint(rect, element);
+          decoration = true;
+        }
+      }
+      const hasContent = texts.some((text) => text.data.replace(/\p{Default_Ignorable_Code_Point}/gu, "").trim().length > 0) || embedded.length > 0;
+      const hasPaint = textPaint.some(Boolean) || embeddedPaint.some(Boolean) || !hasContent && decoration;
+      return {
+        bounds: union(rects),
+        hasContent,
+        hasPaint,
+        fullyClipped: hasPaint && !(hasContent ? contentSurvivesClips : survivesClips),
+        partial: [...textPaint, ...embeddedPaint].some((value) => !value) || [...elements].some((element) => this.isBlock(element) && !this.painted(element))
+      };
+    }
+    classifyFragment(source, imageSlot, images, bounds, paint) {
+      const requiredRaster = source.roots.some((root) => root.hasAttribute("data-peitho-pptx-raster"));
+      if (paint.fullyClipped || (paint.hasContent || requiredRaster) && !paint.hasPaint) return { kind: "hidden" };
+      if (requiredRaster) {
+        const hint = source.roots.find((root) => root.hasAttribute("data-peitho-pptx-raster")).getAttribute("data-peitho-pptx-raster");
+        return { kind: "raster", ...hint ? { reason: JSON.parse(hint) } : {} };
+      }
+      if (!paint.hasContent && !paint.hasPaint && (!bounds || bounds.w <= 0 || bounds.h <= 0 || source.roots.some((root) => !this.painted(root)))) {
+        return imageSlot || source.roots.some((root) => root.matches("table")) ? { kind: "hidden" } : { kind: "native", frameless: true };
+      }
+      const table = source.roots.length === 1 && source.roots[0].matches("table") ? source.roots[0] : null;
+      if (table && !source.table) return { kind: "raster", reason: {
+        kind: "fragment",
+        reason: { kind: "embeddedElement", tag: "table" }
+      } };
+      if (imageSlot || images.length > 0 && source.roots.every((root) => root.matches(PICTURE_ROOT))) {
+        if (images.length !== 1 || source.roots.length !== 1 || !source.roots[0].matches("img")) {
+          const embedded = source.roots.flatMap((root) => [root, ...root.querySelectorAll(NON_TEXT)]).find((root) => root.matches(NON_TEXT));
+          return { kind: "raster", reason: { kind: "fragment", reason: {
+            kind: "embeddedElement",
+            tag: embedded?.tagName.toLowerCase() ?? "img"
+          } } };
+        }
+        const reason = this.pictureGeometryReason(this.style(images[0]));
+        if (reason) return { kind: "raster", reason: { kind: "fragment", reason } };
+        const picture = this.picture(images[0]);
+        return picture === null ? { kind: "raster", reason: { kind: "fragment", reason: { kind: "unsupportedPicturePainting" } } } : picture.rect.w <= 0 || picture.rect.h <= 0 ? { kind: "hidden" } : { kind: "native", picture };
+      }
+      if (table) {
+        const grid = this.tableGrid(table);
+        const tableReason = this.tableRasterReason(table, grid);
+        if (tableReason !== null) return { kind: "raster", reason: { kind: "table", reason: tableReason } };
+        if (!paint.partial) return { kind: "native", ...grid ? { grid } : {} };
+      }
+      if (paint.hasPaint && (bounds === null || bounds.w <= 0 || bounds.h <= 0)) {
+        return { kind: "raster", reason: { kind: "fragment", reason: { kind: "boxlessRoot" } } };
+      }
+      if (paint.partial && paint.hasPaint) return { kind: "raster", reason: { kind: "fragment", reason: { kind: "partiallyHidden" } } };
+      return { kind: "native" };
+    }
+    paragraphRasterReason(source) {
+      const style = this.style(source.element);
+      if (style.direction === "rtl") return { kind: "rightToLeft" };
+      if (this.normalizedTextAlign(style) === null) return { kind: "unsupportedAlignment", value: style.textAlign };
+      if (style.textAlignLast !== "auto") return { kind: "textAlignLast", value: style.textAlignLast };
+      return null;
+    }
+    textElementReason(element, root) {
+      if (element.matches(NON_TEXT) || element.matches("table") && !root.matches("li,blockquote,td,th,.peitho-footnotes")) {
+        return { kind: "embeddedElement", tag: element.tagName.toLowerCase() };
+      }
+      if (this.listMarker(element)?.retainedGlyph) {
+        const style = this.style(element);
+        const unpinned = [...BOX_PAINT, "filter", "backdrop-filter", "mix-blend-mode"].some((property) => /\bcurrentcolor\b/i.test(style.getPropertyValue(property).replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, "")));
+        const stroke = px(this.pseudoStyle(element, "::marker").getPropertyValue("-webkit-text-stroke-width") || "0px", "marker text stroke width") > 0;
+        if (unpinned || stroke) return { kind: "unseparableMarkerPaint" };
+      }
+      return null;
     }
     transfer(element, ...properties) {
       let decision = this.transfers.get(element);
@@ -1370,8 +1595,15 @@ ${rules.join("\n")}
       return pseudo.visibility === "visible" && (pseudo.decoration || (quotedContent(content)?.trim().length ?? 0) > 0 || counter || /(?:url|image-set|counter|counters|attr)\(/i.test(content));
     }
     /** The wire marker and capture rule share this cached decision. */
-    listMarker(element) {
-      if (this.listMarkers.has(element)) return this.listMarkers.get(element);
+    listMarker(element, raster = false) {
+      if (this.listMarkers.has(element)) {
+        const marker2 = this.listMarkers.get(element);
+        if (marker2 && raster) {
+          marker2.owner = "raster";
+          marker2.retainedGlyph = false;
+        }
+        return marker2;
+      }
       const style = this.style(element);
       let marker = null;
       if (style.display === "list-item") {
@@ -1386,7 +1618,13 @@ ${rules.join("\n")}
         const type = supported.find((type2) => type2 === wireType);
         const paint = isListItem(element) && !image && normal && type && this.normalizedTextAlign(style) === "left" && style.listStylePosition === "outside" && ["font-family", "font-size", "font-weight", "font-style"].every((property) => markerStyle.getPropertyValue(property) === style.getPropertyValue(property)) && (!numberedMarker(type) || !this.hasListCounterOverride(element) && supportedOrdinal(type, ordinal(element, element.parentElement))) && this.defaultCounterStyle(authoredType) ? { style: type, color: this.color(this.textFill(markerStyle), this.opacity(element) * Number(markerStyle.opacity || "1")) } : { style: "none" };
         const glyph = normal && !image && !!style.listStyleType && style.listStyleType !== "none" || !normal && content !== "none" && (quotedContent(content)?.trim().length ?? 1) > 0;
-        marker = { pseudo, paint, retainedGlyph: paint.style === "none" && glyph };
+        marker = {
+          pseudo,
+          paint,
+          retainedGlyph: !raster && paint.style === "none" && glyph,
+          owner: raster ? "raster" : paint.style === "none" ? "background" : "native",
+          capturePitch: glyph || image ? Math.max(this.lineHeight(element), px(markerStyle.fontSize, "marker font-size")) : null
+        };
       }
       this.listMarkers.set(element, marker);
       return marker;
@@ -1439,7 +1677,7 @@ ${rules.join("\n")}
         key: this.capturePage.key,
         step: this.capturePage.step,
         slot: fragment.slot,
-        fragment: fragment.measured.id,
+        fragment: fragment.target === "slot" ? null : fragment.measured.id,
         kind,
         ...detail ? { detail } : {}
       });
@@ -1464,7 +1702,7 @@ ${rules.join("\n")}
         } else if (ancestors.has(element)) recordCaptureGuard(page, `${label} isolation ancestor ${element.tagName}`, element, true);
         else {
           const rect = element.getBoundingClientRect();
-          if (rect.right > this.origin.left && rect.left < this.origin.right && rect.bottom > this.origin.top && rect.top < this.origin.bottom) {
+          if (rect.right > this.origin.left && rect.left < this.origin.left + page.clip.width && rect.bottom > this.origin.top && rect.top < this.origin.top + page.clip.height) {
             page.outside.push({ element, visibility: this.style(element).visibility, pseudos: this.pseudos(element) });
             recordCaptureGuard(page, `${label} overlapping outside element ${element.tagName}`, element, true);
           }
@@ -1490,7 +1728,7 @@ ${rules.join("\n")}
       return false;
     }
     assertTextElement(element) {
-      if (element.matches("svg,canvas,video,audio,iframe,object,embed,input,select,textarea,button,progress,meter,img,picture")) {
+      if (element.matches(NON_TEXT)) {
         throw new PptxUnsupportedContentError(this.context, element.tagName.toLowerCase());
       }
     }
@@ -1530,6 +1768,7 @@ ${rules.join("\n")}
     }
     /** Record paint ownership at the same seam that emits boxes/decorations/highlights. */
     recordFragmentCapture(source, measured) {
+      if (measured.content.kind === "hidden") return;
       const elements = /* @__PURE__ */ new Set();
       const visit = (element, range) => {
         if (element.closest(REVEAL_HIDDEN) || range && !range.intersectsNode(element)) return;
@@ -1548,7 +1787,7 @@ ${rules.join("\n")}
           elements.add(element);
         }
       }
-      const label = `PPTX page ${this.capturePage.key} step ${this.capturePage.step} slot ${this.captureSlot} fragment ${source.id}`;
+      const label = `PPTX page ${this.capturePage.key} step ${this.capturePage.step} slot ${this.captureSlot}` + (source.scope === "slot" ? "" : ` fragment ${source.id}`);
       const origin = this.origin;
       for (const root of source.roots) recordCaptureGuard(
         this.capturePage,
@@ -1559,19 +1798,27 @@ ${rules.join("\n")}
       );
       for (const range of source.ranges) recordCaptureGuard(this.capturePage, label, range);
       const records = [];
+      const clipTextAncestors = [];
+      if (source.scope === "slot") for (let parent = source.roots[0].parentElement; parent; parent = parent.parentElement) {
+        if (this.clipText(parent)) clipTextAncestors.push(parent);
+        if (parent === this.slide) break;
+      }
       const fragment = {
         slot: this.captureSlot,
+        target: source.scope ?? "fragment",
         measured,
         roots: source.roots,
         elements: records,
+        clipTextAncestors,
         diagnostics: [],
         rasterReady: false
       };
-      if (this.clipTextFragments.has(measured)) this.note(fragment, "clip-text");
+      if (this.clipTextFragments.has(measured) || clipTextAncestors.length) this.note(fragment, "clip-text");
       const raster = measured.content.kind === "raster";
       for (const element of elements) {
         const style = this.style(element);
-        const rasterContent = measured.content.kind === "raster" && (source.roots.length !== 1 || element !== source.roots[0]);
+        const inlineContainer = source.ranges.some((range) => range.commonAncestorContainer === element);
+        const rasterContent = measured.content.kind === "raster" && !inlineContainer && (source.scope === "slot" || source.roots.length !== 1 || element !== source.roots[0] || style.display === "list-item");
         const paint = [];
         const activePaint = /* @__PURE__ */ new Set();
         const add = (property, value, active) => {
@@ -1591,25 +1838,16 @@ ${rules.join("\n")}
           style[`border${side}Color`],
           px(style[`border${side}Width`], "capture border width") > 0 && !["none", "hidden"].includes(style[`border${side}Style`]) && this.color(style[`border${side}Color`], this.opacity(element)).a > 0
         );
-        const inlineContainer = source.ranges.some((range) => range.commonAncestorContainer === element);
         const retained = paint.filter(({ property, owner }) => activePaint.has(property) && owner === "background");
         const pseudos = this.pseudos(element).map((pseudo) => ({
           ...pseudo,
           owner: rasterContent ? "raster" : "background"
         }));
         const listImage = !!style.listStyleImage && style.listStyleImage !== "none";
-        const marker = this.listMarker(element);
+        const marker = this.listMarker(element, raster);
         let pinColor = false;
         for (let parent = element.parentElement; parent && this.slide.contains(parent); parent = parent.parentElement) {
           pinColor ||= this.listMarker(parent)?.retainedGlyph ?? false;
-        }
-        if (marker?.retainedGlyph && !rasterContent) {
-          const unpinned = paint.find(({ value, owner }) => owner === "background" && /\bcurrentcolor\b/i.test(value.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, "")));
-          const stroke = px(marker.pseudo.textPaint["-webkit-text-stroke-width"], "marker text stroke width") > 0;
-          if (unpinned || stroke) {
-            const item = Array.from(element.parentElement.children).indexOf(element) + 1;
-            throw new PptxMarkerPaintError(`page ${this.capturePage.key} step ${this.capturePage.step} slot ${this.captureSlot} fragment ${source.id}`, `li item ${item} retained marker cannot pin ` + (unpinned ? `${unpinned.property}: ${unpinned.value}` : "::marker text stroke") + " while hiding item text");
-          }
         }
         const kinds = /* @__PURE__ */ new Set();
         if (!rasterContent && this.painted(element)) {
@@ -1744,7 +1982,7 @@ ${rules.join("\n")}
         let x = frame.x;
         for (const [i, cell] of Array.from(row.cells).entries()) {
           const r = this.rect(cell);
-          if (!near(r.x, x) || !near(r.y, y) || !near(r.w, columns[i]) || !near(r.h, rowRect.h)) return false;
+          if (!(r.w > 0 && r.h > 0) || !near(r.x, x) || !near(r.y, y) || !near(r.w, columns[i]) || !near(r.h, rowRect.h)) return false;
           x += r.w;
         }
         if (!near(x, frame.x + frame.w)) return false;
@@ -1752,8 +1990,75 @@ ${rules.join("\n")}
       }
       return near(y, frame.y + frame.h);
     }
-    /** One clip/transform walk for native content, including the starting box. */
-    clippedOrTransformed(painted, start) {
+    /** Walk the containing-block chain as well as DOM ancestry. An out-of-flow
+     * box escapes intervening overflow until its containing block is reached.
+     * https://www.w3.org/TR/css-position-3/#def-cb */
+    *clipAncestors(start, policy, ownDecoration = false) {
+      let positioning = null;
+      let uncertainContainer = false;
+      for (let ancestor = start; ancestor; ancestor = ancestor.parentElement) {
+        const css = this.style(ancestor);
+        const hasBox = !["none", "contents"].includes(css.display);
+        const nonNone = (value) => !!value && value !== "none";
+        const willChange = css.willChange.split(/\s*,\s*/);
+        const fixedContainer = hasBox && css.display !== "inline" && ([css.transform, css.translate, css.rotate, css.scale, css.perspective, css.filter, css.backdropFilter].some(nonNone) || /(?:^|\s)(?:layout|paint|strict|content)(?:\s|$)/.test(css.contain) || ["auto", "hidden"].includes(css.contentVisibility) || willChange.some((value) => ["transform", "translate", "rotate", "scale", "perspective", "filter", "backdrop-filter"].includes(value)));
+        const establishesContainer = fixedContainer || positioning === "absolute" && hasBox && ["relative", "absolute", "fixed", "sticky"].includes(css.position);
+        if (policy === "visibility" && positioning && !establishesContainer && hasBox && css.display !== "inline" && willChange.includes("contain")) uncertainContainer = true;
+        if (positioning && establishesContainer) positioning = null;
+        yield { css, clip: uncertainContainer || ownDecoration && ancestor === start ? null : this.effectiveClipRect(ancestor, start, css, positioning === null, policy) };
+        if (policy === "visibility" && ancestor.matches(":modal, :popover-open")) break;
+        if (positioning === null && hasBox && (css.position === "absolute" || css.position === "fixed")) positioning = css.position;
+        if (ancestor === this.slide) break;
+      }
+    }
+    /** An effective per-axis clip, or none when it cannot prove paint is clipped.
+     * Overflow applies to block/flex/grid containers, not contents or ordinary
+     * inline boxes. Clip margins use their authored reference box, per
+     * https://www.w3.org/TR/css-overflow-3/#overflow-clip-margin */
+    effectiveClipRect(ancestor, start, css, onContainingBlockChain, policy) {
+      const legacy = policy === "main";
+      if (!legacy && (!onContainingBlockChain || !["block", "flow-root", "inline-block", "list-item", "flex", "inline-flex", "grid", "inline-grid"].includes(css.display))) return null;
+      if (ancestor === start && start.matches("img")) return null;
+      const paintContainment = /(?:^|\s)(?:paint|strict|content)(?:\s|$)/.test(css.contain) || ["auto", "hidden"].includes(css.contentVisibility);
+      const clips = (axis) => paintContainment || ["hidden", "clip", "scroll", "auto"].includes(axis);
+      const clipX = clips(css.overflowX), clipY = clips(css.overflowY);
+      if (!clipX && !clipY) return null;
+      const marginX = !legacy && (paintContainment || css.overflowX === "clip");
+      const marginY = !legacy && (paintContainment || css.overflowY === "clip");
+      let reference = "padding-box", margin = 0;
+      if (marginX || marginY) {
+        const tokens = (css.overflowClipMargin || "0px").trim().split(/\s+/);
+        const box = tokens.find((value) => ["content-box", "padding-box", "border-box"].includes(value));
+        const lengths = tokens.filter((value) => value !== box);
+        if (lengths.length > 1 || lengths.length === 1 && !/^(?:\d*\.)?\d+px$/.test(lengths[0])) return null;
+        reference = box ?? reference;
+        margin = lengths.length ? Number.parseFloat(lengths[0]) : 0;
+        if (!Number.isFinite(margin)) return null;
+      }
+      const borderBox = this.rect(ancestor);
+      const inset = (side, expanded) => {
+        const edge = expanded ? reference : "padding-box";
+        const length = (raw) => legacy ? px(raw, "ancestor clip inset") : /^(?:\d*\.)?\d+px$/.test(raw) ? Number.parseFloat(raw) : NaN;
+        return (edge === "border-box" ? 0 : length(css[`border${side}Width`])) + (edge === "content-box" ? length(css[`padding${side}`]) : 0) - (expanded ? margin : 0);
+      };
+      const clip = {
+        left: clipX ? borderBox.x + inset("Left", marginX) : -Infinity,
+        top: clipY ? borderBox.y + inset("Top", marginY) : -Infinity,
+        right: clipX ? borderBox.x + borderBox.w - inset("Right", marginX) : Infinity,
+        bottom: clipY ? borderBox.y + borderBox.h - inset("Bottom", marginY) : Infinity,
+        rounded: [css.borderTopLeftRadius, css.borderTopRightRadius, css.borderBottomRightRadius, css.borderBottomLeftRadius].some((raw) => raw.trim().split(/\s+/).some((value) => Number.parseFloat(value) !== 0))
+      };
+      return Object.values(clip).some((value) => typeof value === "number" && Number.isNaN(value)) ? null : clip;
+    }
+    /** Only a clipper with an empty clipped axis hides content. Paint outside a
+     * nonempty clipper keeps main's classification; uncertain geometry is visible. */
+    paintSurvivesEmptyClips(start, ownDecoration) {
+      const ancestors = [...this.clipAncestors(start, "visibility", ownDecoration)];
+      if (ancestors.some(({ css }) => this.nonIdentityTransform(css) || css.perspective && css.perspective !== "none" || css.columnCount && !["auto", "1"].includes(css.columnCount) || css.columnWidth && css.columnWidth !== "auto")) return true;
+      return ancestors.every(({ clip }) => clip === null || clip.right > clip.left && clip.bottom > clip.top);
+    }
+    /** Identity transforms establish containing blocks without changing clip geometry. */
+    nonIdentityTransform(css) {
       const identity = (raw) => {
         if (!raw || raw === "none") return true;
         const matrix = raw.match(/^matrix(3d)?\(([^)]*)\)$/);
@@ -1764,29 +2069,53 @@ ${rules.join("\n")}
       };
       const neutral = (raw, scale = false) => !raw || raw === "none" || raw.trim().split(/\s+/).every((value) => /^[+-]?(?:\d*\.)?\d+(?:px|%)?$/.test(value) && Number.parseFloat(value) === (scale ? value.endsWith("%") ? 100 : 1 : 0));
       const unrotated = (raw) => !raw || raw === "none" || /^[+-]?0(?:\.0+)?(?:deg|rad|grad|turn)$/.test(raw.trim().split(/\s+/).at(-1));
-      for (let ancestor = start; ancestor; ancestor = ancestor.parentElement) {
-        const css = this.style(ancestor);
-        if ([css.clipPath, css.maskImage, css.webkitMaskImage, css.filter].some((v) => v && v !== "none") || !identity(css.transform) || !neutral(css.translate) || !unrotated(css.rotate) || !neutral(css.scale, true)) return true;
-        const paintContainment = /(?:^|\s)(?:paint|strict|content)(?:\s|$)/.test(css.contain) || ["auto", "hidden"].includes(css.contentVisibility);
-        const clips = (axis) => paintContainment || ["hidden", "clip", "scroll", "auto"].includes(axis);
-        const clipX = clips(css.overflowX), clipY = clips(css.overflowY);
-        if ((ancestor !== start || !start.matches("img")) && (clipX || clipY)) {
-          const borderBox = this.rect(ancestor);
-          const left = borderBox.x + px(css.borderLeftWidth, "ancestor border-left");
-          const top = borderBox.y + px(css.borderTopWidth, "ancestor border-top");
-          const right = borderBox.x + borderBox.w - px(css.borderRightWidth, "ancestor border-right");
-          const bottom = borderBox.y + borderBox.h - px(css.borderBottomWidth, "ancestor border-bottom");
-          const rounded = [
-            css.borderTopLeftRadius,
-            css.borderTopRightRadius,
-            css.borderBottomRightRadius,
-            css.borderBottomLeftRadius
-          ].some((raw) => raw.trim().split(/\s+/).some((value) => Number.parseFloat(value) !== 0));
-          if (rounded || clipX && (painted.x < left || painted.x + painted.w > right) || clipY && (painted.y < top || painted.y + painted.h > bottom)) return true;
-        }
-        if (ancestor === this.slide) break;
+      return !identity(css.transform) || !neutral(css.translate) || !unrotated(css.rotate) || !neutral(css.scale, true);
+    }
+    /** The shared ancestor walk retains main's native picture/table eligibility. */
+    clippedOrTransformed(painted, start) {
+      for (const { css, clip } of this.clipAncestors(start, "main")) {
+        if ([css.clipPath, css.maskImage, css.webkitMaskImage, css.filter].some((v) => v && v !== "none") || this.nonIdentityTransform(css)) return true;
+        if (clip && (clip.rounded || painted.x < clip.left || painted.x + painted.w > clip.right || painted.y < clip.top || painted.y + painted.h > clip.bottom)) return true;
       }
       return false;
+    }
+    /** The native parser and classifier consume exactly the same length grammar. */
+    pictureLength(raw, basis) {
+      const value = raw.trim();
+      if (value === "0") return 0;
+      if (/^[+-]?(?:\d*\.)?\d+(?:px|%)$/.test(value)) {
+        const length = Number.parseFloat(value) * (value.endsWith("%") ? basis / 100 : 1);
+        return Number.isFinite(length) ? length : null;
+      }
+      if (value.startsWith("calc(") && value.endsWith(")")) {
+        const compact = value.slice(5, -1).replace(/\s+/g, "");
+        const terms = compact.match(/[+-]?(?:\d*\.)?\d+(?:px|%)/g);
+        if (terms && terms.join("").replace(/^\+/, "") === compact.replace(/^\+/, "")) {
+          const lengths = terms.map((term) => this.pictureLength(term, basis));
+          if (lengths.every((length) => length !== null)) {
+            const sum = lengths.reduce((sum2, length) => sum2 + length, 0);
+            if (Number.isFinite(sum)) return sum;
+          }
+        }
+      }
+      return null;
+    }
+    pictureGeometryReason(style) {
+      const unsupported = (property, value) => ({ kind: "unsupportedPictureGeometry", property, value });
+      if (!["fill", "contain", "cover", "none", "scale-down"].includes(style.objectFit)) {
+        return unsupported("object-fit", style.objectFit);
+      }
+      for (const [property, value] of [
+        ["object-position", style.objectPosition],
+        ["border-top-left-radius", style.borderTopLeftRadius],
+        ["border-top-right-radius", style.borderTopRightRadius],
+        ["border-bottom-left-radius", style.borderBottomLeftRadius],
+        ["border-bottom-right-radius", style.borderBottomRightRadius]
+      ]) {
+        const parts = value.trim().match(/calc\([^)]*\)|\S+/g) ?? [];
+        if (parts.length < (property === "object-position" ? 2 : 1) || parts.length > 2 || parts.some((part) => this.pictureLength(part, 1) === null)) return unsupported(property, value);
+      }
+      return null;
     }
     /** Resolve the replaced content and its content clip exactly once, before capture. */
     picture(image) {
@@ -1797,17 +2126,8 @@ ${rules.join("\n")}
       const content = this.contentBox(image);
       if (content.w <= 0 || content.h <= 0) return { rect: content, crop: null, radius: 0 };
       const length = (raw, basis) => {
-        const value = raw.trim();
-        if (value === "0") return 0;
-        if (/^[+-]?(?:\d*\.)?\d+(?:px|%)$/.test(value)) {
-          return Number.parseFloat(value) * (value.endsWith("%") ? basis / 100 : 1);
-        }
-        if (value.startsWith("calc(") && value.endsWith(")")) {
-          const terms = value.slice(5, -1).replace(/\s+/g, "").match(/[+-]?(?:\d*\.)?\d+(?:px|%)/g);
-          if (terms && terms.join("").replace(/^\+/, "") === value.slice(5, -1).replace(/\s+/g, "").replace(/^\+/, "")) {
-            return terms.reduce((sum, term) => sum + length(term, basis), 0);
-          }
-        }
+        const value = this.pictureLength(raw, basis);
+        if (value !== null) return value;
         throw new Error(`Unsupported computed image length: ${raw}`);
       };
       const corners = [
@@ -1872,7 +2192,8 @@ ${rules.join("\n")}
       if (this.clippedOrTransformed(painted, image)) return null;
       return { rect: fillsContent ? content : painted, crop, radius };
     }
-    table(table, walker) {
+    table(table, walker, plan) {
+      walker.read(plan);
       const rows = Array.from(table.rows);
       const content = {
         kind: "table",
@@ -1897,12 +2218,11 @@ ${rules.join("\n")}
               },
               fill,
               borders,
-              paragraphs: walker.cell(cell)
+              paragraphs: walker.cell(cell, plan)
             };
           })
         }))
       };
-      walker.finish();
       return content;
     }
     opacity(element) {
@@ -2145,14 +2465,14 @@ ${rules.join("\n")}
       }
       throw new Error("paragraph has no block container");
     }
-    measureLines(pending, guards, body) {
+    inspectLines(pending, guards, body) {
       for (const entry of pending) {
         const origin = entry.body ?? body;
         const container = this.contentBox(this.blockContainer(entry.source.element));
         entry.paragraph.marginLeftPx = container.x - origin.x;
         entry.paragraph.marginRightPx = origin.x + origin.w - (container.x + container.w);
       }
-      return measureLineBoxes(pending.map((entry, index) => ({
+      return inspectLineBoxes(pending.map((entry, index) => ({
         ...entry,
         hasText: entry.paragraph.runs.some((run) => run.text.length > 0),
         noLine: !entry.paragraph.runs.length && entry.paragraph.list !== null && !entry.paragraph.list.continuation && pending[index + 1]?.paragraph.level > entry.paragraph.level
@@ -2192,9 +2512,7 @@ ${rules.join("\n")}
     textAlign(style, root = false) {
       if (!root && style.direction === "rtl") throw new Error("right-to-left text is not supported");
       const align = this.normalizedTextAlign(style);
-      if (align === null) {
-        throw new Error(`Unsupported computed text-align: ${JSON.stringify(style.textAlign)}`);
-      }
+      if (align === null) throw new Error(`Unsupported computed text-align: ${JSON.stringify(style.textAlign)}`);
       return align;
     }
     pageNumberText(pseudo, number) {
@@ -2337,53 +2655,100 @@ ${rules.join("\n")}
     guards;
     source;
     body;
-    unpainted = false;
     rangeGeometry = /* @__PURE__ */ new Map();
     paragraphs = [];
     textBottom;
     itemCounts = /* @__PURE__ */ new Map();
     startedLists = /* @__PURE__ */ new Map();
     pending = [];
+    styles = [];
+    cells = /* @__PURE__ */ new Map();
+    elements = /* @__PURE__ */ new Set();
+    refusal = null;
+    plan;
     root;
-    read(source) {
-      for (const root of source.roots) {
-        this.root = root;
-        this.block(root);
+    /** The only paragraph discovery/run-rect walk. Unsupported native facts are
+     * values here; the accepted plan is consumed without rediscovering sources. */
+    inspect(table) {
+      if (table) {
+        for (const row of table.rows) for (const cell of row.cells) this.discoverCell(cell);
+      } else {
+        for (const root of this.source.roots) {
+          this.root = root;
+          this.block(root);
+        }
+        for (const range of this.source.ranges) {
+          const container = range.commonAncestorContainer;
+          const element = container instanceof Element ? container : container.parentElement;
+          this.root = element;
+          const nodes = Array.from(element.childNodes).filter((node) => range.intersectsNode(node));
+          this.add({ element, nodes, range, code: false });
+        }
       }
-      for (const range of source.ranges) {
-        const container = range.commonAncestorContainer;
-        const element = container.nodeType === Node.ELEMENT_NODE ? container : container.parentElement;
-        this.root = element;
-        const nodes = Array.from(element.childNodes).filter((node) => range.intersectsNode(node));
-        this.add({ element, nodes, range, code: false });
+      if (this.refusal) return { kind: "raster", reason: this.refusal };
+      const inspected = this.measurement.inspectLines(this.pending, this.guards, this.body);
+      if (inspected.kind === "raster") return inspected;
+      for (const [index, entry] of this.pending.entries()) if (entry.cell && entry.body) {
+        const { cell, body, paragraph } = entry;
+        const gap = cellFirstLineGap(inspected.boxes[index].top, body.y);
+        const top = body.y + gap;
+        const marginRounding = 0.5 / EMU_PER_CSS_PX;
+        if (gap < 0 || body.x + Math.min(0, paragraph.marginLeftPx) - cell.x <= -marginRounding || cell.x + cell.w - (body.x + body.w - Math.min(0, paragraph.marginRightPx)) <= -marginRounding || top - cell.y <= -marginRounding || top >= body.y + body.h) {
+          return { kind: "raster", reason: { kind: "textLeavingCell" } };
+        }
       }
-      this.finish();
-      return this.paragraphs;
+      const plan = this.plan = {
+        paragraphs: this.paragraphs,
+        pending: this.pending,
+        styles: this.styles,
+        cells: this.cells,
+        elements: this.elements,
+        lines: inspected
+      };
+      return { kind: "native", plan };
     }
-    cell(element) {
+    read(plan) {
+      if (plan !== this.plan || this.refusal) throw new Error("native text classifier invariant: uninspected plan");
+      plan.elements.forEach((element) => this.measurement.assertTextElement(element));
+      for (const { source } of plan.pending) {
+        if (this.measurement.paragraphRasterReason(source)) throw new Error("native text classifier invariant: paragraph");
+      }
+      this.finish(measureLineBoxes(plan.lines));
+      plan.styles.forEach((style) => this.measurement.recordRunStyle(style));
+      return plan.paragraphs;
+    }
+    cell(element, plan) {
+      const paragraphs = plan.cells.get(element);
+      if (plan !== this.plan || !paragraphs) throw new Error("native text classifier invariant: unplanned cell");
+      return paragraphs;
+    }
+    discoverCell(element) {
       const start = this.pending.length;
       this.root = element;
       this.block(element, false, false);
       const rect = this.measurement.rect(element);
       const style = this.measurement.style(element);
       const entries = this.pending.slice(start);
+      if (entries.length > 1) this.refusal = { kind: "multipleCellParagraphs" };
       const left = rect.x + px(style.paddingLeft, "cell padding-left");
       const right = rect.x + rect.w - px(style.paddingRight, "cell padding-right");
       for (const entry of entries) {
-        entry.body = { x: left, y: rect.y, w: right - left, h: rect.h };
+        const top = rect.y + px(style.paddingTop, "cell padding-top");
+        const bottom = rect.y + rect.h - px(style.paddingBottom, "cell padding-bottom");
+        entry.body = { x: left, y: top, w: right - left, h: bottom - top };
+        entry.cell = rect;
       }
-      entries[0].cellTop = rect.y + px(style.paddingTop, "cell padding-top");
-      return entries.map(({ paragraph }) => paragraph);
+      if (entries[0]) entries[0].cellTop = rect.y + px(style.paddingTop, "cell padding-top");
+      this.cells.set(element, entries.map(({ paragraph }) => paragraph));
     }
-    finish() {
-      const boxes = this.measurement.measureLines(this.pending, this.guards, this.body);
+    finish(boxes) {
       let previous;
       for (const [index, entry] of this.pending.entries()) {
         const { paragraph, cellTop, source } = entry;
         const { top, bottom, linePitchPx } = boxes[index];
         paragraph.linePitchPx = linePitchPx;
         const gap = top - (cellTop ?? previous ?? 0);
-        paragraph.spaceBeforePx = cellTop !== void 0 && gap < 0 && gap > -CELL_PADDING_ROUNDING_PX ? 0 : gap;
+        paragraph.spaceBeforePx = cellTop === void 0 ? gap : cellFirstLineGap(top, cellTop);
         previous = bottom;
         this.textBottom = bottom;
         if (source.range) Object.assign(this.rangeGeometry.get(source.range), { top, bottom });
@@ -2395,9 +2760,14 @@ ${rules.join("\n")}
       return this.textBottom === void 0 ? 0 : this.textBottom - origin.y;
     }
     block(element, code = false, listOwnership = true) {
-      if (element.closest(REVEAL_HIDDEN)) return;
-      this.measurement.assertTextElement(element);
-      if (!this.measurement.painted(element)) this.unpainted = true;
+      if (this.refusal || element.closest(REVEAL_HIDDEN)) return;
+      this.refusal = this.measurement.textElementReason(element, this.root);
+      if (this.refusal) return;
+      this.elements.add(element);
+      if (!this.measurement.painted(element) && element.textContent?.trim()) {
+        this.refusal = { kind: "partiallyHidden" };
+        return;
+      }
       code ||= element.matches("pre");
       const inlineOnly = !Array.from(element.children).some((child) => this.measurement.isBlock(child));
       const before = this.paragraphs.length;
@@ -2438,34 +2808,32 @@ ${rules.join("\n")}
       });
       const style = (element) => this.measurement.runStyle(element, void 0, boundary, within);
       const visit = (node) => {
-        if (source.range && !source.range.intersectsNode(node)) return;
+        if (this.refusal || source.range && !source.range.intersectsNode(node)) return;
         const element = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
         if (element.closest(REVEAL_HIDDEN)) {
           revealSkipped = true;
           return;
         }
         if (node.nodeType === Node.ELEMENT_NODE) {
-          this.measurement.assertTextElement(element);
+          this.refusal = this.measurement.textElementReason(element, this.root);
+          if (this.refusal) return;
+          this.elements.add(element);
           if (element.matches("br")) {
             if (!element.getClientRects().length) return;
             builder.lineBreak();
-            const range = element.ownerDocument.createRange();
-            range.selectNode(element);
-            const boxes = Array.from(range.getClientRects());
+            const boxes = this.measurement.glyphRects(element);
             rects.push(...boxes);
             glyphs.push(...boxes);
           }
           for (const child of element.childNodes) visit(child);
         } else if (node.nodeType === Node.TEXT_NODE) {
           if (!this.measurement.painted(element)) {
-            this.unpainted = true;
+            if (node.nodeValue?.trim()) this.refusal = { kind: "partiallyHidden" };
             return;
           }
-          const range = node.ownerDocument.createRange();
-          range.selectNodeContents(node);
           const runStyle = style(element);
           const target = hasDisplacedInlineAncestor(element, source, this.measurement) ? excludedRects : rects;
-          const boxes = Array.from(range.getClientRects());
+          const boxes = this.measurement.glyphRects(node);
           target.push(...boxes);
           glyphs.push(...boxes);
           builder.text(
@@ -2481,7 +2849,7 @@ ${rules.join("\n")}
       return {
         runs: builder.finish(
           () => style(source.element),
-          (runStyle) => this.measurement.recordRunStyle(runStyle)
+          (runStyle) => this.styles.push(runStyle)
         ),
         rects,
         excludedRects,
@@ -2490,11 +2858,11 @@ ${rules.join("\n")}
       };
     }
     add(source, listOwnership = true) {
-      if (this.measurement.style(source.element).direction === "rtl") {
-        throw new Error("right-to-left text is not supported by pptx export yet");
-      }
-      if (this.measurement.style(source.element).textAlignLast !== "auto") throw new Error("text-align-last is not supported by pptx export yet");
+      if (this.refusal) return;
+      this.refusal = this.measurement.paragraphRasterReason(source);
+      if (this.refusal) return;
       const { runs, rects, excludedRects, glyphs, revealSkipped } = this.readRuns(source);
+      if (this.refusal) return;
       const paragraph = this.measurement.paragraph(source, runs);
       const forcedLines = 1 + runs.reduce((total, run) => total + run.breakBefore, 0);
       const { count: lines, ambiguous } = textLineGeometry(rects, excludedRects);
@@ -2507,6 +2875,7 @@ ${rules.join("\n")}
       });
       this.pending.push({ source, paragraph, rects, excludedRects, glyphs });
       if (listOwnership) this.assignList(paragraph, source.element);
+      if (paragraph.list?.marker.style !== void 0 && paragraph.list.marker.style !== "none" && paragraph.align !== "left") this.refusal = { kind: "nonLeftListMarker" };
       this.paragraphs.push(paragraph);
     }
     assignList(paragraph, element) {

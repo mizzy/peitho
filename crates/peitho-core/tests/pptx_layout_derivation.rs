@@ -937,3 +937,140 @@ fn pptx_mixed_placeholder_uses_its_group_height_even_when_layout_matches() {
             .get()
     );
 }
+
+#[test]
+fn pptx_hidden_fragments_never_vote_for_geometry_fonts_or_styles() {
+    use peitho_core::pptx::{
+        capture::DiagnosticKind,
+        measure::{MeasuredContent, ValidatedContent},
+    };
+    let deck = m::render("# Visible\n\nNormal.\n\n---\n\n# Hidden\n\nSuppressed.\n");
+    let mut visible = m::page(
+        "visible",
+        0,
+        vec![m::fragment("body:0", m::text("Normal."))],
+        vec![],
+    );
+    visible["slots"][1]["frame"] = json!({"x":20,"y":40,"w":600,"h":100});
+    let mut hidden = m::page(
+        "hidden",
+        0,
+        vec![m::fragment("body:0", json!({"kind":"hidden"}))],
+        vec![],
+    );
+    hidden["slots"][1]["frame"] = json!({"x":900,"y":500,"w":200,"h":100});
+    hidden["slots"][1]["fragments"][0]["rect"] = json!(null);
+    let measured = m::measurement(vec![visible, hidden]);
+    let validated = validate_measurement(&deck, &measured).unwrap();
+    let hidden = validated
+        .pages()
+        .nth(1)
+        .unwrap()
+        .slots()
+        .nth(1)
+        .unwrap()
+        .fragments()
+        .next()
+        .unwrap();
+    assert!(matches!(hidden.content(), ValidatedContent::Hidden));
+    assert_eq!(hidden.runs().count(), 0);
+    assert!(matches!(
+        measured.pages[1].slots[1].fragments[0].content,
+        MeasuredContent::Hidden
+    ));
+    let capture = capture(&deck, &measured);
+    assert!(!capture
+        .measurement()
+        .pages()
+        .flat_map(|p| p.slots())
+        .flat_map(|s| s.fragments())
+        .any(|f| matches!(
+            f.content(),
+            peitho_core::pptx::measure::FontResolvedContent::Raster { .. }
+        )));
+    let derived = test_support::derive(&capture).unwrap().0;
+    assert_eq!(
+        derived.pages()[1].slots()[1].geometry(),
+        layout::SlotGeometry::NoFrame
+    );
+    assert_eq!(derived.pages()[1].slots()[1].paragraphs().count(), 0);
+    let xml = design_xml(&derived, "ppt/slideLayouts/slideLayout1.xml");
+    assert!(
+        !xml.contains("x=\"8572500\""),
+        "hidden slot frame voted: {xml}"
+    );
+    assert_eq!(
+        capture
+            .diagnostics()
+            .iter()
+            .filter(|d| matches!(d.kind, DiagnosticKind::HiddenFragment))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn native_table_cell_boundaries_match_page_preflight() {
+    use peitho_core::pptx::CELL_PADDING_ROUNDING_PX;
+    let deck = m::render_with_layout_sources(
+        "<!-- {\"key\":\"cell\"} -->\n| One |\n| --- |\n",
+        "",
+        &[(
+            "measurement",
+            "<section><slot name=\"body\" accepts=\"blocks\" arity=\"1\"></slot></section>",
+        )],
+    );
+    for (case, top, bottom, padding_bottom, native) in [
+        (
+            "top outside",
+            -CELL_PADDING_ROUNDING_PX - 1.0 / 64.0,
+            30.0,
+            0.0,
+            false,
+        ),
+        ("top equal", -CELL_PADDING_ROUNDING_PX, 30.0, 0.0, false),
+        ("top inside", -1.0 / 64.0, 30.0, 0.0, true),
+        ("line bottom inside", 0.0, 30.0 - 1.0 / 64.0, 0.0, true),
+        ("line bottom equal", 0.0, 30.0, 0.0, true),
+        ("line bottom outside, native on main", 0.0, 60.0, 0.0, true),
+        ("body bottom inside", 20.0 - 1.0 / 64.0, 50.0, 10.0, true),
+        ("body bottom equal", 20.0, 50.0, 10.0, false),
+        ("body bottom outside", 20.0 + 1.0 / 64.0, 50.0, 10.0, false),
+    ] {
+        let mut paragraph = m::paragraph("One");
+        // Wire input after TextMeasurement.finish's shared gap rounding.
+        paragraph["spaceBeforePx"] = json!(if top < 0.0 && top > -CELL_PADDING_ROUNDING_PX {
+            0.0
+        } else {
+            top
+        });
+        paragraph["linePitchPx"] = json!(bottom - top);
+        let rect = json!({"x":20.5,"y":40.25,"w":200.0,"h":30.0});
+        let mut fragment = m::fragment(
+            "body:0",
+            json!({"kind":"table","columns":[200.0],
+            "rows":[{"heightPx":30.0,"cells":[{"rect":rect,"padding":{"l":0.0,"t":0.0,"r":0.0,"b":padding_bottom},
+                "fill":null,"borders":[null,null,null,null],"paragraphs":[paragraph]}]}]}),
+        );
+        fragment["rect"] = rect;
+        let measured = m::measurement(vec![
+            json!({"key":"cell","step":0,"rootStyle":m::root_style(),"pageNumber":null,
+            "slots":[m::slot("body", vec![fragment]) ]}),
+        ]);
+        if let Err(error) = validate_measurement(&deck, &measured) {
+            assert!(!native, "{case}: {error}");
+            assert!(
+                error.message.contains("paragraph space before"),
+                "{case}: {error}"
+            );
+            continue;
+        }
+        let captured = capture(&deck, &measured);
+        let result = test_support::derive(&captured);
+        assert_eq!(result.is_ok(), native, "{case}: {result:?}");
+        if let Ok((derived, _)) = result {
+            let table = &derived.pages()[0].slots()[0];
+            assert!(format!("{table:?}").contains("Table"), "{case}: {table:?}");
+        }
+    }
+}

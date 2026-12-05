@@ -1,0 +1,25 @@
+<section>
+  <h1><slot name="title" accepts="inline" arity="1"></slot></h1>
+  <div class="body"><slot name="body" accepts="blocks" arity="0..*"></slot></div>
+  <div class="code"><slot name="code" accepts="code" arity="0..*"></slot></div>
+  <div class="footnotes"><slot name="footnotes" accepts="blocks" arity="0..1"></slot></div>
+  <style>
+    [data-slide-key="hidden-code"] pre { display: none; }
+    [data-slide-key="hidden-code-zero-size"] pre { height: 0; overflow: hidden; padding: 0; border: 0; }
+    [data-slide-key="hidden-code-visibility"] pre { visibility: hidden; }
+    [data-slide-key="hidden-code-opacity"] pre { opacity: 0; }
+    [data-slide-key="hidden-code"] .code::after { content: "Layout replacement chart"; }
+  </style>
+  <script>
+    {
+      const root = document.currentScript.closest("section");
+      if (root.dataset.slideKey === "svg-marker") {
+        const marker = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+        marker.setAttribute("width", "80");
+        marker.setAttribute("height", "20");
+        marker.innerHTML = '<path d="M2 10 L78 10" stroke="red" stroke-width="4"/>';
+        root.querySelector(".body p").append(marker);
+      }
+    }
+  </script>
+</section>

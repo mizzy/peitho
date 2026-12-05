@@ -146,68 +146,65 @@ impl SlideEmitter {
                         }))
                     }
                     SlotGroup::EmptyText { .. } => (), // Explicit, positionless IR accounting.
-                    SlotGroup::Content { fragment } => {
-                        let location = FragmentLocation::new(fragment.location())?;
-                        match fragment.content() {
-                            ContentOverrides::Table { frame, table } => shapes.push(Shape::Table {
-                                frame: *frame,
-                                table,
-                                location,
-                            }),
-                            ContentOverrides::Picture {
-                                src,
-                                opacity,
-                                crop,
-                                corner,
-                                picture,
-                                ..
-                            } => {
-                                shapes.push(Shape::Picture(PictureShape {
-                                    media: PictureMedia::Native(src),
-                                    transform: picture.transform(),
-                                    placeholder: if picture.inherits_placeholder() {
+                    SlotGroup::Content { fragment } => match fragment.content() {
+                        ContentOverrides::Table { frame, table } => shapes.push(Shape::Table {
+                            frame: *frame,
+                            table,
+                            location: FragmentLocation::new(fragment.location())?,
+                        }),
+                        ContentOverrides::Picture {
+                            src,
+                            opacity,
+                            crop,
+                            corner,
+                            picture,
+                            ..
+                        } => {
+                            shapes.push(Shape::Picture(PictureShape {
+                                media: PictureMedia::Native(src),
+                                transform: picture.transform(),
+                                placeholder: if picture.inherits_placeholder() {
+                                    Some(placeholder()?)
+                                } else {
+                                    None
+                                },
+                                crop: *crop,
+                                corner: *corner,
+                                alt: picture.alt(),
+                                opacity: *opacity,
+                                location: fragment.location(),
+                            }));
+                        }
+                        ContentOverrides::Raster {
+                            png,
+                            placement,
+                            picture,
+                            ..
+                        } => {
+                            let (transform, inherited, alt) = match picture {
+                                Some(picture) => (
+                                    picture.transform(),
+                                    if picture.inherits_placeholder() {
                                         Some(placeholder()?)
                                     } else {
                                         None
                                     },
-                                    crop: *crop,
-                                    corner: *corner,
-                                    alt: picture.alt(),
-                                    opacity: *opacity,
-                                    location,
-                                }));
-                            }
-                            ContentOverrides::Raster {
-                                png,
-                                placement,
-                                picture,
-                                ..
-                            } => {
-                                let (transform, inherited, alt) = match picture {
-                                    Some(picture) => (
-                                        picture.transform(),
-                                        if picture.inherits_placeholder() {
-                                            Some(placeholder()?)
-                                        } else {
-                                            None
-                                        },
-                                        picture.alt(),
-                                    ),
-                                    None => (Some(*placement), None, ""),
-                                };
-                                shapes.push(Shape::Picture(PictureShape {
-                                    media: PictureMedia::Capture(png),
-                                    transform,
-                                    placeholder: inherited,
-                                    crop: None,
-                                    corner: CornerAdjustment::ZERO,
-                                    alt,
-                                    opacity: Alpha::OPAQUE,
-                                    location,
-                                }));
-                            }
+                                    picture.alt(),
+                                ),
+                                None => (Some(*placement), None, ""),
+                            };
+                            shapes.push(Shape::Picture(PictureShape {
+                                media: PictureMedia::Capture(png),
+                                transform,
+                                placeholder: inherited,
+                                crop: None,
+                                corner: CornerAdjustment::ZERO,
+                                alt,
+                                opacity: Alpha::OPAQUE,
+                                location: fragment.location(),
+                            }));
                         }
-                    }
+                    },
                 }
             }
         }
@@ -394,7 +391,7 @@ struct PictureShape<'a> {
     opacity: Alpha,
     crop: Option<SourceCrop>,
     corner: CornerAdjustment,
-    location: FragmentLocation<'a>,
+    location: &'a MeasurementLocation,
 }
 
 /// Checked once before emission so every paragraph has a diagnostic slot.
@@ -561,7 +558,7 @@ impl PictureShape<'_> {
         let alt = xml_text_lossy(self.alt, |characters| {
             if !characters.is_empty() {
                 diagnostics.push(CaptureDiagnostic {
-                    location: self.location.measured.clone(),
+                    location: self.location.clone(),
                     kind: DiagnosticKind::ForbiddenXmlCharacters { characters },
                 });
             }

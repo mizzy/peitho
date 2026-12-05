@@ -241,10 +241,10 @@ fn pptx_capture_keys_preserve_each_fragments_pixels_and_clip_across_pages_and_st
                 step,
                 fragment: fragment.into(),
             },
-            RasterPng {
-                png: m::capture_png_color(clip.width as u32, clip.height as u32, true, color),
+            (
                 clip,
-            },
+                m::capture_png_color(clip.width as u32, clip.height as u32, true, color),
+            ),
         )
     })
     .collect();
@@ -272,7 +272,10 @@ fn pptx_capture_keys_preserve_each_fragments_pixels_and_clip_across_pages_and_st
     let mut executor = FixtureCapture {
         results: m::capture_results_with(
             &plan,
-            |raster| rasters[&raster.id].clone(),
+            |raster| {
+                let (clip, png) = &rasters[&raster.id];
+                m::raster_png(&raster.id, *clip, png.clone())
+            },
             |background| backgrounds[&background.id].clone(),
         ),
         phases: vec![],
@@ -308,19 +311,20 @@ fn pptx_capture_keys_preserve_each_fragments_pixels_and_clip_across_pages_and_st
             let expected = remaining
                 .remove(id)
                 .expect("each raster identity occurs once");
-            assert_eq!(png.as_slice(), expected.png.bytes(), "{id:?} pixels");
+            let (expected_clip, expected_png) = expected;
+            assert_eq!(png.as_slice(), expected_png.bytes(), "{id:?} pixels");
             assert_eq!(
                 capture.images().rasters()[id].clip(),
-                expected.clip,
+                expected_clip,
                 "{id:?} clip"
             );
             assert_eq!(
                 *placement,
                 design::Rect::from_px(Rect {
-                    x: expected.clip.x - background.clip.x,
-                    y: expected.clip.y - background.clip.y,
-                    w: expected.clip.width,
-                    h: expected.clip.height,
+                    x: expected_clip.x - background.clip.x,
+                    y: expected_clip.y - background.clip.y,
+                    w: expected_clip.width,
+                    h: expected_clip.height,
                 })
                 .unwrap(),
                 "{id:?} placement",
@@ -648,6 +652,99 @@ fn pptx_build_reports_every_emission_kind_once_with_logical_locations() {
     }
 }
 
+fn inline_slot_raster_fixture() -> (peitho_core::Deck<peitho_core::Rendered>, PptxMeasurement) {
+    let source = "<!-- {\"key\":\"shared\"} -->\n::: {slot=title}\n\n# First\n\n## Second\n\n:::\n";
+    let deck = m::render_with_layout_sources(
+        source,
+        "",
+        &[(
+            "measurement",
+            r#"<section><h1><slot name="title" accepts="inline" arity="1..*"></slot></h1></section>"#,
+        )],
+    );
+    let mut value = json!({"key":"shared","step":0,"rootStyle":m::root_style(),"pageNumber":null,
+        "slots":[m::slot("title",vec![m::fragment("title:0",json!({"kind":"slotRaster"})),m::fragment("title:1",json!({"kind":"slotRaster"}))])]});
+    value["slots"][0]["raster"] = json!({"rect":m::rect(),
+        "reasons":[{"fragment":"title:1","reason":{"kind":"inlineMidLineWrap"}}]});
+    for fragment in value["slots"][0]["fragments"].as_array_mut().unwrap() {
+        fragment["rect"] = serde_json::Value::Null;
+    }
+    let measured = m::measurement(vec![value]);
+    (deck, measured)
+}
+
+#[test]
+fn inline_slot_raster_has_one_capture_one_picture_and_one_slot_note() {
+    let (deck, measured) = inline_slot_raster_fixture();
+    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    assert_eq!(
+        plan.operations()
+            .filter(|op| matches!(op, peitho_core::pptx::capture::CaptureOperation::Raster(_)))
+            .count(),
+        1
+    );
+    let mut results = m::capture_results(&plan);
+    for background in results.backgrounds.values_mut() {
+        background.diagnostics.clear();
+    }
+    let completed = plan.complete(results).unwrap();
+    let output = assemble(&completed);
+    let slide = part(&output.bytes, "ppt/slides/slide1.xml");
+    let doc = roxmltree::Document::parse(&slide).unwrap();
+    assert_eq!(
+        doc.descendants().filter(|n| n.has_tag_name("pic")).count(),
+        1
+    );
+    assert!(!doc.descendants().any(|n| n.has_tag_name("txBody")));
+    let description = doc
+        .descendants()
+        .find(|n| n.has_tag_name("cNvPr") && n.attribute("descr").is_some())
+        .unwrap();
+    assert_eq!(description.attribute("descr"), Some("First\nSecond"));
+    assert_eq!(
+        output
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.severity()
+                == peitho_core::pptx::capture::DiagnosticSeverity::Note)
+            .count(),
+        1,
+        "{:?}",
+        output.diagnostics
+    );
+    assert!(!part(&output.bytes, "ppt/slideLayouts/slideLayout1.xml").contains("name=\"title\""));
+}
+
+#[test]
+fn table_rasters_keep_main_empty_alt_unless_they_have_a_fragment_reason() {
+    use peitho_core::pptx::measure::{FragmentRasterReason, RasterReason, TableRasterReason};
+    let deck = m::render(m::RICH);
+    for (reason, expected) in [
+        (
+            Some(RasterReason::Table(TableRasterReason::NonTilingCells)),
+            "",
+        ),
+        (
+            Some(RasterReason::Fragment(FragmentRasterReason::RightToLeft)),
+            "Head Other\nCell ",
+        ),
+    ] {
+        let mut measured = m::rich();
+        measured.pages[0].slots[1].fragments[2].content = MeasuredContent::Raster { reason };
+        let output = execute_fixture(&deck, &measured);
+        let slide = part(&output.bytes, "ppt/slides/slide1.xml");
+        let doc = roxmltree::Document::parse(&slide).unwrap();
+        let picture = doc.descendants().find(|n| n.has_tag_name("pic")).unwrap();
+        let alt = picture
+            .descendants()
+            .find(|n| n.has_tag_name("cNvPr"))
+            .unwrap()
+            .attribute("descr")
+            .unwrap();
+        assert_eq!(alt, expected);
+    }
+}
+
 #[test]
 fn pptx_build_fixture_matrix_covers_every_diagnostic_kind() {
     // One exhaustive list supplies both the classifier and expected coverage.
@@ -665,7 +762,9 @@ fn pptx_build_fixture_matrix_covers_every_diagnostic_kind() {
         DiagnosticKind::ListLevelClamped { .. } => "ListLevelClamped",
         DiagnosticKind::ForbiddenXmlCharacters { .. } => "ForbiddenXmlCharacters",
         DiagnosticKind::UnfilledSlot { .. } => "UnfilledSlot",
-        DiagnosticKind::RasterizedFragment => "RasterizedFragment",
+        DiagnosticKind::RasterizedFragment { .. } => "RasterizedFragment",
+        DiagnosticKind::RasterizedSlot { .. } => "RasterizedSlot",
+        DiagnosticKind::HiddenFragment => "HiddenFragment",
         DiagnosticKind::RasterizedTable { .. } => "RasterizedTable",
         DiagnosticKind::Decoration { .. } => "Decoration",
         DiagnosticKind::PlainTextLink { .. } => "PlainTextLink",
@@ -677,7 +776,9 @@ fn pptx_build_fixture_matrix_covers_every_diagnostic_kind() {
     }
     let mut raster_table = m::rich();
     raster_table.pages[0].slots[1].fragments[2].content = MeasuredContent::Raster {
-        table_reason: Some(peitho_core::pptx::measure::TableRasterReason::NonTilingCells),
+        reason: Some(peitho_core::pptx::measure::RasterReason::Table(
+            peitho_core::pptx::measure::TableRasterReason::NonTilingCells,
+        )),
     };
     raster_table.pages[0].page_number = None;
     let mut paragraph = m::paragraph("Regular bold");
@@ -698,6 +799,110 @@ fn pptx_build_fixture_matrix_covers_every_diagnostic_kind() {
             .replace("Inter, sans-serif", "Diagnostic fonts"),
     )
     .unwrap();
+    use peitho_core::pptx::measure::FragmentRasterReason;
+    macro_rules! reasons {
+        ($($pattern:pat => $value:expr),* $(,)?) => {
+            const ALL_REASONS: &[Option<usize>] = &[$($value),*];
+            fn reason_index(reason: &FragmentRasterReason) -> Option<usize> {
+                match reason { $($pattern => $value),* }
+            }
+        }
+    }
+    reasons! {
+        FragmentRasterReason::EmbeddedElement { .. } => Some(0),
+        FragmentRasterReason::RightToLeft => Some(1),
+        FragmentRasterReason::UnsupportedAlignment { .. } => Some(2),
+        FragmentRasterReason::TextAlignLast { .. } => Some(3),
+        FragmentRasterReason::PartiallyHidden => Some(4),
+        FragmentRasterReason::FlexOrGrid => Some(5),
+        FragmentRasterReason::MultiColumn => Some(6),
+        FragmentRasterReason::InlineMidLineWrap => Some(7),
+        FragmentRasterReason::AmbiguousInlineStart => Some(8),
+        FragmentRasterReason::UnsupportedPictureGeometry { .. } => Some(9),
+        FragmentRasterReason::BoxlessRoot => Some(10),
+        FragmentRasterReason::NoGlyphInk => Some(11),
+        FragmentRasterReason::ZeroLineExtent => Some(12),
+        FragmentRasterReason::UnsupportedPicturePainting => Some(13),
+        FragmentRasterReason::InlineProbeRewrap => Some(14),
+        FragmentRasterReason::UnseparableMarkerPaint => Some(15),
+        FragmentRasterReason::NonLeftListMarker => Some(16),
+        FragmentRasterReason::MultipleCellParagraphs => Some(17),
+        FragmentRasterReason::TextLeavingCell => Some(18),
+        FragmentRasterReason::RawHtmlInContainer => None,
+        FragmentRasterReason::ThematicBreakInContainer => None,
+    }
+    let reasons = [
+        FragmentRasterReason::EmbeddedElement { tag: "svg".into() },
+        FragmentRasterReason::RightToLeft,
+        FragmentRasterReason::UnsupportedAlignment {
+            value: "match-parent".into(),
+        },
+        FragmentRasterReason::TextAlignLast {
+            value: "center".into(),
+        },
+        FragmentRasterReason::PartiallyHidden,
+        FragmentRasterReason::FlexOrGrid,
+        FragmentRasterReason::MultiColumn,
+        FragmentRasterReason::InlineMidLineWrap,
+        FragmentRasterReason::AmbiguousInlineStart,
+        FragmentRasterReason::BoxlessRoot,
+        FragmentRasterReason::NoGlyphInk,
+        FragmentRasterReason::ZeroLineExtent,
+        FragmentRasterReason::UnsupportedPicturePainting,
+        FragmentRasterReason::InlineProbeRewrap,
+        FragmentRasterReason::UnseparableMarkerPaint,
+        FragmentRasterReason::NonLeftListMarker,
+        FragmentRasterReason::MultipleCellParagraphs,
+        FragmentRasterReason::TextLeavingCell,
+        FragmentRasterReason::UnsupportedPictureGeometry {
+            property: "object-position".into(),
+            value: "min(10px, 20%) 50%".into(),
+        },
+    ];
+    let reason_fixtures = reasons.iter().map(|reason| {
+        if matches!(
+            reason,
+            FragmentRasterReason::InlineMidLineWrap
+                | FragmentRasterReason::AmbiguousInlineStart
+                | FragmentRasterReason::InlineProbeRewrap
+        ) {
+            let (deck, mut measured) = inline_slot_raster_fixture();
+            measured.pages[0].slots[0].raster.as_mut().unwrap().reasons[0].reason = reason.clone();
+            return (deck, measured);
+        }
+        let picture_reason = matches!(
+            reason,
+            FragmentRasterReason::UnsupportedPictureGeometry { .. }
+                | FragmentRasterReason::UnsupportedPicturePainting
+        );
+        let cell_reason = matches!(
+            reason,
+            FragmentRasterReason::MultipleCellParagraphs | FragmentRasterReason::TextLeavingCell
+        );
+        let (deck, mut measured) = if cell_reason {
+            (m::render(m::RICH), m::rich())
+        } else if picture_reason {
+            (m::render(m::MIXED), m::mixed())
+        } else {
+            fragment_fallback_fixture()
+        };
+        for page in &mut measured.pages {
+            let fragment = if cell_reason {
+                &mut page.slots[1].fragments[2]
+            } else if picture_reason {
+                &mut page.slots[3].fragments[0]
+            } else {
+                &mut page.slots[1].fragments[1]
+            };
+            fragment.content = MeasuredContent::Raster {
+                reason: Some(peitho_core::pptx::measure::RasterReason::Fragment(
+                    reason.clone(),
+                )),
+            };
+        }
+        (deck, measured)
+    });
+    let mut seen_reasons = std::collections::BTreeSet::new();
     let mut seen = std::collections::BTreeSet::new();
     for (source, measured) in [
         (m::BASELINE.to_owned(), m::baseline()),
@@ -716,12 +921,55 @@ fn pptx_build_fixture_matrix_covers_every_diagnostic_kind() {
     ]
     .into_iter()
     .map(|(source, measured)| (m::render(&source), measured))
-    .chain([emission_diagnostics_fixture()])
+    .chain([emission_diagnostics_fixture(), fragment_fallback_fixture()])
+    .chain(reason_fixtures)
     {
-        let output = execute_fixture(&source, &measured);
+        let output = if source.slides()[0].slots().get_by_str("body").is_none() {
+            assemble(
+                &captured(&source, &measured, |results| {
+                    for background in results.backgrounds.values_mut() {
+                        background.diagnostics.clear();
+                    }
+                })
+                .unwrap(),
+            )
+        } else {
+            execute_fixture(&source, &measured)
+        };
         support::assert_package_valid(&output.bytes).unwrap();
         seen.extend(output.diagnostics.iter().map(|d| kind_name(&d.kind)));
+        seen_reasons.extend(output.diagnostics.iter().filter_map(|d| match &d.kind {
+            DiagnosticKind::RasterizedFragment {
+                reason: Some(reason),
+            } => reason_index(reason),
+            _ => None,
+        }));
+        for diagnostic in &output.diagnostics {
+            if let DiagnosticKind::RasterizedSlot { reasons } = &diagnostic.kind {
+                for trigger in reasons {
+                    if let Some(index) = reason_index(&trigger.reason) {
+                        seen_reasons.insert(index);
+                    }
+                }
+            }
+        }
     }
+    let (deck, measured) = inline_slot_raster_fixture();
+    let output = assemble(
+        &captured(&deck, &measured, |results| {
+            for background in results.backgrounds.values_mut() {
+                background.diagnostics.clear();
+            }
+        })
+        .unwrap(),
+    );
+    for diagnostic in &output.diagnostics {
+        seen.insert(kind_name(&diagnostic.kind));
+    }
+    assert_eq!(
+        seen_reasons,
+        ALL_REASONS.iter().copied().flatten().collect()
+    );
     let expected = ALL_KINDS.iter().copied().collect();
     assert_eq!(
         seen, expected,
@@ -773,4 +1021,160 @@ fn shape_id_overflow_reaches_shapes_and_page_number_allocations() {
     test_support::emit_first_page_with_shape_id(&images, last_shape - 1)
         .unwrap()
         .unwrap();
+}
+
+fn fragment_fallback_fixture() -> (peitho_core::Deck<peitho_core::Rendered>, PptxMeasurement) {
+    let source = "---\npublic_reveal: steps\n---\n# Fallbacks\n\nBefore.\n\nMarker.\n\nAfter.\n\n```\nHidden code\n```\n\n::: {reveal}\n\nLater.\n\n:::\n";
+    let mut pages = Vec::new();
+    for step in 0..=1 {
+        let mut body = vec![
+            m::fragment("body:0", m::text("Before.")),
+            m::fragment(
+                "body:1",
+                json!({"kind":"raster","reason":{"kind":"fragment","reason":{"kind":"embeddedElement","tag":"svg"}}}),
+            ),
+            m::fragment("body:2", m::text("After.")),
+        ];
+        if step == 1 {
+            body.push(m::fragment("body:3", m::text("Later.")));
+        }
+        let mut hidden = m::fragment("code:0", json!({"kind":"hidden"}));
+        hidden["rect"] = serde_json::Value::Null;
+        let mut page = m::page("fallbacks", step, body, vec![hidden]);
+        page["slots"][2]["frame"] = json!({"x":900,"y":500,"w":200,"h":100});
+        pages.push(page);
+    }
+    (m::render(source), m::measurement(pages))
+}
+
+#[test]
+fn pptx_fragment_fallbacks_preserve_native_groups_and_skip_hidden_shapes_and_votes() {
+    let (deck, measured) = fragment_fallback_fixture();
+    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    assert_eq!(
+        plan.operations()
+            .filter(|op| matches!(op, peitho_core::pptx::capture::CaptureOperation::Raster(_)))
+            .count(),
+        2
+    );
+    let output = execute_fixture(&deck, &measured);
+    support::assert_package_valid(&output.bytes).unwrap();
+    let slide = part(&output.bytes, "ppt/slides/slide1.xml");
+    let doc = roxmltree::Document::parse(&slide).unwrap();
+    assert_eq!(
+        doc.descendants().filter(|n| n.has_tag_name("pic")).count(),
+        1
+    );
+    assert!(slide.contains("Before.") && slide.contains("After."));
+    assert!(doc
+        .descendants()
+        .any(|n| n.has_tag_name("cNvPr") && n.attribute("descr") == Some("Marker.")));
+    assert!(!doc
+        .descendants()
+        .filter(|n| n.has_tag_name("t"))
+        .any(|n| n.text() == Some("Marker.")));
+    assert!(!slide.contains("Hidden code"));
+    assert_eq!(
+        doc.descendants()
+            .filter(|n| n.has_tag_name("txBody"))
+            .count(),
+        3
+    );
+    let layout = part(&output.bytes, "ppt/slideLayouts/slideLayout1.xml");
+    assert!(!layout.contains("name=\"code\""));
+    assert!(!output.diagnostics.iter().any(|d| matches!(&d.kind,
+        DiagnosticKind::UnfilledSlot { slot, .. } if slot == "code")));
+    let notes: Vec<_> = output.diagnostics.iter().filter(|d| matches!(&d.location,
+        MeasurementLocation::Fragment {fragment, ..} if fragment == "code:0" || fragment == "body:1")).collect();
+    assert_eq!(
+        notes.len(),
+        2,
+        "one fallback note per logical fragment: {notes:?}"
+    );
+    assert!(notes
+        .iter()
+        .all(|d| d.severity() == peitho_core::pptx::capture::DiagnosticSeverity::Note));
+}
+
+#[test]
+fn pptx_inconsistent_reveal_measurements_keep_the_missing_placeholder_invariant() {
+    let source = "---\npublic_reveal: steps\n---\n# Changing\n\nBody.\n\n```\nSource code\n```\n\n![PNG](native.png)\n\n::: {reveal}\n\nLater.\n\n:::\n";
+    let deck = m::render(source);
+    for hide_code in [true, false] {
+        let mut pages = Vec::new();
+        for step in 0..=1 {
+            let mut body = vec![m::fragment("body:0", m::text("Body."))];
+            if step == 1 {
+                body.push(m::fragment("body:1", m::text("Later.")));
+            }
+            let content = if step == 0 {
+                m::text("Source code")
+            } else if hide_code {
+                json!({"kind":"hidden"})
+            } else {
+                json!({"kind":"raster","reason":{"kind":"fragment","reason":{"kind":"rightToLeft"}}})
+            };
+            let mut code = m::fragment("code:0", content);
+            if step == 1 && hide_code {
+                code["rect"] = serde_json::Value::Null;
+            }
+            let mut page = m::page("changing", step, body, vec![code]);
+            let mut image =
+                serde_json::to_value(&m::mixed().pages[0].slots[3].fragments[0]).unwrap();
+            if step == 1 {
+                image["content"] = json!({"kind":"hidden"});
+                image["rect"] = serde_json::Value::Null;
+                image["box"] = json!({"fill":null,"border":null,"radiusPx":0,"ownership":"shape"});
+                image["decorations"] = json!([]);
+            }
+            page["slots"][3] = m::slot("image", vec![image]);
+            pages.push(page);
+        }
+        let measured = m::measurement(pages);
+        // This synthetic measurement has no demonstrated Markdown/CSS source.
+        // It must not authorize an earlier native slot to bypass the invariant.
+        let capture = captured(&deck, &measured, |_| {}).unwrap();
+        let error = match ImageBytes::load(&capture, m::read_image_bytes) {
+            Ok(_) => panic!("inconsistent reveal measurements must fail derivation"),
+            Err(error) => error,
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("slot frame has no layout placeholder"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn inline_slot_raster_alt_text_excludes_hidden_fragments() {
+    let (deck, mut measured) = inline_slot_raster_fixture();
+    measured.pages[0].slots[0].fragments[0].content = MeasuredContent::Hidden;
+    let capture = captured(&deck, &measured, |results| {
+        for background in results.backgrounds.values_mut() {
+            background.diagnostics.clear();
+        }
+    })
+    .unwrap();
+    let output = assemble(&capture);
+    let slide = part(&output.bytes, "ppt/slides/slide1.xml");
+    let doc = roxmltree::Document::parse(&slide).unwrap();
+    let picture = doc.descendants().find(|n| n.has_tag_name("pic")).unwrap();
+    let description = picture
+        .descendants()
+        .find(|n| n.has_tag_name("cNvPr"))
+        .unwrap();
+    assert_eq!(description.attribute("descr"), Some("Second"));
+    assert_eq!(
+        output
+            .diagnostics
+            .iter()
+            .filter(|note| matches!(
+                note.kind,
+                peitho_core::pptx::capture::DiagnosticKind::HiddenFragment
+            ))
+            .count(),
+        1
+    );
 }

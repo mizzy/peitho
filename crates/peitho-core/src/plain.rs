@@ -66,7 +66,7 @@ pub(crate) fn slide_text<S>(slide: &CheckedSlide<S>) -> ManifestSlideText {
     ManifestSlideText::new(title.join("\n"), body.join("\n"), code.join("\n"))
 }
 
-fn body_fragment_text(markdown: &str) -> String {
+pub(crate) fn body_fragment_text(markdown: &str) -> String {
     let mut text = String::new();
     let mut in_image = false;
     let mut at_first_cell_of_table_row = false;

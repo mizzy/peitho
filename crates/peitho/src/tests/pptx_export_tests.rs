@@ -160,7 +160,7 @@ fn pptx_output_renders_diagnostics_once_in_order_before_writing() {
                     step: 0,
                     slot: "body".into(),
                 },
-                kind: DiagnosticKind::RasterizedFragment,
+                kind: DiagnosticKind::RasterizedFragment { reason: None },
             },
             CaptureDiagnostic {
                 location: MeasurementLocation::Deck,
@@ -224,7 +224,7 @@ fn pptx_diagnostic_sink_failure_prevents_writing() {
         bytes: vec![1],
         diagnostics: vec![CaptureDiagnostic {
             location: MeasurementLocation::Deck,
-            kind: DiagnosticKind::RasterizedFragment,
+            kind: DiagnosticKind::RasterizedFragment { reason: None },
         }],
     };
     let error = write_pptx_output(output, LabelStyle::PLAIN, &mut BrokenSink, |_| {

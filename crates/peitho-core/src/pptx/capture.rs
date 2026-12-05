@@ -8,12 +8,13 @@ use super::{
     links::PlainTextReason,
     measure::{
         fragment_location, FontResolution, FontResolvedMeasurement, InvalidMeasurement,
-        MeasuredRunStyle, MeasurementLocation, Rect, ResolvedFont, ValidatedContent,
+        MeasuredRunStyle, MeasurementLocation, PptxCanvas, Rect, ResolvedFont, ValidatedContent,
         ValidatedMeasurement, ValidatedPage,
     },
 };
 
 mod pixels;
+use pixels::RasterPixels;
 pub use pixels::{InvalidPng, PixelHash, PngImage};
 
 #[cfg_attr(any(test, feature = "ts-bindings"), derive(ts_rs::TS))]
@@ -89,19 +90,44 @@ pub struct PptxCaptureClip {
 
 impl PptxCaptureClip {
     fn validate(self, location: &MeasurementLocation) -> Result<(), InvalidMeasurement> {
+        self.validate_bounds(location, false)
+    }
+
+    fn validate_bounds(
+        self,
+        location: &MeasurementLocation,
+        allow_empty: bool,
+    ) -> Result<(), InvalidMeasurement> {
         if ![self.x, self.y, self.width, self.height]
             .iter()
             .all(|value| value.is_finite())
             || self.x < 0.0
             || self.y < 0.0
-            || self.width <= 0.0
-            || self.height <= 0.0
+            || self.width < 0.0
+            || self.height < 0.0
+            || (!allow_empty && (self.width == 0.0 || self.height == 0.0))
             || !(self.x + self.width).is_finite()
             || !(self.y + self.height).is_finite()
         {
             return Err(location.error(
                 "capture clip requires finite, nonnegative origins and positive dimensions",
             ));
+        }
+        Ok(())
+    }
+
+    /// Check the measured section before Chrome rejects an empty screenshot.
+    /// Completion repeats this guard for executors that supply their own PNGs.
+    pub fn validate_background(
+        self,
+        canvas: PptxCanvas,
+        location: &MeasurementLocation,
+    ) -> Result<(), InvalidMeasurement> {
+        self.validate_bounds(location, true)?;
+        if self.width != canvas.w || self.height != canvas.h {
+            return Err(location
+                .error("background PNG clip differs from the logical canvas")
+                .with_help("The theme must size .peitho-slide to the logical canvas with width: var(--peitho-canvas-width) and height: var(--peitho-canvas-height), as the base theme does."));
         }
         Ok(())
     }
@@ -182,6 +208,11 @@ pub struct PptxRasterPreparation {
     pub clip: PptxCaptureClip,
     pub rect: PptxCaptureClip,
     pub overflow: Vec<PptxRasterOverflow>,
+    /// CSSOM cannot measure an outside marker. Capture conservatively and trim
+    /// its transparent pixels before the image can acquire a placement.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(any(test, feature = "ts-bindings"), ts(as = "Option<bool>", optional))]
+    pub trim: bool,
 }
 
 #[cfg_attr(any(test, feature = "ts-bindings"), derive(ts_rs::TS))]
@@ -300,7 +331,13 @@ pub enum DiagnosticKind {
         layout: String,
         slot: String,
     },
-    RasterizedFragment,
+    RasterizedFragment {
+        reason: Option<super::measure::FragmentRasterReason>,
+    },
+    RasterizedSlot {
+        reasons: Vec<super::measure::SlotRasterReason>,
+    },
+    HiddenFragment,
     RasterizedTable {
         reason: super::measure::TableRasterReason,
     },
@@ -347,7 +384,9 @@ pub struct CaptureDiagnostic {
 impl CaptureDiagnostic {
     pub fn severity(&self) -> DiagnosticSeverity {
         match self.kind {
-            DiagnosticKind::RasterizedFragment
+            DiagnosticKind::RasterizedFragment { .. }
+            | DiagnosticKind::RasterizedSlot { .. }
+            | DiagnosticKind::HiddenFragment
             | DiagnosticKind::RasterizedTable { .. }
             | DiagnosticKind::UnfilledSlot { .. }
             | DiagnosticKind::Decoration { .. }
@@ -370,8 +409,26 @@ pub type BackgroundPngs = BTreeMap<PptxPageIdentity, BackgroundPng>;
 
 #[derive(Clone, Debug)]
 pub struct RasterPng {
-    pub clip: PptxCaptureClip,
-    pub png: PngImage,
+    clip: PptxCaptureClip,
+    png: RasterPixels,
+}
+
+impl RasterPng {
+    /// The preparation and its bytes cross the boundary together. Executors
+    /// cannot bypass a requested trim by constructing an exact-pixel result.
+    pub fn from_capture(
+        preparation: &PptxRasterPreparation,
+        bytes: Vec<u8>,
+    ) -> Result<Self, InvalidPng> {
+        Ok(Self {
+            clip: preparation.clip,
+            png: RasterPixels::decode(bytes, preparation.trim)?,
+        })
+    }
+
+    pub fn clip(&self) -> PptxCaptureClip {
+        self.clip
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -395,8 +452,15 @@ use results::CaptureResults;
 
 #[derive(Debug)]
 pub struct RasterImage {
-    capture: RasterPng,
+    capture: PlacedRasterPng,
     placement: Rect,
+}
+
+/// Only completion constructs this type, after consuming NeedsTrim pixels.
+#[derive(Debug)]
+struct PlacedRasterPng {
+    clip: PptxCaptureClip,
+    png: PngImage,
 }
 
 impl RasterImage {
@@ -584,7 +648,7 @@ impl<'a> CapturePlan<'a> {
         // Each binding registers the capture it indexes. No other walk assigns
         // keys or needs to reproduce the operation order.
         let measurement = measurement.bind_captures(
-            |slide, step, slot, fragment| {
+            |slide, step, fragment, location| {
                 let key = RasterKey(rasters.len());
                 rasters.push(RasterCapture {
                     id: PptxRasterIdentity {
@@ -592,7 +656,7 @@ impl<'a> CapturePlan<'a> {
                         step,
                         fragment: fragment.into(),
                     },
-                    location: fragment_location(slide, step, slot, fragment),
+                    location,
                 });
                 key
             },
@@ -612,6 +676,27 @@ impl<'a> CapturePlan<'a> {
         for page in measurement.pages() {
             let key = page.slide().key().as_str();
             for slot in page.slots() {
+                if let Some(raster) = slot.raster() {
+                    diagnostics.push(CaptureDiagnostic {
+                        location: MeasurementLocation::slot(key, page.step(), slot.name().as_str()),
+                        kind: DiagnosticKind::RasterizedSlot {
+                            reasons: raster.measured.reasons.clone(),
+                        },
+                    });
+                    for fragment in &raster.fragments {
+                        if fragment.hidden {
+                            diagnostics.push(CaptureDiagnostic {
+                                location: fragment_location(
+                                    page.slide(),
+                                    page.step(),
+                                    slot.name().as_str(),
+                                    fragment.id,
+                                ),
+                                kind: DiagnosticKind::HiddenFragment,
+                            });
+                        }
+                    }
+                }
                 for fragment in slot.fragments() {
                     let location = fragment_location(
                         page.slide(),
@@ -630,14 +715,23 @@ impl<'a> CapturePlan<'a> {
                         | ValidatedContent::Table { .. }
                         | ValidatedContent::FramelessText
                         | ValidatedContent::Picture { .. } => (),
-                        ValidatedContent::Raster { table_reason, .. } => {
+                        ValidatedContent::Hidden => diagnostics.push(CaptureDiagnostic {
+                            location,
+                            kind: DiagnosticKind::HiddenFragment,
+                        }),
+                        ValidatedContent::Raster { reason, .. } => {
                             diagnostics.push(CaptureDiagnostic {
                                 location,
-                                kind: match table_reason {
-                                    Some(reason) => {
+                                kind: match reason {
+                                    Some(super::measure::RasterReason::Table(reason)) => {
                                         DiagnosticKind::RasterizedTable { reason: *reason }
                                     }
-                                    None => DiagnosticKind::RasterizedFragment,
+                                    Some(super::measure::RasterReason::Fragment(reason)) => {
+                                        DiagnosticKind::RasterizedFragment {
+                                            reason: Some(reason.clone()),
+                                        }
+                                    }
+                                    None => DiagnosticKind::RasterizedFragment { reason: None },
                                 },
                             });
                         }
@@ -713,6 +807,10 @@ impl<'a> CapturePlan<'a> {
         self.device_scale
     }
 
+    pub fn canvas(&self) -> PptxCanvas {
+        self.measurement.canvas()
+    }
+
     pub fn operations(&self) -> impl Iterator<Item = CaptureOperation<'_>> {
         self.probes
             .iter()
@@ -780,12 +878,7 @@ impl<'a> CapturePlan<'a> {
         for background in &self.backgrounds {
             let captured = &results.backgrounds[&background.id];
             let location = background.id.location();
-            captured.clip.validate(&location)?;
-            if captured.clip.width != canvas.w || captured.clip.height != canvas.h {
-                return Err(location
-                    .error("background PNG clip differs from the logical canvas")
-                    .with_help("The theme must size .peitho-slide to the logical canvas with width: var(--peitho-canvas-width) and height: var(--peitho-canvas-height), as the base theme does."));
-            }
+            captured.clip.validate_background(canvas, &location)?;
             if (f64::from(captured.png.width()) - captured.clip.width * self.device_scale).abs()
                 > 1e-6
                 || (f64::from(captured.png.height()) - captured.clip.height * self.device_scale)
@@ -832,7 +925,7 @@ impl<'a> CapturePlan<'a> {
                 .expect("raster result coverage was validated");
             captured.clip.validate(&raster.location)?;
             let background = &results.backgrounds[&raster.id.page()];
-            let clip = captured.clip;
+            let mut clip = captured.clip;
             let base = background.clip;
             if clip.x < base.x
                 || clip.y < base.y
@@ -847,14 +940,28 @@ impl<'a> CapturePlan<'a> {
             // axes so a distorted or incorrectly clipped result cannot enter layout.
             let scale_x = f64::from(background.png.width()) / base.width;
             let scale_y = f64::from(background.png.height()) / base.height;
+            let (width, height) = captured.png.dimensions();
             if (scale_x - scale_y).abs() > 1e-6
-                || (f64::from(captured.png.width()) - clip.width * scale_x).abs() > 1e-6
-                || (f64::from(captured.png.height()) - clip.height * scale_y).abs() > 1e-6
+                || (f64::from(width) - clip.width * scale_x).abs() > 1e-6
+                || (f64::from(height) - clip.height * scale_y).abs() > 1e-6
             {
                 return Err(raster
                     .location
                     .error("raster PNG dimensions differ from ink clip times capture scale"));
             }
+            let png = match captured.png {
+                RasterPixels::Exact(png) => png,
+                RasterPixels::NeedsTrim(pixels) => {
+                    let (png, bounds) = pixels
+                        .trim()
+                        .map_err(|error| raster.location.error(error.to_string()))?;
+                    clip.x += f64::from(bounds.x) / scale_x;
+                    clip.y += f64::from(bounds.y) / scale_y;
+                    clip.width = f64::from(bounds.width) / scale_x;
+                    clip.height = f64::from(bounds.height) / scale_y;
+                    png
+                }
+            };
             rasters.insert(
                 raster.id,
                 RasterImage {
@@ -864,7 +971,7 @@ impl<'a> CapturePlan<'a> {
                         w: clip.width,
                         h: clip.height,
                     },
-                    capture: captured,
+                    capture: PlacedRasterPng { clip, png },
                 },
             );
         }
@@ -1187,6 +1294,7 @@ pub(super) fn deduplicate_diagnostics(diagnostics: &mut Vec<CaptureDiagnostic>) 
         PrivateSystemFont(&'a str),
         UnfilledSlot(&'a str, &'a str),
         ForbiddenXmlCharacters(LogicalLocation<'a>),
+        RasterizedSlot(LogicalLocation<'a>),
         Located(LogicalLocation<'a>, &'a DiagnosticKind),
     }
     let duplicates: Vec<_> = {
@@ -1205,9 +1313,11 @@ pub(super) fn deduplicate_diagnostics(diagnostics: &mut Vec<CaptureDiagnostic>) 
                     DiagnosticKind::ForbiddenXmlCharacters { .. } => {
                         Key::ForbiddenXmlCharacters(location())
                     }
+                    DiagnosticKind::RasterizedSlot { .. } => Key::RasterizedSlot(location()),
                     DiagnosticKind::AdjacentOrderedLists
                     | DiagnosticKind::ListLevelClamped { .. }
-                    | DiagnosticKind::RasterizedFragment
+                    | DiagnosticKind::RasterizedFragment { .. }
+                    | DiagnosticKind::HiddenFragment
                     | DiagnosticKind::RasterizedTable { .. }
                     | DiagnosticKind::Decoration { .. }
                     | DiagnosticKind::PlainTextLink { .. }
@@ -1241,6 +1351,17 @@ pub(super) fn deduplicate_diagnostics(diagnostics: &mut Vec<CaptureDiagnostic>) 
                 existing.append(characters);
                 existing.sort_unstable();
                 existing.dedup();
+            }
+            if let (
+                DiagnosticKind::RasterizedSlot { reasons: existing },
+                DiagnosticKind::RasterizedSlot { reasons },
+            ) = (&mut earlier[*previous].kind, &mut later[0].kind)
+            {
+                for reason in reasons.drain(..) {
+                    if !existing.contains(&reason) {
+                        existing.push(reason);
+                    }
+                }
             }
         }
     }
@@ -1524,5 +1645,148 @@ mod tests {
         values.push(other);
         deduplicate_diagnostics(&mut values);
         assert_eq!(values.len(), 2);
+    }
+    #[test]
+    fn retained_container_ir_refusals_are_rasters_with_one_note() {
+        use crate::pptx::measure::*;
+        use crate::{
+            domain::SourceFragment, highlight::Highlighter, Deck, EditAnnotations, LayoutAssets,
+            Layouts, ThemeCss,
+        };
+        for (source, reason) in [
+            (
+                SourceFragment::list(3, "- line one<br>line two"),
+                FragmentRasterReason::RawHtmlInContainer,
+            ),
+            (
+                SourceFragment::blockquote(3, "> Press <kbd>K</kbd>"),
+                FragmentRasterReason::RawHtmlInContainer,
+            ),
+            (
+                SourceFragment::blockquote(3, "> Before\n>\n> ---\n>\n> After"),
+                FragmentRasterReason::ThematicBreakInContainer,
+            ),
+            (
+                SourceFragment::list(3, "- Before\n\n  ---\n\n  After"),
+                FragmentRasterReason::ThematicBreakInContainer,
+            ),
+        ] {
+            // The public parser currently rejects raw HTML. Exercise retained
+            // IR without changing ordinary syntax or rendering policy.
+            let highlighter = Highlighter::defaults();
+            let input = "# Container\n";
+            let parsed = crate::parse_deck(
+                input,
+                crate::parse_frontmatter(input).unwrap(),
+                &highlighter,
+            )
+            .unwrap();
+            let settings = parsed.settings().clone();
+            let mut slides = parsed.parsed_slides().to_vec();
+            slides[0].fragments = vec![source];
+            let parsed = Deck::parsed(settings, slides);
+            let layouts = Layouts::new(vec![crate::parse_layout(
+                "container",
+                r#"<section><slot name="body" accepts="blocks" arity="1..*"></slot></section>"#,
+            )
+            .unwrap()])
+            .unwrap();
+            let checked =
+                crate::check_deck(crate::dispatch_by_convention(parsed, &layouts).unwrap())
+                    .unwrap();
+            let (resolved, _) =
+                crate::resolve_image_paths(checked, |_| unreachable!("no images")).unwrap();
+            let deck = crate::render_deck(
+                resolved,
+                &highlighter,
+                ThemeCss::new(String::new()),
+                EditAnnotations::Off,
+                &LayoutAssets::default(),
+            )
+            .unwrap();
+            let source = &deck.slides()[0]
+                .slots()
+                .get_by_str("body")
+                .unwrap()
+                .fragments()[0];
+            assert_eq!(
+                measurement_content_kind(source),
+                Ok(ContentKind::Raster {
+                    reason: Some(reason.clone())
+                })
+            );
+            let html = crate::render_pptx_measure_document(&deck).unwrap();
+            let reason_json = serde_json::to_value(&reason).unwrap();
+            assert!(html.contains(reason_json["kind"].as_str().unwrap()));
+            assert!(!deck.slides()[0].html().contains("data-peitho-pptx-raster"));
+            let measurement: PptxMeasurement = serde_json::from_value(serde_json::json!({
+                "canvas":{"w":1280,"h":720}, "pages":[{"key":"container","step":0,"pageNumber":null,
+                "rootStyle":{"align":"left","linePitchPx":30,"style":{"fontFamily":"Inter, sans-serif","sizePx":24,"color":{"r":0,"g":0,"b":0,"a":1},"bold":false,"italic":false,"underline":false,"strike":false,"letterSpacingPx":0,"baselineShift":"none","highlight":null}},
+                "slots":[{"name":"body","frame":{"x":0,"y":0,"w":1000,"h":600},"fragments":[{
+                    "id":"body:0","rect":{"x":20,"y":40,"w":600,"h":100},
+                    "box":{"fill":null,"border":null,"radiusPx":0,"ownership":"shape"},"decorations":[],
+                    "content":{"kind":"raster","reason":{"kind":"fragment","reason":reason_json}}}]}]}]
+            })).unwrap();
+            let validated = validate_measurement(&deck, &measurement).unwrap();
+            let plan = super::super::capture::CapturePlan::new(validated, 2.0).unwrap();
+            let notes = &plan.diagnostics;
+            assert_eq!(notes.len(), 1, "{notes:?}");
+            assert_eq!(
+                notes[0].kind,
+                DiagnosticKind::RasterizedFragment {
+                    reason: Some(reason)
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn slot_raster_notes_merge_real_reasons_across_reveal_steps() {
+        use super::super::measure::{FragmentRasterReason, SlotRasterReason};
+        let first = SlotRasterReason {
+            fragment: "title:1".into(),
+            reason: FragmentRasterReason::InlineMidLineWrap,
+        };
+        let second = SlotRasterReason {
+            fragment: "title:0".into(),
+            reason: FragmentRasterReason::EmbeddedElement { tag: "svg".into() },
+        };
+        let mut diagnostics = vec![
+            CaptureDiagnostic {
+                location: MeasurementLocation::slot("slide", 0, "title"),
+                kind: DiagnosticKind::RasterizedSlot {
+                    reasons: vec![first.clone()],
+                },
+            },
+            CaptureDiagnostic {
+                location: MeasurementLocation::slot("slide", 1, "title"),
+                kind: DiagnosticKind::RasterizedSlot {
+                    reasons: vec![second.clone(), first.clone()],
+                },
+            },
+            CaptureDiagnostic {
+                location: MeasurementLocation::Fragment {
+                    key: "slide".into(),
+                    step: 1,
+                    slot: "title".into(),
+                    fragment: "title:2".into(),
+                    line: Some(3),
+                },
+                kind: DiagnosticKind::HiddenFragment,
+            },
+        ];
+        deduplicate_diagnostics(&mut diagnostics);
+        assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
+        assert_eq!(
+            diagnostics[0].kind,
+            DiagnosticKind::RasterizedSlot {
+                reasons: vec![first, second]
+            }
+        );
+        assert_eq!(
+            diagnostics[0].location,
+            MeasurementLocation::slot("slide", 0, "title")
+        );
+        assert_eq!(diagnostics[1].kind, DiagnosticKind::HiddenFragment);
     }
 }

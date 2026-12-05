@@ -8,8 +8,8 @@ export type MeasuredFragment = { id: string,
 /**
  * Explicit null for a fragment without a visible box. Non-null geometry
  * must be finite with strictly positive width and height. A visible fragment
- * requires a rect if any expected IR paragraph/cell is text-bearing or the
- * IR requires Table, Picture or Raster content. Native pictures use their
+ * requires a rect for native or raster content. Hidden content carries no
+ * shape; text-less frameless text retains its legacy offset-free state. Native pictures use their
  * painted replaced-content rect after object-fit/object-position and clipping.
  * Native tables use the union of their cell rects (the cell grid), whose
  * edges centre the cell borders, excluding collapsed half-border outsets.
@@ -20,11 +20,13 @@ export type MeasuredFragment = { id: string,
  * by temporary out-of-flow START/END probes at direct-child segment edges
  * inside the Range boundary comments. START selects its probe line's top
  * or the next line's top by glyph membership, as defined on spaceBeforePx.
- * Nested boundary comments and mid-line Ranges that wrap are rejected.
+ * Nested boundary comments are rejected. Inline geometry the native model
+ * cannot carry is classified as raster before native measurement.
  * A Range with no content text and no positive box has a null rect.
  * A null rect requires an empty box: null fill/border, zero radius, shape ownership.
- * Its text content must have no paragraphs and textEndPx = 0; validation
- * retains the offset-free FramelessText state.
+ * Content is Hidden, or Text with no paragraphs and textEndPx = 0. The
+ * validator retains IR-empty text as FramelessText and treats retained
+ * text emptied by the layout as Hidden.
  */
 rect: Rect | null, box: BoxStyle, content: MeasuredContent, 
 /**

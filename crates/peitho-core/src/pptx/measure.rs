@@ -58,7 +58,7 @@ pub(crate) fn measurement_fragments<'a>(
         .map(move |(index, fragment)| (format!("{}:{index}", name.as_str()), fragment))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ContentKind<'a> {
     Text,
     Table,
@@ -66,7 +66,9 @@ pub(crate) enum ContentKind<'a> {
         src: &'a ResolvedImagePath,
         alt: &'a str,
     },
-    Raster,
+    Raster {
+        reason: Option<FragmentRasterReason>,
+    },
 }
 
 /// The renderer's raster marks and the validator's wire-kind checks share this
@@ -78,19 +80,39 @@ pub(crate) fn measurement_content_kind(
         FragmentKind::Heading { .. }
         | FragmentKind::Paragraph
         | FragmentKind::Text
-        | FragmentKind::Code
-        | FragmentKind::List
-        | FragmentKind::Blockquote
-        | FragmentKind::Footnotes { .. } => Ok(ContentKind::Text),
+        | FragmentKind::Code => Ok(ContentKind::Text),
+        // parse_slide's footnote_capture event whitelist rejects Html/InlineHtml/Rule.
+        FragmentKind::Footnotes { .. } => Ok(ContentKind::Text),
+        FragmentKind::List | FragmentKind::Blockquote => {
+            let mut in_comment = false;
+            for event in Parser::new_ext(source.markdown(), BODY_MARKDOWN_OPTIONS) {
+                if drop_html_comment_event(&event, &mut in_comment) {
+                    continue;
+                }
+                let reason = match event {
+                    Event::Html(_) | Event::InlineHtml(_) => {
+                        Some(FragmentRasterReason::RawHtmlInContainer)
+                    }
+                    Event::Rule => Some(FragmentRasterReason::ThematicBreakInContainer),
+                    _ => None,
+                };
+                if let Some(reason) = reason {
+                    return Ok(ContentKind::Raster {
+                        reason: Some(reason),
+                    });
+                }
+            }
+            Ok(ContentKind::Text)
+        }
         FragmentKind::Table => Ok(ContentKind::Table),
         FragmentKind::Image { src, alt } => match pptx_kind(src) {
             Some(PptxImageKind::Native) => Ok(ContentKind::Picture { src, alt }),
-            Some(PptxImageKind::NeedsCapture) => Ok(ContentKind::Raster),
+            Some(PptxImageKind::NeedsCapture) => Ok(ContentKind::Raster { reason: None }),
             None => Err("unsupported resolved image extension"),
         },
         FragmentKind::Math { .. }
         | FragmentKind::EmbedCard { .. }
-        | FragmentKind::GenericEmbedCard { .. } => Ok(ContentKind::Raster),
+        | FragmentKind::GenericEmbedCard { .. } => Ok(ContentKind::Raster { reason: None }),
         FragmentKind::SlotGroup { .. } => Err("unexpanded slot group in retained IR"),
     }
 }
@@ -178,6 +200,35 @@ pub struct MeasuredSlot {
     pub frame: Option<Rect>,
     /// Exactly the visible IR fragments in IR order, with stable `<slot>:<n>` ids.
     pub fragments: Vec<MeasuredFragment>,
+    /// One capture rooted at the inline slot element. Its present fragments
+    /// carry SlotRaster or Hidden, never independently drawable content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(any(test, feature = "ts-bindings"), ts(optional))]
+    pub raster: Option<MeasuredSlotRaster>,
+}
+
+#[cfg_attr(any(test, feature = "ts-bindings"), derive(ts_rs::TS))]
+#[cfg_attr(
+    any(test, feature = "ts-bindings"),
+    ts(export, export_to = "../../bindings/")
+)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MeasuredSlotRaster {
+    pub rect: Rect,
+    pub reasons: Vec<SlotRasterReason>,
+}
+
+#[cfg_attr(any(test, feature = "ts-bindings"), derive(ts_rs::TS))]
+#[cfg_attr(
+    any(test, feature = "ts-bindings"),
+    ts(export, export_to = "../../bindings/")
+)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, PartialOrd, Ord)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SlotRasterReason {
+    pub fragment: String,
+    pub reason: FragmentRasterReason,
 }
 
 #[cfg_attr(any(test, feature = "ts-bindings"), derive(ts_rs::TS))]
@@ -191,8 +242,8 @@ pub struct MeasuredFragment {
     pub id: String,
     /// Explicit null for a fragment without a visible box. Non-null geometry
     /// must be finite with strictly positive width and height. A visible fragment
-    /// requires a rect if any expected IR paragraph/cell is text-bearing or the
-    /// IR requires Table, Picture or Raster content. Native pictures use their
+    /// requires a rect for native or raster content. Hidden content carries no
+    /// shape; text-less frameless text retains its legacy offset-free state. Native pictures use their
     /// painted replaced-content rect after object-fit/object-position and clipping.
     /// Native tables use the union of their cell rects (the cell grid), whose
     /// edges centre the cell borders, excluding collapsed half-border outsets.
@@ -203,11 +254,13 @@ pub struct MeasuredFragment {
     /// by temporary out-of-flow START/END probes at direct-child segment edges
     /// inside the Range boundary comments. START selects its probe line's top
     /// or the next line's top by glyph membership, as defined on spaceBeforePx.
-    /// Nested boundary comments and mid-line Ranges that wrap are rejected.
+    /// Nested boundary comments are rejected. Inline geometry the native model
+    /// cannot carry is classified as raster before native measurement.
     /// A Range with no content text and no positive box has a null rect.
     /// A null rect requires an empty box: null fill/border, zero radius, shape ownership.
-    /// Its text content must have no paragraphs and textEndPx = 0; validation
-    /// retains the offset-free FramelessText state.
+    /// Content is Hidden, or Text with no paragraphs and textEndPx = 0. The
+    /// validator retains IR-empty text as FramelessText and treats retained
+    /// text emptied by the layout as Hidden.
     #[serde(deserialize_with = "required_option")]
     pub rect: Option<Rect>,
     pub r#box: BoxStyle,
@@ -315,8 +368,9 @@ pub enum MeasuredContent {
         /// Distance from the fragment rect's top to the last paragraph's last
         /// line-box bottom, measured by the paragraph-end probe. Zero for no
         /// paragraphs or no visible box. A frameless fragment must report no
-        /// paragraphs and textEndPx = 0; validation retains it as FramelessText,
-        /// which has no positions. Otherwise finite and at least the sum of gaps
+        /// paragraphs and textEndPx = 0. Validation retains IR-empty text as
+        /// FramelessText; retained text emptied by the layout becomes Hidden.
+        /// Otherwise finite and at least the sum of gaps
         /// and minimum text-bearing line extents, within one Chrome layout unit.
         #[serde(rename = "textEndPx")]
         text_end_px: f64,
@@ -348,18 +402,40 @@ pub enum MeasuredContent {
         #[serde(rename = "cornerRadius")]
         corner_radius: MeasuredCornerRadius,
     },
-    /// Required captures or unsupported native geometry. Never editable text.
-    /// No embedded image data. A table must report its specific raster reason;
-    /// every other fragment must omit it.
+    /// Present in the page, with no glyph or embedded ink. Layout box paint
+    /// remains background-owned, even when CSS removes all text ink.
+    /// Requires a null rect, no box paint and no decorations. Reveal-hidden
+    /// fragments are omitted from the page instead.
+    Hidden,
+    /// Paint belongs to MeasuredSlot.raster; no per-fragment geometry or capture.
+    SlotRaster,
+    /// Required captures or unsupported native geometry.
+    /// No embedded image data. Native IR kinds require one typed reason.
+    /// Only IR captures (math, embeds and converted images) omit the reason.
     Raster {
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            rename = "tableReason"
-        )]
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "reason")]
         #[cfg_attr(any(test, feature = "ts-bindings"), ts(optional))]
-        table_reason: Option<TableRasterReason>,
+        reason: Option<RasterReason>,
     },
+}
+
+/// A raster has exactly one explanation, so table and fragment reasons cannot
+/// be combined or silently preferred over one another.
+#[cfg_attr(any(test, feature = "ts-bindings"), derive(ts_rs::TS))]
+#[cfg_attr(
+    any(test, feature = "ts-bindings"),
+    ts(export, export_to = "../../bindings/")
+)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, PartialOrd, Ord)]
+#[serde(
+    tag = "kind",
+    content = "reason",
+    rename_all = "camelCase",
+    deny_unknown_fields
+)]
+pub enum RasterReason {
+    Table(TableRasterReason),
+    Fragment(FragmentRasterReason),
 }
 
 /// The page's single table classifier retains why native DrawingML is insufficient.
@@ -376,6 +452,39 @@ pub enum TableRasterReason {
     ConflictingCellBorders,
     SeparateCellBorders,
     UnsupportedCellBorders,
+}
+
+/// A DOM inspection decision. Validation restricts each reason to its applicable
+/// retained content kinds; a reason never changes the IR fragment identity.
+#[cfg_attr(any(test, feature = "ts-bindings"), derive(ts_rs::TS))]
+#[cfg_attr(
+    any(test, feature = "ts-bindings"),
+    ts(export, export_to = "../../bindings/")
+)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, PartialOrd, Ord)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum FragmentRasterReason {
+    EmbeddedElement { tag: String },
+    UnseparableMarkerPaint,
+    NonLeftListMarker,
+    MultipleCellParagraphs,
+    TextLeavingCell,
+    RightToLeft,
+    UnsupportedAlignment { value: String },
+    TextAlignLast { value: String },
+    PartiallyHidden,
+    FlexOrGrid,
+    MultiColumn,
+    InlineMidLineWrap,
+    AmbiguousInlineStart,
+    InlineProbeRewrap,
+    RawHtmlInContainer,
+    ThematicBreakInContainer,
+    BoxlessRoot,
+    NoGlyphInk,
+    ZeroLineExtent,
+    UnsupportedPicturePainting,
+    UnsupportedPictureGeometry { property: String, value: String },
 }
 
 /// Fractions of the uncropped source image, checked together by validation.
@@ -999,7 +1108,29 @@ pub struct ValidatedSlot<'a, R = ()> {
     name: &'a SlotName,
     source: &'a CheckedSlot<ResolvedImagePath>,
     frame: Option<Rect>,
-    fragments: Vec<ValidatedFragment<'a, R>>,
+    content: ValidatedSlotContent<'a, R>,
+}
+
+#[derive(Debug)]
+enum ValidatedSlotContent<'a, R> {
+    Fragments(Vec<ValidatedFragment<'a, R>>),
+    Raster(ValidatedSlotRaster<'a, R>),
+}
+
+/// A slot raster owns its fragments and its single capture key together.
+/// These fragments cannot carry independent native content or capture keys.
+#[derive(Debug)]
+pub struct ValidatedSlotRaster<'a, R> {
+    pub measured: &'a MeasuredSlotRaster,
+    pub fragments: Vec<SlotRasterFragment<'a>>,
+    pub capture_key: R,
+}
+
+#[derive(Debug)]
+pub struct SlotRasterFragment<'a> {
+    pub id: &'a str,
+    pub source: &'a SourceFragment<ResolvedImagePath>,
+    pub hidden: bool,
 }
 
 impl<'a, R> ValidatedSlot<'a, R> {
@@ -1013,7 +1144,17 @@ impl<'a, R> ValidatedSlot<'a, R> {
         self.frame
     }
     pub fn fragments(&self) -> impl ExactSizeIterator<Item = &ValidatedFragment<'a, R>> {
-        self.fragments.iter()
+        match &self.content {
+            ValidatedSlotContent::Fragments(fragments) => fragments.as_slice(),
+            ValidatedSlotContent::Raster(_) => &[],
+        }
+        .iter()
+    }
+    pub fn raster(&self) -> Option<&ValidatedSlotRaster<'a, R>> {
+        match &self.content {
+            ValidatedSlotContent::Fragments(_) => None,
+            ValidatedSlotContent::Raster(raster) => Some(raster),
+        }
     }
 }
 
@@ -1050,7 +1191,8 @@ impl<'a, R> ValidatedFragment<'a, R> {
         let (paragraphs, rows) = match self.content() {
             ValidatedContent::Text { paragraphs, .. } => (paragraphs.as_slice(), &[][..]),
             ValidatedContent::Table { rows, .. } => (&[][..], rows.as_slice()),
-            ValidatedContent::FramelessText
+            ValidatedContent::Hidden
+            | ValidatedContent::FramelessText
             | ValidatedContent::Picture { .. }
             | ValidatedContent::Raster { .. } => (&[][..], &[][..]),
         };
@@ -1066,6 +1208,7 @@ impl<'a, R> ValidatedFragment<'a, R> {
 
 #[derive(Debug)]
 pub enum ValidatedContent<'a, R = ()> {
+    Hidden,
     Text {
         rect: Rect,
         text_end_px: f64,
@@ -1088,7 +1231,7 @@ pub enum ValidatedContent<'a, R = ()> {
     },
     Raster {
         rect: Rect,
-        table_reason: Option<TableRasterReason>,
+        reason: Option<&'a RasterReason>,
         capture_key: R,
     },
 }
@@ -1337,9 +1480,9 @@ impl<'a, R, B> ValidatedMeasurement<'a, R, B> {
 }
 
 impl<'a> ValidatedMeasurement<'a> {
-    pub(super) fn bind_captures<R, B>(
+    pub(super) fn bind_captures<R: Copy, B>(
         self,
-        mut raster: impl FnMut(&'a RenderedSlide, usize, &'a str, &'a str) -> R,
+        mut raster: impl FnMut(&'a RenderedSlide, usize, &'a str, MeasurementLocation) -> R,
         mut background: impl FnMut(&'a RenderedSlide, usize) -> B,
     ) -> ValidatedMeasurement<'a, R, B> {
         ValidatedMeasurement {
@@ -1362,64 +1505,95 @@ impl<'a> ValidatedMeasurement<'a> {
                             name: slot.name,
                             source: slot.source,
                             frame: slot.frame,
-                            fragments: slot
-                                .fragments
-                                .into_iter()
-                                .map(|fragment| ValidatedFragment {
-                                    source: fragment.source,
-                                    measured: fragment.measured,
-                                    content: match fragment.content {
-                                        ValidatedContent::Text {
-                                            rect,
-                                            text_end_px,
-                                            paragraphs,
-                                        } => ValidatedContent::Text {
-                                            rect,
-                                            text_end_px,
-                                            paragraphs,
-                                        },
-                                        ValidatedContent::FramelessText => {
-                                            ValidatedContent::FramelessText
-                                        }
-                                        ValidatedContent::Table {
-                                            rect,
-                                            columns,
-                                            rows,
-                                        } => ValidatedContent::Table {
-                                            rect,
-                                            columns,
-                                            rows,
-                                        },
-                                        ValidatedContent::Picture {
-                                            rect,
-                                            alt,
-                                            crop,
-                                            corner_radius,
-                                            src,
-                                            opacity,
-                                        } => ValidatedContent::Picture {
-                                            rect,
-                                            alt,
-                                            crop,
-                                            corner_radius,
-                                            src,
-                                            opacity,
-                                        },
-                                        ValidatedContent::Raster {
-                                            rect, table_reason, ..
-                                        } => ValidatedContent::Raster {
-                                            rect,
-                                            table_reason,
-                                            capture_key: raster(
-                                                page.slide,
+                            content: match slot.content {
+                                ValidatedSlotContent::Raster(slot_raster) => {
+                                    ValidatedSlotContent::Raster(ValidatedSlotRaster {
+                                        measured: slot_raster.measured,
+                                        fragments: slot_raster.fragments,
+                                        capture_key: raster(
+                                            page.slide,
+                                            page.step,
+                                            slot.name.as_str(),
+                                            MeasurementLocation::slot(
+                                                page.slide.key().as_str(),
                                                 page.step,
                                                 slot.name.as_str(),
-                                                fragment.id(),
                                             ),
-                                        },
-                                    },
-                                })
-                                .collect(),
+                                        ),
+                                    })
+                                }
+                                ValidatedSlotContent::Fragments(fragments) => {
+                                    ValidatedSlotContent::Fragments(
+                                        fragments
+                                            .into_iter()
+                                            .map(|fragment| ValidatedFragment {
+                                                source: fragment.source,
+                                                measured: fragment.measured,
+                                                content: match fragment.content {
+                                                    ValidatedContent::Text {
+                                                        rect,
+                                                        text_end_px,
+                                                        paragraphs,
+                                                    } => ValidatedContent::Text {
+                                                        rect,
+                                                        text_end_px,
+                                                        paragraphs,
+                                                    },
+                                                    ValidatedContent::Hidden => {
+                                                        ValidatedContent::Hidden
+                                                    }
+                                                    ValidatedContent::FramelessText => {
+                                                        ValidatedContent::FramelessText
+                                                    }
+                                                    ValidatedContent::Table {
+                                                        rect,
+                                                        columns,
+                                                        rows,
+                                                    } => ValidatedContent::Table {
+                                                        rect,
+                                                        columns,
+                                                        rows,
+                                                    },
+                                                    ValidatedContent::Picture {
+                                                        rect,
+                                                        alt,
+                                                        crop,
+                                                        corner_radius,
+                                                        src,
+                                                        opacity,
+                                                    } => ValidatedContent::Picture {
+                                                        rect,
+                                                        alt,
+                                                        crop,
+                                                        corner_radius,
+                                                        src,
+                                                        opacity,
+                                                    },
+                                                    ValidatedContent::Raster {
+                                                        rect,
+                                                        reason,
+                                                        ..
+                                                    } => ValidatedContent::Raster {
+                                                        rect,
+                                                        reason,
+                                                        capture_key: raster(
+                                                            page.slide,
+                                                            page.step,
+                                                            fragment.id(),
+                                                            fragment_location(
+                                                                page.slide,
+                                                                page.step,
+                                                                slot.name.as_str(),
+                                                                fragment.id(),
+                                                            ),
+                                                        ),
+                                                    },
+                                                },
+                                            })
+                                            .collect(),
+                                    )
+                                }
+                            },
                         })
                         .collect(),
                 })
@@ -1504,11 +1678,13 @@ impl<'a, R: Copy> FontResolvedSlot<'a, R> {
     pub fn frame(&self) -> Option<Rect> {
         self.slot.frame()
     }
+    pub fn raster(&self) -> Option<&'a ValidatedSlotRaster<'a, R>> {
+        self.slot.raster()
+    }
     pub fn fragments(&self) -> impl ExactSizeIterator<Item = FontResolvedFragment<'a, R>> + 'a {
         let fonts = self.fonts;
         self.slot
-            .fragments
-            .iter()
+            .fragments()
             .map(move |fragment| FontResolvedFragment { fragment, fonts })
     }
 }
@@ -1548,6 +1724,7 @@ impl<'a, R: Copy> FontResolvedFragment<'a, R> {
                 paragraphs,
                 fonts: self.fonts,
             }),
+            ValidatedContent::Hidden => FontResolvedContent::Hidden,
             ValidatedContent::FramelessText => FontResolvedContent::FramelessText,
             ValidatedContent::Table {
                 rect,
@@ -1575,9 +1752,12 @@ impl<'a, R: Copy> FontResolvedFragment<'a, R> {
                 opacity: *opacity,
             },
             ValidatedContent::Raster {
-                rect, capture_key, ..
+                rect,
+                capture_key,
+                reason,
             } => FontResolvedContent::Raster {
                 rect: *rect,
+                reason: *reason,
                 capture_key: *capture_key,
             },
         }
@@ -1586,6 +1766,7 @@ impl<'a, R: Copy> FontResolvedFragment<'a, R> {
 
 #[derive(Clone, Copy, Debug)]
 pub enum FontResolvedContent<'a, R = ()> {
+    Hidden,
     Text(FontResolvedText<'a>),
     FramelessText,
     Table(FontResolvedTable<'a>),
@@ -1599,6 +1780,7 @@ pub enum FontResolvedContent<'a, R = ()> {
     },
     Raster {
         rect: Rect,
+        reason: Option<&'a RasterReason>,
         capture_key: R,
     },
 }
@@ -1985,36 +2167,104 @@ fn validate_page<'a>(
                 return Err(fragment_location(slide, page.step, name, id).error("missing fragment"));
             }
         }
+        if let Some(raster) = &measured_slot.raster {
+            if source_slot.contract().accepts != crate::domain::Accepts::Inline {
+                return Err(location.error("slot raster requires an inline slot"));
+            }
+            validate_rect(raster.rect, "slot raster rect", &location)?;
+            if raster.reasons.is_empty() {
+                return Err(location.error("slot raster requires a triggering reason"));
+            }
+            let mut triggers = BTreeSet::new();
+            for trigger in &raster.reasons {
+                let Some((_, source)) = expected.iter().find(|(id, _)| *id == trigger.fragment)
+                else {
+                    return Err(location.error("unknown slot raster triggering fragment"));
+                };
+                if !triggers.insert(&trigger.fragment) {
+                    return Err(location.error("duplicate slot raster triggering fragment"));
+                }
+                if !measured_slot.fragments.iter().any(|fragment| {
+                    fragment.id == trigger.fragment
+                        && matches!(fragment.content, MeasuredContent::SlotRaster)
+                }) {
+                    return Err(
+                        location.error("slot raster trigger must belong to painted slot content")
+                    );
+                }
+                validate_raster_reason(
+                    source,
+                    &RasterReason::Fragment(trigger.reason.clone()),
+                    &fragment_location(slide, page.step, name, &trigger.fragment),
+                )?;
+            }
+            let mut fragments = Vec::new();
+            for ((id, source), measured) in expected.into_iter().zip(&measured_slot.fragments) {
+                let location = fragment_location(slide, page.step, name, &id);
+                if measured.id != id {
+                    return Err(location.error("fragment order differs from retained IR"));
+                }
+                let hidden = match measured.content {
+                    MeasuredContent::Hidden => true,
+                    MeasuredContent::SlotRaster => false,
+                    MeasuredContent::Text { .. }
+                    | MeasuredContent::Table { .. }
+                    | MeasuredContent::Picture { .. }
+                    | MeasuredContent::Raster { .. } => {
+                        return Err(location.error(
+                            "slot raster requires all painted fragments to carry slotRaster",
+                        ))
+                    }
+                };
+                if measured.rect.is_some()
+                    || measured.r#box.fill.is_some()
+                    || measured.r#box.border.is_some()
+                    || measured.r#box.radius_px != 0.0
+                    || measured.r#box.ownership != DecorationOwnership::Shape
+                    || !measured.decorations.is_empty()
+                {
+                    return Err(location.error(
+                        "slot raster fragment must not carry independent geometry or paint",
+                    ));
+                }
+                fragments.push(SlotRasterFragment {
+                    id: &measured.id,
+                    source,
+                    hidden,
+                });
+            }
+            slots.push(ValidatedSlot {
+                name: ir_name,
+                source: source_slot,
+                frame: measured_slot.frame,
+                content: ValidatedSlotContent::Raster(ValidatedSlotRaster {
+                    measured: raster,
+                    fragments,
+                    capture_key: (),
+                }),
+            });
+            continue;
+        }
+        if measured_slot
+            .fragments
+            .iter()
+            .any(|fragment| matches!(fragment.content, MeasuredContent::SlotRaster))
+        {
+            return Err(location.error("slotRaster content requires a slot raster"));
+        }
         let mut fragments = Vec::with_capacity(expected.len());
         for ((id, source), measured) in expected.into_iter().zip(&measured_slot.fragments) {
             let location = fragment_location(slide, page.step, name, &id);
             if measured.id != id {
                 return Err(location.error("fragment order differs from retained IR"));
             }
-            let requires_positive_rect = match source.kind() {
-                FragmentKind::Heading { .. }
-                | FragmentKind::Paragraph
-                | FragmentKind::Text
-                | FragmentKind::Code
-                | FragmentKind::List
-                | FragmentKind::Blockquote
-                | FragmentKind::Footnotes { .. } => {
-                    let (paragraphs, _) = expected_paragraphs(source, page.step, mode, &location)?;
-                    paragraphs.iter().any(|paragraph| paragraph.text_bearing)
-                }
-                FragmentKind::Table
-                | FragmentKind::Image { .. }
-                | FragmentKind::Math { .. }
-                | FragmentKind::EmbedCard { .. }
-                | FragmentKind::GenericEmbedCard { .. }
-                | FragmentKind::SlotGroup { .. } => true,
-            };
-            match measured.rect {
-                Some(rect) => validate_rect(rect, "fragment rect", &location)?,
-                None if requires_positive_rect => {
-                    return Err(hidden_content(&location));
-                }
-                None => {}
+            if source_slot.contract().accepts == crate::domain::Accepts::Inline
+                && matches!(measured.content, MeasuredContent::Raster { .. })
+            {
+                return Err(location.error("inline fallback requires a slot raster"));
+            }
+            if let Some(rect) = measured.rect {
+                validate_rect(rect, "fragment rect", &location)?;
             }
             if measured.rect.is_none()
                 && (measured.r#box.fill.is_some()
@@ -2055,8 +2305,18 @@ fn validate_page<'a>(
         slots.push(ValidatedSlot {
             name: ir_name,
             source: source_slot,
-            frame: measured_slot.frame,
-            fragments,
+            // Keep hidden fragment identities for diagnostics, but use the
+            // existing absent-frame rule when this page exports no content.
+            frame: if !fragments.is_empty()
+                && fragments
+                    .iter()
+                    .all(|f| matches!(f.content, ValidatedContent::Hidden))
+            {
+                None
+            } else {
+                measured_slot.frame
+            },
+            content: ValidatedSlotContent::Fragments(fragments),
         });
     }
     let page_number_enabled =
@@ -2119,15 +2379,139 @@ fn validate_page<'a>(
     })
 }
 
-fn hidden_content(location: &MeasurementLocation) -> InvalidMeasurement {
-    location.error("fragment's content is hidden or has no box in this layout's CSS (display: none, visibility: hidden, opacity: 0, or zero size), which a PPTX export cannot represent. Change the layout's CSS so the fragment's content is visible and has a positive-size box")
-}
-
 fn visible_content_rect(
     rect: Option<Rect>,
     location: &MeasurementLocation,
 ) -> Result<Rect, InvalidMeasurement> {
-    rect.ok_or_else(|| hidden_content(location))
+    rect.ok_or_else(|| {
+        location.error(
+            "native or raster content requires a rect; CSS-hidden content must report kind hidden",
+        ).with_help("Change the layout's CSS so visible content has a positive-size box, or use a layout supported by PPTX export")
+    })
+}
+
+fn validate_raster_reason(
+    source: &SourceFragment<ResolvedImagePath>,
+    reason: &RasterReason,
+    location: &MeasurementLocation,
+) -> Result<(), InvalidMeasurement> {
+    let kind = measurement_content_kind(source).map_err(|message| location.error(message))?;
+    let fragment_reason = match reason {
+        RasterReason::Table(_) => {
+            if !matches!(kind, ContentKind::Table) {
+                return Err(location.error("only a table raster may carry a table reason"));
+            }
+            return Ok(());
+        }
+        RasterReason::Fragment(fragment_reason) => fragment_reason,
+    };
+    let compatible = match fragment_reason {
+        FragmentRasterReason::RawHtmlInContainer
+        | FragmentRasterReason::ThematicBreakInContainer => {
+            matches!(&kind, ContentKind::Raster { reason: Some(expected) } if expected == fragment_reason)
+        }
+        FragmentRasterReason::UnsupportedPictureGeometry { .. }
+        | FragmentRasterReason::UnsupportedPicturePainting => {
+            matches!(kind, ContentKind::Picture { .. })
+        }
+        FragmentRasterReason::EmbeddedElement { tag } => {
+            matches!(
+                kind,
+                ContentKind::Text | ContentKind::Table | ContentKind::Picture { .. }
+            ) && !(tag == "table" && matches!(kind, ContentKind::Table))
+        }
+        FragmentRasterReason::MultipleCellParagraphs | FragmentRasterReason::TextLeavingCell => {
+            matches!(kind, ContentKind::Table)
+        }
+        FragmentRasterReason::UnseparableMarkerPaint | FragmentRasterReason::NonLeftListMarker => {
+            matches!(kind, ContentKind::Text | ContentKind::Table)
+        }
+        FragmentRasterReason::RightToLeft
+        | FragmentRasterReason::UnsupportedAlignment { .. }
+        | FragmentRasterReason::TextAlignLast { .. }
+        | FragmentRasterReason::PartiallyHidden
+        | FragmentRasterReason::FlexOrGrid
+        | FragmentRasterReason::MultiColumn
+        | FragmentRasterReason::InlineMidLineWrap
+        | FragmentRasterReason::AmbiguousInlineStart
+        | FragmentRasterReason::InlineProbeRewrap
+        | FragmentRasterReason::BoxlessRoot
+        | FragmentRasterReason::NoGlyphInk
+        | FragmentRasterReason::ZeroLineExtent => {
+            matches!(kind, ContentKind::Text | ContentKind::Table)
+        }
+    };
+    if !compatible {
+        return Err(location.error("raster reason does not apply to the retained fragment kind"));
+    }
+    match fragment_reason {
+        FragmentRasterReason::EmbeddedElement { tag } => {
+            if ![
+                "svg", "canvas", "video", "audio", "iframe", "object", "embed", "input", "select",
+                "textarea", "button", "progress", "meter", "img", "picture", "table",
+            ]
+            .contains(&tag.as_str())
+            {
+                return Err(location.error("unrecognized embedded text element"));
+            }
+        }
+        FragmentRasterReason::UnsupportedAlignment { value } => {
+            if value.is_empty()
+                || ["left", "right", "center", "justify", "start", "end"].contains(&value.as_str())
+            {
+                return Err(location
+                    .error("text alignment raster reason must name an unsupported alignment"));
+            }
+        }
+        FragmentRasterReason::TextAlignLast { value } => {
+            if value.is_empty() || value == "auto" {
+                return Err(
+                    location.error("text-align-last raster reason must name a non-auto alignment")
+                );
+            }
+        }
+        FragmentRasterReason::InlineMidLineWrap
+        | FragmentRasterReason::AmbiguousInlineStart
+        | FragmentRasterReason::InlineProbeRewrap => {
+            if !matches!(
+                source.kind(),
+                FragmentKind::Heading { .. } | FragmentKind::Text
+            ) {
+                return Err(location
+                    .error("inline line geometry raster reason requires an inline fragment"));
+            }
+        }
+        FragmentRasterReason::UnsupportedPictureGeometry { property, value } => {
+            if ![
+                "object-position",
+                "object-fit",
+                "border-top-left-radius",
+                "border-top-right-radius",
+                "border-bottom-left-radius",
+                "border-bottom-right-radius",
+            ]
+            .contains(&property.as_str())
+            {
+                return Err(location.error("unrecognized picture geometry property"));
+            }
+            nonempty(value, "unsupported picture geometry", location)?;
+        }
+        FragmentRasterReason::RawHtmlInContainer
+        | FragmentRasterReason::ThematicBreakInContainer
+        | FragmentRasterReason::UnseparableMarkerPaint
+        | FragmentRasterReason::NonLeftListMarker
+        | FragmentRasterReason::MultipleCellParagraphs
+        | FragmentRasterReason::TextLeavingCell
+        | FragmentRasterReason::RightToLeft
+        | FragmentRasterReason::PartiallyHidden
+        | FragmentRasterReason::FlexOrGrid
+        | FragmentRasterReason::MultiColumn
+        | FragmentRasterReason::BoxlessRoot
+        | FragmentRasterReason::NoGlyphInk
+        | FragmentRasterReason::ZeroLineExtent
+        | FragmentRasterReason::UnsupportedPicturePainting => {}
+    }
+    Ok(())
 }
 
 fn validate_content<'a>(
@@ -2146,14 +2530,22 @@ fn validate_content<'a>(
         ))
     };
     let kind = measurement_content_kind(source).map_err(|message| location.error(message))?;
-    if matches!(
-        content,
-        MeasuredContent::Raster {
-            table_reason: Some(_)
+    if matches!(content, MeasuredContent::Hidden) {
+        if rect.is_some() {
+            return Err(location.error("hidden content requires a null rect"));
         }
-    ) && !matches!(kind, ContentKind::Table)
+        return Ok(ValidatedContent::Hidden);
+    }
+    if let MeasuredContent::Raster {
+        reason: Some(reason),
+    } = content
     {
-        return Err(location.error("only a table raster may carry a table reason"));
+        validate_raster_reason(source, reason, location)?;
+        return Ok(ValidatedContent::Raster {
+            rect: visible_content_rect(rect, location)?,
+            reason: Some(reason),
+            capture_key: (),
+        });
     }
     match kind {
         ContentKind::Text => {
@@ -2172,7 +2564,9 @@ fn validate_content<'a>(
                 }
                 let (expected, _) = expected_paragraphs(source, step, mode, location)?;
                 if expected.iter().any(|p| p.text_bearing) {
-                    return Err(location.error("text-bearing fragment requires a rect"));
+                    // The validator alone can pair retained text with a layout
+                    // script's empty DOM. Genuinely IR-empty text stays frameless.
+                    return Ok(ValidatedContent::Hidden);
                 }
                 return Ok(ValidatedContent::FramelessText);
             };
@@ -2210,14 +2604,8 @@ fn validate_content<'a>(
         }
         ContentKind::Table => {
             let rect = visible_content_rect(rect, location)?;
-            if let MeasuredContent::Raster { table_reason } = content {
-                let reason = table_reason
-                    .ok_or_else(|| location.error("a table raster requires a table reason"))?;
-                return Ok(ValidatedContent::Raster {
-                    rect,
-                    table_reason: Some(reason),
-                    capture_key: (),
-                });
+            if matches!(content, MeasuredContent::Raster { .. }) {
+                return Err(location.error("a table raster requires a table reason"));
             }
             let MeasuredContent::Table { columns, rows } = content else {
                 return Err(wrong_kind());
@@ -2383,11 +2771,7 @@ fn validate_content<'a>(
         ContentKind::Picture { src, alt } => {
             let rect = visible_content_rect(rect, location)?;
             if matches!(content, MeasuredContent::Raster { .. }) {
-                return Ok(ValidatedContent::Raster {
-                    rect,
-                    table_reason: None,
-                    capture_key: (),
-                });
+                return Err(location.error("a native picture raster requires a picture reason"));
             }
             let MeasuredContent::Picture {
                 src: measured_src,
@@ -2418,13 +2802,13 @@ fn validate_content<'a>(
                 opacity: *opacity,
             })
         }
-        ContentKind::Raster => {
-            if !matches!(content, MeasuredContent::Raster { .. }) {
+        ContentKind::Raster { reason } => {
+            if reason.is_some() || !matches!(content, MeasuredContent::Raster { reason: None }) {
                 return Err(wrong_kind());
             }
             Ok(ValidatedContent::Raster {
                 rect: visible_content_rect(rect, location)?,
-                table_reason: None,
+                reason: None,
                 capture_key: (),
             })
         }
@@ -3131,37 +3515,6 @@ mod tests {
             let error = measurement().with_fonts(fonts).unwrap_err();
             assert_eq!(error.location, location, "{error}");
             assert!(error.message.contains(message), "{error}");
-        }
-    }
-
-    #[test]
-    fn raw_container_html_has_a_located_export_error() {
-        // The public parser rejects these today. Defend the retained-IR boundary
-        // too, without permitting new Markdown syntax just for this test.
-        for source in [
-            SourceFragment::list(3, "- a <span>raw</span>\n"),
-            SourceFragment::list(3, "- a\n\n  <div>raw</div>\n"),
-            SourceFragment::blockquote(3, "> a <span>raw</span>\n"),
-            SourceFragment::blockquote(3, "> <div>\n> raw\n> </div>\n"),
-        ] {
-            let source = source
-                .try_map_image_src::<ResolvedImagePath, (), _>(|_| {
-                    unreachable!("fixture has no images")
-                })
-                .unwrap();
-            let location = MeasurementLocation::Fragment {
-                key: "raw".into(),
-                step: 0,
-                slot: "body".into(),
-                fragment: "body:0".into(),
-                line: Some(3),
-            };
-            let error =
-                validate_paragraph_structure(&source, &[], 0, PublicReveal::Final, &location)
-                    .unwrap_err();
-            assert_eq!(error.location, location);
-            assert_eq!(error.message, "raw HTML inside a list or blockquote cannot be exported to pptx; replace the raw HTML with Markdown inside the list or blockquote");
-            assert_eq!(error.to_string(), format!("{location}: {}", error.message));
         }
     }
 
