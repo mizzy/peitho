@@ -1,0 +1,248 @@
+{
+  "ink_policy": {
+    "contrast_cutoff": 32,
+    "background_radius_px": 1,
+    "padding_px": 2,
+    "min_band_height_px": 2,
+    "min_band_gap_px": 2,
+    "text_coverage_min": 0.5,
+    "text_coverage_max": 1.15,
+    "text_colour_error": 8.0
+  },
+  "update_caps": {
+    "bbox_px": 4,
+    "ink_count_fraction": 0.25,
+    "outside_ink_px": 3,
+    "fidelity_score": 0.02
+  },
+  "reasons": {
+    "inline-code-padding-not-exported": "The theme gives inline code horizontal padding that a DrawingML run cannot carry, so advances after an inline-code run, and the wrap, differ from the browser (a known exporter limit).",
+    "libreoffice-bullet-glyph": "LibreOffice draws the list bullet with OpenSymbol at x=40 against the browser marker at x=47; cause beyond the font substitution not isolated.",
+    "libreoffice-opaque-highlight": "LibreOffice ignores a:highlight alpha.",
+    "libreoffice-wider-text-layout": "Both renderers use the same embedded font and the package sets no letter spacing. LibreOffice's advances are wider, so the first line ends earlier (right edge only). The package sets no kern; pair kerning is the suspected cause, not yet measured."
+  },
+  "waivers": [
+    {
+      "row": "code-emphasis-final",
+      "target": {
+        "region": "page-1/shape-5(body)"
+      },
+      "reason": "libreoffice-wider-text-layout",
+      "ceilings": {
+        "bbox_px": {
+          "right": -52
+        }
+      }
+    },
+    {
+      "row": "code-emphasis-final",
+      "target": {
+        "region": "page-5/shape-5(body)"
+      },
+      "reason": "libreoffice-wider-text-layout",
+      "ceilings": {
+        "bbox_px": {
+          "right": -27
+        }
+      }
+    },
+    {
+      "row": "code-emphasis-steps",
+      "target": {
+        "region": "page-1/shape-5(body)"
+      },
+      "reason": "libreoffice-wider-text-layout",
+      "ceilings": {
+        "bbox_px": {
+          "right": -52
+        }
+      }
+    },
+    {
+      "row": "code-emphasis-steps",
+      "target": {
+        "region": "page-11/shape-5(body)"
+      },
+      "reason": "libreoffice-wider-text-layout",
+      "ceilings": {
+        "bbox_px": {
+          "right": -27
+        }
+      }
+    },
+    {
+      "row": "code-emphasis-steps",
+      "target": {
+        "region": "page-12/shape-5(body)"
+      },
+      "reason": "libreoffice-wider-text-layout",
+      "ceilings": {
+        "bbox_px": {
+          "right": -27
+        }
+      }
+    },
+    {
+      "row": "code-emphasis-steps",
+      "target": {
+        "region": "page-13/shape-5(body)"
+      },
+      "reason": "libreoffice-wider-text-layout",
+      "ceilings": {
+        "bbox_px": {
+          "right": -27
+        }
+      }
+    },
+    {
+      "row": "code-emphasis-steps",
+      "target": {
+        "region": "page-17/shape-4(code)"
+      },
+      "reason": "libreoffice-opaque-highlight",
+      "ceilings": {
+        "ink_count_fraction": 0.98
+      }
+    },
+    {
+      "row": "code-emphasis-steps",
+      "target": {
+        "region": "page-17/shape-5(code group 5)"
+      },
+      "reason": "libreoffice-opaque-highlight",
+      "ceilings": {
+        "ink_count_fraction": 0.4
+      }
+    },
+    {
+      "row": "code-emphasis-steps",
+      "target": {
+        "region": "page-18/shape-4(code)"
+      },
+      "reason": "libreoffice-opaque-highlight",
+      "ceilings": {
+        "ink_count_fraction": 1.7
+      }
+    },
+    {
+      "row": "code-emphasis-steps",
+      "target": {
+        "region": "page-18/shape-5(code group 5)"
+      },
+      "reason": "libreoffice-opaque-highlight",
+      "ceilings": {
+        "ink_count_fraction": 0.78
+      }
+    },
+    {
+      "row": "notes-final",
+      "target": {
+        "region": "page-1/shape-3(body)"
+      },
+      "reason": "libreoffice-bullet-glyph",
+      "ceilings": {
+        "bbox_px": {
+          "left": -9
+        }
+      }
+    },
+    {
+      "row": "notes-steps",
+      "target": {
+        "region": "page-2/shape-3(body)"
+      },
+      "reason": "libreoffice-bullet-glyph",
+      "ceilings": {
+        "bbox_px": {
+          "left": -9
+        }
+      }
+    },
+    {
+      "row": "two-column-final",
+      "target": {
+        "region": "page-1/shape-3(left)"
+      },
+      "reason": "inline-code-padding-not-exported",
+      "ceilings": {
+        "bbox_px": {
+          "right": -9
+        }
+      }
+    },
+    {
+      "row": "two-column-final",
+      "target": {
+        "region": "page-1/shape-3(left)"
+      },
+      "reason": "libreoffice-opaque-highlight",
+      "ceilings": {
+        "ink_count_fraction": 0.65
+      }
+    },
+    {
+      "row": "two-column-final",
+      "target": {
+        "region": "page-1/shape-4(right)"
+      },
+      "reason": "libreoffice-opaque-highlight",
+      "ceilings": {
+        "ink_count_fraction": 0.48
+      }
+    },
+    {
+      "row": "two-column-final",
+      "target": {
+        "region": "page-2/shape-3(left)"
+      },
+      "reason": "inline-code-padding-not-exported",
+      "ceilings": {
+        "bbox_px": {
+          "right": -12
+        }
+      }
+    },
+    {
+      "row": "two-column-final",
+      "target": {
+        "region": "page-2/shape-3(left)"
+      },
+      "reason": "libreoffice-opaque-highlight",
+      "ceilings": {
+        "ink_count_fraction": 0.35
+      }
+    },
+    {
+      "row": "two-column-final",
+      "target": {
+        "region": "page-2/shape-4(right)"
+      },
+      "reason": "libreoffice-opaque-highlight",
+      "ceilings": {
+        "ink_count_fraction": 0.6
+      }
+    },
+    {
+      "row": "two-column-final",
+      "target": {
+        "region": "page-3/shape-4(right)"
+      },
+      "reason": "inline-code-padding-not-exported",
+      "ceilings": {
+        "bbox_px": {
+          "right": 14
+        }
+      }
+    },
+    {
+      "row": "two-column-final",
+      "target": {
+        "region": "page-3/shape-4(right)"
+      },
+      "reason": "libreoffice-opaque-highlight",
+      "ceilings": {
+        "ink_count_fraction": 0.35
+      }
+    }
+  ]
+}

@@ -1,12 +1,12 @@
 //! OPC read-back checks. This module imports no exporter code; contracts are literals only.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::io::{Cursor, Read};
+use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use roxmltree::{Document, Node};
-use zip::ZipArchive;
+use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
 
 const CONTENT_TYPES: &str = "http://schemas.openxmlformats.org/package/2006/content-types";
 const RELATIONSHIPS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
@@ -387,6 +387,40 @@ pub fn assert_package_xsd_with(bytes: &[u8], schema_root: &Path) -> Result<(), S
     } else {
         Err(failures.join("\n"))
     }
+}
+
+/// Ordered entries and the single test ZIP writer, shared by mutation controls.
+#[allow(dead_code)]
+pub fn entries(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
+    let mut archive = ZipArchive::new(Cursor::new(bytes)).unwrap();
+    (0..archive.len())
+        .map(|index| {
+            let mut file = archive.by_index(index).unwrap();
+            let mut content = Vec::new();
+            file.read_to_end(&mut content).unwrap();
+            (file.name().to_owned(), content)
+        })
+        .collect()
+}
+
+#[allow(dead_code)]
+pub fn zip_entries(entries: Vec<(String, Vec<u8>)>) -> Vec<u8> {
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, body) in entries {
+        writer
+            .start_file(name, SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(&body).unwrap();
+    }
+    writer.finish().unwrap().into_inner()
+}
+
+#[allow(dead_code)]
+pub fn change_xml(bytes: &[u8], name: &str, change: impl FnOnce(&str) -> String) -> Vec<u8> {
+    let mut parts = entries(bytes);
+    let entry = parts.iter_mut().find(|entry| entry.0 == name).unwrap();
+    entry.1 = change(std::str::from_utf8(&entry.1).unwrap()).into_bytes();
+    zip_entries(parts)
 }
 
 pub fn package_parts(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {

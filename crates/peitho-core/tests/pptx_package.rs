@@ -3,16 +3,16 @@
 use peitho_core::pptx::test_support::{self, CapturePlanTestExt};
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Cursor, Read, Write};
+use std::io::Cursor;
 
 use peitho_core::pptx::package::{DesignBodies, DesignXml, MediaKind, Package, SplitXml};
 use roxmltree::Document;
-use zip::{write::SimpleFileOptions, CompressionMethod, DateTime, ZipArchive, ZipWriter};
+use zip::{CompressionMethod, DateTime, ZipArchive};
 
 #[path = "support/pptx_package.rs"]
 mod support;
 
-use support::assert_package_structure;
+use support::{assert_package_structure, change_xml, entries, zip_entries};
 #[path = "support/pptx_fixtures.rs"]
 mod fixtures;
 #[path = "support/pptx_measure.rs"]
@@ -788,29 +788,6 @@ fn make_all_kinds_package() -> Vec<u8> {
     )
 }
 
-fn entries(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
-    let mut archive = ZipArchive::new(Cursor::new(bytes)).unwrap();
-    (0..archive.len())
-        .map(|index| {
-            let mut file = archive.by_index(index).unwrap();
-            let mut content = Vec::new();
-            file.read_to_end(&mut content).unwrap();
-            (file.name().to_owned(), content)
-        })
-        .collect()
-}
-
-fn zip_entries(entries: Vec<(String, Vec<u8>)>) -> Vec<u8> {
-    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
-    for (name, body) in entries {
-        writer
-            .start_file(name, SimpleFileOptions::default())
-            .unwrap();
-        writer.write_all(&body).unwrap();
-    }
-    writer.finish().unwrap().into_inner()
-}
-
 fn xml(entries: &[(String, Vec<u8>)], name: &str) -> String {
     String::from_utf8(
         entries
@@ -821,13 +798,6 @@ fn xml(entries: &[(String, Vec<u8>)], name: &str) -> String {
             .clone(),
     )
     .unwrap()
-}
-
-fn change_xml(bytes: &[u8], name: &str, change: impl FnOnce(&str) -> String) -> Vec<u8> {
-    let mut entries = entries(bytes);
-    let entry = entries.iter_mut().find(|entry| entry.0 == name).unwrap();
-    entry.1 = change(std::str::from_utf8(&entry.1).unwrap()).into_bytes();
-    zip_entries(entries)
 }
 
 fn assert_rejected(bytes: &[u8], expected: &str) {
@@ -1492,8 +1462,17 @@ fn pptx_package_allocates_distinct_master_and_layout_ids_in_creation_order() {
 fn pptx_package_checker_rejects_theme_shared_by_slide_and_notes_master() {
     let bytes = make_package();
     assert_package_structure(&bytes).unwrap();
-    let bytes = change_xml(
+    let bytes = shared_notes_theme(&bytes);
+    assert_rejected(
         &bytes,
+        "theme shared by slide master and notes master: ppt/theme/theme1.xml",
+    );
+}
+
+// Reproduce the shared-theme package without leaving an orphan second theme.
+fn shared_notes_theme(bytes: &[u8]) -> Vec<u8> {
+    let bytes = change_xml(
+        bytes,
         "ppt/notesMasters/_rels/notesMaster1.xml.rels",
         |body| {
             let result = body.replace(
@@ -1515,16 +1494,12 @@ fn pptx_package_checker_rejects_theme_shared_by_slide_and_notes_master() {
         result.replace_range(range, "");
         result
     });
-    let bytes = zip_entries(
+    zip_entries(
         entries(&bytes)
             .into_iter()
             .filter(|(name, _)| name != "ppt/theme/theme2.xml")
             .collect(),
-    );
-    assert_rejected(
-        &bytes,
-        "theme shared by slide master and notes master: ppt/theme/theme1.xml",
-    );
+    )
 }
 
 #[test]
@@ -2870,12 +2845,11 @@ fn pptx_master_parts_prevent_151_regressions() {
         }
 
         // The measured #151 cause, independent of typography/background hygiene.
-        let shared = change_xml(
-            &bytes,
-            "ppt/notesMasters/_rels/notesMaster1.xml.rels",
-            |body| body.replace("../theme/theme2.xml", "../theme/theme1.xml"),
-        );
+        let shared = shared_notes_theme(&bytes);
         assert_rejected(&shared, "theme shared by slide master and notes master");
+        if with_notes {
+            support::assert_package_xsd(&shared).unwrap();
+        }
     }
 }
 

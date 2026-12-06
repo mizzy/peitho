@@ -41,6 +41,7 @@ jobs:
 
   e2e:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     env:
       PEITHO_CHROME_PATH: /usr/bin/google-chrome
     steps:
@@ -51,7 +52,17 @@ jobs:
         with:
           shared-key: tests
       - run: google-chrome --version
-      - run: cargo test --workspace -- --ignored --test-threads=1
+      - run: cargo test --workspace -- --ignored --test-threads=1 --skip pptx_visual_fidelity_and_regression
+      - name: PPTX fidelity and golden regression (pinned amd64 renderer)
+        run: |
+          mkdir -p .screenshots/pptx
+          CI=1 scripts/pptx-e2e.sh cargo test -p peitho --test export_pptx pptx_visual_fidelity_and_regression -- --ignored --exact --test-threads=1
+      - uses: actions/upload-artifact@v4
+        if: failure() || cancelled()
+        with:
+          name: pptx-visual-diagnostics
+          path: .screenshots/pptx/
+          if-no-files-found: warn
 
   node:
     runs-on: ubuntu-latest
