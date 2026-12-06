@@ -1965,18 +1965,42 @@ fn export_pptx_example_themes_use_only_theme_latin_typefaces() {
     ];
     let drawingml = "http://schemas.openxmlformats.org/drawingml/2006/main";
     for (example, theme_fonts) in examples {
+        let example_dir = util::workspace_root().join("examples").join(example);
+        let input = if example == "code-images" {
+            // Preserve the CSS override's key while testing the theme without Graphviz.
+            let deck = dir.path().join("code-images.md");
+            fs::write(
+                &deck,
+                format!(
+                    r#"---
+layouts: {}
+css: {}
+---
+<!-- {{"key":"config-source","layout":"source"}} -->
+# Theme code fonts
+
+Inline `code` uses the theme font.
+
+```rust
+fn main() {{}}
+```
+"#,
+                    example_dir.join("layouts").display(),
+                    example_dir.join("css").display(),
+                ),
+            )
+            .unwrap();
+            deck
+        } else {
+            example_dir.join("deck.md")
+        };
         let output = dir.path().join(format!("{example}.pptx"));
         Command::cargo_bin("peitho")
             .unwrap()
             .current_dir(dir.path())
             .env("PEITHO_CHROME_PATH", &chrome)
             .args(["export", "pptx"])
-            .arg(
-                util::workspace_root()
-                    .join("examples")
-                    .join(example)
-                    .join("deck.md"),
-            )
+            .arg(input)
             .arg("-o")
             .arg(&output)
             .assert()
