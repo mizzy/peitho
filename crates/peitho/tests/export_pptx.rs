@@ -16,6 +16,15 @@ use tempfile::tempdir;
 
 mod util;
 
+#[path = "util/pptx_visual.rs"]
+mod pptx_visual;
+
+#[test]
+#[ignore = "requires the pinned renderer; run scripts/pptx-e2e.sh cargo test -p peitho --test export_pptx pptx_visual_fidelity_and_regression -- --ignored --exact --test-threads=1"]
+fn pptx_visual_fidelity_and_regression() {
+    pptx_visual::run();
+}
+
 #[allow(clippy::result_large_err)]
 #[path = "../../peitho-core/tests/support/pptx_measure.rs"]
 mod measurement_fixtures;
@@ -505,6 +514,62 @@ fn forbid_matrix_curl(command: &mut Command, root: &Path) {
     command.env("PATH", std::env::join_paths(paths).unwrap());
 }
 
+// Both structural and visual E2E use this export path and the same row table.
+fn export_matrix(root: &Path, chrome: &Path, context: &str, kind: &str) -> (Vec<u8>, String) {
+    let output = format!("matrix.{kind}");
+    let mut command = Command::cargo_bin("peitho").unwrap();
+    command
+        .current_dir(root)
+        .env("PEITHO_CHROME_PATH", chrome)
+        .timeout(Duration::from_secs(120))
+        .args(["export", kind, "deck.md", "-o", &output]);
+    #[cfg(unix)]
+    forbid_matrix_curl(&mut command, root);
+    let result = command.output().unwrap_or_else(|error| {
+        panic!(
+            "{context}: cannot run {kind} export: {error}; command={command:?}; root={}",
+            root.display()
+        )
+    });
+    let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
+    if let Some(destination) = std::env::var_os("PPTX_ARTIFACT_DIR") {
+        fs::create_dir_all(&destination).unwrap();
+        fs::write(
+            Path::new(&destination).join(format!("{context}-export-{kind}.log")),
+            format!(
+                "status={}\nstdout:\n{}\nstderr:\n{stderr}",
+                result.status,
+                String::from_utf8_lossy(&result.stdout)
+            ),
+        )
+        .unwrap();
+    }
+    util::remove_retained_workspace_if_failed(&result);
+    assert!(
+        result.status.success(),
+        "{context}: {kind} export failed with {}\nstdout:\n{}\nstderr:\n{stderr}",
+        result.status,
+        String::from_utf8_lossy(&result.stdout),
+    );
+    let path = root.join(output);
+    let bytes = fs::read(&path).unwrap_or_else(|error| {
+        panic!(
+            "{context}: {kind} export returned {} but cannot read {}: {error}\nstdout:\n{}\nstderr:\n{stderr}",
+            result.status,
+            path.display(),
+            String::from_utf8_lossy(&result.stdout)
+        )
+    });
+    if let Some(destination) = std::env::var_os("PPTX_ARTIFACT_DIR") {
+        fs::write(
+            Path::new(&destination).join(format!("{context}.{kind}")),
+            &bytes,
+        )
+        .unwrap();
+    }
+    (bytes, stderr)
+}
+
 #[test]
 #[ignore = "requires real Chrome and xmllint; 20 exports, all inputs and card caches are local"]
 fn export_pptx_fixture_matrix() {
@@ -526,31 +591,7 @@ fn export_pptx_fixture_matrix() {
                 with_frontmatter_setting(&markdown, "public_reveal", mode),
             )
             .unwrap();
-            let mut command = Command::cargo_bin("peitho").unwrap();
-            command
-                .current_dir(dir.path())
-                .env("PEITHO_CHROME_PATH", &chrome)
-                .timeout(Duration::from_secs(120))
-                .args(["export", "pptx", "deck.md", "-o", "matrix.pptx"]);
-            #[cfg(unix)]
-            forbid_matrix_curl(&mut command, dir.path());
-            let result = command.output().unwrap();
-            let stderr = String::from_utf8_lossy(&result.stderr);
-            util::remove_retained_workspace_if_failed(&result);
-            assert!(
-                result.status.success(),
-                "{context}: export failed with {}\nstderr:\n{stderr}",
-                result.status
-            );
-            let bytes = fs::read(dir.path().join("matrix.pptx")).unwrap();
-            if let Some(destination) = std::env::var_os("PPTX_ARTIFACT_DIR") {
-                fs::create_dir_all(&destination).unwrap();
-                fs::write(
-                    Path::new(&destination).join(format!("{context}.pptx")),
-                    &bytes,
-                )
-                .unwrap();
-            }
+            let (bytes, stderr) = export_matrix(dir.path(), &chrome, &context, "pptx");
             if !has_steps {
                 if mode == "final" {
                     final_bytes = Some(bytes.clone());

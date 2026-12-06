@@ -117,6 +117,76 @@ fn find_in_path(program: &str) -> Option<PathBuf> {
     })
 }
 
+/// File-backed output avoids pipe deadlocks and preserves diagnostics on timeout.
+/// A fresh process group also lets a timed-out soffice launcher lose its children.
+#[allow(dead_code)]
+pub fn run_logged(command: &mut std::process::Command, log: &Path, timeout: std::time::Duration) {
+    use std::{io::Write, process::Stdio, time::Instant};
+    let mut output = fs::File::create(log)
+        .unwrap_or_else(|error| panic!("cannot create tool log {}: {error}", log.display()));
+    writeln!(output, "command={command:?}\ntimeout={timeout:?}").unwrap();
+    command
+        .stdout(Stdio::from(output.try_clone().unwrap()))
+        .stderr(Stdio::from(output.try_clone().unwrap()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command
+        .spawn()
+        .unwrap_or_else(|error| panic!("cannot run {command:?}: {error}; log={}", log.display()));
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap_or_else(|error| {
+            panic!(
+                "cannot wait for {command:?}: {error}; log={}\n{}",
+                log.display(),
+                fs::read_to_string(log).unwrap_or_else(|error| format!("cannot read log: {error}"))
+            )
+        }) {
+            break status;
+        }
+        if started.elapsed() >= timeout {
+            #[cfg(unix)]
+            {
+                let group_kill = std::process::Command::new("kill")
+                    .args(["-KILL", "--", &format!("-{}", child.id())])
+                    .status();
+                writeln!(output, "process-group kill result={group_kill:?}").unwrap();
+            }
+            let killed = child.kill();
+            let reaped = child.wait();
+            writeln!(
+                output,
+                "TIMEOUT after {:?}: child kill={killed:?}; reap={reaped:?}",
+                started.elapsed(),
+            )
+            .unwrap();
+            panic!(
+                "timed out after {:?}: {command:?}; log={}\n{}",
+                started.elapsed(),
+                log.display(),
+                fs::read_to_string(log).unwrap()
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
+    writeln!(
+        output,
+        "status={status}; exit_code={:?}; elapsed={:?}",
+        status.code(),
+        started.elapsed()
+    )
+    .unwrap();
+    assert!(
+        status.success(),
+        "{command:?} failed: {status}; log={}\n{}",
+        log.display(),
+        fs::read_to_string(log).unwrap()
+    );
+}
+
 #[derive(Debug, PartialEq, Eq)]
 #[allow(dead_code)]
 pub enum TreeEntry {
