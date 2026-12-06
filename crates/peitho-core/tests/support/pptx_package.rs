@@ -389,7 +389,7 @@ pub fn assert_package_xsd_with(bytes: &[u8], schema_root: &Path) -> Result<(), S
     }
 }
 
-fn package_parts(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
+pub fn package_parts(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
     let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(|error| error.to_string())?;
     // ZipArchive indexes by name and silently collapses duplicates. Count the
     // central-directory records before trusting that index (including ZIP64).
