@@ -40,6 +40,10 @@
   font-family: "Inter", "Helvetica Neue", Arial, sans-serif;
 }
 
+.peitho-slide code {
+  font-family: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace;
+}
+
 .code-images {
   box-sizing: border-box;
   padding: 54px 64px;
