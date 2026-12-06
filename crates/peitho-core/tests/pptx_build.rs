@@ -947,6 +947,7 @@ fn pptx_build_fixture_matrix_covers_every_diagnostic_kind() {
         FragmentRasterReason::NonLeftListMarker => Some(16),
         FragmentRasterReason::MultipleCellParagraphs => Some(17),
         FragmentRasterReason::TextLeavingCell => Some(18),
+        FragmentRasterReason::UnrepresentableInlineContent => Some(19),
         FragmentRasterReason::RawHtmlInContainer => None,
         FragmentRasterReason::ThematicBreakInContainer => None,
     }
@@ -969,6 +970,7 @@ fn pptx_build_fixture_matrix_covers_every_diagnostic_kind() {
         FragmentRasterReason::ZeroLineExtent,
         FragmentRasterReason::UnsupportedPicturePainting,
         FragmentRasterReason::InlineProbeRewrap,
+        FragmentRasterReason::UnrepresentableInlineContent,
         FragmentRasterReason::UnseparableMarkerPaint,
         FragmentRasterReason::NonLeftListMarker,
         FragmentRasterReason::MultipleCellParagraphs,

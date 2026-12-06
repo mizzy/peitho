@@ -127,6 +127,64 @@ fn paragraphs(items: Vec<Value>) -> Value {
     json!({"kind":"text", "paragraphs":items})
 }
 
+#[test]
+fn pptx_first_line_indent_votes_once_and_slides_override_the_modal_layout_indent() {
+    let mut pages: Vec<_> = ["one", "two", "three", "four"]
+        .into_iter()
+        .map(|key| m::page(key, 0, vec![], vec![]))
+        .collect();
+    for (page, indent) in pages.iter_mut().zip([40.125, 40.12500001, 12.25, 0.0]) {
+        let p = &mut page["slots"][0]["fragments"][0]["content"]["paragraphs"][0];
+        if indent != 0.0 {
+            p["displacement"] = json!({"kind":"firstLineIndent", "px":indent});
+        }
+        p["softWrapped"] = json!(true);
+    }
+    let derived = derive(
+        "# One\n\n---\n\n# Two\n\n---\n\n# Three\n\n---\n\n# Four\n",
+        &m::measurement(pages),
+    );
+    let (bytes, _) = package(&derived);
+    let layout = xml(&bytes, "ppt/slideLayouts/slideLayout1.xml");
+    let doc = Document::parse(&layout).unwrap();
+    let level = shape(&doc, "title")
+        .descendants()
+        .find(|n| n.has_tag_name("lvl1pPr"))
+        .unwrap();
+    assert_eq!(level.attribute("indent"), Some("382191"));
+    assert_eq!(level.attribute("marL"), Some("0"));
+    for index in 1..=4 {
+        let slide = xml(&bytes, &format!("ppt/slides/slide{index}.xml"));
+        let doc = Document::parse(&slide).unwrap();
+        let ppr = shape(&doc, "title")
+            .descendants()
+            .find(|n| n.has_tag_name("pPr"));
+        assert_eq!(
+            ppr.and_then(|n| n.attribute("indent")),
+            match index {
+                3 => Some("116681"),
+                4 => Some("0"),
+                _ => None,
+            }
+        );
+    }
+}
+
+#[test]
+fn pptx_absent_displacement_keeps_the_existing_package_byte_pin() {
+    use sha2::{Digest, Sha256};
+    let derived = derive(m::BASELINE, &m::baseline());
+    let (bytes, _) = package(&derived);
+    let hash: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(
+        hash,
+        "fd03e014dae98a0f9cfbee80cbf267c2a7cb0279747bf84ce9a845f841b056c6"
+    );
+}
+
 fn numbering_starts(bytes: &[u8], slide_number: usize) -> Vec<Option<u32>> {
     let slide = xml(bytes, &format!("ppt/slides/slide{slide_number}.xml"));
     let layout = xml(bytes, "ppt/slideLayouts/slideLayout1.xml");
@@ -2359,6 +2417,46 @@ fn pptx_paragraph_columns_preserve_measured_alignment_anchors_without_detection(
         assert!(
             (actual - measured).abs() <= 1,
             "{align}, wrapped={wrapped}: {actual} vs {measured}"
+        );
+    }
+}
+
+#[test]
+fn pptx_alignment_shift_uses_the_single_column_definition_and_preserves_its_anchor() {
+    for (align, shift) in [("center", 20.125), ("center", -20.125), ("right", -40.25)] {
+        let mut page = m::page(
+            "anchor",
+            0,
+            vec![m::fragment("body:0", m::text("Text."))],
+            vec![],
+        );
+        let p = &mut page["slots"][1]["fragments"][0]["content"]["paragraphs"][0];
+        p["align"] = json!(align);
+        p["marginLeftPx"] = json!(30);
+        p["marginRightPx"] = json!(20);
+        p["displacement"] = json!({"kind":"alignmentShift", "px":shift, "lineWidthPx":100});
+        p["softWrapped"] = json!(false);
+        let shifted = derive("# Anchor\n\nText.\n", &m::measurement(vec![page.clone()]));
+        // The wire keeps the measured column. Its resulting DrawingML must
+        // equal one measured anchor inset in the existing column derivation.
+        let p = &mut page["slots"][1]["fragments"][0]["content"]["paragraphs"][0];
+        p.as_object_mut().unwrap().remove("displacement");
+        if align == "center" && shift > 0.0 {
+            p["marginLeftPx"] = json!(30.0 + 2.0 * shift);
+        } else {
+            p["marginRightPx"] = json!(
+                20.0 - if align == "center" {
+                    2.0 * shift
+                } else {
+                    shift
+                }
+            );
+        }
+        let expected = derive("# Anchor\n\nText.\n", &m::measurement(vec![page]));
+        assert_eq!(
+            package(&shifted).0,
+            package(&expected).0,
+            "{align}: {shift}"
         );
     }
 }

@@ -1509,8 +1509,13 @@ fn convert_paragraph(
     properties.space_before = position.space_before;
     properties.margin_left = position.margin_left;
     properties.margin_right = position.margin_right;
-    properties.first_line =
-        context.check(FirstLineIndent::from_px(-native_hanging(paragraph.list())))?;
+    let indent = match paragraph.displacement() {
+        Some(measure::ValidatedParagraphDisplacement::FirstLineIndent(px)) => px.get(),
+        Some(measure::ValidatedParagraphDisplacement::AlignmentShift { .. }) | None => 0.0,
+    };
+    properties.first_line = context.check(FirstLineIndent::from_px(
+        indent - native_hanging(paragraph.list()),
+    ))?;
     let list = if let Some(measured) = paragraph.list() {
         let id = paragraph
             .list_id()
@@ -2449,6 +2454,22 @@ fn position_text<'a, T>(
                 .iter()
                 .map(|p| {
                     let (mut l, mut r) = (p.margin_left_px(), slot.w - p.margin_right_px());
+                    // Apply the separately measured anchor displacement in this
+                    // single column definition, before the usual unwrapped widening.
+                    if let Some(measure::ValidatedParagraphDisplacement::AlignmentShift {
+                        px,
+                        anchor,
+                    }) = p.displacement()
+                    {
+                        let shift = px.get();
+                        match anchor {
+                            measure::AlignmentShiftAnchor::Center if shift > 0.0 => {
+                                l += 2.0 * shift
+                            }
+                            measure::AlignmentShiftAnchor::Center => r += 2.0 * shift,
+                            measure::AlignmentShiftAnchor::Right => r += shift,
+                        }
+                    }
                     if !p.soft_wrapped() {
                         if p.list().is_some_and(|marker| {
                             !matches!(marker.marker, measure::ListMarkerKind::None {})

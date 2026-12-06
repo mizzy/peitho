@@ -32,6 +32,6 @@ continuation: boolean,
  * box's left edge, the marker sits at marginLeftPx - hangingPx. The builder
  * extends the shared shape left of that box by max(0, max of hangingPx -
  * marginLeftPx over paragraphs with native markers). Continuations and
- * marker-none paragraphs have zero indent and do not contribute hanging.
+ * marker-none paragraphs do not contribute marker hanging.
  */
 hangingPx: number, marker: ListMarkerKind, };

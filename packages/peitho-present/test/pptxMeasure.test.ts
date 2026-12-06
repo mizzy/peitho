@@ -150,6 +150,19 @@ function layout() {
       if (selected.length === 1 && lines.has(selected[0])) return lines.get(selected[0])!;
     }
     if (lines.has(this.startContainer)) return lines.get(this.startContainer)!;
+    // Production joins fragment ranges with a space outside either range. It
+    // has its own advance, never the enclosing span's full rect.
+    const node = this.startContainer;
+    if (node.nodeType === Node.TEXT_NODE && /^[\t\n\r\f ]+$/.test(node.nodeValue ?? "")
+      && node.previousSibling?.nodeValue?.trim() === "peitho-frag"
+      && node.nextSibling?.nodeValue?.trim().startsWith("peitho-frag ")) {
+      const before = lines.get(node.previousSibling.previousSibling!)?.at(-1);
+      const after = lines.get(node.nextSibling.nextSibling!)?.[0];
+      const box = node.parentElement!.getBoundingClientRect();
+      const x = before?.right ?? box.left;
+      return [rect(x, before?.top ?? after?.top ?? box.top,
+        Math.max(1, (after?.left ?? x + 6) - x), before?.height ?? after?.height ?? 24)];
+    }
     const element = this.startContainer.nodeType === Node.ELEMENT_NODE
       ? this.startContainer as Element : this.startContainer.parentElement!;
     return [element.getBoundingClientRect()];
@@ -2118,15 +2131,29 @@ it.each([
   expect(fragment.content).toMatchObject({ paragraphs: [{ align, spaceBeforePx: 0, linePitchPx: 48 }] });
 });
 
-it.each([110, 250])("mid-line Range wrapping is rasterized independently of line 2's left (%s)", async (secondLeft) => {
+it("mid-line Range wrapping is rasterized independently of line 2's left (250)", async () => {
   const browser = layout();
   const slide = fixture(`<h1><span data-peitho-slot="title" data-peitho-accepts="inline">prefix `
     + `<!--peitho-frag title:0-->Title wraps<!--peitho-frag--></span></h1>`);
   const before = slide.innerHTML;
   const slot = slide.querySelector("span")!;
   browser.probeBoxes.set(slot, { top: 48, startBottom: 96, bottom: 144 });
-  browser.lines.set(slot.childNodes[2], [rect(150, 52, 80, 45), rect(secondLeft, 100, 80, 45)]);
-  expect((await measured()).pages[0].slots[0].raster?.reasons[0].reason).toEqual({ kind: "inlineMidLineWrap" });
+  browser.lines.set(slot.childNodes[2], [rect(150, 52, 80, 45), rect(250, 100, 80, 45)]);
+  const result = await measured();
+  expect(result.pages[0].slots[0].raster?.reasons[0].reason).toEqual({ kind: "inlineMidLineWrap" });
+  expect(slide.innerHTML).toBe(before);
+});
+
+it("a singleton mid-line Range whose later line starts at 110 uses a first-line indent", async () => {
+  const browser = layout();
+  const slide = fixture(`<h1><span data-peitho-slot="title" data-peitho-accepts="inline">prefix `
+    + `<!--peitho-frag title:0-->Title wraps<!--peitho-frag--></span></h1>`);
+  const before = slide.innerHTML;
+  const slot = slide.querySelector("span")!;
+  browser.probeBoxes.set(slot, { top: 48, startBottom: 96, bottom: 144 });
+  browser.lines.set(slot.childNodes[2], [rect(150, 52, 80, 45), rect(110, 100, 80, 45)]);
+  const result = await measured();
+  expect(paragraphs(result)[0]).toMatchObject({ displacement: { kind: "firstLineIndent", px: 40 } });
   expect(slide.innerHTML).toBe(before);
 });
 
@@ -4928,6 +4955,636 @@ it.each(["left", "center", "right"])("measures an inline title's wrap column for
   expect(result.fragments[0].content).toMatchObject({ paragraphs: [{ marginLeftPx: 0, marginRightPx: 0 }] });
 });
 
+function generatedTitle(options: { align?: string; wrapped?: boolean; selector?: "::before" | "::after";
+  position?: string; x?: number } = {}) {
+  const browser = layout();
+  const slide = fixture('<h1><span data-peitho-slot="title" data-peitho-accepts="inline">'
+    + '<!--peitho-frag title:0-->First second<!--peitho-frag--></span></h1>');
+  const heading = slide.querySelector("h1")!, slot = slide.querySelector("span")!;
+  const height = options.wrapped ? 60 : 30;
+  browser.boxes.set(slide, rect(0, 0, 1280, 720));
+  browser.boxes.set(heading, rect(100, 100, 600, height));
+  browser.boxes.set(slot, rect(100, 100, 600, height));
+  browser.styles.set(heading, { textAlign: options.align ?? "left" });
+  browser.styles.set(slot, { textAlign: options.align ?? "left" });
+  browser.pseudos.set(slot, { [options.selector ?? "::before"]: {
+    content: '"// "', display: "inline", position: options.position ?? "static"
+  } });
+  browser.probeBoxes.set(heading, { top: 100, bottom: 100 + height,
+    startBottom: options.selector !== "::after" && !["absolute", "fixed"].includes(options.position ?? "static") ? 130 : 100 });
+  const boxes = [rect(options.x ?? 140, 103, 100, 24),
+    ...(options.wrapped ? [rect(100, 133, 180, 24)] : [])];
+  browser.lines.set(slot.childNodes[0], boxes);
+  browser.lines.set(slot.childNodes[1], boxes);
+  return { browser, slide, heading, slot };
+}
+
+it.each([false, true])("measures leading inline content as only a first-line indent (wrapped: %s)", async wrapped => {
+  generatedTitle({ wrapped });
+  expect(paragraphs(await measured())[0]).toMatchObject({ displacement: { kind: "firstLineIndent", px: 40 },
+    marginLeftPx: 0, marginRightPx: 0, softWrapped: wrapped });
+});
+
+it.each(["text-indent", "leading padded code", "measured origin only"])(
+  "measures every left paragraph without a cause detector: %s", async kind => {
+    const browser = layout();
+    const slide = fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">'
+      + '<code>First second third</code></p>');
+    const paragraph = slide.querySelector("p")!, code = slide.querySelector("code")!;
+    if (kind === "text-indent") browser.styles.set(paragraph, { textIndent: "2em" });
+    if (kind === "leading padded code") browser.styles.set(code, { paddingLeft: "48px" });
+    browser.boxes.set(paragraph, rect(110, 220, 200, 60));
+    browser.boxes.set(code, rect(110, 220, 200, 60));
+    browser.lines.set(code.firstChild!, [rect(158, 223, 150, 24), rect(110, 253, 160, 24)]);
+    expect(paragraphs(await measured())[0]).toMatchObject({ displacement: { kind: "firstLineIndent", px: 48 },
+      marginLeftPx: 0, marginRightPx: 0, softWrapped: true });
+  });
+
+it("uses the first exported glyph rather than the union of overlapping runs for a left start", async () => {
+  const browser = layout();
+  const slide = fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">'
+    + '<code>First</code><em>second</em></p>');
+  browser.lines.set(slide.querySelector("code")!.firstChild!, [rect(150, 223, 80, 24)]);
+  browser.lines.set(slide.querySelector("em")!.firstChild!, [rect(130, 223, 80, 24)]);
+  expect(paragraphs(await measured())[0]).toMatchObject({ displacement: { kind: "firstLineIndent", px: 40 } });
+});
+
+it.each(["empty inline box", "retained layout text", "hidden retained inline box"])("measures the same first-line offset for %s", async kind => {
+  const { browser, heading, slot } = generatedTitle();
+  browser.pseudos.delete(slot);
+  const decoration = document.createElement("span");
+  if (kind !== "empty inline box") {
+    if (kind === "retained layout text") decoration.textContent = "// ";
+    else browser.styles.set(decoration, { display: "inline-block", visibility: "hidden" });
+    heading.prepend(decoration);
+  } else {
+    slot.insertBefore(decoration, slot.childNodes[1]);
+    browser.styles.set(decoration, { display: "inline-block" });
+  }
+  browser.boxes.set(decoration, rect(100, 100, 40, 30));
+  expect(paragraphs(await measured())[0]).toMatchObject({ displacement: { kind: "firstLineIndent", px: 40 }, marginLeftPx: 0, marginRightPx: 0 });
+});
+
+it.each([0, 1 / 64, -1 / 64])("omits a first-line offset within the shared text tolerance: %s", async offset => {
+  generatedTitle({ x: 100 + offset });
+  expect(paragraphs(await measured())[0]).not.toHaveProperty("displacement");
+});
+
+it("keeps a wrapped zero-advance inline prefix native while omitting zero from the wire", async () => {
+  const { browser, slot } = generatedTitle({ wrapped: true, x: 100 });
+  browser.pseudos.set(slot, { "::before": { content: '"\u200b"', display: "inline" } });
+  browser.probeBoxes.set(slot, { top: 100, bottom: 160 });
+  const result = paragraphs(await measured())[0];
+  expect(result.softWrapped).toBe(true);
+  expect(result).not.toHaveProperty("displacement");
+});
+
+it("ignores collapsed whitespace before leading generated content when finding the first glyph", async () => {
+  const browser = layout();
+  const slide = fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">\n <em>Title</em></p>');
+  const paragraph = slide.querySelector("p")!, text = slide.querySelector("em")!;
+  browser.pseudos.set(text, { "::before": { content: '"// "', display: "inline" } });
+  browser.lines.set(paragraph.firstChild!, [rect(110, 223, 0, 24)]);
+  browser.lines.set(text.firstChild!, [rect(150, 223, 80, 24)]);
+  expect(paragraphs(await measured())[0]).toMatchObject({ displacement: { kind: "firstLineIndent", px: 40 } });
+});
+
+it("measures the first-line offset in slide coordinates against the body, independently of ink", async () => {
+  const { browser, slide, heading, slot } = generatedTitle();
+  browser.boxes.set(slide, rect(200, 70, 1280, 720));
+  browser.boxes.set(heading, rect(300, 170, 600, 30));
+  browser.probeBoxes.set(heading, { top: 170, bottom: 200, startBottom: 200 });
+  browser.boxes.set(slot, rect(340, 170, 100, 30));
+  for (const node of [slot.childNodes[0], slot.childNodes[1]]) browser.lines.set(node, [rect(340, 173, 100, 24)]);
+  expect(paragraphs(await measured())[0]).toMatchObject({ displacement: { kind: "firstLineIndent", px: 40 }, marginLeftPx: 0, marginRightPx: 0 });
+});
+
+it.each(["absolute", "fixed"])("keeps an out-of-flow %s pseudo out of first-line geometry", async position => {
+  generatedTitle({ position, x: 100 });
+  expect(paragraphs(await measured())[0]).not.toHaveProperty("displacement");
+});
+
+it.each([
+  { align: "center", selector: "::before" as const, x: 370, shift: 20 },
+  { align: "center", selector: "::after" as const, x: 330, shift: -20 },
+  { align: "right", selector: "::before" as const, x: 600, shift: 0 },
+  { align: "right", selector: "::after" as const, x: 560, shift: -40 },
+])("preserves the measured anchor in an explicit field: $align $selector", async ({ align, selector, x, shift }) => {
+  generatedTitle({ align, selector, x });
+  const paragraph = paragraphs(await measured())[0];
+  expect(paragraph).toMatchObject({ marginLeftPx: 0, marginRightPx: 0, softWrapped: false });
+  if (shift) expect(paragraph).toMatchObject({ displacement: { kind: "alignmentShift", px: shift, lineWidthPx: 100 } });
+  else expect(paragraph).not.toHaveProperty("displacement");
+  if (paragraph.displacement) expect(paragraph.displacement.kind).toBe("alignmentShift");
+});
+
+it("keeps left-aligned trailing inline content native without changing its column", async () => {
+  generatedTitle({ selector: "::after", x: 100, wrapped: true });
+  expect(paragraphs(await measured())[0]).toMatchObject({ marginLeftPx: 0, marginRightPx: 0, softWrapped: true });
+  expect(paragraphs(await measured())[0]).not.toHaveProperty("displacement");
+});
+
+it.each(["center", "right"])("preserves main's inlineMidLineWrap reason before retained %s content", async align => {
+  generatedTitle({ align, wrapped: true });
+  expect((await measured()).pages[0].slots[0].raster?.reasons[0].reason).toEqual({ kind: "inlineMidLineWrap" });
+});
+
+it.each(["img", "svg", "empty span"])("rasterizes a wrapping centered singleton after a retained %s box", async tag => {
+  const { browser, heading, slot } = generatedTitle({ align: "center", wrapped: true, x: 150 });
+  browser.pseudos.delete(slot);
+  browser.probeBoxes.set(heading, { top: 100, startBottom: 100, bottom: 160 });
+  const box = document.createElement(tag === "empty span" ? "span" : tag);
+  heading.prepend(box);
+  browser.styles.set(box, { display: "inline-block" });
+  browser.boxes.set(box, rect(100, 100, 40, 30));
+  if (box instanceof HTMLImageElement) browser.image(box, true);
+  expect((await measured()).pages[0].slots[0].raster?.reasons[0].reason).toEqual({ kind: "unrepresentableInlineContent" });
+});
+
+it.each(["img", "svg"])("rasterizes a multi-fragment inline slot after a retained %s box", async tag => {
+  const browser = layout();
+  const slide = fixture(`<h1><${tag} class="logo"></${tag}><span data-peitho-slot="title" data-peitho-accepts="inline">`
+    + '<!--peitho-frag title:0-->First<!--peitho-frag--> <!--peitho-frag title:1-->Second<!--peitho-frag--></span></h1>');
+  const logo = slide.querySelector(".logo")!, slot = slide.querySelector("[data-peitho-slot]")!;
+  browser.styles.set(logo, { display: "inline" });
+  browser.boxes.set(logo, rect(110, 220, 40, 30));
+  if (logo instanceof HTMLImageElement) browser.image(logo, true);
+  browser.lines.set(slot.childNodes[1], [rect(150, 223, 50, 24)]);
+  browser.lines.set(slot.childNodes[5], [rect(206, 223, 70, 24)]);
+  const measuredSlot = (await measured()).pages[0].slots[0];
+  expect(measuredSlot.raster?.reasons.some(entry => entry.reason.kind === "unrepresentableInlineContent")).toBe(true);
+  expect(measuredSlot.fragments.every(fragment => fragment.content.kind === "slotRaster")).toBe(true);
+});
+
+it("rasterizes a native-marker item whose exported text follows a retained image", async () => {
+  const browser = layout();
+  const slide = fixture('<ul><li data-peitho-slot="body" data-peitho-accepts="inline"><img>'
+    + '<!--peitho-frag body:0-->Item<!--peitho-frag--></li></ul>');
+  const image = slide.querySelector("img")!, item = slide.querySelector("li")!;
+  browser.image(image, true);
+  browser.styles.set(image, { display: "inline" });
+  browser.boxes.set(image, rect(110, 220, 40, 30));
+  browser.lines.set(item.childNodes[2], [rect(150, 223, 80, 24)]);
+  expect((await measured()).pages[0].slots[0].raster?.reasons[0].reason).toEqual({ kind: "unrepresentableInlineContent" });
+});
+
+it("rasterizes justified text after an inline generated box", async () => {
+  const browser = layout();
+  const slide = fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">First second</p>');
+  const p = slide.querySelector("p")!;
+  browser.styles.set(p, { textAlign: "justify" });
+  browser.pseudos.set(p, { "::before": { content: '\"// \"', display: "inline" } });
+  browser.lines.set(p.firstChild!, [rect(150, 223, 100, 24)]);
+  expect((await measured()).pages[0].slots[0].fragments[0].content).toMatchObject({ kind: "raster",
+    reason: { kind: "fragment", reason: { kind: "unrepresentableInlineContent" } } });
+});
+
+it.each<Record<string, string>>([{ visibility: "hidden" }, { opacity: "0" }, { display: "none" }, { contentVisibility: "hidden" }])(
+  "keeps main's native wrapping geometry after an empty spacer hidden by paint: %j", async hidden => {
+    const { browser, heading, slot } = generatedTitle({ align: "center", wrapped: true, x: 150 });
+    browser.pseudos.delete(slot);
+    browser.probeBoxes.set(heading, { top: 100, startBottom: 100, bottom: 160 });
+    const spacer = document.createElement("span");
+    heading.prepend(spacer);
+    browser.styles.set(spacer, { display: "inline-block", ...hidden });
+    browser.boxes.set(spacer, rect(100, 100, 40, 30));
+    expect(paragraphs(await measured())[0]).toMatchObject({ softWrapped: true });
+  });
+
+it.each(["static", "absolute", "fixed"])("counts generated boxes in a measured gap only when they participate in inline flow: %s", async position => {
+  const { browser, heading, slot } = generatedTitle({ align: "center", wrapped: true, x: 150 });
+  browser.probeBoxes.set(heading, { top: 100, startBottom: 100, bottom: 160 });
+  browser.pseudos.set(slot, { "::before": { content: '\"\"', display: "inline-block", position,
+    width: "40px", height: "30px" } });
+  const result = await measured();
+  if (position === "static") expect(result.pages[0].slots[0].raster?.reasons[0].reason).toEqual({ kind: "unrepresentableInlineContent" });
+  else expect(paragraphs(result)[0]).toMatchObject({ softWrapped: true });
+});
+
+it("exports a superscript whose midpoint equals the ordinary line anchor's bottom", async () => {
+  const browser = layout();
+  const slide = fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0"><span>Text</span><sup>1</sup></p>');
+  const sup = slide.querySelector("sup")!;
+  browser.styles.set(sup, { verticalAlign: "super" });
+  browser.lines.set(slide.querySelector("span")!.firstChild!, [rect(110, 223, 50, 24)]);
+  // Main includes a glyph at the ordinary anchor's bottom in that line.
+  browser.lines.set(sup.firstChild!, [rect(160, 243, 10, 8)]);
+  const result = await measured();
+  expect(result).toEqual(mainMeasurements.measurements["superscript-midpoint-at-line-bottom"]);
+  expect(paragraphs(result)[0]).toMatchObject({ linePitchPx: 30, softWrapped: false });
+  const { textLineGeometry } = await import("../src/pptxLineBoxes");
+  expect(textLineGeometry([rect(110, 223, 50, 24)], [rect(160, 243, 10, 8)]))
+    .toMatchObject({ count: 1, ambiguous: false });
+});
+
+it.each(["::before", "::after"])("ignores a mid-line %s between exported text runs", async selector => {
+  const browser = layout();
+  const slide = fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">'
+    + 'First <em>second</em> last</p>');
+  const paragraph = slide.querySelector("p")!;
+  browser.lines.set(paragraph.firstChild!, [rect(110, 223, 50, 24)]);
+  browser.lines.set(slide.querySelector("em")!.firstChild!, [rect(190, 223, 50, 24)]);
+  browser.lines.set(paragraph.lastChild!, [rect(240, 223, 50, 24)]);
+  const before = await measured();
+  browser.pseudos.set(slide.querySelector("em")!, { [selector]: { content: '"// "', display: "inline" } });
+  expect(await measured()).toEqual(before);
+});
+
+it("keeps a mid-line empty sized span native with main's measurement", async () => {
+  const browser = layout();
+  const slide = fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">Text <span class="icon"></span> more</p>');
+  const p = slide.querySelector("p")!, icon = slide.querySelector(".icon")!;
+  browser.styles.set(icon, { display: "inline-block", width: "30px", height: "24px" });
+  browser.boxes.set(icon, rect(160, 223, 30, 24));
+  browser.lines.set(p.firstChild!, [rect(110, 223, 50, 24)]);
+  browser.lines.set(p.lastChild!, [rect(190, 223, 50, 24)]);
+  const result = await measured();
+  expect(result).toEqual(mainMeasurements.measurements["mid-line-empty-sized-span"]);
+  expect(paragraphs(result)[0]).not.toHaveProperty("displacement");
+});
+
+it.each([
+  { name: "annotation wider than its base at the column edge", baseX: 120, baseWidth: 20, rtX: 110, rtWidth: 40, tailX: 150 },
+  { name: "the wider annotation offset +10", baseX: 120, baseWidth: 20, rtX: 120, rtWidth: 40, tailX: 150 },
+  { name: "the existing narrower annotation offset +10", baseX: 110, baseWidth: 50, rtX: 120, rtWidth: 30, tailX: 160 },
+])("omits displacement when the first ruby line skips $name", async ({ baseX, baseWidth, rtX, rtWidth, tailX }) => {
+  const browser = layout();
+  const slide = fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0"><ruby>字<rt>よみがな</rt></ruby><span> text</span></p>');
+  const ruby = slide.querySelector("ruby")!, rt = slide.querySelector("rt")!;
+  browser.styles.set(ruby, { display: "ruby" });
+  browser.styles.set(rt, { display: "ruby-text", fontSize: "12px" });
+  browser.lines.set(ruby.firstChild!, [rect(baseX, 223, baseWidth, 24)]);
+  browser.lines.set(rt.firstChild!, [rect(rtX, 201, rtWidth, 12)]);
+  browser.lines.set(slide.querySelector("span")!.firstChild!, [rect(tailX, 223, 50, 24)]);
+  const paragraph = paragraphs(await measured())[0];
+  // The annotation is still an exported run, so omitting its separate anchor
+  // from the boundary line cannot establish an additional first-line advance.
+  expect(paragraph).not.toHaveProperty("displacement");
+});
+
+it.each(["left", "justify"])("counts a display:contents pseudo at the start of a %s paragraph", async align => {
+  const browser = layout();
+  const slide = fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">Text</p>');
+  const p = slide.querySelector("p")!;
+  browser.styles.set(p, { textAlign: align });
+  browser.pseudos.set(p, { "::before": { content: '"// "', display: "contents" } });
+  browser.lines.set(p.firstChild!, [rect(150, 223, 100, 24)]);
+  const result = await measured();
+  if (align === "left") expect(paragraphs(result)[0]).toMatchObject({ displacement: { kind: "firstLineIndent", px: 40 } });
+  else expect(result.pages[0].slots[0].fragments[0].content).toMatchObject({ kind: "raster",
+    reason: { kind: "fragment", reason: { kind: "unrepresentableInlineContent" } } });
+});
+
+it("assigns a midpoint shared by two anchors to the upper line", async () => {
+  const browser = layout();
+  const slide = fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">'
+    + '<sup>1</sup><span>Text</span><em>Next</em></p>');
+  const p = slide.querySelector("p")!, sup = slide.querySelector("sup")!;
+  browser.boxes.set(p, rect(110, 220, 200, 60));
+  browser.styles.set(sup, { verticalAlign: "super" });
+  browser.lines.set(sup.firstChild!, [rect(150, 243, 10, 8)]);
+  browser.lines.set(slide.querySelector("span")!.firstChild!, [rect(160, 223, 50, 24)]);
+  browser.lines.set(slide.querySelector("em")!.firstChild!, [rect(110, 247, 50, 24)]);
+  expect(paragraphs(await measured())[0]).toMatchObject({ displacement: { kind: "firstLineIndent", px: 40 },
+    linePitchPx: 30, softWrapped: true });
+});
+
+it.each(["::before", "::after"])("keeps main's native boundary line for %s beside a skipped exported glyph", async selector => {
+  const browser = layout();
+  const slide = fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">'
+    + '<span>Text</span><sup>1</sup><em>tail</em></p>');
+  const p = slide.querySelector("p")!, sup = slide.querySelector("sup")!;
+  browser.styles.set(p, { textAlign: selector === "::before" ? "justify" : "right" });
+  browser.styles.set(sup, { position: "relative", verticalAlign: "super" });
+  browser.lines.set(slide.querySelector("span")!.firstChild!, [rect(150, 223, 50, 24)]);
+  browser.lines.set(sup.firstChild!, [rect(200, selector === "::before" ? 201 : 263, 10, 8)]);
+  browser.lines.set(slide.querySelector("em")!.firstChild!, [rect(210, 223, 60, 24)]);
+  browser.pseudos.set(p, { [selector]: { content: '\"// \"', display: "inline" } });
+  const paragraph = paragraphs(await measured())[0];
+  expect(paragraph).not.toHaveProperty("displacement");
+  expect(paragraph.runs.map(run => run.text).join("")).toBe("Text1tail");
+});
+
+it("keeps the first-line measurement when only a middle line skips an exported glyph", async () => {
+  const browser = layout();
+  const slide = fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">'
+    + '<span>First</span><em>Middle</em><sup>1</sup><i>tail</i><strong>Last</strong></p>');
+  browser.boxes.set(slide.querySelector("p")!, rect(110, 220, 200, 90));
+  browser.styles.set(slide.querySelector("sup")!, { position: "relative", verticalAlign: "super" });
+  for (const [selector, box] of [
+    ["span", rect(150, 223, 80, 24)], ["em", rect(110, 253, 80, 24)], ["sup", rect(190, 246, 10, 8)],
+    ["i", rect(200, 253, 30, 24)], ["strong", rect(110, 283, 80, 24)]
+  ] as const) browser.lines.set(slide.querySelector(selector)!.firstChild!, [box]);
+  expect(paragraphs(await measured())[0]).toMatchObject({ displacement: { kind: "firstLineIndent", px: 40 } });
+});
+
+it.each(["::before", "::after"].flatMap(selector => ["p", "pre"].map(tag => ({ selector, tag }))))(
+  "does not attach a container's $selector to the wrong inline segment beside a nested $tag", async ({ selector, tag }) => {
+  const browser = layout();
+  const nested = `<${tag}>${tag === "pre" ? "  " : "Block"}</${tag}>`;
+  const slide = fixture('<ul data-peitho-slot="body" data-peitho-accepts="list"><li data-peitho-frag="body:0">'
+    + (selector === "::before" ? nested + 'Tail' : 'First' + nested) + '</li></ul>');
+  const li = slide.querySelector("li")!, p = slide.querySelector(tag)!;
+  browser.styles.set(li, { listStyleType: "none", textAlign: selector === "::before" ? "justify" : "right" });
+  browser.styles.set(p, { textAlign: selector === "::before" ? "justify" : "right" });
+  browser.boxes.set(li, rect(110, 220, 200, 60));
+  browser.boxes.set(p, rect(110, selector === "::before" ? 220 : 250, 200, 30));
+  const tail = selector === "::before" ? li.lastChild! : li.firstChild!;
+  browser.lines.set(p.firstChild!, [rect(selector === "::before" ? 110 : 260,
+    selector === "::before" ? 223 : 253, 50, 24)]);
+  browser.lines.set(tail, [rect(150, selector === "::before" ? 253 : 223, 100, 24)]);
+  browser.probeBoxes.set(tail, { top: selector === "::before" ? 250 : 220,
+    bottom: selector === "::before" ? 280 : 250 });
+  const before = await measured();
+  browser.pseudos.set(li, { [selector]: { content: '\"// \"', display: "inline" } });
+  expect(await measured()).toEqual(before);
+});
+
+it("rasterizes a native list marker plus leading inline content without double-counting indent", async () => {
+  const browser = layout();
+  const slide = fixture('<ul data-peitho-slot="body" data-peitho-accepts="list">'
+    + '<li data-peitho-frag="body:0">Item</li></ul>');
+  const item = slide.querySelector("li")!;
+  browser.pseudos.set(item, { "::before": { content: '"// "', display: "inline" } });
+  browser.lines.set(item.firstChild!, [rect(150, 223, 80, 24)]);
+  expect((await measured()).pages[0].slots[0].fragments[0].content).toMatchObject({
+    kind: "raster", reason: { kind: "fragment", reason: { kind: "unrepresentableInlineContent" } }
+  });
+});
+
+it("measures the advance of an inside marker retained in the background by the same first-line rule", async () => {
+  const browser = layout();
+  const slide = fixture('<ul data-peitho-slot="body" data-peitho-accepts="list"><li data-peitho-frag="body:0">Item</li></ul>');
+  const item = slide.querySelector("li")!;
+  browser.styles.set(item, { listStylePosition: "inside" });
+  browser.lines.set(item.firstChild!, [rect(150, 223, 80, 24)]);
+  expect(paragraphs(await measured())[0]).toMatchObject({ displacement: { kind: "firstLineIndent", px: 40 }, list: { marker: { style: "none" } } });
+});
+
+it.each(["center", "right"])("measures a single %s line without generated content or a sibling", async align => {
+  const { browser, slot } = generatedTitle({ align, x: align === "center" ? 370 : 560 });
+  browser.pseudos.delete(slot);
+  expect(paragraphs(await measured())[0]).toMatchObject({ marginLeftPx: 0, marginRightPx: 0,
+    displacement: { kind: "alignmentShift", px: align === "center" ? 20 : -40, lineWidthPx: 100 } });
+});
+
+it.each(["center", "right"])("omits a zero %s shift within the shared tolerance", async align => {
+  const { browser, slot } = generatedTitle({ align, x: (align === "center" ? 350 : 600) + 1 / 64 });
+  browser.pseudos.delete(slot);
+  const p = paragraphs(await measured())[0];
+  expect(p).not.toHaveProperty("displacement");
+});
+
+it.each(["center", "right"].flatMap(align => [0, 1 / 128, 1 / 64].map(overflow => ({ align, overflow }))))(
+  "leaves validator rounding slack at the start of a $align line (overflow: $overflow)", async ({ align, overflow }) => {
+    const { browser, slot } = generatedTitle({ align, x: 100 - overflow });
+    browser.pseudos.delete(slot);
+    const paragraph = paragraphs(await measured())[0];
+    if (overflow) expect(paragraph).not.toHaveProperty("displacement");
+    else expect(paragraph).toMatchObject({ displacement: { kind: "alignmentShift",
+      px: align === "center" ? -250 : -500, lineWidthPx: 100 } });
+  });
+
+it.each([0, 1 / 128, 1 / 64])("leaves validator rounding slack at the end of a centered line (overflow: %s)", async overflow => {
+  const { browser, slot } = generatedTitle({ align: "center", x: 600 + overflow });
+  browser.pseudos.delete(slot);
+  const paragraph = paragraphs(await measured())[0];
+  if (overflow) expect(paragraph).not.toHaveProperty("displacement");
+  else expect(paragraph).toMatchObject({ displacement: { kind: "alignmentShift", px: 250, lineWidthPx: 100 } });
+});
+
+it.each(["center", "right"])("keeps main's wrapped %s result for spacing without retained ink", async align => {
+  const browser = layout();
+  const slide = fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0"><code>First second third</code></p>');
+  const paragraph = slide.querySelector("p")!, code = slide.querySelector("code")!;
+  browser.styles.set(paragraph, { textAlign: align });
+  browser.styles.set(code, { textAlign: align, paddingLeft: "40px" });
+  browser.boxes.set(paragraph, rect(110, 220, 200, 60));
+  browser.lines.set(code.firstChild!, [rect(150, 223, 160, 24), rect(110, 253, 100, 24)]);
+  const p = paragraphs(await measured())[0];
+  expect(p).toMatchObject({ softWrapped: true, marginLeftPx: 0, marginRightPx: 0 });
+  expect(p).not.toHaveProperty("displacement");
+});
+
+it.each(["text", "painted box", "empty unpainted box", "spacing", "zero advance"])("keeps a mid-line pseudo out of boundary decisions: %s", async kind => {
+  const browser = layout();
+  const slide = fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">'
+    + '<span>First</span><em>second</em></p>');
+  const second = slide.querySelector("em")!;
+  browser.pseudos.set(second, { "::before": { display: "inline-block",
+    content: kind === "text" ? '\"// \"' : '\"\"', width: kind === "zero advance" ? "0px" : "30px",
+    ...(kind === "painted box" ? { backgroundColor: "rgb(0, 0, 0)", height: "20px" } : {}) } });
+  if (kind === "empty unpainted box") browser.pseudos.set(second, { "::before": { content: '\"\"',
+    display: "inline-block", width: "0px", height: "0px", marginLeft: "30px", backgroundColor: "rgb(0, 0, 0)" } });
+  browser.lines.set(slide.querySelector("span")!.firstChild!, [rect(110, 223, 50, 24)]);
+  browser.lines.set(second.firstChild!, [rect(kind === "zero advance" ? 160 : 190, 223, 50, 24)]);
+  const content = (await measured()).pages[0].slots[0].fragments[0].content;
+  expect(content.kind).toBe("text");
+  if (content.kind === "text") expect(content.paragraphs[0]).not.toHaveProperty("displacement");
+});
+
+it.each([false, true])("does not rasterize retained ink that measurably advances no exported run (space: %s)", async space => {
+  const browser = layout();
+  const slide = fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">'
+    + `<span>First</span>${space ? " " : ""}<em>second</em></p>`);
+  browser.pseudos.set(slide.querySelector("em")!, { "::before": { content: '\"x\"', display: "inline-block", width: "0px" } });
+  browser.lines.set(slide.querySelector("span")!.firstChild!, [rect(110, 223, 50, 24)]);
+  if (space) browser.lines.set(slide.querySelector("p")!.childNodes[1], [rect(160, 223, 6, 24)]);
+  browser.lines.set(slide.querySelector("em")!.firstChild!, [rect(space ? 166 : 160, 223, 50, 24)]);
+  expect(paragraphs(await measured())[0]).not.toHaveProperty("displacement");
+});
+
+it.each(["left", "center", "right"])("does not attribute a later spacing displacement to zero-advance leading ink: %s", async align => {
+  const browser = layout();
+  const slide = fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">First second third</p>');
+  const p = slide.querySelector("p")!;
+  browser.styles.set(p, { textAlign: align });
+  browser.pseudos.set(p, { "::before": { content: '\"x\"', display: "inline-block", width: "0px" } });
+  browser.boxes.set(p, rect(110, 220, 200, 60));
+  browser.lines.set(p.firstChild!, [rect(align === "left" ? 110 : align === "center" ? 160 : 210, 223, 100, 24),
+    rect(150, 253, 100, 24)]);
+  const paragraph = paragraphs(await measured())[0];
+  expect(paragraph).not.toHaveProperty("displacement");
+});
+
+it.each(["center", "right"])("rasterizes a displaced last %s line beside retained trailing ink", async align => {
+  const { browser, heading, slot } = generatedTitle({ align, wrapped: true, selector: "::after" });
+  browser.probeBoxes.set(heading, { top: 100, bottom: 160 });
+  const boxes = [rect(100, 103, 600, 24),
+    rect(align === "center" ? 290 : 480, 133, 180, 24)];
+  browser.lines.set(slot.childNodes[0], boxes);
+  browser.lines.set(slot.childNodes[1], boxes);
+  expect((await measured()).pages[0].slots[0].raster?.reasons[0].reason).toEqual({ kind: "unrepresentableInlineContent" });
+});
+
+it("keeps a native marker's margins and negative hanging indent when extra displacement is spacing only", async () => {
+  const browser = layout();
+  const slide = fixture('<ul data-peitho-slot="body" data-peitho-accepts="list"><li data-peitho-frag="body:0">'
+    + '<code>Item</code></li></ul>');
+  browser.styles.set(slide.querySelector("ul")!, { paddingInlineStart: "24px" });
+  browser.styles.set(slide.querySelector("code")!, { paddingLeft: "40px" });
+  browser.lines.set(slide.querySelector("code")!.firstChild!, [rect(150, 223, 80, 24)]);
+  const p = paragraphs(await measured())[0];
+  expect(p).toMatchObject({ marginLeftPx: 0, marginRightPx: 0, list: { hangingPx: 24, marker: { style: "disc" } } });
+  expect(p).not.toHaveProperty("displacement");
+});
+
+it("measures a retained inside marker's first-line advance while wrapped later lines return to the column", async () => {
+  const browser = layout();
+  const slide = fixture('<ul data-peitho-slot="body" data-peitho-accepts="list"><li data-peitho-frag="body:0">First second third</li></ul>');
+  const item = slide.querySelector("li")!;
+  browser.styles.set(item, { listStylePosition: "inside" });
+  browser.boxes.set(item, rect(110, 220, 200, 60));
+  browser.lines.set(item.firstChild!, [rect(150, 223, 120, 24), rect(110, 253, 180, 24)]);
+  expect(paragraphs(await measured())[0]).toMatchObject({ displacement: { kind: "firstLineIndent", px: 40 }, softWrapped: true,
+    marginLeftPx: 0, marginRightPx: 0, list: { marker: { style: "none" } } });
+});
+
+it("keeps later inline fragments' mid-line starts out of first-line indent geometry", async () => {
+  const browser = layout();
+  const slide = fixture('<h1><span data-peitho-slot="title" data-peitho-accepts="inline">'
+    + '<!--peitho-frag title:0-->First<!--peitho-frag--> <!--peitho-frag title:1-->Second<!--peitho-frag--></span></h1>');
+  const slot = slide.querySelector("span")!;
+  browser.lines.set(slot.childNodes[1], [rect(110, 223, 50, 24)]);
+  browser.lines.set(slot.childNodes[5], [rect(170, 223, 70, 24)]);
+  const result = await measured();
+  expect(paragraphs(result, 0)[0]).not.toHaveProperty("displacement");
+  expect(paragraphs(result, 1)[0]).not.toHaveProperty("displacement");
+});
+
+it.each(["left", "center", "right"])("keeps a production two-heading %s slot native beside an absolute after accent", async align => {
+  const browser = layout();
+  const slide = fixture('<h1><span data-peitho-slot="title" data-peitho-accepts="inline">'
+    + '<!--peitho-frag title:0-->First<!--peitho-frag--> <!--peitho-frag title:1-->Second<!--peitho-frag--></span></h1>');
+  const heading = slide.querySelector("h1")!, slot = slide.querySelector("span")!;
+  browser.styles.set(heading, { textAlign: align });
+  browser.styles.set(slot, { textAlign: align });
+  browser.boxes.set(heading, rect(110, 220, 600, 30));
+  const x = align === "left" ? 110 : align === "center" ? 347 : 584;
+  browser.lines.set(slot.childNodes[1], [rect(x, 223, 50, 24)]);
+  browser.lines.set(slot.childNodes[5], [rect(x + 56, 223, 70, 24)]);
+  const separator = document.createRange();
+  separator.selectNodeContents(slot.childNodes[3]);
+  expect(Array.from(separator.getClientRects())).toEqual([rect(x + 50, 223, 6, 24)]);
+  const before = await measured();
+  browser.pseudos.set(heading, { "::after": { content: '\"\"', display: "block", position: "absolute",
+    bottom: "0px", left: "0px", width: "60px", height: "4px", backgroundColor: "rgb(255, 0, 0)" } });
+  const result = await measured();
+  expect(result).toEqual(before);
+  const measuredSlot = result.pages[0].slots[0];
+  expect(measuredSlot).not.toHaveProperty("raster");
+  expect(measuredSlot.fragments.map(fragment => fragment.content.kind)).toEqual(["text", "text"]);
+  for (const paragraph of [paragraphs(result, 0)[0], paragraphs(result, 1)[0]]) expect(paragraph).not.toHaveProperty("displacement");
+});
+
+it.each(["absolute", "fixed", "block before", "inline after"])("keeps justified text-indent geometry native beside %s content", async shape => {
+  const { browser, heading, slot } = generatedTitle({ align: "justify", x: 120 });
+  browser.styles.set(heading, { textAlign: "justify", textIndent: "20px" });
+  browser.pseudos.delete(slot);
+  const before = await measured();
+  const selector = shape === "block before" ? "::before" : "::after";
+  browser.pseudos.set(heading, { [selector]: { content: '\"\"', display: shape === "inline after" ? "inline-block" : "block",
+    position: shape === "absolute" || shape === "fixed" ? shape : "static",
+    bottom: "0px", left: "0px", width: "60px", height: "4px", backgroundColor: "rgb(255, 0, 0)" } });
+  const result = await measured();
+  expect(result).toEqual(before);
+  expect(result.pages[0].slots[0]).not.toHaveProperty("raster");
+  expect(paragraphs(result)[0]).not.toHaveProperty("displacement");
+});
+
+it("ignores retained leading and trailing whitespace with positive-width rects in the same inline context", async () => {
+  const { browser, heading, slot } = generatedTitle({ align: "justify", x: 120 });
+  browser.pseudos.delete(slot);
+  heading.prepend(" \n");
+  heading.append("\t ");
+  browser.lines.set(heading.firstChild!, [rect(100, 103, 20, 24)]);
+  browser.lines.set(heading.lastChild!, [rect(220, 103, 20, 24)]);
+  const result = await measured();
+  expect(result.pages[0].slots[0]).not.toHaveProperty("raster");
+  expect(paragraphs(result)[0]).not.toHaveProperty("displacement");
+});
+
+it.each(["left", "center", "right"])("uses the whole %s slot line when an in-flow before advances no exported glyph", async align => {
+  const browser = layout();
+  const slide = fixture('<h1><span data-peitho-slot="title" data-peitho-accepts="inline">'
+    + '<!--peitho-frag title:0-->First<!--peitho-frag--> <!--peitho-frag title:1-->Second<!--peitho-frag--></span></h1>');
+  const heading = slide.querySelector("h1")!, slot = slide.querySelector("span")!;
+  browser.styles.set(heading, { textAlign: align });
+  browser.styles.set(slot, { textAlign: align });
+  browser.boxes.set(heading, rect(100, 100, 600, 30));
+  browser.probeBoxes.set(heading, { top: 100, bottom: 130 });
+  browser.pseudos.set(heading, { "::before": { content: '\"\"', display: "inline" } });
+  const x = align === "left" ? 100 : align === "center" ? 337 : 574;
+  browser.lines.set(slot.childNodes[1], [rect(x, 103, 50, 24)]);
+  browser.lines.set(slot.childNodes[5], [rect(x + 56, 103, 70, 24)]);
+  const result = await measured();
+  expect(result.pages[0].slots[0]).not.toHaveProperty("raster");
+  expect(result.pages[0].slots[0].fragments.map(fragment => fragment.content.kind)).toEqual(["text", "text"]);
+});
+
+it.each(["inline", "float"])("rasterizes a production two-heading slot behind an in-flow h1 before: %s", async shape => {
+  const browser = layout();
+  const slide = fixture('<h1><span data-peitho-slot="title" data-peitho-accepts="inline">'
+    + '<!--peitho-frag title:0-->First<!--peitho-frag--> <!--peitho-frag title:1-->Second<!--peitho-frag--></span></h1>');
+  const heading = slide.querySelector("h1")!, slot = slide.querySelector("span")!;
+  browser.pseudos.set(heading, { "::before": { content: '\"// \"', display: shape === "inline" ? "inline" : "block",
+    cssFloat: shape === "float" ? "left" : "none" } });
+  browser.lines.set(slot.childNodes[1], [rect(150, 223, 50, 24)]);
+  browser.lines.set(slot.childNodes[5], [rect(206, 223, 70, 24)]);
+  const measuredSlot = (await measured()).pages[0].slots[0];
+  expect(measuredSlot.raster?.reasons[0].reason).toEqual({ kind: "unrepresentableInlineContent" });
+  expect(measuredSlot.fragments.map(fragment => fragment.content.kind)).toEqual(["slotRaster", "slotRaster"]);
+});
+
+it.each(["flex", "grid"])("preserves the earlier flex/grid reason for a direct %s paragraph with a block pseudo", async display => {
+  const browser = layout();
+  const slide = fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">First second</p>');
+  const p = slide.querySelector("p")!;
+  browser.styles.set(p, { display, textAlign: "justify" });
+  browser.pseudos.set(p, { "::before": { content: '\"// \"', display: "block" } });
+  browser.lines.set(p.firstChild!, [rect(150, 223, 100, 24)]);
+  expect((await measured()).pages[0].slots[0].fragments[0].content).toMatchObject({ kind: "raster",
+    reason: { kind: "fragment", reason: { kind: "flexOrGrid" } } });
+});
+
+it.each(["before sibling", "after sibling"])("does not assign an empty %s pseudo to the paragraph's start", async shape => {
+  const browser = layout();
+  const slide = fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0"><em></em>Text</p>');
+  const p = slide.querySelector("p")!, empty = slide.querySelector("em")!;
+  browser.styles.set(p, { textAlign: "justify" });
+  browser.boxes.set(empty, rect(110, 223, 0, 24));
+  browser.pseudos.set(empty, { [shape === "before sibling" ? "::before" : "::after"]: { content: '\"// \"', display: "inline" } });
+  browser.lines.set(p.lastChild!, [rect(150, 223, 100, 24)]);
+  expect((await measured()).pages[0].slots[0].fragments[0].content.kind).toBe("text");
+});
+
+it.each(["font-size-zero", "empty clip"])("reuses the #808 hidden decision for a retained %s box", async shape => {
+  const { browser, heading, slot } = generatedTitle({ align: "center", wrapped: true, x: 150 });
+  browser.pseudos.delete(slot);
+  browser.probeBoxes.set(heading, { top: 100, startBottom: 100, bottom: 160 });
+  const spacer = document.createElement("span");
+  spacer.textContent = "Hidden";
+  heading.prepend(spacer);
+  browser.boxes.set(spacer, rect(100, 100, 40, shape === "empty clip" ? 0 : 30));
+  browser.styles.set(spacer, { display: "inline-block", ...(shape === "font-size-zero"
+    ? { fontSize: "0px" } : { overflowX: "hidden", overflowY: "hidden" }) });
+  browser.lines.set(spacer.firstChild!, [rect(100, 100, 40, 30)]);
+  expect(paragraphs(await measured())[0]).toMatchObject({ softWrapped: true });
+});
+
+it("keeps multi-fragment inline text native around mid-line retained layout ink", async () => {
+  const browser = layout();
+  const slide = fixture('<h1><span data-peitho-slot="title" data-peitho-accepts="inline">'
+    + '<!--peitho-frag title:0-->First<!--peitho-frag--> <span class="layout">// </span>'
+    + '<!--peitho-frag title:1-->Second<!--peitho-frag--></span></h1>');
+  const slot = slide.querySelector("[data-peitho-slot]")!;
+  browser.lines.set(slot.childNodes[1], [rect(110, 223, 50, 24)]);
+  browser.lines.set(slot.childNodes[6], [rect(190, 223, 70, 24)]);
+  const measuredSlot = (await measured()).pages[0].slots[0];
+  expect(measuredSlot).not.toHaveProperty("raster");
+  expect(measuredSlot.fragments.map(fragment => fragment.content.kind)).toEqual(["text", "text"]);
+});
+
 it.each([{ x: 110, w: 600, left: 32, right: 32 }, { x: 90, w: 600, left: -20, right: 20 },
   { x: 110, w: 640, left: 0, right: -40 }])(
   "measures both paragraph column edges against the body box ($left/$right)", async ({ x, w, left, right }) => {
@@ -5719,29 +6376,51 @@ it.each(mainMeasurementCases)("matches recorded main measurement: $name", async 
   for (const image of slide.querySelectorAll("img")) browser.image(image, true);
   for (const [selector, box] of input.boxes ?? []) for (const element of slide.querySelectorAll(selector)) browser.boxes.set(element, rect(...box));
   for (const [selector, boxes] of input.lines ?? []) for (const element of slide.querySelectorAll(selector)) browser.lines.set(element.firstChild!, boxes.map(box => rect(...box)));
+  for (const [selector, child, boxes] of input.childLines ?? []) for (const element of slide.querySelectorAll(selector)) {
+    browser.lines.set(element.childNodes[child], boxes.map(box => rect(...box)));
+  }
   for (const [selector, extent] of input.probeBoxes ?? []) for (const element of slide.querySelectorAll(selector)) browser.probeBoxes.set(element, extent);
   for (const [selector, top] of input.scroll ?? []) for (const element of slide.querySelectorAll(selector)) element.scrollTop = top;
   if (input.zeroAdvance) browser.lines.set(slide.querySelector("p")!.firstChild!, [rect(110, 220, 0, 30)]);
   for (const [selector, css] of input.styles ?? []) for (const element of slide.querySelectorAll(selector)) browser.styles.set(element, css);
-  expect(mainMeasurements.revision).toBe("d76c2e83fe521e216567de549658ec43f5a2c219");
+  for (const [selector, pseudos] of input.pseudos ?? []) for (const element of slide.querySelectorAll(selector)) browser.pseudos.set(element, pseudos);
+  if (input.probeRewrap) {
+    const original = browser.rangeRects.getMockImplementation()!;
+    browser.rangeRects.mockImplementation(function (this: Range) {
+      const boxes = original.call(this);
+      return document.querySelector('[data-peitho-measure-probe="start-top"]')
+        ? boxes.map(box => rect(box.x, box.y + 30, box.width, box.height)) : boxes;
+    });
+  }
+  expect(mainMeasurements.revision).toBe("80eb2118e61fc8d60184e31d78142997ffce1013");
   if (mainSource) {
     recordedMain[input.name] = await measured();
     return;
   }
   const expected = structuredClone(mainMeasurements.measurements[input.name]);
-  // Main's CSS picture fallback predates typed raster reasons. Upgrade only
-  // that wire field; compare all geometry, paint, decorations and classification.
-  if (input.name === "css-clipped-native-image" || input.name.startsWith("main-raster-image-")) {
-    const content = expected.pages[0].slots[0].fragments[0].content;
-    expect(content.kind).toBe("raster");
-    if (content.kind === "raster") content.reason = { kind: "fragment", reason: { kind: "unsupportedPicturePainting" } };
+  const result = await measured();
+  expect(result).toEqual(expected);
+  if (input.name.startsWith("skipped-")) {
+    const paragraph = paragraphs(result)[0];
+    expect(paragraph).not.toHaveProperty("displacement");
+    expect(paragraph.runs.some(run => run.text === "1")).toBe(true);
   }
-  if (input.name.startsWith("main-raster-table-")) {
-    const fragment = expected.pages[0].slots[0].fragments[0];
-    expect(fragment.content).toEqual({ kind: "raster", tableReason: "clippedOrTransformed" });
-    fragment.content = { kind: "raster", reason: { kind: "table", reason: "clippedOrTransformed" } };
+  if (input.name.startsWith("two-heading-inline-slot-")) {
+    const slot = result.pages[0].slots[0];
+    expect(slot).not.toHaveProperty("raster");
+    expect(slot.fragments).toHaveLength(2);
+    for (const fragment of slot.fragments) {
+      expect(fragment.content).not.toHaveProperty("reason");
+      expect(fragment.content.kind).toBe("text");
+      if (fragment.content.kind === "text") expect(fragment.content.paragraphs[0]).not.toHaveProperty("displacement");
+    }
   }
-  expect(await measured()).toEqual(expected);
+  const frozenReason: Record<string, string> = {
+    "retained-prefix-main-inline-mid-line-wrap": "inlineMidLineWrap",
+    "retained-prefix-main-ambiguous-inline-start": "ambiguousInlineStart",
+    "retained-prefix-main-inline-probe-rewrap": "inlineProbeRewrap",
+  };
+  if (frozenReason[input.name]) expect(result.pages[0].slots[0].raster?.reasons[0].reason.kind).toBe(frozenReason[input.name]);
   if (input.name === "tour-container-code-border") {
     const api = await import("../src/pptxMeasure");
     const background = JSON.parse(api.preparePptxBackground(document, { key: "intro", step: 3 }));

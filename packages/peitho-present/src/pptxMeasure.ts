@@ -72,7 +72,7 @@
  *   Numbered markers also require an HTML-derived ordinal in the style's
  *   range, without CSS list-item counter overrides. Others stay background-owned.
  *   Numbering is derived from style; there is no redundant ordered field.
- *   Level and indent stay structural. marginLeftPx is relative to the text body
+ *   List level and marker hanging stay structural. marginLeftPx is relative to the text body
  *   box (the slot frame, or the cell rect inset by padding); the marker starts
  *   at marginLeftPx - hangingPx from that box's left edge.
  *   One cached decision supplies wire and hide.
@@ -195,7 +195,19 @@
  *   guard's post-read comparison: this guard observes persistent layout changes,
  *   not the transient effects of the width probe. Cache decisions per candidate.
  *   Paragraph margins always report their block container's measured content
- *   edges. softWrapped compares the paragraph's distinct Range line positions
+ *   edges. Every paragraph measures its exported glyphs before probes. Left
+ *   first-line displacement uses the firstLineIndent variant; a single center/right
+ *   line uses alignmentShift with its measured width for Rust validation.
+ *   Offsets within one Chrome layout unit are omitted. Unrepresentable measured
+ *   displacement rasterizes when a retained box occupies the displaced gap;
+ *   spacing of exported content keeps main's native geometry. Multi-fragment
+ *   inline slots inspect gaps against the shared paragraph's exported glyphs;
+ *   their joining whitespace and sibling fragments never become retained boxes.
+ *   An unrepresentable gap makes the whole slot one picture. Generated content
+ *   participates only in inline flow (including display:contents) or as a float. Before
+ *   pseudos can occupy the first line's start; after pseudos can occupy the last
+ *   line's center/right end. Absolute/fixed and ordinary block pseudos cannot.
+ *   softWrapped compares the paragraph's distinct Range line positions
  *   with one plus the runs' breakBefore total; uncertain geometry reports true.
  *   Measurement also temporarily inserts zero-size, position:absolute spans, then
  *   removes them without changing text nodes. Layout scripts may observe these
@@ -210,13 +222,14 @@
  *   disagreement is a typed shifted-inline raster reason. When B - T <= 0.5,
  *   start remains T.
  *   For its midpoint m, start = (m < B || B - T <= 0.5) ? T : B.
- *   Glyphs choose line membership, never positions. The block END probe reads
+ *   Vertical positions come from probes. The block END probe reads
  *   the last line's bottom. Probes add no wrap opportunities. They sit at the
  *   segment edges of the container directly holding inline content: block-level
  *   children are descended into uniformly, even under pre, p, headings or cells.
  *   Range probes sit inside boundary comments. They never enter inline descendants;
  *   this also measures blank final lines. Nested Range markers are rejected.
- *   A Range spanning multiple lines is rasterized if it starts mid-line:
+ *   A Range spanning multiple lines is rasterized if it starts mid-line without
+ *   a singleton paragraph's measured first-line indent:
  *   midLine = (B - T > 0.5) && (m < B).
  *   Ordinary glyph groups count lines; displaced/atomic glyphs add groups only
  *   outside all ordinary groups' vertical spans. Direct flex/grid text and columns
@@ -273,7 +286,7 @@ import type { MeasuredPageNumber } from "../../../bindings/MeasuredPageNumber";
 import type { BoxStyle } from "../../../bindings/BoxStyle";
 import type { Rect } from "../../../bindings/Rect";
 import { waitForImages } from "./imagesReady";
-import { guardMeasurementProbes, inspectLineBoxes, measureLineBoxes, hasDisplacedInlineAncestor, textLineGeometry } from "./pptxLineBoxes";
+import { guardMeasurementProbes, inspectLineBoxes, measureLineBoxes, hasDisplacedInlineAncestor, textLineGeometry, containsGlyphMidpoint } from "./pptxLineBoxes";
 import type { InspectedLines, LineBox, ParagraphSource } from "./pptxLineBoxes";
 import { beginPptxMeasurement, completePptxMeasurement, failPptxMeasurement, recordCaptureGuard, withoutPptxTransitions,
   ERROR, REVEAL_HIDDEN, CAPTURE_KEEP, BOX_PAINT } from "./pptxCapture";
@@ -300,11 +313,21 @@ const SIDES = ["Left", "Top", "Right", "Bottom"] as const;
 type PageRecord = Pick<MeasuredPage, "key" | "step"> & {
   slots: Array<{ name: string; empty: boolean; tables?: string[] }>;
 };
-type FragmentSource = { id: string; roots: Element[]; ranges: Range[]; scope?: "slot"; table?: boolean };
-type PendingParagraph = {
-  source: ParagraphSource; paragraph: MeasuredParagraph; rects: DOMRect[]; excludedRects: DOMRect[];
-  glyphs: DOMRect[]; cellTop?: number; body?: Rect; cell?: Rect;
+type FragmentSource = { id: string; roots: Element[]; ranges: Range[]; inlineRanges?: Range[];
+  inlineParagraphs?: Map<Element, ParagraphGeometry>;
+  multiFragment?: boolean; scope?: "slot"; table?: boolean };
+type ParagraphGeometry = {
+  rects: DOMRect[]; excludedRects: DOMRect[]; glyphs: DOMRect[]; textGlyphs: DOMRect[]; retainedBoxes: RetainedInlineBox[];
 };
+type PendingParagraph = ParagraphGeometry & {
+  source: ParagraphSource; paragraph: MeasuredParagraph; multiFragment: boolean;
+  slotParagraph?: ParagraphGeometry;
+  cellTop?: number; body?: Rect; cell?: Rect;
+};
+// Generated inline boxes are located by their adjoining pre-probe glyphs;
+// element/text boxes also retain their measured rects to exclude other lines.
+type RetainedInlineBox = { position: number; rects?: DOMRect[];
+  pseudo?: { element: Element; selector: "::before" | "::after" } };
 type NativePicture = { rect: Rect; crop: { l: number; t: number; r: number; b: number } | null; radius: number };
 type FragmentDecision = { kind: "hidden" } | { kind: "raster"; reason?: RasterReason }
   | { kind: "native"; grid?: Rect; picture?: NativePicture; frameless?: boolean };
@@ -860,6 +883,12 @@ class Measurement {
       const pendingStart = this.pendingCaptures.length;
       const transfersBefore = new Map([...this.transfers].map(([element, properties]) => [element, new Set(properties)]));
       const decoratorsBefore = new Set(this.textDecorators);
+      if (accepts === "inline") {
+        const inlineRanges = [...sources.values()].flatMap(source => source.ranges);
+        const inlineParagraphs = new Map<Element, ParagraphGeometry>();
+        for (const source of sources.values()) Object.assign(source, { inlineRanges, inlineParagraphs,
+          multiFragment: sources.size > 1 || inlineRanges.length > 1 });
+      }
       const fragments = Array.from(sources.values(), (fragment) => this.fragment(fragment, imageSlot, frame));
       const reasons = fragments.flatMap(fragment => {
         if (accepts !== "inline" || fragment.content.kind !== "raster") return [];
@@ -1130,12 +1159,17 @@ class Measurement {
         || [...elements].some(element => this.isBlock(element) && !this.painted(element)) };
   }
 
+  /** #808's hidden decision also applies to retained DOM boxes. */
+  private hiddenByPaint(paint: FragmentPaint, requiredRaster = false): boolean {
+    return paint.fullyClipped || ((paint.hasContent || requiredRaster) && !paint.hasPaint);
+  }
+
   private classifyFragment(source: FragmentSource, imageSlot: boolean, images: Element[], bounds: Rect | null,
     paint: FragmentPaint): FragmentDecision {
     // Empty IR text retains main's FramelessText state, including its silent
     // derivation behaviour. A zero root extent says nothing about descendant ink.
     const requiredRaster = source.roots.some(root => root.hasAttribute("data-peitho-pptx-raster"));
-    if (paint.fullyClipped || ((paint.hasContent || requiredRaster) && !paint.hasPaint)) return { kind: "hidden" };
+    if (this.hiddenByPaint(paint, requiredRaster)) return { kind: "hidden" };
     if (requiredRaster) {
       const hint = source.roots.find(root => root.hasAttribute("data-peitho-pptx-raster"))!.getAttribute("data-peitho-pptx-raster");
       return { kind: "raster", ...(hint ? { reason: JSON.parse(hint) as RasterReason } : {}) };
@@ -1224,6 +1258,32 @@ class Measurement {
     return style;
   }
 
+  /** A generated box can share the adjoining text line in inline flow or as a float. */
+  retainedPseudoBox(element: Element, selector: "::before" | "::after"): boolean {
+    const style = this.pseudoStyle(element, selector);
+    if (!style.content || ["none", "normal"].includes(style.content)
+      || style.display === "none" || ["absolute", "fixed"].includes(style.position)
+      || !this.painted(element, style)) return false;
+    // Pseudos have no DOM rects, so #808's fragment paint/clip inspection cannot
+    // prove them hidden. After the shared CSS visibility check, err toward raster.
+    return style.display === "contents" || style.display.startsWith("inline") || (!!style.cssFloat && style.cssFloat !== "none");
+  }
+
+  retainedBoxRects(node: Node): DOMRect[] {
+    const owner = node instanceof Element ? node : node.parentElement;
+    if (!owner || !this.painted(owner)) return [];
+    // Collapsible whitespace in this inline context paints no retained content,
+    // including the renderer's separator outside adjacent fragment ranges.
+    if (node.nodeType === Node.TEXT_NODE && !node.nodeValue?.trim()) return [];
+    const range = this.doc.createRange();
+    range.selectNode(node);
+    const paint = this.fragmentPaint({ id: "", roots: node instanceof Element ? [node] : [],
+      ranges: node instanceof Element ? [] : [range] });
+    if (this.hiddenByPaint(paint)) return [];
+    return (node instanceof Element ? Array.from(node.getClientRects()) : this.glyphRects(node))
+      .filter(rect => rect.width > 0 && rect.height > 0);
+  }
+
   private pseudo(element: Element, selector: RecordedPseudo["selector"], marker = false): RecordedPseudo | null {
     const style = this.pseudoStyle(element, selector);
     if (!marker && (!style.content || ["none", "normal"].includes(style.content) || style.display === "none")) return null;
@@ -1231,7 +1291,7 @@ class Measurement {
     const decoration = style.backgroundImage !== "none" || style.boxShadow !== "none"
       || (!!style.borderImageSource && style.borderImageSource !== "none")
       || this.color(style.backgroundColor).a > 0
-      || (style.outlineStyle && !["none", "hidden"].includes(style.outlineStyle)
+      || (!!style.outlineStyle && !["none", "hidden"].includes(style.outlineStyle)
         && px(style.outlineWidth, "pseudo outline width") > 0 && this.color(style.outlineColor).a > 0)
       || SIDES.some((side) => px(style[`border${side}Width`], "pseudo border width") > 0
         && !["none", "hidden"].includes(style[`border${side}Style`]) && this.color(style[`border${side}Color`]).a > 0);
@@ -1963,12 +2023,14 @@ class Measurement {
     return opacity;
   }
 
-  painted(element: Element): boolean {
+  painted(element: Element, pseudo?: CSSStyleDeclaration): boolean {
     for (let current: Element | null = element; current; current = current.parentElement) {
       const style = this.style(current);
       if (style.display === "none" || style.contentVisibility === "hidden") return false;
     }
-    return !["hidden", "collapse"].includes(this.style(element).visibility) && this.opacity(element) > 0;
+    const style = pseudo ?? this.style(element);
+    return !["hidden", "collapse"].includes(style.visibility) && style.display !== "none"
+      && style.contentVisibility !== "hidden" && Number(pseudo?.opacity || "1") > 0 && this.opacity(element) > 0;
   }
 
   /** The only CSS color conversion seam: rasterize into the default sRGB canvas. */
@@ -2194,13 +2256,17 @@ class Measurement {
   }
 
   inspectLines(pending: PendingParagraph[], guards: Element[], body: Rect): InspectedLines {
-    for (const entry of pending) {
+    const representable = pending.map(entry => {
       const origin = entry.body ?? body;
       const container = this.contentBox(this.blockContainer(entry.source.element));
       entry.paragraph.marginLeftPx = container.x - origin.x;
       entry.paragraph.marginRightPx = origin.x + origin.w - (container.x + container.w);
-    }
-    return inspectLineBoxes(pending.map((entry, index) => ({ ...entry,
+      return this.paragraphTextGeometry(entry, container);
+    });
+    // Preserve existing raster reasons and their notes before applying the new
+    // retained-content fallback. A measured singleton indent can now be native.
+    const inspected = inspectLineBoxes(pending.map((entry, index) => ({ ...entry,
+      allowFirstLineOffset: !entry.multiFragment && entry.paragraph.displacement?.kind === "firstLineIndent",
       hasText: entry.paragraph.runs.some((run) => run.text.length > 0),
       noLine: !entry.paragraph.runs.length && entry.paragraph.list !== null && !entry.paragraph.list.continuation
         && pending[index + 1]?.paragraph.level > entry.paragraph.level
@@ -2213,6 +2279,107 @@ class Measurement {
           source.element) };
       }
     });
+    if (inspected.kind === "raster") return inspected;
+    return representable.every(Boolean) ? inspected
+      : { kind: "raster", reason: { kind: "unrepresentableInlineContent" } };
+  }
+
+  /** Every paragraph uses pre-probe exported glyphs, regardless of its CSS.
+   * Retained boxes only decide fallback when measured geometry cannot be expressed. */
+  private paragraphTextGeometry(entry: PendingParagraph, column: Rect): boolean {
+    const { paragraph, multiFragment } = entry;
+    // Inline fragments share one paragraph's start and line alignment. Keep
+    // their own native geometry and main's reasons, but inspect gaps together.
+    const geometry = entry.slotParagraph ?? entry;
+    const { textGlyphs, retainedBoxes } = geometry;
+    const ink = textGlyphs.filter(rect => rect.width > GEOMETRY_TOLERANCE_PX && rect.height > 0);
+    if (!ink.length || ink.some(rect => ![rect.left, rect.right, rect.top, rect.bottom].every(Number.isFinite))) return true;
+    const near = (value: number): boolean => Math.abs(value) <= GEOMETRY_TOLERANCE_PX;
+    // Only ordinary lines measure horizontal starts and shifts. Separate displaced
+    // anchors (such as ruby annotations) still count for vertical geometry.
+    const { ordinaryAnchors } = textLineGeometry(geometry.rects, geometry.excludedRects);
+    const lines = ordinaryAnchors.map(() => [] as DOMRect[]);
+    for (const rect of ink) {
+      const index = ordinaryAnchors.findIndex(anchor => containsGlyphMidpoint(anchor, rect));
+      if (index < 0) continue;
+      lines[index].push(rect);
+    }
+    const occupied = lines.filter(line => line.length > 0);
+    if (!occupied.length) return true;
+    // Boundary lines contain the DOM-first/last exported glyph on an ordinary
+    // line. Excluded glyphs sharing that line still contribute, including a ruby
+    // base centred within its own annotation box. Ties belong to the upper line.
+    const lineOf = (glyph: DOMRect | undefined): number => {
+      const index = glyph ? ordinaryAnchors.findIndex(anchor => containsGlyphMidpoint(anchor, glyph)) : -1;
+      return index < 0 ? -1 : occupied.indexOf(lines[index]);
+    };
+    const ordinaryInk = ink.filter(glyph => lineOf(glyph) >= 0);
+    const firstLine = lineOf(ordinaryInk[0]), lastLine = lineOf(ordinaryInk.at(-1));
+    const memberships = ink.map(lineOf);
+    const firstOther = memberships.findIndex(line => line >= 0 && line !== firstLine);
+    const lastOther = memberships.reduce((last, line, index) => line >= 0 && line !== lastLine ? index : last, -1);
+    // Separate anchors still have native runs. If a boundary line skipped one,
+    // its remaining glyphs cannot prove a displacement or a retained-content gap.
+    // DOM neighbours associate displaced glyphs with their adjoining ordinary lines.
+    if (memberships.some((line, index) => line < 0
+      && (index < (firstOther < 0 ? ink.length : firstOther) || index > lastOther))) return true;
+    const edges = occupied.map(line => ({ left: Math.min(...line.map(rect => rect.left)) - this.origin.left,
+      right: Math.max(...line.map(rect => rect.right)) - this.origin.left }));
+    // Associate retained boxes with the line edges they border. A box at an unchanged
+    // first-line edge must not turn another line's spacing into a raster fallback.
+    const edgeBoxes = occupied.map(() => false);
+    const inGap = (box: RetainedInlineBox, line: DOMRect[], left: number, right: number): boolean =>
+      right - left > GEOMETRY_TOLERANCE_PX && (box.rects === undefined || box.rects.some(rect =>
+        Math.min(rect.right, right) > Math.max(rect.left, left)
+        && line.some(glyph => Math.min(rect.bottom, glyph.bottom) > Math.max(rect.top, glyph.top))));
+    for (const box of retainedBoxes) {
+      const { position } = box;
+      // Include the exported spaces adjoining this boundary. Their advance is
+      // already in native runs and must not be mistaken for retained content.
+      const nonempty = (rect: DOMRect): boolean => rect.width > GEOMETRY_TOLERANCE_PX && rect.height > 0 && lineOf(rect) >= 0;
+      const before = geometry.glyphs.slice(0, position).reverse().find(nonempty);
+      const after = geometry.glyphs.slice(position).find(nonempty);
+      const beforeLine = lineOf(before), afterLine = lineOf(after);
+      // Content between exported glyphs on one line retains main's geometry.
+      if (beforeLine !== afterLine) {
+        if ((paragraph.align === "center" || paragraph.align === "right") && beforeLine >= 0
+          && (!box.pseudo || (box.pseudo.selector === "::after" && beforeLine === lastLine))) {
+          edgeBoxes[beforeLine] ||= inGap(box, occupied[beforeLine], before!.right,
+            this.origin.left + column.x + column.w);
+        }
+        if (afterLine >= 0 && (!box.pseudo || (box.pseudo.selector === "::before" && afterLine === firstLine))) {
+          edgeBoxes[afterLine] ||= inGap(box, occupied[afterLine], this.origin.left + column.x, after!.left);
+        }
+      }
+    }
+    const first = edges[firstLine];
+    const columnRight = column.x + column.w;
+    if (paragraph.align === "left" || paragraph.align === "justify") {
+      // The start is the DOM-first exported glyph, even if a later run overlaps
+      // it. Center/right anchors instead use the full exported ink bounds below.
+      const starts = occupied.map(line => line[0].left - this.origin.left - column.x);
+      const indent = starts[firstLine];
+      const nativeMarker = paragraph.list && !paragraph.list.continuation && paragraph.list.marker.style !== "none";
+      const exact = paragraph.align === "left" && !multiFragment && !nativeMarker && indent >= 0 && indent < column.w
+        && starts.every((start, index) => index === firstLine || near(start));
+      if (!exact) {
+        // Spacing alone retains main's native geometry, including multi-fragment slots.
+        return !starts.some((start, index) => edgeBoxes[index] && !near(start));
+      }
+      if (!near(indent)) paragraph.displacement = { kind: "firstLineIndent", px: indent };
+      return true;
+    }
+    if (paragraph.align !== "center" && paragraph.align !== "right") return true;
+    const shifts = edges.map(line => paragraph.align === "center"
+      ? (line.left + line.right - column.x - columnRight) / 2 : line.right - columnRight);
+    if (shifts.every(near)) return true;
+    const singleLine = occupied.length === 1 && !paragraph.softWrapped && !paragraph.runs.some(run => run.breakBefore > 0);
+    // Keep the validator's one-layout-unit tolerance as slack for recomputing
+    // these edges through paragraph margins and alignment arithmetic.
+    if (multiFragment || !singleLine || first.left < column.x
+      || first.right > columnRight) return !shifts.some((shift, index) => edgeBoxes[index] && !near(shift));
+    paragraph.displacement = { kind: "alignmentShift", px: shifts[0], lineWidthPx: first.right - first.left };
+    return true;
   }
 
   paragraph(source: ParagraphSource, runs: MeasuredRun[]): MeasuredParagraph {
@@ -2417,6 +2584,17 @@ class TextMeasurement {
       }
     }
     if (this.refusal) return { kind: "raster", reason: this.refusal };
+    // Only a container's first/last exported segment owns its boundary pseudo.
+    // Use captured glyphs: even preserved spaces in a nested code block count.
+    for (const [index, entry] of this.pending.entries()) {
+      entry.retainedBoxes = entry.retainedBoxes.filter(box => {
+        if (!box.pseudo) return true;
+        const { element, selector } = box.pseudo;
+        return !this.pending.some((other, otherIndex) => (selector === "::before" ? otherIndex < index : otherIndex > index)
+          && other.textGlyphs.some(rect => rect.width > GEOMETRY_TOLERANCE_PX && rect.height > 0)
+          && other.source.nodes.some(node => element.contains(node)));
+      });
+    }
     const inspected = this.measurement.inspectLines(this.pending, this.guards, this.body);
     if (inspected.kind === "raster") return inspected;
     // Mirror layout/derivation.rs::position_text and its CellMargin conversion:
@@ -2541,15 +2719,44 @@ class TextMeasurement {
     }
   }
 
-  private readRuns(source: ParagraphSource): {
-    runs: MeasuredRun[]; rects: DOMRect[]; excludedRects: DOMRect[]; glyphs: DOMRect[]; revealSkipped: boolean
+  private readRuns(source: ParagraphSource, paragraphRanges?: Range[]): ParagraphGeometry & {
+    runs: MeasuredRun[]; revealSkipped: boolean
   } {
     const builder = new RunBuilder();
     const rects: DOMRect[] = [];
     const excludedRects: DOMRect[] = [];
     const glyphs: DOMRect[] = [];
+    const textGlyphs: DOMRect[] = [];
+    const retainedBoxes: RetainedInlineBox[] = [];
+    let firstTextElement: Element | undefined, lastTextElement: Element | undefined;
     let revealSkipped = false;
     const boundary = this.measurement.blockContainer(source.element);
+    const generated = (element: Element, selector: "::before" | "::after"): void => {
+      if (this.measurement.retainedPseudoBox(element, selector)) {
+        retainedBoxes.push({ position: glyphs.length, pseudo: { element, selector } });
+      }
+    };
+    const ancestors: Element[] = [];
+    for (let element: Element | null = source.element; element; element = element.parentElement) {
+      ancestors.push(element);
+      if (element === boundary) break;
+    }
+    const retain = (node: Node, position: number): void => {
+      if (node.nodeType !== Node.TEXT_NODE && !(node instanceof Element)) return;
+      if (this.source.roots.some(root => root.contains(node))
+        || (this.source.inlineRanges ?? this.source.ranges).some(range => range.intersectsNode(node))) return;
+      const boxes = node instanceof Element ? [node, ...node.querySelectorAll("*")] : [node];
+      for (const candidate of boxes) {
+        const rects = this.measurement.retainedBoxRects(candidate);
+        if (rects.length) retainedBoxes.push({ position, rects });
+      }
+    };
+    const retainSiblings = (element: Node, side: "previousSibling" | "nextSibling", position: number): void => {
+      for (let node = element[side]; node; node = node[side]) retain(node, position);
+    };
+    ancestors.filter(element => element !== boundary).forEach(element => retainSiblings(element, "previousSibling", 0));
+    if (source.range && source.nodes[0]) retainSiblings(source.nodes[0], "previousSibling", 0);
+    [...ancestors].reverse().forEach(element => generated(element, "::before"));
     const within = (candidate: Element): boolean => this.source.roots.some((root) => root.contains(candidate))
       || this.source.ranges.some((range) => {
         const container = range.commonAncestorContainer;
@@ -2558,45 +2765,75 @@ class TextMeasurement {
     const style = (element: Element): MeasuredRunStyle => this.measurement.runStyle(element, undefined, boundary, within);
     const visit = (node: Node): void => {
       if (this.refusal || (source.range && !source.range.intersectsNode(node))) return;
+      if (paragraphRanges && !paragraphRanges.some(range => range.intersectsNode(node))) {
+        retain(node, glyphs.length);
+        return;
+      }
       const element = node.nodeType === Node.ELEMENT_NODE ? node as Element : node.parentElement!;
       if (element.closest(REVEAL_HIDDEN)) { revealSkipped = true; return; }
       if (node.nodeType === Node.ELEMENT_NODE) {
-        this.refusal = this.measurement.textElementReason(element, this.root);
-        if (this.refusal) return;
-        this.elements.add(element);
+        if (!paragraphRanges) {
+          this.refusal = this.measurement.textElementReason(element, this.root);
+          if (this.refusal) return;
+          this.elements.add(element);
+        }
         if (element.matches("br")) {
           if (!element.getClientRects().length) return;
-          builder.lineBreak();
+          if (!paragraphRanges) builder.lineBreak();
           const boxes = this.measurement.glyphRects(element);
           rects.push(...boxes);
           glyphs.push(...boxes);
         }
+        generated(element, "::before");
         for (const child of element.childNodes) visit(child);
+        if (!element.textContent && !element.matches("br")) {
+          const rects = this.measurement.retainedBoxRects(element);
+          if (rects.length) retainedBoxes.push({ position: glyphs.length, rects });
+        }
+        generated(element, "::after");
       } else if (node.nodeType === Node.TEXT_NODE) {
         if (!this.measurement.painted(element)) {
-          if (node.nodeValue?.trim()) this.refusal = { kind: "partiallyHidden" };
+          if (!paragraphRanges && node.nodeValue?.trim()) this.refusal = { kind: "partiallyHidden" };
           return;
         }
-        const runStyle = style(element);
         const target = hasDisplacedInlineAncestor(element, source, this.measurement) ? excludedRects : rects;
         const boxes = this.measurement.glyphRects(node);
         target.push(...boxes);
         glyphs.push(...boxes);
-        builder.text(node.nodeValue ?? "", runStyle, element.closest("a[href]")?.getAttribute("href") ?? null,
+        if (node.nodeValue?.trim() || source.code || ["preserve", "break-spaces", "preserve-spaces"]
+          .includes(this.measurement.style(element).whiteSpaceCollapse)) {
+          textGlyphs.push(...boxes);
+          if (boxes.some(box => box.width > GEOMETRY_TOLERANCE_PX && box.height > 0)) {
+            firstTextElement ??= element;
+            lastTextElement = element;
+          }
+        }
+        if (!paragraphRanges) builder.text(node.nodeValue ?? "", style(element), element.closest("a[href]")?.getAttribute("href") ?? null,
           this.measurement.style(element).whiteSpaceCollapse, source.code);
       }
     };
     source.nodes.forEach(visit);
+    ancestors.filter(element => element !== boundary).forEach(element => retainSiblings(element, "nextSibling", glyphs.length));
+    if (source.range && source.nodes.at(-1)) retainSiblings(source.nodes.at(-1)!, "nextSibling", glyphs.length);
+    ancestors.forEach(element => generated(element, "::after"));
+    const ink = textGlyphs.filter(box => box.width > GEOMETRY_TOLERANCE_PX && box.height > 0);
+    const first = glyphs.indexOf(ink[0]), last = glyphs.indexOf(ink.at(-1)!);
     return { runs: builder.finish(() => style(source.element),
       (runStyle) => this.styles.push(runStyle)), rects, excludedRects, glyphs,
-      revealSkipped };
+      textGlyphs, retainedBoxes: retainedBoxes.filter(box => {
+        if (!box.pseudo) return true;
+        const { element, selector } = box.pseudo;
+        if (box.position <= first) return selector === "::before" && !!firstTextElement && element.contains(firstTextElement);
+        if (box.position > last) return selector === "::after" && !!lastTextElement && element.contains(lastTextElement);
+        return false;
+      }), revealSkipped };
   }
 
   private add(source: ParagraphSource, listOwnership = true): void {
     if (this.refusal) return;
     this.refusal = this.measurement.paragraphRasterReason(source);
     if (this.refusal) return;
-    const { runs, rects, excludedRects, glyphs, revealSkipped } = this.readRuns(source);
+    const { runs, rects, excludedRects, glyphs, textGlyphs, retainedBoxes, revealSkipped } = this.readRuns(source);
     if (this.refusal) return;
     const paragraph = this.measurement.paragraph(source, runs);
     const forcedLines = 1 + runs.reduce((total, run) => total + run.breakBefore, 0);
@@ -2605,10 +2842,21 @@ class TextMeasurement {
     const uncertain = ambiguous || glyphs.some((rect) => ![rect.top, rect.bottom, rect.height].every(Number.isFinite))
       || (runs.length > 0 && lines < forcedLines);
     paragraph.softWrapped = uncertain || lines > forcedLines;
+    // The renderer joins inline fragments with whitespace outside every Range.
+    // Read their exported glyphs as one paragraph solely for horizontal gap
+    // decisions; native runs, probes and reasons still use each original Range.
+    const paragraphRanges = source.range && this.source.multiFragment
+      ? this.source.inlineRanges?.filter(range => range.startContainer === source.element) : undefined;
+    let slotParagraph = this.source.inlineParagraphs?.get(source.element);
+    if (!slotParagraph && paragraphRanges && paragraphRanges.length > 1) {
+      slotParagraph = this.readRuns({ ...source, range: undefined, nodes: Array.from(source.element.childNodes) }, paragraphRanges);
+      this.source.inlineParagraphs?.set(source.element, slotParagraph);
+    }
     if (source.range) this.rangeGeometry.set(source.range, {
       rects: revealSkipped ? glyphs : Array.from(source.range.getClientRects()), top: 0, bottom: 0
     });
-    this.pending.push({ source, paragraph, rects, excludedRects, glyphs });
+    this.pending.push({ source, paragraph, rects, excludedRects, glyphs, textGlyphs, retainedBoxes,
+      multiFragment: this.source.multiFragment ?? false, slotParagraph });
     if (listOwnership) this.assignList(paragraph, source.element);
     // The li's marker can be left-aligned while a child paragraph is centered.
     // Such a native marker would fail Rust's alignment invariant.

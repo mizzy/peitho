@@ -5,12 +5,12 @@ import { fileURLToPath } from "node:url";
 
 const packageDir = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const fixture = JSON.parse(readFileSync(join(packageDir, "test/fixtures/pptx-main-measurements.json"), "utf8"));
-const revision = "d76c2e83fe521e216567de549658ec43f5a2c219";
+const revision = "80eb2118e61fc8d60184e31d78142997ffce1013";
 if (fixture.revision !== revision) throw new Error("Unexpected main measurement revision");
 const archiveDir = mkdtempSync(join(packageDir, "test/.pptx-main-"));
 try {
   const source = "packages/peitho-present/src";
-  const archive = execFileSync("git", ["archive", revision, source], { cwd: resolve(packageDir, "../..") });
+  const archive = execFileSync("git", ["archive", revision, source, "bindings"], { cwd: resolve(packageDir, "../..") });
   const extracted = spawnSync("tar", ["-x", "-C", archiveDir], { input: archive });
   if (extracted.status !== 0) throw new Error(extracted.stderr.toString());
   const mainSource = join(archiveDir, source, "pptxMeasure.ts");

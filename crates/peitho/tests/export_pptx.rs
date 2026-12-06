@@ -1085,12 +1085,12 @@ struct PlainScreenshot {
     region: peitho_core::pptx::measure::Rect,
 }
 
-fn plain_screenshot(
+fn with_plain_page<T>(
     chrome: &std::path::Path,
     deck: &peitho_core::Deck<peitho_core::Rendered>,
-    selector: &str,
-) -> PlainScreenshot {
-    use peitho::cdp::{self, CdpClient, DeviceMetrics, PngCaptureRequest, ScreenshotClip};
+    inspect: impl FnOnce(&mut peitho::cdp::CdpClient, Instant) -> T,
+) -> T {
+    use peitho::cdp::{self, CdpClient, DeviceMetrics};
     use std::{
         process::{Child, Command as ProcessCommand, Stdio},
         time::{Duration, Instant},
@@ -1159,28 +1159,458 @@ fn plain_screenshot(
         return true;
     })()"#, deadline).unwrap();
     assert!(ready);
-    let region = client
-        .evaluate_json(
-            &format!(
-                r#"(() => {{
+    inspect(&mut client, deadline)
+}
+
+fn plain_screenshot(
+    chrome: &std::path::Path,
+    deck: &peitho_core::Deck<peitho_core::Rendered>,
+    selector: &str,
+) -> PlainScreenshot {
+    use peitho::cdp::{PngCaptureRequest, ScreenshotClip};
+    with_plain_page(chrome, deck, |client, deadline| {
+        let region = client
+            .evaluate_json(
+                &format!(
+                    r#"(() => {{
                 const rect = document.querySelector({}).getBoundingClientRect();
                 return {{x:rect.x, y:rect.y, w:rect.width, h:rect.height}};
             }})()"#,
-                serde_json::to_string(selector).unwrap()
-            ),
-            deadline,
-        )
-        .unwrap();
-    let png = client
-        .page_capture_screenshot(
-            PngCaptureRequest::new(ScreenshotClip::new(0.0, 0.0, 1280.0, 720.0).unwrap()),
-            deadline,
-        )
-        .unwrap();
-    PlainScreenshot {
-        pixels: decode_pixels(png.as_ref(), 0.0, 0.0, 1280.0, 720.0),
-        region,
+                    serde_json::to_string(selector).unwrap()
+                ),
+                deadline,
+            )
+            .unwrap();
+        let png = client
+            .page_capture_screenshot(
+                PngCaptureRequest::new(ScreenshotClip::new(0.0, 0.0, 1280.0, 720.0).unwrap()),
+                deadline,
+            )
+            .unwrap();
+        PlainScreenshot {
+            pixels: decode_pixels(png.as_ref(), 0.0, 0.0, 1280.0, 720.0),
+            region,
+        }
+    })
+}
+
+#[test]
+#[ignore = "requires real Chrome"]
+fn export_pptx_plain_two_heading_inline_slot_stays_native() {
+    assert_native_two_heading_slot("");
+}
+
+#[test]
+#[ignore = "requires real Chrome"]
+fn export_pptx_centered_two_heading_inline_slot_stays_native() {
+    assert_native_two_heading_slot("h1 { text-align:center; }");
+}
+
+#[test]
+#[ignore = "requires real Chrome"]
+fn export_pptx_two_heading_inline_slot_with_absolute_after_accent_stays_native() {
+    assert_native_two_heading_slot(
+        "h1::after { content:\"\"; position:absolute; bottom:0; left:0; width:60px; height:4px; background:red; }",
+    );
+}
+
+fn assert_native_two_heading_slot(extra_css: &str) {
+    let chrome = util::test_chrome_path().expect("Chrome is required for inline slot geometry");
+    let dir = tempdir().unwrap();
+    fs::create_dir(dir.path().join("layouts")).unwrap();
+    fs::create_dir(dir.path().join("css")).unwrap();
+    fs::write(
+        dir.path().join("layouts/main.html"),
+        r#"<section class="two"><h1><slot name="title" accepts="inline" arity="1..*"></slot></h1><div><slot name="body" accepts="blocks" arity="0..*"></slot></div></section>"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("css/theme.css"),
+        format!(
+            ".peitho-slide {{ position:relative; box-sizing:border-box; width:var(--peitho-canvas-width); height:var(--peitho-canvas-height); padding:40px; background:white; color:black; font:24px/36px sans-serif; }} h1 {{ position:relative; margin:0 0 40px; font:36px/48px sans-serif; }} {extra_css}"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("deck.md"),
+        "---\nlayouts: layouts\ncss: css\n---\n::: {slot=title}\n# First\n\n# Second\n:::\n\nBody text here.",
+    )
+    .unwrap();
+    let output = Command::cargo_bin("peitho")
+        .unwrap()
+        .current_dir(dir.path())
+        .env("PEITHO_CHROME_PATH", chrome)
+        .args(["export", "pptx", "deck.md"])
+        .assert()
+        .success();
+    let stderr = String::from_utf8_lossy(&output.get_output().stderr);
+    assert!(
+        !stderr
+            .lines()
+            .any(|line| line.contains("note:") && line.contains("slot 'title'")),
+        "{stderr}"
+    );
+    let parts = package_xml(&fs::read(dir.path().join("deck.pptx")).unwrap());
+    let doc = roxmltree::Document::parse(&parts["ppt/slides/slide1.xml"]).unwrap();
+    assert_eq!(
+        doc.descendants()
+            .filter(|node| node.has_tag_name("pic"))
+            .count(),
+        0
+    );
+    for text in ["First", "Second"] {
+        assert!(
+            doc.descendants().any(|node| node.has_tag_name("sp")
+                && node
+                    .descendants()
+                    .any(|child| child.has_tag_name("t") && child.text() == Some(text))),
+            "missing native title text {text:?}: {parts:?}"
+        );
     }
+}
+
+#[test]
+#[ignore = "requires real Chrome"]
+fn export_pptx_generated_before_first_line_matches_reference_span() {
+    assert_first_line_geometry(false, false);
+}
+
+#[test]
+#[ignore = "requires real Chrome"]
+fn export_pptx_generated_before_wrapped_title_indents_only_the_first_line() {
+    assert_first_line_geometry(true, false);
+}
+
+#[test]
+#[ignore = "requires real Chrome"]
+fn export_pptx_text_indent_2em_indents_only_the_first_paragraph_line() {
+    assert_first_line_geometry(true, true);
+}
+
+fn assert_first_line_geometry(wrapped: bool, text_indent: bool) {
+    let chrome =
+        util::test_chrome_path().expect("Chrome is required for generated-content geometry");
+    let dir = tempdir().unwrap();
+    fs::create_dir(dir.path().join("layouts")).unwrap();
+    fs::create_dir(dir.path().join("css")).unwrap();
+    let title = if wrapped {
+        "A native title with enough words to wrap onto several lines"
+    } else {
+        "A native title"
+    };
+    let layout = if text_indent {
+        format!(
+            r#"<section><h1><slot name="title" accepts="inline" arity="1"></slot></h1>
+        <div class="paragraph"><slot name="body" accepts="blocks" arity="1"></slot></div>
+        <div class="reference"><span class="text">{title}</span></div></section>"#
+        )
+    } else {
+        format!(
+            r#"<section><h1><slot name="title" accepts="inline" arity="1"></slot></h1>
+        <div class="reference"><span class="prefix">// </span><span class="text">{title}</span></div></section>"#
+        )
+    };
+    let common_css = r#"
+.peitho-slide { position:relative; display:block; box-sizing:border-box; width:var(--peitho-canvas-width); height:var(--peitho-canvas-height); padding:0; background:white; color:black; font:24px/36px monospace; }
+h1, .paragraph, .reference { position:absolute; left:100px; top:100px; width:300px; margin:0; padding:0; font:inherit; text-align:left; }
+.reference { top:400px; }
+"#;
+    let css = format!(
+        "{common_css}{}",
+        if text_indent {
+            "h1 { top:20px; } .paragraph p { margin:0; padding:0; } .paragraph p, .reference { text-indent:2em; }"
+        } else {
+            ".slot-title::before { content:\"// \"; color:teal; }"
+        }
+    );
+    let markdown = if text_indent {
+        format!("---\nlayouts: layouts\ncss: css\n---\n# Indent\n\n{title}\n")
+    } else {
+        format!("---\nlayouts: layouts\ncss: css\n---\n# {title}\n")
+    };
+    fs::write(dir.path().join("layouts/main.html"), &layout).unwrap();
+    fs::write(dir.path().join("css/theme.css"), &css).unwrap();
+    fs::write(dir.path().join("deck.md"), &markdown).unwrap();
+    let result = Command::cargo_bin("peitho")
+        .unwrap()
+        .current_dir(dir.path())
+        .env("PEITHO_CHROME_PATH", &chrome)
+        .args(["export", "pptx", "deck.md"])
+        .assert()
+        .success();
+    let stderr = String::from_utf8_lossy(&result.get_output().stderr);
+    assert!(!stderr.contains("rasterized"), "{stderr}");
+    let parts = package_xml(&fs::read(dir.path().join("deck.pptx")).unwrap());
+    let layout_doc =
+        roxmltree::Document::parse(&parts["ppt/slideLayouts/slideLayout1.xml"]).unwrap();
+    let slide_doc = roxmltree::Document::parse(&parts["ppt/slides/slide1.xml"]).unwrap();
+    fn text_shape<'a>(doc: &'a roxmltree::Document<'a>, name: &str) -> roxmltree::Node<'a, 'a> {
+        doc.descendants()
+            .find(|node| {
+                node.has_tag_name("sp")
+                    && node
+                        .descendants()
+                        .any(|n| n.has_tag_name("cNvPr") && n.attribute("name") == Some(name))
+            })
+            .unwrap()
+    }
+    let name = if text_indent { "body" } else { "title" };
+    let inherited_shape = text_shape(&layout_doc, name);
+    let inherited = inherited_shape
+        .descendants()
+        .find(|n| n.has_tag_name("lvl1pPr"))
+        .unwrap();
+    let native = text_shape(&slide_doc, name);
+    assert!(native
+        .descendants()
+        .any(|n| n.has_tag_name("t") && n.text() == Some(title)));
+    let override_style = native.descendants().find(|n| n.has_tag_name("pPr"));
+    let indent = override_style
+        .and_then(|n| n.attribute("indent"))
+        .or_else(|| inherited.attribute("indent"))
+        .unwrap()
+        .parse::<f64>()
+        .unwrap()
+        / 9525.0;
+    assert!(indent > 0.0, "{parts:?}");
+    let margin = override_style
+        .and_then(|n| n.attribute("marL"))
+        .or_else(|| inherited.attribute("marL"))
+        .unwrap()
+        .parse::<f64>()
+        .unwrap()
+        / 9525.0;
+    let x = native
+        .descendants()
+        .find(|n| n.has_tag_name("off"))
+        .or_else(|| {
+            inherited_shape
+                .descendants()
+                .find(|n| n.has_tag_name("off"))
+        })
+        .unwrap()
+        .attribute("x")
+        .unwrap()
+        .parse::<f64>()
+        .unwrap()
+        / 9525.0;
+    let deck =
+        measurement_fixtures::render_with_layout_sources(&markdown, &css, &[("main", &layout)]);
+    let selector = if text_indent {
+        ".slot-body p"
+    } else {
+        ".slot-title"
+    };
+    let geometry: serde_json::Value = with_plain_page(&chrome, &deck, |client, deadline| {
+        client.evaluate_json(&format!(r#"(() => {{
+        const selector = {};
+        const rects = selector => {{
+            const range = document.createRange();
+            range.selectNodeContents(document.querySelector(selector));
+            return [...range.getClientRects()].filter(r => r.width > 0 && r.height > 0).map(r => ({{x:r.x, y:r.y}}));
+        }};
+        const native = rects(selector), reference = rects('.reference .text');
+        const column = document.querySelector(selector).closest('h1,p').getBoundingClientRect().left;
+        const prefix = document.querySelector('.prefix');
+        const advance = prefix ? prefix.getBoundingClientRect().width : native[0].x - column;
+        return {{native, reference, advance}};
+    }})()"#, serde_json::to_string(selector).unwrap()), deadline).unwrap()
+    });
+    let first = geometry["native"][0]["x"].as_f64().unwrap();
+    let twin = geometry["reference"][0]["x"].as_f64().unwrap();
+    let advance = geometry["advance"].as_f64().unwrap();
+    let tolerance = if text_indent { 1.0 / 64.0 } else { 1.0 };
+    assert!(
+        (indent - advance).abs() <= tolerance,
+        "indent={indent}, reference={geometry}"
+    );
+    assert!((first - twin).abs() <= tolerance, "{geometry}");
+    assert!(
+        (x + margin + indent - twin).abs() <= tolerance,
+        "native package x={}, reference={geometry}",
+        x + margin + indent
+    );
+    if wrapped {
+        assert!(
+            geometry["native"].as_array().unwrap().len() > 1,
+            "{geometry}"
+        );
+        for source in ["native", "reference"] {
+            for line in geometry[source].as_array().unwrap().iter().skip(1) {
+                let later = line["x"].as_f64().unwrap();
+                assert!(
+                    (x + margin - later).abs() <= tolerance,
+                    "later {source} lines must return to the column: {geometry}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires real Chrome"]
+fn export_pptx_centered_single_line_with_generated_before_matches_browser_start() {
+    assert_generated_before_title_or_cell(false);
+}
+
+#[test]
+#[ignore = "requires real Chrome"]
+fn export_pptx_table_cell_with_generated_before_matches_browser_start() {
+    assert_generated_before_title_or_cell(true);
+}
+
+fn assert_generated_before_title_or_cell(table: bool) {
+    let chrome =
+        util::test_chrome_path().expect("Chrome is required for generated-content geometry");
+    let dir = tempdir().unwrap();
+    fs::create_dir(dir.path().join("layouts")).unwrap();
+    fs::create_dir(dir.path().join("css")).unwrap();
+    let layout = r#"<section><h1><slot name="title" accepts="inline" arity="1"></slot></h1>
+        <div class="body"><slot name="body" accepts="blocks" arity="0..*"></slot></div></section>"#;
+    let common_css = r#"
+.peitho-slide { position:relative; display:block; box-sizing:border-box; width:var(--peitho-canvas-width); height:var(--peitho-canvas-height); padding:0; background:white; color:black; font:24px/36px monospace; }
+h1, .body { position:absolute; left:100px; top:100px; width:600px; margin:0; padding:0; font:inherit; }
+h1 { text-align:center; } .body { top:200px; }
+table { width:600px; table-layout:fixed; border-collapse:collapse; border-spacing:0; }
+th, td { padding:12px; border:0; text-align:left; font:inherit; }
+"#;
+    let css = format!(
+        "{common_css}{}",
+        if table {
+            "td::before { content:\"// \"; color:teal; }"
+        } else {
+            ".slot-title::before { content:\"// \"; color:teal; }"
+        }
+    );
+    let markdown = format!(
+        "---\nlayouts: layouts\ncss: css\n---\n# Centered title\n{}",
+        if table {
+            "\n| Header |\n| --- |\n| Cell text |\n"
+        } else {
+            ""
+        }
+    );
+    fs::write(dir.path().join("layouts/main.html"), layout).unwrap();
+    fs::write(dir.path().join("css/theme.css"), &css).unwrap();
+    fs::write(dir.path().join("deck.md"), &markdown).unwrap();
+    let output = Command::cargo_bin("peitho")
+        .unwrap()
+        .current_dir(dir.path())
+        .env("PEITHO_CHROME_PATH", &chrome)
+        .args(["export", "pptx", "deck.md"])
+        .assert()
+        .success();
+    let stderr = String::from_utf8_lossy(&output.get_output().stderr);
+    assert!(!stderr.contains("rasterized"), "{stderr}");
+    let parts = package_xml(&fs::read(dir.path().join("deck.pptx")).unwrap());
+    let slide = roxmltree::Document::parse(&parts["ppt/slides/slide1.xml"]).unwrap();
+    let inherited =
+        roxmltree::Document::parse(&parts["ppt/slideLayouts/slideLayout1.xml"]).unwrap();
+    let deck =
+        measurement_fixtures::render_with_layout_sources(&markdown, &css, &[("main", layout)]);
+    let selector = if table { "td" } else { ".slot-title" };
+    let geometry: serde_json::Value = with_plain_page(&chrome, &deck, |client, deadline| {
+        client
+            .evaluate_json(
+                &format!(
+                    r#"(() => {{
+            const element = document.querySelector({});
+            const range = document.createRange(); range.selectNodeContents(element);
+            const rects = [...range.getClientRects()].filter(r => r.width > 0 && r.height > 0);
+            const column = element.closest('h1,td').getBoundingClientRect();
+            return {{left:rects[0].left, width:rects[0].width, lines:rects.length,
+                center:column.left + column.width / 2}};
+        }})()"#,
+                    serde_json::to_string(selector).unwrap()
+                ),
+                deadline,
+            )
+            .unwrap()
+    });
+    assert_eq!(geometry["lines"], 1, "{geometry}");
+    fn px(node: roxmltree::Node<'_, '_>, attr: &str) -> f64 {
+        node.attribute(attr).unwrap_or("0").parse::<f64>().unwrap() / 9525.0
+    }
+    fn shape<'a>(doc: &'a roxmltree::Document<'a>) -> roxmltree::Node<'a, 'a> {
+        doc.descendants()
+            .find(|n| {
+                n.has_tag_name("sp")
+                    && n.descendants()
+                        .any(|c| c.has_tag_name("cNvPr") && c.attribute("name") == Some("title"))
+            })
+            .unwrap()
+    }
+    let start = if table {
+        let frame = slide
+            .descendants()
+            .find(|n| n.has_tag_name("graphicFrame"))
+            .unwrap();
+        let cell = frame
+            .descendants()
+            .find(|n| {
+                n.has_tag_name("tc")
+                    && n.descendants()
+                        .any(|t| t.has_tag_name("t") && t.text() == Some("Cell text"))
+            })
+            .unwrap();
+        let properties = cell.descendants().find(|n| n.has_tag_name("pPr")).unwrap();
+        let cell_properties = cell.children().find(|n| n.has_tag_name("tcPr")).unwrap();
+        let indent = px(properties, "indent");
+        assert!(
+            indent > 1.0,
+            "cell prefix must produce an indent: {parts:?}"
+        );
+        let x = px(
+            frame.descendants().find(|n| n.has_tag_name("off")).unwrap(),
+            "x",
+        );
+        x + px(cell_properties, "marL") + px(properties, "marL") + indent
+    } else {
+        let native = shape(&slide);
+        let base = shape(&inherited);
+        assert!(native
+            .descendants()
+            .any(|n| n.has_tag_name("t") && n.text() == Some("Centered title")));
+        let property = |attr| {
+            native
+                .descendants()
+                .find(|n| n.has_tag_name("pPr"))
+                .and_then(|n| n.attribute(attr))
+                .or_else(|| {
+                    base.descendants()
+                        .find(|n| n.has_tag_name("lvl1pPr"))
+                        .and_then(|n| n.attribute(attr))
+                })
+                .unwrap_or("0")
+                .parse::<f64>()
+                .unwrap()
+                / 9525.0
+        };
+        let transform = |tag, attr| {
+            px(
+                native
+                    .descendants()
+                    .find(|n| n.has_tag_name(tag))
+                    .or_else(|| base.descendants().find(|n| n.has_tag_name(tag)))
+                    .unwrap(),
+                attr,
+            )
+        };
+        let x = transform("off", "x");
+        let width = transform("ext", "cx");
+        let left = property("marL");
+        let right = property("marR");
+        let center = x + left + (width - left - right) / 2.0;
+        assert!(
+            (center - geometry["center"].as_f64().unwrap()).abs() > 1.0,
+            "generated prefix must shift the exported alignment anchor: {geometry}"
+        );
+        center - geometry["width"].as_f64().unwrap() / 2.0
+    };
+    assert!(
+        (start - geometry["left"].as_f64().unwrap()).abs() <= 1.0,
+        "exported text starts at {start}px, browser geometry: {geometry}"
+    );
 }
 
 impl RasterPixels {
