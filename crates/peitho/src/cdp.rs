@@ -1,9 +1,11 @@
 use std::{
+    cell::RefCell,
     fmt, fs,
     io::{Read, Write},
     net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream},
     num::NonZeroU32,
     path::Path,
+    rc::Rc,
     thread,
     time::{Duration, Instant},
 };
@@ -13,10 +15,14 @@ use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
 use tungstenite::{protocol::WebSocketConfig, Message, WebSocket};
 
+mod network;
 mod pptx;
+use network::NetworkActivity;
+pub use network::{NetworkIdleOutcome, PptxNetworkTracking, SettledPptx};
 pub use pptx::{
-    execute_pptx_capture, measurement_error, pptx_operation_deadline, wait_for_pptx_ready,
-    PptxMeasurementDiagnostic,
+    decode_pptx_measurement, execute_pptx_capture, measure_pptx, measurement_error,
+    pptx_operation_deadline, wait_for_pptx_ready, PptxMeasurementDiagnostic,
+    PPTX_MEASUREMENT_PAGE_TIMEOUT, PPTX_QUIET_PERIOD,
 };
 
 pub const DEVTOOLS_PORT_FILE: &str = "DevToolsActivePort";
@@ -24,6 +30,10 @@ const HTTP_RESPONSE_LIMIT: usize = 1024 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
 const FULLSCREEN_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 const FULLSCREEN_STABLE: Duration = Duration::from_secs(1);
+// #430 requires waiting for a descheduled stderr reader to reach EOF. An
+// unbounded join made the never-settling PPTX failure take 46s when Chrome
+// descendants held the pipe open; bound that wait without losing normal EOF.
+pub const CHROME_STDERR_EOF_TIMEOUT: Duration = Duration::from_secs(3);
 // Total expression: it must never throw. The poll can land in a freshly
 // created document before `<html>` is inserted, where `documentElement` is
 // null (measured on CI, issue #418) — that window is "not ready", not an
@@ -455,6 +465,7 @@ impl EvaluationMode {
 pub struct CdpClient {
     socket: WebSocket<TcpStream>,
     next_id: u64,
+    network: Option<Rc<RefCell<NetworkActivity>>>,
 }
 
 impl CdpClient {
@@ -470,11 +481,29 @@ impl CdpClient {
             .map_err(|err| miette::miette!("failed to configure Chrome CDP socket: {err}"))?;
         configure_stream_deadline(&stream, deadline, "opening Chrome's CDP WebSocket")?;
         let socket = connect_cdp_websocket(url.as_str(), stream)?;
-        Ok(Self { socket, next_id: 1 })
+        Ok(Self {
+            socket,
+            next_id: 1,
+            network: None,
+        })
     }
 
     pub fn page_enable(&mut self, deadline: Instant) -> miette::Result<()> {
         self.call("Page.enable", json!({}), deadline).map(|_| ())
+    }
+
+    /// PPTX opts in before navigation; other CDP users keep discarding events.
+    pub fn enable_network_tracking(
+        &mut self,
+        deadline: Instant,
+    ) -> miette::Result<PptxNetworkTracking<'_>> {
+        let activity = Rc::new(RefCell::new(NetworkActivity::new(Instant::now())));
+        self.network = Some(Rc::clone(&activity));
+        let tracking = PptxNetworkTracking::new(self, activity);
+        // The handle also clears tracking if enabling fails.
+        let mut tracking = tracking;
+        tracking.call("Network.enable", json!({}), deadline)?;
+        Ok(tracking)
     }
 
     pub fn dom_enable(&mut self, deadline: Instant) -> miette::Result<()> {
@@ -789,7 +818,10 @@ impl CdpClient {
             )?;
             match socket.read().map_err(|err| websocket_error(method, err))? {
                 Message::Text(text) => {
-                    if let Some(result) = correlate_cdp_response(text.as_str(), id)? {
+                    let mut network = self.network.as_ref().map(|activity| activity.borrow_mut());
+                    if let Some(result) =
+                        correlate_cdp_response(text.as_str(), id, network.as_deref_mut())?
+                    {
                         return Ok(result);
                     }
                 }
@@ -1094,10 +1126,17 @@ fn is_transient_navigation_context_error(err: &miette::Error) -> bool {
     .any(|message| protocol_error.message.contains(message))
 }
 
-fn correlate_cdp_response(message: &str, expected_id: u64) -> miette::Result<Option<Value>> {
+fn correlate_cdp_response(
+    message: &str,
+    expected_id: u64,
+    network: Option<&mut NetworkActivity>,
+) -> miette::Result<Option<Value>> {
     let value: Value = serde_json::from_str(message)
         .map_err(|err| miette::miette!("Chrome sent invalid CDP JSON: {err}"))?;
     let Some(id) = value.get("id").and_then(Value::as_u64) else {
+        if let Some(network) = network {
+            network.record(&value, Instant::now());
+        }
         return Ok(None);
     };
     if id != expected_id {
@@ -1136,7 +1175,7 @@ fn remaining(deadline: Instant, operation: &str) -> miette::Result<Duration> {
     deadline
         .checked_duration_since(Instant::now())
         .filter(|remaining| !remaining.is_zero())
-        .ok_or_else(|| miette::miette!("timed out {operation}"))
+        .ok_or_else(|| miette::Report::new(CdpTimeout(format!("timed out {operation}"))))
 }
 
 fn sleep_for_poll(deadline: Instant, operation: &str) -> miette::Result<()> {
@@ -1152,11 +1191,23 @@ fn is_timeout(err: &std::io::Error) -> bool {
     )
 }
 
+#[derive(Debug)]
+struct CdpTimeout(String);
+
+impl fmt::Display for CdpTimeout {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CdpTimeout {}
+impl miette::Diagnostic for CdpTimeout {}
+
 fn websocket_error(method: &str, err: tungstenite::Error) -> miette::Error {
     match &err {
-        tungstenite::Error::Io(io_err) if is_timeout(io_err) => {
-            miette::miette!("timed out waiting for Chrome CDP method {method}")
-        }
+        tungstenite::Error::Io(io_err) if is_timeout(io_err) => miette::Report::new(CdpTimeout(
+            format!("timed out waiting for Chrome CDP method {method}"),
+        )),
         _ => miette::miette!("Chrome CDP method {method} failed: {err}"),
     }
 }
@@ -1164,6 +1215,28 @@ fn websocket_error(method: &str, err: tungstenite::Error) -> miette::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_evaluation_errors_do_not_add_pptx_help() {
+        let details = json!({"exception": {"className": "PptxPageUnsettledError", "description":
+            "Error: PptxPageUnsettledError: page was still changing when the 20 second readiness budget plus 500ms quiet period ended; observed 41 DOM changes during the last 20500ms; last change 0ms ago at slide 'intro' <p>\n    at measurePptx (pptx-measure.js:1:1)"
+        }});
+        let error = decode_evaluation::<String>(&json!({"exceptionDetails": details})).unwrap_err();
+        assert!(error.help().is_none());
+        assert!(error.to_string().contains("slide 'intro' <p>"));
+
+        for description in [
+            "Error: unrelated page failure",
+            "Error: a script mentioned PptxPageUnsettledError: in its own message",
+            "Error: ordinary failure\n    at PptxPageUnsettledError:1:1",
+        ] {
+            let error = decode_evaluation::<String>(&json!({"exceptionDetails": {
+                "exception": {"description": description}
+            }}))
+            .unwrap_err();
+            assert!(error.help().is_none(), "{description}");
+        }
+    }
 
     #[test]
     fn pptx_font_probe_preserves_language_and_waits_for_failed_faces() {
@@ -2765,6 +2838,7 @@ mod tests {
             Err(correlate_cdp_response(
                 r#"{"id":1,"error":{"code":-32000,"message":"Execution context was destroyed"}}"#,
                 1,
+                None,
             )
             .unwrap_err())
         })
@@ -3106,6 +3180,7 @@ mod tests {
         let transient = correlate_cdp_response(
             r#"{"id":7,"error":{"code":-32000,"message":"Cannot find default execution context"}}"#,
             7,
+            None,
         )
         .unwrap_err();
         let mut responses = std::collections::VecDeque::from([Ok(false), Err(transient), Ok(true)]);
@@ -3254,15 +3329,16 @@ mod tests {
     #[test]
     fn cdp_response_correlation_ignores_events_and_other_ids() {
         assert_eq!(
-            correlate_cdp_response(r#"{"method":"Page.loadEventFired","params":{}}"#, 7).unwrap(),
+            correlate_cdp_response(r#"{"method":"Page.loadEventFired","params":{}}"#, 7, None)
+                .unwrap(),
             None
         );
         assert_eq!(
-            correlate_cdp_response(r#"{"id":6,"result":{"ignored":true}}"#, 7).unwrap(),
+            correlate_cdp_response(r#"{"id":6,"result":{"ignored":true}}"#, 7, None).unwrap(),
             None
         );
 
-        let result = correlate_cdp_response(r#"{"id":7,"result":{"frameId":"frame-1"}}"#, 7)
+        let result = correlate_cdp_response(r#"{"id":7,"result":{"frameId":"frame-1"}}"#, 7, None)
             .unwrap()
             .unwrap();
         assert_eq!(result["frameId"], "frame-1");
@@ -3273,6 +3349,7 @@ mod tests {
         let err = correlate_cdp_response(
             r#"{"id":7,"error":{"code":-32601,"message":"Method not found"}}"#,
             7,
+            None,
         )
         .unwrap_err();
 
@@ -3292,7 +3369,7 @@ mod tests {
                 r#"{{"id":7,"error":{{"code":-32000,"message":{}}}}}"#,
                 serde_json::to_string(message).unwrap()
             );
-            let err = correlate_cdp_response(&response, 7).unwrap_err();
+            let err = correlate_cdp_response(&response, 7, None).unwrap_err();
             assert!(
                 is_transient_navigation_context_error(&err),
                 "actual error: {err}"
@@ -3302,6 +3379,7 @@ mod tests {
         let other_protocol_error = correlate_cdp_response(
             r#"{"id":7,"error":{"code":-32000,"message":"Permission denied"}}"#,
             7,
+            None,
         )
         .unwrap_err();
         assert!(!is_transient_navigation_context_error(
@@ -3319,6 +3397,7 @@ mod tests {
         let transient = correlate_cdp_response(
             r#"{"id":7,"error":{"code":-32000,"message":"Execution context was destroyed."}}"#,
             7,
+            None,
         )
         .unwrap_err();
         let mut responses = std::collections::VecDeque::from([Err(transient), Ok(false), Ok(true)]);
@@ -3396,6 +3475,7 @@ mod tests {
         let fatal = correlate_cdp_response(
             r#"{"id":7,"error":{"code":-32000,"message":"Permission denied"}}"#,
             7,
+            None,
         )
         .unwrap_err();
         let mut fatal = Some(fatal);

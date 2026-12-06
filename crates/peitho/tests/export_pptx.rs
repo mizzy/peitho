@@ -2,6 +2,11 @@ use std::{
     collections::BTreeMap,
     fs,
     io::{Cursor, Read, Write},
+    net::TcpListener,
+    path::Path,
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
 };
 
 use assert_cmd::Command;
@@ -313,6 +318,456 @@ fn export_pptx_minimal_smoke() {
         })
     }));
     assert!(slides(&parts).any(|xml| xml.contains("<p:ph")));
+}
+
+#[test]
+#[ignore = "requires real Chrome"]
+fn export_pptx_settle_waits_for_delayed_import_before_measuring_title() {
+    let chrome = util::test_chrome_path().expect("Chrome is required for the settle regression");
+    let dir = tempdir().unwrap();
+    fs::create_dir(dir.path().join("layouts")).unwrap();
+    fs::create_dir(dir.path().join("css")).unwrap();
+    let title = r#"<h1 class="title"><slot name="title" accepts="inline" arity="1"></slot></h1>"#;
+    fs::write(
+        dir.path().join("layouts/main.html"),
+        format!(
+            r#"<section>{title}<script>{{
+  const root = document.currentScript.closest('section');
+  (async () => {{
+    await new Promise(r => setTimeout(r, 200));
+    const {{ top }} = await import('data:text/javascript,export%20const%20top%20%3D%20240%3B');
+    root.querySelector('.title').style.top = `${{top}}px`;
+  }})();
+}}</script></section>"#
+        ),
+    )
+    .unwrap();
+    fs::write(dir.path().join("css/theme.css"),
+        ".peitho-slide { position:relative; width:var(--peitho-canvas-width); height:var(--peitho-canvas-height); background:white; color:black; font:24px/30px Arial; } .title { position:absolute; left:80px; top:100px; width:1000px; margin:0; font:inherit; }").unwrap();
+    fs::write(
+        dir.path().join("deck.md"),
+        "---\nlayouts: layouts\ncss: css\n---\n<!-- {\"key\":\"settle\"} -->\n# Settled title\n",
+    )
+    .unwrap();
+    let output = dir.path().join("async.pptx");
+    Command::cargo_bin("peitho")
+        .unwrap()
+        .current_dir(dir.path())
+        .env("PEITHO_CHROME_PATH", &chrome)
+        .timeout(std::time::Duration::from_secs(45))
+        .args(["export", "pptx", "deck.md", "-o"])
+        .arg(&output)
+        .assert()
+        .success();
+    let bytes = fs::read(&output).unwrap();
+    let parts = package_xml(&bytes);
+    assert_eq!(slides(&parts).count(), 1);
+    assert!(slides(&parts).any(|xml| xml.contains("<a:t>Settled title</a:t>")));
+
+    // A static title at the final position must produce identical package bytes.
+    // This also catches an early export that finishes before the delayed mount.
+    let title = title.replace("class=\"title\"", "class=\"title\" style=\"top: 240px\"");
+    fs::write(
+        dir.path().join("layouts/main.html"),
+        format!("<section>{title}</section>"),
+    )
+    .unwrap();
+    let reference = dir.path().join("static.pptx");
+    Command::cargo_bin("peitho")
+        .unwrap()
+        .current_dir(dir.path())
+        .env("PEITHO_CHROME_PATH", &chrome)
+        .timeout(std::time::Duration::from_secs(45))
+        .args(["export", "pptx", "deck.md", "-o"])
+        .arg(&reference)
+        .assert()
+        .success();
+    assert!(
+        bytes == fs::read(reference).unwrap(),
+        "delayed title must export at its final position"
+    );
+}
+
+#[test]
+#[ignore = "requires real Chrome; exercises the 20-second page budget"]
+fn export_pptx_settle_rejects_ticking_layout_with_help_within_budget() {
+    assert_mutating_layout_rejected("interval", "setInterval(tick, 50);", None);
+}
+
+#[test]
+#[ignore = "requires real Chrome and a loopback server; exercises network and page budgets"]
+fn export_pptx_network_timeout_then_ticking_layout_retains_both_help_lines_once() {
+    let server = SettleHttpServer::start(HttpReply::Hold);
+    assert_mutating_layout_rejected(
+        "held-request-and-interval",
+        &format!(
+            "void fetch('{}/pending?token=super-secret#private-fragment'); setInterval(tick, 50);",
+            server.origin
+        ),
+        Some(&server.origin),
+    );
+    let request = server
+        .requests
+        .recv_timeout(Duration::from_secs(1))
+        .unwrap();
+    assert!(
+        request.starts_with("GET /pending?token=super-secret "),
+        "{request}"
+    );
+}
+
+fn settle_wall_clock_bound(page_budgets: u32) -> Duration {
+    peitho::cdp::PPTX_MEASUREMENT_PAGE_TIMEOUT * page_budgets
+        + peitho::cdp::PPTX_QUIET_PERIOD
+        + peitho::cdp::CHROME_STDERR_EOF_TIMEOUT
+        + Duration::from_secs(30)
+}
+
+fn assert_mutating_layout_rejected(driver: &str, schedule: &str, network_origin: Option<&str>) {
+    // 53.5s for DOM-only, 73.5s for held network + DOM. Startup and
+    // slow-runner scheduling get 30s beyond budgets, quiet and stderr EOF.
+    let wall_clock_bound = settle_wall_clock_bound(if network_origin.is_some() { 2 } else { 1 });
+    let chrome = util::test_chrome_path().expect("Chrome is required for the settle timeout");
+    let dir = tempdir().unwrap();
+    write_settle_deck(
+        dir.path(),
+        &format!(
+            r#"<section>
+<h1 class="title"><slot name="title" accepts="inline" arity="1"></slot></h1><p>Clock</p>
+<script>{{
+  const root = document.currentScript.closest('section');
+  const el = root.querySelector('p');
+  const walker = document.createTreeWalker(root.querySelector('.title'), NodeFilter.SHOW_TEXT);
+  let titleText;
+  while ((titleText = walker.nextNode()) && !titleText.data.trim()) {{}}
+  const started = performance.now();
+  let count = 0;
+  const firstTicksMs = [];
+  function record() {{
+    const telemetry = JSON.stringify({{
+      driver: '{driver}', visibilityState: document.visibilityState, tickCount: count,
+      elapsedMs: Math.round(performance.now() - started), firstTicksMs
+    }});
+    root.setAttribute('data-settle-probe', telemetry);
+    // Preserve the inline fragment boundary comments and publish telemetry in
+    // editable text so an unexpected successful export explains what ran.
+    if (titleText) titleText.data = 'Ticking title ' + telemetry;
+    el.textContent = telemetry;
+  }}
+  function tick() {{
+    count++;
+    if (firstTicksMs.length < 8) firstTicksMs.push(Math.round(performance.now() - started));
+    record();
+  }}
+  record();
+  {schedule}
+}}</script></section>"#
+        ),
+        "ticking",
+        "Ticking title [script did not initialize]",
+    );
+    let output = dir.path().join("ticking.pptx");
+    let started = Instant::now();
+    let result = Command::cargo_bin("peitho")
+        .unwrap()
+        .current_dir(dir.path())
+        .env("PEITHO_CHROME_PATH", chrome)
+        .timeout(wall_clock_bound)
+        .args(["export", "pptx", "deck.md", "-o"])
+        .arg(&output)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    let exported_text = if output.exists() {
+        let parts = package_xml(&fs::read(&output).unwrap());
+        slides(&parts)
+            .flat_map(|xml| {
+                let doc = roxmltree::Document::parse(xml).unwrap();
+                doc.descendants()
+                    .filter(|node| {
+                        node.has_tag_name((
+                            "http://schemas.openxmlformats.org/drawingml/2006/main",
+                            "t",
+                        ))
+                    })
+                    .filter_map(|node| node.text().map(str::to_owned))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    } else {
+        vec!["(no exported slide)".into()]
+    };
+    let report = format!("driver: {driver}; elapsed: {:?}; status: {}\nstdout:\n{}\nstderr:\n{stderr}\nexported slide text: {exported_text:?}",
+        started.elapsed(), result.status, String::from_utf8_lossy(&result.stdout));
+    eprintln!("{report}");
+    util::remove_retained_workspace(&stderr);
+    assert!(
+        !result.status.success(),
+        "mutation probe unexpectedly exported\n{report}"
+    );
+    for expected in [
+        "PptxPageUnsettledError:",
+        "was still changing when the 20 second readiness budget plus 500ms quiet period ended",
+        "slide 'ticking' <p>",
+        "the page was still changing when the readiness budget ended",
+        "export needs a full quiet period after the last change",
+    ] {
+        assert!(stderr.contains(expected), "missing {expected:?}\n{report}");
+    }
+    assert!(started.elapsed() < wall_clock_bound, "{report}");
+    assert_eq!(
+        stderr.matches("PPTX network activity did not stop").count(),
+        usize::from(network_origin.is_some()),
+        "{report}"
+    );
+    assert_eq!(
+        stderr
+            .matches("the page was still changing when the readiness budget ended")
+            .count(),
+        1,
+        "{report}"
+    );
+    if let Some(origin) = network_origin {
+        let help = stderr.split_once("help:").expect("terminal help block").1;
+        let note = format!("note: deck: PPTX network activity did not stop within 20 seconds; in-flight URLs: \"{origin}/pending\"; continuing with page measurement");
+        assert_eq!(help.matches(&note).count(), 1, "{report}");
+        for secret in ["super-secret", "private-fragment"] {
+            assert!(!stderr.contains(secret), "{report}");
+        }
+    }
+    assert!(!output.exists(), "{report}");
+}
+
+fn write_settle_deck(dir: &Path, layout: &str, key: &str, title: &str) {
+    fs::create_dir(dir.join("layouts")).unwrap();
+    fs::create_dir(dir.join("css")).unwrap();
+    fs::write(dir.join("layouts/main.html"), layout).unwrap();
+    fs::write(dir.join("css/theme.css"),
+        ".peitho-slide { position:relative; width:var(--peitho-canvas-width); height:var(--peitho-canvas-height); background:white; color:black; font:24px/30px Arial; } .title { position:absolute; left:80px; top:100px; width:1000px; margin:0; font:inherit; }").unwrap();
+    fs::write(
+        dir.join("deck.md"),
+        format!(
+            "---\nlayouts: layouts\ncss: css\n---\n<!-- {{\"key\":\"{key}\"}} -->\n# {title}\n"
+        ),
+    )
+    .unwrap();
+}
+
+enum HttpReply {
+    Delayed(Duration),
+    Hold,
+}
+
+/// One server thread; dropping it releases even the deliberately held socket.
+/// Only ignored Chrome tests call this helper.
+struct SettleHttpServer {
+    origin: String,
+    requests: mpsc::Receiver<String>,
+    stop: mpsc::Sender<()>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl SettleHttpServer {
+    fn start(reply: HttpReply) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let (stop, stopped) = mpsc::channel();
+        let (requests_tx, requests) = mpsc::channel();
+        let thread = thread::spawn(move || {
+            while let Err(mpsc::RecvTimeoutError::Timeout) =
+                stopped.recv_timeout(Duration::from_millis(10))
+            {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(connection) => connection,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Err(error) => panic!("fixture HTTP accept: {error}"),
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0; 1024];
+                while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                    let count = stream.read(&mut buffer).unwrap();
+                    if count == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..count]);
+                    assert!(request.len() <= 16384, "fixture request is too large");
+                }
+                let request = String::from_utf8(request).unwrap();
+                if !request.starts_with("OPTIONS ") {
+                    requests_tx.send(request).unwrap();
+                    match reply {
+                        HttpReply::Delayed(delay) => {
+                            if stopped.recv_timeout(delay).is_ok() {
+                                break;
+                            }
+                        }
+                        HttpReply::Hold => {
+                            let _ = stopped.recv();
+                            break; // keep the socket alive without ever answering
+                        }
+                    }
+                }
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\nAccess-Control-Allow-Private-Network: true\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+            }
+        });
+        Self {
+            origin,
+            requests,
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for SettleHttpServer {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires real Chrome and a loopback HTTP server; response delayed 2 seconds"]
+fn export_pptx_network_waits_for_delayed_fetch_before_measuring_title() {
+    let chrome = util::test_chrome_path().expect("Chrome is required for the network regression");
+    let server = SettleHttpServer::start(HttpReply::Delayed(Duration::from_secs(2)));
+    let dir = tempdir().unwrap();
+    let title = r#"<h1 class="title"><slot name="title" accepts="inline" arity="1"></slot></h1>"#;
+    write_settle_deck(
+        dir.path(),
+        &format!(
+            r#"<section>{title}<script>{{
+      const root = document.currentScript.closest('section');
+      (async () => {{
+        await fetch('{}/delayed');
+        const heading = root.querySelector('.title');
+        heading.style.top = '240px';
+        const walker = document.createTreeWalker(heading, NodeFilter.SHOW_TEXT);
+        let text;
+        while ((text = walker.nextNode()) && !text.data.trim()) {{}}
+        text.data = 'After fetch';
+      }})();
+    }}</script></section>"#,
+            server.origin
+        ),
+        "network",
+        "Before fetch",
+    );
+    let output = dir.path().join("async.pptx");
+    Command::cargo_bin("peitho")
+        .unwrap()
+        .current_dir(dir.path())
+        .env("PEITHO_CHROME_PATH", &chrome)
+        .timeout(Duration::from_secs(45))
+        .args(["export", "pptx", "deck.md", "-o"])
+        .arg(&output)
+        .assert()
+        .success();
+    let request = server
+        .requests
+        .recv_timeout(Duration::from_secs(1))
+        .unwrap();
+    assert!(request.starts_with("GET /delayed "), "{request}");
+    let parts = package_xml(&fs::read(&output).unwrap());
+    assert_eq!(slides(&parts).count(), 1);
+    assert!(parts["ppt/slides/slide1.xml"].contains("<a:t>After fetch</a:t>"));
+    assert!(!parts["ppt/slides/slide1.xml"].contains("Before fetch"));
+
+    // Same final state, supplied statically. Compare slide XML to pin both the
+    // post-fetch text and position, independently of package metadata.
+    fs::write(
+        dir.path().join("layouts/main.html"),
+        format!(
+            "<section>{}</section>",
+            title.replace("class=\"title\"", "class=\"title\" style=\"top:240px\"")
+        ),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("deck.md"),
+        "---\nlayouts: layouts\ncss: css\n---\n<!-- {\"key\":\"network\"} -->\n# After fetch\n",
+    )
+    .unwrap();
+    let reference = dir.path().join("static.pptx");
+    Command::cargo_bin("peitho")
+        .unwrap()
+        .current_dir(dir.path())
+        .env("PEITHO_CHROME_PATH", &chrome)
+        .timeout(Duration::from_secs(45))
+        .args(["export", "pptx", "deck.md", "-o"])
+        .arg(&reference)
+        .assert()
+        .success();
+    let reference = package_xml(&fs::read(reference).unwrap());
+    assert_eq!(
+        parts["ppt/slides/slide1.xml"], reference["ppt/slides/slide1.xml"],
+        "fetch-delayed title must have the static final text and position"
+    );
+}
+
+#[test]
+#[ignore = "requires real Chrome and a loopback HTTP server; takes about 20 seconds for a held request"]
+fn export_pptx_network_timeout_emits_one_note_with_a_stripped_url() {
+    let chrome = util::test_chrome_path().expect("Chrome is required for the network timeout");
+    let server = SettleHttpServer::start(HttpReply::Hold);
+    let dir = tempdir().unwrap();
+    write_settle_deck(
+        dir.path(),
+        &format!(
+            r#"<section>
+      <h1 class="title"><slot name="title" accepts="inline" arity="1"></slot></h1>
+      <script>void fetch('{}/pending?token=super-secret#private-fragment');</script>
+    </section>"#,
+            server.origin
+        ),
+        "network",
+        "Static title",
+    );
+    let wall_clock_bound = settle_wall_clock_bound(1);
+    let started = Instant::now();
+    let result = Command::cargo_bin("peitho")
+        .unwrap()
+        .current_dir(dir.path())
+        .env("PEITHO_CHROME_PATH", &chrome)
+        .env("NO_COLOR", "1")
+        .timeout(wall_clock_bound)
+        .args(["export", "pptx", "deck.md"])
+        .assert()
+        .success();
+    let elapsed = started.elapsed();
+    let request = server
+        .requests
+        .recv_timeout(Duration::from_secs(1))
+        .unwrap();
+    assert!(
+        request.starts_with("GET /pending?token=super-secret "),
+        "{request}"
+    );
+    let stderr = String::from_utf8_lossy(&result.get_output().stderr);
+    let notes = stderr
+        .lines()
+        .filter(|line| line.contains("PPTX network activity did not stop"))
+        .collect::<Vec<_>>();
+    assert_eq!(notes, [format!("note: deck: PPTX network activity did not stop within 20 seconds; in-flight URLs: \"{}/pending\"; continuing with page measurement", server.origin)], "{stderr}");
+    for secret in ["token", "super-secret", "private-fragment"] {
+        assert!(!stderr.contains(secret), "{stderr}");
+    }
+    assert!(
+        elapsed >= Duration::from_secs(20) && elapsed < wall_clock_bound,
+        "{elapsed:?}\n{stderr}"
+    );
+    let parts = package_xml(&fs::read(dir.path().join("deck.pptx")).unwrap());
+    assert!(parts["ppt/slides/slide1.xml"].contains("<a:t>Static title</a:t>"));
 }
 
 #[test]

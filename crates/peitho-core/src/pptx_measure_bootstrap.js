@@ -29,7 +29,7 @@ __PEITHO_MEASURE_JS__
           if (!root.hasAttribute(READY)) throw new Error("PPTX measurement document is not ready");
         };
         // CDP: const api = document[Symbol.for("peitho.pptx.measure")];
-        // await api({ timeoutMs: 30000 }) -> measurement JSON string (unchanged).
+        // await api({ timeoutMs: 30000, quietPeriodMs: 500 }) -> measurement JSON string (unchanged).
         // api.isolateRaster({ key, step, fragment }) -> {key,step,fragment,clip,rect,overflow} JSON;
         // capture PNG with a transparent CDP canvas, then api.restoreRaster() -> null.
         // api.prepareBackground({ key, step }) -> {key,step,clip,diagnostics} JSON.
@@ -54,8 +54,11 @@ __PEITHO_MEASURE_JS__
         // background preparation starts, measure/isolate/restore refuse forever.
         // Other pages may still prepare backgrounds; discard this document last.
         Object.defineProperty(document, Symbol.for("peitho.pptx.measure"), {
-          value: Object.assign(async (options = {}) => {
+          value: Object.assign(async (options) => {
             assertReady();
+            if (options === undefined) {
+              throw new Error("Invalid PPTX quietPeriodMs: expected a finite number greater than 0");
+            }
             return PeithoPptxMeasure.measurePptx(document, options);
           }, {
             isolateRaster: (fragment) => {

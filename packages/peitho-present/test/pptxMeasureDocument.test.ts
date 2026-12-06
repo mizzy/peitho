@@ -6,7 +6,7 @@ import { expect, it } from "vitest";
 // Rust's drift assertion owns this complete document, including both bundles
 // and the actual expansion call. Do not reconstruct its bootstrap here.
 const rustDocument = readFileSync(resolve("test/fixtures/pptx-measure-document.html"), "utf8");
-type CaptureApi = ((options?: { timeoutMs: number }) => Promise<string>) & {
+type CaptureApi = ((options: { timeoutMs: number; quietPeriodMs: number }) => Promise<string>) & {
   isolateRaster(identity: { key: string; step: number; fragment: string }): string;
   restoreRaster(): null;
   prepareBackground(identity: { key: string; step: number }): string;
@@ -46,14 +46,14 @@ it("executes Rust's document: announces once, expands without rerunning scripts,
     expect(pages.map((page) => page.querySelectorAll("[data-reveal-hidden]").length)).toEqual([2, 1, 0]);
     expect(pages.every((page) => page.querySelector("h2:empty + .slot-body") !== null)).toBe(true);
     expect(win.document.querySelector("slot")).toBeNull();
-    const measure = Reflect.get(win.document, Symbol.for("peitho.pptx.measure")) as (options: { timeoutMs: number }) => Promise<string>;
+    const measure = Reflect.get(win.document, Symbol.for("peitho.pptx.measure")) as CaptureApi;
     const capture = measure as CaptureApi;
     expect(() => capture.prepareBackground({ key: "slide", step: 0 })).toThrow(/PptxCaptureStateError.*measurement/i);
     expect(() => capture.isolateRaster({ key: "slide", step: 0, fragment: "body:0" }))
       .toThrow(/PptxCaptureStateError.*measurement/i);
     expect(() => capture.restoreRaster()).toThrow(/PptxCaptureStateError.*measurement/i);
     // Invoke the real embedded measurer; its font timeout also proves option forwarding.
-    await expect(measure({ timeoutMs: 1 })).rejects.toThrow(/font/i);
+    await expect(measure({ timeoutMs: 1, quietPeriodMs: 500 })).rejects.toThrow(/font/i);
     expect(root.hasAttribute("data-peitho-pptx-measure-error")).toBe(true);
   } finally {
     dom.window.close();
@@ -73,8 +73,8 @@ it("Rust's ready signal precedes load completion while its measurement entry poi
     } });
     win.addEventListener("DOMContentLoaded", () => {
       const measure = Reflect.get(win.document, Symbol.for("peitho.pptx.measure")) as
-        (options: { timeoutMs: number }) => Promise<string>;
-      result = measure({ timeoutMs: 20 }).catch((error: unknown) => error);
+        CaptureApi;
+      result = measure({ timeoutMs: 20, quietPeriodMs: 500 }).catch((error: unknown) => error);
       atReady = { state: win.document.readyState,
         ready: win.document.documentElement.getAttribute("data-peitho-pptx-ready"), fontReads: fontStates.length };
     }, { once: true });
@@ -84,6 +84,17 @@ it("Rust's ready signal precedes load completion while its measurement entry poi
     expect(atReady).toEqual({ state: "interactive", ready: "true", fontReads: 0 });
     expect(fontStates).toEqual(["complete"]);
     expect(dom.window.document.documentElement.getAttribute("data-peitho-pptx-ready")).toBe("true");
+  } finally {
+    dom.window.close();
+  }
+});
+
+it.each([undefined, {}])("Rust's measurement entry point explicitly rejects missing quietPeriodMs: %s", async (options) => {
+  const dom = await documentWith();
+  try {
+    const measure = Reflect.get(dom.window.document, Symbol.for("peitho.pptx.measure"));
+    await expect(options === undefined ? measure() : measure(options)).rejects.toThrow(
+      "Invalid PPTX quietPeriodMs: expected a finite number greater than 0");
   } finally {
     dom.window.close();
   }
@@ -129,14 +140,14 @@ it("handles late unhandled rejections as terminal even after readiness", async (
   const dom = await documentWith();
   try {
     const win = dom.window;
-    const measure = Reflect.get(win.document, Symbol.for("peitho.pptx.measure")) as () => Promise<string>;
+    const measure = Reflect.get(win.document, Symbol.for("peitho.pptx.measure")) as CaptureApi;
     const rejection = new win.Event("unhandledrejection");
     Object.defineProperty(rejection, "reason", { value: new win.Error("async layout failed") });
     win.dispatchEvent(rejection);
     win.dispatchEvent(new win.ErrorEvent("error", { message: "secondary failure" }));
     expect(win.document.documentElement.getAttribute("data-peitho-pptx-error")).toBe("async layout failed");
     expect(win.document.documentElement.hasAttribute("data-peitho-pptx-ready")).toBe(false);
-    await expect(measure()).rejects.toThrow("async layout failed");
+    await expect(measure({ timeoutMs: 20, quietPeriodMs: 500 })).rejects.toThrow("async layout failed");
     const capture = measure as CaptureApi;
     expect(() => capture.prepareBackground({ key: "slide", step: 0 })).toThrow("async layout failed");
     expect(() => capture.isolateRaster({ key: "slide", step: 0, fragment: "body:0" })).toThrow("async layout failed");

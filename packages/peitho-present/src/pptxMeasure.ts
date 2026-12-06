@@ -3,7 +3,7 @@
  *
  * - The built bundle is var PeithoPptxMeasure = (() => …)(). Task 7 embeds it
  *   inside its own bootstrap IIFE, then calls
- *   PeithoPptxMeasure.measurePptx(document, { timeoutMs }), which resolves to the
+ *   PeithoPptxMeasure.measurePptx(document, { timeoutMs, quietPeriodMs }), which resolves to the
  *   JSON string. The document's own ready signal means only that announcement
  *   and reveal expansion are done and measurePptx may be called. This module
  *   does not mount or reveal slides; measurePptx itself waits for document load,
@@ -13,7 +13,7 @@
  *   PeithoPptxMeasure.restorePptxRaster(document) -> null;
  *   PeithoPptxMeasure.preparePptxBackground(document, {key, step}) -> string.
  *   CDP uses the callable document[Symbol.for("peitho.pptx.measure")] object:
- *   await api({timeoutMs}); api.isolateRaster({key,step,fragment});
+ *   await api({timeoutMs,quietPeriodMs}); api.isolateRaster({key,step,fragment});
  *   api.restoreRaster(); api.prepareBackground({key,step}). The existing callable
  *   measure shape is unchanged. Isolation JSON is {key,step,fragment,clip,rect,overflow,trim?:true};
  *   background JSON is {key,step,clip,diagnostics:[{key,step,slot,fragment,kind,detail?}]}.
@@ -125,7 +125,11 @@
  *   Further pages may prepare backgrounds, once each; discard the document last.
  *   Capture/state failures never publish a partial result. Reveal-hidden subtrees
  *   stay under stepState's control; only the selected background page is changed.
- * - Document-load, font, and image readiness each use timeoutMs (default 30000).
+ * - Document load uses timeoutMs (default 30000); fonts and images share a second
+ *   timeoutMs budget. DOM settling may extend that budget by quietPeriodMs,
+ *   supplied by Rust. A quiet period is followed by a resource recheck; new work
+ *   requires another quiet period before measurement. Pending resources keep
+ *   their own errors, and only observed changes can cause an unsettled-page error.
  *   Wait for readyState === "complete" (window load), including stylesheets and
  *   their @imports, before forcing layout and reading fonts.ready. Measured slide
  *   images are made eager before waiting. fonts.ready also resolves when a face
@@ -348,7 +352,15 @@ class PptxUnsupportedContentError extends MeasurementError {
   }
 }
 
-export type MeasurePptxOptions = { timeoutMs?: number };
+class PptxPageUnsettledError extends MeasurementError {
+  constructor(timeoutMs: number, quietPeriodMs: number, changes: number, observedMs: number,
+    lastChangeMs: number, lastChange: string) {
+    super(`PptxPageUnsettledError: page was still changing when the ${timeoutMs / 1000} second readiness budget plus ${quietPeriodMs}ms quiet period ended; observed ${changes} DOM change${changes === 1 ? "" : "s"} during the last ${observedMs}ms; last change ${lastChangeMs}ms ago${lastChange}`);
+    this.name = "PptxPageUnsettledError";
+  }
+}
+
+export type MeasurePptxOptions = { timeoutMs?: number; quietPeriodMs: number };
 
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -361,7 +373,7 @@ function terminalError(doc: Document): string | null {
 /** Measure once on demand; a failed document cannot later publish a partial success. */
 export async function measurePptx(
   doc: Document = document,
-  { timeoutMs = 30000 }: MeasurePptxOptions = {}
+  { timeoutMs = 30000, quietPeriodMs }: MeasurePptxOptions
 ): Promise<string> {
   const cleanups: Array<() => void> = [];
   doc.documentElement.removeAttribute(MEASURED);
@@ -372,6 +384,9 @@ export async function measurePptx(
     if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
       throw new Error("Invalid PPTX timeoutMs: expected a finite number greater than 0");
     }
+    if (!Number.isFinite(quietPeriodMs) || quietPeriodMs <= 0) {
+      throw new Error("Invalid PPTX quietPeriodMs: expected a finite number greater than 0");
+    }
     const win = doc.defaultView;
     if (!win) throw new Error("PPTX measurement requires a document with a defaultView");
     const slides = Array.from(doc.querySelectorAll("section.peitho-slide"));
@@ -379,15 +394,8 @@ export async function measurePptx(
       for (const image of slide.querySelectorAll("img")) image.setAttribute("loading", "eager");
     }
     if (doc.readyState !== "complete") await waitForPptxDocument(doc, win, timeoutMs, cleanups);
-    // Force layout before fonts.ready so parsed content initiates its font loads.
-    doc.documentElement.getBoundingClientRect();
-    await Promise.all([
-      waitForPptxFonts(doc, win, timeoutMs, cleanups),
-      ...slides.map((slide) => waitForImages(slide, cleanups, {
-        errorMessage: (src) => `Unable to load image ${src}`,
-        timeout: { ms: timeoutMs, errorMessage: (src) => `Image ${src} timed out after ${timeoutMs}ms` }
-      }))
-    ]);
+    const readinessDeadline = Date.now() + timeoutMs;
+    await waitForPptxSettle(doc, win, timeoutMs, quietPeriodMs, readinessDeadline, cleanups);
     const measurement = new Measurement(doc, win, capturePages).read();
     const error = terminalError(doc);
     if (error !== null) throw new Error(error);
@@ -401,6 +409,99 @@ export async function measurePptx(
     throw error;
   } finally {
     for (const cleanup of cleanups) cleanup();
+  }
+}
+
+async function waitForPptxSettle(
+  doc: Document,
+  win: Window,
+  timeoutMs: number,
+  quietPeriodMs: number,
+  resourceDeadline: number,
+  cleanups: Array<() => void>
+): Promise<void> {
+  let quietTimer: number | undefined;
+  let timeoutTimer: number | undefined;
+  const settleDeadline = resourceDeadline + quietPeriodMs;
+  let observing = false;
+  let observationStarted = 0;
+  let lastChangeAt = 0;
+  let quietSince = 0;
+  let quiet: (() => void) | undefined;
+  let changes = 0;
+  let lastChange = "";
+  const changed = (records: MutationRecord[]): void => {
+    if (records.length === 0) return;
+    changes += records.length;
+    lastChangeAt = quietSince = Date.now();
+    const target = records.at(-1)?.target;
+    const element = target instanceof Element ? target : target?.parentElement;
+    const key = element?.closest("[data-slide-key]")?.getAttribute("data-slide-key");
+    lastChange = element ? ` at ${key ? `slide '${key}' ` : ""}<${element.tagName.toLowerCase()}>` : "";
+    if (quiet) {
+      win.clearTimeout(quietTimer);
+      quietTimer = win.setTimeout(quiet, quietPeriodMs);
+    }
+  };
+  const observer = new MutationObserver(changed);
+  try {
+    for (;;) {
+      const slides = Array.from(doc.querySelectorAll("section.peitho-slide"));
+      const images = slides.flatMap(slide => Array.from(slide.querySelectorAll("img")));
+      // Retain queued authored changes, then drain only our synchronous eager
+      // writes. MutationObserver callbacks cannot interleave this synchronous block.
+      changed(observer.takeRecords());
+      for (const image of images) {
+        if (image.getAttribute("loading") !== "eager") image.setAttribute("loading", "eager");
+      }
+      observer.takeRecords();
+      // Parsed content (including a late mount) may initiate fonts only on layout.
+      doc.documentElement.getBoundingClientRect();
+      const version = changes;
+      const newWork = doc.fonts?.status === "loading" || images.some(image =>
+        !image.complete && (image.hasAttribute("src") || image.currentSrc));
+      const remaining = Math.max(0, resourceDeadline - Date.now());
+      // Never race resource errors with the DOM deadline: an unloaded image or
+      // font must identify itself, even if mutations consumed the quiet window.
+      await Promise.all([
+        waitForPptxFonts(doc, win, remaining, timeoutMs, cleanups),
+        ...slides.map(slide => waitForImages(slide, cleanups, {
+          errorMessage: src => `Unable to load image ${src}`,
+          timeout: { ms: remaining, errorMessage: src => `Image ${src} timed out after ${timeoutMs}ms` }
+        }))
+      ]);
+      if (!observing) {
+        // Entry-point mutations (including eager image attributes) are over.
+        // Observation starts after initial readiness, before any measurement probes.
+        observer.observe(doc, { childList: true, attributes: true, characterData: true, subtree: true });
+        observing = true;
+        observationStarted = quietSince = Date.now();
+      } else if (newWork || changes !== version) {
+        quietSince = Date.now();
+      }
+      const quietRemaining = Math.max(0, quietPeriodMs - (Date.now() - quietSince));
+      if (quietRemaining === 0) return;
+      if (Date.now() >= settleDeadline) {
+        if (changes > 0) throw new PptxPageUnsettledError(timeoutMs, quietPeriodMs, changes,
+          Date.now() - observationStarted, Date.now() - lastChangeAt, lastChange);
+        return;
+      }
+      await new Promise<void>((resolve) => {
+        quiet = resolve;
+        quietTimer = win.setTimeout(resolve, quietRemaining);
+        // Recheck pending resources at their own deadline even while a script
+        // continuously resets the DOM quiet timer.
+        const wakeDeadline = Date.now() < resourceDeadline ? resourceDeadline : settleDeadline;
+        timeoutTimer = win.setTimeout(resolve, Math.max(0, wakeDeadline - Date.now()));
+      });
+      quiet = undefined;
+      win.clearTimeout(quietTimer);
+      win.clearTimeout(timeoutTimer);
+    }
+  } finally {
+    observer.disconnect();
+    win.clearTimeout(quietTimer);
+    win.clearTimeout(timeoutTimer);
   }
 }
 
@@ -434,7 +535,8 @@ function waitForPptxDocument(
 async function waitForPptxFonts(
   doc: Document,
   win: Window,
-  timeoutMs: number,
+  remainingMs: number,
+  configuredTimeoutMs: number,
   cleanups: Array<() => void>
 ): Promise<void> {
   if (!doc.fonts) throw new Error("PPTX measurement requires document.fonts");
@@ -446,8 +548,8 @@ async function waitForPptxFonts(
       doc.fonts.ready,
       new Promise<never>((_, reject) => {
         timer = win.setTimeout(() => {
-          reject(new Error(`document.fonts.ready timed out after ${timeoutMs}ms`));
-        }, timeoutMs);
+          reject(new Error(`document.fonts.ready timed out after ${configuredTimeoutMs}ms`));
+        }, remainingMs);
       })
     ]);
   } finally {

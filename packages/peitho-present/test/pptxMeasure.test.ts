@@ -2,13 +2,34 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { mainMeasurementCases } from "./pptxMainCases";
 import { afterAll, afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { PptxMeasurement } from "../../../bindings/PptxMeasurement";
-let measurePptx: typeof import("../src/pptxMeasure")["measurePptx"];
+type TestMeasureOptions = { timeoutMs?: number; quietPeriodMs?: number };
+type TestMeasure = (doc?: Document, options?: TestMeasureOptions) => Promise<string>;
+let measurePptx: TestMeasure;
 const mainSource = process.env.PPTX_MAIN_MEASURE_SOURCE;
 
 beforeEach(async () => {
   vi.resetModules();
-  ({ measurePptx } = mainSource ? await import(mainSource) : await import("../src/pptxMeasure"));
+  const api = mainSource ? await import(mainSource) : await import("../src/pptxMeasure");
+  measurePptx = withMeasurementTimers(api.measurePptx);
 });
+
+// Existing geometry/capture cases advance readiness without spending wall time.
+// Readiness cases install their own fake timers and control every tick themselves.
+function withMeasurementTimers(measure: typeof import("../src/pptxMeasure")["measurePptx"]): TestMeasure {
+  return async (doc = document, options = {}) => {
+    const measureOptions = { quietPeriodMs: 500, ...options };
+    if (vi.isFakeTimers()) return measure(doc, measureOptions);
+    vi.useFakeTimers();
+    try {
+      const result = measure(doc, measureOptions);
+      void result.catch(() => {});
+      await vi.advanceTimersByTimeAsync(measureOptions.quietPeriodMs);
+      return await result;
+    } finally {
+      vi.useRealTimers();
+    }
+  };
+}
 
 const fontsDescriptor = Object.getOwnPropertyDescriptor(document, "fonts");
 const rangeDescriptor = Object.getOwnPropertyDescriptor(Range.prototype, "getClientRects");
@@ -258,7 +279,8 @@ async function measured(options?: { timeoutMs?: number }): Promise<PptxMeasureme
 // by clearing attributes, even though vitest reuses its jsdom document.
 async function captureApi() {
   vi.resetModules();
-  return import("../src/pptxMeasure");
+  const api = await import("../src/pptxMeasure");
+  return { ...api, measurePptx: withMeasurementTimers(api.measurePptx) };
 }
 
 function captureRules(): string {
@@ -4158,6 +4180,346 @@ it("excludes reveal-hidden ranges from inline geometry and runs", async () => {
     h: 30 }, content: { paragraphs: [{ runs: [{ text: "visible" }] }] } });
 });
 
+it("settles after exactly one quiet period without counting its own measurement mutations", async () => {
+  vi.useFakeTimers();
+  layout(); fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">Title</p>');
+  const observe = vi.spyOn(MutationObserver.prototype, "observe");
+  const disconnect = vi.spyOn(MutationObserver.prototype, "disconnect");
+  const result = measured();
+  await vi.advanceTimersByTimeAsync(499);
+  expect(document.documentElement.hasAttribute("data-peitho-pptx-measured")).toBe(false);
+  await vi.advanceTimersByTimeAsync(1);
+  expect((await result).pages[0].slots[0].fragments[0].content).toMatchObject({
+    paragraphs: [{ runs: [{ text: "Title" }] }]
+  });
+  expect(observe).toHaveBeenCalledWith(document, {
+    childList: true, attributes: true, characterData: true, subtree: true
+  });
+  expect(disconnect).toHaveBeenCalledOnce();
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it.each(["attributes", "characterData", "childList", "outside-slide"])(
+  "restarts the quiet period on a %s mutation", async (kind) => {
+    vi.useFakeTimers();
+    layout();
+    const slide = fixture("<p>Title</p>");
+    const paragraph = slide.querySelector("p")!;
+    const outside = document.createElement("style");
+    const disconnect = vi.spyOn(MutationObserver.prototype, "disconnect");
+    const result = measured();
+    await vi.advanceTimersByTimeAsync(200);
+    if (kind === "attributes") paragraph.setAttribute("class", "mounted");
+    else if (kind === "characterData") paragraph.firstChild!.nodeValue = "Mounted";
+    else if (kind === "childList") paragraph.append("Mounted");
+    else document.head.append(outside);
+    await vi.advanceTimersByTimeAsync(499);
+    expect(document.documentElement.hasAttribute("data-peitho-pptx-measured")).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    await result;
+    outside.remove();
+    expect(disconnect).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  }
+);
+
+it.each(["image", "font"])("awaits a late %s and starts another quiet period", async (kind) => {
+  vi.useFakeTimers();
+  const browser = layout();
+  const slide = fixture("");
+  const disconnect = vi.spyOn(MutationObserver.prototype, "disconnect");
+  let finish!: () => void;
+  const fonts = { status: "loaded", ready: Promise.resolve() };
+  Object.defineProperty(document, "fonts", { configurable: true, value: fonts });
+  const result = measured();
+  await vi.advanceTimersByTimeAsync(200);
+  if (kind === "image") {
+    const image = document.createElement("img");
+    image.src = "assets/late.png";
+    browser.image(image, false);
+    slide.append(image);
+    finish = () => { browser.image(image, true); image.dispatchEvent(new Event("load")); };
+  } else {
+    slide.append("Mounted");
+    fonts.status = "loading";
+    fonts.ready = new Promise<void>(resolve => { finish = () => { fonts.status = "loaded"; resolve(); }; });
+  }
+  await vi.advanceTimersByTimeAsync(700);
+  expect(document.documentElement.hasAttribute("data-peitho-pptx-measured")).toBe(false);
+  finish();
+  await vi.advanceTimersByTimeAsync(499);
+  expect(document.documentElement.hasAttribute("data-peitho-pptx-measured")).toBe(false);
+  await vi.advanceTimersByTimeAsync(1);
+  await result;
+  expect(disconnect).toHaveBeenCalledOnce();
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it.each(["interval", "animation-frame", "promise"])("rejects a never-settling %s page within the budget with its last slide and tag", async (driver) => {
+  vi.useFakeTimers();
+  layout();
+  const slide = fixture("<p>Tick</p>");
+  const paragraph = slide.querySelector("p")!;
+  const disconnect = vi.spyOn(MutationObserver.prototype, "disconnect");
+  const result = measurePptx(document, { timeoutMs: 1200 }).catch((error: unknown) => error);
+  let active = true;
+  const tick = (): void => { paragraph.textContent = String(Date.now()); };
+  const frame = (): void => { if (active) { tick(); window.requestAnimationFrame(frame); } };
+  // A yielding promise chain keeps microtask-authored mutations running while
+  // allowing readiness's timers to fire, like an async layout/fetch loop.
+  const promise = async (): Promise<void> => {
+    while (active) {
+      await new Promise(resolve => window.setTimeout(resolve, 10));
+      await Promise.resolve();
+      if (active) tick();
+    }
+  };
+  const ticking = driver === "interval" ? window.setInterval(tick, 50) : undefined;
+  if (driver === "animation-frame") window.requestAnimationFrame(frame);
+  if (driver === "promise") void promise();
+  await vi.advanceTimersByTimeAsync(1699);
+  expect(document.documentElement.hasAttribute("data-peitho-pptx-measure-error")).toBe(false);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(await result).toMatchObject({
+    name: "PptxPageUnsettledError",
+    message: expect.stringMatching(/PptxPageUnsettledError:.*was still changing when the 1.2 second readiness budget plus 500ms quiet period ended; observed \d+ DOM changes during the last 1700ms; last change \d+ms ago at slide 'intro' <p>/)
+  });
+  active = false;
+  window.clearInterval(ticking);
+  await vi.advanceTimersByTimeAsync(50);
+  expect(disconnect).toHaveBeenCalledOnce();
+  expect(document.documentElement.hasAttribute("data-peitho-pptx-measured")).toBe(false);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it("reports one late change accurately after resources use most of the budget", async () => {
+  vi.useFakeTimers();
+  layout();
+  const slide = fixture("<p>Before</p>");
+  let finish!: () => void;
+  Object.defineProperty(document, "fonts", { configurable: true, value: {
+    ready: new Promise<void>(resolve => { finish = resolve; })
+  } });
+  const result = measurePptx(document, { timeoutMs: 1000 }).catch((error: unknown) => error);
+  await vi.advanceTimersByTimeAsync(900);
+  finish();
+  await vi.advanceTimersByTimeAsync(450);
+  slide.querySelector("p")!.firstChild!.nodeValue = "After";
+  await vi.advanceTimersByTimeAsync(150);
+  expect(await result).toMatchObject({
+    name: "PptxPageUnsettledError",
+    message: "PptxPageUnsettledError: page was still changing when the 1 second readiness budget plus 500ms quiet period ended; observed 1 DOM change during the last 600ms; last change 150ms ago at slide 'intro' <p>"
+  });
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it.each(["font", "image"].flatMap(kind => [600, 999].map(readyAt => ({ kind, readyAt }))))(
+  "allows $kind ready at $readyAt ms without mutations a full quiet period", async ({ kind, readyAt }) => {
+  vi.useFakeTimers();
+  const browser = layout();
+  const slide = fixture(kind === "image" ? '<img src="assets/pending.png">' : "");
+  let finish!: () => void;
+  if (kind === "font") {
+    Object.defineProperty(document, "fonts", { configurable: true, value: {
+      ready: new Promise<void>(resolve => { finish = resolve; })
+    } });
+  } else {
+    const image = slide.querySelector("img")!;
+    browser.image(image, false);
+    finish = () => { browser.image(image, true); image.dispatchEvent(new Event("load")); };
+  }
+  const disconnect = vi.spyOn(MutationObserver.prototype, "disconnect");
+  const result = measured({ timeoutMs: 1000 });
+  void result.catch(() => {});
+  await vi.advanceTimersByTimeAsync(readyAt);
+  finish();
+  await vi.advanceTimersByTimeAsync(499);
+  expect(document.documentElement.hasAttribute("data-peitho-pptx-measure-error")).toBe(false);
+  expect(document.documentElement.hasAttribute("data-peitho-pptx-measured")).toBe(false);
+  await vi.advanceTimersByTimeAsync(1);
+  expect((await result).pages).toHaveLength(1);
+  expect(disconnect).toHaveBeenCalledOnce();
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it("uses the supplied quiet period for a static page", async () => {
+  vi.useFakeTimers();
+  layout(); fixture("");
+  const result = measurePptx(document, { quietPeriodMs: 75 });
+  await vi.advanceTimersByTimeAsync(74);
+  expect(document.documentElement.hasAttribute("data-peitho-pptx-measured")).toBe(false);
+  await vi.advanceTimersByTimeAsync(1);
+  await result;
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it("accepts a final mutation whose quiet window ends exactly at the combined deadline", async () => {
+  vi.useFakeTimers();
+  layout();
+  const slide = fixture("<p>Before</p>");
+  const result = measured({ timeoutMs: 1000 });
+  // Keep mutating until the resource deadline, then stop for the full 500ms.
+  const ticking = window.setInterval(() => { slide.querySelector("p")!.textContent = String(Date.now()); }, 50);
+  await vi.advanceTimersByTimeAsync(1000);
+  window.clearInterval(ticking);
+  await vi.advanceTimersByTimeAsync(499);
+  expect(document.documentElement.hasAttribute("data-peitho-pptx-measured")).toBe(false);
+  await vi.advanceTimersByTimeAsync(1);
+  await result;
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it.each([undefined, 0, -1, Number.NaN, Number.POSITIVE_INFINITY, "500"])(
+  "rejects a missing or invalid quietPeriodMs before waiting: %s", async (quietPeriodMs) => {
+    vi.useFakeTimers();
+    layout(); fixture("");
+    await expect(measurePptx(document, { quietPeriodMs: quietPeriodMs as number })).rejects.toThrow(
+      "Invalid PPTX quietPeriodMs: expected a finite number greater than 0");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+it("preserves the Error subclass name in the committed measurement bundle", async () => {
+  vi.useFakeTimers();
+  layout();
+  const slide = fixture("<p>Tick</p>");
+  const source = readFileSync("dist/pptx-measure.js", "utf8");
+  const api = new Function(`${source}; return PeithoPptxMeasure;`)() as {
+    measurePptx: typeof import("../src/pptxMeasure")["measurePptx"]
+  };
+  const result = withMeasurementTimers(api.measurePptx)(document, { timeoutMs: 150, quietPeriodMs: 75 })
+    .catch((error: unknown) => error);
+  const ticking = window.setInterval(() => { slide.querySelector("p")!.textContent = String(Date.now()); }, 10);
+  await vi.advanceTimersByTimeAsync(225);
+  window.clearInterval(ticking);
+  const error = await result;
+  expect(error).toBeInstanceOf(Error);
+  expect(error).toMatchObject({ name: "PptxPageUnsettledError" });
+  expect((error as Error).constructor.name).toBe("PptxPageUnsettledError");
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it.each(["error", "timeout"])("disconnects and removes late image listeners on %s", async (kind) => {
+  vi.useFakeTimers();
+  const browser = layout();
+  const slide = fixture("");
+  const disconnect = vi.spyOn(MutationObserver.prototype, "disconnect");
+  const result = measurePptx(document, { timeoutMs: 1200 }).catch((error: unknown) => error);
+  await vi.advanceTimersByTimeAsync(200);
+  const image = document.createElement("img");
+  image.src = "assets/late.png";
+  browser.image(image, false);
+  const remove = vi.spyOn(image, "removeEventListener");
+  slide.append(image);
+  await vi.advanceTimersByTimeAsync(500);
+  if (kind === "error") image.dispatchEvent(new Event("error"));
+  else await vi.advanceTimersByTimeAsync(500);
+  expect(await result).toMatchObject({ message: expect.stringContaining(
+    kind === "error" ? "Unable to load image" : `Image ${image.src} timed out after 1200ms`) });
+  expect(remove).toHaveBeenCalledWith("load", expect.any(Function));
+  expect(remove).toHaveBeenCalledWith("error", expect.any(Function));
+  expect(disconnect).toHaveBeenCalledOnce();
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it("makes a late lazy image eager without adding a page mutation or another quiet period", async () => {
+  vi.useFakeTimers();
+  const browser = layout();
+  const slide = fixture("");
+  const result = measured({ timeoutMs: 1000 });
+  void result.catch(() => {});
+  await vi.advanceTimersByTimeAsync(100);
+  const image = document.createElement("img");
+  image.src = "assets/below-viewport.png";
+  image.setAttribute("loading", "lazy");
+  browser.image(image, false);
+  browser.boxes.set(image, rect(0, 10000, 100, 100));
+  slide.append(image);
+  await vi.advanceTimersByTimeAsync(500);
+  expect(image.getAttribute("loading")).toBe("eager");
+  browser.image(image, true);
+  image.dispatchEvent(new Event("load"));
+  await vi.advanceTimersByTimeAsync(500);
+  await result;
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it("does not restart settling for its own eager write on an already loaded late image", async () => {
+  vi.useFakeTimers();
+  const browser = layout();
+  const slide = fixture("");
+  const result = measured({ timeoutMs: 1000 });
+  await vi.advanceTimersByTimeAsync(100);
+  const image = document.createElement("img");
+  image.src = "assets/cached.png";
+  image.setAttribute("loading", "lazy");
+  browser.image(image, true);
+  slide.append(image);
+  await vi.advanceTimersByTimeAsync(499);
+  expect(document.documentElement.hasAttribute("data-peitho-pptx-measured")).toBe(false);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(image.getAttribute("loading")).toBe("eager");
+  await result;
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it("names a late font that never becomes ready instead of blaming page mutations", async () => {
+  vi.useFakeTimers();
+  layout();
+  const slide = fixture("");
+  const fonts = { status: "loaded", ready: Promise.resolve() };
+  Object.defineProperty(document, "fonts", { configurable: true, value: fonts });
+  const result = measurePptx(document, { timeoutMs: 1200 }).catch((error: unknown) => error);
+  await vi.advanceTimersByTimeAsync(200);
+  fonts.status = "loading";
+  fonts.ready = new Promise(() => {});
+  slide.append("Mount starts a font load");
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(await result).toMatchObject({ name: "Error", message: "document.fonts.ready timed out after 1200ms" });
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it.each(["font", "image"])("reports an unloaded late %s even while mutations prevent every quiet window", async (kind) => {
+  vi.useFakeTimers();
+  const browser = layout();
+  const slide = fixture("<p>Tick</p>");
+  const fonts = { status: "loaded", ready: Promise.resolve() };
+  Object.defineProperty(document, "fonts", { configurable: true, value: fonts });
+  const result = measurePptx(document, { timeoutMs: 1200 }).catch((error: unknown) => error);
+  const ticking = window.setInterval(() => { slide.querySelector("p")!.textContent = String(Date.now()); }, 50);
+  await vi.advanceTimersByTimeAsync(200);
+  let expected: string;
+  if (kind === "image") {
+    const image = document.createElement("img");
+    image.src = "assets/never.png";
+    browser.image(image, false);
+    slide.append(image);
+    expected = `Image ${image.src} timed out after 1200ms`;
+  } else {
+    fonts.status = "loading";
+    fonts.ready = new Promise(() => {});
+    expected = "document.fonts.ready timed out after 1200ms";
+  }
+  await vi.advanceTimersByTimeAsync(1001);
+  window.clearInterval(ticking);
+  expect(await result).toMatchObject({ name: "Error", message: expected });
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it("disconnects before measurement reads, including a failed measurement", async () => {
+  vi.useFakeTimers();
+  layout(); fixture("");
+  const disconnect = vi.spyOn(MutationObserver.prototype, "disconnect");
+  vi.mocked(window.getComputedStyle).mockImplementation(() => {
+    expect(disconnect).toHaveBeenCalledOnce();
+    throw new Error("measurement read failed");
+  });
+  const result = measurePptx(document).catch((error: unknown) => error);
+  await vi.advanceTimersByTimeAsync(500);
+  expect(await result).toMatchObject({ message: expect.stringContaining("measurement read failed") });
+  expect(disconnect).toHaveBeenCalledOnce();
+  expect(vi.getTimerCount()).toBe(0);
+});
+
 it.each(["loading", "interactive"] as const)(
   "waits for the document to finish loading before fonts and geometry (%s)", async (initialState) => {
     vi.useFakeTimers();
@@ -4179,10 +4541,11 @@ it.each(["loading", "interactive"] as const)(
     };
     state.mockReturnValue("complete");
     window.dispatchEvent(new Event("load"));
+    await vi.advanceTimersByTimeAsync(500);
     await result;
 
     expect(beforeLoad).toEqual({ fonts: 0, geometry: 0, measured: false });
-    expect(fontReady).toHaveBeenCalledOnce();
+    expect(fontReady).toHaveBeenCalledTimes(2);
     expect(document.documentElement.getAttribute("data-peitho-pptx-measured")).toBe("true");
     expect(remove).toHaveBeenCalledWith("load", expect.any(Function));
     expect(vi.getTimerCount()).toBe(0);
@@ -4194,7 +4557,9 @@ it("does not wait for another load event when the document is already complete",
   layout(); fixture("");
   vi.spyOn(document, "readyState", "get").mockReturnValue("complete");
   const add = vi.spyOn(window, "addEventListener");
-  await measured();
+  const result = measured();
+  await vi.advanceTimersByTimeAsync(500);
+  await result;
   expect(add.mock.calls.some(([event]) => event === "load")).toBe(false);
   expect(vi.getTimerCount()).toBe(0);
 });
@@ -4208,7 +4573,9 @@ it("rechecks document completion after installing the load listener", async () =
     add(...args);
     if (args[0] === "load") state.mockReturnValue("complete");
   });
-  await measured();
+  const result = measured();
+  await vi.advanceTimersByTimeAsync(500);
+  await result;
   expect(state).toHaveReturnedWith("complete");
   expect(vi.getTimerCount()).toBe(0);
 });
@@ -4425,7 +4792,10 @@ it("starts every slide image eagerly before waiting and ignores images outside m
   const result = measured();
   expect(Array.from(images, (image) => image.getAttribute("loading"))).toEqual(["eager", "eager"]);
   expect(outside.getAttribute("loading")).toBe("lazy");
-  for (const image of images) image.dispatchEvent(new Event("load"));
+  for (const image of images) {
+    browser.image(image, true);
+    image.dispatchEvent(new Event("load"));
+  }
   await result;
 });
 

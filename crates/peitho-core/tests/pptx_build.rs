@@ -15,7 +15,7 @@ use peitho_core::pptx::{
     capture::{
         BackgroundCapture, BackgroundPng, CaptureDiagnostic, CaptureExecutionError,
         CaptureExecutor, CapturePlan, DiagnosticKind, FontProbe, FontProbeReport, PlannedCapture,
-        RasterCapture, RasterPng,
+        PreMeasurementDiagnostic, RasterCapture, RasterPng,
     },
     measure::{validate_measurement, MeasuredContent, MeasurementLocation, PptxMeasurement},
     ImageBytes,
@@ -94,11 +94,47 @@ fn assemble(capture: &PlannedCapture<'_>) -> pptx::PptxOutput {
     pptx::build(&ImageBytes::load(capture, m::read_image_bytes).unwrap()).unwrap()
 }
 
+#[test]
+fn pptx_readiness_note_reaches_the_output_and_uses_the_builders_deduplication() {
+    let (deck, measured) = mixed_deck();
+    let diagnostic = PreMeasurementDiagnostic::NetworkIdleTimeout {
+        budget: std::time::Duration::from_secs(20),
+        in_flight_urls: vec!["https://example.test/pending".into()],
+    };
+    let output = execute_fixture_with_diagnostics(
+        &deck,
+        &measured,
+        [diagnostic.clone(), diagnostic.clone()],
+    );
+    let diagnostic = CaptureDiagnostic::from(diagnostic);
+    assert_eq!(output.diagnostics.first(), Some(&diagnostic));
+    assert_eq!(
+        output
+            .diagnostics
+            .iter()
+            .filter(|item| **item == diagnostic)
+            .count(),
+        1
+    );
+    assert_eq!(output.bytes, execute_fixture(&deck, &measured).bytes);
+}
+
 fn execute_fixture(
     deck: &peitho_core::Deck<peitho_core::Rendered>,
     measured: &PptxMeasurement,
 ) -> pptx::PptxOutput {
+    execute_fixture_with_diagnostics(deck, measured, [])
+}
+
+fn execute_fixture_with_diagnostics(
+    deck: &peitho_core::Deck<peitho_core::Rendered>,
+    measured: &PptxMeasurement,
+    diagnostics: impl IntoIterator<Item = PreMeasurementDiagnostic>,
+) -> pptx::PptxOutput {
     let plan = CapturePlan::new(validate_measurement(deck, measured).unwrap(), 1.0).unwrap();
+    let plan = diagnostics.into_iter().fold(plan, |plan, diagnostic| {
+        plan.with_pre_measurement_diagnostic(Some(diagnostic))
+    });
     let mut executor = FixtureCapture {
         results: m::capture_results(&plan),
         phases: vec![],
@@ -155,6 +191,88 @@ impl CaptureExecutor for FixtureCapture {
             .backgrounds
             .remove(&background.id)
             .ok_or_else(|| std::io::Error::other("missing background"))
+    }
+}
+
+#[test]
+fn pptx_raster_only_slot_with_an_empty_step_exports_only_visible_content() {
+    assert_reveal_only_content_exports(
+        "- Marked.",
+        json!({"kind":"raster","reason":{"kind":"fragment","reason":{"kind":"embeddedElement","tag":"svg"}}}),
+    );
+}
+
+#[test]
+fn pptx_math_only_slot_with_an_empty_step_exports_only_visible_content() {
+    assert_reveal_only_content_exports("```math\nx^2\n```", json!({"kind":"raster"}));
+}
+
+fn assert_reveal_only_content_exports(body: &str, content: serde_json::Value) {
+    let (deck, measured) = m::reveal_only_body(body, content);
+    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let rasters: Vec<_> = plan
+        .operations()
+        .filter_map(|operation| match operation {
+            pptx::capture::CaptureOperation::Raster(raster) => Some(raster),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rasters.len(), 1);
+    assert_eq!(rasters[0].id.step, 1);
+    assert_eq!(rasters[0].id.fragment, "body:0");
+    let capture = captured(&deck, &measured, |results| {
+        for background in results.backgrounds.values_mut() {
+            background.diagnostics.clear();
+        }
+    })
+    .unwrap();
+    let output = assemble(&capture);
+    support::assert_package_valid(&output.bytes).unwrap();
+    for (slide, pictures) in [(1, 0), (2, 1)] {
+        let xml = part(&output.bytes, &format!("ppt/slides/slide{slide}.xml"));
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        assert_eq!(
+            doc.descendants().filter(|n| n.has_tag_name("pic")).count(),
+            pictures
+        );
+        assert_eq!(
+            doc.descendants()
+                .filter(|n| n.has_tag_name("txBody"))
+                .count(),
+            1
+        );
+        assert!(!xml.contains("name=\"body\""));
+    }
+    assert!(!part(&output.bytes, "ppt/slideLayouts/slideLayout1.xml").contains("name=\"body\""));
+    assert!(!output.diagnostics.iter().any(|d| matches!(&d.kind,
+        DiagnosticKind::UnfilledSlot { slot, .. } if slot == "body")));
+}
+
+#[test]
+fn pptx_text_slot_with_an_empty_step_keeps_existing_bytes() {
+    use sha2::{Digest, Sha256};
+    // Captured before the empty-slot geometry fix, for both frame decisions.
+    for inherits in [false, true] {
+        let (deck, mut measured) = m::reveal_only_body("Later.", m::text("Later."));
+        if inherits {
+            measured.pages[0].slots[1].frame.as_mut().unwrap().y = 52.25;
+        }
+        let capture = captured(&deck, &measured, |results| {
+            for background in results.backgrounds.values_mut() {
+                background.diagnostics.clear();
+            }
+        })
+        .unwrap();
+        let output = assemble(&capture);
+        support::assert_package_valid(&output.bytes).unwrap();
+        let hash: String = Sha256::digest(&output.bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(
+            hash,
+            "be91df8f3e8c4bc1405f2ae0c2ccbebff5aeb14d849c365971c830b475e3d7ca"
+        );
     }
 }
 
@@ -758,6 +876,7 @@ fn pptx_build_fixture_matrix_covers_every_diagnostic_kind() {
         };
     }
     diagnostic_kinds! {
+        DiagnosticKind::NetworkIdleTimeout { .. } => "NetworkIdleTimeout",
         DiagnosticKind::AdjacentOrderedLists => "AdjacentOrderedLists",
         DiagnosticKind::ListLevelClamped { .. } => "ListLevelClamped",
         DiagnosticKind::ForbiddenXmlCharacters { .. } => "ForbiddenXmlCharacters",
@@ -954,6 +1073,16 @@ fn pptx_build_fixture_matrix_covers_every_diagnostic_kind() {
             }
         }
     }
+    let (deck, measured) = mixed_deck();
+    let output = execute_fixture_with_diagnostics(
+        &deck,
+        &measured,
+        [PreMeasurementDiagnostic::NetworkIdleTimeout {
+            budget: std::time::Duration::from_secs(20),
+            in_flight_urls: vec!["https://example.test/pending".into()],
+        }],
+    );
+    seen.extend(output.diagnostics.iter().map(|d| kind_name(&d.kind)));
     let (deck, measured) = inline_slot_raster_fixture();
     let output = assemble(
         &captured(&deck, &measured, |results| {

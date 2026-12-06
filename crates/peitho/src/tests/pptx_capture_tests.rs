@@ -198,11 +198,12 @@ fn pptx_paragraph_columns_preserve_chrome_anchors() {
                 deadline,
             )?;
             client.page_enable(deadline)?;
-            client.page_navigate(&url, deadline)?;
-            cdp::wait_for_pptx_ready(client, deadline)?;
-            let json: String = client.evaluate_json(
-                "document[Symbol.for('peitho.pptx.measure')]({timeoutMs:30000})",
-                deadline,
+            let mut tracking = client.enable_network_tracking(deadline)?;
+            tracking.page_navigate(&url, deadline)?;
+            cdp::wait_for_pptx_ready(&mut tracking, deadline)?;
+            let json: String = cdp::measure_pptx(
+                tracking.wait_for_idle(cdp::pptx_operation_deadline(CHROME_ONE_SHOT_TIMEOUT))?,
+                cdp::pptx_operation_deadline(CHROME_ONE_SHOT_TIMEOUT),
             )?;
             let measured: PptxMeasurement = serde_json::from_str(&json).into_diagnostic()?;
             let chrome_anchors = chrome_paragraph_anchors(client, deadline)?;
@@ -525,12 +526,10 @@ fn pptx_mixed_slots_preserve_chrome_frames_anchors_and_source_order() {
                 deadline,
             )?;
             client.page_enable(deadline)?;
-            client.page_navigate(&url, deadline)?;
-            cdp::wait_for_pptx_ready(client, deadline)?;
-            let json: String = client.evaluate_json(
-                "document[Symbol.for('peitho.pptx.measure')]({timeoutMs:30000})",
-                deadline,
-            )?;
+            let mut tracking = client.enable_network_tracking(deadline)?;
+            tracking.page_navigate(&url, deadline)?;
+            cdp::wait_for_pptx_ready(&mut tracking, deadline)?;
+            let json: String = cdp::measure_pptx(tracking.wait_for_idle(cdp::pptx_operation_deadline(CHROME_ONE_SHOT_TIMEOUT))?, cdp::pptx_operation_deadline(CHROME_ONE_SHOT_TIMEOUT))?;
             let measured: PptxMeasurement = serde_json::from_str(&json).into_diagnostic()?;
             let fitted = measured.pages[0]
                 .slots
@@ -931,11 +930,12 @@ fn pptx_tour_collapsed_header_rule_stays_native_on_both_facing_sides() {
                 deadline,
             )?;
             client.page_enable(deadline)?;
-            client.page_navigate(&url, deadline)?;
-            cdp::wait_for_pptx_ready(client, deadline)?;
-            let json: String = client.evaluate_json(
-                "document[Symbol.for('peitho.pptx.measure')]({timeoutMs:30000})",
-                deadline,
+            let mut tracking = client.enable_network_tracking(deadline)?;
+            tracking.page_navigate(&url, deadline)?;
+            cdp::wait_for_pptx_ready(&mut tracking, deadline)?;
+            let json: String = cdp::measure_pptx(
+                tracking.wait_for_idle(cdp::pptx_operation_deadline(CHROME_ONE_SHOT_TIMEOUT))?,
+                cdp::pptx_operation_deadline(CHROME_ONE_SHOT_TIMEOUT),
             )?;
             let measured: PptxMeasurement = serde_json::from_str(&json).into_diagnostic()?;
             let index = measured
@@ -1294,16 +1294,17 @@ fn capture_pixels(
         deadline,
     )?;
     client.page_enable(deadline)?;
-    client.page_navigate(url, deadline)?;
-    cdp::wait_for_pptx_ready(client, deadline)?;
-    client.ensure_status_succeeded(
+    let mut tracking = client.enable_network_tracking(deadline)?;
+    tracking.page_navigate(url, deadline)?;
+    cdp::wait_for_pptx_ready(&mut tracking, deadline)?;
+    tracking.ensure_status_succeeded(
         "document.documentElement.getAttribute('data-peitho-pptx-error')",
         "PPTX initialization",
         deadline,
     )?;
-    let json: String = client.evaluate_json(
-        "document[Symbol.for('peitho.pptx.measure')]({timeoutMs:30000})",
-        deadline,
+    let json: String = cdp::measure_pptx(
+        tracking.wait_for_idle(cdp::pptx_operation_deadline(CHROME_ONE_SHOT_TIMEOUT))?,
+        cdp::pptx_operation_deadline(CHROME_ONE_SHOT_TIMEOUT),
     )?;
     let measurement: peitho_core::pptx::measure::PptxMeasurement =
         serde_json::from_str(&json).into_diagnostic()?;
@@ -1783,13 +1784,14 @@ pub(super) fn run_capture_plan() {
         let device_scale = 2.0;
         client.set_device_metrics(cdp::DeviceMetrics::new(ratio.width(), ratio.height(), device_scale)?, deadline)?;
         client.page_enable(deadline)?;
-        client.page_navigate(&url, deadline)?;
-        cdp::wait_for_pptx_ready(client, deadline)?;
+        let mut tracking = client.enable_network_tracking(deadline)?;
+        tracking.page_navigate(&url, deadline)?;
+        cdp::wait_for_pptx_ready(&mut tracking, deadline)?;
         // The pixel fixture remains independent of font downloads. This test
         // adds the same local web font as Task 9, before measuring the deck.
         let css = serde_json::to_string(&format!("@font-face {{ font-family: 'Playfair Display'; src: url(data:font/woff2;base64,{font}) format('woff2'); }} .capture-pixels {{ font-family: 'Missing Capture Family', 'Playfair Display', sans-serif !important; font-size:24px; line-height:33.5px; text-align:center; }} .capture-pixels::after {{ content:attr(data-peitho-page-number); position:absolute; left:1100px; top:650px; width:80px; height:40px; box-sizing:border-box; padding:5px 11px 3px 7px; border:2px solid; font-size:18px; line-height:23.5px; text-align:right; }}")).unwrap();
-        client.evaluate_json::<bool>(&format!(r#"(async () => {{ const style = document.createElement('style'); style.textContent = {css}; document.head.append(style); await document.fonts.load('24px "Playfair Display"'); await document.fonts.ready; return true; }})()"#), deadline)?;
-        let json: String = client.evaluate_json("document[Symbol.for('peitho.pptx.measure')]({timeoutMs:30000})", deadline)?;
+        tracking.evaluate_json::<bool>(&format!(r#"(async () => {{ const style = document.createElement('style'); style.textContent = {css}; document.head.append(style); await document.fonts.load('24px "Playfair Display"'); await document.fonts.ready; return true; }})()"#), deadline)?;
+        let json: String = cdp::measure_pptx(tracking.wait_for_idle(cdp::pptx_operation_deadline(CHROME_ONE_SHOT_TIMEOUT))?, cdp::pptx_operation_deadline(CHROME_ONE_SHOT_TIMEOUT))?;
         let measured: PptxMeasurement = serde_json::from_str(&json).into_diagnostic()?;
         let root = &measured.pages[0].root_style;
         assert!(root.style.font_family.contains("Playfair Display"));
@@ -1861,10 +1863,11 @@ pub(super) fn run_unloadable_font_probe() {
         client.set_device_metrics(cdp::DeviceMetrics::new(ratio.width(), ratio.height(), device_scale)?, deadline)?;
         for slide_language in [None, Some("ja")] {
             client.page_enable(deadline)?;
-            client.page_navigate(&url, deadline)?;
-            cdp::wait_for_pptx_ready(client, deadline)?;
+            let mut tracking = client.enable_network_tracking(deadline)?;
+            tracking.page_navigate(&url, deadline)?;
+            cdp::wait_for_pptx_ready(&mut tracking, deadline)?;
             let language = serde_json::to_string(&slide_language).unwrap();
-            let setup: serde_json::Value = client.evaluate_json(&format!(r#"(async () => {{
+            let setup: serde_json::Value = tracking.evaluate_json(&format!(r#"(async () => {{
                 const slide = document.querySelector('section.peitho-slide');
                 if ({language} !== null) slide.setAttribute('lang', {language});
                 const style = document.createElement('style');
@@ -1899,7 +1902,7 @@ pub(super) fn run_unloadable_font_probe() {
             assert_eq!(setup["loadError"], "NetworkError", "{setup}");
             assert_eq!(setup["terminalError"], serde_json::Value::Null, "the unloadable font tripped the terminal window-error listener: {setup}");
             assert_ne!(setup["locale"], "auto", "{setup}");
-            let json: String = client.evaluate_json("document[Symbol.for('peitho.pptx.measure')]({timeoutMs:30000})", deadline)?;
+            let json: String = cdp::measure_pptx(tracking.wait_for_idle(cdp::pptx_operation_deadline(CHROME_ONE_SHOT_TIMEOUT))?, cdp::pptx_operation_deadline(CHROME_ONE_SHOT_TIMEOUT))?;
             let measured: PptxMeasurement = serde_json::from_str(&json).into_diagnostic()?;
             let plan = CapturePlan::new(validate_measurement(&artifacts.rendered, &measured).map_err(cdp::measurement_error)?, device_scale).map_err(cdp::measurement_error)?;
             client.dom_enable(deadline)?;
@@ -2030,9 +2033,10 @@ fn pptx_links_numbers_notes_preserve_chrome_facts_in_both_modes() {
             let ratio = artifacts.rendered.settings().aspect_ratio();
             client.set_device_metrics(cdp::DeviceMetrics::new(ratio.width(),ratio.height(),1.0)?,deadline)?;
             client.page_enable(deadline)?;
-            client.page_navigate(&url,deadline)?;
-            cdp::wait_for_pptx_ready(client, deadline)?;
-            let json: String = client.evaluate_json("document[Symbol.for('peitho.pptx.measure')]({timeoutMs:30000})",deadline)?;
+            let mut tracking = client.enable_network_tracking(deadline)?;
+            tracking.page_navigate(&url,deadline)?;
+            cdp::wait_for_pptx_ready(&mut tracking, deadline)?;
+            let json: String = cdp::measure_pptx(tracking.wait_for_idle(cdp::pptx_operation_deadline(CHROME_ONE_SHOT_TIMEOUT))?, cdp::pptx_operation_deadline(CHROME_ONE_SHOT_TIMEOUT))?;
             let measured: PptxMeasurement = serde_json::from_str(&json).into_diagnostic()?;
             // Independent DOM facts: native geometry comes from the cell union,
             // while the whole table paint (including the half-border outside it)

@@ -834,13 +834,19 @@ ${rules.join("\n")}
       this.name = "PptxUnsupportedContentError";
     }
   };
+  var PptxPageUnsettledError = class extends MeasurementError {
+    constructor(timeoutMs, quietPeriodMs, changes, observedMs, lastChangeMs, lastChange) {
+      super(`PptxPageUnsettledError: page was still changing when the ${timeoutMs / 1e3} second readiness budget plus ${quietPeriodMs}ms quiet period ended; observed ${changes} DOM change${changes === 1 ? "" : "s"} during the last ${observedMs}ms; last change ${lastChangeMs}ms ago${lastChange}`);
+      this.name = "PptxPageUnsettledError";
+    }
+  };
   function message(error) {
     return error instanceof Error ? error.message : String(error);
   }
   function terminalError(doc) {
     return doc.documentElement.getAttribute(ERROR) ?? doc.documentElement.getAttribute("data-peitho-pptx-error");
   }
-  async function measurePptx(doc = document, { timeoutMs = 3e4 } = {}) {
+  async function measurePptx(doc = document, { timeoutMs = 3e4, quietPeriodMs }) {
     const cleanups = [];
     doc.documentElement.removeAttribute(MEASURED);
     try {
@@ -850,6 +856,9 @@ ${rules.join("\n")}
       if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
         throw new Error("Invalid PPTX timeoutMs: expected a finite number greater than 0");
       }
+      if (!Number.isFinite(quietPeriodMs) || quietPeriodMs <= 0) {
+        throw new Error("Invalid PPTX quietPeriodMs: expected a finite number greater than 0");
+      }
       const win = doc.defaultView;
       if (!win) throw new Error("PPTX measurement requires a document with a defaultView");
       const slides = Array.from(doc.querySelectorAll("section.peitho-slide"));
@@ -857,14 +866,8 @@ ${rules.join("\n")}
         for (const image of slide.querySelectorAll("img")) image.setAttribute("loading", "eager");
       }
       if (doc.readyState !== "complete") await waitForPptxDocument(doc, win, timeoutMs, cleanups);
-      doc.documentElement.getBoundingClientRect();
-      await Promise.all([
-        waitForPptxFonts(doc, win, timeoutMs, cleanups),
-        ...slides.map((slide) => waitForImages(slide, cleanups, {
-          errorMessage: (src) => `Unable to load image ${src}`,
-          timeout: { ms: timeoutMs, errorMessage: (src) => `Image ${src} timed out after ${timeoutMs}ms` }
-        }))
-      ]);
+      const readinessDeadline = Date.now() + timeoutMs;
+      await waitForPptxSettle(doc, win, timeoutMs, quietPeriodMs, readinessDeadline, cleanups);
       const measurement = new Measurement(doc, win, capturePages).read();
       const error = terminalError(doc);
       if (error !== null) throw new Error(error);
@@ -878,6 +881,87 @@ ${rules.join("\n")}
       throw error;
     } finally {
       for (const cleanup of cleanups) cleanup();
+    }
+  }
+  async function waitForPptxSettle(doc, win, timeoutMs, quietPeriodMs, resourceDeadline, cleanups) {
+    let quietTimer;
+    let timeoutTimer;
+    const settleDeadline = resourceDeadline + quietPeriodMs;
+    let observing = false;
+    let observationStarted = 0;
+    let lastChangeAt = 0;
+    let quietSince = 0;
+    let quiet;
+    let changes = 0;
+    let lastChange = "";
+    const changed = (records) => {
+      if (records.length === 0) return;
+      changes += records.length;
+      lastChangeAt = quietSince = Date.now();
+      const target = records.at(-1)?.target;
+      const element = target instanceof Element ? target : target?.parentElement;
+      const key = element?.closest("[data-slide-key]")?.getAttribute("data-slide-key");
+      lastChange = element ? ` at ${key ? `slide '${key}' ` : ""}<${element.tagName.toLowerCase()}>` : "";
+      if (quiet) {
+        win.clearTimeout(quietTimer);
+        quietTimer = win.setTimeout(quiet, quietPeriodMs);
+      }
+    };
+    const observer = new MutationObserver(changed);
+    try {
+      for (; ; ) {
+        const slides = Array.from(doc.querySelectorAll("section.peitho-slide"));
+        const images = slides.flatMap((slide) => Array.from(slide.querySelectorAll("img")));
+        changed(observer.takeRecords());
+        for (const image of images) {
+          if (image.getAttribute("loading") !== "eager") image.setAttribute("loading", "eager");
+        }
+        observer.takeRecords();
+        doc.documentElement.getBoundingClientRect();
+        const version = changes;
+        const newWork = doc.fonts?.status === "loading" || images.some((image) => !image.complete && (image.hasAttribute("src") || image.currentSrc));
+        const remaining = Math.max(0, resourceDeadline - Date.now());
+        await Promise.all([
+          waitForPptxFonts(doc, win, remaining, timeoutMs, cleanups),
+          ...slides.map((slide) => waitForImages(slide, cleanups, {
+            errorMessage: (src) => `Unable to load image ${src}`,
+            timeout: { ms: remaining, errorMessage: (src) => `Image ${src} timed out after ${timeoutMs}ms` }
+          }))
+        ]);
+        if (!observing) {
+          observer.observe(doc, { childList: true, attributes: true, characterData: true, subtree: true });
+          observing = true;
+          observationStarted = quietSince = Date.now();
+        } else if (newWork || changes !== version) {
+          quietSince = Date.now();
+        }
+        const quietRemaining = Math.max(0, quietPeriodMs - (Date.now() - quietSince));
+        if (quietRemaining === 0) return;
+        if (Date.now() >= settleDeadline) {
+          if (changes > 0) throw new PptxPageUnsettledError(
+            timeoutMs,
+            quietPeriodMs,
+            changes,
+            Date.now() - observationStarted,
+            Date.now() - lastChangeAt,
+            lastChange
+          );
+          return;
+        }
+        await new Promise((resolve) => {
+          quiet = resolve;
+          quietTimer = win.setTimeout(resolve, quietRemaining);
+          const wakeDeadline = Date.now() < resourceDeadline ? resourceDeadline : settleDeadline;
+          timeoutTimer = win.setTimeout(resolve, Math.max(0, wakeDeadline - Date.now()));
+        });
+        quiet = void 0;
+        win.clearTimeout(quietTimer);
+        win.clearTimeout(timeoutTimer);
+      }
+    } finally {
+      observer.disconnect();
+      win.clearTimeout(quietTimer);
+      win.clearTimeout(timeoutTimer);
     }
   }
   function waitForPptxDocument(doc, win, timeoutMs, cleanups) {
@@ -901,7 +985,7 @@ ${rules.join("\n")}
       loaded();
     });
   }
-  async function waitForPptxFonts(doc, win, timeoutMs, cleanups) {
+  async function waitForPptxFonts(doc, win, remainingMs, configuredTimeoutMs, cleanups) {
     if (!doc.fonts) throw new Error("PPTX measurement requires document.fonts");
     let timer;
     const cleanup = () => win.clearTimeout(timer);
@@ -911,8 +995,8 @@ ${rules.join("\n")}
         doc.fonts.ready,
         new Promise((_, reject) => {
           timer = win.setTimeout(() => {
-            reject(new Error(`document.fonts.ready timed out after ${timeoutMs}ms`));
-          }, timeoutMs);
+            reject(new Error(`document.fonts.ready timed out after ${configuredTimeoutMs}ms`));
+          }, remainingMs);
         })
       ]);
     } finally {

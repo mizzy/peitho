@@ -283,6 +283,17 @@ pub fn measurement(mut pages: Vec<Value>) -> PptxMeasurement {
     serde_json::from_value(json!({"canvas": {"w": 1280, "h": 720}, "pages": pages})).unwrap()
 }
 
+pub fn reveal_only_body(body: &str, content: Value) -> (Deck<Rendered>, PptxMeasurement) {
+    let deck = render(&format!(
+        "---\npublic_reveal: steps\n---\n# Reveal\n\n::: {{reveal}}\n\n{body}\n\n:::\n"
+    ));
+    let measured = measurement(vec![
+        page("reveal", 0, vec![], vec![]),
+        page("reveal", 1, vec![fragment("body:0", content)], vec![]),
+    ]);
+    (deck, measured)
+}
+
 pub const BASELINE: &str =
     "# Intro\n\nBefore.\n\n```rust\nfn main() {}\n```\n\nAfter.\n\n---\n\n# Closing\n\nDone.\n";
 

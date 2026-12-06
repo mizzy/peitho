@@ -1146,7 +1146,10 @@ contains an input is refused). Exit codes and error presentation match
 loading, package build, writing) is headlined `PPTX export failed` rather than
 `Chrome PPTX export failed`. Deadlines bound lack of progress, not total time:
 start-to-readiness, the measurement call, capture setup, each capture
-operation and the final discard each get a fresh Chrome one-shot timeout. After `pptx::build(&ImageBytes) -> Result<PptxOutput>` succeeds,
+operation and the final discard each get a fresh Chrome one-shot timeout. Before the
+measurement call the export waits for the page to settle (Issue #809): network
+idle over CDP, then a DOM-quiet period on the page; see
+`docs/plans/2026-12-06-pptx-settle-wait.md`. After `pptx::build(&ImageBytes) -> Result<PptxOutput>` succeeds,
 Task 17 renders `output.diagnostics` (the single stream, which already
 contains Task 11's planning diagnostics) through `peitho::labels::LabelStyle` before writing
 `output.bytes`; every `note:` and `warning:` uses that formatter, never a literal

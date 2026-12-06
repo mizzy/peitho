@@ -1112,10 +1112,13 @@ fn slot_geometry(
     frame: SlotFrame,
     placeholder: Option<&PlaceholderInput>,
     context: &Context,
-    multi_group: bool,
+    group_count: usize,
 ) -> Result<SlotGeometry> {
     Ok(match (frame, placeholder) {
         (SlotFrame::Absent | SlotFrame::NoFirstLine, None) => SlotGeometry::NoPlaceholder,
+        // A retained slot frame alone has nothing to place. Preserve the
+        // existing geometry when a layout placeholder does exist.
+        (SlotFrame::Measured(_), None) if group_count == 0 => SlotGeometry::NoPlaceholder,
         (SlotFrame::Measured(_), None) => {
             return Err(context.invariant(LayoutInvariant::MissingSlotPlaceholder))
         }
@@ -1127,7 +1130,9 @@ fn slot_geometry(
                 PlaceholderContent::Title(_) => PlaceholderKind::Title,
                 PlaceholderContent::Body(_) => PlaceholderKind::Body,
             };
-            if !multi_group && geometry_key(frame, kind) == geometry_key(placeholder.frame, kind) {
+            if group_count <= 1
+                && geometry_key(frame, kind) == geometry_key(placeholder.frame, kind)
+            {
                 SlotGeometry::Inherited
             } else {
                 SlotGeometry::Override(frame)
@@ -3003,7 +3008,7 @@ pub(crate) fn derive(capture: &PlannedCapture<'_>) -> Result<DerivedLayouts> {
                             slot.frame,
                             placeholder,
                             &slot.context,
-                            slot.groups.len() > 1,
+                            slot.groups.len(),
                         )?,
                     };
                     let groups = slot
@@ -3229,7 +3234,7 @@ mod tests {
     }
 
     #[test]
-    fn slot_frame_without_a_placeholder_is_a_located_invariant() {
+    fn nonempty_slot_frame_without_a_placeholder_is_a_located_invariant() {
         let context = Context {
             layout: "measurement".into(),
             location: MeasurementLocation::Slot {
@@ -3244,17 +3249,20 @@ mod tests {
             width: 1,
             height: 1,
         };
-        let error = slot_geometry(SlotFrame::Measured(frame), None, &context, false).unwrap_err();
-        assert_eq!(
-            error,
-            context.invariant(LayoutInvariant::MissingSlotPlaceholder)
-        );
-        assert!(
-            error
-                .to_string()
-                .contains("slot frame has no layout placeholder"),
-            "{error}"
-        );
+        for group_count in [1, 2] {
+            let error =
+                slot_geometry(SlotFrame::Measured(frame), None, &context, group_count).unwrap_err();
+            assert_eq!(
+                error,
+                context.invariant(LayoutInvariant::MissingSlotPlaceholder)
+            );
+            assert!(
+                error
+                    .to_string()
+                    .contains("slot frame has no layout placeholder"),
+                "{error}"
+            );
+        }
     }
 
     #[test]
