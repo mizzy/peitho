@@ -103,6 +103,7 @@ To use a phone as a persistent remote, run `peitho present --host`. Peitho picks
 
 ```sh
 peitho export pdf -o deck.pdf                     # print-quality PDF
+peitho export pptx -o deck.pptx                   # PowerPoint file with editable text
 peitho export html                                # every slide on one scrollable page, in html/
 peitho publish -- aws s3 sync dist/ s3://bucket/  # inspect dist/, then hand off to your deploy command
 ```
@@ -369,6 +370,9 @@ peitho rehearsal
 # Export a PDF
 peitho export pdf -o deck.pdf
 
+# Export an editable PowerPoint file (text, tables, images, and notes stay editable; needs Chrome)
+peitho export pptx -o deck.pptx
+
 # A deck with a non-default name is passed explicitly
 peitho build slides.md
 
@@ -455,7 +459,7 @@ Layouts, themes, and the presentation shell use defaults embedded in the binary,
 | `examples/custom-syntax/` | Custom highlight grammar demo | Default theme | A deck-adjacent `syntaxes/crn.sublime-syntax` turns an unknown-language build error into build-time Carina highlighting |
 | `examples/custom-fonts/` | Bundled webfonts demo | Playfair Display + JetBrains Mono, all local `.woff2` | Zero-config `fonts/` auto-detect; files (including licenses) are copied verbatim into every output |
 | `examples/aspect-ratio-4-3/` | 4:3 canvas demo | Default theme | `aspect_ratio: 4:3` frontmatter switches the slide canvas to 960x720 |
-| `examples/draft-skip/` | Per-slide `draft` / `skip` / `present_only` flags | Default theme | A draft slide is dropped at parse end and appears in no output; a skipped slide stays in output but present/preview `next`/`prev` step over it; a present-only slide shows in present/preview but not in build, publish, or PDF |
+| `examples/draft-skip/` | Per-slide `draft` / `skip` / `present_only` flags | Default theme | A draft slide is dropped at parse end and appears in no output; a skipped slide stays in output but present/preview `next`/`prev` step over it; a present-only slide shows in present/preview but not in build, publish, or the PDF, HTML, and PowerPoint exports |
 | `examples/pdf-export/` | PDF export fixture | Default theme | `aspect_ratio` + `resolution` frontmatter set the PDF page size; speaker notes stay out of the exported PDF |
 
 Same tool, same Markdown conventions — entirely different decks:

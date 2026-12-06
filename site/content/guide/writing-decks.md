@@ -558,6 +558,8 @@ comments are ignored, and multiple comments on the same slide are joined with a
 blank line.
 
 Speaker notes ride into the presenter data, but notes never enter `dist/`.
+The one shared output that carries them is `peitho export pptx`, where they
+become PowerPoint's slide notes.
 `peitho present` reads `notes.json`; distributed slides do not contain notes,
 and the publish contamination check enforces that boundary. Presenter notes are
 rendered as plaintext.
@@ -644,8 +646,8 @@ is marked draft, the build fails instead of producing an empty deck.
 
 `present_only:true` shows a slide when you present but keeps it out of
 everything you share: `peitho present` and `peitho preview` include it, while
-`peitho build` (and therefore `dist/` and `peitho publish`) and `peitho export pdf`
-drop it the same way they drop a draft slide, so its content, images, and notes
+`peitho build` (and therefore `dist/` and `peitho publish`), `peitho export pdf`,
+`peitho export html`, and `peitho export pptx` drop it the same way they drop a draft slide, so its content, images, and notes
 never reach those outputs. `peitho lint` checks it like any other slide and
 numbers slides the way `peitho preview` does, so its warnings point at the
 number you see in preview. Use it for a live demo QR code, a
