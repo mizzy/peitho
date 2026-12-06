@@ -1,6 +1,3257 @@
 {
-  "revision": "d76c2e83fe521e216567de549658ec43f5a2c219",
+  "revision": "80eb2118e61fc8d60184e31d78142997ffce1013",
   "measurements": {
+    "two-heading-inline-slot-left": {
+      "canvas": {
+        "w": 1280,
+        "h": 720
+      },
+      "pages": [
+        {
+          "key": "intro",
+          "step": 3,
+          "slots": [
+            {
+              "name": "title",
+              "frame": {
+                "x": 100,
+                "y": 100,
+                "w": 600,
+                "h": 30
+              },
+              "fragments": [
+                {
+                  "id": "title:0",
+                  "rect": {
+                    "x": 100,
+                    "y": 100,
+                    "w": 50,
+                    "h": 30
+                  },
+                  "box": {
+                    "fill": null,
+                    "border": null,
+                    "radiusPx": 0,
+                    "ownership": "shape"
+                  },
+                  "content": {
+                    "kind": "text",
+                    "paragraphs": [
+                      {
+                        "align": "left",
+                        "level": 0,
+                        "list": null,
+                        "softWrapped": false,
+                        "marginLeftPx": 0,
+                        "marginRightPx": 0,
+                        "spaceBeforePx": 0,
+                        "linePitchPx": 30,
+                        "runs": [
+                          {
+                            "text": "First",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "none",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 0
+                          }
+                        ]
+                      }
+                    ],
+                    "textEndPx": 30
+                  },
+                  "decorations": []
+                },
+                {
+                  "id": "title:1",
+                  "rect": {
+                    "x": 156,
+                    "y": 100,
+                    "w": 70,
+                    "h": 30
+                  },
+                  "box": {
+                    "fill": null,
+                    "border": null,
+                    "radiusPx": 0,
+                    "ownership": "shape"
+                  },
+                  "content": {
+                    "kind": "text",
+                    "paragraphs": [
+                      {
+                        "align": "left",
+                        "level": 0,
+                        "list": null,
+                        "softWrapped": false,
+                        "marginLeftPx": 0,
+                        "marginRightPx": 0,
+                        "spaceBeforePx": 0,
+                        "linePitchPx": 30,
+                        "runs": [
+                          {
+                            "text": "Second",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "none",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 0
+                          }
+                        ]
+                      }
+                    ],
+                    "textEndPx": 30
+                  },
+                  "decorations": []
+                }
+              ]
+            }
+          ],
+          "pageNumber": null,
+          "rootStyle": {
+            "style": {
+              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+              "sizePx": 24,
+              "color": {
+                "r": 17,
+                "g": 34,
+                "b": 51,
+                "a": 1
+              },
+              "bold": false,
+              "italic": false,
+              "underline": false,
+              "strike": false,
+              "letterSpacingPx": 0,
+              "baselineShift": "none",
+              "highlight": null
+            },
+            "linePitchPx": 30,
+            "align": "left"
+          }
+        }
+      ]
+    },
+    "two-heading-inline-slot-center": {
+      "canvas": {
+        "w": 1280,
+        "h": 720
+      },
+      "pages": [
+        {
+          "key": "intro",
+          "step": 3,
+          "slots": [
+            {
+              "name": "title",
+              "frame": {
+                "x": 100,
+                "y": 100,
+                "w": 600,
+                "h": 30
+              },
+              "fragments": [
+                {
+                  "id": "title:0",
+                  "rect": {
+                    "x": 337,
+                    "y": 100,
+                    "w": 50,
+                    "h": 30
+                  },
+                  "box": {
+                    "fill": null,
+                    "border": null,
+                    "radiusPx": 0,
+                    "ownership": "shape"
+                  },
+                  "content": {
+                    "kind": "text",
+                    "paragraphs": [
+                      {
+                        "align": "center",
+                        "level": 0,
+                        "list": null,
+                        "softWrapped": false,
+                        "marginLeftPx": 0,
+                        "marginRightPx": 0,
+                        "spaceBeforePx": 0,
+                        "linePitchPx": 30,
+                        "runs": [
+                          {
+                            "text": "First",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "none",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 0
+                          }
+                        ]
+                      }
+                    ],
+                    "textEndPx": 30
+                  },
+                  "decorations": []
+                },
+                {
+                  "id": "title:1",
+                  "rect": {
+                    "x": 393,
+                    "y": 100,
+                    "w": 70,
+                    "h": 30
+                  },
+                  "box": {
+                    "fill": null,
+                    "border": null,
+                    "radiusPx": 0,
+                    "ownership": "shape"
+                  },
+                  "content": {
+                    "kind": "text",
+                    "paragraphs": [
+                      {
+                        "align": "center",
+                        "level": 0,
+                        "list": null,
+                        "softWrapped": false,
+                        "marginLeftPx": 0,
+                        "marginRightPx": 0,
+                        "spaceBeforePx": 0,
+                        "linePitchPx": 30,
+                        "runs": [
+                          {
+                            "text": "Second",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "none",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 0
+                          }
+                        ]
+                      }
+                    ],
+                    "textEndPx": 30
+                  },
+                  "decorations": []
+                }
+              ]
+            }
+          ],
+          "pageNumber": null,
+          "rootStyle": {
+            "style": {
+              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+              "sizePx": 24,
+              "color": {
+                "r": 17,
+                "g": 34,
+                "b": 51,
+                "a": 1
+              },
+              "bold": false,
+              "italic": false,
+              "underline": false,
+              "strike": false,
+              "letterSpacingPx": 0,
+              "baselineShift": "none",
+              "highlight": null
+            },
+            "linePitchPx": 30,
+            "align": "left"
+          }
+        }
+      ]
+    },
+    "two-heading-inline-slot-right": {
+      "canvas": {
+        "w": 1280,
+        "h": 720
+      },
+      "pages": [
+        {
+          "key": "intro",
+          "step": 3,
+          "slots": [
+            {
+              "name": "title",
+              "frame": {
+                "x": 100,
+                "y": 100,
+                "w": 600,
+                "h": 30
+              },
+              "fragments": [
+                {
+                  "id": "title:0",
+                  "rect": {
+                    "x": 574,
+                    "y": 100,
+                    "w": 50,
+                    "h": 30
+                  },
+                  "box": {
+                    "fill": null,
+                    "border": null,
+                    "radiusPx": 0,
+                    "ownership": "shape"
+                  },
+                  "content": {
+                    "kind": "text",
+                    "paragraphs": [
+                      {
+                        "align": "right",
+                        "level": 0,
+                        "list": null,
+                        "softWrapped": false,
+                        "marginLeftPx": 0,
+                        "marginRightPx": 0,
+                        "spaceBeforePx": 0,
+                        "linePitchPx": 30,
+                        "runs": [
+                          {
+                            "text": "First",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "none",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 0
+                          }
+                        ]
+                      }
+                    ],
+                    "textEndPx": 30
+                  },
+                  "decorations": []
+                },
+                {
+                  "id": "title:1",
+                  "rect": {
+                    "x": 630,
+                    "y": 100,
+                    "w": 70,
+                    "h": 30
+                  },
+                  "box": {
+                    "fill": null,
+                    "border": null,
+                    "radiusPx": 0,
+                    "ownership": "shape"
+                  },
+                  "content": {
+                    "kind": "text",
+                    "paragraphs": [
+                      {
+                        "align": "right",
+                        "level": 0,
+                        "list": null,
+                        "softWrapped": false,
+                        "marginLeftPx": 0,
+                        "marginRightPx": 0,
+                        "spaceBeforePx": 0,
+                        "linePitchPx": 30,
+                        "runs": [
+                          {
+                            "text": "Second",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "none",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 0
+                          }
+                        ]
+                      }
+                    ],
+                    "textEndPx": 30
+                  },
+                  "decorations": []
+                }
+              ]
+            }
+          ],
+          "pageNumber": null,
+          "rootStyle": {
+            "style": {
+              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+              "sizePx": 24,
+              "color": {
+                "r": 17,
+                "g": 34,
+                "b": 51,
+                "a": 1
+              },
+              "bold": false,
+              "italic": false,
+              "underline": false,
+              "strike": false,
+              "letterSpacingPx": 0,
+              "baselineShift": "none",
+              "highlight": null
+            },
+            "linePitchPx": 30,
+            "align": "left"
+          }
+        }
+      ]
+    },
+    "retained-prefix-main-inline-mid-line-wrap": {
+      "canvas": {
+        "w": 1280,
+        "h": 720
+      },
+      "pages": [
+        {
+          "key": "intro",
+          "step": 3,
+          "slots": [
+            {
+              "name": "title",
+              "frame": {
+                "x": 0,
+                "y": 0,
+                "w": 200,
+                "h": 30
+              },
+              "fragments": [
+                {
+                  "id": "title:0",
+                  "rect": null,
+                  "box": {
+                    "fill": null,
+                    "border": null,
+                    "radiusPx": 0,
+                    "ownership": "shape"
+                  },
+                  "content": {
+                    "kind": "slotRaster"
+                  },
+                  "decorations": []
+                }
+              ],
+              "raster": {
+                "rect": {
+                  "x": 0,
+                  "y": 0,
+                  "w": 200,
+                  "h": 30
+                },
+                "reasons": [
+                  {
+                    "fragment": "title:0",
+                    "reason": {
+                      "kind": "inlineMidLineWrap"
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "pageNumber": null,
+          "rootStyle": {
+            "style": {
+              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+              "sizePx": 24,
+              "color": {
+                "r": 17,
+                "g": 34,
+                "b": 51,
+                "a": 1
+              },
+              "bold": false,
+              "italic": false,
+              "underline": false,
+              "strike": false,
+              "letterSpacingPx": 0,
+              "baselineShift": "none",
+              "highlight": null
+            },
+            "linePitchPx": 30,
+            "align": "left"
+          }
+        }
+      ]
+    },
+    "retained-prefix-main-ambiguous-inline-start": {
+      "canvas": {
+        "w": 1280,
+        "h": 720
+      },
+      "pages": [
+        {
+          "key": "intro",
+          "step": 3,
+          "slots": [
+            {
+              "name": "title",
+              "frame": {
+                "x": 0,
+                "y": 0,
+                "w": 200,
+                "h": 30
+              },
+              "fragments": [
+                {
+                  "id": "title:0",
+                  "rect": null,
+                  "box": {
+                    "fill": null,
+                    "border": null,
+                    "radiusPx": 0,
+                    "ownership": "shape"
+                  },
+                  "content": {
+                    "kind": "slotRaster"
+                  },
+                  "decorations": []
+                }
+              ],
+              "raster": {
+                "rect": {
+                  "x": 0,
+                  "y": 0,
+                  "w": 200,
+                  "h": 30
+                },
+                "reasons": [
+                  {
+                    "fragment": "title:0",
+                    "reason": {
+                      "kind": "ambiguousInlineStart"
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "pageNumber": null,
+          "rootStyle": {
+            "style": {
+              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+              "sizePx": 24,
+              "color": {
+                "r": 17,
+                "g": 34,
+                "b": 51,
+                "a": 1
+              },
+              "bold": false,
+              "italic": false,
+              "underline": false,
+              "strike": false,
+              "letterSpacingPx": 0,
+              "baselineShift": "none",
+              "highlight": null
+            },
+            "linePitchPx": 30,
+            "align": "left"
+          }
+        }
+      ]
+    },
+    "retained-prefix-main-inline-probe-rewrap": {
+      "canvas": {
+        "w": 1280,
+        "h": 720
+      },
+      "pages": [
+        {
+          "key": "intro",
+          "step": 3,
+          "slots": [
+            {
+              "name": "title",
+              "frame": {
+                "x": 0,
+                "y": 0,
+                "w": 200,
+                "h": 30
+              },
+              "fragments": [
+                {
+                  "id": "title:0",
+                  "rect": null,
+                  "box": {
+                    "fill": null,
+                    "border": null,
+                    "radiusPx": 0,
+                    "ownership": "shape"
+                  },
+                  "content": {
+                    "kind": "slotRaster"
+                  },
+                  "decorations": []
+                }
+              ],
+              "raster": {
+                "rect": {
+                  "x": 0,
+                  "y": 0,
+                  "w": 200,
+                  "h": 30
+                },
+                "reasons": [
+                  {
+                    "fragment": "title:0",
+                    "reason": {
+                      "kind": "inlineProbeRewrap"
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "pageNumber": null,
+          "rootStyle": {
+            "style": {
+              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+              "sizePx": 24,
+              "color": {
+                "r": 17,
+                "g": 34,
+                "b": 51,
+                "a": 1
+              },
+              "bold": false,
+              "italic": false,
+              "underline": false,
+              "strike": false,
+              "letterSpacingPx": 0,
+              "baselineShift": "none",
+              "highlight": null
+            },
+            "linePitchPx": 30,
+            "align": "left"
+          }
+        }
+      ]
+    },
+    "block-underline-after-heading": {
+      "canvas": {
+        "w": 1280,
+        "h": 720
+      },
+      "pages": [
+        {
+          "key": "intro",
+          "step": 3,
+          "slots": [
+            {
+              "name": "title",
+              "frame": {
+                "x": 0,
+                "y": 0,
+                "w": 200,
+                "h": 30
+              },
+              "fragments": [
+                {
+                  "id": "title:0",
+                  "rect": {
+                    "x": 0,
+                    "y": 0,
+                    "w": 200,
+                    "h": 30
+                  },
+                  "box": {
+                    "fill": null,
+                    "border": null,
+                    "radiusPx": 0,
+                    "ownership": "shape"
+                  },
+                  "content": {
+                    "kind": "text",
+                    "paragraphs": [
+                      {
+                        "align": "left",
+                        "level": 0,
+                        "list": null,
+                        "softWrapped": false,
+                        "marginLeftPx": 0,
+                        "marginRightPx": 0,
+                        "spaceBeforePx": 0,
+                        "linePitchPx": 30,
+                        "runs": [
+                          {
+                            "text": "Heading",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "none",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 0
+                          }
+                        ]
+                      }
+                    ],
+                    "textEndPx": 30
+                  },
+                  "decorations": []
+                }
+              ]
+            }
+          ],
+          "pageNumber": null,
+          "rootStyle": {
+            "style": {
+              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+              "sizePx": 24,
+              "color": {
+                "r": 17,
+                "g": 34,
+                "b": 51,
+                "a": 1
+              },
+              "bold": false,
+              "italic": false,
+              "underline": false,
+              "strike": false,
+              "letterSpacingPx": 0,
+              "baselineShift": "none",
+              "highlight": null
+            },
+            "linePitchPx": 30,
+            "align": "left"
+          }
+        }
+      ]
+    },
+    "block-underline-after-slot": {
+      "canvas": {
+        "w": 1280,
+        "h": 720
+      },
+      "pages": [
+        {
+          "key": "intro",
+          "step": 3,
+          "slots": [
+            {
+              "name": "title",
+              "frame": {
+                "x": 0,
+                "y": 0,
+                "w": 200,
+                "h": 30
+              },
+              "fragments": [
+                {
+                  "id": "title:0",
+                  "rect": {
+                    "x": 0,
+                    "y": 0,
+                    "w": 200,
+                    "h": 30
+                  },
+                  "box": {
+                    "fill": null,
+                    "border": null,
+                    "radiusPx": 0,
+                    "ownership": "shape"
+                  },
+                  "content": {
+                    "kind": "text",
+                    "paragraphs": [
+                      {
+                        "align": "left",
+                        "level": 0,
+                        "list": null,
+                        "softWrapped": false,
+                        "marginLeftPx": 0,
+                        "marginRightPx": 0,
+                        "spaceBeforePx": 0,
+                        "linePitchPx": 30,
+                        "runs": [
+                          {
+                            "text": "Heading",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "none",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 0
+                          }
+                        ]
+                      }
+                    ],
+                    "textEndPx": 30
+                  },
+                  "decorations": []
+                }
+              ]
+            }
+          ],
+          "pageNumber": null,
+          "rootStyle": {
+            "style": {
+              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+              "sizePx": 24,
+              "color": {
+                "r": 17,
+                "g": 34,
+                "b": 51,
+                "a": 1
+              },
+              "bold": false,
+              "italic": false,
+              "underline": false,
+              "strike": false,
+              "letterSpacingPx": 0,
+              "baselineShift": "none",
+              "highlight": null
+            },
+            "linePitchPx": 30,
+            "align": "left"
+          }
+        }
+      ]
+    },
+    "zero-width-pseudo-between-code-line-runs": {
+      "canvas": {
+        "w": 1280,
+        "h": 720
+      },
+      "pages": [
+        {
+          "key": "intro",
+          "step": 3,
+          "slots": [
+            {
+              "name": "body",
+              "frame": {
+                "x": 0,
+                "y": 0,
+                "w": 200,
+                "h": 30
+              },
+              "fragments": [
+                {
+                  "id": "body:0",
+                  "rect": {
+                    "x": 0,
+                    "y": 0,
+                    "w": 200,
+                    "h": 30
+                  },
+                  "box": {
+                    "fill": null,
+                    "border": null,
+                    "radiusPx": 0,
+                    "ownership": "shape"
+                  },
+                  "content": {
+                    "kind": "text",
+                    "paragraphs": [
+                      {
+                        "align": "left",
+                        "level": 0,
+                        "list": null,
+                        "softWrapped": true,
+                        "marginLeftPx": 0,
+                        "marginRightPx": 0,
+                        "spaceBeforePx": 0,
+                        "linePitchPx": 30,
+                        "runs": [
+                          {
+                            "text": "code",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "none",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 0
+                          },
+                          {
+                            "text": "code",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "none",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 1
+                          },
+                          {
+                            "text": "code",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "none",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 1
+                          },
+                          {
+                            "text": "code",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "none",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 1
+                          },
+                          {
+                            "text": "code",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "none",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 1
+                          },
+                          {
+                            "text": "code",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "none",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 1
+                          },
+                          {
+                            "text": "code",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "none",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 1
+                          },
+                          {
+                            "text": "code",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "none",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 1
+                          },
+                          {
+                            "text": "code",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "none",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 1
+                          },
+                          {
+                            "text": "code",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "none",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 1
+                          },
+                          {
+                            "text": "code",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "none",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 1
+                          },
+                          {
+                            "text": "code",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "none",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 1
+                          },
+                          {
+                            "text": "code",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "none",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 1
+                          },
+                          {
+                            "text": "code",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "none",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 1
+                          },
+                          {
+                            "text": "code",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "none",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 1
+                          },
+                          {
+                            "text": "code",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "none",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 1
+                          },
+                          {
+                            "text": "code",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "none",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 1
+                          },
+                          {
+                            "text": "code",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "none",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 1
+                          },
+                          {
+                            "text": "code",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "none",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 1
+                          },
+                          {
+                            "text": "code",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "none",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 1
+                          }
+                        ]
+                      }
+                    ],
+                    "textEndPx": 30
+                  },
+                  "decorations": []
+                }
+              ]
+            }
+          ],
+          "pageNumber": null,
+          "rootStyle": {
+            "style": {
+              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+              "sizePx": 24,
+              "color": {
+                "r": 17,
+                "g": 34,
+                "b": 51,
+                "a": 1
+              },
+              "bold": false,
+              "italic": false,
+              "underline": false,
+              "strike": false,
+              "letterSpacingPx": 0,
+              "baselineShift": "none",
+              "highlight": null
+            },
+            "linePitchPx": 30,
+            "align": "left"
+          }
+        }
+      ]
+    },
+    "none-inside-wrapped-list-item": {
+      "canvas": {
+        "w": 1280,
+        "h": 720
+      },
+      "pages": [
+        {
+          "key": "intro",
+          "step": 3,
+          "slots": [
+            {
+              "name": "body",
+              "frame": {
+                "x": 0,
+                "y": 0,
+                "w": 200,
+                "h": 30
+              },
+              "fragments": [
+                {
+                  "id": "body:0",
+                  "rect": {
+                    "x": 0,
+                    "y": 0,
+                    "w": 200,
+                    "h": 60
+                  },
+                  "box": {
+                    "fill": null,
+                    "border": null,
+                    "radiusPx": 0,
+                    "ownership": "shape"
+                  },
+                  "content": {
+                    "kind": "text",
+                    "paragraphs": [
+                      {
+                        "align": "left",
+                        "level": 0,
+                        "list": {
+                          "start": null,
+                          "continuation": false,
+                          "marker": {
+                            "style": "none"
+                          },
+                          "hangingPx": 0
+                        },
+                        "softWrapped": true,
+                        "marginLeftPx": 0,
+                        "marginRightPx": 0,
+                        "spaceBeforePx": 0,
+                        "linePitchPx": 30,
+                        "runs": [
+                          {
+                            "text": "First second third",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "none",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 0
+                          }
+                        ]
+                      }
+                    ],
+                    "textEndPx": 60
+                  },
+                  "decorations": []
+                }
+              ]
+            }
+          ],
+          "pageNumber": null,
+          "rootStyle": {
+            "style": {
+              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+              "sizePx": 24,
+              "color": {
+                "r": 17,
+                "g": 34,
+                "b": 51,
+                "a": 1
+              },
+              "bold": false,
+              "italic": false,
+              "underline": false,
+              "strike": false,
+              "letterSpacingPx": 0,
+              "baselineShift": "none",
+              "highlight": null
+            },
+            "linePitchPx": 30,
+            "align": "left"
+          }
+        }
+      ]
+    },
+    "centered-wrapped-title-beside-br": {
+      "canvas": {
+        "w": 1280,
+        "h": 720
+      },
+      "pages": [
+        {
+          "key": "intro",
+          "step": 3,
+          "slots": [
+            {
+              "name": "title",
+              "frame": {
+                "x": 0,
+                "y": 0,
+                "w": 600,
+                "h": 60
+              },
+              "fragments": [
+                {
+                  "id": "title:0",
+                  "rect": {
+                    "x": 0,
+                    "y": 0,
+                    "w": 600,
+                    "h": 60
+                  },
+                  "box": {
+                    "fill": null,
+                    "border": null,
+                    "radiusPx": 0,
+                    "ownership": "shape"
+                  },
+                  "content": {
+                    "kind": "text",
+                    "paragraphs": [
+                      {
+                        "align": "center",
+                        "level": 0,
+                        "list": null,
+                        "softWrapped": true,
+                        "marginLeftPx": 0,
+                        "marginRightPx": 0,
+                        "spaceBeforePx": 0,
+                        "linePitchPx": 30,
+                        "runs": [
+                          {
+                            "text": "First second third",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "none",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 0
+                          }
+                        ]
+                      }
+                    ],
+                    "textEndPx": 60
+                  },
+                  "decorations": []
+                }
+              ]
+            }
+          ],
+          "pageNumber": null,
+          "rootStyle": {
+            "style": {
+              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+              "sizePx": 24,
+              "color": {
+                "r": 17,
+                "g": 34,
+                "b": 51,
+                "a": 1
+              },
+              "bold": false,
+              "italic": false,
+              "underline": false,
+              "strike": false,
+              "letterSpacingPx": 0,
+              "baselineShift": "none",
+              "highlight": null
+            },
+            "linePitchPx": 30,
+            "align": "left"
+          }
+        }
+      ]
+    },
+    "centered-wrapped-title-beside-empty-span": {
+      "canvas": {
+        "w": 1280,
+        "h": 720
+      },
+      "pages": [
+        {
+          "key": "intro",
+          "step": 3,
+          "slots": [
+            {
+              "name": "title",
+              "frame": {
+                "x": 0,
+                "y": 0,
+                "w": 600,
+                "h": 60
+              },
+              "fragments": [
+                {
+                  "id": "title:0",
+                  "rect": {
+                    "x": 0,
+                    "y": 0,
+                    "w": 600,
+                    "h": 60
+                  },
+                  "box": {
+                    "fill": null,
+                    "border": null,
+                    "radiusPx": 0,
+                    "ownership": "shape"
+                  },
+                  "content": {
+                    "kind": "text",
+                    "paragraphs": [
+                      {
+                        "align": "center",
+                        "level": 0,
+                        "list": null,
+                        "softWrapped": true,
+                        "marginLeftPx": 0,
+                        "marginRightPx": 0,
+                        "spaceBeforePx": 0,
+                        "linePitchPx": 30,
+                        "runs": [
+                          {
+                            "text": "First second third",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "none",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 0
+                          }
+                        ]
+                      }
+                    ],
+                    "textEndPx": 60
+                  },
+                  "decorations": []
+                }
+              ]
+            }
+          ],
+          "pageNumber": null,
+          "rootStyle": {
+            "style": {
+              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+              "sizePx": 24,
+              "color": {
+                "r": 17,
+                "g": 34,
+                "b": 51,
+                "a": 1
+              },
+              "bold": false,
+              "italic": false,
+              "underline": false,
+              "strike": false,
+              "letterSpacingPx": 0,
+              "baselineShift": "none",
+              "highlight": null
+            },
+            "linePitchPx": 30,
+            "align": "left"
+          }
+        }
+      ]
+    },
+    "mid-line-empty-sized-span": {
+      "canvas": {
+        "w": 1280,
+        "h": 720
+      },
+      "pages": [
+        {
+          "key": "intro",
+          "step": 3,
+          "slots": [
+            {
+              "name": "body",
+              "frame": {
+                "x": 0,
+                "y": 0,
+                "w": 200,
+                "h": 30
+              },
+              "fragments": [
+                {
+                  "id": "body:0",
+                  "rect": {
+                    "x": 0,
+                    "y": 0,
+                    "w": 200,
+                    "h": 30
+                  },
+                  "box": {
+                    "fill": null,
+                    "border": null,
+                    "radiusPx": 0,
+                    "ownership": "shape"
+                  },
+                  "content": {
+                    "kind": "text",
+                    "paragraphs": [
+                      {
+                        "align": "left",
+                        "level": 0,
+                        "list": null,
+                        "softWrapped": false,
+                        "marginLeftPx": 0,
+                        "marginRightPx": 0,
+                        "spaceBeforePx": 0,
+                        "linePitchPx": 30,
+                        "runs": [
+                          {
+                            "text": "Text more",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "none",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 0
+                          }
+                        ]
+                      }
+                    ],
+                    "textEndPx": 30
+                  },
+                  "decorations": []
+                }
+              ]
+            }
+          ],
+          "pageNumber": null,
+          "rootStyle": {
+            "style": {
+              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+              "sizePx": 24,
+              "color": {
+                "r": 17,
+                "g": 34,
+                "b": 51,
+                "a": 1
+              },
+              "bold": false,
+              "italic": false,
+              "underline": false,
+              "strike": false,
+              "letterSpacingPx": 0,
+              "baselineShift": "none",
+              "highlight": null
+            },
+            "linePitchPx": 30,
+            "align": "left"
+          }
+        }
+      ]
+    },
+    "mid-line-padded-inline-code": {
+      "canvas": {
+        "w": 1280,
+        "h": 720
+      },
+      "pages": [
+        {
+          "key": "intro",
+          "step": 3,
+          "slots": [
+            {
+              "name": "body",
+              "frame": {
+                "x": 0,
+                "y": 0,
+                "w": 200,
+                "h": 30
+              },
+              "fragments": [
+                {
+                  "id": "body:0",
+                  "rect": {
+                    "x": 0,
+                    "y": 0,
+                    "w": 200,
+                    "h": 30
+                  },
+                  "box": {
+                    "fill": null,
+                    "border": null,
+                    "radiusPx": 0,
+                    "ownership": "shape"
+                  },
+                  "content": {
+                    "kind": "text",
+                    "paragraphs": [
+                      {
+                        "align": "left",
+                        "level": 0,
+                        "list": null,
+                        "softWrapped": false,
+                        "marginLeftPx": 0,
+                        "marginRightPx": 0,
+                        "spaceBeforePx": 0,
+                        "linePitchPx": 30,
+                        "runs": [
+                          {
+                            "text": "First code last",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "none",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 0
+                          }
+                        ]
+                      }
+                    ],
+                    "textEndPx": 30
+                  },
+                  "decorations": []
+                }
+              ]
+            }
+          ],
+          "pageNumber": null,
+          "rootStyle": {
+            "style": {
+              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+              "sizePx": 24,
+              "color": {
+                "r": 17,
+                "g": 34,
+                "b": 51,
+                "a": 1
+              },
+              "bold": false,
+              "italic": false,
+              "underline": false,
+              "strike": false,
+              "letterSpacingPx": 0,
+              "baselineShift": "none",
+              "highlight": null
+            },
+            "linePitchPx": 30,
+            "align": "left"
+          }
+        }
+      ]
+    },
+    "mid-line-padded-code-with-empty-before": {
+      "canvas": {
+        "w": 1280,
+        "h": 720
+      },
+      "pages": [
+        {
+          "key": "intro",
+          "step": 3,
+          "slots": [
+            {
+              "name": "body",
+              "frame": {
+                "x": 0,
+                "y": 0,
+                "w": 200,
+                "h": 30
+              },
+              "fragments": [
+                {
+                  "id": "body:0",
+                  "rect": {
+                    "x": 0,
+                    "y": 0,
+                    "w": 200,
+                    "h": 30
+                  },
+                  "box": {
+                    "fill": null,
+                    "border": null,
+                    "radiusPx": 0,
+                    "ownership": "shape"
+                  },
+                  "content": {
+                    "kind": "text",
+                    "paragraphs": [
+                      {
+                        "align": "left",
+                        "level": 0,
+                        "list": null,
+                        "softWrapped": false,
+                        "marginLeftPx": 0,
+                        "marginRightPx": 0,
+                        "spaceBeforePx": 0,
+                        "linePitchPx": 30,
+                        "runs": [
+                          {
+                            "text": "text x",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "none",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 0
+                          }
+                        ]
+                      }
+                    ],
+                    "textEndPx": 30
+                  },
+                  "decorations": []
+                }
+              ]
+            }
+          ],
+          "pageNumber": null,
+          "rootStyle": {
+            "style": {
+              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+              "sizePx": 24,
+              "color": {
+                "r": 17,
+                "g": 34,
+                "b": 51,
+                "a": 1
+              },
+              "bold": false,
+              "italic": false,
+              "underline": false,
+              "strike": false,
+              "letterSpacingPx": 0,
+              "baselineShift": "none",
+              "highlight": null
+            },
+            "linePitchPx": 30,
+            "align": "left"
+          }
+        }
+      ]
+    },
+    "ruby-above-first-visual-line": {
+      "canvas": {
+        "w": 1280,
+        "h": 720
+      },
+      "pages": [
+        {
+          "key": "intro",
+          "step": 3,
+          "slots": [
+            {
+              "name": "body",
+              "frame": {
+                "x": 0,
+                "y": 0,
+                "w": 200,
+                "h": 30
+              },
+              "fragments": [
+                {
+                  "id": "body:0",
+                  "rect": {
+                    "x": 0,
+                    "y": 0,
+                    "w": 200,
+                    "h": 30
+                  },
+                  "box": {
+                    "fill": null,
+                    "border": null,
+                    "radiusPx": 0,
+                    "ownership": "shape"
+                  },
+                  "content": {
+                    "kind": "text",
+                    "paragraphs": [
+                      {
+                        "align": "left",
+                        "level": 0,
+                        "list": null,
+                        "softWrapped": true,
+                        "marginLeftPx": 0,
+                        "marginRightPx": 0,
+                        "spaceBeforePx": 0,
+                        "linePitchPx": 15,
+                        "runs": [
+                          {
+                            "text": "base",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "none",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 0
+                          },
+                          {
+                            "text": "reading",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 12,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "none",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 0
+                          },
+                          {
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "none",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "text": " text",
+                            "breakBefore": 0
+                          }
+                        ]
+                      }
+                    ],
+                    "textEndPx": 30
+                  },
+                  "decorations": []
+                }
+              ]
+            }
+          ],
+          "pageNumber": null,
+          "rootStyle": {
+            "style": {
+              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+              "sizePx": 24,
+              "color": {
+                "r": 17,
+                "g": 34,
+                "b": 51,
+                "a": 1
+              },
+              "bold": false,
+              "italic": false,
+              "underline": false,
+              "strike": false,
+              "letterSpacingPx": 0,
+              "baselineShift": "none",
+              "highlight": null
+            },
+            "linePitchPx": 30,
+            "align": "left"
+          }
+        }
+      ]
+    },
+    "superscript-raised-above-first-visual-line": {
+      "canvas": {
+        "w": 1280,
+        "h": 720
+      },
+      "pages": [
+        {
+          "key": "intro",
+          "step": 3,
+          "slots": [
+            {
+              "name": "body",
+              "frame": {
+                "x": 0,
+                "y": 0,
+                "w": 200,
+                "h": 30
+              },
+              "fragments": [
+                {
+                  "id": "body:0",
+                  "rect": {
+                    "x": 0,
+                    "y": 0,
+                    "w": 200,
+                    "h": 30
+                  },
+                  "box": {
+                    "fill": null,
+                    "border": null,
+                    "radiusPx": 0,
+                    "ownership": "shape"
+                  },
+                  "content": {
+                    "kind": "text",
+                    "paragraphs": [
+                      {
+                        "align": "left",
+                        "level": 0,
+                        "list": null,
+                        "softWrapped": true,
+                        "marginLeftPx": 0,
+                        "marginRightPx": 0,
+                        "spaceBeforePx": 0,
+                        "linePitchPx": 15,
+                        "runs": [
+                          {
+                            "text": "Text",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "none",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 0
+                          },
+                          {
+                            "text": "1",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "super",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 0
+                          }
+                        ]
+                      }
+                    ],
+                    "textEndPx": 30
+                  },
+                  "decorations": []
+                }
+              ]
+            }
+          ],
+          "pageNumber": null,
+          "rootStyle": {
+            "style": {
+              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+              "sizePx": 24,
+              "color": {
+                "r": 17,
+                "g": 34,
+                "b": 51,
+                "a": 1
+              },
+              "bold": false,
+              "italic": false,
+              "underline": false,
+              "strike": false,
+              "letterSpacingPx": 0,
+              "baselineShift": "none",
+              "highlight": null
+            },
+            "linePitchPx": 30,
+            "align": "left"
+          }
+        }
+      ]
+    },
+    "skipped-sup-first-line-start": {
+      "canvas": {
+        "w": 1280,
+        "h": 720
+      },
+      "pages": [
+        {
+          "key": "intro",
+          "step": 3,
+          "slots": [
+            {
+              "name": "body",
+              "frame": {
+                "x": 0,
+                "y": 0,
+                "w": 200,
+                "h": 30
+              },
+              "fragments": [
+                {
+                  "id": "body:0",
+                  "rect": {
+                    "x": 0,
+                    "y": 0,
+                    "w": 200,
+                    "h": 30
+                  },
+                  "box": {
+                    "fill": null,
+                    "border": null,
+                    "radiusPx": 0,
+                    "ownership": "shape"
+                  },
+                  "content": {
+                    "kind": "text",
+                    "paragraphs": [
+                      {
+                        "align": "left",
+                        "level": 0,
+                        "list": null,
+                        "softWrapped": true,
+                        "marginLeftPx": 0,
+                        "marginRightPx": 0,
+                        "spaceBeforePx": 0,
+                        "linePitchPx": 15,
+                        "runs": [
+                          {
+                            "text": "1",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "super",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 0
+                          },
+                          {
+                            "text": "Text",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "none",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 0
+                          }
+                        ]
+                      }
+                    ],
+                    "textEndPx": 30
+                  },
+                  "decorations": []
+                }
+              ]
+            }
+          ],
+          "pageNumber": null,
+          "rootStyle": {
+            "style": {
+              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+              "sizePx": 24,
+              "color": {
+                "r": 17,
+                "g": 34,
+                "b": 51,
+                "a": 1
+              },
+              "bold": false,
+              "italic": false,
+              "underline": false,
+              "strike": false,
+              "letterSpacingPx": 0,
+              "baselineShift": "none",
+              "highlight": null
+            },
+            "linePitchPx": 30,
+            "align": "left"
+          }
+        }
+      ]
+    },
+    "skipped-sup-last-line-end": {
+      "canvas": {
+        "w": 1280,
+        "h": 720
+      },
+      "pages": [
+        {
+          "key": "intro",
+          "step": 3,
+          "slots": [
+            {
+              "name": "body",
+              "frame": {
+                "x": 0,
+                "y": 0,
+                "w": 200,
+                "h": 30
+              },
+              "fragments": [
+                {
+                  "id": "body:0",
+                  "rect": {
+                    "x": 0,
+                    "y": 0,
+                    "w": 200,
+                    "h": 30
+                  },
+                  "box": {
+                    "fill": null,
+                    "border": null,
+                    "radiusPx": 0,
+                    "ownership": "shape"
+                  },
+                  "content": {
+                    "kind": "text",
+                    "paragraphs": [
+                      {
+                        "align": "right",
+                        "level": 0,
+                        "list": null,
+                        "softWrapped": true,
+                        "marginLeftPx": 0,
+                        "marginRightPx": 0,
+                        "spaceBeforePx": 0,
+                        "linePitchPx": 15,
+                        "runs": [
+                          {
+                            "text": "Text",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "none",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 0
+                          },
+                          {
+                            "text": "1",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "super",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 0
+                          }
+                        ]
+                      }
+                    ],
+                    "textEndPx": 30
+                  },
+                  "decorations": []
+                }
+              ]
+            }
+          ],
+          "pageNumber": null,
+          "rootStyle": {
+            "style": {
+              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+              "sizePx": 24,
+              "color": {
+                "r": 17,
+                "g": 34,
+                "b": 51,
+                "a": 1
+              },
+              "bold": false,
+              "italic": false,
+              "underline": false,
+              "strike": false,
+              "letterSpacingPx": 0,
+              "baselineShift": "none",
+              "highlight": null
+            },
+            "linePitchPx": 30,
+            "align": "left"
+          }
+        }
+      ]
+    },
+    "skipped-sub-first-line-start": {
+      "canvas": {
+        "w": 1280,
+        "h": 720
+      },
+      "pages": [
+        {
+          "key": "intro",
+          "step": 3,
+          "slots": [
+            {
+              "name": "body",
+              "frame": {
+                "x": 0,
+                "y": 0,
+                "w": 200,
+                "h": 30
+              },
+              "fragments": [
+                {
+                  "id": "body:0",
+                  "rect": {
+                    "x": 0,
+                    "y": 0,
+                    "w": 200,
+                    "h": 30
+                  },
+                  "box": {
+                    "fill": null,
+                    "border": null,
+                    "radiusPx": 0,
+                    "ownership": "shape"
+                  },
+                  "content": {
+                    "kind": "text",
+                    "paragraphs": [
+                      {
+                        "align": "left",
+                        "level": 0,
+                        "list": null,
+                        "softWrapped": true,
+                        "marginLeftPx": 0,
+                        "marginRightPx": 0,
+                        "spaceBeforePx": 0,
+                        "linePitchPx": 15,
+                        "runs": [
+                          {
+                            "text": "1",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "sub",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 0
+                          },
+                          {
+                            "text": "Text",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "none",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 0
+                          }
+                        ]
+                      }
+                    ],
+                    "textEndPx": 30
+                  },
+                  "decorations": []
+                }
+              ]
+            }
+          ],
+          "pageNumber": null,
+          "rootStyle": {
+            "style": {
+              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+              "sizePx": 24,
+              "color": {
+                "r": 17,
+                "g": 34,
+                "b": 51,
+                "a": 1
+              },
+              "bold": false,
+              "italic": false,
+              "underline": false,
+              "strike": false,
+              "letterSpacingPx": 0,
+              "baselineShift": "none",
+              "highlight": null
+            },
+            "linePitchPx": 30,
+            "align": "left"
+          }
+        }
+      ]
+    },
+    "skipped-sub-last-line-end": {
+      "canvas": {
+        "w": 1280,
+        "h": 720
+      },
+      "pages": [
+        {
+          "key": "intro",
+          "step": 3,
+          "slots": [
+            {
+              "name": "body",
+              "frame": {
+                "x": 0,
+                "y": 0,
+                "w": 200,
+                "h": 30
+              },
+              "fragments": [
+                {
+                  "id": "body:0",
+                  "rect": {
+                    "x": 0,
+                    "y": 0,
+                    "w": 200,
+                    "h": 30
+                  },
+                  "box": {
+                    "fill": null,
+                    "border": null,
+                    "radiusPx": 0,
+                    "ownership": "shape"
+                  },
+                  "content": {
+                    "kind": "text",
+                    "paragraphs": [
+                      {
+                        "align": "right",
+                        "level": 0,
+                        "list": null,
+                        "softWrapped": true,
+                        "marginLeftPx": 0,
+                        "marginRightPx": 0,
+                        "spaceBeforePx": 0,
+                        "linePitchPx": 15,
+                        "runs": [
+                          {
+                            "text": "Text",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "none",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 0
+                          },
+                          {
+                            "text": "1",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "sub",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 0
+                          }
+                        ]
+                      }
+                    ],
+                    "textEndPx": 30
+                  },
+                  "decorations": []
+                }
+              ]
+            }
+          ],
+          "pageNumber": null,
+          "rootStyle": {
+            "style": {
+              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+              "sizePx": 24,
+              "color": {
+                "r": 17,
+                "g": 34,
+                "b": 51,
+                "a": 1
+              },
+              "bold": false,
+              "italic": false,
+              "underline": false,
+              "strike": false,
+              "letterSpacingPx": 0,
+              "baselineShift": "none",
+              "highlight": null
+            },
+            "linePitchPx": 30,
+            "align": "left"
+          }
+        }
+      ]
+    },
+    "skipped-exported-glyph-beside-retained-before": {
+      "canvas": {
+        "w": 1280,
+        "h": 720
+      },
+      "pages": [
+        {
+          "key": "intro",
+          "step": 3,
+          "slots": [
+            {
+              "name": "body",
+              "frame": {
+                "x": 0,
+                "y": 0,
+                "w": 200,
+                "h": 30
+              },
+              "fragments": [
+                {
+                  "id": "body:0",
+                  "rect": {
+                    "x": 0,
+                    "y": 0,
+                    "w": 200,
+                    "h": 30
+                  },
+                  "box": {
+                    "fill": null,
+                    "border": null,
+                    "radiusPx": 0,
+                    "ownership": "shape"
+                  },
+                  "content": {
+                    "kind": "text",
+                    "paragraphs": [
+                      {
+                        "align": "justify",
+                        "level": 0,
+                        "list": null,
+                        "softWrapped": true,
+                        "marginLeftPx": 0,
+                        "marginRightPx": 0,
+                        "spaceBeforePx": 0,
+                        "linePitchPx": 15,
+                        "runs": [
+                          {
+                            "text": "Text",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "none",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 0
+                          },
+                          {
+                            "text": "1",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "super",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 0
+                          },
+                          {
+                            "text": "tail",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "none",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 0
+                          }
+                        ]
+                      }
+                    ],
+                    "textEndPx": 30
+                  },
+                  "decorations": []
+                }
+              ]
+            }
+          ],
+          "pageNumber": null,
+          "rootStyle": {
+            "style": {
+              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+              "sizePx": 24,
+              "color": {
+                "r": 17,
+                "g": 34,
+                "b": 51,
+                "a": 1
+              },
+              "bold": false,
+              "italic": false,
+              "underline": false,
+              "strike": false,
+              "letterSpacingPx": 0,
+              "baselineShift": "none",
+              "highlight": null
+            },
+            "linePitchPx": 30,
+            "align": "left"
+          }
+        }
+      ]
+    },
+    "skipped-exported-glyph-beside-retained-after": {
+      "canvas": {
+        "w": 1280,
+        "h": 720
+      },
+      "pages": [
+        {
+          "key": "intro",
+          "step": 3,
+          "slots": [
+            {
+              "name": "body",
+              "frame": {
+                "x": 0,
+                "y": 0,
+                "w": 200,
+                "h": 30
+              },
+              "fragments": [
+                {
+                  "id": "body:0",
+                  "rect": {
+                    "x": 0,
+                    "y": 0,
+                    "w": 200,
+                    "h": 30
+                  },
+                  "box": {
+                    "fill": null,
+                    "border": null,
+                    "radiusPx": 0,
+                    "ownership": "shape"
+                  },
+                  "content": {
+                    "kind": "text",
+                    "paragraphs": [
+                      {
+                        "align": "right",
+                        "level": 0,
+                        "list": null,
+                        "softWrapped": true,
+                        "marginLeftPx": 0,
+                        "marginRightPx": 0,
+                        "spaceBeforePx": 0,
+                        "linePitchPx": 15,
+                        "runs": [
+                          {
+                            "text": "Text",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "none",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 0
+                          },
+                          {
+                            "text": "1",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "super",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 0
+                          },
+                          {
+                            "text": "tail",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "none",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 0
+                          }
+                        ]
+                      }
+                    ],
+                    "textEndPx": 30
+                  },
+                  "decorations": []
+                }
+              ]
+            }
+          ],
+          "pageNumber": null,
+          "rootStyle": {
+            "style": {
+              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+              "sizePx": 24,
+              "color": {
+                "r": 17,
+                "g": 34,
+                "b": 51,
+                "a": 1
+              },
+              "bold": false,
+              "italic": false,
+              "underline": false,
+              "strike": false,
+              "letterSpacingPx": 0,
+              "baselineShift": "none",
+              "highlight": null
+            },
+            "linePitchPx": 30,
+            "align": "left"
+          }
+        }
+      ]
+    },
+    "superscript-midpoint-at-line-bottom": {
+      "canvas": {
+        "w": 1280,
+        "h": 720
+      },
+      "pages": [
+        {
+          "key": "intro",
+          "step": 3,
+          "slots": [
+            {
+              "name": "body",
+              "frame": {
+                "x": 0,
+                "y": 0,
+                "w": 200,
+                "h": 30
+              },
+              "fragments": [
+                {
+                  "id": "body:0",
+                  "rect": {
+                    "x": 0,
+                    "y": 0,
+                    "w": 200,
+                    "h": 30
+                  },
+                  "box": {
+                    "fill": null,
+                    "border": null,
+                    "radiusPx": 0,
+                    "ownership": "shape"
+                  },
+                  "content": {
+                    "kind": "text",
+                    "paragraphs": [
+                      {
+                        "align": "left",
+                        "level": 0,
+                        "list": null,
+                        "softWrapped": false,
+                        "marginLeftPx": 0,
+                        "marginRightPx": 0,
+                        "spaceBeforePx": 0,
+                        "linePitchPx": 30,
+                        "runs": [
+                          {
+                            "text": "Text",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "none",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 0
+                          },
+                          {
+                            "text": "1",
+                            "style": {
+                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+                              "sizePx": 24,
+                              "color": {
+                                "r": 17,
+                                "g": 34,
+                                "b": 51,
+                                "a": 1
+                              },
+                              "bold": false,
+                              "italic": false,
+                              "underline": false,
+                              "strike": false,
+                              "letterSpacingPx": 0,
+                              "baselineShift": "super",
+                              "highlight": null
+                            },
+                            "href": null,
+                            "breakBefore": 0
+                          }
+                        ]
+                      }
+                    ],
+                    "textEndPx": 30
+                  },
+                  "decorations": []
+                }
+              ]
+            }
+          ],
+          "pageNumber": null,
+          "rootStyle": {
+            "style": {
+              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+              "sizePx": 24,
+              "color": {
+                "r": 17,
+                "g": 34,
+                "b": 51,
+                "a": 1
+              },
+              "bold": false,
+              "italic": false,
+              "underline": false,
+              "strike": false,
+              "letterSpacingPx": 0,
+              "baselineShift": "none",
+              "highlight": null
+            },
+            "linePitchPx": 30,
+            "align": "left"
+          }
+        }
+      ]
+    },
     "default-ignorable-spacer-0": {
       "canvas": {
         "w": 1280,
@@ -2073,7 +5324,13 @@
                     "ownership": "background"
                   },
                   "content": {
-                    "kind": "raster"
+                    "kind": "raster",
+                    "reason": {
+                      "kind": "fragment",
+                      "reason": {
+                        "kind": "unsupportedPicturePainting"
+                      }
+                    }
                   },
                   "decorations": []
                 }
@@ -2401,7 +5658,13 @@
                     "ownership": "background"
                   },
                   "content": {
-                    "kind": "raster"
+                    "kind": "raster",
+                    "reason": {
+                      "kind": "fragment",
+                      "reason": {
+                        "kind": "unsupportedPicturePainting"
+                      }
+                    }
                   },
                   "decorations": []
                 }
@@ -2467,7 +5730,13 @@
                     "ownership": "background"
                   },
                   "content": {
-                    "kind": "raster"
+                    "kind": "raster",
+                    "reason": {
+                      "kind": "fragment",
+                      "reason": {
+                        "kind": "unsupportedPicturePainting"
+                      }
+                    }
                   },
                   "decorations": []
                 }
@@ -2533,7 +5802,13 @@
                     "ownership": "background"
                   },
                   "content": {
-                    "kind": "raster"
+                    "kind": "raster",
+                    "reason": {
+                      "kind": "fragment",
+                      "reason": {
+                        "kind": "unsupportedPicturePainting"
+                      }
+                    }
                   },
                   "decorations": []
                 }
@@ -2599,7 +5874,13 @@
                     "ownership": "background"
                   },
                   "content": {
-                    "kind": "raster"
+                    "kind": "raster",
+                    "reason": {
+                      "kind": "fragment",
+                      "reason": {
+                        "kind": "unsupportedPicturePainting"
+                      }
+                    }
                   },
                   "decorations": []
                 }
@@ -2665,7 +5946,13 @@
                     "ownership": "background"
                   },
                   "content": {
-                    "kind": "raster"
+                    "kind": "raster",
+                    "reason": {
+                      "kind": "fragment",
+                      "reason": {
+                        "kind": "unsupportedPicturePainting"
+                      }
+                    }
                   },
                   "decorations": []
                 }
@@ -2731,7 +6018,13 @@
                     "ownership": "background"
                   },
                   "content": {
-                    "kind": "raster"
+                    "kind": "raster",
+                    "reason": {
+                      "kind": "fragment",
+                      "reason": {
+                        "kind": "unsupportedPicturePainting"
+                      }
+                    }
                   },
                   "decorations": []
                 }
@@ -2798,7 +6091,10 @@
                   },
                   "content": {
                     "kind": "raster",
-                    "tableReason": "clippedOrTransformed"
+                    "reason": {
+                      "kind": "table",
+                      "reason": "clippedOrTransformed"
+                    }
                   },
                   "decorations": []
                 }
@@ -2865,7 +6161,10 @@
                   },
                   "content": {
                     "kind": "raster",
-                    "tableReason": "clippedOrTransformed"
+                    "reason": {
+                      "kind": "table",
+                      "reason": "clippedOrTransformed"
+                    }
                   },
                   "decorations": []
                 }
@@ -2932,7 +6231,10 @@
                   },
                   "content": {
                     "kind": "raster",
-                    "tableReason": "clippedOrTransformed"
+                    "reason": {
+                      "kind": "table",
+                      "reason": "clippedOrTransformed"
+                    }
                   },
                   "decorations": []
                 }
@@ -2999,7 +6301,10 @@
                   },
                   "content": {
                     "kind": "raster",
-                    "tableReason": "clippedOrTransformed"
+                    "reason": {
+                      "kind": "table",
+                      "reason": "clippedOrTransformed"
+                    }
                   },
                   "decorations": []
                 }
@@ -3066,7 +6371,10 @@
                   },
                   "content": {
                     "kind": "raster",
-                    "tableReason": "clippedOrTransformed"
+                    "reason": {
+                      "kind": "table",
+                      "reason": "clippedOrTransformed"
+                    }
                   },
                   "decorations": []
                 }

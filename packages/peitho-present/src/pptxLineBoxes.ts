@@ -5,6 +5,7 @@ export type LineBox = { top: number; bottom: number; linePitchPx: number };
 export type LineBoxInput = {
   source: ParagraphSource; rects: DOMRect[]; excludedRects: DOMRect[]; glyphs: DOMRect[];
   hasText: boolean; noLine: boolean;
+  allowFirstLineOffset?: boolean;
 };
 
 type Styles = { style(element: Element): CSSStyleDeclaration };
@@ -25,35 +26,38 @@ export function hasDisplacedInlineAncestor(element: Element, source: ParagraphSo
   return false;
 }
 
+export function containsGlyphMidpoint(anchor: DOMRect, glyph: DOMRect): boolean {
+  const midpoint = glyph.top + glyph.height / 2;
+  return midpoint >= anchor.top && midpoint <= anchor.bottom;
+}
+
 function lineGroups(rects: DOMRect[]): DOMRect[] {
   const lines: DOMRect[] = [];
   for (const rect of rects.filter((rect) => rect.height > 0).sort((a, b) => a.top - b.top)) {
     const previous = lines.at(-1);
-    const midpoint = rect.top + rect.height / 2;
     // Keep each group anchored to its first rect; never chain-merge overlaps.
-    if (!previous || midpoint < previous.top || midpoint >= previous.bottom) lines.push(rect);
+    // A bottom-edge touch is membership, but not overlap for grouping.
+    if (!previous || rect.top + rect.height / 2 === previous.bottom
+      || !containsGlyphMidpoint(previous, rect)) lines.push(rect);
   }
   return lines;
 }
 
 /** Count visual lines, flagging asymmetric midpoint overlap as ambiguous. */
-export function textLineGeometry(rects: DOMRect[], excludedRects: DOMRect[]): { count: number; ambiguous: boolean } {
+export function textLineGeometry(rects: DOMRect[], excludedRects: DOMRect[]): {
+  count: number; ambiguous: boolean; ordinaryAnchors: DOMRect[]
+} {
   const ordinary = lineGroups(rects);
-  const separate = excludedRects.filter((rect) => {
-    const midpoint = rect.top + rect.height / 2;
-    return ordinary.every((line) => midpoint < line.top || midpoint > line.bottom);
-  });
+  const separate = excludedRects.filter(rect => !ordinary.some(line => containsGlyphMidpoint(line, rect)));
   const glyphs = [...rects, ...excludedRects].filter((rect) => rect.height > 0);
-  const containsMidpoint = (rect: DOMRect, other: DOMRect): boolean => {
-    const midpoint = other.top + other.height / 2;
-    return midpoint >= rect.top && midpoint < rect.bottom;
-  };
   // A tall inline can swallow another line's midpoint. Such geometry cannot
   // prove that the paragraph is unwrapped, even when grouping finds one line.
+  // As in main, bottom-edge contact alone is not an interior overlap.
   const ambiguous = glyphs.some((rect, index) => glyphs.some((other, otherIndex) => otherIndex > index
-    && containsMidpoint(rect, other) !== containsMidpoint(other, rect)));
+    && (containsGlyphMidpoint(rect, other) && other.top + other.height / 2 !== rect.bottom)
+      !== (containsGlyphMidpoint(other, rect) && rect.top + rect.height / 2 !== other.bottom)));
   // Excluded-only visual lines still count, including when all text is excluded.
-  return { count: ordinary.length + lineGroups(separate).length, ambiguous };
+  return { count: ordinary.length + lineGroups(separate).length, ambiguous, ordinaryAnchors: ordinary };
 }
 
 type ProbeRole = "start-top" | "start-bottom" | "end";
@@ -162,7 +166,7 @@ export function inspectLineBoxes(pending: LineBoxInput[], guards: Element[], con
         });
       });
     const boxes: LineBox[] = [];
-    for (const [index, { source, rects, excludedRects, glyphs }] of pending.entries()) {
+    for (const [index, { source, rects, excludedRects, glyphs, allowFirstLineOffset }] of pending.entries()) {
       const pair = pairs[index];
       if (!pair) { boxes.push(empty[index]!); continue; }
       if (Object.values(pair).some((element) => !element.getClientRects().length)) {
@@ -188,7 +192,9 @@ export function inspectLineBoxes(pending: LineBoxInput[], guards: Element[], con
         return { kind: "raster", reason: { kind: "ambiguousInlineStart" } };
       }
       const midLine = (B - T > 0.5) && (midpoint < B);
-      if (source.range && count > 1 && midLine) {
+      // A singleton paragraph's measured indent preserves its first-line start.
+      // Multiple inline fragments keep their existing mid-line wrap fallback.
+      if (source.range && count > 1 && midLine && !allowFirstLineOffset) {
         return { kind: "raster", reason: { kind: "inlineMidLineWrap" } };
       }
       const top = (midpoint < B || B - T <= 0.5 ? T : B) - context.originTop;

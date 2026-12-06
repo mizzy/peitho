@@ -822,28 +822,24 @@ var PeithoPptxMeasure = (() => {
     }
     return false;
   }
+  function containsGlyphMidpoint(anchor, glyph) {
+    const midpoint = glyph.top + glyph.height / 2;
+    return midpoint >= anchor.top && midpoint <= anchor.bottom;
+  }
   function lineGroups(rects) {
     const lines = [];
     for (const rect of rects.filter((rect2) => rect2.height > 0).sort((a, b) => a.top - b.top)) {
       const previous = lines.at(-1);
-      const midpoint = rect.top + rect.height / 2;
-      if (!previous || midpoint < previous.top || midpoint >= previous.bottom) lines.push(rect);
+      if (!previous || rect.top + rect.height / 2 === previous.bottom || !containsGlyphMidpoint(previous, rect)) lines.push(rect);
     }
     return lines;
   }
   function textLineGeometry(rects, excludedRects) {
     const ordinary = lineGroups(rects);
-    const separate = excludedRects.filter((rect) => {
-      const midpoint = rect.top + rect.height / 2;
-      return ordinary.every((line) => midpoint < line.top || midpoint > line.bottom);
-    });
+    const separate = excludedRects.filter((rect) => !ordinary.some((line) => containsGlyphMidpoint(line, rect)));
     const glyphs = [...rects, ...excludedRects].filter((rect) => rect.height > 0);
-    const containsMidpoint = (rect, other) => {
-      const midpoint = other.top + other.height / 2;
-      return midpoint >= rect.top && midpoint < rect.bottom;
-    };
-    const ambiguous = glyphs.some((rect, index) => glyphs.some((other, otherIndex) => otherIndex > index && containsMidpoint(rect, other) !== containsMidpoint(other, rect)));
-    return { count: ordinary.length + lineGroups(separate).length, ambiguous };
+    const ambiguous = glyphs.some((rect, index) => glyphs.some((other, otherIndex) => otherIndex > index && (containsGlyphMidpoint(rect, other) && other.top + other.height / 2 !== rect.bottom) !== (containsGlyphMidpoint(other, rect) && rect.top + rect.height / 2 !== other.bottom)));
+    return { count: ordinary.length + lineGroups(separate).length, ambiguous, ordinaryAnchors: ordinary };
   }
   function probe(context, probes, role) {
     const element = context.doc.createElement("span");
@@ -940,7 +936,7 @@ var PeithoPptxMeasure = (() => {
         }
       );
       const boxes = [];
-      for (const [index, { source, rects, excludedRects, glyphs }] of pending.entries()) {
+      for (const [index, { source, rects, excludedRects, glyphs, allowFirstLineOffset }] of pending.entries()) {
         const pair = pairs[index];
         if (!pair) {
           boxes.push(empty[index]);
@@ -962,7 +958,7 @@ var PeithoPptxMeasure = (() => {
           return { kind: "raster", reason: { kind: "ambiguousInlineStart" } };
         }
         const midLine = B - T > 0.5 && midpoint < B;
-        if (source.range && count > 1 && midLine) {
+        if (source.range && count > 1 && midLine && !allowFirstLineOffset) {
           return { kind: "raster", reason: { kind: "inlineMidLineWrap" } };
         }
         const top = (midpoint < B || B - T <= 0.5 ? T : B) - context.originTop;
@@ -2059,6 +2055,15 @@ ${rules.join("\n")}
         const pendingStart = this.pendingCaptures.length;
         const transfersBefore = new Map([...this.transfers].map(([element, properties]) => [element, new Set(properties)]));
         const decoratorsBefore = new Set(this.textDecorators);
+        if (accepts === "inline") {
+          const inlineRanges = [...sources.values()].flatMap((source2) => source2.ranges);
+          const inlineParagraphs = /* @__PURE__ */ new Map();
+          for (const source2 of sources.values()) Object.assign(source2, {
+            inlineRanges,
+            inlineParagraphs,
+            multiFragment: sources.size > 1 || inlineRanges.length > 1
+          });
+        }
         const fragments = Array.from(sources.values(), (fragment) => this.fragment(fragment, imageSlot, frame));
         const reasons = fragments.flatMap((fragment) => {
           if (accepts !== "inline" || fragment.content.kind !== "raster") return [];
@@ -2305,9 +2310,13 @@ ${rules.join("\n")}
         partial: [...textPaint, ...embeddedPaint].some((value) => !value) || [...elements].some((element) => this.isBlock(element) && !this.painted(element))
       };
     }
+    /** #808's hidden decision also applies to retained DOM boxes. */
+    hiddenByPaint(paint, requiredRaster = false) {
+      return paint.fullyClipped || (paint.hasContent || requiredRaster) && !paint.hasPaint;
+    }
     classifyFragment(source, imageSlot, images, bounds, paint) {
       const requiredRaster = source.roots.some((root) => root.hasAttribute("data-peitho-pptx-raster"));
-      if (paint.fullyClipped || (paint.hasContent || requiredRaster) && !paint.hasPaint) return { kind: "hidden" };
+      if (this.hiddenByPaint(paint, requiredRaster)) return { kind: "hidden" };
       if (requiredRaster) {
         const hint = source.roots.find((root) => root.hasAttribute("data-peitho-pptx-raster")).getAttribute("data-peitho-pptx-raster");
         return { kind: "raster", ...hint ? { reason: JSON.parse(hint) } : {} };
@@ -2382,11 +2391,31 @@ ${rules.join("\n")}
       if (!style) entries.set(selector, style = this.win.getComputedStyle(element, selector));
       return style;
     }
+    /** A generated box can share the adjoining text line in inline flow or as a float. */
+    retainedPseudoBox(element, selector) {
+      const style = this.pseudoStyle(element, selector);
+      if (!style.content || ["none", "normal"].includes(style.content) || style.display === "none" || ["absolute", "fixed"].includes(style.position) || !this.painted(element, style)) return false;
+      return style.display === "contents" || style.display.startsWith("inline") || !!style.cssFloat && style.cssFloat !== "none";
+    }
+    retainedBoxRects(node) {
+      const owner = node instanceof Element ? node : node.parentElement;
+      if (!owner || !this.painted(owner)) return [];
+      if (node.nodeType === Node.TEXT_NODE && !node.nodeValue?.trim()) return [];
+      const range = this.doc.createRange();
+      range.selectNode(node);
+      const paint = this.fragmentPaint({
+        id: "",
+        roots: node instanceof Element ? [node] : [],
+        ranges: node instanceof Element ? [] : [range]
+      });
+      if (this.hiddenByPaint(paint)) return [];
+      return (node instanceof Element ? Array.from(node.getClientRects()) : this.glyphRects(node)).filter((rect) => rect.width > 0 && rect.height > 0);
+    }
     pseudo(element, selector, marker = false) {
       const style = this.pseudoStyle(element, selector);
       if (!marker && (!style.content || ["none", "normal"].includes(style.content) || style.display === "none")) return null;
       const value = (property, fallback) => style.getPropertyValue(property) || fallback;
-      const decoration = style.backgroundImage !== "none" || style.boxShadow !== "none" || !!style.borderImageSource && style.borderImageSource !== "none" || this.color(style.backgroundColor).a > 0 || style.outlineStyle && !["none", "hidden"].includes(style.outlineStyle) && px(style.outlineWidth, "pseudo outline width") > 0 && this.color(style.outlineColor).a > 0 || SIDES.some((side) => px(style[`border${side}Width`], "pseudo border width") > 0 && !["none", "hidden"].includes(style[`border${side}Style`]) && this.color(style[`border${side}Color`]).a > 0);
+      const decoration = style.backgroundImage !== "none" || style.boxShadow !== "none" || !!style.borderImageSource && style.borderImageSource !== "none" || this.color(style.backgroundColor).a > 0 || !!style.outlineStyle && !["none", "hidden"].includes(style.outlineStyle) && px(style.outlineWidth, "pseudo outline width") > 0 && this.color(style.outlineColor).a > 0 || SIDES.some((side) => px(style[`border${side}Width`], "pseudo border width") > 0 && !["none", "hidden"].includes(style[`border${side}Style`]) && this.color(style[`border${side}Color`]).a > 0);
       return {
         selector,
         color: style.color,
@@ -3058,12 +3087,13 @@ ${rules.join("\n")}
       if (!Number.isFinite(opacity)) throw new Error("Unable to measure effective CSS opacity");
       return opacity;
     }
-    painted(element) {
+    painted(element, pseudo) {
       for (let current = element; current; current = current.parentElement) {
-        const style = this.style(current);
-        if (style.display === "none" || style.contentVisibility === "hidden") return false;
+        const style2 = this.style(current);
+        if (style2.display === "none" || style2.contentVisibility === "hidden") return false;
       }
-      return !["hidden", "collapse"].includes(this.style(element).visibility) && this.opacity(element) > 0;
+      const style = pseudo ?? this.style(element);
+      return !["hidden", "collapse"].includes(style.visibility) && style.display !== "none" && style.contentVisibility !== "hidden" && Number(pseudo?.opacity || "1") > 0 && this.opacity(element) > 0;
     }
     /** The only CSS color conversion seam: rasterize into the default sRGB canvas. */
     color(raw, opacity = 1) {
@@ -3291,14 +3321,16 @@ ${rules.join("\n")}
       throw new Error("paragraph has no block container");
     }
     inspectLines(pending, guards, body) {
-      for (const entry of pending) {
+      const representable = pending.map((entry) => {
         const origin = entry.body ?? body;
         const container = this.contentBox(this.blockContainer(entry.source.element));
         entry.paragraph.marginLeftPx = container.x - origin.x;
         entry.paragraph.marginRightPx = origin.x + origin.w - (container.x + container.w);
-      }
-      return inspectLineBoxes(pending.map((entry, index) => ({
+        return this.paragraphTextGeometry(entry, container);
+      });
+      const inspected = inspectLineBoxes(pending.map((entry, index) => ({
         ...entry,
+        allowFirstLineOffset: !entry.multiFragment && entry.paragraph.displacement?.kind === "firstLineIndent",
         hasText: entry.paragraph.runs.some((run) => run.text.length > 0),
         noLine: !entry.paragraph.runs.length && entry.paragraph.list !== null && !entry.paragraph.list.continuation && pending[index + 1]?.paragraph.level > entry.paragraph.level
       })), guards, {
@@ -3313,6 +3345,83 @@ ${rules.join("\n")}
           ) };
         }
       });
+      if (inspected.kind === "raster") return inspected;
+      return representable.every(Boolean) ? inspected : { kind: "raster", reason: { kind: "unrepresentableInlineContent" } };
+    }
+    /** Every paragraph uses pre-probe exported glyphs, regardless of its CSS.
+     * Retained boxes only decide fallback when measured geometry cannot be expressed. */
+    paragraphTextGeometry(entry, column) {
+      const { paragraph, multiFragment } = entry;
+      const geometry = entry.slotParagraph ?? entry;
+      const { textGlyphs, retainedBoxes } = geometry;
+      const ink = textGlyphs.filter((rect) => rect.width > GEOMETRY_TOLERANCE_PX && rect.height > 0);
+      if (!ink.length || ink.some((rect) => ![rect.left, rect.right, rect.top, rect.bottom].every(Number.isFinite))) return true;
+      const near = (value) => Math.abs(value) <= GEOMETRY_TOLERANCE_PX;
+      const { ordinaryAnchors } = textLineGeometry(geometry.rects, geometry.excludedRects);
+      const lines = ordinaryAnchors.map(() => []);
+      for (const rect of ink) {
+        const index = ordinaryAnchors.findIndex((anchor) => containsGlyphMidpoint(anchor, rect));
+        if (index < 0) continue;
+        lines[index].push(rect);
+      }
+      const occupied = lines.filter((line) => line.length > 0);
+      if (!occupied.length) return true;
+      const lineOf = (glyph) => {
+        const index = glyph ? ordinaryAnchors.findIndex((anchor) => containsGlyphMidpoint(anchor, glyph)) : -1;
+        return index < 0 ? -1 : occupied.indexOf(lines[index]);
+      };
+      const ordinaryInk = ink.filter((glyph) => lineOf(glyph) >= 0);
+      const firstLine = lineOf(ordinaryInk[0]), lastLine = lineOf(ordinaryInk.at(-1));
+      const memberships = ink.map(lineOf);
+      const firstOther = memberships.findIndex((line) => line >= 0 && line !== firstLine);
+      const lastOther = memberships.reduce((last, line, index) => line >= 0 && line !== lastLine ? index : last, -1);
+      if (memberships.some((line, index) => line < 0 && (index < (firstOther < 0 ? ink.length : firstOther) || index > lastOther))) return true;
+      const edges = occupied.map((line) => ({
+        left: Math.min(...line.map((rect) => rect.left)) - this.origin.left,
+        right: Math.max(...line.map((rect) => rect.right)) - this.origin.left
+      }));
+      const edgeBoxes = occupied.map(() => false);
+      const inGap = (box, line, left, right) => right - left > GEOMETRY_TOLERANCE_PX && (box.rects === void 0 || box.rects.some((rect) => Math.min(rect.right, right) > Math.max(rect.left, left) && line.some((glyph) => Math.min(rect.bottom, glyph.bottom) > Math.max(rect.top, glyph.top))));
+      for (const box of retainedBoxes) {
+        const { position } = box;
+        const nonempty = (rect) => rect.width > GEOMETRY_TOLERANCE_PX && rect.height > 0 && lineOf(rect) >= 0;
+        const before = geometry.glyphs.slice(0, position).reverse().find(nonempty);
+        const after = geometry.glyphs.slice(position).find(nonempty);
+        const beforeLine = lineOf(before), afterLine = lineOf(after);
+        if (beforeLine !== afterLine) {
+          if ((paragraph.align === "center" || paragraph.align === "right") && beforeLine >= 0 && (!box.pseudo || box.pseudo.selector === "::after" && beforeLine === lastLine)) {
+            edgeBoxes[beforeLine] ||= inGap(
+              box,
+              occupied[beforeLine],
+              before.right,
+              this.origin.left + column.x + column.w
+            );
+          }
+          if (afterLine >= 0 && (!box.pseudo || box.pseudo.selector === "::before" && afterLine === firstLine)) {
+            edgeBoxes[afterLine] ||= inGap(box, occupied[afterLine], this.origin.left + column.x, after.left);
+          }
+        }
+      }
+      const first = edges[firstLine];
+      const columnRight = column.x + column.w;
+      if (paragraph.align === "left" || paragraph.align === "justify") {
+        const starts = occupied.map((line) => line[0].left - this.origin.left - column.x);
+        const indent = starts[firstLine];
+        const nativeMarker = paragraph.list && !paragraph.list.continuation && paragraph.list.marker.style !== "none";
+        const exact = paragraph.align === "left" && !multiFragment && !nativeMarker && indent >= 0 && indent < column.w && starts.every((start, index) => index === firstLine || near(start));
+        if (!exact) {
+          return !starts.some((start, index) => edgeBoxes[index] && !near(start));
+        }
+        if (!near(indent)) paragraph.displacement = { kind: "firstLineIndent", px: indent };
+        return true;
+      }
+      if (paragraph.align !== "center" && paragraph.align !== "right") return true;
+      const shifts = edges.map((line) => paragraph.align === "center" ? (line.left + line.right - column.x - columnRight) / 2 : line.right - columnRight);
+      if (shifts.every(near)) return true;
+      const singleLine = occupied.length === 1 && !paragraph.softWrapped && !paragraph.runs.some((run) => run.breakBefore > 0);
+      if (multiFragment || !singleLine || first.left < column.x || first.right > columnRight) return !shifts.some((shift, index) => edgeBoxes[index] && !near(shift));
+      paragraph.displacement = { kind: "alignmentShift", px: shifts[0], lineWidthPx: first.right - first.left };
+      return true;
     }
     paragraph(source, runs) {
       const style = this.style(source.element);
@@ -3511,6 +3620,13 @@ ${rules.join("\n")}
         }
       }
       if (this.refusal) return { kind: "raster", reason: this.refusal };
+      for (const [index, entry] of this.pending.entries()) {
+        entry.retainedBoxes = entry.retainedBoxes.filter((box) => {
+          if (!box.pseudo) return true;
+          const { element, selector } = box.pseudo;
+          return !this.pending.some((other, otherIndex) => (selector === "::before" ? otherIndex < index : otherIndex > index) && other.textGlyphs.some((rect) => rect.width > GEOMETRY_TOLERANCE_PX && rect.height > 0) && other.source.nodes.some((node) => element.contains(node)));
+        });
+      }
       const inspected = this.measurement.inspectLines(this.pending, this.guards, this.body);
       if (inspected.kind === "raster") return inspected;
       for (const [index, entry] of this.pending.entries()) if (entry.cell && entry.body) {
@@ -3620,13 +3736,41 @@ ${rules.join("\n")}
         this.add({ element, nodes: [], code }, listOwnership);
       }
     }
-    readRuns(source) {
+    readRuns(source, paragraphRanges) {
       const builder = new RunBuilder();
       const rects = [];
       const excludedRects = [];
       const glyphs = [];
+      const textGlyphs = [];
+      const retainedBoxes = [];
+      let firstTextElement, lastTextElement;
       let revealSkipped = false;
       const boundary = this.measurement.blockContainer(source.element);
+      const generated = (element, selector) => {
+        if (this.measurement.retainedPseudoBox(element, selector)) {
+          retainedBoxes.push({ position: glyphs.length, pseudo: { element, selector } });
+        }
+      };
+      const ancestors = [];
+      for (let element = source.element; element; element = element.parentElement) {
+        ancestors.push(element);
+        if (element === boundary) break;
+      }
+      const retain = (node, position) => {
+        if (node.nodeType !== Node.TEXT_NODE && !(node instanceof Element)) return;
+        if (this.source.roots.some((root) => root.contains(node)) || (this.source.inlineRanges ?? this.source.ranges).some((range) => range.intersectsNode(node))) return;
+        const boxes = node instanceof Element ? [node, ...node.querySelectorAll("*")] : [node];
+        for (const candidate of boxes) {
+          const rects2 = this.measurement.retainedBoxRects(candidate);
+          if (rects2.length) retainedBoxes.push({ position, rects: rects2 });
+        }
+      };
+      const retainSiblings = (element, side, position) => {
+        for (let node = element[side]; node; node = node[side]) retain(node, position);
+      };
+      ancestors.filter((element) => element !== boundary).forEach((element) => retainSiblings(element, "previousSibling", 0));
+      if (source.range && source.nodes[0]) retainSiblings(source.nodes[0], "previousSibling", 0);
+      [...ancestors].reverse().forEach((element) => generated(element, "::before"));
       const within = (candidate) => this.source.roots.some((root) => root.contains(candidate)) || this.source.ranges.some((range) => {
         const container = range.commonAncestorContainer;
         return container instanceof Element && container.contains(candidate);
@@ -3634,36 +3778,54 @@ ${rules.join("\n")}
       const style = (element) => this.measurement.runStyle(element, void 0, boundary, within);
       const visit = (node) => {
         if (this.refusal || source.range && !source.range.intersectsNode(node)) return;
+        if (paragraphRanges && !paragraphRanges.some((range) => range.intersectsNode(node))) {
+          retain(node, glyphs.length);
+          return;
+        }
         const element = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
         if (element.closest(REVEAL_HIDDEN)) {
           revealSkipped = true;
           return;
         }
         if (node.nodeType === Node.ELEMENT_NODE) {
-          this.refusal = this.measurement.textElementReason(element, this.root);
-          if (this.refusal) return;
-          this.elements.add(element);
+          if (!paragraphRanges) {
+            this.refusal = this.measurement.textElementReason(element, this.root);
+            if (this.refusal) return;
+            this.elements.add(element);
+          }
           if (element.matches("br")) {
             if (!element.getClientRects().length) return;
-            builder.lineBreak();
+            if (!paragraphRanges) builder.lineBreak();
             const boxes = this.measurement.glyphRects(element);
             rects.push(...boxes);
             glyphs.push(...boxes);
           }
+          generated(element, "::before");
           for (const child of element.childNodes) visit(child);
+          if (!element.textContent && !element.matches("br")) {
+            const rects2 = this.measurement.retainedBoxRects(element);
+            if (rects2.length) retainedBoxes.push({ position: glyphs.length, rects: rects2 });
+          }
+          generated(element, "::after");
         } else if (node.nodeType === Node.TEXT_NODE) {
           if (!this.measurement.painted(element)) {
-            if (node.nodeValue?.trim()) this.refusal = { kind: "partiallyHidden" };
+            if (!paragraphRanges && node.nodeValue?.trim()) this.refusal = { kind: "partiallyHidden" };
             return;
           }
-          const runStyle = style(element);
           const target = hasDisplacedInlineAncestor(element, source, this.measurement) ? excludedRects : rects;
           const boxes = this.measurement.glyphRects(node);
           target.push(...boxes);
           glyphs.push(...boxes);
-          builder.text(
+          if (node.nodeValue?.trim() || source.code || ["preserve", "break-spaces", "preserve-spaces"].includes(this.measurement.style(element).whiteSpaceCollapse)) {
+            textGlyphs.push(...boxes);
+            if (boxes.some((box) => box.width > GEOMETRY_TOLERANCE_PX && box.height > 0)) {
+              firstTextElement ??= element;
+              lastTextElement = element;
+            }
+          }
+          if (!paragraphRanges) builder.text(
             node.nodeValue ?? "",
-            runStyle,
+            style(element),
             element.closest("a[href]")?.getAttribute("href") ?? null,
             this.measurement.style(element).whiteSpaceCollapse,
             source.code
@@ -3671,6 +3833,11 @@ ${rules.join("\n")}
         }
       };
       source.nodes.forEach(visit);
+      ancestors.filter((element) => element !== boundary).forEach((element) => retainSiblings(element, "nextSibling", glyphs.length));
+      if (source.range && source.nodes.at(-1)) retainSiblings(source.nodes.at(-1), "nextSibling", glyphs.length);
+      ancestors.forEach((element) => generated(element, "::after"));
+      const ink = textGlyphs.filter((box) => box.width > GEOMETRY_TOLERANCE_PX && box.height > 0);
+      const first = glyphs.indexOf(ink[0]), last = glyphs.indexOf(ink.at(-1));
       return {
         runs: builder.finish(
           () => style(source.element),
@@ -3679,6 +3846,14 @@ ${rules.join("\n")}
         rects,
         excludedRects,
         glyphs,
+        textGlyphs,
+        retainedBoxes: retainedBoxes.filter((box) => {
+          if (!box.pseudo) return true;
+          const { element, selector } = box.pseudo;
+          if (box.position <= first) return selector === "::before" && !!firstTextElement && element.contains(firstTextElement);
+          if (box.position > last) return selector === "::after" && !!lastTextElement && element.contains(lastTextElement);
+          return false;
+        }),
         revealSkipped
       };
     }
@@ -3686,19 +3861,35 @@ ${rules.join("\n")}
       if (this.refusal) return;
       this.refusal = this.measurement.paragraphRasterReason(source);
       if (this.refusal) return;
-      const { runs, rects, excludedRects, glyphs, revealSkipped } = this.readRuns(source);
+      const { runs, rects, excludedRects, glyphs, textGlyphs, retainedBoxes, revealSkipped } = this.readRuns(source);
       if (this.refusal) return;
       const paragraph = this.measurement.paragraph(source, runs);
       const forcedLines = 1 + runs.reduce((total, run) => total + run.breakBefore, 0);
       const { count: lines, ambiguous } = textLineGeometry(rects, excludedRects);
       const uncertain = ambiguous || glyphs.some((rect) => ![rect.top, rect.bottom, rect.height].every(Number.isFinite)) || runs.length > 0 && lines < forcedLines;
       paragraph.softWrapped = uncertain || lines > forcedLines;
+      const paragraphRanges = source.range && this.source.multiFragment ? this.source.inlineRanges?.filter((range) => range.startContainer === source.element) : void 0;
+      let slotParagraph = this.source.inlineParagraphs?.get(source.element);
+      if (!slotParagraph && paragraphRanges && paragraphRanges.length > 1) {
+        slotParagraph = this.readRuns({ ...source, range: void 0, nodes: Array.from(source.element.childNodes) }, paragraphRanges);
+        this.source.inlineParagraphs?.set(source.element, slotParagraph);
+      }
       if (source.range) this.rangeGeometry.set(source.range, {
         rects: revealSkipped ? glyphs : Array.from(source.range.getClientRects()),
         top: 0,
         bottom: 0
       });
-      this.pending.push({ source, paragraph, rects, excludedRects, glyphs });
+      this.pending.push({
+        source,
+        paragraph,
+        rects,
+        excludedRects,
+        glyphs,
+        textGlyphs,
+        retainedBoxes,
+        multiFragment: this.source.multiFragment ?? false,
+        slotParagraph
+      });
       if (listOwnership) this.assignList(paragraph, source.element);
       if (paragraph.list?.marker.style !== void 0 && paragraph.list.marker.style !== "none" && paragraph.align !== "left") this.refusal = { kind: "nonLeftListMarker" };
       this.paragraphs.push(paragraph);

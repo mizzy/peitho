@@ -229,6 +229,9 @@ fn fragment_raster_reason(reason: &peitho_core::pptx::measure::FragmentRasterRea
         FragmentRasterReason::InlineProbeRewrap => {
             "line measurement probes rewrap its inline text".into()
         }
+        FragmentRasterReason::UnrepresentableInlineContent => {
+            "in-flow content cannot share its native text geometry".into()
+        }
         FragmentRasterReason::RawHtmlInContainer => {
             "raw HTML inside a list or blockquote needs browser painting".into()
         }
@@ -621,6 +624,7 @@ mod tests {
             FragmentRasterReason::InlineMidLineWrap => FragmentRasterReason::InlineMidLineWrap => "starts mid-line and wraps",
             FragmentRasterReason::AmbiguousInlineStart => FragmentRasterReason::AmbiguousInlineStart => "starting line ambiguous",
             FragmentRasterReason::InlineProbeRewrap => FragmentRasterReason::InlineProbeRewrap => "probes rewrap",
+            FragmentRasterReason::UnrepresentableInlineContent => FragmentRasterReason::UnrepresentableInlineContent => "in-flow content",
             FragmentRasterReason::RawHtmlInContainer => FragmentRasterReason::RawHtmlInContainer => "raw HTML",
             FragmentRasterReason::ThematicBreakInContainer => FragmentRasterReason::ThematicBreakInContainer => "thematic break",
             FragmentRasterReason::BoxlessRoot => FragmentRasterReason::BoxlessRoot => "root has no box",

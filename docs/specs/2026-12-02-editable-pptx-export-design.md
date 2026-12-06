@@ -191,7 +191,8 @@ MeasuredBorder  { color: MeasuredColor, widthPx }
 MeasuredColor   { r, g, b, a }   // sRGB 8-bit channels, alpha 0..=1, normalized by the page script
 MeasuredContent = Text { paragraphs, textEndPx } | Table { columns, rows } | Picture { src } | Raster { reason: Option<RasterReason> } | SlotRaster | Hidden
 RasterReason    = Table(TableRasterReason) | Fragment(FragmentRasterReason)
-MeasuredParagraph { align: Left | Center | Right | Justify, level, list: Option<ListMarker>, marginLeftPx, marginRightPx, softWrapped, spaceBeforePx, linePitchPx, runs }
+MeasuredParagraph { align: Left | Center | Right | Justify, level, list: Option<ListMarker>, marginLeftPx, marginRightPx, softWrapped, spaceBeforePx, linePitchPx, displacement: Option<ParagraphDisplacement>, runs }
+ParagraphDisplacement = FirstLineIndent { px } | AlignmentShift { px, lineWidthPx }   // Issue #810; absent within 1/64 px
 MeasuredRun     { text, style: MeasuredRunStyle, href: Option<String>, breakBefore }
 MeasuredRunStyle{ fontFamily (CSS computed list), sizePx, color, bold, italic, underline, strike,
                   letterSpacingPx, baselineShift: None | Super | Sub, highlight: Option<MeasuredColor> }
@@ -227,7 +228,12 @@ Contract decisions fixed here because `bindings/` freezes them (design review
   distance from the block container's content-right to the body box's right edge. The page reports the
   container as measured, plus one fact per paragraph, `softWrapped`: whether the browser broke at least one
   of its lines at a soft wrap opportunity (more line boxes than its forced breaks account for; `true` when
-  undecidable). Derivation turns that into the paragraph's column without detecting anything (review
+  undecidable). The page also measures, for every paragraph, where its first exported glyph starts relative
+  to that column (Issue #810): a left-aligned offset is `displacement: FirstLineIndent` (written as `indent`),
+  the offset of one unwrapped centred or right-aligned line is `AlignmentShift` (moves the column); it is
+  measured, never inferred from a cause, absent within the shared tolerance, and a displacement the package
+  cannot represent rasterizes the fragment (`unrepresentableInlineContent`) only when a box that is not
+  exported occupies the gap (`docs/plans/2026-12-06-pptx-first-line-displacement.md`). Derivation turns that into the paragraph's column without detecting anything (review
   2026-12-04: four rounds each found another box as wide as its ink reported as a wrap column — a range
   rect, an unstretched flex item, a content-sized slot element — and a probe that tried to detect
   content-sized containers displaced centred text): a soft-wrapped or justified paragraph keeps the

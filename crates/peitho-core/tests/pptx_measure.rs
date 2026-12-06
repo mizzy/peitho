@@ -24,6 +24,731 @@ use peitho_core::pptx::capture::{
 use peitho_core::pptx::links::{LinkTarget, PlainTextReason};
 
 #[test]
+fn pptx_displacement_is_tagged_and_absence_preserves_the_wire() {
+    use peitho_core::pptx::measure::MeasuredParagraph;
+    let original = serde_json::to_value(
+        serde_json::from_value::<MeasuredParagraph>(paragraph("Text")).unwrap(),
+    )
+    .unwrap();
+    let measured: MeasuredParagraph = serde_json::from_value(original.clone()).unwrap();
+    assert!(measured.displacement.is_none());
+    assert_eq!(serde_json::to_value(measured).unwrap(), original);
+    for displacement in [
+        json!({"kind":"firstLineIndent", "px":40.125}),
+        json!({"kind":"alignmentShift", "px":-12.25, "lineWidthPx":100.0}),
+    ] {
+        let mut value = original.clone();
+        value["displacement"] = displacement;
+        let measured: MeasuredParagraph = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(measured).unwrap(), value);
+    }
+    for invalid in [
+        json!({"kind":"firstLineIndent", "px":40, "lineWidthPx":100}),
+        json!({"kind":"alignmentShift", "px":40}),
+        json!({"kind":"firstLineIndent", "px":40, "alignmentShiftPx":20}),
+        json!({"kind":"alignmentShift", "lineWidthPx":100}),
+        json!({"kind":"unknown", "px":40}),
+        json!({"px":40}),
+        json!(40),
+        json!([]),
+    ] {
+        let mut value = original.clone();
+        value["displacement"] = invalid;
+        assert!(serde_json::from_value::<MeasuredParagraph>(value).is_err());
+    }
+}
+
+#[test]
+fn pptx_first_line_indent_and_native_marker_cannot_share_marker_geometry() {
+    let deck = render("# List\n\n- Item\n");
+    let mut item = item("Item", 0, false, None);
+    item["displacement"] = json!({"kind":"firstLineIndent", "px":24});
+    let measured = measurement(vec![page(
+        "list",
+        0,
+        vec![fragment(
+            "body:0",
+            json!({"kind":"text","paragraphs":[item]}),
+        )],
+        vec![],
+    )]);
+    let error = validate_measurement(&deck, &measured).unwrap_err();
+    assert!(error.message.contains("first-line indent"), "{error}");
+    assert!(matches!(
+        error.location,
+        MeasurementLocation::Fragment { .. }
+    ));
+}
+
+#[test]
+fn pptx_first_line_indent_rejects_nonfinite_and_nonleft_measurements_at_the_fragment() {
+    use peitho_core::pptx::measure::TextAlign;
+    let deck = render(BASELINE);
+    for (indent, align, message) in [
+        (f64::NAN, TextAlign::Left, "must be finite"),
+        (f64::INFINITY, TextAlign::Left, "must be finite"),
+        (f64::NEG_INFINITY, TextAlign::Left, "must be finite"),
+        (12.0, TextAlign::Right, "requires left alignment"),
+        (12.0, TextAlign::Center, "requires left alignment"),
+    ] {
+        let mut measured = baseline();
+        let MeasuredContent::Text { paragraphs, .. } =
+            &mut measured.pages[0].slots[0].fragments[0].content
+        else {
+            panic!("text fixture")
+        };
+        paragraphs[0].displacement =
+            Some(peitho_core::pptx::measure::ParagraphDisplacement::FirstLineIndent { px: indent });
+        paragraphs[0].align = align;
+        let error = validate_measurement(&deck, &measured).unwrap_err();
+        assert!(
+            error.message.contains("first-line indent") && error.message.contains(message),
+            "{error}"
+        );
+        assert!(matches!(
+            error.location,
+            MeasurementLocation::Fragment { .. }
+        ));
+    }
+}
+
+#[test]
+fn pptx_alignment_displacement_rechecks_the_measured_line_against_its_column() {
+    let deck = render(BASELINE);
+    for (align, shift, width, wrapped, message) in [
+        ("center", 20.0, 100.0, false, None),
+        ("right", -40.0, 100.0, false, None),
+        (
+            "center",
+            400.0,
+            100.0,
+            false,
+            Some("outside the paragraph column"),
+        ),
+        (
+            "right",
+            1.0,
+            100.0,
+            false,
+            Some("outside the paragraph column"),
+        ),
+        (
+            "right",
+            -600.0,
+            100.0,
+            false,
+            Some("outside the paragraph column"),
+        ),
+        (
+            "left",
+            20.0,
+            100.0,
+            false,
+            Some("single unwrapped center/right line"),
+        ),
+        (
+            "center",
+            20.0,
+            100.0,
+            true,
+            Some("single unwrapped center/right line"),
+        ),
+        ("center", 20.0, 0.0, false, Some("alignment line width")),
+    ] {
+        let mut value = serde_json::to_value(baseline()).unwrap();
+        let p = &mut value["pages"][0]["slots"][0]["fragments"][0]["content"]["paragraphs"][0];
+        p["align"] = json!(align);
+        p["softWrapped"] = json!(wrapped);
+        p["displacement"] = json!({"kind":"alignmentShift", "px":shift, "lineWidthPx":width});
+        let measured: PptxMeasurement = serde_json::from_value(value).unwrap();
+        match message {
+            None => {
+                validate_measurement(&deck, &measured).unwrap();
+            }
+            Some(message) => {
+                let error = validate_measurement(&deck, &measured).unwrap_err();
+                assert!(error.message.contains(message), "{error}");
+                assert!(matches!(
+                    error.location,
+                    MeasurementLocation::Fragment { .. }
+                ));
+            }
+        }
+    }
+}
+
+#[test]
+fn pptx_first_line_indent_rechecks_column_bounds() {
+    let deck = render(BASELINE);
+    for indent in [600.0 + 2.0 / 64.0, 1000.0] {
+        let mut value = serde_json::to_value(baseline()).unwrap();
+        value["pages"][0]["slots"][0]["fragments"][0]["content"]["paragraphs"][0]["displacement"] =
+            json!({"kind":"firstLineIndent", "px":indent});
+        let measured: PptxMeasurement = serde_json::from_value(value).unwrap();
+        let error = validate_measurement(&deck, &measured).unwrap_err();
+        assert!(
+            error.message.contains("outside the paragraph column"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn pptx_displacement_column_boundaries_allow_one_chrome_layout_unit() {
+    use peitho_core::pptx::measure::{ParagraphDisplacement, TextAlign};
+    let deck = render(BASELINE);
+    for excess in [0.0, 1.0 / 128.0, 1.0 / 64.0, 2.0 / 64.0] {
+        // Reconstructing the column from body width and margins can cross the
+        // page's exact indent bound by one layout unit. Alignment also permits
+        // that unit on either edge after reconstructing the measured anchor.
+        for (align, displacement) in [
+            (
+                TextAlign::Left,
+                ParagraphDisplacement::FirstLineIndent { px: 600.0 + excess },
+            ),
+            (
+                TextAlign::Center,
+                ParagraphDisplacement::AlignmentShift {
+                    px: -250.0 - excess,
+                    line_width_px: 100.0,
+                },
+            ),
+            (
+                TextAlign::Center,
+                ParagraphDisplacement::AlignmentShift {
+                    px: 250.0 + excess,
+                    line_width_px: 100.0,
+                },
+            ),
+            (
+                TextAlign::Right,
+                ParagraphDisplacement::AlignmentShift {
+                    px: -500.0 - excess,
+                    line_width_px: 100.0,
+                },
+            ),
+            (
+                TextAlign::Center,
+                ParagraphDisplacement::AlignmentShift {
+                    px: -50.0,
+                    line_width_px: 500.0 + 2.0 * excess,
+                },
+            ),
+        ] {
+            let mut measured = baseline();
+            let MeasuredContent::Text { paragraphs, .. } =
+                &mut measured.pages[0].slots[0].fragments[0].content
+            else {
+                panic!("text fixture")
+            };
+            let p = &mut paragraphs[0];
+            p.align = align;
+            p.soft_wrapped = false;
+            p.displacement = Some(displacement);
+            let result = validate_measurement(&deck, &measured);
+            if excess <= 1.0 / 64.0 {
+                result.unwrap();
+            } else {
+                let error = result.unwrap_err();
+                assert!(
+                    error.message.contains("outside the paragraph column"),
+                    "{error}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn pptx_alignment_displacement_rejects_nonfinite_values_and_zero() {
+    use peitho_core::pptx::measure::TextAlign;
+    let deck = render(BASELINE);
+    for (shift, width, message) in [
+        (f64::NAN, 100.0, "alignment shift must be finite"),
+        (f64::INFINITY, 100.0, "alignment shift must be finite"),
+        (f64::NEG_INFINITY, 100.0, "alignment shift must be finite"),
+        (20.0, f64::NAN, "alignment line width must be finite"),
+        (20.0, f64::INFINITY, "alignment line width must be finite"),
+        (
+            20.0,
+            f64::NEG_INFINITY,
+            "alignment line width must be finite",
+        ),
+        (0.0, 100.0, "omit zero displacement"),
+    ] {
+        let mut measured = baseline();
+        let MeasuredContent::Text { paragraphs, .. } =
+            &mut measured.pages[0].slots[0].fragments[0].content
+        else {
+            panic!("text fixture")
+        };
+        paragraphs[0].align = TextAlign::Center;
+        paragraphs[0].displacement = Some(
+            peitho_core::pptx::measure::ParagraphDisplacement::AlignmentShift {
+                px: shift,
+                line_width_px: width,
+            },
+        );
+        let error = validate_measurement(&deck, &measured).unwrap_err();
+        assert!(error.message.contains(message), "{error}");
+        assert!(matches!(
+            error.location,
+            MeasurementLocation::Fragment { .. }
+        ));
+    }
+}
+
+#[test]
+fn pptx_displacement_rejects_zero_with_the_shared_layout_unit_tolerance() {
+    use peitho_core::pptx::measure::{ParagraphDisplacement, TextAlign};
+    const TEXT_END_TOLERANCE_PX: f64 = 1.0 / 64.0;
+    let deck = render(BASELINE);
+    for px in [
+        0.0,
+        -0.0,
+        TEXT_END_TOLERANCE_PX / 2.0,
+        TEXT_END_TOLERANCE_PX,
+        -TEXT_END_TOLERANCE_PX / 2.0,
+        -TEXT_END_TOLERANCE_PX,
+    ] {
+        for shift in [false, true] {
+            let mut measured = baseline();
+            let MeasuredContent::Text { paragraphs, .. } =
+                &mut measured.pages[0].slots[0].fragments[0].content
+            else {
+                panic!("text fixture")
+            };
+            let p = &mut paragraphs[0];
+            p.align = if shift {
+                TextAlign::Center
+            } else {
+                TextAlign::Left
+            };
+            p.displacement = Some(if shift {
+                ParagraphDisplacement::AlignmentShift {
+                    px,
+                    line_width_px: 100.0,
+                }
+            } else {
+                ParagraphDisplacement::FirstLineIndent { px }
+            });
+            let error = validate_measurement(&deck, &measured).unwrap_err();
+            assert!(
+                error.message.contains("omit zero displacement"),
+                "{px}, {shift}: {error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn pptx_displacement_rejects_invalid_values_and_frameless_fragments() {
+    use peitho_core::pptx::measure::{ParagraphDisplacement, TextAlign};
+    let deck = render(BASELINE);
+    for (displacement, align, wrapped, forced, message) in [
+        (
+            ParagraphDisplacement::FirstLineIndent { px: -1.0 },
+            TextAlign::Left,
+            false,
+            false,
+            "must be positive",
+        ),
+        (
+            ParagraphDisplacement::FirstLineIndent { px: f64::NAN },
+            TextAlign::Left,
+            false,
+            false,
+            "must be finite",
+        ),
+        (
+            ParagraphDisplacement::FirstLineIndent { px: 20.0 },
+            TextAlign::Justify,
+            false,
+            false,
+            "requires left alignment",
+        ),
+        (
+            ParagraphDisplacement::AlignmentShift {
+                px: 20.0,
+                line_width_px: 100.0,
+            },
+            TextAlign::Left,
+            false,
+            false,
+            "single unwrapped center/right line",
+        ),
+        (
+            ParagraphDisplacement::AlignmentShift {
+                px: 20.0,
+                line_width_px: 100.0,
+            },
+            TextAlign::Justify,
+            false,
+            false,
+            "single unwrapped center/right line",
+        ),
+        (
+            ParagraphDisplacement::AlignmentShift {
+                px: 20.0,
+                line_width_px: 100.0,
+            },
+            TextAlign::Center,
+            true,
+            false,
+            "single unwrapped center/right line",
+        ),
+        (
+            ParagraphDisplacement::AlignmentShift {
+                px: 20.0,
+                line_width_px: 100.0,
+            },
+            TextAlign::Right,
+            false,
+            true,
+            "single unwrapped center/right line",
+        ),
+        (
+            ParagraphDisplacement::AlignmentShift {
+                px: 20.0,
+                line_width_px: -1.0,
+            },
+            TextAlign::Center,
+            false,
+            false,
+            "line width must be finite and positive",
+        ),
+        (
+            ParagraphDisplacement::AlignmentShift {
+                px: f64::INFINITY,
+                line_width_px: 100.0,
+            },
+            TextAlign::Center,
+            false,
+            false,
+            "shift must be finite",
+        ),
+        (
+            ParagraphDisplacement::AlignmentShift {
+                px: 20.0,
+                line_width_px: f64::NAN,
+            },
+            TextAlign::Center,
+            false,
+            false,
+            "line width must be finite",
+        ),
+    ] {
+        for frameless in [false, true] {
+            let mut measured = baseline();
+            let fragment = &mut measured.pages[0].slots[0].fragments[0];
+            if frameless {
+                fragment.rect = None;
+            }
+            let MeasuredContent::Text { paragraphs, .. } = &mut fragment.content else {
+                panic!("text fixture")
+            };
+            let p = &mut paragraphs[0];
+            p.displacement = Some(displacement);
+            p.align = align;
+            p.soft_wrapped = wrapped;
+            if forced {
+                p.runs[0].break_before = 1;
+            }
+            let error = validate_measurement(&deck, &measured).unwrap_err();
+            assert!(
+                error.message.contains(if frameless {
+                    "frameless text must have no paragraph positions and a zero text end"
+                } else {
+                    message
+                }),
+                "{displacement:?}, frameless={frameless}: {error}"
+            );
+            assert!(matches!(
+                error.location,
+                MeasurementLocation::Fragment { .. }
+            ));
+        }
+    }
+}
+
+#[test]
+fn pptx_frameless_fragments_reject_otherwise_valid_displacements() {
+    use peitho_core::pptx::measure::{ParagraphDisplacement, TextAlign};
+    let deck = render(BASELINE);
+    for (align, displacement) in [
+        (
+            TextAlign::Left,
+            ParagraphDisplacement::FirstLineIndent { px: 20.0 },
+        ),
+        (
+            TextAlign::Center,
+            ParagraphDisplacement::AlignmentShift {
+                px: 20.0,
+                line_width_px: 100.0,
+            },
+        ),
+        (
+            TextAlign::Right,
+            ParagraphDisplacement::AlignmentShift {
+                px: -20.0,
+                line_width_px: 100.0,
+            },
+        ),
+    ] {
+        let mut measured = baseline();
+        let fragment = &mut measured.pages[0].slots[0].fragments[0];
+        fragment.rect = None;
+        let MeasuredContent::Text { paragraphs, .. } = &mut fragment.content else {
+            panic!("text fixture")
+        };
+        paragraphs[0].align = align;
+        paragraphs[0].displacement = Some(displacement);
+        let error = validate_measurement(&deck, &measured).unwrap_err();
+        assert_eq!(
+            error.message,
+            "frameless text must have no paragraph positions and a zero text end"
+        );
+        assert!(matches!(
+            error.location,
+            MeasurementLocation::Fragment { .. }
+        ));
+    }
+}
+
+#[test]
+fn pptx_multi_fragment_inline_slots_reject_paragraph_displacements() {
+    let deck = render_with_layout_sources(
+        "::: {slot=title}\n\n# First\n\n## Second\n\n:::\n",
+        "",
+        &[(
+            "inline",
+            r#"<section><h1><slot name="title" accepts="inline" arity="1..*"></slot></h1></section>"#,
+        )],
+    );
+    let measured = measurement(vec![
+        json!({"key":"slide-1","step":0,"rootStyle":root_style(),"pageNumber":null,
+        "slots":[slot("title",vec![fragment("title:0",text("First")),fragment("title:1",text("Second"))])]}),
+    ]);
+    validate_measurement(&deck, &measured).unwrap();
+    let original = serde_json::to_value(measured).unwrap();
+    for index in 0..2 {
+        for (align, displacement) in [
+            ("left", json!({"kind":"firstLineIndent","px":20})),
+            (
+                "center",
+                json!({"kind":"alignmentShift","px":20,"lineWidthPx":100}),
+            ),
+            (
+                "right",
+                json!({"kind":"alignmentShift","px":-20,"lineWidthPx":100}),
+            ),
+        ] {
+            let mut value = original.clone();
+            let p =
+                &mut value["pages"][0]["slots"][0]["fragments"][index]["content"]["paragraphs"][0];
+            p["align"] = json!(align);
+            p["displacement"] = displacement;
+            let measured = serde_json::from_value(value).unwrap();
+            let error = validate_measurement(&deck, &measured).unwrap_err();
+            assert_eq!(
+                error.message,
+                "multi-fragment inline slots must not carry paragraph displacement"
+            );
+            assert!(
+                matches!(error.location, MeasurementLocation::Fragment { fragment, .. } if fragment == format!("title:{index}"))
+            );
+        }
+    }
+}
+
+#[test]
+fn pptx_displacement_requires_a_positive_original_column() {
+    use peitho_core::pptx::measure::ParagraphDisplacement;
+    let deck = render(BASELINE);
+    for margin in [600.0, 1000.0] {
+        let mut measured = baseline();
+        let width = measured.pages[0].slots[0].frame.unwrap().w;
+        let MeasuredContent::Text { paragraphs, .. } =
+            &mut measured.pages[0].slots[0].fragments[0].content
+        else {
+            panic!("text fixture")
+        };
+        paragraphs[0].margin_left_px = width + margin;
+        paragraphs[0].displacement = Some(ParagraphDisplacement::FirstLineIndent { px: 20.0 });
+        let error = validate_measurement(&deck, &measured).unwrap_err();
+        assert!(
+            error.message.contains("finite positive paragraph column"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn pptx_table_displacements_use_the_padded_column_and_the_same_basic_rules() {
+    use peitho_core::pptx::measure::{ParagraphDisplacement, TextAlign};
+    let deck = render(RICH);
+    for (displacement, align, wrapped, forced, message) in [
+        (
+            ParagraphDisplacement::FirstLineIndent { px: 20.0 },
+            TextAlign::Left,
+            false,
+            false,
+            None,
+        ),
+        (
+            ParagraphDisplacement::AlignmentShift {
+                px: 20.0,
+                line_width_px: 100.0,
+            },
+            TextAlign::Center,
+            false,
+            false,
+            None,
+        ),
+        (
+            ParagraphDisplacement::FirstLineIndent { px: -1.0 },
+            TextAlign::Left,
+            false,
+            false,
+            Some("must be positive"),
+        ),
+        (
+            ParagraphDisplacement::FirstLineIndent { px: 1.0 / 64.0 },
+            TextAlign::Left,
+            false,
+            false,
+            Some("omit zero displacement"),
+        ),
+        (
+            ParagraphDisplacement::FirstLineIndent { px: f64::NAN },
+            TextAlign::Left,
+            false,
+            false,
+            Some("must be finite"),
+        ),
+        (
+            ParagraphDisplacement::FirstLineIndent { px: 20.0 },
+            TextAlign::Justify,
+            false,
+            false,
+            Some("requires left alignment"),
+        ),
+        (
+            ParagraphDisplacement::AlignmentShift {
+                px: 20.0,
+                line_width_px: 100.0,
+            },
+            TextAlign::Left,
+            false,
+            false,
+            Some("single unwrapped center/right line"),
+        ),
+        (
+            ParagraphDisplacement::AlignmentShift {
+                px: 20.0,
+                line_width_px: 100.0,
+            },
+            TextAlign::Right,
+            true,
+            false,
+            Some("single unwrapped center/right line"),
+        ),
+        (
+            ParagraphDisplacement::AlignmentShift {
+                px: 20.0,
+                line_width_px: 100.0,
+            },
+            TextAlign::Center,
+            false,
+            true,
+            Some("single unwrapped center/right line"),
+        ),
+        (
+            ParagraphDisplacement::AlignmentShift {
+                px: 20.0,
+                line_width_px: 0.0,
+            },
+            TextAlign::Center,
+            false,
+            false,
+            Some("alignment line width"),
+        ),
+        (
+            ParagraphDisplacement::AlignmentShift {
+                px: f64::NAN,
+                line_width_px: 100.0,
+            },
+            TextAlign::Center,
+            false,
+            false,
+            Some("shift must be finite"),
+        ),
+        (
+            ParagraphDisplacement::AlignmentShift {
+                px: 1.0 / 64.0,
+                line_width_px: 100.0,
+            },
+            TextAlign::Center,
+            false,
+            false,
+            Some("omit zero displacement"),
+        ),
+        (
+            ParagraphDisplacement::AlignmentShift {
+                px: 1000.0,
+                line_width_px: 100.0,
+            },
+            TextAlign::Center,
+            false,
+            false,
+            Some("outside the paragraph column"),
+        ),
+    ] {
+        let mut measured = rich();
+        let MeasuredContent::Table { rows, .. } =
+            &mut measured.pages[0].slots[1].fragments[2].content
+        else {
+            panic!("table fixture")
+        };
+        let p = &mut rows[0].cells[0].paragraphs[0];
+        p.displacement = Some(displacement);
+        p.align = align;
+        p.soft_wrapped = wrapped;
+        if forced {
+            p.runs[0].break_before = 1;
+        }
+        if let Some(message) = message {
+            let error = validate_measurement(&deck, &measured).unwrap_err();
+            assert!(error.message.contains(message), "{displacement:?}: {error}");
+        } else {
+            validate_measurement(&deck, &measured).unwrap();
+        }
+    }
+    for excess in [0.0, 1.0 / 128.0, 1.0 / 64.0, 2.0 / 64.0] {
+        let mut measured = rich();
+        let MeasuredContent::Table { rows, .. } =
+            &mut measured.pages[0].slots[1].fragments[2].content
+        else {
+            panic!("table fixture")
+        };
+        let cell = &mut rows[0].cells[0];
+        cell.paragraphs[0].displacement = Some(ParagraphDisplacement::FirstLineIndent {
+            px: cell.rect.w - cell.padding.l - cell.padding.r + excess,
+        });
+        let result = validate_measurement(&deck, &measured);
+        if excess <= 1.0 / 64.0 {
+            result.unwrap();
+        } else {
+            let error = result.unwrap_err();
+            assert!(
+                error.message.contains("outside the paragraph column"),
+                "{error}"
+            );
+        }
+    }
+}
+
+#[test]
 fn pptx_soft_wrapped_is_a_required_boolean_for_every_paragraph() {
     use peitho_core::pptx::measure::MeasuredParagraph;
 
@@ -5419,6 +6144,7 @@ fn pptx_text_raster_reasons_are_checked_against_ir_kind() {
         json!({"kind":"partiallyHidden"}),
         json!({"kind":"flexOrGrid"}),
         json!({"kind":"multiColumn"}),
+        json!({"kind":"unrepresentableInlineContent"}),
     ] {
         for (slot, fragment, valid) in [
             (0, 0, false),

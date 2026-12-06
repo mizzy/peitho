@@ -478,6 +478,7 @@ pub enum FragmentRasterReason {
     InlineMidLineWrap,
     AmbiguousInlineStart,
     InlineProbeRewrap,
+    UnrepresentableInlineContent,
     RawHtmlInContainer,
     ThematicBreakInContainer,
     BoxlessRoot,
@@ -572,13 +573,19 @@ pub struct MeasuredParagraph {
     /// only by its padding for a cell (so borders remain in paragraph margins).
     /// Inline-slot ranges use their block container's actual content-left.
     /// Blockquote/list padding is included. A negative margin extends the shared shape left;
-    /// list hanging is part of the same extension. CSS text-indent is not represented.
+    /// list hanging is part of the same extension. First-line displacement is
+    /// reported separately in displacement, including CSS text-indent.
     pub margin_left_px: f64,
     /// Finite signed CSS-pixel distance from the paragraph's block container
     /// content-right to the text body box's right edge, measured unconditionally.
     /// Negative values extend the shared shape right. Derivation widens unwrapped
     /// columns without moving their alignment anchor; marL/marR use extended edges.
     pub margin_right_px: f64,
+    /// Nonzero displacement of exported text within its original column.
+    /// Absent within one Chrome layout unit; omission preserves existing bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(any(test, feature = "ts-bindings"), ts(optional))]
+    pub displacement: Option<ParagraphDisplacement>,
     /// Finite and nonnegative, in CSS pixels. For the first paragraph, distance
     /// from the fragment rect's top (for a cell, rect.y + padding.t) to its
     /// first line-box top. Cells use the rect inset only by reported padding,
@@ -596,14 +603,15 @@ pub struct MeasuredParagraph {
     /// Missing ordinary glyphs or disagreement are named shifted-inline
     /// ambiguity errors. When B - T <= 0.5, start remains T. For midpoint m,
     /// start = (m < B || B - T <= 0.5) ? T : B.
-    /// Glyphs choose line membership, never positions.
+    /// Vertical positions come from probes, not glyph ink.
     /// A block END probe reads the last line's bottom. Probes add no wrap
     /// opportunities and sit at direct-child segment edges in the container
     /// directly holding inline content; block children are descended into
     /// uniformly, even under pre, headings or cells. They never modify text
     /// nodes and measure blank final lines too. Nested Range markers, mid-line
-    /// Ranges that wrap (B - T > 0.5 and m < B), unrendered probes, direct
-    /// flex/grid text, columns on the container/ancestors below the slide root,
+    /// Ranges that wrap without a measured first-line indent (B - T > 0.5 and
+    /// m < B), unrendered probes, direct flex/grid text, columns on the
+    /// container/ancestors below the slide root,
     /// inverted extents, changes to content rect count/top/height (ignoring
     /// zero-size probe rects), root top/height or slide scrollHeight are errors.
     /// Kerning across inline-slot probe edges may shift glyphs horizontally;
@@ -623,8 +631,8 @@ pub struct MeasuredParagraph {
     /// span; when no ordinary glyphs exist, these rects alone supply the count.
     /// Paragraphs with no content text use computed/probed line height while
     /// occupying their content height, except a zero-height list parent. Glyph
-    /// rects supply line count and START membership, never positions or font
-    /// metrics.
+    /// rects supply line count and START membership, never vertical positions
+    /// or font metrics.
     pub line_pitch_px: f64,
     /// If this paragraph's visible IR contains non-whitespace text/code or a
     /// rendered footnote reference, report at least one run with non-empty text.
@@ -632,6 +640,57 @@ pub struct MeasuredParagraph {
     /// cells. Truly empty IR paragraphs, such as empty list items or blank code,
     /// may have zero runs.
     pub runs: Vec<MeasuredRun>,
+}
+
+#[cfg_attr(any(test, feature = "ts-bindings"), derive(ts_rs::TS))]
+#[cfg_attr(
+    any(test, feature = "ts-bindings"),
+    ts(export, export_to = "../../bindings/")
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum ParagraphDisplacement {
+    /// Positive distance from a left-aligned column to its first exported glyph.
+    /// A native list marker cannot share this indent.
+    FirstLineIndent { px: f64 },
+    /// Signed shift of a single unwrapped center/right line's alignment anchor.
+    /// The width is mandatory so validation can recheck both column edges.
+    AlignmentShift {
+        px: f64,
+        #[serde(rename = "lineWidthPx")]
+        line_width_px: f64,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FirstLineIndentPx(f64);
+impl FirstLineIndentPx {
+    pub fn get(self) -> f64 {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct AlignmentShiftPx(f64);
+impl AlignmentShiftPx {
+    pub fn get(self) -> f64 {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum AlignmentShiftAnchor {
+    Center,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum ValidatedParagraphDisplacement {
+    FirstLineIndent(FirstLineIndentPx),
+    AlignmentShift {
+        px: AlignmentShiftPx,
+        anchor: AlignmentShiftAnchor,
+    },
 }
 
 #[cfg_attr(any(test, feature = "ts-bindings"), derive(ts_rs::TS))]
@@ -815,7 +874,7 @@ pub struct ListMarker {
     /// box's left edge, the marker sits at marginLeftPx - hangingPx. The builder
     /// extends the shared shape left of that box by max(0, max of hangingPx -
     /// marginLeftPx over paragraphs with native markers). Continuations and
-    /// marker-none paragraphs have zero indent and do not contribute hanging.
+    /// marker-none paragraphs do not contribute marker hanging.
     pub hanging_px: f64,
     pub marker: ListMarkerKind,
 }
@@ -1295,6 +1354,7 @@ impl<'a> ValidatedCell<'a> {
 #[derive(Debug)]
 pub struct ValidatedParagraph<'a> {
     measured: &'a MeasuredParagraph,
+    displacement: Option<ValidatedParagraphDisplacement>,
     runs: Vec<ValidatedRun<'a>>,
     // Retain the IR list scope once; derivation must not reconstruct it from
     // measured depth (two adjacent nested lists can have the same depth).
@@ -1319,6 +1379,9 @@ impl<'a> ValidatedParagraph<'a> {
     }
     pub fn margin_right_px(&self) -> f64 {
         self.measured.margin_right_px
+    }
+    pub fn displacement(&self) -> Option<ValidatedParagraphDisplacement> {
+        self.displacement
     }
     pub fn space_before_px(&self) -> f64 {
         self.measured.space_before_px
@@ -1908,6 +1971,9 @@ impl<'a> FontResolvedParagraph<'a> {
     pub fn margin_right_px(&self) -> f64 {
         self.paragraph.margin_right_px()
     }
+    pub fn displacement(&self) -> Option<ValidatedParagraphDisplacement> {
+        self.paragraph.displacement()
+    }
     pub fn space_before_px(&self) -> f64 {
         self.paragraph.space_before_px()
     }
@@ -2252,6 +2318,8 @@ fn validate_page<'a>(
         {
             return Err(location.error("slotRaster content requires a slot raster"));
         }
+        let multi_fragment_inline =
+            source_slot.contract().accepts == crate::domain::Accepts::Inline && expected.len() > 1;
         let mut fragments = Vec::with_capacity(expected.len());
         for ((id, source), measured) in expected.into_iter().zip(&measured_slot.fragments) {
             let location = fragment_location(slide, page.step, name, &id);
@@ -2290,7 +2358,16 @@ fn validate_page<'a>(
             let content = validate_content(
                 source,
                 &measured.content,
-                measured.rect,
+                ContentFrame {
+                    rect: measured.rect,
+                    column: if multi_fragment_inline {
+                        ParagraphColumn::MultiFragmentInline
+                    } else {
+                        ParagraphColumn::Body(
+                            measured_slot.frame.expect("nonempty slots have a frame").w,
+                        )
+                    },
+                },
                 page.step,
                 mode,
                 &location,
@@ -2435,6 +2512,7 @@ fn validate_raster_reason(
         | FragmentRasterReason::InlineMidLineWrap
         | FragmentRasterReason::AmbiguousInlineStart
         | FragmentRasterReason::InlineProbeRewrap
+        | FragmentRasterReason::UnrepresentableInlineContent
         | FragmentRasterReason::BoxlessRoot
         | FragmentRasterReason::NoGlyphInk
         | FragmentRasterReason::ZeroLineExtent => {
@@ -2507,6 +2585,7 @@ fn validate_raster_reason(
         | FragmentRasterReason::FlexOrGrid
         | FragmentRasterReason::MultiColumn
         | FragmentRasterReason::BoxlessRoot
+        | FragmentRasterReason::UnrepresentableInlineContent
         | FragmentRasterReason::NoGlyphInk
         | FragmentRasterReason::ZeroLineExtent
         | FragmentRasterReason::UnsupportedPicturePainting => {}
@@ -2514,15 +2593,27 @@ fn validate_raster_reason(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum ParagraphColumn {
+    Body(f64),
+    MultiFragmentInline,
+}
+
+struct ContentFrame {
+    rect: Option<Rect>,
+    column: ParagraphColumn,
+}
+
 fn validate_content<'a>(
     source: &'a SourceFragment<ResolvedImagePath>,
     content: &'a MeasuredContent,
-    rect: Option<Rect>,
+    frame: ContentFrame,
     step: usize,
     mode: PublicReveal,
     location: &MeasurementLocation,
     families: &mut Vec<UsedFamily<'a>>,
 ) -> Result<ValidatedContent<'a>, InvalidMeasurement> {
+    let rect = frame.rect;
     let wrong_kind = || {
         location.error(format!(
             "incompatible content kind for {}",
@@ -2571,7 +2662,7 @@ fn validate_content<'a>(
                 return Ok(ValidatedContent::FramelessText);
             };
             let expected = validate_paragraph_structure(source, paragraphs, step, mode, location)?;
-            let paired = pair_paragraphs(paragraphs, &expected, location, families)?;
+            let paired = pair_paragraphs(paragraphs, &expected, frame.column, location, families)?;
             nonnegative(*text_end_px, "text end", location)?;
             // A text-bearing paragraph occupies at least one measured line.
             // Empty paragraphs can occupy no line before a nested list; their
@@ -2691,6 +2782,7 @@ fn validate_content<'a>(
                         paragraphs: pair_paragraphs(
                             &cell.paragraphs,
                             expected,
+                            ParagraphColumn::Body(cell.rect.w - cell.padding.l - cell.padding.r),
                             location,
                             families,
                         )?,
@@ -3363,6 +3455,97 @@ fn validate_paragraphs(
     Ok(())
 }
 
+/// Construct displacement values only after checking the original column,
+/// before derivation widens unwrapped text. Cells use their padded body width.
+fn validate_displacement(
+    p: &MeasuredParagraph,
+    column: ParagraphColumn,
+    location: &MeasurementLocation,
+) -> Result<Option<ValidatedParagraphDisplacement>, InvalidMeasurement> {
+    let Some(displacement) = p.displacement else {
+        return Ok(None);
+    };
+    let body_width = match column {
+        ParagraphColumn::Body(width) => width,
+        ParagraphColumn::MultiFragmentInline => {
+            return Err(
+                location.error("multi-fragment inline slots must not carry paragraph displacement")
+            );
+        }
+    };
+    let width = body_width - p.margin_left_px - p.margin_right_px;
+    if !width.is_finite() || width <= 0.0 {
+        return Err(location.error("displacement requires a finite positive paragraph column"));
+    }
+    let nonzero = |px: f64, label: &str| {
+        finite(px, label, location)?;
+        if px.abs() <= TEXT_END_TOLERANCE_PX {
+            return Err(location.error(format!(
+                "{label} must exceed one Chrome layout unit; omit zero displacement"
+            )));
+        }
+        Ok(())
+    };
+    Ok(Some(match displacement {
+        ParagraphDisplacement::FirstLineIndent { px } => {
+            nonzero(px, "paragraph first-line indent")?;
+            if px < 0.0 {
+                return Err(location.error("first-line indent must be positive"));
+            }
+            if p.align != TextAlign::Left {
+                return Err(location.error("first-line indent requires left alignment"));
+            }
+            if p.list.as_ref().is_some_and(|marker| {
+                !marker.continuation && !matches!(marker.marker, ListMarkerKind::None {})
+            }) {
+                return Err(
+                    location.error("first-line indent cannot share native list marker geometry")
+                );
+            }
+            // Recomputing the page's content width through margins can differ
+            // from its direct comparison by one Chrome layout unit.
+            if px - width > TEXT_END_TOLERANCE_PX {
+                return Err(location
+                    .error("first-line indent moves the start outside the paragraph column"));
+            }
+            ValidatedParagraphDisplacement::FirstLineIndent(FirstLineIndentPx(px))
+        }
+        ParagraphDisplacement::AlignmentShift { px, line_width_px } => {
+            nonzero(px, "paragraph alignment shift")?;
+            positive(line_width_px, "paragraph alignment line width", location)?;
+            let anchor = match p.align {
+                TextAlign::Center => AlignmentShiftAnchor::Center,
+                TextAlign::Right => AlignmentShiftAnchor::Right,
+                _ => {
+                    return Err(location
+                        .error("alignment shift requires a single unwrapped center/right line"))
+                }
+            };
+            if p.soft_wrapped || p.runs.iter().any(|run| run.break_before > 0) {
+                return Err(
+                    location.error("alignment shift requires a single unwrapped center/right line")
+                );
+            }
+            let start = match anchor {
+                AlignmentShiftAnchor::Center => (width - line_width_px) / 2.0,
+                AlignmentShiftAnchor::Right => width - line_width_px,
+            } + px;
+            if !start.is_finite()
+                || start < -TEXT_END_TOLERANCE_PX
+                || start + line_width_px - width > TEXT_END_TOLERANCE_PX
+            {
+                return Err(
+                    location.error("alignment shift moves the line outside the paragraph column")
+                );
+            }
+            ValidatedParagraphDisplacement::AlignmentShift {
+                px: AlignmentShiftPx(px),
+                anchor,
+            }
+        }
+    }))
+}
+
 fn validate_style(
     style: &MeasuredRunStyle,
     location: &MeasurementLocation,
@@ -3406,6 +3589,7 @@ fn register_family<'a>(
 fn pair_paragraphs<'a>(
     paragraphs: &'a [MeasuredParagraph],
     expected: &[ExpectedParagraph],
+    column: ParagraphColumn,
     location: &MeasurementLocation,
     families: &mut Vec<UsedFamily<'a>>,
 ) -> Result<Vec<ValidatedParagraph<'a>>, InvalidMeasurement> {
@@ -3435,6 +3619,7 @@ fn pair_paragraphs<'a>(
                 })
                 .collect::<Result<_, InvalidMeasurement>>()?;
             Ok(ValidatedParagraph {
+                displacement: validate_displacement(measured, column, location)?,
                 measured,
                 runs,
                 list_id: expected.list.as_ref().map(|list| list.id),
@@ -3574,12 +3759,15 @@ mod tests {
         let paired = validate_content(
             &source,
             &content,
-            Some(Rect {
-                x: 0.0,
-                y: 0.0,
-                w: 600.0,
-                h: 100.0,
-            }),
+            ContentFrame {
+                rect: Some(Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 600.0,
+                    h: 100.0,
+                }),
+                column: ParagraphColumn::Body(600.0),
+            },
             0,
             PublicReveal::Final,
             &location,
@@ -3598,12 +3786,15 @@ mod tests {
         let error = validate_content(
             &source,
             &content,
-            Some(Rect {
-                x: 0.0,
-                y: 0.0,
-                w: 600.0,
-                h: 100.0,
-            }),
+            ContentFrame {
+                rect: Some(Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 600.0,
+                    h: 100.0,
+                }),
+                column: ParagraphColumn::Body(600.0),
+            },
             0,
             PublicReveal::Final,
             &location,
