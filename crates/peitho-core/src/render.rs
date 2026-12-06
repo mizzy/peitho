@@ -2895,7 +2895,8 @@ fn pdf_step_pages_script_from_entries<'a>(
 /// entry points cannot select measurement annotations.
 ///
 /// The callable CDP entry point is
-/// `document[Symbol.for("peitho.pptx.measure")]({ timeoutMs: 30000 })`.
+/// `document[Symbol.for("peitho.pptx.measure")]({ timeoutMs, quietPeriodMs })`.
+/// The CLI supplies both durations; the quiet period is owned by Rust.
 /// It returns a Promise of the complete measurement JSON string. Poll
 /// `data-peitho-pptx-ready` first and reject terminal `data-peitho-pptx-error`;
 /// ready covers parsed-slide announcement and reveal expansion only. The

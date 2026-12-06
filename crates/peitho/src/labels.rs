@@ -86,6 +86,15 @@ pub fn render_pptx_diagnostic(
         DiagnosticSeverity::Warning => style.warning(),
     };
     let message = match &diagnostic.kind {
+        DiagnosticKind::NetworkIdleTimeout { budget, in_flight_urls } => {
+            let pending = if in_flight_urls.is_empty() {
+                "no requests currently in flight".to_owned()
+            } else {
+                format!("in-flight URLs: {}", in_flight_urls.iter().take(3)
+                    .map(|url| format!("{url:?}")).collect::<Vec<_>>().join(", "))
+            };
+            format!("PPTX network activity did not stop within {} seconds; {pending}; continuing with page measurement", budget.as_secs_f64())
+        }
         DiagnosticKind::AdjacentOrderedLists => "adjacent ordered lists are numbered as one list in PowerPoint".into(),
         DiagnosticKind::ListLevelClamped { .. } => "list nesting exceeds nine levels; nesting and numbering beyond level nine are flattened".into(),
         DiagnosticKind::ForbiddenXmlCharacters { characters } => {
@@ -385,6 +394,7 @@ mod tests {
             custom: true,
         };
         let cases = [
+            (DiagnosticKind::NetworkIdleTimeout { budget: std::time::Duration::from_secs(20), in_flight_urls: vec!["https://example.test/pending".into()] }, false, "PPTX network activity did not stop within 20 seconds; in-flight URLs: \"https://example.test/pending\"; continuing with page measurement"),
             (DiagnosticKind::RasterizedFragment { reason: None }, false, "rasterized"),
             (DiagnosticKind::RasterizedTable { reason: peitho_core::pptx::measure::TableRasterReason::NonTilingCells }, false, "table was exported as an image because its cells do not tile the table box"),
             (DiagnosticKind::Decoration { kind: PptxDecorationKind::Shadow, detail: Some("paint detail".into()) }, false, "shadow remains in the background: paint detail"),

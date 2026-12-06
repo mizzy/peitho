@@ -154,6 +154,86 @@ fn pptx_visible_content_variants_carry_required_frames() {
 }
 
 #[test]
+fn pptx_raster_only_slot_with_an_empty_step_needs_no_placeholder() {
+    assert_reveal_only_content_needs_no_placeholder(
+        "- Marked.",
+        json!({"kind":"raster","reason":{"kind":"fragment","reason":{"kind":"embeddedElement","tag":"svg"}}}),
+    );
+}
+
+#[test]
+fn pptx_math_only_slot_with_an_empty_step_needs_no_placeholder() {
+    assert_reveal_only_content_needs_no_placeholder("```math\nx^2\n```", json!({"kind":"raster"}));
+}
+
+fn assert_reveal_only_content_needs_no_placeholder(body: &str, content: serde_json::Value) {
+    let (deck, measured) = m::reveal_only_body(body, content);
+    assert!(measured.pages[0].slots[1].frame.is_some());
+    assert_eq!(
+        measured.pages[0].slots[1].frame,
+        measured.pages[1].slots[1].frame
+    );
+    assert!(measured.pages[0].slots[1].fragments.is_empty());
+    let captured = capture(&deck, &measured);
+    let (derived, diagnostics) = test_support::derive(&captured).unwrap();
+    assert!(!derived
+        .design()
+        .first_layout()
+        .placeholders()
+        .iter()
+        .any(|p| p.name.as_str() == "body"));
+    for page in derived.pages() {
+        assert_eq!(
+            page.slots()[1].geometry(),
+            layout::SlotGeometry::NoPlaceholder
+        );
+    }
+    assert!(derived.pages()[0].slots()[1].groups().is_empty());
+    let contents: Vec<_> = derived.pages()[1].slots()[1].content_fragments().collect();
+    assert_eq!(contents.len(), 1);
+    assert!(matches!(
+        contents[0].content(),
+        layout::ContentOverrides::Raster { .. }
+    ));
+    assert!(!diagnostics.iter().any(|d| matches!(&d.kind,
+        peitho_core::pptx::capture::DiagnosticKind::UnfilledSlot { slot, .. } if slot == "body")));
+}
+
+#[test]
+fn pptx_text_slot_with_an_empty_step_keeps_its_placeholder_geometry() {
+    for inherits in [false, true] {
+        let (deck, mut measured) = m::reveal_only_body("Later.", m::text("Later."));
+        if inherits {
+            measured.pages[0].slots[1].frame.as_mut().unwrap().y = 52.25;
+        }
+        let captured = capture(&deck, &measured);
+        let derived = test_support::derive(&captured).unwrap().0;
+        assert!(derived
+            .design()
+            .first_layout()
+            .placeholders()
+            .iter()
+            .any(|p| p.name.as_str() == "body"));
+        assert_eq!(
+            derived.pages()[0].slots()[1].geometry(),
+            if inherits {
+                layout::SlotGeometry::Inherited
+            } else {
+                layout::SlotGeometry::Override(
+                    Rect::from_px(measured.pages[0].slots[1].frame.unwrap()).unwrap(),
+                )
+            }
+        );
+        assert!(derived.pages()[0].slots()[1].groups().is_empty());
+        assert_eq!(
+            derived.pages()[1].slots()[1].geometry(),
+            layout::SlotGeometry::Inherited
+        );
+        assert_eq!(derived.pages()[1].slots()[1].text_fragments().count(), 1);
+    }
+}
+
+#[test]
 fn pptx_slot_override_frame_cannot_round_to_zero_emu() {
     let deck =
         m::render("---\npublic_reveal: steps\n---\n# One\n\n::: {reveal}\n\nLater.\n\n:::\n");

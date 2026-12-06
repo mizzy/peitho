@@ -318,8 +318,39 @@ pub enum DiagnosticSeverity {
     Warning,
 }
 
+/// Facts observed before measurement, accepted by the production capture plan.
+/// This boundary cannot inject capture, derivation or package diagnostics.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PreMeasurementDiagnostic {
+    NetworkIdleTimeout {
+        budget: std::time::Duration,
+        in_flight_urls: Vec<String>,
+    },
+}
+
+impl From<PreMeasurementDiagnostic> for CaptureDiagnostic {
+    fn from(diagnostic: PreMeasurementDiagnostic) -> Self {
+        match diagnostic {
+            PreMeasurementDiagnostic::NetworkIdleTimeout {
+                budget,
+                in_flight_urls,
+            } => Self {
+                location: MeasurementLocation::Deck,
+                kind: DiagnosticKind::NetworkIdleTimeout {
+                    budget,
+                    in_flight_urls,
+                },
+            },
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DiagnosticKind {
+    NetworkIdleTimeout {
+        budget: std::time::Duration,
+        in_flight_urls: Vec<String>,
+    },
     AdjacentOrderedLists,
     ListLevelClamped {
         list: usize,
@@ -384,7 +415,8 @@ pub struct CaptureDiagnostic {
 impl CaptureDiagnostic {
     pub fn severity(&self) -> DiagnosticSeverity {
         match self.kind {
-            DiagnosticKind::RasterizedFragment { .. }
+            DiagnosticKind::NetworkIdleTimeout { .. }
+            | DiagnosticKind::RasterizedFragment { .. }
             | DiagnosticKind::RasterizedSlot { .. }
             | DiagnosticKind::HiddenFragment
             | DiagnosticKind::RasterizedTable { .. }
@@ -611,6 +643,13 @@ impl<E: std::error::Error + 'static> std::error::Error for CaptureExecutionError
 /// Raw result sets cannot be supplied by a production caller:
 ///
 /// ```compile_fail
+/// use peitho_core::pptx::capture::{CapturePlan, CaptureDiagnostic};
+/// fn arbitrary_diagnostic(plan: CapturePlan<'_>, diagnostic: CaptureDiagnostic) {
+///     plan.with_pre_measurement_diagnostic(Some(diagnostic));
+/// }
+/// ```
+///
+/// ```compile_fail
 /// use peitho_core::pptx::capture::CapturePlan;
 /// fn foreign_results(plan: CapturePlan<'_>) {
 ///     let _ = plan.complete(Default::default());
@@ -634,6 +673,17 @@ pub struct CapturePlan<'a> {
 }
 
 impl<'a> CapturePlan<'a> {
+    /// Carry readiness diagnostics through the same final stream and dedupe as
+    /// planning, capture, derivation and emission diagnostics.
+    pub fn with_pre_measurement_diagnostic(
+        mut self,
+        diagnostic: Option<PreMeasurementDiagnostic>,
+    ) -> Self {
+        self.diagnostics
+            .splice(0..0, diagnostic.map(CaptureDiagnostic::from));
+        self
+    }
+
     pub fn new(
         measurement: ValidatedMeasurement<'a>,
         device_scale: f64,
@@ -1314,7 +1364,8 @@ pub(super) fn deduplicate_diagnostics(diagnostics: &mut Vec<CaptureDiagnostic>) 
                         Key::ForbiddenXmlCharacters(location())
                     }
                     DiagnosticKind::RasterizedSlot { .. } => Key::RasterizedSlot(location()),
-                    DiagnosticKind::AdjacentOrderedLists
+                    DiagnosticKind::NetworkIdleTimeout { .. }
+                    | DiagnosticKind::AdjacentOrderedLists
                     | DiagnosticKind::ListLevelClamped { .. }
                     | DiagnosticKind::RasterizedFragment { .. }
                     | DiagnosticKind::HiddenFragment

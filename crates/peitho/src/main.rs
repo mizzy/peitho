@@ -1207,6 +1207,44 @@ fn write_pptx_output(
     write(&output.bytes)
 }
 
+fn pptx_network_diagnostic(
+    outcome: cdp::NetworkIdleOutcome,
+) -> Option<peitho_core::pptx::capture::PreMeasurementDiagnostic> {
+    use peitho_core::pptx::capture::PreMeasurementDiagnostic;
+    match outcome {
+        cdp::NetworkIdleOutcome::Idle => None,
+        cdp::NetworkIdleOutcome::TimedOut {
+            budget,
+            in_flight_urls,
+        } => Some(PreMeasurementDiagnostic::NetworkIdleTimeout {
+            budget,
+            in_flight_urls,
+        }),
+    }
+}
+
+/// Before a successful build there is no output stream to print. Retain the
+/// readiness fact as one help line through the usual export error presentation.
+fn pptx_error_with_network_diagnostic(
+    error: miette::Report,
+    diagnostic: Option<&peitho_core::pptx::capture::PreMeasurementDiagnostic>,
+) -> miette::Report {
+    let Some(diagnostic) = diagnostic else {
+        return error;
+    };
+    let note =
+        peitho::labels::render_pptx_diagnostic(&diagnostic.clone().into(), LabelStyle::PLAIN);
+    let help = match diagnostics::report_help(&error) {
+        Some(inner) => format!("{inner}\n{note}"),
+        None => note,
+    };
+    miette::Report::new(ExportDiagnostic {
+        message: error.to_string(),
+        source: error,
+        help,
+    })
+}
+
 fn read_pptx_asset(
     workspace: &Path,
     assets: &[peitho_core::ResolvedImageAsset],
@@ -3371,12 +3409,16 @@ fn render_embed_with_chrome(
 }
 
 const CHROME_ONE_SHOT_TIMEOUT: Duration = Duration::from_secs(60);
-// The page applies this timeout twice in sequence: document load, then
-// fonts/images. Both phases (2 * 20 s) must fit inside a fresh 60 s CDP budget
-// so the page's informative readiness error arrives before CDP times out.
-const PPTX_MEASUREMENT_PAGE_TIMEOUT: Duration = Duration::from_secs(20);
-const _: () =
-    assert!(2 * PPTX_MEASUREMENT_PAGE_TIMEOUT.as_millis() < CHROME_ONE_SHOT_TIMEOUT.as_millis());
+// Network idle has its own fresh 60 s CDP budget, bounded here to 20 s.
+// Measurement then gets another fresh 60 s: the page uses 20 s for document
+// load, then 20 s for fonts/images and resource rechecks. DOM settling may add
+// the final 500 ms quiet period: 20 + 20 + 0.5 = 40.5 s < 60 s, leaving 19.5 s
+// for its informative error to arrive. The network's 500 ms quiet period stays
+// inside its separate 20 s wait; it does not consume the measurement budget.
+const _: () = assert!(
+    2 * cdp::PPTX_MEASUREMENT_PAGE_TIMEOUT.as_millis() + cdp::PPTX_QUIET_PERIOD.as_millis()
+        < CHROME_ONE_SHOT_TIMEOUT.as_millis()
+);
 
 /// Give Chrome a brief chance to shut down cleanly after the complete PDF has
 /// been written. Chrome 149 on macOS can linger after waking GoogleUpdater, so
@@ -4041,8 +4083,86 @@ fn run_chrome_print_with_timeout(
     )
 }
 
-fn with_pptx_capture<T>(
-    client: &mut cdp::CdpClient,
+fn prepare_pptx_measurement<'a>(
+    client: &'a mut cdp::CdpClient,
+    url: &str,
+    artifacts: &BuildArtifacts,
+    readiness_deadline: Instant,
+    operation_timeout: Duration,
+) -> miette::Result<cdp::SettledPptx<'a>> {
+    let ratio = artifacts.rendered.settings().aspect_ratio();
+    client.set_device_metrics(
+        cdp::DeviceMetrics::new(ratio.width(), ratio.height(), 2.0)?,
+        readiness_deadline,
+    )?;
+    client.page_enable(readiness_deadline)?;
+    let mut tracking = client.enable_network_tracking(readiness_deadline)?;
+    tracking.navigate_to(url, "PPTX workspace", readiness_deadline)?;
+    cdp::wait_for_pptx_ready(&mut tracking, readiness_deadline)?;
+    tracking.wait_for_idle(cdp::pptx_operation_deadline(operation_timeout))
+}
+
+/// The measurement/capture boundary lets workflow tests exercise the same error
+/// wiring without Chrome or a listening socket. The CDP implementation retains
+/// the network token until the measurement call consumes it.
+trait PptxMeasurementReady {
+    fn outcome(&self) -> &cdp::NetworkIdleOutcome;
+}
+
+impl PptxMeasurementReady for cdp::SettledPptx<'_> {
+    fn outcome(&self) -> &cdp::NetworkIdleOutcome {
+        self.outcome()
+    }
+}
+
+trait PptxCaptureClient {
+    type Settled<'a>: PptxMeasurementReady
+    where
+        Self: 'a;
+
+    fn prepare<'a>(
+        &'a mut self,
+        url: &str,
+        artifacts: &BuildArtifacts,
+        readiness_deadline: Instant,
+        operation_timeout: Duration,
+    ) -> miette::Result<Self::Settled<'a>>;
+    fn measure(settled: Self::Settled<'_>, deadline: Instant) -> miette::Result<String>;
+    fn capture<'a>(
+        &mut self,
+        plan: peitho_core::pptx::capture::CapturePlan<'a>,
+        timeout: Duration,
+    ) -> miette::Result<peitho_core::pptx::capture::PlannedCapture<'a>>;
+}
+
+impl PptxCaptureClient for cdp::CdpClient {
+    type Settled<'a> = cdp::SettledPptx<'a>;
+
+    fn prepare<'a>(
+        &'a mut self,
+        url: &str,
+        artifacts: &BuildArtifacts,
+        readiness_deadline: Instant,
+        operation_timeout: Duration,
+    ) -> miette::Result<Self::Settled<'a>> {
+        prepare_pptx_measurement(self, url, artifacts, readiness_deadline, operation_timeout)
+    }
+
+    fn measure(settled: Self::Settled<'_>, deadline: Instant) -> miette::Result<String> {
+        cdp::measure_pptx(settled, deadline)
+    }
+
+    fn capture<'a>(
+        &mut self,
+        plan: peitho_core::pptx::capture::CapturePlan<'a>,
+        timeout: Duration,
+    ) -> miette::Result<peitho_core::pptx::capture::PlannedCapture<'a>> {
+        cdp::execute_pptx_capture(self, plan, timeout)
+    }
+}
+
+fn with_pptx_capture<T, C: PptxCaptureClient>(
+    client: &mut C,
     url: &str,
     artifacts: &BuildArtifacts,
     readiness_deadline: Instant,
@@ -4050,36 +4170,33 @@ fn with_pptx_capture<T>(
     // Raw JSON hooks support the manual pptx_plan_dump diagnostic utility.
     measurement_ready: impl FnOnce(&str) -> miette::Result<()>,
     use_capture: impl FnOnce(&str, &peitho_core::pptx::capture::PlannedCapture<'_>) -> miette::Result<T>,
-) -> miette::Result<T> {
+) -> miette::Result<(
+    T,
+    Option<peitho_core::pptx::capture::PreMeasurementDiagnostic>,
+)> {
     use peitho_core::pptx::{
         capture::CapturePlan,
         measure::{validate_measurement, PptxMeasurement},
     };
 
-    let ratio = artifacts.rendered.settings().aspect_ratio();
-    let scale = 2.0;
-    client.set_device_metrics(
-        cdp::DeviceMetrics::new(ratio.width(), ratio.height(), scale)?,
-        readiness_deadline,
-    )?;
-    client.page_enable(readiness_deadline)?;
-    client.navigate_to(url, "PPTX workspace", readiness_deadline)?;
-    cdp::wait_for_pptx_ready(client, readiness_deadline)?;
     // Chrome startup, navigation and readiness consume the initial budget.
-    // Measurement starts a fresh budget, just like each capture operation.
-    let deadline = cdp::pptx_operation_deadline(operation_timeout);
-    let timeout_ms = PPTX_MEASUREMENT_PAGE_TIMEOUT.as_millis();
-    let json: String = client.evaluate_json(
-        &format!("document[Symbol.for('peitho.pptx.measure')]({{timeoutMs:{timeout_ms}}})"),
-        deadline,
-    )?;
-    measurement_ready(&json)?;
-    let measurement: PptxMeasurement = serde_json::from_str(&json).into_diagnostic()?;
-    let validated =
-        validate_measurement(&artifacts.rendered, &measurement).map_err(cdp::measurement_error)?;
-    let plan = CapturePlan::new(validated, scale).map_err(cdp::measurement_error)?;
-    let captured = cdp::execute_pptx_capture(client, plan, operation_timeout)?;
-    use_capture(&json, &captured)
+    // Network idle and measurement each start a fresh operation budget.
+    let settled = client.prepare(url, artifacts, readiness_deadline, operation_timeout)?;
+    let network_diagnostic = pptx_network_diagnostic(settled.outcome().clone());
+    let result = C::measure(settled, cdp::pptx_operation_deadline(operation_timeout))
+        .and_then(|json| {
+            measurement_ready(&json)?;
+            let measurement: PptxMeasurement = serde_json::from_str(&json).into_diagnostic()?;
+            let validated = validate_measurement(&artifacts.rendered, &measurement)
+                .map_err(cdp::measurement_error)?;
+            let plan = CapturePlan::new(validated, 2.0)
+                .map_err(cdp::measurement_error)?
+                .with_pre_measurement_diagnostic(network_diagnostic.clone());
+            let captured = client.capture(plan, operation_timeout)?;
+            use_capture(&json, &captured)
+        })
+        .map_err(|error| pptx_error_with_network_diagnostic(error, network_diagnostic.as_ref()))?;
+    Ok((result, network_diagnostic))
 }
 
 fn pptx_export_error(error: miette::Report) -> miette::Report {
@@ -4100,29 +4217,42 @@ fn run_chrome_pptx_with_timeout(
     timeout: Duration,
 ) -> miette::Result<usize> {
     let profile = workspace.join("chrome-profile");
+    run_pptx_export_with(workspace, artifacts, out, timeout, |capture| {
+        run_chrome_cdp_with_timeout(chrome, &profile, timeout, CdpExportKind::Pptx, capture)
+    })
+}
+
+type PptxCapturedOutput = (
+    (usize, miette::Result<peitho_core::pptx::PptxOutput>),
+    Option<peitho_core::pptx::capture::PreMeasurementDiagnostic>,
+);
+
+fn run_pptx_export_with<C: PptxCaptureClient>(
+    workspace: &Path,
+    artifacts: &BuildArtifacts,
+    out: &OutputFile,
+    timeout: Duration,
+    run_capture: impl FnOnce(
+        &mut dyn FnMut(&mut C, Instant) -> miette::Result<PptxCapturedOutput>,
+    ) -> miette::Result<PptxCapturedOutput>,
+) -> miette::Result<usize> {
     let url = file_url(&workspace.join("pptx-measure.html"))?;
-    let (pages, output) = run_chrome_cdp_with_timeout(
-        chrome,
-        &profile,
-        timeout,
-        CdpExportKind::Pptx,
-        |client, deadline| {
-            with_pptx_capture(
-                client,
-                &url,
-                artifacts,
-                deadline,
-                timeout,
-                |_| Ok(()),
-                |_, captured| {
-                    let pages = captured.measurement().pages().count();
-                    // The capture borrows the measurement, so build here but propagate
-                    // Rust-side errors after Chrome's shutdown without CDP context.
-                    Ok((pages, build_pptx_output(workspace, artifacts, captured)))
-                },
-            )
-        },
-    )?;
+    let ((pages, output), network_diagnostic) = run_capture(&mut |client, deadline| {
+        with_pptx_capture(
+            client,
+            &url,
+            artifacts,
+            deadline,
+            timeout,
+            |_| Ok(()),
+            |_, captured| {
+                let pages = captured.measurement().pages().count();
+                // The capture borrows the measurement, so build here but propagate
+                // Rust-side errors after Chrome's shutdown without CDP context.
+                Ok((pages, build_pptx_output(workspace, artifacts, captured)))
+            },
+        )
+    })?;
     output
         .and_then(|output| {
             write_pptx_output(
@@ -4139,7 +4269,12 @@ fn run_chrome_pptx_with_timeout(
                 },
             )
         })
-        .map_err(pptx_export_error)?;
+        .map_err(|error| {
+            pptx_export_error(pptx_error_with_network_diagnostic(
+                error,
+                network_diagnostic.as_ref(),
+            ))
+        })?;
     Ok(pages)
 }
 
@@ -4249,7 +4384,6 @@ fn best_effort_cdp_shutdown(
 struct CdpChromeProcess {
     child: Child,
     stderr_rx: mpsc::Receiver<ProcessPipeEvent>,
-    stderr_reader: Option<thread::JoinHandle<()>>,
     stderr: Vec<u8>,
     reaped: bool,
 }
@@ -4278,11 +4412,12 @@ impl CdpChromeProcess {
             ));
         };
         let (stderr_tx, stderr_rx) = mpsc::channel();
-        let stderr_reader = spawn_process_pipe_reader(stderr_pipe, ProcessPipe::Stderr, stderr_tx);
+        // Channel disconnection is the reader's EOF signal; error cleanup
+        // waits for it with CHROME_STDERR_EOF_TIMEOUT instead of joining.
+        let _stderr_reader = spawn_process_pipe_reader(stderr_pipe, ProcessPipe::Stderr, stderr_tx);
         Ok(Self {
             child,
             stderr_rx,
-            stderr_reader: Some(stderr_reader),
             stderr: Vec::new(),
             reaped: false,
         })
@@ -4334,12 +4469,10 @@ impl CdpChromeProcess {
 
     fn kill_and_reap(&mut self) -> io::Result<()> {
         if self.reaped {
-            self.drain_stderr_tail();
             return Ok(());
         }
         kill_and_reap_process_child(&mut self.child)?;
         self.reaped = true;
-        self.drain_stderr_tail();
         Ok(())
     }
 
@@ -4348,40 +4481,15 @@ impl CdpChromeProcess {
         drain_process_events(&self.stderr_rx, &mut ignored_stdout, &mut self.stderr);
     }
 
-    fn drain_stderr_tail(&mut self) {
-        // The pipe reader runs on another thread. After kill+wait, give it a
-        // bounded window to deliver bytes that were already written before
-        // the child died; Chrome grandchildren may keep the pipe open, so
-        // waiting for EOF is not safe.
-        let tail_deadline = Instant::now() + Duration::from_millis(500);
-        let mut ignored_stdout = Vec::new();
-        loop {
-            self.drain_stderr();
-            let now = Instant::now();
-            if now >= tail_deadline {
-                break;
-            }
-            let poll = Duration::from_millis(10).min(tail_deadline - now);
-            if matches!(
-                receive_process_event_until(
-                    &self.stderr_rx,
-                    &mut ignored_stdout,
-                    &mut self.stderr,
-                    poll,
-                ),
-                ProcessReceive::Disconnected
-            ) {
-                self.drain_stderr();
-                break;
+    fn wait_for_stderr_eof(&mut self) {
+        let deadline = Instant::now() + cdp::CHROME_STDERR_EOF_TIMEOUT;
+        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            match self.stderr_rx.recv_timeout(remaining) {
+                Ok(ProcessPipeEvent::Stderr(bytes)) => self.stderr.extend_from_slice(&bytes),
+                Ok(ProcessPipeEvent::Stdout(_)) => {}
+                Err(_) => break, // EOF returns immediately; descendants get only the bound.
             }
         }
-    }
-
-    fn join_stderr_reader(&mut self) {
-        if let Some(stderr_reader) = self.stderr_reader.take() {
-            let _ = stderr_reader.join();
-        }
-        self.drain_stderr();
     }
 }
 
@@ -4397,9 +4505,7 @@ fn cdp_export_error(
     kind: CdpExportKind,
 ) -> miette::Error {
     let cleanup_error = process.kill_and_reap().err();
-    if cleanup_error.is_none() {
-        process.join_stderr_reader();
-    }
+    process.wait_for_stderr_eof();
     let stderr = String::from_utf8_lossy(&process.stderr);
     let stderr = if stderr.trim().is_empty() {
         "(empty)"
@@ -11986,23 +12092,13 @@ contexts:
         url: &str,
         page_index: usize,
     ) -> miette::Result<()> {
-        let ratio = artifacts.rendered.settings().aspect_ratio();
-        client.set_device_metrics(
-            cdp::DeviceMetrics::new(ratio.width(), ratio.height(), 2.0)?,
-            deadline,
+        let settled =
+            prepare_pptx_measurement(client, url, artifacts, deadline, CHROME_ONE_SHOT_TIMEOUT)?;
+        let measurement_json = cdp::measure_pptx(
+            settled,
+            cdp::pptx_operation_deadline(CHROME_ONE_SHOT_TIMEOUT),
         )?;
-        client.page_enable(deadline)?;
-        client.page_navigate(url, deadline)?;
-        client.wait_for_attribute_ready("data-peitho-pptx-ready", "PPTX measurement", deadline)?;
-        client.ensure_status_succeeded(
-            "document.documentElement.getAttribute('data-peitho-pptx-error')",
-            "PPTX initialization",
-            deadline,
-        )?;
-        let measurement_json: String = client.evaluate_json(
-            "document[Symbol.for('peitho.pptx.measure')]({ timeoutMs: 30000 })",
-            deadline,
-        )?;
+        let deadline = cdp::pptx_operation_deadline(CHROME_ONE_SHOT_TIMEOUT);
         fs::write(out.join("measurement.json"), &measurement_json).into_diagnostic()?;
         let measurement: peitho_core::pptx::measure::PptxMeasurement =
             serde_json::from_str(&measurement_json).into_diagnostic()?;

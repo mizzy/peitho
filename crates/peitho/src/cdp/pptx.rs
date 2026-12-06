@@ -14,7 +14,73 @@ use peitho_core::pptx::{
 };
 use serde::de::DeserializeOwned;
 
-use super::{CdpClient, NodeId, PngCaptureRequest, ScreenshotClip};
+use super::{CdpClient, EvaluationMode, NodeId, PngCaptureRequest, ScreenshotClip, SettledPptx};
+
+/// Readiness budget passed to the page and the optional network wait.
+pub const PPTX_MEASUREMENT_PAGE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Shared by the network wait and the page's required measurement option.
+pub const PPTX_QUIET_PERIOD: Duration = Duration::from_millis(500);
+
+/// Measurement requires the token returned by the network idle wait.
+///
+/// ```compile_fail
+/// use peitho::cdp::{CdpClient, measure_pptx};
+/// fn skip_settling(client: &mut CdpClient, deadline: std::time::Instant) {
+///     measure_pptx(client, deadline);
+/// }
+/// ```
+pub fn measure_pptx(settled: SettledPptx<'_>, deadline: Instant) -> miette::Result<String> {
+    let expression = format!(
+        "document[Symbol.for('peitho.pptx.measure')]({{timeoutMs:{},quietPeriodMs:{}}})",
+        PPTX_MEASUREMENT_PAGE_TIMEOUT.as_millis(),
+        PPTX_QUIET_PERIOD.as_millis(),
+    );
+    let response = settled.into_tracking().runtime_evaluate(
+        &expression,
+        EvaluationMode::AwaitPromise,
+        deadline,
+    )?;
+    decode_pptx_measurement(&response)
+}
+
+/// Decode only the PPTX measurement call; other evaluators keep their own errors.
+pub fn decode_pptx_measurement(response: &serde_json::Value) -> miette::Result<String> {
+    super::decode_evaluation(response).map_err(|source| {
+        if response
+            .pointer("/exceptionDetails/exception/className")
+            .and_then(serde_json::Value::as_str)
+            == Some("PptxPageUnsettledError")
+        {
+            miette::Report::new(PptxPageUnsettledDiagnostic(source))
+        } else {
+            source
+        }
+    })
+}
+
+#[derive(Debug)]
+struct PptxPageUnsettledDiagnostic(miette::Report);
+
+impl std::fmt::Display for PptxPageUnsettledDiagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for PptxPageUnsettledDiagnostic {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
+impl miette::Diagnostic for PptxPageUnsettledDiagnostic {
+    fn help(&self) -> Option<Box<dyn std::fmt::Display + '_>> {
+        Some(Box::new(
+            "the page was still changing when the readiness budget ended; export needs a full quiet period after the last change",
+        ))
+    }
+}
 
 pub(super) const FONT_PROBE_SELECTOR: &str = "#peitho-pptx-font-probe";
 pub(super) const REMOVE_FONT_PROBE: &str = r#"(() => {
@@ -482,6 +548,48 @@ fn finish_with_cleanup<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn measurement_help_uses_the_exception_class_only() {
+        for (class, description, expected) in [
+            (
+                Some("PptxPageUnsettledError"),
+                "changed: colon: in message",
+                true,
+            ),
+            (
+                Some("Error"),
+                "PptxPageUnsettledError: text must not select a type",
+                false,
+            ),
+            (
+                None,
+                "Uncaught Error: PptxPageUnsettledError: old description",
+                false,
+            ),
+            (
+                Some("PptxUnsupportedContentError"),
+                "PptxPageUnsettledError: in a different error",
+                false,
+            ),
+        ] {
+            let response = serde_json::json!({"exceptionDetails": {
+                "exception": {"className": class, "description": description}
+            }});
+            let error = decode_pptx_measurement(&response).unwrap_err();
+            assert_eq!(error.help().is_some(), expected, "{response}");
+            assert!(error
+                .chain()
+                .any(|error| error.is::<super::super::CdpEvaluationError>()));
+        }
+        assert_eq!(
+            decode_pptx_measurement(
+                &serde_json::json!({"result": {"type":"string", "value":"{}"}})
+            )
+            .unwrap(),
+            "{}"
+        );
+    }
 
     #[test]
     fn executor_operation_errors_leave_location_to_core() {
