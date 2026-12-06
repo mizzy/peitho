@@ -388,6 +388,8 @@ Review decisions (2026-12-04), which override the paragraphs above where they di
 
 **Verification:** `cargo test -p peitho --test export_pptx -- --ignored --test-threads=1`; `cargo test -p peitho --test export_pdf -- --ignored --test-threads=1`.
 
+As built (2026-12-06, Issue #785): the task text predates later decisions, so the tests follow `CLAUDE.md` where the two differ. A page error is any window error and is terminal; "readiness timeout" is the settle failure of Issue #809; what rasterizes follows Issue #808. A `blocks` slot rejects top-level image and code fragments by contract, so `mixed.md` puts text, a table and math in its body slot and the image and code in their own slots. Items earlier tasks already test against real Chrome were not repeated (Latin/CJK/web-font resolution and 2× clips in the capture-plan tests, plain-link notes in the links test). Added: `export_pptx_fixture_matrix` (seven examples and the `notes`/`mixed`/`cards` fixtures, each in final and steps mode — 20 exports; page counts come from the build manifest; a deck without reveal steps must produce byte-identical packages in both modes), `export_pptx_page_errors_never_write_output`, `export_pptx_waits_for_delayed_fonts_and_images`, and `export_pptx_annotations_are_neutral_and_background_preparation_is_terminal` (compares the measurement document with an independently rendered ordinary document; removing annotations from the same DOM cannot fail). The card rows forbid `curl` and run from seeded caches. Measured: all four pass on macOS Chrome and in a Linux container, and all 20 packages open in PowerPoint for Mac.
+
 ### 19. Add LibreOffice fidelity and golden regression E2E to Linux CI
 
 **Dependencies:** 18.

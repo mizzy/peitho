@@ -34,6 +34,21 @@ pub fn remove_retained_workspace(stderr: &str) {
     fs::remove_dir_all(path).unwrap();
 }
 
+/// Clean up an unexpected failure when an export was expected to succeed.
+#[allow(dead_code)]
+pub fn remove_retained_workspace_if_failed(output: &std::process::Output) {
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        // Failures before Chrome starts do not retain a workspace.
+        if stderr
+            .lines()
+            .any(|line| line.contains("workspace kept at "))
+        {
+            remove_retained_workspace(&stderr);
+        }
+    }
+}
+
 // Each integration-test crate compiles this shared module independently.
 #[allow(dead_code)]
 pub fn workspace_root() -> PathBuf {
@@ -43,6 +58,24 @@ pub fn workspace_root() -> PathBuf {
         .parent()
         .unwrap()
         .to_owned()
+}
+
+/// Copy authored deck inputs, leaving generated distributions and caches behind.
+#[allow(dead_code)]
+pub fn copy_deck_dir(source: &Path, destination: &Path) {
+    fs::create_dir_all(destination).unwrap();
+    for entry in fs::read_dir(source).unwrap() {
+        let entry = entry.unwrap();
+        if matches!(entry.file_name().to_str(), Some("dist" | ".peitho")) {
+            continue;
+        }
+        let target = destination.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_deck_dir(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
 }
 
 #[allow(dead_code)]

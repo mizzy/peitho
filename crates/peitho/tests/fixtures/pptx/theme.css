@@ -1,0 +1,46 @@
+/* Every build writes theme-fonts/Inter-Regular.woff2 in the built-in font directory, so no fixture copy is needed. */
+@font-face {
+  font-family: "Inter";
+  src: url("theme-fonts/Inter-Regular.woff2") format("woff2");
+}
+
+.peitho-slide {
+  position: relative;
+  box-sizing: border-box;
+  width: var(--peitho-canvas-width, 1280px);
+  height: var(--peitho-canvas-height, 720px);
+  padding: 48px 80px;
+  background: #ffffff;
+  color: #172033;
+  font: 18px/24px "Inter", sans-serif;
+}
+
+.fixture h1 { margin: 0 0 24px; font: 32px/40px "Inter", sans-serif; }
+.slot-title, .slot-body { display: block; }
+.fixture p, .fixture pre, .fixture table, .fixture ul { margin: 0 0 12px; }
+.fixture ul { padding-left: 32px; }
+.fixture li > ul { margin-bottom: 0; }
+.fixture figure { margin: 0 0 12px; }
+.fixture img { display: block; width: 72px; height: 48px; object-fit: contain; }
+.fixture table { border-collapse: collapse; width: 600px; }
+.fixture th, .fixture td { border: 1px solid #778899; padding: 4px 8px; text-align: left; }
+.fixture pre { padding: 8px; border: 2px solid #445566; border-radius: 6px; background: #eef2f7; }
+.fixture code { font: inherit; }
+.fixture strong { background: #fff099; }
+.fixture em { text-decoration: underline; }
+.fixture a { color: #224488; }
+.fixture[data-peitho-page-number]::after {
+  content: attr(data-peitho-page-number);
+  position: absolute;
+  left: 1120px;
+  top: 656px;
+  width: 80px;
+  height: 24px;
+  text-align: right;
+  font: 18px/24px "Inter", sans-serif;
+}
+
+/* Cards keep their real renderer's markup and local thumbnail, without providers' scripts. */
+.fixture .peitho-embed-card, .fixture .peitho-generic-embed-card { max-width: 900px; }
+.fixture .peitho-generic-embed-card img { width: 160px; height: 120px; }
+.fixture .peitho-embed-card__tweet-text { color: #8b2459; }

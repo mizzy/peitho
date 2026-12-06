@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{Cursor, Read, Write},
     net::TcpListener,
@@ -10,6 +10,7 @@ use std::{
 };
 
 use assert_cmd::Command;
+use peitho_core::manifest::{Manifest, ManifestSlide};
 use predicates::prelude::*;
 use tempfile::tempdir;
 
@@ -22,6 +23,13 @@ mod measurement_fixtures;
 #[allow(dead_code)]
 #[path = "../../peitho-core/tests/support/pptx_package.rs"]
 mod pptx_package_support;
+
+use pptx_package_support::package_parts;
+
+#[path = "../../peitho-core/tests/support/embed_card_cache_key.rs"]
+mod embed_card_cache_key;
+#[path = "../../peitho-core/tests/support/generic_oembed_cache_key.rs"]
+mod generic_oembed_cache_key;
 
 #[test]
 fn export_pptx_missing_chrome_does_not_retain_workspace() {
@@ -200,7 +208,9 @@ fn export_pptx_shallow_asset_roots_allow_output_and_failure_preserves_existing_f
             .current_dir(dir.path())
             .env("PEITHO_CHROME_PATH", fake)
             .args(["export", "pptx", "deck.md", "--out", output])
-            .assert()
+            .assert();
+        util::remove_retained_workspace(&String::from_utf8_lossy(&result.get_output().stderr));
+        result
             .failure()
             .stderr(predicate::str::contains("Chrome PPTX export failed"))
             .stderr(predicate::str::contains("caused by:"))
@@ -222,24 +232,70 @@ fn export_pptx_shallow_asset_roots_allow_output_and_failure_preserves_existing_f
             0o640,
             "failed export changed the existing output's permission bits"
         );
-        util::remove_retained_workspace(&String::from_utf8_lossy(&result.get_output().stderr));
     }
 }
 
 fn package_xml(bytes: &[u8]) -> BTreeMap<String, String> {
-    let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
-    (0..zip.len())
-        .filter_map(|index| {
-            let mut part = zip.by_index(index).unwrap();
-            let name = part.name().to_owned();
-            if !name.ends_with(".xml") && !name.ends_with(".rels") {
-                return None;
-            }
-            let mut text = String::new();
-            part.read_to_string(&mut text).unwrap();
-            Some((name, text))
-        })
+    package_parts(bytes)
+        .unwrap()
+        .into_iter()
+        .filter(|(name, _)| name.ends_with(".xml") || name.ends_with(".rels"))
+        .map(|(name, content)| (name, String::from_utf8(content).unwrap()))
         .collect()
+}
+
+fn package_differences(expected: &[u8], actual: &[u8]) -> String {
+    let expected_parts = package_parts(expected).unwrap();
+    let actual_parts = package_parts(actual).unwrap();
+    let names: BTreeSet<_> = expected_parts.keys().chain(actual_parts.keys()).collect();
+    let mut differences = Vec::new();
+    for name in names {
+        let (expected, actual) = (expected_parts.get(name), actual_parts.get(name));
+        if expected == actual {
+            continue;
+        }
+        let (Some(expected), Some(actual)) = (expected, actual) else {
+            differences.push(format!(
+                "{name}: final length={:?}, steps length={:?}",
+                expected.map(Vec::len),
+                actual.map(Vec::len)
+            ));
+            continue;
+        };
+        let offset = expected
+            .iter()
+            .zip(actual)
+            .position(|(a, b)| a != b)
+            .unwrap_or(expected.len().min(actual.len()));
+        differences.push(format!(
+            "{name}: final length={}, steps length={}, first differing byte={offset}",
+            expected.len(),
+            actual.len()
+        ));
+        if name.ends_with(".xml") || name.ends_with(".rels") {
+            let nearby = |bytes: &[u8]| {
+                String::from_utf8_lossy(
+                    &bytes[offset.saturating_sub(80)..bytes.len().min(offset + 160)],
+                )
+                .into_owned()
+            };
+            differences.push(format!(
+                "  final near difference: {:?}\n  steps near difference: {:?}",
+                nearby(expected),
+                nearby(actual)
+            ));
+        }
+    }
+    if differences.is_empty() {
+        differences.push("entry payloads match; ZIP metadata or compression differs".into());
+    }
+    let offset = expected.iter().zip(actual).position(|(a, b)| a != b);
+    format!(
+        "final length={}, steps length={}, first differing ZIP byte={offset:?}; differing parts:\n{}",
+        expected.len(),
+        actual.len(),
+        differences.join("\n")
+    )
 }
 
 fn slides(parts: &BTreeMap<String, String>) -> impl Iterator<Item = &str> {
@@ -270,6 +326,912 @@ fn slides_are_returned_in_presentation_order() {
         slides(&parts).collect::<Vec<_>>(),
         ["first", "second", "tenth"]
     );
+}
+
+const MATRIX_ROWS: &[(&str, &str)] = &[
+    ("minimal", "examples/minimal/deck.md"),
+    ("two-column", "examples/two-column/deck.md"),
+    ("code-emphasis", "examples/code-emphasis/deck.md"),
+    ("math", "examples/math/deck.md"),
+    ("image-showcase", "examples/image-showcase/deck.md"),
+    ("footnotes", "examples/footnotes/deck.md"),
+    ("incremental-reveal", "examples/incremental-reveal/deck.md"),
+    ("notes", "crates/peitho/tests/fixtures/pptx/notes.md"),
+    ("mixed", "crates/peitho/tests/fixtures/pptx/mixed.md"),
+    ("cards", "crates/peitho/tests/fixtures/pptx/cards.md"),
+];
+
+fn matrix_pages<'a>(manifest: &'a Manifest, mode: &str) -> Vec<(usize, &'a ManifestSlide)> {
+    manifest
+        .slides()
+        .iter()
+        .enumerate()
+        .flat_map(|(index, slide)| {
+            let count = if mode == "steps" {
+                slide.reveal_steps() + 1
+            } else {
+                1
+            };
+            std::iter::repeat_n((index + 1, slide), count)
+        })
+        .collect()
+}
+
+fn with_frontmatter_setting(source: &str, key: &str, value: &str) -> String {
+    let (settings, body) = source.strip_prefix("---\n").map_or(("", source), |source| {
+        source
+            .split_once("\n---\n")
+            .expect("fixture frontmatter closes")
+    });
+    let mut settings: Vec<_> = settings
+        .lines()
+        .filter(|line| !line.starts_with(&format!("{key}:")))
+        .collect();
+    let setting = format!("{key}: {value}");
+    settings.push(&setting);
+    format!("---\n{}\n---\n{body}", settings.join("\n"))
+}
+
+fn matrix_deck(source: &str) -> tempfile::TempDir {
+    let source = util::workspace_root().join(source);
+    let dir = tempdir().unwrap();
+    util::copy_deck_dir(source.parent().unwrap(), dir.path());
+    let mut markdown = with_frontmatter_setting(
+        &fs::read_to_string(&source).unwrap(),
+        "public_reveal",
+        "final",
+    );
+    if source.ends_with("incremental-reveal/deck.md") {
+        // This example has no numbering by default; exercise literal logical
+        // numbers on its step copies without changing the authored example.
+        markdown = with_frontmatter_setting(&markdown, "page_numbers", "current");
+    }
+    fs::write(dir.path().join("deck.md"), markdown).unwrap();
+    if source.ends_with("cards.md") {
+        seed_matrix_card_caches(dir.path());
+    }
+    dir
+}
+
+fn seed_matrix_card_caches(root: &Path) {
+    let fixtures = util::workspace_root().join("crates/peitho-core/tests/fixtures");
+    let cache = root.join(".peitho/embeds-cache");
+    fs::create_dir_all(&cache).unwrap();
+    for (key, extension, fixture) in [
+        (
+            embed_card_cache_key::PINNED_BUILTIN_EMBED_CARD_CACHE_KEY,
+            "json",
+            "x-oembed-response.json",
+        ),
+        (
+            generic_oembed_cache_key::PINNED_GENERIC_OEMBED_JSON_CACHE_KEY,
+            "json",
+            "youtube-oembed-response.json",
+        ),
+        (
+            generic_oembed_cache_key::PINNED_GENERIC_OEMBED_THUMBNAIL_CACHE_KEY,
+            "jpg",
+            "youtube-thumbnail.jpg",
+        ),
+    ] {
+        fs::copy(
+            fixtures.join(fixture),
+            cache.join(format!("{key}.{extension}")),
+        )
+        .unwrap();
+    }
+}
+
+fn build_matrix_manifest(root: &Path) -> Manifest {
+    fs::create_dir_all(root.join("empty-bin")).unwrap();
+    Command::cargo_bin("peitho")
+        .unwrap()
+        .current_dir(root)
+        // Prove that every row builds without curl, external renderers, or a
+        // Chrome embed screenshot. PPTX capture itself uses real Chrome later.
+        .env("PATH", root.join("empty-bin"))
+        .env("PEITHO_CHROME_PATH", root.join("missing-chrome"))
+        .timeout(Duration::from_secs(30))
+        .args(["build", "deck.md", "--out", "matrix-dist"])
+        .assert()
+        .success();
+    serde_json::from_slice(&fs::read(root.join("matrix-dist/manifest.json")).unwrap()).unwrap()
+}
+
+#[test]
+fn export_pptx_fixture_matrix_decks_build_offline() {
+    // Existing build/render suites cover the examples. Only these three new
+    // authored fixtures need another build; all three also pin the empty-PATH
+    // property, including cache-only cards and built-in math.
+    for &(name, source) in MATRIX_ROWS
+        .iter()
+        .filter(|(name, _)| matches!(*name, "notes" | "mixed" | "cards"))
+    {
+        let dir = matrix_deck(source);
+        let manifest = build_matrix_manifest(dir.path());
+        if name == "notes" {
+            assert_eq!(manifest.slides().len(), 3);
+            assert!(manifest
+                .slides()
+                .iter()
+                .any(|s| s.key().as_str() == "skipped" && s.skip()));
+            assert_eq!(
+                manifest.slides().iter().filter(|s| s.has_notes()).count(),
+                2
+            );
+        }
+        if name == "cards" {
+            assert_local_card_html(dir.path());
+        }
+    }
+}
+
+fn assert_local_card_html(root: &Path) {
+    let slide_dir = root.join("matrix-dist/slides");
+    let html: String = fs::read_dir(slide_dir)
+        .unwrap()
+        .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap())
+        .collect();
+    for marker in [
+        "peitho-embed-card__tweet-text",
+        "peitho-generic-embed-card__thumbnail",
+        "Rick Astley",
+    ] {
+        assert!(
+            html.contains(marker),
+            "missing cached card content: {marker}"
+        );
+    }
+    for remote in ["<iframe", "<script", "src=\"http:", "src=\"https:"] {
+        assert!(
+            !html.contains(remote),
+            "network-capable card HTML: {remote}"
+        );
+    }
+}
+
+#[cfg(unix)]
+fn forbid_matrix_curl(command: &mut Command, root: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = root.join("network-guard");
+    fs::create_dir_all(&bin).unwrap();
+    let curl = bin.join("curl");
+    fs::write(&curl, "#!/bin/sh\nprintf called > curl-called\nexit 97\n").unwrap();
+    fs::set_permissions(curl, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut paths = vec![bin];
+    paths.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    command.env("PATH", std::env::join_paths(paths).unwrap());
+}
+
+#[test]
+#[ignore = "requires real Chrome and xmllint; 20 exports, all inputs and card caches are local"]
+fn export_pptx_fixture_matrix() {
+    let chrome = util::test_chrome_path().expect("Chrome is required for the PPTX fixture matrix");
+    let schema_root = util::workspace_root().join("crates/peitho-core/tests/ooxml-xsd");
+    for &(name, source) in MATRIX_ROWS {
+        let dir = matrix_deck(source);
+        let manifest = build_matrix_manifest(dir.path());
+        let has_steps = manifest.slides().iter().any(|s| s.reveal_steps() != 0);
+        let caches =
+            (name == "cards").then(|| util::snapshot(&dir.path().join(".peitho/embeds-cache")));
+        let mut final_bytes = None;
+        for mode in ["final", "steps"] {
+            let context = format!("{name}-{mode}");
+            eprintln!("PPTX matrix: {context}");
+            let markdown = fs::read_to_string(dir.path().join("deck.md")).unwrap();
+            fs::write(
+                dir.path().join("deck.md"),
+                with_frontmatter_setting(&markdown, "public_reveal", mode),
+            )
+            .unwrap();
+            let mut command = Command::cargo_bin("peitho").unwrap();
+            command
+                .current_dir(dir.path())
+                .env("PEITHO_CHROME_PATH", &chrome)
+                .timeout(Duration::from_secs(120))
+                .args(["export", "pptx", "deck.md", "-o", "matrix.pptx"]);
+            #[cfg(unix)]
+            forbid_matrix_curl(&mut command, dir.path());
+            let result = command.output().unwrap();
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            util::remove_retained_workspace_if_failed(&result);
+            assert!(
+                result.status.success(),
+                "{context}: export failed with {}\nstderr:\n{stderr}",
+                result.status
+            );
+            let bytes = fs::read(dir.path().join("matrix.pptx")).unwrap();
+            if let Some(destination) = std::env::var_os("PPTX_ARTIFACT_DIR") {
+                fs::create_dir_all(&destination).unwrap();
+                fs::write(
+                    Path::new(&destination).join(format!("{context}.pptx")),
+                    &bytes,
+                )
+                .unwrap();
+            }
+            if !has_steps {
+                if mode == "final" {
+                    final_bytes = Some(bytes.clone());
+                } else {
+                    // measurement_pages selects step 0 in both modes without
+                    // reveals; Package::finish fixes ZIP metadata and ordering.
+                    let expected = final_bytes.as_ref().unwrap();
+                    assert!(
+                        expected == &bytes,
+                        "{name}: without reveal steps, final and steps packages must be byte-identical\n{}",
+                        package_differences(expected, &bytes)
+                    );
+                }
+            }
+            pptx_package_support::assert_package_valid_with(&bytes, &schema_root)
+                .unwrap_or_else(|error| panic!("{context}: {error}"));
+            let parts = package_xml(&bytes);
+            assert_eq!(
+                slides(&parts).count(),
+                matrix_pages(&manifest, mode).len(),
+                "{context}"
+            );
+            assert_matrix_features(name, mode, &manifest, &bytes, &parts);
+            assert_matrix_notes_diagnostics(name, mode, &context, &stderr);
+            assert!(
+                !dir.path().join("curl-called").exists(),
+                "{context}: called curl"
+            );
+            if let Some(caches) = &caches {
+                assert_eq!(
+                    &util::snapshot(&dir.path().join(".peitho/embeds-cache")),
+                    caches
+                );
+            }
+        }
+    }
+}
+
+fn drawing_text(node: roxmltree::Node<'_, '_>) -> String {
+    node.descendants()
+        .filter(|n| n.has_tag_name(("http://schemas.openxmlformats.org/drawingml/2006/main", "t")))
+        .filter_map(|n| n.text())
+        .collect()
+}
+
+fn text_shape<'a, 'input>(
+    doc: &'a roxmltree::Document<'input>,
+    name: &str,
+) -> roxmltree::Node<'a, 'input> {
+    doc.descendants()
+        .find(|node| {
+            node.has_tag_name("sp")
+                && node
+                    .descendants()
+                    .any(|n| n.has_tag_name("cNvPr") && n.attribute("name") == Some(name))
+        })
+        .unwrap()
+}
+
+fn relationship_target(parts: &BTreeMap<String, String>, relationships: &str, id: &str) -> String {
+    let doc = roxmltree::Document::parse(&parts[relationships]).unwrap();
+    doc.descendants()
+        .find(|n| n.attribute("Id") == Some(id))
+        .unwrap()
+        .attribute("Target")
+        .unwrap()
+        .to_owned()
+}
+
+fn picture_part(
+    parts: &BTreeMap<String, String>,
+    picture: roxmltree::Node<'_, '_>,
+    slide: usize,
+) -> String {
+    let blip = picture
+        .descendants()
+        .find(|n| n.has_tag_name("blip"))
+        .unwrap();
+    let id = blip
+        .attribute((
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+            "embed",
+        ))
+        .unwrap();
+    let target = relationship_target(
+        parts,
+        &format!("ppt/slides/_rels/slide{slide}.xml.rels"),
+        id,
+    );
+    format!("ppt/{}", target.strip_prefix("../").unwrap())
+}
+
+fn picture_bytes(
+    bytes: &[u8],
+    parts: &BTreeMap<String, String>,
+    picture: roxmltree::Node<'_, '_>,
+    slide: usize,
+) -> Vec<u8> {
+    let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+    let mut entry = zip.by_name(&picture_part(parts, picture, slide)).unwrap();
+    let mut content = Vec::new();
+    entry.read_to_end(&mut content).unwrap();
+    content
+}
+
+fn assert_matrix_notes_diagnostics(name: &str, mode: &str, context: &str, stderr: &str) {
+    if matches!(name, "notes" | "mixed" | "cards") {
+        let note = |key, slot, fragment, line, message| {
+            format!(
+                "note: slide '{key}' step 0, slot '{slot}', fragment '{fragment}' at source line {line}: {message}"
+            )
+        };
+        let raster = "content is rasterized as a picture";
+        // matrix_deck adds public_reveal to frontmatter, shifting source lines by one.
+        let (key, step, line) = match name {
+            "notes" => ("notes", usize::from(mode == "final"), 8),
+            "mixed" => ("mixed", 0, 8),
+            "cards" => ("x-card", 0, 7),
+            _ => unreachable!(),
+        };
+        let mut expected = vec![format!(
+            "warning: slide '{key}' step {step}, slot 'title', fragment 'title:0' at source line {line}: font \"Inter\" is not embedded; recipients without it will see substitution and different line breaks"
+        )];
+        if name == "mixed" {
+            for message in [
+                "link \"../matrix\" is kept as plain text",
+                "link \"#matrix\" is kept as plain text",
+                "link \"custom:matrix\" uses a scheme a pptx hyperlink does not support and is kept as plain text",
+            ] {
+                expected.push(note("mixed", "body", "body:4", 25, message));
+            }
+            expected.push(note("mixed", "body", "body:2", 18, raster));
+            for (fragment, line) in [("image:0", 41), ("image:1", 43)] {
+                expected.push(note("conversions", "image", fragment, line, raster));
+            }
+        } else {
+            if name == "cards" {
+                for (key, line) in [("x-card", 9), ("generic-card", 17)] {
+                    expected.push(note(key, "body", "body:0", line, raster));
+                }
+            }
+            for slot in ["code", "image"] {
+                expected.push(format!(
+                    "note: deck: layout \"layout\", slot {slot:?}: no slide fills this slot; no placeholder is created"
+                ));
+            }
+        }
+        let mut actual: Vec<_> = stderr
+            .lines()
+            .filter(|line| line.starts_with("note:") || line.starts_with("warning:"))
+            .collect();
+        expected.sort_unstable();
+        actual.sort_unstable();
+        assert_eq!(
+            actual,
+            expected,
+            "{context}: unexpected diagnostics\nactual diagnostics:\n{}",
+            actual.join("\n")
+        );
+        return;
+    }
+
+    // Example decks may gain diagnostics; each expected note must still occur once.
+    let note_once = |key: &str, slot: &str, fragment: &str, message: &str| {
+        assert_eq!(
+            stderr
+                .lines()
+                .filter(|line| {
+                    line.starts_with("note:")
+                        && line.contains(&format!("slide '{key}' step "))
+                        && line.contains(&format!(", slot '{slot}', fragment '{fragment}'"))
+                        && line.ends_with(message)
+                })
+                .count(),
+            1,
+            "{context}: expected one note for {key}/{slot}/{fragment}: {message}\nactual stderr:\n{stderr}"
+        );
+    };
+    let raster = "content is rasterized as a picture";
+    if name == "math" {
+        for key in ["build-time-math", "matrices", "limits"] {
+            note_once(key, "body", "body:1", raster);
+        }
+    }
+}
+
+fn assert_matrix_card_pixels(context: &str, index: usize, raster: &RasterPixels) {
+    let placement = (raster.left, raster.top, raster.width, raster.height);
+    let dimensions = (raster.info.width, raster.info.height);
+    if index == 0 {
+        // Only the cached tweet body uses this colour; the author, border and
+        // empty card cannot supply it. Report its full bounds as well as the
+        // sampling-window count if font or layout differences move the text.
+        let mut ink = 0;
+        let mut total = 0;
+        let mut bounds = None;
+        for y in 0..raster.info.height {
+            for x in 0..raster.info.width {
+                if raster.on_white_at_pixel(x, y) != [139, 36, 89] {
+                    continue;
+                }
+                let x = x as i32 + (raster.left * 2.0).round() as i32;
+                let y = y as i32 + (raster.top * 2.0).round() as i32;
+                total += 1;
+                ink += usize::from((200..1880).contains(&x) && (312..520).contains(&y));
+                let b = bounds.get_or_insert((x, y, x + 1, y + 1));
+                *b = (b.0.min(x), b.1.min(y), b.2.max(x + 1), b.3.max(y + 1));
+            }
+        }
+        assert!(
+            ink > 100,
+            "{context}: cached X tweet text colour #8b2459: actual pixels in device window (200,312)..(1880,520)={ink}, expected >100; total pixels={total}, device bbox={bounds:?}, placement={placement:?}, PNG={dimensions:?}, scale=2"
+        );
+    } else {
+        // The image content starts at (100,132): slide padding (80,112),
+        // card border + padding (19), then the thumbnail's one-pixel border.
+        // These samples are from the pinned 480x360 YouTube thumbnail, scaled
+        // into its 160x120 CSS-pixel content box. Allow JPEG resampling noise.
+        let samples = [
+            (120, 192, [59, 72, 107]),
+            (180, 192, [173, 121, 125]),
+            (220, 162, [162, 140, 178]),
+        ]
+        .map(|(x, y, expected)| {
+            (
+                x,
+                y,
+                raster.on_white_at_device_pixel(x * 2, y * 2),
+                expected,
+            )
+        });
+        for (x, y, actual, expected) in samples {
+            assert!(
+                actual
+                    .into_iter()
+                    .zip(expected)
+                    .all(|(a, b)| a.abs_diff(b) <= 30),
+                "{context}: cached generic thumbnail at CSS ({x},{y}): actual={actual:?}, expected={expected:?}, channel tolerance=30; all samples (x,y,actual,expected)={samples:?}, placement={placement:?}, PNG={dimensions:?}, scale=2"
+            );
+        }
+    }
+}
+
+fn assert_matrix_features(
+    name: &str,
+    mode: &str,
+    manifest: &Manifest,
+    bytes: &[u8],
+    parts: &BTreeMap<String, String>,
+) {
+    let slide_xml: Vec<_> = slides(parts).collect();
+    let text: String = slide_xml
+        .iter()
+        .map(|xml| drawing_text(roxmltree::Document::parse(xml).unwrap().root()))
+        .collect();
+    let expected_text: &[&str] = match name {
+        "minimal" => &["Peitho Architecture", "Convention Mapping", "Distribution"],
+        "two-column" => &[
+            "Convention mapping alone cannot pick",
+            "A Markdown-native extension",
+        ],
+        "code-emphasis" => &[
+            "Stepping Through a Function",
+            "let session",
+            "Labels Stay With Their Blocks",
+        ],
+        "math" => &["Build-time Math", "Matrices", "Limits"],
+        "image-showcase" => &["Image Showcase"],
+        "footnotes" => &[
+            "The same label keeps the same number",
+            "Numbering follows first-reference order",
+            "Footnote bodies support inline Markdown",
+        ],
+        "incremental-reveal" => &[
+            "Incremental Reveal",
+            "Nested evidence travels with its parent",
+            "Static Slide for Contrast",
+        ],
+        "notes" => &[
+            "Public notes",
+            "MATRIX_SKIPPED_BODY",
+            "Public slide without notes",
+        ],
+        "mixed" => &[
+            "Mixed slot",
+            "Matrix cell",
+            "matrix_code",
+            "Matrix nested list",
+            "Matrix external",
+            "Matrix relative",
+            "Matrix fragment",
+            "Matrix unsupported",
+        ],
+        "cards" => &["Cached X card", "Cached generic card"],
+        _ => panic!("unknown matrix row {name}"),
+    };
+    for expected in expected_text {
+        assert!(
+            text.contains(expected),
+            "{name}-{mode}: missing editable text {expected:?}: {text}"
+        );
+    }
+    if matches!(name, "math" | "image-showcase" | "cards") {
+        for (index, xml) in slide_xml.iter().enumerate() {
+            let doc = roxmltree::Document::parse(xml).unwrap();
+            let pictures: Vec<_> = doc
+                .descendants()
+                .filter(|n| n.has_tag_name("pic"))
+                .collect();
+            assert_eq!(pictures.len(), 1, "{name}-{mode}: slide {}", index + 1);
+            let target = picture_part(parts, pictures[0], index + 1);
+            assert!(
+                target.starts_with("ppt/media/") && target.ends_with(".png"),
+                "{target}"
+            );
+            if name != "image-showcase" {
+                let raster = raster_pixels(bytes, parts, pictures[0], index + 1);
+                if name == "cards" {
+                    assert_matrix_card_pixels(&format!("{name}-{mode}"), index, &raster);
+                    continue;
+                }
+                let channels = raster.info.color_type.samples();
+                assert!(
+                    raster
+                        .pixels
+                        .chunks(channels)
+                        .any(|pixel| (channels == 3 || pixel[3] != 0) && pixel[..3] != [255; 3]),
+                    "{name}: picture must contain ink"
+                );
+            }
+        }
+    }
+    if matches!(name, "incremental-reveal" | "notes" | "mixed") {
+        // Layout derivation switches the whole deck to literals only when a
+        // nonfinal page exists; final exports retain physical slidenum fields.
+        let literal = mode == "steps" && manifest.slides().iter().any(|s| s.reveal_steps() != 0);
+        for (xml, (number, _)) in slide_xml.iter().zip(matrix_pages(manifest, mode)) {
+            let doc = roxmltree::Document::parse(xml).unwrap();
+            let shape = doc
+                .descendants()
+                .find(|n| {
+                    n.has_tag_name("sp")
+                        && n.descendants()
+                            .any(|p| p.has_tag_name("ph") && p.attribute("type") == Some("sldNum"))
+                })
+                .unwrap_or_else(|| {
+                    panic!("{name}-{mode}: page {number} has no slide-number shape; actual slide XML:\n{xml}")
+                });
+            let number_xml = &xml[shape.range()];
+            let fields: Vec<_> = shape
+                .descendants()
+                .filter(|n| n.has_tag_name("fld"))
+                .collect();
+            if literal {
+                assert!(
+                    fields.is_empty(),
+                    "{name}-{mode}: page {number} needs a literal logical number, actual number shape:\n{number_xml}"
+                );
+            } else {
+                assert_eq!(
+                    fields.len(),
+                    1,
+                    "{name}-{mode}: page {number} needs a number field, actual number shape:\n{number_xml}"
+                );
+                assert_eq!(
+                    fields[0].attribute("type"),
+                    Some("slidenum"),
+                    "{name}-{mode}: page {number}, actual number shape:\n{number_xml}"
+                );
+                assert_eq!(
+                    drawing_text(fields[0]),
+                    number.to_string(),
+                    "{name}-{mode}: page {number}, actual number shape:\n{number_xml}"
+                );
+            }
+            assert_eq!(
+                drawing_text(shape),
+                number.to_string(),
+                "{name}-{mode}: page {number}, actual number shape:\n{number_xml}"
+            );
+        }
+    }
+    if name == "notes" {
+        assert_matrix_notes(mode, manifest, bytes, parts);
+    }
+    if name == "mixed" {
+        assert_matrix_mixed(&format!("{name}-{mode}"), bytes, parts);
+    }
+}
+
+fn assert_matrix_notes(
+    mode: &str,
+    manifest: &Manifest,
+    bytes: &[u8],
+    parts: &BTreeMap<String, String>,
+) {
+    let mut expected_notes = 0;
+    for (index, (_, slide)) in matrix_pages(manifest, mode).iter().enumerate() {
+        let rels = roxmltree::Document::parse(
+            &parts[&format!("ppt/slides/_rels/slide{}.xml.rels", index + 1)],
+        )
+        .unwrap();
+        let notes = rels.descendants().find(|n| {
+            n.attribute("Type")
+                .is_some_and(|t| t.ends_with("/notesSlide"))
+        });
+        assert_eq!(
+            notes.is_some(),
+            slide.has_notes(),
+            "{} step copy {}",
+            slide.key().as_str(),
+            index + 1
+        );
+        if let Some(notes) = notes {
+            expected_notes += 1;
+            let target = format!(
+                "ppt/{}",
+                notes
+                    .attribute("Target")
+                    .unwrap()
+                    .strip_prefix("../")
+                    .unwrap()
+            );
+            let doc = roxmltree::Document::parse(&parts[&target]).unwrap();
+            let paragraphs: Vec<String> = doc
+                .descendants()
+                .filter(|n| n.has_tag_name("p"))
+                .map(drawing_text)
+                .collect();
+            assert_eq!(
+                paragraphs,
+                if slide.key().as_str() == "notes" {
+                    vec![
+                        "Matrix speaker paragraph one.",
+                        "",
+                        "Matrix speaker paragraph three.",
+                    ]
+                } else {
+                    vec!["Matrix skipped speaker notes."]
+                }
+            );
+        }
+    }
+    assert_eq!(
+        parts
+            .keys()
+            .filter(|p| p.starts_with("ppt/notesSlides/notesSlide") && p.ends_with(".xml"))
+            .count(),
+        expected_notes
+    );
+    for (part, content) in package_parts(bytes).unwrap() {
+        for private in [
+            "MATRIX_PRESENT_ONLY_TITLE",
+            "MATRIX_PRESENT_ONLY_BODY",
+            "MATRIX_PRESENT_ONLY_NOTES",
+        ] {
+            assert!(
+                !content
+                    .windows(private.len())
+                    .any(|window| window == private.as_bytes()),
+                "{private} leaked into {part}"
+            );
+        }
+    }
+    assert!(slides(parts)
+        .all(|xml| !xml.contains("Matrix speaker") && !xml.contains("Matrix skipped speaker")));
+}
+
+fn assert_matrix_mixed(context: &str, bytes: &[u8], parts: &BTreeMap<String, String>) {
+    let xml = &parts["ppt/slides/slide1.xml"];
+    let doc = roxmltree::Document::parse(xml).unwrap();
+    assert_eq!(
+        doc.descendants().filter(|n| n.has_tag_name("tbl")).count(),
+        1
+    );
+    assert_eq!(
+        doc.descendants().filter(|n| n.has_tag_name("pic")).count(),
+        2,
+        "one math raster within body plus one native image"
+    );
+    assert!(
+        doc.descendants()
+            .any(|n| n.has_tag_name("pPr") && n.attribute("lvl") == Some("1")),
+        "nested list level"
+    );
+    let decorated = doc
+        .descendants()
+        .find(|n| {
+            n.has_tag_name("p") && drawing_text(*n) == "Editable highlight, underline, and strike."
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "{context}: missing decoration paragraph; actual paragraphs: {:?}",
+                doc.descendants()
+                    .filter(|n| n.has_tag_name("p"))
+                    .map(drawing_text)
+                    .collect::<Vec<_>>()
+            )
+        });
+    let runs: Vec<_> = decorated
+        .children()
+        .filter(|n| n.has_tag_name("r"))
+        .collect();
+    assert_eq!(
+        runs.iter().map(|n| drawing_text(*n)).collect::<Vec<_>>(),
+        [
+            "Editable ",
+            "highlight",
+            ", ",
+            "underline",
+            ", and ",
+            "strike",
+            "."
+        ],
+        "{context}: decoration runs, actual paragraph XML:\n{}",
+        &xml[decorated.range()]
+    );
+    for run in runs {
+        let text = drawing_text(run);
+        let properties = run.children().find(|n| n.has_tag_name("rPr"));
+        assert_eq!(
+            properties.and_then(|n| n.attribute("u")),
+            (text == "underline").then_some("sng"),
+            "{context}: underline property of {text:?}, actual run XML:\n{}",
+            &xml[run.range()]
+        );
+        assert_eq!(
+            properties.and_then(|n| n.attribute("strike")),
+            (text == "strike").then_some("sngStrike"),
+            "{context}: strike property of {text:?}, actual run XML:\n{}",
+            &xml[run.range()]
+        );
+        let highlight = properties.and_then(|n| n.children().find(|n| n.has_tag_name("highlight")));
+        assert_eq!(
+            highlight.is_some(),
+            text == "highlight",
+            "{context}: highlight property of {text:?}, actual run XML:\n{}",
+            &xml[run.range()]
+        );
+        if let Some(highlight) = highlight {
+            let colour = highlight.children().find(|n| n.is_element()).unwrap();
+            assert!(colour.has_tag_name("srgbClr"), "{context}: {highlight:?}");
+            assert_eq!(
+                colour.attribute("val"),
+                Some("FFF099"),
+                "{context}: highlight property of {text:?}, actual run XML:\n{}",
+                &xml[run.range()]
+            );
+        }
+    }
+    assert!(
+        doc.descendants().any(|n| n.has_tag_name("sp")
+            && n.descendants()
+                .any(|n| n.has_tag_name("prstGeom") && n.attribute("prst") == Some("roundRect"))),
+        "editable code box"
+    );
+    let rels = roxmltree::Document::parse(&parts["ppt/slides/_rels/slide1.xml.rels"]).unwrap();
+    let hyperlinks: Vec<_> = rels
+        .descendants()
+        .filter(|n| {
+            n.attribute("Type")
+                .is_some_and(|t| t.ends_with("/hyperlink"))
+        })
+        .collect();
+    assert_eq!(hyperlinks.len(), 1);
+    assert_eq!(
+        hyperlinks[0].attribute("Target"),
+        Some("https://example.com/matrix")
+    );
+    let native = doc
+        .descendants()
+        .find(|n| {
+            n.has_tag_name("pic")
+                && n.descendants()
+                    .any(|p| p.has_tag_name("ph") && p.attribute("type") == Some("pic"))
+        })
+        .unwrap();
+    assert_eq!(
+        picture_bytes(bytes, parts, native, 1),
+        include_bytes!("fixtures/pptx/native.png"),
+        "{context}: the native image must retain its authored media bytes; part={}",
+        picture_part(parts, native, 1)
+    );
+    let conversions = roxmltree::Document::parse(&parts["ppt/slides/slide2.xml"]).unwrap();
+    let pictures: Vec<_> = conversions
+        .descendants()
+        .filter(|n| n.has_tag_name("pic"))
+        .collect();
+    assert_eq!(pictures.len(), 2, "SVG and WebP each need a PNG picture");
+    for (index, picture) in pictures.into_iter().enumerate() {
+        let raster = raster_pixels(bytes, parts, picture, 2);
+        let (width, height) = (raster.info.width, raster.info.height);
+        let placement = (raster.left, raster.top, raster.width, raster.height);
+        let part = picture_part(parts, picture, 2);
+        assert!(width >= 8 && height >= 8,
+            "{context}: converted image {index} is too small to sample: PNG={width}x{height}, placement={placement:?}, part={part}");
+        let corner = raster.on_white_at_pixel(width / 8, height / 8);
+        let centre = raster.on_white_at_pixel(width / 2, height / 2);
+        let samples = format!(
+            "{context}: converted image {index}, PNG={width}x{height}, placement={placement:?}, part={part}; actual corner at ({},{})={corner:?}, centre at ({},{})={centre:?}",
+            width / 8, height / 8, width / 2, height / 2
+        );
+        if index == 0 {
+            assert_eq!(
+                corner,
+                [34, 68, 136],
+                "converted.svg background #224488; {samples}"
+            );
+            assert_eq!(
+                centre,
+                [255, 240, 153],
+                "converted.svg circle #fff099; {samples}"
+            );
+        } else {
+            assert_eq!(corner, [51, 170, 102], "converted.webp #33aa66; {samples}");
+            assert_eq!(centre, [51, 170, 102], "converted.webp #33aa66; {samples}");
+        }
+    }
+    assert_matrix_modes(parts);
+}
+
+fn assert_matrix_modes(parts: &BTreeMap<String, String>) {
+    let frame = |shape: roxmltree::Node<'_, '_>| {
+        shape
+            .descendants()
+            .find(|n| n.has_tag_name("xfrm"))
+            .map(|transform| {
+                let off = transform
+                    .children()
+                    .find(|n| n.has_tag_name("off"))
+                    .unwrap();
+                let ext = transform
+                    .children()
+                    .find(|n| n.has_tag_name("ext"))
+                    .unwrap();
+                [
+                    off.attribute("x"),
+                    off.attribute("y"),
+                    ext.attribute("cx"),
+                    ext.attribute("cy"),
+                ]
+                .map(|value| value.unwrap().parse::<i64>().unwrap())
+            })
+    };
+    let layout = roxmltree::Document::parse(&parts["ppt/slideLayouts/slideLayout1.xml"]).unwrap();
+    let title = text_shape(&layout, "title");
+    // Converted (x,y,width) agree on the first two logical slides. The mode's
+    // height is max(40,64), excluding the variant's 88px height.
+    assert_eq!(
+        frame(title),
+        Some([80 * 9525, 48 * 9525, 1120 * 9525, 64 * 9525]),
+        "modal title frame: {title:?}"
+    );
+    assert!(title
+        .descendants()
+        .any(|n| n.has_tag_name("defRPr") && n.attribute("sz") == Some("2400")));
+    for index in 1..=3 {
+        let doc =
+            roxmltree::Document::parse(&parts[&format!("ppt/slides/slide{index}.xml")]).unwrap();
+        let title = text_shape(&doc, "title");
+        assert_eq!(
+            frame(title),
+            (index == 3).then_some([120 * 9525, 72 * 9525, 1080 * 9525, 88 * 9525]),
+            "modal title geometry on slide {index}: {title:?}"
+        );
+        assert_eq!(
+            title.descendants().any(|n| n.attribute("sz").is_some()),
+            index == 3,
+            "modal title style on slide {index}"
+        );
+        if index == 3 {
+            assert!(title
+                .descendants()
+                .any(|n| n.attribute("sz") == Some("2700")));
+        }
+        assert_eq!(
+            doc.descendants().any(|n| n.has_tag_name("bg")),
+            index == 3,
+            "per-slide background on slide {index}"
+        );
+    }
 }
 
 #[test]
@@ -391,7 +1353,7 @@ fn export_pptx_settle_waits_for_delayed_import_before_measuring_title() {
 #[test]
 #[ignore = "requires real Chrome; exercises the 20-second page budget"]
 fn export_pptx_settle_rejects_ticking_layout_with_help_within_budget() {
-    assert_mutating_layout_rejected("interval", "setInterval(tick, 50);", None);
+    assert_mutating_layout_rejected("interval", "setInterval(tick, 50);", None, None);
 }
 
 #[test]
@@ -405,6 +1367,7 @@ fn export_pptx_network_timeout_then_ticking_layout_retains_both_help_lines_once(
             server.origin
         ),
         Some(&server.origin),
+        None,
     );
     let request = server
         .requests
@@ -423,7 +1386,12 @@ fn settle_wall_clock_bound(page_budgets: u32) -> Duration {
         + Duration::from_secs(30)
 }
 
-fn assert_mutating_layout_rejected(driver: &str, schedule: &str, network_origin: Option<&str>) {
+fn assert_mutating_layout_rejected(
+    driver: &str,
+    schedule: &str,
+    network_origin: Option<&str>,
+    previous: Option<&[u8]>,
+) {
     // 53.5s for DOM-only, 73.5s for held network + DOM. Startup and
     // slow-runner scheduling get 30s beyond budgets, quiet and stderr EOF.
     let wall_clock_bound = settle_wall_clock_bound(if network_origin.is_some() { 2 } else { 1 });
@@ -467,6 +1435,9 @@ fn assert_mutating_layout_rejected(driver: &str, schedule: &str, network_origin:
         "Ticking title [script did not initialize]",
     );
     let output = dir.path().join("ticking.pptx");
+    if let Some(previous) = previous {
+        fs::write(&output, previous).unwrap();
+    }
     let started = Instant::now();
     let result = Command::cargo_bin("peitho")
         .unwrap()
@@ -478,21 +1449,10 @@ fn assert_mutating_layout_rejected(driver: &str, schedule: &str, network_origin:
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&result.stderr);
-    let exported_text = if output.exists() {
+    let exported_text = if output.exists() && result.status.success() {
         let parts = package_xml(&fs::read(&output).unwrap());
         slides(&parts)
-            .flat_map(|xml| {
-                let doc = roxmltree::Document::parse(xml).unwrap();
-                doc.descendants()
-                    .filter(|node| {
-                        node.has_tag_name((
-                            "http://schemas.openxmlformats.org/drawingml/2006/main",
-                            "t",
-                        ))
-                    })
-                    .filter_map(|node| node.text().map(str::to_owned))
-                    .collect::<Vec<_>>()
-            })
+            .map(|xml| drawing_text(roxmltree::Document::parse(xml).unwrap().root()))
             .collect::<Vec<_>>()
     } else {
         vec!["(no exported slide)".into()]
@@ -535,7 +1495,127 @@ fn assert_mutating_layout_rejected(driver: &str, schedule: &str, network_origin:
             assert!(!stderr.contains(secret), "{report}");
         }
     }
-    assert!(!output.exists(), "{report}");
+    if let Some(previous) = previous {
+        assert_eq!(fs::read(output).unwrap(), previous, "{report}");
+    } else {
+        assert!(!output.exists(), "{report}");
+    }
+}
+
+#[test]
+#[ignore = "requires real Chrome; nine failing exports, including one 20-second settle budget"]
+fn export_pptx_page_errors_never_write_output() {
+    let chrome = util::test_chrome_path().expect("Chrome is required for page-error tests");
+    const PREVIOUS: &[u8] = b"existing presentation\0\xff";
+    // A fixed, out-of-flow body frame cannot move the title or any other box
+    // when its paragraph is removed. The font probe is capture-only, so this
+    // observer fires after node identities and geometry have been recorded.
+    const ISOLATED_BODY: &str = "main { position:absolute; left:80px; top:200px; width:1000px; height:60px; } .slot-body { height:60px; } main p { margin:0; }";
+    const REMOVE_BODY: &str = r#"const observer = new MutationObserver(records => {
+  if (!records.some(record => Array.from(record.addedNodes).some(node => node.id === 'peitho-pptx-font-probe'))) return;
+  observer.disconnect();
+  document.querySelector('[data-peitho-frag="body:0"]').remove();
+});
+observer.observe(document.body, {childList:true});"#;
+    // The existing settle regression already asserts absence on a fresh path;
+    // add only preservation here, reusing its located error/help/time checks.
+    assert_mutating_layout_rejected(
+        "preserve-interval",
+        "setInterval(tick, 50);",
+        None,
+        Some(PREVIOUS),
+    );
+    for (kind, css, script, messages) in [
+        (
+            "script",
+            "",
+            "throw new Error('matrix uncaught layout exception');",
+            &[
+                "matrix uncaught layout exception",
+                "PPTX initialization failed",
+            ][..],
+        ),
+        (
+            "asset",
+            "",
+            "const image = document.createElement('img'); image.src = 'data:image/png;base64,YnJva2Vu'; document.currentScript.closest('section').append(image);",
+            &["Unable to load data:image/png"][..],
+        ),
+        (
+            "removed-fragment",
+            "",
+            REMOVE_BODY,
+            &[
+                "PptxCaptureDomError: PPTX page removed-fragment step 0 slot body fragment body:0: measured node is missing, replaced, or changed",
+            ][..],
+        ),
+        // Guards run in fragment order. Moving the earlier title makes its
+        // geometry guard fail before the removed body's identity guard.
+        (
+            "removed-fragment-shifts-title",
+            ".peitho-slide:has([data-peitho-frag=\"body:0\"]) .title { top:124px; }",
+            REMOVE_BODY,
+            &[
+                "PptxCaptureLayoutError: PPTX page removed-fragment-shifts-title step 0 slot title fragment title:0: capture changed measured layout; recorded=",
+                " current=",
+            ][..],
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        write_settle_deck(
+            dir.path(),
+            &format!(
+                r#"<section><h1 class="title"><slot name="title" accepts="inline" arity="1"></slot></h1><main><slot name="body" accepts="blocks" arity="1"></slot></main><script>{{ {script} }}</script></section>"#
+            ),
+            kind,
+            "Failure fixture",
+        );
+        let theme = dir.path().join("css/theme.css");
+        let existing = fs::read_to_string(&theme).unwrap();
+        fs::write(theme, format!("{existing}\n{ISOLATED_BODY}\n{css}")).unwrap();
+        let input = dir.path().join("deck.md");
+        let mut source = fs::read_to_string(&input).unwrap();
+        source.push_str("\nMeasured body fragment.\n");
+        fs::write(&input, source).unwrap();
+        let output = dir.path().join("failure.pptx");
+        for previous in [None, Some(PREVIOUS)] {
+            eprintln!(
+                "PPTX page error: {kind}; existing output: {}",
+                previous.is_some()
+            );
+            if let Some(previous) = previous {
+                fs::write(&output, previous).unwrap();
+            }
+            let result = Command::cargo_bin("peitho")
+                .unwrap()
+                .current_dir(dir.path())
+                .env("PEITHO_CHROME_PATH", &chrome)
+                .timeout(Duration::from_secs(45))
+                .args(["export", "pptx", "deck.md", "-o", "failure.pptx"])
+                .assert();
+            let stderr = String::from_utf8_lossy(&result.get_output().stderr);
+            util::remove_retained_workspace(&stderr);
+            assert!(
+                !result.get_output().status.success(),
+                "{kind}: export unexpectedly succeeded\nstderr:\n{stderr}"
+            );
+            for expected in messages {
+                assert!(
+                    stderr.contains(expected),
+                    "{kind}: missing {expected:?}: {stderr}"
+                );
+            }
+            assert!(
+                stderr.contains("Chrome PPTX export failed"),
+                "{kind}: {stderr}"
+            );
+            if let Some(previous) = previous {
+                assert_eq!(fs::read(&output).unwrap(), previous, "{kind}");
+            } else {
+                assert!(!output.exists(), "{kind}: failed export wrote output");
+            }
+        }
+    }
 }
 
 fn write_settle_deck(dir: &Path, layout: &str, key: &str, title: &str) {
@@ -555,6 +1635,7 @@ fn write_settle_deck(dir: &Path, layout: &str, key: &str, title: &str) {
 
 enum HttpReply {
     Delayed(Duration),
+    DelayedAsset(Duration, &'static str, &'static [u8]),
     Hold,
 }
 
@@ -604,7 +1685,7 @@ impl SettleHttpServer {
                 if !request.starts_with("OPTIONS ") {
                     requests_tx.send(request).unwrap();
                     match reply {
-                        HttpReply::Delayed(delay) => {
+                        HttpReply::Delayed(delay) | HttpReply::DelayedAsset(delay, ..) => {
                             if stopped.recv_timeout(delay).is_ok() {
                                 break;
                             }
@@ -615,7 +1696,16 @@ impl SettleHttpServer {
                         }
                     }
                 }
-                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\nAccess-Control-Allow-Private-Network: true\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+                let (content_type, body) = match &reply {
+                    HttpReply::DelayedAsset(_, content_type, body) => (*content_type, *body),
+                    _ => ("text/plain", &b"ok"[..]),
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\nAccess-Control-Allow-Private-Network: true\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(body);
             }
         });
         Self {
@@ -634,6 +1724,121 @@ impl Drop for SettleHttpServer {
             let _ = thread.join();
         }
     }
+}
+
+#[test]
+#[ignore = "requires real Chrome and loopback HTTP servers; two exports with local delayed font/image responses"]
+fn export_pptx_waits_for_delayed_fonts_and_images() {
+    use base64::Engine;
+    const FONT: &[u8] =
+        include_bytes!("../../../examples/custom-fonts/fonts/playfair-display-latin.woff2");
+    const IMAGE: &[u8] = include_bytes!("fixtures/pptx/native.png");
+    let chrome = util::test_chrome_path().expect("Chrome is required for delayed resources");
+    let font = SettleHttpServer::start(HttpReply::DelayedAsset(
+        Duration::from_secs(1),
+        "font/woff2",
+        FONT,
+    ));
+    let image = SettleHttpServer::start(HttpReply::DelayedAsset(
+        Duration::from_secs(1),
+        "image/png",
+        IMAGE,
+    ));
+    let dir = tempdir().unwrap();
+    let layout = r#"<section><script>{
+  const image = document.createElement('img');
+  image.src = '__IMAGE__';
+  document.currentScript.closest('section').prepend(image);
+}</script><h1 class="title"><slot name="title" accepts="inline" arity="1"></slot></h1></section>"#;
+    let css = r#"@font-face { font-family:'Playfair Display'; src:url('__FONT__') format('woff2'); }
+.peitho-slide { position:relative; box-sizing:border-box; width:var(--peitho-canvas-width); height:var(--peitho-canvas-height); background:white; color:black; padding:40px; font:32px/44px 'Playfair Display',sans-serif; }
+.title { position:static; width:1100px; margin:0; font:inherit; }
+img { display:block; width:160px; height:auto; }"#;
+    write_settle_deck(
+        dir.path(),
+        &layout.replace("__IMAGE__", &format!("{}/image.png", image.origin)),
+        "delayed-assets",
+        "Delayed font and image geometry",
+    );
+    fs::write(
+        dir.path().join("css/theme.css"),
+        css.replace("__FONT__", &format!("{}/font.woff2", font.origin)),
+    )
+    .unwrap();
+    let export = |name: &str| {
+        Command::cargo_bin("peitho")
+            .unwrap()
+            .current_dir(dir.path())
+            .env("PEITHO_CHROME_PATH", &chrome)
+            .timeout(Duration::from_secs(45))
+            .args(["export", "pptx", "deck.md", "-o", name])
+            .assert()
+            .success();
+        fs::read(dir.path().join(name)).unwrap()
+    };
+    let delayed = export("delayed.pptx");
+    for server in [&font, &image] {
+        assert!(server
+            .requests
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap()
+            .starts_with("GET "));
+    }
+    let encoded_font = base64::engine::general_purpose::STANDARD.encode(FONT);
+    let encoded_image = base64::engine::general_purpose::STANDARD.encode(IMAGE);
+    fs::write(
+        dir.path().join("layouts/main.html"),
+        layout.replace(
+            "__IMAGE__",
+            &format!("data:image/png;base64,{encoded_image}"),
+        ),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("css/theme.css"),
+        css.replace(
+            "__FONT__",
+            &format!("data:font/woff2;base64,{encoded_font}"),
+        ),
+    )
+    .unwrap();
+    let reference = export("loaded.pptx");
+    assert!(
+        delayed == reference,
+        "delayed resources must produce the same geometry and paint as already loaded resources\n{}",
+        package_differences(&reference, &delayed)
+    );
+    let parts = package_xml(&delayed);
+    let layout = roxmltree::Document::parse(&parts["ppt/slideLayouts/slideLayout1.xml"]).unwrap();
+    let title = text_shape(&layout, "title");
+    let y = title
+        .descendants()
+        .find(|n| {
+            n.has_tag_name((
+                "http://schemas.openxmlformats.org/drawingml/2006/main",
+                "off",
+            ))
+        })
+        .unwrap()
+        .attribute("y")
+        .unwrap()
+        .parse::<i64>()
+        .unwrap();
+    // The 1x1 PNG scales to 160x160 CSS px, below 40px of slide padding.
+    assert_eq!(
+        y,
+        (40 + 160) * 9525,
+        "title must follow the fully loaded image"
+    );
+    assert!(drawing_text(
+        roxmltree::Document::parse(&parts["ppt/slides/slide1.xml"])
+            .unwrap()
+            .root()
+    )
+    .contains("Delayed font and image geometry"));
+    assert!(parts
+        .values()
+        .any(|xml| xml.contains("typeface=\"Playfair Display\"")));
 }
 
 #[test]
@@ -1013,9 +2218,36 @@ fn raster_pixels(
     picture: roxmltree::Node<'_, '_>,
     slide: usize,
 ) -> RasterPixels {
+    let relationships_path = format!("ppt/slides/_rels/slide{slide}.xml.rels");
+    let relationships = roxmltree::Document::parse(&parts[&relationships_path]).unwrap();
+    let layout_target = relationships
+        .descendants()
+        .find(|n| {
+            n.attribute("Type")
+                .is_some_and(|t| t.ends_with("/slideLayout"))
+        })
+        .unwrap()
+        .attribute("Target")
+        .unwrap();
+    let layout_path = format!("ppt/{}", layout_target.strip_prefix("../").unwrap());
+    let layout = roxmltree::Document::parse(&parts[&layout_path]).unwrap();
     let transform = picture
         .descendants()
         .find(|n| n.has_tag_name("xfrm"))
+        .or_else(|| {
+            let reference = picture.descendants().find(|n| n.has_tag_name("ph"))?;
+            let idx = reference.attribute("idx");
+            layout
+                .descendants()
+                .find(|n| {
+                    n.has_tag_name("sp")
+                        && n.descendants().any(|p| {
+                            p.has_tag_name("ph") && idx.is_some() && p.attribute("idx") == idx
+                        })
+                })?
+                .descendants()
+                .find(|n| n.has_tag_name("xfrm"))
+        })
         .unwrap();
     let off = transform
         .children()
@@ -1029,32 +2261,13 @@ fn raster_pixels(
         node.attribute(attr).unwrap().parse::<f64>().unwrap() / 9525.0
     };
     let (left, top, width, height) = (px(off, "x"), px(off, "y"), px(ext, "cx"), px(ext, "cy"));
-    let blip = picture
-        .descendants()
-        .find(|n| n.has_tag_name("blip"))
-        .unwrap();
-    let embed = blip
-        .attribute((
-            "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
-            "embed",
-        ))
-        .unwrap();
-    let relationships =
-        roxmltree::Document::parse(&parts[&format!("ppt/slides/_rels/slide{slide}.xml.rels")])
-            .unwrap();
-    let target = relationships
-        .descendants()
-        .find(|n| n.attribute("Id") == Some(embed))
-        .unwrap()
-        .attribute("Target")
-        .unwrap();
-    let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
-    let mut png = Vec::new();
-    zip.by_name(&format!("ppt/{}", target.strip_prefix("../").unwrap()))
-        .unwrap()
-        .read_to_end(&mut png)
-        .unwrap();
-    decode_pixels(&png, left, top, width, height)
+    decode_pixels(
+        &picture_bytes(bytes, parts, picture, slide),
+        left,
+        top,
+        width,
+        height,
+    )
 }
 
 fn decode_pixels(png: &[u8], left: f64, top: f64, width: f64, height: f64) -> RasterPixels {
@@ -1160,6 +2373,263 @@ fn with_plain_page<T>(
     })()"#, deadline).unwrap();
     assert!(ready);
     inspect(&mut client, deadline)
+}
+
+fn annotation_fixture() -> peitho_core::Deck<peitho_core::Rendered> {
+    measurement_fixtures::render_with_layout_sources(
+        "---\npage_numbers: current\n---\n# First\n\n# Second\n\nBody **text**.\n\n- One\n- Two\n\n---\n# Off viewport\n\nLast page body.\n",
+        r#".slide { position:relative; box-sizing:border-box; width:var(--peitho-canvas-width); height:var(--peitho-canvas-height); padding:40px; background:white; color:black; font:24px/36px sans-serif; }
+h1 { margin:0 0 24px; font:32px/40px sans-serif; }
+.slot-title { display:inline; }
+.slot-body > :first-child { margin-top:0; }
+.slot-body > p + ul { margin-top:12px; }
+.slide[data-slide-key="off-viewport"] { background:#dceef8; }
+.slide[data-peitho-page-number]::after { content:attr(data-peitho-page-number); position:absolute; left:1100px; top:650px; width:80px; height:40px; font:24px/40px sans-serif; }"#,
+        &[(
+            "neutral",
+            r#"<section class="slide"><h1><slot name="title" accepts="inline" arity="1..*"></slot></h1><main><slot name="body" accepts="blocks" arity="1..*"></slot></main></section>"#,
+        )],
+    )
+}
+
+#[test]
+fn export_pptx_annotation_fixture_has_exact_fragment_annotations() {
+    let html = peitho_core::render_pptx_measure_document(&annotation_fixture()).unwrap();
+    let mut attributes = Vec::new();
+    let mut comments = Vec::new();
+    lol_html::rewrite_str(
+        &html,
+        lol_html::RewriteStrSettings {
+            element_content_handlers: vec![lol_html::element!("[data-peitho-frag]", |element| {
+                attributes.push((
+                    element.tag_name(),
+                    element.get_attribute("data-peitho-frag").unwrap(),
+                ));
+                Ok(())
+            })],
+            document_content_handlers: vec![lol_html::doc_comments!(|comment| {
+                let text = comment.text();
+                if text.starts_with("peitho-frag") {
+                    comments.push(text);
+                }
+                Ok(())
+            })],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // Convention mapping sends only the first shallowest heading to title.
+    // The other heading and paragraph get root attributes; the list's two
+    // top-level items share its fragment ID. The last page adds one paragraph.
+    assert_eq!(
+        attributes,
+        [
+            ("h1", "body:0"),
+            ("p", "body:1"),
+            ("li", "body:2"),
+            ("li", "body:2"),
+            ("p", "body:0")
+        ]
+        .map(|(tag, id)| (tag.to_owned(), id.to_owned())),
+        "fragment attributes: {attributes:?}; comments: {comments:?}"
+    );
+    // Inline fragments always get a start/end pair, including singleton titles.
+    assert_eq!(
+        comments,
+        [
+            "peitho-frag title:0",
+            "peitho-frag",
+            "peitho-frag title:0",
+            "peitho-frag"
+        ],
+        "fragment attributes: {attributes:?}; comments: {comments:?}"
+    );
+}
+
+#[test]
+#[ignore = "requires real Chrome; checks annotation geometry, off-viewport capture and terminal background preparation"]
+fn export_pptx_annotations_are_neutral_and_background_preparation_is_terminal() {
+    use peitho::cdp::{self, PngCaptureRequest, ScreenshotClip};
+    use peitho_core::pptx::measure::{validate_measurement, PptxMeasurement};
+    let chrome =
+        util::test_chrome_path().expect("Chrome is required for annotation/capture geometry");
+    let deck = annotation_fixture();
+    with_plain_page(&chrome, &deck, |client, deadline| {
+        // These sections came through ordinary render_deck, independently of
+        // the private measurement renderer. Parse them afresh in a second
+        // document with the same styles, wrappers and viewport in this session.
+        let ordinary_slides: String = deck
+            .slides()
+            .iter()
+            .map(|slide| format!("<div class=\"peitho-slide-wrap\">{}</div>", slide.html()))
+            .collect();
+        let script = r#"(async () => {
+  const iframe = document.createElement('iframe');
+  iframe.style.cssText = 'position:fixed;left:0;top:0;width:1280px;height:720px;border:0;visibility:hidden';
+  document.body.append(iframe);
+  try {
+    const ordinary = iframe.contentDocument;
+    ordinary.open();
+    ordinary.write('<!doctype html><html><head>' + [...document.querySelectorAll('style')].map(style => style.outerHTML).join('') + '</head><body>' + __ORDINARY_SLIDES__ + '</body></html>');
+    ordinary.close();
+    await ordinary.fonts.ready;
+    const rect = r => [r.x,r.y,r.width,r.height];
+    const snapshot = doc => [...doc.querySelectorAll('section.peitho-slide')].map(slide => {
+      const elements = [slide, ...slide.querySelectorAll('*')].map(node => ({tag:node.tagName,rect:rect(node.getBoundingClientRect())}));
+      const text = [];
+      const walker = doc.createTreeWalker(slide, NodeFilter.SHOW_TEXT);
+      let node;
+      while ((node = walker.nextNode())) {
+        // Character ranges correspond even when boundary comments split an
+        // ordinary text node into several measurement text nodes.
+        for (let i = 0; i < node.data.length; i++) {
+          const range = doc.createRange();
+          range.setStart(node,i); range.setEnd(node,i+1);
+          text.push({char:node.data[i],rects:[...range.getClientRects()].map(rect)});
+        }
+      }
+      return {key:slide.getAttribute('data-slide-key'),elements,text};
+    });
+    const annotations = doc => {
+      const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_COMMENT);
+      let node, comments = 0;
+      while ((node = walker.nextNode())) if (node.data.startsWith('peitho-frag')) comments++;
+      return {attributes:doc.querySelectorAll('[data-peitho-frag]').length,comments};
+    };
+    return {measurement:snapshot(document),ordinary:snapshot(ordinary),annotations:annotations(document),ordinaryAnnotations:annotations(ordinary)};
+  } finally {
+    iframe.remove();
+  }
+})()"#.replace("__ORDINARY_SLIDES__", &serde_json::to_string(&ordinary_slides).unwrap());
+        let facts: serde_json::Value = client.evaluate_json(&script, deadline).unwrap();
+        assert_eq!(
+            facts["annotations"],
+            serde_json::json!({"attributes":5,"comments":4}),
+            "the fixture must exercise both annotation forms"
+        );
+        assert_eq!(
+            facts["ordinaryAnnotations"],
+            serde_json::json!({"attributes":0,"comments":0})
+        );
+        assert_eq!(
+            facts["measurement"], facts["ordinary"],
+            "measurement elements and character ranges must lay out like independently rendered ordinary slide HTML"
+        );
+        let json = cdp::measure_pptx(
+            client
+                .enable_network_tracking(deadline)
+                .unwrap()
+                .wait_for_idle(deadline)
+                .unwrap(),
+            deadline,
+        )
+        .unwrap();
+        let measured: PptxMeasurement = serde_json::from_str(&json).unwrap();
+        validate_measurement(&deck, &measured).unwrap();
+        assert_eq!(measured.pages.len(), 2);
+        for (index, page) in measured.pages.iter().enumerate() {
+            let identity = serde_json::json!({"key": page.key, "step": page.step});
+            let clip: serde_json::Value = client.evaluate_json(&format!(r#"(() => {{
+  const slide = document.querySelectorAll('section.peitho-slide')[{index}];
+  const r = slide.getBoundingClientRect();
+  return {{x:r.x+scrollX,y:r.y+scrollY,width:r.width,height:r.height,number:slide.getAttribute('data-peitho-page-number')}};
+}})()"#), deadline).unwrap();
+            let y = clip["y"].as_f64().unwrap();
+            if index == 1 {
+                assert!(
+                    y >= 720.0,
+                    "second page must be outside the initial viewport: {clip}"
+                );
+            }
+            let request = PngCaptureRequest::new(
+                ScreenshotClip::new(clip["x"].as_f64().unwrap(), y, 1280.0, 720.0).unwrap(),
+            );
+            let before = decode_pixels(
+                client
+                    .page_capture_screenshot(request, deadline)
+                    .unwrap()
+                    .as_ref(),
+                0.0,
+                0.0,
+                1280.0,
+                720.0,
+            );
+            let prepared: String = client
+                .evaluate_json(
+                    &format!(
+                        "document[Symbol.for('peitho.pptx.measure')].prepareBackground({identity})"
+                    ),
+                    deadline,
+                )
+                .unwrap();
+            let prepared: serde_json::Value = serde_json::from_str(&prepared).unwrap();
+            assert_eq!(prepared["clip"]["y"], clip["y"]);
+            let after = decode_pixels(
+                client
+                    .page_capture_screenshot(request, deadline)
+                    .unwrap()
+                    .as_ref(),
+                0.0,
+                0.0,
+                1280.0,
+                720.0,
+            );
+            let background = if index == 0 {
+                [255; 3]
+            } else {
+                [220, 238, 248]
+            };
+            assert_eq!((after.info.width, after.info.height), (2560, 1440));
+            assert_eq!(
+                after.on_white_at_device_pixel(0, 0),
+                background,
+                "off-viewport page paint"
+            );
+            let mut number_ink = 0;
+            for y in 1300..1380 {
+                for x in 2200..2360 {
+                    number_ink += usize::from(before.on_white_at_device_pixel(x, y) != background);
+                    assert_eq!(
+                        after.on_white_at_device_pixel(x, y),
+                        background,
+                        "page-number ink must transfer off the background"
+                    );
+                }
+            }
+            assert!(page.page_number.is_some() && number_ink > 0);
+            let retained: serde_json::Value = client.evaluate_json(&format!("document.querySelectorAll('section.peitho-slide')[{index}].getAttribute('data-peitho-page-number')"), deadline).unwrap();
+            assert_eq!(
+                retained, clip["number"],
+                "numbering attributes must survive masking"
+            );
+        }
+        let refused: Vec<String> = client
+            .evaluate_json(
+                r#"(async () => {
+  const api = document[Symbol.for('peitho.pptx.measure')];
+  const results = [];
+  for (const operation of [
+    () => api.isolateRaster({key:'first',step:0,fragment:'body:0'}),
+    () => api.restoreRaster(),
+    () => api({timeoutMs:1000,quietPeriodMs:500})
+  ]) {
+    try { await operation(); results.push('unexpected success'); }
+    catch (error) { results.push(error.name + ': ' + error.message); }
+  }
+  return results;
+})()"#,
+                deadline,
+            )
+            .unwrap();
+        assert_eq!(refused.len(), 3);
+        for error in refused {
+            assert!(
+                error.contains("PptxCaptureStateError")
+                    && error.contains("background preparation is terminal"),
+                "{error}"
+            );
+        }
+    });
 }
 
 fn plain_screenshot(
@@ -1344,16 +2814,6 @@ h1, .paragraph, .reference { position:absolute; left:100px; top:100px; width:300
     let layout_doc =
         roxmltree::Document::parse(&parts["ppt/slideLayouts/slideLayout1.xml"]).unwrap();
     let slide_doc = roxmltree::Document::parse(&parts["ppt/slides/slide1.xml"]).unwrap();
-    fn text_shape<'a>(doc: &'a roxmltree::Document<'a>, name: &str) -> roxmltree::Node<'a, 'a> {
-        doc.descendants()
-            .find(|node| {
-                node.has_tag_name("sp")
-                    && node
-                        .descendants()
-                        .any(|n| n.has_tag_name("cNvPr") && n.attribute("name") == Some(name))
-            })
-            .unwrap()
-    }
     let name = if text_indent { "body" } else { "title" };
     let inherited_shape = text_shape(&layout_doc, name);
     let inherited = inherited_shape
@@ -1614,17 +3074,8 @@ th, td { padding:12px; border:0; text-align:left; font:inherit; }
 }
 
 impl RasterPixels {
-    fn on_white_at_device_pixel(&self, x: i32, y: i32) -> [u8; 3] {
-        // Trimming at scale 2 can yield half-CSS-pixel frames. DrawingML rounds
-        // their extents to whole EMU, at most half an EMU on each axis.
-        let rounding = 1.0 / 9525.0 + 1e-9;
-        assert!((f64::from(self.info.width) - self.width * 2.0).abs() <= rounding);
-        assert!((f64::from(self.info.height) - self.height * 2.0).abs() <= rounding);
-        let x = x - (self.left * 2.0).round() as i32;
-        let y = y - (self.top * 2.0).round() as i32;
-        if x < 0 || y < 0 || x >= self.info.width as i32 || y >= self.info.height as i32 {
-            return [255; 3];
-        }
+    fn on_white_at_pixel(&self, x: u32, y: u32) -> [u8; 3] {
+        assert!(x < self.info.width && y < self.info.height);
         let channels = self.info.color_type.samples();
         let index = (y as usize * self.info.width as usize + x as usize) * channels;
         let pixel = &self.pixels[index..index + channels];
@@ -1636,6 +3087,20 @@ impl RasterPixels {
         std::array::from_fn(|channel| {
             ((u32::from(pixel[channel]) * alpha + 255 * (255 - alpha) + 127) / 255) as u8
         })
+    }
+
+    fn on_white_at_device_pixel(&self, x: i32, y: i32) -> [u8; 3] {
+        // Trimming at scale 2 can yield half-CSS-pixel frames. DrawingML rounds
+        // their extents to whole EMU, at most half an EMU on each axis.
+        let rounding = 1.0 / 9525.0 + 1e-9;
+        assert!((f64::from(self.info.width) - self.width * 2.0).abs() <= rounding);
+        assert!((f64::from(self.info.height) - self.height * 2.0).abs() <= rounding);
+        let x = x - (self.left * 2.0).round() as i32;
+        let y = y - (self.top * 2.0).round() as i32;
+        if x < 0 || y < 0 || x >= self.info.width as i32 || y >= self.info.height as i32 {
+            return [255; 3];
+        }
+        self.on_white_at_pixel(x as u32, y as u32)
     }
 }
 
@@ -1870,9 +3335,13 @@ fn assert_theme_failure(css: &str, expected_messages: &[&str]) {
         .env("PEITHO_CHROME_PATH", chrome)
         .args(["export", "pptx", "deck.md", "-o"])
         .arg(&output)
-        .assert()
-        .failure();
+        .assert();
     let stderr = String::from_utf8_lossy(&result.get_output().stderr);
+    util::remove_retained_workspace(&stderr);
+    assert!(
+        !result.get_output().status.success(),
+        "theme export unexpectedly succeeded\nstderr:\n{stderr}"
+    );
     for &expected in expected_messages {
         assert!(stderr.contains(expected), "missing {expected:?}: {stderr}");
     }
