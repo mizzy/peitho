@@ -276,3 +276,33 @@ two seconds: work after a `fetch` or an `await` races the print or the
 measurement. A layout script must not duplicate or remove its own slide
 section — moving it is fine — because both commands then fail with the slide's
 key rather than printing a slide whose script never found its root.
+
+## Layouts and PowerPoint export
+
+`peitho export pptx` measures the rendered slide and rebuilds it from
+PowerPoint shapes, so a layout needs nothing PowerPoint-specific. What the
+layout does decides how much of the result is editable:
+
+- Only slot content becomes editable text. Text written in the layout HTML
+  itself (a footer, a section label) is part of the slide's background image.
+- Each HTML layout becomes a PowerPoint layout whose placeholders sit where the
+  slots most often land, with the text style most slides share. A slot no slide
+  fills gets no placeholder.
+- Decoration drawn on or around slot content — fills, borders, radii, shadows,
+  gradients, `::before` / `::after` content, image bullets — stays in the
+  background image and is reported as a `note:`. It will not follow the text
+  if someone edits it in PowerPoint. Keep decoration that must track the text
+  simple (a plain colour and size are carried as text formatting) or accept
+  that it is fixed.
+- A slot whose content cannot be laid out as PowerPoint text (for example an
+  `inline` slot holding something that must be a picture) is exported as one
+  picture.
+- Inline code keeps its font and colour, but the padding around it does not
+  exist in PowerPoint text, so the words after it sit slightly further left
+  than in the browser.
+- Name real font families. On macOS `system-ui` resolves to a private system
+  font that PowerPoint cannot use.
+- The measurement page runs layout scripts as PDF export does: slides are
+  parsed, not re-executed, and inline scripts are not scope-wrapped. Keep
+  top-level declarations inside a block, and let the page come to rest; a
+  script that rewrites the DOM at least every half second prevents the export.

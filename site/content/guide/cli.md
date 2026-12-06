@@ -610,6 +610,8 @@ moved or deleted.
 
 ## `peitho export`
 
+### PDF
+
 Export a PDF:
 
 ```sh
@@ -630,6 +632,8 @@ destinations are checked before Chrome starts.
 Page size comes from the deck's [`resolution`](@/guide/frontmatter.md)
 frontmatter key when set. Export needs Chrome or Chromium, using the same
 discovery rules as `peitho lint` and `PEITHO_CHROME_PATH`.
+
+### Scrollable HTML
 
 Export one scrollable HTML page with every slide:
 
@@ -691,6 +695,121 @@ and waits for the page to report that layout scripts, fonts, and images are
 ready before taking the PNG. Initialization or requested-image failures fail
 the export. Exporting again without the OG flags removes a stale `og.png` and preserves
 unrelated output files.
+
+### Editable PowerPoint
+
+Export a `.pptx` whose text can be edited in PowerPoint:
+
+```sh
+peitho export pptx
+```
+
+`-o` / `--out` is optional; without it the file takes the deck's own path with
+a `.pptx` extension, so `deck.md` becomes `deck.pptx`:
+
+```sh
+peitho export pptx slides.md -o handout.pptx
+```
+
+The output has the same input-overwrite rules as PDF export and needs Chrome or
+Chromium with the same discovery. Like the other public outputs it leaves out
+draft and `present_only` slides. Peitho renders the deck in Chrome, measures
+where everything landed, and writes PowerPoint shapes at those positions, so
+the layout HTML and CSS stay the only design source: there is no PowerPoint
+template to maintain.
+
+What you can edit in PowerPoint:
+
+- Slot text, lists, and code blocks are text boxes. The first text of each slot
+  is a placeholder of a PowerPoint layout derived from your HTML layout, so
+  formatting is inherited from the layout and master, and changing the master
+  changes whatever the slides inherit from it (a slide that differs from its
+  layout carries its own position and formatting).
+- Markdown tables are PowerPoint tables.
+- Markdown images are pictures (PNG, JPEG, and GIF as they are, animation
+  included).
+- Speaker notes become the slide's notes. They are in the `.pptx` even though
+  `peitho build` and `peitho export pdf` leave them out; delete them in
+  PowerPoint before handing the file to someone who should not read them.
+- External `http(s)`, `mailto:`, and `tel:` links are hyperlinks.
+
+What becomes a picture or stays in the background:
+
+- Everything the layout draws that is not slot content — static layout text,
+  logos, rules, gradients, shadows, borders, list bullets that are images or
+  generated content — is one background image per slide. It looks right, and it
+  does not move when you edit the text on top of it.
+- Math, embed cards, Mermaid and other `code_images` output, and SVG or WebP
+  images are pictures.
+- A fragment that PowerPoint text cannot represent (right-to-left text,
+  justified text, an embedded element, a table with borders PowerPoint cannot
+  draw, and similar) is exported as a picture by itself. The rest of the slide
+  stays editable.
+- Content the layout's CSS hides is not exported.
+
+The layout's own background needs no report. Everything that happens to slot
+content is reported once per slide and fragment as a `note:`, with the reason
+when there is one to give (math, cards, and SVG or WebP images just say
+`content is rasterized as a picture`), for example:
+
+```text
+note: slide 'pricing' step 0, slot 'body', fragment 'body:2' at source line 41: table was exported as an image because adjacent cells draw different borders on one edge
+note: slide 'intro' step 0, slot 'title', fragment 'title:0' at source line 3: gradient text remains in the background; editing the text in PowerPoint will not change its visible ink
+note: slide 'links' step 0, slot 'body', fragment 'body:0' at source line 12: link "#appendix" is kept as plain text
+```
+
+Relative links, fragment-only links, and links with a scheme PowerPoint does
+not support stay styled text without a hyperlink.
+
+Fonts are not embedded. Peitho writes the family Chrome actually drew, and
+warns for every web font the theme loads with `@font-face`:
+
+```text
+warning: slide 'intro' step 0, slot 'title', fragment 'title:0' at source line 1: font "Inter" is not embedded; recipients without it will see substitution and different line breaks
+```
+
+On a machine without that font PowerPoint substitutes another one, widths
+change, and lines can wrap differently or leave their box. Install the deck's
+fonts where the file will be opened, or choose fonts the recipients have. A
+font that is installed on your machine but not on the recipient's is
+substituted the same way, without a warning: the export cannot know what
+another machine has. On macOS a `system-ui` family resolves to a private
+system font that PowerPoint cannot use at all; the export warns, and naming a
+real font in the theme avoids it.
+
+Page numbers are read from the theme's page-number pseudo-element. When
+`page_numbers` is on and the number cannot be measured on some page (a theme
+that draws it another way), the export warns and that number stays in the
+background image.
+
+[`public_reveal`](@/guide/frontmatter.md) decides how reveal steps export, as
+in PDF. With `final` (the default) each slide is one PowerPoint slide, fully
+revealed, and the page number is a PowerPoint slide-number field that follows
+the slide when you reorder. With `steps`, a slide with N steps becomes N + 1
+PowerPoint slides. Those copies are independent: an edit must be repeated on
+each copy, notes are repeated on each, and because PowerPoint numbers slides by
+position, every page number in such a deck is written as literal text. Reorder
+or delete slides and those numbers do not renumber. In both modes the total in
+`current_of_total` is literal text: add or delete a slide in PowerPoint and
+every "/ total" is stale.
+
+PowerPoint's Reset Slide returns a slide to its layout: text keeps its
+content, direct formatting is dropped, a slide whose position or formatting
+differed from the layout takes the layout's values, and every placeholder of
+the layout the slide did not use appears as an empty placeholder (not shown in
+a slide show).
+
+Layout scripts run before measuring. The export waits for the network and the
+page to become quiet; a page that keeps changing (an animation that rewrites
+the DOM without pause) cannot be exported, and any script error on the page
+fails the export. Video and animated backgrounds are captured as a still at
+that moment.
+
+`resolution` is PDF-only and does not affect the `.pptx`; the slide size
+follows `aspect_ratio`.
+
+Keynote opens `.pptx` files, so the same export is the way into Keynote.
+Peitho does not write `.key` files, and only PowerPoint is tested.
 
 ## `peitho publish`
 

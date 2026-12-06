@@ -29,7 +29,7 @@ Supported keys are `time`, `aspect_ratio`, `resolution`, `breaks`,
 | `resolution` | PDF-only physical page size in `WxH` CSS pixels. |
 | `breaks` | Render single newlines in slide body Markdown as hard line breaks: `true` or `false` (default). |
 | `page_numbers` | Show a page number on every slide: `current` or `current_of_total`. Omitted means no page numbers. |
-| `public_reveal` | Published distribution and PDF reveal behavior: `final` (default) or `steps`. |
+| `public_reveal` | Published distribution, PDF, and PowerPoint reveal behavior: `final` (default) or `steps`. |
 | `pointer_color` | Color of the laser pointer overlay driven from the phone remote: `#RGB`, `#RRGGBB`, `#RGBA`, `#RRGGBBAA`, or a CSS named color. |
 | `lang` | Deck language as a BCP 47 tag, emitted as `<html lang>` on every page that renders slides: `en` (default), `ja`, `zh-Hans`, … Language-sensitive CSS such as `word-break: auto-phrase` keys off this. |
 | `layouts` | Layout HTML file or directory. |
@@ -89,6 +89,11 @@ reveal steps, while PDF exports the same N + 1 positions as pages. A slide
 without steps still exports one page. Every expanded PDF page keeps its own
 slide number and the logical slide total, so three pages for slide 2 still
 display `2`, or `2 / total`, rather than being renumbered as PDF pages.
+
+`peitho export pptx` follows the same key: `final` writes one PowerPoint slide
+per slide, and `steps` writes one per position. A deck exported with step
+copies has literal page numbers that do not renumber when slides are reordered
+in PowerPoint, and the total of `current_of_total` is literal in both modes; see [Editable PowerPoint](@/guide/cli.md).
 
 Only `final` and `steps` are accepted. `peitho present` keeps its normal step
 navigation in either mode. Preview ignores `public_reveal`: its single-slide
