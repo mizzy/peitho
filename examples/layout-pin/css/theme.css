@@ -35,6 +35,10 @@
   height: var(--peitho-canvas-height, 720px);
 }
 
+.peitho-slide code {
+  font-family: var(--mono);
+}
+
 .statement,
 .spotlight {
   --paper: #f6f4ef;

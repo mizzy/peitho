@@ -46,6 +46,10 @@
   font-family: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace;
 }
 
+.peitho-slide code {
+  font-family: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace;
+}
+
 .walkthrough h1 {
   grid-column: 1 / -1;
   margin: 0;

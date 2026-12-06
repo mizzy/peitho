@@ -172,6 +172,14 @@ fn build_emits_highlighted_code_inside_body_list() {
   line-height: 1.35;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+.slot-body pre {
+  margin-bottom: 24px;
+}
+
+.peitho-slide code {
+  font-family: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
 }"#
         ),
         "{css}"
@@ -1983,6 +1991,10 @@ fn base_theme_gives_code_titles_code_typography() {
         css.contains(
             r#".slot-body pre {
   margin-bottom: 24px;
+}
+
+.peitho-slide code {
+  font-family: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
 }
 
 .code-title {

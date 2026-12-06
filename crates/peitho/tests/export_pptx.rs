@@ -1884,6 +1884,130 @@ fn assert_theme_failure(css: &str, expected_messages: &[&str]) {
 
 #[test]
 #[ignore = "requires real Chrome"]
+fn export_pptx_default_theme_uses_jetbrains_mono_for_block_and_inline_code_in_japanese_deck() {
+    let chrome = util::test_chrome_path().expect("Chrome is required for default theme code fonts");
+    let dir = tempdir().unwrap();
+    let input = dir.path().join("deck.md");
+    fs::write(
+        &input,
+        "---\nlang: ja\n---\n# Code fonts\n\nThis paragraph contains `inline_code_marker` alongside ordinary body text.\n\n```\nfenced_code_marker\n```\n",
+    )
+    .unwrap();
+    Command::cargo_bin("peitho")
+        .unwrap()
+        .current_dir(dir.path())
+        .env("PEITHO_CHROME_PATH", chrome)
+        .args(["export", "pptx"])
+        .arg(&input)
+        .assert()
+        .success();
+
+    let parts = package_xml(&fs::read(input.with_extension("pptx")).unwrap());
+    assert_eq!(slides(&parts).count(), 1);
+    let xml = &parts["ppt/slides/slide1.xml"];
+    let doc = roxmltree::Document::parse(xml).unwrap();
+    let layout = roxmltree::Document::parse(&parts["ppt/slideLayouts/slideLayout1.xml"]).unwrap();
+    let drawingml = "http://schemas.openxmlformats.org/drawingml/2006/main";
+    for expected in ["fenced_code_marker", "inline_code_marker"] {
+        let runs: Vec<_> = doc
+            .descendants()
+            .filter(|node| node.has_tag_name((drawingml, "r")))
+            .filter(|run| {
+                run.children().any(|node| {
+                    node.has_tag_name((drawingml, "t")) && node.text() == Some(expected)
+                })
+            })
+            .collect();
+        assert!(!runs.is_empty(), "missing editable code {expected}: {xml}");
+        for run in runs {
+            let latin = run
+                .descendants()
+                .find(|node| node.has_tag_name((drawingml, "latin")))
+                .or_else(|| {
+                    // A code slot can inherit its typeface from the layout placeholder.
+                    let shape = run.ancestors().find(|node| node.has_tag_name("sp"))?;
+                    let placeholder = shape.descendants().find(|node| node.has_tag_name("ph"))?;
+                    let index = placeholder.attribute("idx")?;
+                    let layout_placeholder = layout.descendants().find(|node| {
+                        node.has_tag_name("ph") && node.attribute("idx") == Some(index)
+                    })?;
+                    let layout_shape = layout_placeholder
+                        .ancestors()
+                        .find(|node| node.has_tag_name("sp"))?;
+                    layout_shape
+                        .descendants()
+                        .find(|node| node.has_tag_name((drawingml, "lvl1pPr")))?
+                        .descendants()
+                        .find(|node| node.has_tag_name((drawingml, "latin")))
+                })
+                .expect("code runs must resolve to a Latin typeface in the run or layout");
+            assert_eq!(
+                latin.attribute("typeface"),
+                Some("JetBrains Mono"),
+                "{expected}: {xml}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires real Chrome"]
+fn export_pptx_example_themes_use_only_theme_latin_typefaces() {
+    let chrome = util::test_chrome_path().expect("Chrome is required for example theme code fonts");
+    let dir = tempdir().unwrap();
+    let examples: [(&str, &[&str]); 6] = [
+        ("code-images", &["Inter", "JetBrains Mono"]),
+        ("code-walkthrough", &["JetBrains Mono"]),
+        ("custom-fonts", &["JetBrains Mono", "Playfair Display"]),
+        ("layout-pin", &["Inter", "JetBrains Mono"]),
+        ("live-showcase", &["Inter", "JetBrains Mono"]),
+        ("footnotes", &["Inter", "JetBrains Mono"]),
+    ];
+    let drawingml = "http://schemas.openxmlformats.org/drawingml/2006/main";
+    for (example, theme_fonts) in examples {
+        let output = dir.path().join(format!("{example}.pptx"));
+        Command::cargo_bin("peitho")
+            .unwrap()
+            .current_dir(dir.path())
+            .env("PEITHO_CHROME_PATH", &chrome)
+            .args(["export", "pptx"])
+            .arg(
+                util::workspace_root()
+                    .join("examples")
+                    .join(example)
+                    .join("deck.md"),
+            )
+            .arg("-o")
+            .arg(&output)
+            .assert()
+            .success();
+
+        let parts = package_xml(&fs::read(output).unwrap());
+        assert!(slides(&parts).next().is_some(), "{example}: no slides");
+        let mut latin_count = 0;
+        for (path, xml) in &parts {
+            let doc = roxmltree::Document::parse(xml)
+                .unwrap_or_else(|error| panic!("{example}: invalid XML in {path}: {error}"));
+            for latin in doc
+                .descendants()
+                .filter(|node| node.has_tag_name((drawingml, "latin")))
+            {
+                let typeface = latin
+                    .attribute("typeface")
+                    .unwrap_or_else(|| panic!("{example}: missing Latin typeface in {path}"));
+                assert!(
+                    theme_fonts.contains(&typeface),
+                    "{example}: unexpected Latin typeface {typeface:?} in {path}; expected one of {theme_fonts:?}"
+                );
+                latin_count += 1;
+            }
+        }
+        assert!(latin_count > 0, "{example}: no Latin typefaces in package");
+    }
+}
+
+#[test]
+#[ignore = "requires real Chrome"]
 fn export_pptx_default_theme_overflow_keeps_last_paragraph_editable_without_hidden_note() {
     let chrome = util::test_chrome_path().expect("Chrome is required for default theme overflow");
     let dir = tempdir().unwrap();

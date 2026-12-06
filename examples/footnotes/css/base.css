@@ -181,6 +181,10 @@
   margin-bottom: 24px;
 }
 
+.peitho-slide code {
+  font-family: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+
 .peitho-slide .hl-comment {
   color: #8a8578;
 }

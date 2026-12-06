@@ -44,6 +44,10 @@
   font-family: var(--font-sans);
 }
 
+.peitho-slide code {
+  font-family: var(--font-mono);
+}
+
 .peitho-slide *,
 .peitho-slide *::before,
 .peitho-slide *::after {
