@@ -1,11 +1,10 @@
 # Keynote Interchange Format export (`peitho export keyx`) — design
 
-**Status: DRAFT, not approved.** First written 2026-12-07 on macOS 15 with
-Keynote 14.3; the Keynote 16 measurements below were taken the same day
-after the author's Mac was updated (macOS 27.2.1, Keynote Creator Studio
-16.0). Statements about Keynote's behaviour are measurements unless they say
-otherwise. No implementation plan exists yet and no implementation may start
-until the author approves this document.
+**Status: design complete, awaiting the author's review.** Written
+2026-12-07. The author's Mac was updated the same day (macOS 27.2.1, Keynote
+Creator Studio 16.0), so statements about Keynote's behaviour are
+measurements unless they say otherwise. No implementation may start until
+the author approves this document.
 
 ## Goal
 
@@ -32,6 +31,21 @@ facts"). There is no output that Keynote reads as its own documented format.
    `peitho export pptx`: the same content is native, the same content is a
    picture of itself, and the export is total with every departure reported.
 5. The format being beta (`1.0 beta`) is understood and accepted.
+6. **Structural validator**: Apple's JSON Schema, used from Rust tests. The
+   schema archive carries no licence (each file says "All rights reserved"),
+   so it is **not committed**: tests fetch it from Apple's public URL into a
+   local cache and check the archive against a SHA-256 pinned in the
+   repository, so a change by Apple fails loudly. (Rejected: committing the
+   schema; a schema generated from the Apache-2.0 library's models, which was
+   measured to reject a valid file; Apple's Python library, because the
+   author preferred Rust-only tests.)
+7. **Approach**: add a `.keyx` emitter to the existing pptx derivation
+   (approach A below).
+8. **Placeholder mapping**: the same as Keynote's own import of the pptx.
+   Slot `title` becomes the `title` placeholder; the first other
+   text-bearing slot in declaration order becomes `body`; every remaining
+   text slot and every image slot becomes a tagged placeholder named after
+   the slot.
 
 ## The format (facts, with sources)
 
@@ -203,12 +217,34 @@ fn main() {}
 | Reading or importing `.keyx` | Not supported; export only. |
 | A `.keyx`-specific frontmatter key or CLI option beyond `-o` | Rejected by the existing unknown-key / unknown-option errors. |
 
-## Approach (proposed; not yet reviewed against alternatives with the author)
+## Approach
 
-Generate `.keyx` in Rust from the same pipeline that feeds `pptx::build`.
+Three approaches were put to the author, who chose A:
+
+- **A (chosen): a second emitter on the existing derivation.** Measurement,
+  capture and layout derivation are used as they are; a new emitter writes
+  `.keyx` from the derived layouts and per-slide overrides. Smallest change,
+  and the content scope equals pptx by construction. Cost: derivation holds
+  rules measured in PowerPoint (for example, a first paragraph's
+  space-before is ignored), so wherever Keynote measures differently the
+  emitter must correct for it, and how often that happens is only known by
+  measuring. Touching an attested pptx source file requires rerunning the
+  PowerPoint acceptance checklist.
+- **B: make derivation renderer-neutral first.** Cleanest structure, but it
+  reworks the just-released pptx exporter and fixes the neutral model before
+  Keynote's rules are measured.
+- **C: share measurement only, write a separate derivation.** Leaves pptx
+  untouched but duplicates the layout vote and group partitioning.
+
 Rejected without further study: building a `.key` through AppleScript (no
 links, list control, or placeholder creation in the scripting dictionary;
 macOS-only) and writing the native IWA `.key` (undocumented, version-bound).
+
+The derived model already has the shape Keynote needs: a layout plus
+per-slide differences. The second probe file confirmed it: with styles
+carried by presets and slide runs left unstyled, changing the layout title's
+size from 42 to 60 changed both slides, and a new slide made from the layout
+took the layout's font and size.
 
 ### Shared with `export pptx` (reuse, do not copy)
 
@@ -222,10 +258,9 @@ macOS-only) and writing the native IWA `.key` (undocumented, version-bound).
   raster fallback, hidden-by-CSS, and the single diagnostics stream.
 - `OutputFile` rules and error presentation.
 
-Open design question: derivation today yields OOXML-shaped integers (EMU,
-hundredths of a point). `.keyx` uses points as JSON numbers. Whether the
-derivation output is made unit-neutral or `.keyx` converts from the existing
-integers is decided in the plan, after reading `pptx::layout::derivation`.
+Units: derivation yields checked integers (EMU, hundredths of a point).
+`.keyx` uses points, so the emitter converts at its boundary with one
+conversion (EMU / 12700, hundredths / 100); it never goes back to px.
 
 ### Specific to `.keyx`
 
@@ -240,43 +275,57 @@ integers is decided in the plan, after reading `pptx::layout::derivation`.
 - Table mapping to `Table` (rows, cells, strokes, padding).
 - Diagnostics wording that says "Keynote" where pptx says "PowerPoint".
 
-### Questions that decide the mapping
+### Mapping (measured with the second probe, `hand2.keyx`)
 
-Answered by the measurements above:
+- Styles live in `presets.json`: one paragraph-style preset per layout
+  placeholder (font, size, colour, alignment) and one text-box preset that
+  names it and holds padding and vertical alignment. Layout and slide
+  placeholders both name the text-box preset. Ten presets were enough for a
+  deck with a title, bullets, inline styles, a link and a table; Keynote's
+  own 222 are not needed.
+- A slide run is written without a style unless it differs from its
+  placeholder; a differing run names a character preset (bold, inline code,
+  strikethrough, link). Inline-code background (`background_color`) and
+  strikethrough render; the pptx route into Keynote loses the first.
+- Lists: each paragraph names a list-style preset and a `list_level`.
+  `text_indent` is a ratio of the font size (Keynote wrote `1.159` for a
+  25.5 pt indent at 22 pt), `label_indent` is points.
+- A table is native from `number_of_columns`/`number_of_rows`/`content`
+  with `value` + `unformatted_value` cells. Its `geometry.size` was ignored
+  (400 x 120 requested, 196 x 60 shown, with the theme's default colours),
+  so column widths, row heights and cell styling must be written explicitly.
 
-1. A slide placeholder follows its layout's geometry; it follows text style
-   only for properties the slide does not write.
-2. Keynote's own export is the reference shape: text-box preset → paragraph
-   preset → character properties, slide runs unstyled unless they differ.
-3. List levels are written per paragraph (`list_level` plus a list-style
-   preset), in the layout prompt and on slides.
+Each of the following is measured in Keynote 16 inside the task that
+implements it, and the result is recorded in the plan, as the pptx work did
+with PowerPoint:
 
-Still to measure in Keynote 16, before the mapping is fixed:
-
-4. How a text box's `layout_properties` padding, `vertical_alignment`,
-   `shrink_to_fit`, and the first line's position map to the measured CSS
-   geometry (pptx needed a measured rule for each).
-5. Which character properties render as inline-code background, highlight
-   and strikethrough (`background_color` and `strikethrough` exist).
-6. The minimal set of presets and stylesheet entries a generated file needs,
-   and the unit of `text_indent`.
-7. The text of the Warnings panel for each kind of dropped content, and
-   whether it can be read by script, so a test can assert "no warnings".
-8. Native tables: not yet opened from a generated `.keyx`.
+1. Text-box padding, `vertical_alignment`, `shrink_to_fit`, and where the
+   first line sits, against the measured CSS geometry.
+2. Table column widths, row heights, cell padding, strokes and fills.
+3. Picture placement, crop and rounded corners; tagged image placeholders.
+4. Whether tagged placeholders follow their layout like `title`/`body` do.
+5. The `slide_number` placeholder against measured page-number geometry.
+6. The Warnings panel: its text per kind of dropped content, and whether a
+   script can read it so a check can assert "no warnings".
 
 ## Verification
 
-- **Structure, every platform, CI**: the generated `main.json`,
-  `manifest.json`, and `presets.json` are validated in tests. Open decision
-  (author): validate with Apple's Python library in CI, or with the JSON
-  Schema files from Rust. The schema files are marked "All rights reserved",
-  so vendoring them needs a rights check first; the Python library is
-  Apache-2.0 but needs Python 3.13+ in CI.
+- **Structure, every platform, CI**: tests validate the generated
+  `main.json` against Apple's JSON Schema (fetched and hash-pinned, decision
+  6) with a Rust JSON Schema validator. The schema cannot check references,
+  so the emitter's types make them unrepresentable where possible (a
+  resource, preset or layout is referenced only through an id minted where
+  it is created) and tests assert that every preset, layout and `Data/`
+  reference in an emitted package resolves. This matters because Keynote
+  drops what it cannot resolve instead of refusing the file (measured).
 - **Real Keynote, the acceptance gate**: structural validity is not evidence
   that Keynote shows the deck correctly (the pptx work found a package that
   every validator passed and PowerPoint repaired). Therefore:
-  - before the mapping is designed in detail, the open questions above are
-    answered in Keynote 16 and recorded in this document;
+  - the mapping questions above are answered in Keynote 16 inside their
+    tasks, before the code that depends on them is written;
+  - the first implementation task ends with a generated file opened in
+    Keynote 16, so a wrong package shape is found before anything is built
+    on it;
   - each implementation task that adds a content kind ends with opening its
     output in Keynote 16 (scripted where the dictionary allows, looked at on
     screen otherwise) before the PR is reported as done;
@@ -284,18 +333,24 @@ Still to measure in Keynote 16, before the mapping is fixed:
     `docs/testing/editable-pptx-powerpoint.md`, gates changes to the
     exporter.
 - Visual regression against a pinned renderer is not available: nothing but
-  Keynote on macOS 26 renders `.keyx`. CI cannot run Keynote.
-
-## Open questions for the author (ask one at a time, in this order)
-
-1. Validator in CI: Apple's Python library, or JSON Schema from Rust (after
-   a rights check on the schema files)?
-2. After the Keynote 16 measurements: approve the placeholder mapping
-   (which slots become `title`/`body`).
-3. Approve the approach section once alternatives have been presented.
+  Keynote 16 (macOS 26 or later) renders `.keyx`, and CI cannot run it.
+  Keynote can be scripted on the development machine (open, read structure,
+  export slide images, save `.key`; address it by bundle id
+  `com.apple.Keynote` because Keynote 14 stays installed beside it), so a
+  local script compares Keynote's slide images with `export pdf`.
+  Exporting `.keyx` *from* Keynote is a menu command only.
 
 ## File structure
 
-To be written with the plan. Expected shape: `crates/peitho-core/src/keyx/`
-beside `pptx/`, with shared derivation moved or exposed rather than copied,
-and `peitho export keyx` wired like `export pptx`.
+- `crates/peitho-core/src/keyx/` beside `pptx/`: typed model of the subset
+  of the format Peitho writes, the emitter from derived layouts and page
+  overrides, and the ZIP package writer. It reads derivation through the
+  same sealed pipeline as `pptx::build`.
+- `crates/peitho/src/`: `export keyx` wiring shared with `export pptx`
+  (workspace emission, CDP lifecycle, capture executor, diagnostics).
+- `crates/peitho/tests/`: schema validation and reference-resolution tests;
+  a Keynote check script under `scripts/` for the development machine.
+- `docs/testing/`: the Keynote acceptance checklist and its attestation.
+- `site/content/guide/cli.md`: user documentation.
+
+The plan decides exact names and how much of `pptx/` is exposed or moved.
