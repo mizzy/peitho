@@ -102,16 +102,27 @@ function segment({ source }: LineBoxInput, context: Context): InspectedSegment {
   return { kind: "native", segment: { start: nodes[0], end: nodes.at(-1)!.nextSibling, range } };
 }
 
+export function isInlineContainer(element: Element): boolean {
+  return element.ownerDocument.defaultView!.getComputedStyle(element).display === "inline" && element.hasChildNodes();
+}
+
 /**
- * Read selected leaf rects in document order. Chrome relayout can change an inline
- * container's rect count without moving its text. Text and childless-element rects
- * stay stable, so range.getClientRects() cannot serve as a before/after snapshot.
+ * Return top-level selected elements' border boxes and all selected text rects
+ * in document order, clamping text to the range's offsets. An element is fully
+ * selected when the range contains the boundary points immediately before and
+ * after it (tested against selectNode()); partially selected elements add no box.
+ *
+ * The one difference from range.getClientRects() is that selected display:inline
+ * elements with child nodes are recursively replaced by their children. Chrome
+ * relayout can switch such a container between line boxes and descendant boxes
+ * without moving content. Text rects under a skipped container still guard its content.
  */
-export function rangeContentRects(range: Range): DOMRect[] {
+export function rangeContentRects(range: Range, isInlineContainer: (element: Element) => boolean): DOMRect[] {
   const root = range.commonAncestorContainer;
   const doc = root.ownerDocument ?? (root as Document);
   const walker = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
   const rects: DOMRect[] = [];
+  let boxedElement: Element | null = null;
   for (let node: Node | null = root; node; node = walker.nextNode()) {
     if (!range.intersectsNode(node)) continue;
     if (node.nodeType === Node.TEXT_NODE) {
@@ -120,8 +131,16 @@ export function rangeContentRects(range: Range): DOMRect[] {
       if (node === range.startContainer) selected.setStart(node, range.startOffset);
       if (node === range.endContainer) selected.setEnd(node, range.endOffset);
       rects.push(...Array.from(selected.getClientRects()));
-    } else if (node instanceof Element && !node.hasChildNodes()) {
-      rects.push(...Array.from(node.getClientRects()));
+    } else if (node instanceof Element && node.parentNode && !boxedElement?.contains(node)) {
+      const selected = doc.createRange();
+      selected.selectNode(node);
+      if (range.compareBoundaryPoints(Range.START_TO_START, selected) <= 0
+        && range.compareBoundaryPoints(Range.END_TO_END, selected) >= 0) {
+        if (isInlineContainer(node)) continue;
+        rects.push(...Array.from(node.getClientRects()));
+        // Suppress descendant element boxes, but keep walking their text nodes.
+        boxedElement = node;
+      }
     }
   }
   return rects;
@@ -134,7 +153,7 @@ export function rangeContentRects(range: Range): DOMRect[] {
 export function guardMeasurementProbes<T>(ranges: Range[], guards: Element[],
   context: { slide: Element; inlineSlot: boolean }, read: () => T): T {
   const vertical = (rect: DOMRect): number[] => [rect.top, rect.height];
-  const contentRects = (range: Range): number[][] => rangeContentRects(range)
+  const contentRects = (range: Range): number[][] => rangeContentRects(range, isInlineContainer)
     .filter((rect) => rect.width !== 0 || rect.height !== 0) // Ignore the probes' zero-size rects.
     .map(vertical);
   const changed = (current: number[][], before: number[][]): boolean => current.length !== before.length
