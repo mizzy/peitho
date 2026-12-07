@@ -28,7 +28,10 @@ peer 127.0.0.1:38028 conn ""
 peer 127.0.0.1:38038 conn "GET /font.woff2 HTTP/1.1\r\n…"
 ```
 
-No run recorded anything other than an empty connection or a well-formed `GET`.
+The unused connection is closed at once: in every captured failure its EOF was read within
+15 ms of the moment the sibling fixture read its `GET`, and Chrome's `GET` was already waiting
+on the second connection. No run recorded anything other than an empty connection or a
+well-formed `GET`.
 
 ## Root cause
 
@@ -54,4 +57,8 @@ or retry changed.
 
 `settle_http_server_ignores_a_connection_closed_without_a_request` (not ignored, no Chrome)
 pins it in `Hold` mode, the strictest case. The delayed-assets assertion now prints the
-recorded request, as its sibling tests already did.
+recorded request (the sibling tests already printed theirs).
+
+Not covered, because it was never observed: a connection that stays open and silent. The
+server still reads with a 5 s timeout and panics on it, so that shape would fail loudly
+rather than be skipped.
