@@ -372,6 +372,12 @@ approving:
   network once per machine (the archive is cached after its hash is checked);
   offline with a cold cache they fail with the command that warms it. There
   is no skip.
+- The shared code keeps its `pptx` names (`peitho_core::pptx`, the
+  `pptx-measure` document and bundle, the CLI capture helpers) although two
+  exporters now use it. Author decision, 2026-12-07: rename later, not in
+  this work. A rename changes attested paths, so it needs both acceptance
+  checklists, and where the shared boundary really lies is clearer once the
+  Keynote measurements are done.
 - If Keynote does not select the right face from a font's family name plus
   bold/italic, the text task stops and returns to the author: the PostScript
   name would have to come from Chrome's font probe, which changes attested
