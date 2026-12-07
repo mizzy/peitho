@@ -1,4 +1,4 @@
-# Layout guards compare leaf rects, not a range's rect list (Issue #819)
+# Layout guards skip only an inline container's own box (Issue #819)
 
 ## Symptom
 
@@ -52,64 +52,101 @@ It was never seen with Debian's `chromium`, and the fix does not depend on it.
 
 ## Fix
 
-One helper, `rangeContentRects(range)` in `pptxLineBoxes.ts`, returns the client rects of the
-leaf nodes a range selects, in document order: the selected part of each text node, and each
-element without child nodes (`<br>`, `<img>`, the probes). An element with children
-contributes nothing itself; its geometry is its descendants'.
+One helper, `rangeContentRects(range, isInlineContainer)` in `pptxLineBoxes.ts`, returns the
+list `range.getClientRects()` returns — the border boxes of the selected elements whose
+parent is not selected, plus the selected part of every text node, in document order — minus
+the own boxes of selected *inline containers*: HTML elements with computed `display: inline`
+and at least one child node that are not replaced or atomic (`<svg>`, `<video>`, `<canvas>`,
+`<object>`, form controls and the rest of the exporter's existing `NON_TEXT` list keep their
+box). Nothing is added to the list: elements below a skipped container contribute no box,
+exactly as elements below any other selected element never did.
 
-Both before/after comparisons of a range read through it:
+That such a container is the unstable part is measured for one case only, the `<code>` inside
+`pre.slot-code`. Extending it to every non-replaced inline element with children is an
+inference from how inline boxes are reported, not a measurement.
+
+Both before/after comparisons of a range read through the helper:
 
 - `guardMeasurementProbes` (the slot-frame probe and the line-box probes), still vertical-only
   and exact;
 - `recordCaptureGuard` in `pptxCapture.ts`, still both axes and exact. It reads the same
   unstable list across the capture's own relayouts, so it is the same defect even though it
-  was not seen failing. Its element guards keep their own `getBoundingClientRect()`.
+  was not seen failing. It decides which elements are inline containers once, when the guard
+  is recorded, and the later check reuses that set, so a capture reads no computed style it
+  did not read before. Element guards keep their own `getBoundingClientRect()`.
 
 No comparison was loosened: no tolerance, retry, or catch. A moved, resized, added, or removed
 text box still fails, including a re-wrap that keeps the same line tops.
 
-What the guards no longer compare is the border box of a selected element that has child
-nodes: the `<code>` in a `<pre>`, the `<p>`, `<li>` or `<thead>` children of a slot or
-fragment root, an inline `<em>` or `<code>` inside a range. A change of such a box is still
-caught when it moves any text or childless element, the guard elements' own rects, the
-slide's `scrollHeight`, a table's native frame, or the element source's own
+What the guards no longer compare is the own box of a selected inline container: the `<code>`
+in a `<pre>`, an inline `<em>`, `<a>` or `<code>` that a range selects whole. A change of such
+a box is still caught when it moves any text, any other selected element, the guard elements'
+own rects, the slide's `scrollHeight`, a table's native frame, or the element source's own
 `getBoundingClientRect()`. What is no longer caught is a change of such a box that moves none
-of those: an inline box's vertical padding or border, a last child growing inside a
-fixed-height root, a pseudo-element or list marker that moves no text, and an element whose
-only children are comments or collapsed whitespace. None of these feeds a measured value.
-Conversely every nested text node and childless element is now compared, which the old list
-did only for direct children.
+of those: its padding or border changing, a `<br>`, `<img>` or inline-block inside it moving
+without moving any text, or a container whose only children are comments. The guards are not
+stricter anywhere: every rect they compare was in the old list.
+
+Two earlier versions of this fix were dropped in review because they were stricter than the
+old list. The first compared every childless element, the second the element children of a
+skipped container; either would newly reject a deck with a moving decorative leaf (the
+animated bars under the inline `<svg>` of `examples/live-showcase`, a pulsing dot inside an
+inline badge).
 
 Not measured, and unchanged by this fix: the guards also compare `getBoundingClientRect()` of
 their guard elements, and for an inline slot that element is an inline `<span>`. A bounding
 rect is the union of the element's rects, which is the same for both representations as long
-as the line's own box and its descendants' boxes share their vertical extent. All 23 measured
+as the line's own box and its descendants' boxes share their extent (vertical for the
+measurement guard, both axes for the capture guard). All 23 measured
 failures had a block `<pre>` as the slot element, so they say nothing about inline guard
 elements.
 
 The other `getClientRects()` readers in the exporter take unions, extremes, or per-text-node
-rects of a single reading and are unchanged. The exported bytes are unchanged (the guards
-only decide between proceeding and failing).
+rects of a single reading and are unchanged.
+
+Effect on output: for a block slot the guard only decides between proceeding and failing. For
+an inline slot a mismatch is not an error: `inspectLineBoxes` turns it into
+`inlineProbeRewrap` and the slot is exported as a picture. So the same false positive could,
+in principle, have rasterized an inline slot that had not moved; with the fix it stays
+native. This was not observed (every measured failure was a block slot), and every package
+compared below is byte-identical with and without the fix.
 
 ## After the fix
 
-- The same loop on the runners with the fix (runs 47861747882 and 47864004418): 0 failures in
-  2,880 runs. At the measured rate about 23 were expected.
+First version (leaf rects only), kept here because these runs were made with it:
+
+- The tour loop on the runners (runs 47861747882 and 47864004418): 0 failures in 2,880 runs.
+  At the measured rate about 23 were expected.
 - A copy of the tour deck with two more slides (a heading that is only inline code, a heading
   that is only emphasis) and a layout paragraph holding empty `<span>` and `<b>` elements,
-  exported 480 times on the runners with the fix (run 47872182475): 0 failures, and the same
-  package bytes every time. This exercises childless elements and inline slot elements, but
-  it is a single deck, not a measurement of their rate.
+  exported 480 times on the runners (run 47872182475): 0 failures, and the same package bytes
+  every time.
 - Median time per run of the tour test on the runners: 19.2 s before, 14.5 s after (about
-  1,400 runs each), so reading one range per text node costs nothing measurable.
+  1,400 runs each).
+
+Final version (this record's "Fix"):
+
+- The tour loop on the runners (run 47893631053, Google Chrome 158.0.8127.88): 0 failures in
+  1,440 runs. At the measured rate about 12 were expected.
+- `examples/live-showcase` (an inline `<svg>` with animated bars in a layout) exported 120
+  times each with and without the fix in the same run: 0 failures on both sides. Its package
+  bytes vary from run to run on both sides, so they were not compared.
 - The 20 packages of `export_pptx_fixture_matrix` exported with and without the fix on one
   machine are byte-identical (`cmp`).
-- Host Chrome: all 50 ignored pptx tests pass. Pinned renderer:
-  `pptx_visual_fidelity_and_regression` passes with no golden change.
+- Host Chrome: all 50 ignored pptx tests pass (12 in the binary, 38 in `export_pptx`). Pinned
+  renderer: `pptx_visual_fidelity_and_regression` passes with no golden change.
+- Not measured: the time per run with the final version, and any deck in which an inline slot
+  hit the false positive.
 
 ## Tests
 
-`packages/peitho-present/test/pptxContentRects.test.ts`: a container's changing rect count
-alone passes both guards; a text rect that moves, resizes, or changes count still fails; a
-childless element's rects are still guarded. Two existing tests in `pptxMeasure.test.ts`
-needed their rect stubs to answer per-text-node ranges; their assertions are unchanged.
+`packages/peitho-present/test/pptxContentRects.test.ts`, against a model of the Range list
+written in the test (jsdom has no layout): the helper equals the old list for content without
+inline containers (blocks, images, `<br>`, comments, nested blocks, a table, partially
+selected blocks, text offsets); an inline container's changing rect count alone passes both
+guards and cannot produce `inlineProbeRewrap`; a text rect that moves, resizes, or changes
+count still fails; a selected block child's own box is still guarded; elements below a
+skipped container or a selected block are not read; `<svg>`, `<video>` and `<canvas>` keep
+their box; capture checks read no computed style and keep the recorded decision when
+`display` later changes. Two existing tests in `pptxMeasure.test.ts` were adapted: one rect
+stub, and the count in "uses one native rect collector" now excludes the guards' own reads.
