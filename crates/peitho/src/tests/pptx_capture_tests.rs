@@ -51,7 +51,13 @@ fn pptx_resolved_image_orientation_controls_measurement_classification() {
         let dir = exif_image_deck(name);
         let artifacts =
             build_cli_artifacts(&dir.path().join("deck.md"), BuildTarget::Public).unwrap();
-        let html = peitho_core::render_pptx_measure_document(&artifacts.rendered).unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let html = peitho_core::render_pptx_measure_document(
+            &artifacts
+                .rendered
+                .check_stylesheet_imports(workspace.path()),
+        )
+        .unwrap();
         let image = html
             .split("data-peitho-frag=\"hero:0\"")
             .nth(1)
@@ -80,7 +86,13 @@ fn paragraph_columns_fixture_path() -> PathBuf {
 fn pptx_paragraph_columns_fixture_builds_with_system_fonts() {
     let artifacts =
         build_cli_artifacts(&paragraph_columns_fixture_path(), BuildTarget::Public).unwrap();
-    let html = peitho_core::render_pptx_measure_document(&artifacts.rendered).unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let html = peitho_core::render_pptx_measure_document(
+        &artifacts
+            .rendered
+            .check_stylesheet_imports(workspace.path()),
+    )
+    .unwrap();
     assert_eq!(html.matches(" peitho-slide\"").count(), 14);
     for layout in [
         "flex-title",
@@ -242,13 +254,12 @@ fn pptx_paragraph_columns_preserve_chrome_anchors() {
         .expect("Chrome is required for the paragraph anchor test");
     let artifacts =
         build_cli_artifacts(&paragraph_columns_fixture_path(), BuildTarget::Public).unwrap();
-    let html = peitho_core::render_pptx_measure_document(&artifacts.rendered).unwrap();
     let workspace = tempfile::tempdir().unwrap();
     write_export_workspace(
         &test_output_root(workspace.path(), &artifacts),
         &artifacts,
         "index.html",
-        &html,
+        |imports| core(peitho_core::render_pptx_measure_document(imports)),
     )
     .unwrap();
     let url = file_url(&workspace.path().join("index.html")).unwrap();
@@ -399,7 +410,13 @@ fn mixed_slots_fixture_path() -> PathBuf {
 #[test]
 fn pptx_mixed_slots_fixture_builds_with_system_fonts() {
     let artifacts = build_cli_artifacts(&mixed_slots_fixture_path(), BuildTarget::Public).unwrap();
-    let html = peitho_core::render_pptx_measure_document(&artifacts.rendered).unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let html = peitho_core::render_pptx_measure_document(
+        &artifacts
+            .rendered
+            .check_stylesheet_imports(workspace.path()),
+    )
+    .unwrap();
     for identity in [
         "body:0",
         "body:1",
@@ -570,13 +587,12 @@ fn pptx_mixed_slots_preserve_chrome_frames_anchors_and_source_order() {
     let chrome =
         chrome_test_util::test_chrome_path().expect("Chrome is required for the mixed-slot test");
     let artifacts = build_cli_artifacts(&mixed_slots_fixture_path(), BuildTarget::Public).unwrap();
-    let html = peitho_core::render_pptx_measure_document(&artifacts.rendered).unwrap();
     let workspace = tempfile::tempdir().unwrap();
     write_export_workspace(
         &test_output_root(workspace.path(), &artifacts),
         &artifacts,
         "index.html",
-        &html,
+        |imports| core(peitho_core::render_pptx_measure_document(imports)),
     )
     .unwrap();
     let profile = tempfile::tempdir().unwrap();
@@ -974,13 +990,12 @@ fn pptx_tour_collapsed_header_rule_stays_native_on_both_facing_sides() {
         chrome_test_util::test_chrome_path().expect("Chrome is required for the tour test");
     let deck = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/peitho-tour/deck.md");
     let artifacts = build_cli_artifacts(&deck, BuildTarget::Public).unwrap();
-    let html = peitho_core::render_pptx_measure_document(&artifacts.rendered).unwrap();
     let workspace = tempfile::tempdir().unwrap();
     write_export_workspace(
         &test_output_root(workspace.path(), &artifacts),
         &artifacts,
         "index.html",
-        &html,
+        |imports| core(peitho_core::render_pptx_measure_document(imports)),
     )
     .unwrap();
     let profile = tempfile::tempdir().unwrap();
@@ -1105,12 +1120,11 @@ fn pptx_plan_dump() {
         chrome_test_util::test_chrome_path().expect("Chrome is required for pptx_plan_dump");
     let (deck, out) = (PathBuf::from(deck), PathBuf::from(out));
     let artifacts = build_cli_artifacts(&deck, BuildTarget::Public).unwrap();
-    let html = peitho_core::render_pptx_measure_document(&artifacts.rendered).unwrap();
     write_export_workspace(
         &test_output_root(&out, &artifacts),
         &artifacts,
         "index.html",
-        &html,
+        |imports| core(peitho_core::render_pptx_measure_document(imports)),
     )
     .unwrap();
     let profile = tempfile::tempdir().unwrap();
@@ -1306,7 +1320,13 @@ fn pptx_capture_fixture_path() -> PathBuf {
 #[test]
 fn pptx_capture_pixel_fixture_builds_with_system_fonts() {
     let artifacts = build_cli_artifacts(&pptx_capture_fixture_path(), BuildTarget::Public).unwrap();
-    let html = peitho_core::render_pptx_measure_document(&artifacts.rendered).unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let html = peitho_core::render_pptx_measure_document(
+        &artifacts
+            .rendered
+            .check_stylesheet_imports(workspace.path()),
+    )
+    .unwrap();
     assert!(html.contains("data-slide-key=\"pixels\""));
     assert!(html.contains("data-peitho-pptx-raster"));
     assert!(html.contains("peitho-frag title:0"));
@@ -1328,13 +1348,12 @@ pub(super) fn run_pixels() {
         return;
     };
     let artifacts = build_cli_artifacts(&pptx_capture_fixture_path(), BuildTarget::Public).unwrap();
-    let html = peitho_core::render_pptx_measure_document(&artifacts.rendered).unwrap();
     let workspace = tempfile::tempdir().unwrap();
     write_export_workspace(
         &test_output_root(workspace.path(), &artifacts),
         &artifacts,
         "index.html",
-        &html,
+        |imports| core(peitho_core::render_pptx_measure_document(imports)),
     )
     .unwrap();
     let profile = tempfile::tempdir().unwrap();
@@ -1832,13 +1851,12 @@ pub(super) fn run_capture_plan() {
         return;
     };
     let artifacts = build_cli_artifacts(&pptx_capture_fixture_path(), BuildTarget::Public).unwrap();
-    let html = peitho_core::render_pptx_measure_document(&artifacts.rendered).unwrap();
     let workspace = tempfile::tempdir().unwrap();
     write_export_workspace(
         &test_output_root(workspace.path(), &artifacts),
         &artifacts,
         "index.html",
-        &html,
+        |imports| core(peitho_core::render_pptx_measure_document(imports)),
     )
     .unwrap();
     let font = base64::engine::general_purpose::STANDARD.encode(include_bytes!(
@@ -1910,16 +1928,20 @@ pub(super) fn run_unloadable_font_probe() {
         return;
     };
     let artifacts = build_cli_artifacts(&pptx_capture_fixture_path(), BuildTarget::Public).unwrap();
-    let html = peitho_core::render_pptx_measure_document(&artifacts.rendered)
-        .unwrap()
-        .replacen("<html lang=\"en\">", "<html lang=\"zh-CN\">", 1);
-    assert!(html.contains("<html lang=\"zh-CN\">"));
     let workspace = tempfile::tempdir().unwrap();
     write_export_workspace(
         &test_output_root(workspace.path(), &artifacts),
         &artifacts,
         "index.html",
-        &html,
+        |imports| {
+            let html = core(peitho_core::render_pptx_measure_document(imports))?.replacen(
+                "<html lang=\"en\">",
+                "<html lang=\"zh-CN\">",
+                1,
+            );
+            assert!(html.contains("<html lang=\"zh-CN\">"));
+            Ok(html)
+        },
     )
     .unwrap();
     let url = file_url(&workspace.path().join("index.html")).unwrap();
@@ -2037,7 +2059,13 @@ fn pptx_links_numbers_notes_fixture_builds_with_system_fonts() {
     for final_mode in [false, true] {
         let path = links_numbers_notes_fixture_path(final_mode);
         let artifacts = build_cli_artifacts(&path, BuildTarget::Public).unwrap();
-        let html = peitho_core::render_pptx_measure_document(&artifacts.rendered).unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let html = peitho_core::render_pptx_measure_document(
+            &artifacts
+                .rendered
+                .check_stylesheet_imports(workspace.path()),
+        )
+        .unwrap();
         // Pulldown escapes brackets in hrefs, preserving percent signs and hashes.
         for href in [
             "https://example.com/a%5B1%5D?q=%5Bx%5D",
@@ -2084,14 +2112,16 @@ fn pptx_links_numbers_notes_preserve_chrome_facts_in_both_modes() {
             BuildTarget::Public,
         )
         .unwrap();
-        let html = peitho_core::render_pptx_measure_document(&artifacts.rendered).unwrap();
-        assert!(!html.contains("Speaker line one."));
         let workspace = tempfile::tempdir().unwrap();
         write_export_workspace(
             &test_output_root(workspace.path(), &artifacts),
             &artifacts,
             "index.html",
-            &html,
+            |imports| {
+                let html = core(peitho_core::render_pptx_measure_document(imports))?;
+                assert!(!html.contains("Speaker line one."));
+                Ok(html)
+            },
         )
         .unwrap();
         let profile = tempfile::tempdir().unwrap();

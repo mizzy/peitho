@@ -1,6 +1,6 @@
 use std::fs;
 
-use assert_cmd::Command;
+use assert_cmd::{assert::OutputAssertExt, Command};
 use predicates::prelude::*;
 use tempfile::tempdir;
 
@@ -8,6 +8,39 @@ mod util;
 #[cfg(unix)]
 use util::fake_chrome;
 use util::test_chrome_path;
+
+#[test]
+#[ignore = "requires real Chrome"]
+fn export_pdf_warns_once_for_missing_stylesheet_import_and_succeeds() {
+    let Some(chrome) = test_chrome_path() else {
+        println!("skipping missing stylesheet import test: Chrome not found");
+        return;
+    };
+    let dir = tempdir().unwrap();
+    util::copy_deck_dir(&util::workspace_root().join("examples/keynote"), dir.path());
+    fs::write(
+        dir.path().join("css/00-missing.css"),
+        r#"@import url("fonts/missing/index.css");"#,
+    )
+    .unwrap();
+
+    let output = Command::cargo_bin("peitho")
+        .unwrap()
+        .current_dir(dir.path())
+        .env("PEITHO_CHROME_PATH", chrome)
+        .args(["export", "pdf"])
+        .output()
+        .unwrap();
+    util::remove_retained_workspace_if_failed(&output);
+    output.assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "warning: 00-missing.css imports \"fonts/missing/index.css\", which is not a file in the output; browsers ignore it and PPTX export skips it",
+        ).count(1));
+    assert!(fs::read(dir.path().join("deck.pdf"))
+        .unwrap()
+        .starts_with(b"%PDF-"));
+}
 
 #[test]
 fn export_pdf_missing_chrome_does_not_retain_workspace() {

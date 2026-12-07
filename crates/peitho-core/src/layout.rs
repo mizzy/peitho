@@ -307,7 +307,7 @@ pub fn parse_layout(name: impl Into<String>, html: &str) -> Result<Layout> {
                 let Some(raw) = el.get_attribute(attribute) else {
                     continue;
                 };
-                if !is_deck_relative_reference(&raw) {
+                if !is_deck_relative_reference(raw.trim()) {
                     continue;
                 }
                 let mut sink = sink.borrow_mut();
@@ -420,19 +420,19 @@ fn required_attr(el: &lol_html::html_content::Element<'_, '_>, name: &str) -> Re
 /// browser to fetch as written. A rooted path (`/x.png`) is also left alone —
 /// peitho serves slides from a subdirectory, so a rooted path is not
 /// deck-relative and rewriting it would silently change where it points.
-fn is_deck_relative_reference(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+/// Callers trim whitespace according to their URL context before calling.
+pub(crate) fn is_deck_relative_reference(reference: &str) -> bool {
+    if reference.is_empty() || reference.starts_with('#') || reference.starts_with("//") {
         return false;
     }
-    if trimmed.starts_with('/') {
+    if reference.starts_with('/') {
         return false;
     }
     // A scheme is `ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) ":"` (RFC 3986), so
     // a Windows-style `C:` or a `mailto:` is excluded while `a.png` is not.
-    let scheme_end = trimmed.find(':');
+    let scheme_end = reference.find(':');
     if let Some(end) = scheme_end {
-        let scheme = &trimmed[..end];
+        let scheme = &reference[..end];
         let looks_like_scheme = !scheme.is_empty()
             && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
             && scheme

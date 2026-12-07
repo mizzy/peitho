@@ -8,6 +8,108 @@ use assert_cmd::Command;
 use predicates::prelude::*;
 use tempfile::{tempdir, TempDir};
 
+mod util;
+
+#[test]
+fn build_warns_for_missing_and_outside_stylesheet_imports_with_one_help_line() {
+    let dir = tempdir().unwrap();
+    util::copy_deck_dir(&workspace_root().join("examples/keynote"), dir.path());
+    fs::create_dir_all(dir.path().join("fonts")).unwrap();
+    let import = concat!(
+        "@import url(\"fonts/missing/index.css\");\n",
+        "@import 'fonts/other-missing.css';\n",
+        "@import 'fonts/';",
+    );
+    fs::write(dir.path().join("css/00-missing.css"), import).unwrap();
+    let outside_import = "@import '../shared.css';";
+    fs::write(dir.path().join("css/00-x.css"), outside_import).unwrap();
+    // It may load from a parent when served, but is never part of this output.
+    fs::write(dir.path().join("shared.css"), "h1 { color: red; }").unwrap();
+
+    Command::cargo_bin("peitho")
+        .unwrap()
+        .current_dir(dir.path())
+        .args(["build"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "warning: 00-missing.css imports \"fonts/missing/index.css\", which is not a file in the output; browsers ignore it and PPTX export skips it",
+        ).count(1))
+        .stderr(predicate::str::contains(
+            "warning: 00-missing.css imports \"fonts/other-missing.css\", which is not a file in the output; browsers ignore it and PPTX export skips it",
+        ).count(1))
+        .stderr(predicate::str::contains(
+            "warning: 00-missing.css imports \"fonts/\", which is not a file in the output; browsers ignore it and PPTX export skips it",
+        ).count(1))
+        .stderr(predicate::str::contains(
+            "warning: 00-x.css imports \"../shared.css\", which points outside the output; it loads only where that path is served, and PPTX export skips it",
+        ).count(1))
+        .stderr(predicate::str::contains(
+            "help: relative @import URLs resolve against the output root, where fonts: assets are copied to fonts/",
+        ).count(1))
+        .stderr(predicate::str::contains(concat!(
+            "warning: 00-x.css imports \"../shared.css\", which points outside the output; it loads only where that path is served, and PPTX export skips it\n",
+            "help: relative @import URLs resolve against the output root, where fonts: assets are copied to fonts/\n",
+        )));
+    let css = fs::read_to_string(dir.path().join("dist/peitho.css")).unwrap();
+    assert!(css.starts_with(import));
+    assert!(css.contains(outside_import));
+    assert!(dir.path().join("dist/fonts").is_dir());
+}
+
+#[test]
+fn build_does_not_judge_stylesheet_imports_with_percent_encoded_separators() {
+    let dir = tempdir().unwrap();
+    util::copy_deck_dir(&workspace_root().join("examples/keynote"), dir.path());
+    let imports = concat!(
+        "@import 'fonts%2Fmissing.css';\n",
+        "@import 'fonts%2fmissing.css';\n",
+        "@import 'fonts%5Cmissing.css';\n",
+        "@import 'fonts%5cmissing.css';\n",
+        "@import '../%2Fshared.css';\n",
+    );
+    fs::write(dir.path().join("css/00-encoded.css"), imports).unwrap();
+
+    Command::cargo_bin("peitho")
+        .unwrap()
+        .current_dir(dir.path())
+        .args(["build"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("warning: 00-encoded.css imports ").not())
+        .stderr(predicate::str::contains("help:").not());
+    assert!(fs::read_to_string(dir.path().join("dist/peitho.css"))
+        .unwrap()
+        .starts_with(imports));
+}
+
+#[test]
+fn build_does_not_warn_for_copied_stylesheet_import() {
+    let dir = tempdir().unwrap();
+    util::copy_deck_dir(&workspace_root().join("examples/keynote"), dir.path());
+    fs::create_dir_all(dir.path().join("fonts/present")).unwrap();
+    let stylesheet = ".peitho-slide { color: #211f1c; }";
+    fs::write(dir.path().join("fonts/present/index.css"), stylesheet).unwrap();
+    fs::write(
+        dir.path().join("css/00-present.css"),
+        r#"@import url("fonts/present/index.css");"#,
+    )
+    .unwrap();
+
+    Command::cargo_bin("peitho")
+        .unwrap()
+        .current_dir(dir.path())
+        .args(["build"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("warning: 00-present.css imports ").not())
+        .stderr(predicate::str::contains("help:").not());
+    assert_eq!(
+        fs::read_to_string(dir.path().join("dist/fonts/present/index.css")).unwrap(),
+        stylesheet
+    );
+}
+
 #[test]
 fn build_writes_index_html_and_css() {
     let dir = tempdir().unwrap();

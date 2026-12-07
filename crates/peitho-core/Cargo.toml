@@ -14,6 +14,7 @@ html-escape.workspace = true
 katex-rs.workspace = true
 lol_html.workspace = true
 merman.workspace = true
+percent-encoding.workspace = true
 png.workspace = true
 pulldown-cmark.workspace = true
 qrcodegen.workspace = true

@@ -104,15 +104,41 @@ impl OverrideKeys {
 pub struct ThemeCss {
     css: String,
     prelude_statements: Vec<ThemePreludeStatement>,
+    stylesheet_imports: Vec<StylesheetImport>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct StylesheetImport {
+    pub(crate) file_name: Option<String>,
+    pub(crate) url: String,
+    /// URL content only, excluding quotes, `url(...)` syntax, and conditions.
+    pub(crate) url_range: Range<usize>,
 }
 
 impl ThemeCss {
     pub fn new(css: String) -> Self {
         let prelude_statements = theme_prelude_statements(&css);
+        let stylesheet_imports = prelude_statements
+            .iter()
+            .filter(|statement| statement.keyword == ThemePreludeKeyword::Import)
+            .filter_map(|statement| {
+                let url_range = stylesheet_import_url(&css, statement)?;
+                Some(StylesheetImport {
+                    file_name: None,
+                    url: css[url_range.clone()].to_owned(),
+                    url_range,
+                })
+            })
+            .collect();
         Self {
             css,
             prelude_statements,
+            stylesheet_imports,
         }
+    }
+
+    pub(crate) fn into_stylesheet_imports(self) -> Vec<StylesheetImport> {
+        self.stylesheet_imports
     }
 
     pub(crate) fn as_str(&self) -> &str {
@@ -213,14 +239,70 @@ pub fn build_theme_css(
             })?;
         }
     }
-    Ok(ThemeCss::new(
-        files
+    let mut css = String::new();
+    let mut file_ranges = Vec::new();
+    for file in files {
+        let content = strip_bom(&file.content).trim();
+        if content.is_empty() {
+            continue;
+        }
+        if !css.is_empty() {
+            css.push_str("\n\n");
+        }
+        let start = css.len();
+        css.push_str(content);
+        file_ranges.push((start..css.len(), &file.name));
+    }
+    let mut theme = ThemeCss::new(css);
+    for import in &mut theme.stylesheet_imports {
+        import.file_name = file_ranges
             .iter()
-            .map(|file| strip_bom(&file.content).trim())
-            .filter(|content| !content.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n\n"),
-    ))
+            .find(|(range, _)| range.contains(&import.url_range.start))
+            .map(|(_, name)| (*name).clone());
+    }
+    Ok(theme)
+}
+
+/// Locate the URL value in an already-scanned prelude statement. CSS escapes and
+/// unfamiliar forms stay unjudged rather than risking a false missing-file warning.
+fn stylesheet_import_url(css: &str, statement: &ThemePreludeStatement) -> Option<Range<usize>> {
+    let body_start = at_rule_keyword_end(css, statement.range.start, "import")?;
+    let start = skip_theme_prelude_trivia(css, body_start)?;
+    let body = &css[start..statement.range.end];
+    if body.starts_with(['\'', '"']) {
+        return import_string(body).map(|(url, _)| start + 1..start + 1 + url.len());
+    }
+    if !body.get(..4)?.eq_ignore_ascii_case("url(") {
+        return None;
+    }
+    let value_start = start + 4;
+    let value = css[value_start..statement.range.end].trim_start_matches(is_css_whitespace);
+    let value_start = statement.range.end - value.len();
+    if value.starts_with(['\'', '"']) {
+        let (url, rest) = import_string(value)?;
+        let end = skip_theme_prelude_trivia(rest, 0)?;
+        return rest[end..]
+            .starts_with(')')
+            .then_some(value_start + 1..value_start + 1 + url.len());
+    }
+    let UnquotedUrlScan::End(end) = scan_unquoted_url_token(css, start) else {
+        return None;
+    };
+    let url = css[value_start..end - 1].trim_end_matches(is_css_whitespace);
+    (!url.contains(['\'', '"', '\\', '('])
+        && !url
+            .chars()
+            .any(|ch| ch.is_control() || is_css_whitespace(ch)))
+    .then_some(value_start..value_start + url.len())
+}
+
+fn import_string(value: &str) -> Option<(&str, &str)> {
+    let quote = value.chars().next()?;
+    let (url, rest) = value[1..].split_once(quote)?;
+    if url.contains('\\') || url.chars().any(char::is_control) {
+        return None;
+    }
+    Some((url, rest))
 }
 
 fn theme_prelude_statements(css: &str) -> Vec<ThemePreludeStatement> {
@@ -1658,6 +1740,110 @@ mod tests {
 
         assert_eq!(theme.as_str(), css);
         assert_eq!(theme.split_at_prelude(), (expected_prelude, expected_rest));
+    }
+
+    #[test]
+    fn theme_stylesheet_imports_keep_file_attribution_url_forms_and_value_byte_ranges() {
+        let imports = [
+            (
+                "00-fonts.css",
+                r#"@import url("fonts/one.css");"#,
+                "fonts/one.css",
+            ),
+            (
+                "01-fonts.css",
+                "@IMPORT url('fonts/two.css') layer(base);",
+                "fonts/two.css",
+            ),
+            (
+                "01-fonts.css",
+                "@import url(fonts/three.css) supports(display: grid);",
+                "fonts/three.css",
+            ),
+            (
+                "01-fonts.css",
+                "@import \"fonts/four.css\" screen;",
+                "fonts/four.css",
+            ),
+            (
+                "01-fonts.css",
+                "@import 'fonts/five.css';",
+                "fonts/five.css",
+            ),
+        ];
+        let files = [
+            CssFile {
+                name: "empty.css".into(),
+                content: "\u{feff}\n  ".into(),
+            },
+            CssFile {
+                name: "00-fonts.css".into(),
+                content: format!(
+                    "\u{feff} /* Unicode: α */ @charset \"UTF-8\"; {}\n",
+                    imports[0].1
+                ),
+            },
+            CssFile {
+                name: "01-fonts.css".into(),
+                content: format!(
+                    " @layer base;\n{}\n ",
+                    imports[1..]
+                        .iter()
+                        .map(|(_, statement, _)| *statement)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                ),
+            },
+            CssFile {
+                name: "base.css".into(),
+                content: "h1 { color: red; }\n@import 'ignored.css';".into(),
+            },
+            CssFile {
+                name: "late.css".into(),
+                content: "@import 'also-ignored.css';".into(),
+            },
+        ];
+        let theme = build_theme_css(
+            &files,
+            &OverrideKeys::without_deck(BTreeMap::new()),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        assert_eq!(theme.stylesheet_imports.len(), imports.len());
+        for (import, (file_name, _, url)) in theme.stylesheet_imports.iter().zip(imports) {
+            assert_eq!(import.file_name.as_deref(), Some(file_name));
+            assert_eq!(import.url, url);
+            assert_eq!(&theme.as_str()[import.url_range.clone()], url);
+        }
+    }
+
+    #[test]
+    fn anonymous_theme_stylesheet_imports_skip_unparsed_urls() {
+        let theme = ThemeCss::new(
+            concat!(
+                "@import var(--stylesheet);\n",
+                "@import url(\"escaped\\20 name.css\");\n",
+                "@import url(\"broken.css\" trailing);\n",
+                "@import url(bad path.css);\n",
+                "@import/**/URL( 'fonts/known.css' ) print;\n",
+                "@import url(fonts/semicolon;name.css);\n",
+                "h1 { color: red; }\n",
+                "@import 'late.css';",
+            )
+            .into(),
+        );
+        assert_eq!(
+            theme
+                .stylesheet_imports
+                .iter()
+                .map(|import| (import.file_name.as_deref(), import.url.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (None, "fonts/known.css"),
+                (None, "fonts/semicolon;name.css")
+            ],
+        );
     }
 
     #[test]
