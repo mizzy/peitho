@@ -5167,7 +5167,10 @@ fn pptx_capture_uses_one_validated_device_scale_for_the_export() {
 #[test]
 fn pptx_measurement_document_sets_the_deck_language_on_html() {
     let deck = render("---\nlang: zh-CN\n---\n# Probe\n");
-    let html = peitho_core::render_pptx_measure_document(&deck).unwrap();
+    let output = tempfile::tempdir().unwrap();
+    let html =
+        peitho_core::render_pptx_measure_document(&deck.check_stylesheet_imports(output.path()))
+            .unwrap();
     assert!(html.contains("<html lang=\"zh-CN\">"));
 }
 

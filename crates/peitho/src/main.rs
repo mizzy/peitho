@@ -1156,10 +1156,9 @@ fn export_pptx(input: PathBuf, out: Option<PathBuf>) -> miette::Result<()> {
     let pages = with_export_workspace(
         &artifacts,
         |workspace| {
-            let html = core(peitho_core::render_pptx_measure_document(
-                &artifacts.rendered,
-            ))?;
-            write_export_workspace(workspace, &artifacts, "pptx-measure.html", &html)
+            write_export_workspace(workspace, &artifacts, "pptx-measure.html", |imports| {
+                core(peitho_core::render_pptx_measure_document(imports))
+            })
         },
         |chrome, workspace| {
             run_chrome_pptx_with_timeout(
@@ -2977,28 +2976,57 @@ fn emit_distribution(out: &OutputRoot, artifacts: &BuildArtifacts) -> miette::Re
 }
 
 fn emit_pdf_workspace(workspace: &OutputRoot, artifacts: &BuildArtifacts) -> miette::Result<()> {
-    let pdf_html = peitho_core::render_pdf_document(&artifacts.rendered);
-    write_export_workspace(workspace, artifacts, "pdf.html", &pdf_html)
+    write_export_workspace(workspace, artifacts, "pdf.html", |_| {
+        Ok(peitho_core::render_pdf_document(&artifacts.rendered))
+    })
 }
 
 fn write_export_workspace(
     workspace: &OutputRoot,
     artifacts: &BuildArtifacts,
     entry: &str,
-    html: &str,
+    render: impl FnOnce(&peitho_core::UnavailableStylesheetImports<'_>) -> miette::Result<String>,
 ) -> miette::Result<()> {
-    write_shared_assets(workspace, artifacts)?;
+    let unavailable_imports = write_shared_assets(workspace, artifacts)?;
+    let html = render(&unavailable_imports)?;
     fs::write(workspace.join(entry), html).into_diagnostic()?;
     Ok(())
 }
 
-fn write_shared_assets(dir: &OutputRoot, artifacts: &BuildArtifacts) -> miette::Result<()> {
+fn write_shared_assets<'deck>(
+    dir: &OutputRoot,
+    artifacts: &'deck BuildArtifacts,
+) -> miette::Result<peitho_core::UnavailableStylesheetImports<'deck>> {
     fs::create_dir_all(dir.path()).into_diagnostic()?;
     fs::write(dir.join("peitho.css"), artifacts.rendered.css()).into_diagnostic()?;
     write_image_assets(dir, &artifacts.image_assets)?;
     write_fonts_assets(dir, artifacts.fonts_source.as_deref())?;
     write_theme_fonts_assets(dir)?;
-    write_katex_fonts_assets(dir, artifacts.rendered.math_assets())
+    write_katex_fonts_assets(dir, artifacts.rendered.math_assets())?;
+    let unavailable_imports = artifacts.rendered.check_stylesheet_imports(dir.path());
+    let style = LabelStyle::for_stderr();
+    for (file_name, url, reason) in unavailable_imports.iter() {
+        let explanation = match reason {
+            peitho_core::StylesheetImportReason::Missing => {
+                "which is not a file in the output; browsers ignore it and PPTX export skips it"
+            }
+            peitho_core::StylesheetImportReason::OutsideOutput => {
+                "which points outside the output; it loads only where that path is served, and PPTX export skips it"
+            }
+        };
+        eprintln!(
+            "{}{} imports {url:?}, {explanation}",
+            style.warning(),
+            file_name.unwrap_or("theme CSS"),
+        );
+    }
+    if unavailable_imports.iter().next().is_some() {
+        eprintln!(
+            "{}relative @import URLs resolve against the output root, where fonts: assets are copied to fonts/",
+            style.help(),
+        );
+    }
+    Ok(unavailable_imports)
 }
 
 fn write_fonts_assets(out: &OutputRoot, fonts_source: Option<&Path>) -> miette::Result<()> {
@@ -9789,6 +9817,56 @@ contexts:
     }
 
     #[test]
+    fn export_workspace_checks_written_assets_before_rendering_entry() {
+        use peitho_core::StylesheetImportReason::Missing;
+
+        let dir = tempfile::tempdir().unwrap();
+        let deck = dir.path().join("deck.md");
+        fs::write(&deck, "# Intro\n").unwrap();
+        fs::create_dir_all(dir.path().join("css")).unwrap();
+        fs::create_dir_all(dir.path().join("fonts/directory.css")).unwrap();
+        fs::write(dir.path().join("fonts/present.css"), "h1 { color: red; }").unwrap();
+        let css = concat!(
+            "@import 'fonts/present.css';\n",
+            "@import 'fonts/missing.css' layer(fonts);\n",
+            "@import 'fonts/directory.css';\n",
+        );
+        fs::write(dir.path().join("css/imports.css"), css).unwrap();
+        let artifacts = build_artifacts(&deck).unwrap();
+        let out = dir.path().join("workspace");
+        let workspace = test_output_root(&out, &artifacts);
+
+        write_export_workspace(&workspace, &artifacts, "index.html", |imports| {
+            assert_eq!(
+                fs::read_to_string(out.join("peitho.css")).unwrap(),
+                css.trim()
+            );
+            assert_eq!(
+                fs::read_to_string(out.join("fonts/present.css")).unwrap(),
+                "h1 { color: red; }"
+            );
+            assert_eq!(
+                imports.iter().collect::<Vec<_>>(),
+                [
+                    (Some("imports.css"), "fonts/missing.css", Missing),
+                    (Some("imports.css"), "fonts/directory.css", Missing),
+                ]
+            );
+            core(peitho_core::render_pptx_measure_document(imports))
+        })
+        .unwrap();
+
+        let html = fs::read_to_string(out.join("index.html")).unwrap();
+        assert!(html.contains("@import 'fonts/present.css';"));
+        assert!(html.contains("@import 'data:text/css,' layer(fonts);"));
+        assert!(html.contains("@import 'data:text/css,';"));
+        assert_eq!(
+            fs::read_to_string(out.join("peitho.css")).unwrap(),
+            css.trim()
+        );
+    }
+
+    #[test]
     fn write_shared_assets_copies_fonts_directory() {
         let dir = tempfile::tempdir().unwrap();
         let deck = dir.path().join("deck.md");
@@ -11954,13 +12032,12 @@ contexts:
         };
         let (deck, out) = (PathBuf::from(deck), PathBuf::from(out));
         let artifacts = build_cli_artifacts(&deck, BuildTarget::Public).unwrap();
-        let html = peitho_core::render_pptx_measure_document(&artifacts.rendered).unwrap();
-        // Use the PDF workspace writer, including resolved assets and all fonts.
+        // Use the shared export workspace writer, including resolved assets and all fonts.
         write_export_workspace(
             &test_output_root(&out, &artifacts),
             &artifacts,
             "index.html",
-            &html,
+            |imports| core(peitho_core::render_pptx_measure_document(imports)),
         )
         .unwrap();
         println!("Wrote {}", out.join("index.html").display());
@@ -12046,12 +12123,11 @@ contexts:
             .expect("page index must be a nonnegative integer");
         let (deck, out) = (PathBuf::from(deck), PathBuf::from(out));
         let artifacts = build_cli_artifacts(&deck, BuildTarget::Public).unwrap();
-        let html = peitho_core::render_pptx_measure_document(&artifacts.rendered).unwrap();
         write_export_workspace(
             &test_output_root(&out, &artifacts),
             &artifacts,
             "index.html",
-            &html,
+            |imports| core(peitho_core::render_pptx_measure_document(imports)),
         )
         .unwrap();
         let profile = tempfile::tempdir().unwrap();
@@ -16184,12 +16260,9 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
             let pdf = test_output_root(&fixture._dir.path().join("pdf-workspace"), &public);
             emit_pdf_workspace(&pdf, &public).unwrap();
             let lint = test_output_root(&fixture._dir.path().join("lint-workspace"), &public);
-            write_export_workspace(
-                &lint,
-                &public,
-                "lint.html",
-                &peitho_core::render_lint_document(&public.rendered),
-            )
+            write_export_workspace(&lint, &public, "lint.html", |_| {
+                Ok(peitho_core::render_lint_document(&public.rendered))
+            })
             .unwrap();
 
             let present = build_present_artifacts(&fixture.options.input).unwrap();

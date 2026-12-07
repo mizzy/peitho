@@ -465,6 +465,7 @@ pub fn render_deck(
         slides,
         css,
         font_scope_css,
+        theme_css.into_stylesheet_imports(),
         math_assets,
         RenderResources {
             highlighter: highlighter.clone(),
@@ -2894,6 +2895,17 @@ fn pdf_step_pages_script_from_entries<'a>(
 /// IR, using the original syntax set and resolved layout assets. Public render
 /// entry points cannot select measurement annotations.
 ///
+/// The check result supplies its borrowed deck, so checked-import URL ranges can
+/// never be applied to a different deck. Only those URLs become `data:text/css,`;
+/// their import layers, conditions, and all other CSS bytes are preserved.
+///
+/// ```compile_fail
+/// use peitho_core::{render_pptx_measure_document, Deck, Rendered};
+/// fn unchecked_imports(deck: &Deck<Rendered>) {
+///     render_pptx_measure_document(deck);
+/// }
+/// ```
+///
 /// The callable CDP entry point is
 /// `document[Symbol.for("peitho.pptx.measure")]({ timeoutMs, quietPeriodMs })`.
 /// The CLI supplies both durations; the quiet period is owned by Rust.
@@ -2910,7 +2922,9 @@ fn pdf_step_pages_script_from_entries<'a>(
 /// // Public build/render callers cannot request private measurement annotations.
 /// use peitho_core::render::MeasureAnnotations;
 /// ```
-pub fn render_pptx_measure_document(deck: &Deck<Rendered>) -> Result<String> {
+pub fn render_pptx_measure_document(
+    unavailable_imports: &crate::phase::UnavailableStylesheetImports<'_>,
+) -> Result<String> {
     #[derive(serde::Serialize)]
     struct PageRecord<'a> {
         key: &'a str,
@@ -2926,6 +2940,7 @@ pub fn render_pptx_measure_document(deck: &Deck<Rendered>) -> Result<String> {
         tables: Vec<String>,
     }
 
+    let deck = unavailable_imports.deck();
     let settings = deck.settings();
     let aspect_ratio = settings.aspect_ratio();
     let pages = measurement_pages(deck)
@@ -2970,7 +2985,7 @@ pub fn render_pptx_measure_document(deck: &Deck<Rendered>) -> Result<String> {
         .replace("__PEITHO_MEASURE_JS__", PPTX_MEASURE_JS);
     // Inline CSS keeps its CSSOM readable on file:// and resolves relative URLs
     // in the measurement workspace. CSS escapes protect HTML raw-text end tags.
-    let css = deck.css();
+    let css = unavailable_imports.measurement_css();
     let mut theme_css = String::with_capacity(css.len());
     for (offset, ch) in css.char_indices() {
         theme_css.push(ch);
@@ -6441,6 +6456,336 @@ Second **paragraph**.
     }
 
     #[test]
+    fn unavailable_stylesheet_imports_check_only_relative_paths_without_query_or_fragment() {
+        use crate::StylesheetImportReason::{Missing, OutsideOutput};
+
+        let css = concat!(
+            "@import 'fonts/present.css?version=1#face';\n",
+            "@import 'fonts/missing.css?version=1#face';\n",
+            "@import './fonts/other.css#face?version=1';\n",
+            "@import '../sibling.css';\n",
+            "@import 'fonts/space%20name.css';\n",
+            "@import 'fonts/icon:variant.css';\n",
+            "@import 'https://example.com/font.css';\n",
+            "@import 'HTTP://example.com/font.css';\n",
+            "@import 'custom+v1:font.css';\n",
+            "@import 'x:font.css';\n",
+            "@import 'data:text/css,h1{}';\n",
+            "@import '//example.com/font.css';\n",
+            "@import '/root.css';\n",
+            "@import '#fragment';\n",
+            "@import '?query';\n",
+            "h1 { color: red; }\n",
+            "@import 'ignored.css';",
+        );
+        let deck = render_checked_deck_with_layout_and_css("# Intro", title_body_layout(), css);
+        let checked_paths = std::cell::RefCell::new(Vec::new());
+        let missing = deck.check_stylesheet_imports_with(|path| {
+            checked_paths.borrow_mut().push(path.to_owned());
+            path == "fonts/present.css"
+        });
+        assert_eq!(
+            *checked_paths.borrow(),
+            [
+                "fonts/present.css",
+                "fonts/missing.css",
+                "fonts/other.css",
+                "fonts/space name.css",
+                "fonts/icon:variant.css",
+            ]
+        );
+        assert_eq!(
+            missing.iter().collect::<Vec<_>>(),
+            [
+                (None, "fonts/missing.css?version=1#face", Missing),
+                (None, "./fonts/other.css#face?version=1", Missing),
+                (None, "../sibling.css", OutsideOutput),
+                (None, "fonts/space%20name.css", Missing),
+                (None, "fonts/icon:variant.css", Missing),
+            ]
+        );
+    }
+
+    #[test]
+    fn unavailable_stylesheet_imports_preserve_non_ascii_url_whitespace() {
+        use crate::StylesheetImportReason::Missing;
+
+        for path in ["fonts/a.css\u{00a0}", "\u{00a0}/fonts/a.css", "\u{00a0}"] {
+            let output = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(output.path().join("fonts")).unwrap();
+            std::fs::write(output.path().join("fonts/a.css"), "").unwrap();
+            let css = format!("@import '{path}';");
+            let deck =
+                render_checked_deck_with_layout_and_css("# Intro", title_body_layout(), &css);
+            let checked_paths = std::cell::RefCell::new(Vec::new());
+            let unavailable = deck.check_stylesheet_imports_with(|path| {
+                checked_paths.borrow_mut().push(path.to_owned());
+                output.path().join(path).is_file()
+            });
+            assert_eq!(
+                unavailable.iter().collect::<Vec<_>>(),
+                [(None, path, Missing)]
+            );
+            assert_eq!(*checked_paths.borrow(), [path]);
+
+            let literal_file = output.path().join(path);
+            std::fs::create_dir_all(literal_file.parent().unwrap()).unwrap();
+            std::fs::write(literal_file, "").unwrap();
+            assert!(deck
+                .check_stylesheet_imports_with(|path| output.path().join(path).is_file())
+                .iter()
+                .next()
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn unavailable_stylesheet_imports_preserve_path_spaces_before_url_suffixes() {
+        use crate::StylesheetImportReason::Missing;
+
+        let output = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(output.path().join("fonts")).unwrap();
+        std::fs::write(output.path().join("fonts/a.css"), "").unwrap();
+        for url in ["fonts/a.css ?v=1", " fonts/a.css #face "] {
+            let css = format!("@import '{url}';");
+            let deck =
+                render_checked_deck_with_layout_and_css("# Intro", title_body_layout(), &css);
+            let checked_paths = std::cell::RefCell::new(Vec::new());
+            let unavailable = deck.check_stylesheet_imports_with(|path| {
+                checked_paths.borrow_mut().push(path.to_owned());
+                output.path().join(path).is_file()
+            });
+            assert_eq!(
+                unavailable.iter().collect::<Vec<_>>(),
+                [(None, url, Missing)]
+            );
+            assert_eq!(*checked_paths.borrow(), ["fonts/a.css "]);
+        }
+
+        std::fs::write(output.path().join("fonts/a.css "), "").unwrap();
+        let deck = render_checked_deck_with_layout_and_css(
+            "# Intro",
+            title_body_layout(),
+            "@import ' fonts/a.css ?v=1 ';\n@import ' fonts/a.css ';",
+        );
+        assert!(deck
+            .check_stylesheet_imports_with(|path| output.path().join(path).is_file())
+            .iter()
+            .next()
+            .is_none());
+    }
+
+    #[test]
+    fn unavailable_stylesheet_imports_decode_paths_and_leave_invalid_encodings_unjudged() {
+        use crate::StylesheetImportReason::Missing;
+
+        let css = concat!(
+            "@import 'fonts/My%20Font.css?version=%GG#%FF';\n",
+            "@import 'fonts/%E6%97%A5%E6%9C%AC.css';\n",
+            "@import 'fonts/percent%2520+name.css';\n",
+            "@import 'fonts/missing%3F%23.css?version=1#face';\n",
+            "@import 'fonts/bad%.css';\n",
+            "@import 'fonts/bad%2';\n",
+            "@import 'fonts/bad%2G.css';\n",
+            "@import 'fonts/bad%GG.css';\n",
+            "@import 'fonts/bad%FF.css';\n",
+            "@import 'fonts/bad%C3%28.css';\n",
+        );
+        let deck = render_checked_deck_with_layout_and_css("# Intro", title_body_layout(), css);
+        let checked_paths = std::cell::RefCell::new(Vec::new());
+        let missing = deck.check_stylesheet_imports_with(|path| {
+            checked_paths.borrow_mut().push(path.to_owned());
+            path != "fonts/missing?#.css"
+        });
+        assert_eq!(
+            *checked_paths.borrow(),
+            [
+                "fonts/My Font.css",
+                "fonts/日本.css",
+                "fonts/percent%20+name.css",
+                "fonts/missing?#.css",
+            ]
+        );
+        assert_eq!(
+            missing.iter().collect::<Vec<_>>(),
+            [(None, "fonts/missing%3F%23.css?version=1#face", Missing)]
+        );
+    }
+
+    #[test]
+    fn stylesheet_imports_leave_percent_encoded_separators_unjudged() {
+        let css = concat!(
+            "@import 'fonts%2Fmissing.css';\n",
+            "@import 'fonts%2fmissing.css';\n",
+            "@import 'fonts%5Cmissing.css';\n",
+            "@import 'fonts%5cmissing.css';\n",
+            "@import '%2Froot.css';\n",
+            "@import '%5croot.css';\n",
+            "@import '../%2fshared.css';\n",
+            "@import 'fonts/%252F.css';\n",
+            "@import 'fonts/present.css?encoded=%2f#%5c';\n",
+        );
+        let deck = render_checked_deck_with_layout_and_css("# Intro", title_body_layout(), css);
+        let checked_paths = std::cell::RefCell::new(Vec::new());
+        let checked = deck.check_stylesheet_imports_with(|path| {
+            checked_paths.borrow_mut().push(path.to_owned());
+            true
+        });
+        assert_eq!(
+            *checked_paths.borrow(),
+            ["fonts/%2F.css", "fonts/present.css"]
+        );
+        assert!(checked.iter().next().is_none());
+        assert!(render_pptx_measure_document(&checked)
+            .unwrap()
+            .contains(css));
+    }
+
+    #[test]
+    fn unavailable_stylesheet_imports_normalize_paths_and_report_root_escapes_without_io() {
+        use crate::StylesheetImportReason::{Missing, OutsideOutput};
+
+        let css = concat!(
+            "@import '../sibling.css';\n",
+            "@import 'fonts/../../x.css';\n",
+            "@import 'a/../b/../../x.css';\n",
+            "@import 'fonts/%2e%2e/%2E%2E/x.css';\n",
+            "@import './fonts/present.css';\n",
+            "@import 'a/../b.css';\n",
+            "@import './a/../missing.css?version=1#face';\n",
+            "@import 'fonts/../present.css';\n",
+        );
+        let deck = render_checked_deck_with_layout_and_css("# Intro", title_body_layout(), css);
+        let checked_paths = std::cell::RefCell::new(Vec::new());
+        let missing = deck.check_stylesheet_imports_with(|path| {
+            checked_paths.borrow_mut().push(path.to_owned());
+            path != "missing.css"
+        });
+        assert_eq!(
+            *checked_paths.borrow(),
+            ["fonts/present.css", "b.css", "missing.css", "present.css"]
+        );
+        assert_eq!(
+            missing.iter().collect::<Vec<_>>(),
+            [
+                (None, "../sibling.css", OutsideOutput),
+                (None, "fonts/../../x.css", OutsideOutput),
+                (None, "a/../b/../../x.css", OutsideOutput),
+                (None, "fonts/%2e%2e/%2E%2E/x.css", OutsideOutput),
+                (None, "./a/../missing.css?version=1#face", Missing),
+            ]
+        );
+    }
+
+    #[test]
+    fn stylesheet_imports_report_directory_urls_without_consulting_the_predicate() {
+        use crate::StylesheetImportReason::{Missing, OutsideOutput};
+
+        let cases = [
+            ("fonts/index.css/", Missing),
+            ("fonts/index.css/.", Missing),
+            ("fonts/index.css/..", Missing),
+            ("fonts/index.css/?version=1#face", Missing),
+            ("fonts/index.css/.?version=1#face", Missing),
+            ("fonts/index.css/..#face", Missing),
+            (".", Missing),
+            ("..", OutsideOutput),
+            ("../fonts/index.css/", OutsideOutput),
+            ("../fonts/index.css/.", OutsideOutput),
+            ("../fonts/index.css/..", OutsideOutput),
+            ("fonts/../../index.css/.", OutsideOutput),
+            ("fonts/%2e%2e/../index.css/..", OutsideOutput),
+        ];
+        let css = cases
+            .iter()
+            .map(|(url, _)| format!("@import '{url}';\n"))
+            .collect::<String>();
+        let deck = render_checked_deck_with_layout_and_css("# Intro", title_body_layout(), &css);
+        let unavailable = deck.check_stylesheet_imports_with(|path| {
+            panic!("directory URLs and root escapes must not consult the predicate: {path}")
+        });
+        assert_eq!(
+            unavailable.iter().collect::<Vec<_>>(),
+            cases.map(|(url, reason)| (None, url, reason))
+        );
+    }
+
+    #[test]
+    fn pptx_measure_document_replaces_missing_and_outside_import_urls_after_builtin_insertion() {
+        use crate::StylesheetImportReason::{Missing, OutsideOutput};
+
+        let first = "@import url(\"fonts/missing.css\") layer(fonts);";
+        let second =
+            "@import 'fonts/other.css?version=1#face' layer(other) supports(display: grid) screen;";
+        let third = "@import URL(  fonts/日本.css  ) layer(unquoted);";
+        let fourth = "@import url( 'fonts/single.css' /**/ ) layer;";
+        let fifth = "@import \"fonts/double.css\" print;";
+        let sixth = "@import '../shared.css' layer(shared) screen;";
+        let css = format!("/* Unicode: α */ @charset \"UTF-8\";\n{first}\n@layer base;\n@import 'fonts/present.css';\n@import url(https://example.com/network.css);\n{second}\n{third}\n{fourth}\n{fifth}\n{sixth}\nh1 {{ color: red; }}\n{first}\np::after {{ content: \"</style>\"; }}");
+        let theme = crate::build_theme_css(
+            &[crate::CssFile {
+                name: "00-fonts.css".into(),
+                content: css,
+            }],
+            &crate::OverrideKeys::without_deck(BTreeMap::new()),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        let deck = render_checked_with_theme(checked_deck_with_math_body(), theme);
+        let missing = deck.check_stylesheet_imports_with(|path| path == "fonts/present.css");
+        assert_eq!(
+            missing.iter().collect::<Vec<_>>(),
+            [
+                (Some("00-fonts.css"), "fonts/missing.css", Missing),
+                (
+                    Some("00-fonts.css"),
+                    "fonts/other.css?version=1#face",
+                    Missing
+                ),
+                (Some("00-fonts.css"), "fonts/日本.css", Missing),
+                (Some("00-fonts.css"), "fonts/single.css", Missing),
+                (Some("00-fonts.css"), "fonts/double.css", Missing),
+                (Some("00-fonts.css"), "../shared.css", OutsideOutput),
+            ]
+        );
+        assert!(
+            deck.css().find(first).unwrap() < deck.css().find(MathAssets::katex().css()).unwrap()
+        );
+        // `ordinary` already replaces the `..` import because OutsideOutput never consults the predicate.
+        let ordinary =
+            render_pptx_measure_document(&deck.check_stylesheet_imports_with(|_| true)).unwrap();
+        let filtered = render_pptx_measure_document(&missing).unwrap();
+        assert_eq!(
+            filtered,
+            ordinary
+                .replacen("fonts/missing.css", "data:text/css,", 1)
+                .replacen("fonts/other.css?version=1#face", "data:text/css,", 1)
+                .replacen("fonts/日本.css", "data:text/css,", 1)
+                .replacen("fonts/single.css", "data:text/css,", 1)
+                .replacen("fonts/double.css", "data:text/css,", 1)
+        );
+        assert_eq!(
+            missing.measurement_css(),
+            deck.css()
+                .replacen("fonts/missing.css", "data:text/css,", 1)
+                .replacen("fonts/other.css?version=1#face", "data:text/css,", 1)
+                .replacen("fonts/日本.css", "data:text/css,", 1)
+                .replacen("fonts/single.css", "data:text/css,", 1)
+                .replacen("fonts/double.css", "data:text/css,", 1)
+                .replacen("../shared.css", "data:text/css,", 1)
+        );
+        assert!(filtered.contains("@import 'fonts/present.css';"));
+        assert!(filtered.contains("@import url(https://example.com/network.css);"));
+        assert!(filtered.contains("@import 'data:text/css,' layer(shared) screen;"));
+        assert!(
+            filtered.contains(first),
+            "later ignored import must stay byte-identical"
+        );
+        assert!(filtered.contains(r#"content: "<\/style>";"#));
+    }
+
+    #[test]
     fn static_emphasis_css_covers_code_in_non_code_slot() {
         let layout = parse_layout(
             "snippet",
@@ -8933,7 +9278,8 @@ Paragraph after heading.
     }
 
     fn assert_pptx_measure_preserves_html(deck: &Deck<Rendered>) {
-        let document = render_pptx_measure_document(deck).unwrap();
+        let document =
+            render_pptx_measure_document(&deck.check_stylesheet_imports_with(|_| true)).unwrap();
         let body = pptx_measure_slide_body(&document);
         let measured = body
             .strip_prefix("  <div class=\"peitho-slide-wrap\">")
@@ -9095,7 +9441,8 @@ Paragraph after heading.
     #[test]
     fn pptx_measure_deleted_slots_preserve_structure_and_containing_block() {
         let deck = render_checked_deck_with_layout("# T", title_body_layout());
-        let document = render_pptx_measure_document(&deck).unwrap();
+        let document =
+            render_pptx_measure_document(&deck.check_stylesheet_imports_with(|_| true)).unwrap();
         assert!(document.contains(".peitho-slide { transform: scale(1); }"));
         let records = pptx_page_records(&document);
         assert_eq!(
@@ -9114,7 +9461,8 @@ Paragraph after heading.
             "# Table\n\n| Head |\n| --- |\n| Cell |\n",
             title_body_layout(),
         );
-        let document = render_pptx_measure_document(&deck).unwrap();
+        let document =
+            render_pptx_measure_document(&deck.check_stylesheet_imports_with(|_| true)).unwrap();
         let records = pptx_page_records(&document);
         assert_eq!(
             records[0]["slots"][1]["tables"],
@@ -9126,7 +9474,8 @@ Paragraph after heading.
     #[test]
     fn pptx_measure_page_records_distinguish_deleted_and_reveal_hidden_slots() {
         let deck = render_checked_deck_with_layout("---\npublic_reveal: steps\n---\n# Reveal\n\n::: {reveal}\n\nFuture.\n\n:::\n\n---\n# Plain\n\n---\n# Emphasis\n\n```rust {|1@2|2@1}\nlet a = 1;\nlet b = 2;\n```", title_body_code_layout());
-        let document = render_pptx_measure_document(&deck).unwrap();
+        let document =
+            render_pptx_measure_document(&deck.check_stylesheet_imports_with(|_| true)).unwrap();
         let records = pptx_page_records(&document);
         assert_eq!(
             records
@@ -9264,7 +9613,7 @@ if (window.task7Scenario === "canvas-error") {
 }
 </script></section>"#).unwrap();
         let deck = render_checked_deck_with_layout("---\npublic_reveal: steps\npage_numbers: current\n---\n<!-- {\"key\":\"slide\"} -->\n::: {reveal}\n\nFirst.\n\nSecond.\n\n:::\n", layout);
-        render_pptx_measure_document(&deck).unwrap()
+        render_pptx_measure_document(&deck.check_stylesheet_imports_with(|_| true)).unwrap()
     }
 
     #[test]
@@ -9295,7 +9644,8 @@ p::after { content: "日本語 </style></STYLE></StYlE></stylemore> </styling> <
 p::after { content: "日本語 <\/style><\/STYLE><\/StYlE><\/stylemore> </styling> </stylé> <\/style>"; }"#;
         let deck =
             render_checked_deck_with_layout_and_css("# Title\n\nBody", title_body_layout(), css);
-        let html = render_pptx_measure_document(&deck).unwrap();
+        let html =
+            render_pptx_measure_document(&deck.check_stylesheet_imports_with(|_| true)).unwrap();
         assert!(html.contains(&format!(
             "  <style>\n{expected_css}\n  </style>\n  <title>Peitho PPTX Measurement</title>"
         )));
@@ -9333,7 +9683,8 @@ p::after { content: "日本語 <\/style><\/STYLE><\/StYlE><\/stylemore> </stylin
         let pdf = render_pdf_document(&rendered);
         let lint = render_lint_document(&rendered);
         let scroll = render_scroll_document(&rendered, Some("Measure"), None);
-        let html = render_pptx_measure_document(&rendered).unwrap();
+        let html = render_pptx_measure_document(&rendered.check_stylesheet_imports_with(|_| true))
+            .unwrap();
         let slide = pptx_measure_slide_body(&html);
         assert_eq!(rendered.slides()[0].html(), ordinary);
         assert_eq!(render_pdf_document(&rendered), pdf);
@@ -9387,8 +9738,13 @@ p::after { content: "日本語 <\/style><\/STYLE><\/StYlE><\/stylemore> </stylin
             &format!("---\npublic_reveal: final\n---\n{body}"),
             layout,
         );
-        let final_html = render_pptx_measure_document(&final_mode).unwrap();
-        assert_eq!(render_pptx_measure_document(&omitted).unwrap(), final_html);
+        let final_html =
+            render_pptx_measure_document(&final_mode.check_stylesheet_imports_with(|_| true))
+                .unwrap();
+        assert_eq!(
+            render_pptx_measure_document(&omitted.check_stylesheet_imports_with(|_| true)).unwrap(),
+            final_html
+        );
         assert_eq!(
             pptx_page_records(&final_html),
             serde_json::json!([{"key":"slide-1","step":1,"slots":[{"name":"title","empty":false},{"name":"body","empty":false},{"name":"code","empty":false},{"name":"unused","empty":true}]}])
@@ -9399,7 +9755,8 @@ p::after { content: "日本語 <\/style><\/STYLE><\/StYlE><\/stylemore> </stylin
     #[test]
     fn pptx_measure_inline_single_fragment_uses_comments() {
         let rendered = render_checked_deck_with_layout("# One *heading*", title_body_layout());
-        let html = render_pptx_measure_document(&rendered).unwrap();
+        let html = render_pptx_measure_document(&rendered.check_stylesheet_imports_with(|_| true))
+            .unwrap();
         let body = pptx_measure_slide_body(&html);
         assert!(
             body.contains("<!--peitho-frag title:0-->One <em>heading</em><!--peitho-frag-->"),
@@ -9418,7 +9775,7 @@ p::after { content: "日本語 <\/style><\/STYLE><\/StYlE><\/stylemore> </stylin
             "# T\n\n```rust {|1|2}\nlet a = 1;\nlet b = 2;\n```",
         ] {
             let rendered = render_checked_deck_with_layout(source, title_body_code_layout());
-            let html = render_pptx_measure_document(&rendered).unwrap();
+            let html = render_pptx_measure_document(&rendered.check_stylesheet_imports_with(|_| true)).unwrap();
             let body = pptx_measure_slide_body(&html).strip_prefix("  <div class=\"peitho-slide-wrap\">").unwrap().strip_suffix("</div>\n").unwrap();
             let slide = &rendered.slides()[0];
             let stripped = strip_pptx_measure_annotations(body);
@@ -9430,7 +9787,8 @@ p::after { content: "日本語 <\/style><\/STYLE><\/StYlE><\/stylemore> </stylin
     fn pptx_measure_joined_lists_footnotes_code_and_table_keep_their_roots() {
         let source = "# T\n\n::: {slot=body}\n\n- first\n\n:::\n\n::: {slot=body}\n\n- second\n  - nested\n\n:::\n\nClaim[^n].\n\n[^n]: Note.\n\n| H |\n| - |\n| C |\n\n```rust title=main.rs\nlet x = 1;\n```\n\n```text\nnext\n```";
         let rendered = render_checked_deck_with_layout(source, title_body_code_layout());
-        let html = render_pptx_measure_document(&rendered).unwrap();
+        let html = render_pptx_measure_document(&rendered.check_stylesheet_imports_with(|_| true))
+            .unwrap();
         let body = pptx_measure_slide_body(&html);
         assert_eq!(
             body.matches("<ul>").count(),
@@ -9456,7 +9814,8 @@ p::after { content: "日本語 <\/style><\/STYLE><\/StYlE><\/stylemore> </stylin
     fn pptx_measure_bootstrap_is_early_scoped_and_preserves_terminal_errors() {
         let layout = parse_layout("script", r#"<section><slot name="body" accepts="blocks" arity="0..*"></slot><script>window.layoutRan = true;</script></section>"#).unwrap();
         let rendered = render_checked_deck_with_layout("Body.", layout);
-        let html = render_pptx_measure_document(&rendered).unwrap();
+        let html = render_pptx_measure_document(&rendered.check_stylesheet_imports_with(|_| true))
+            .unwrap();
         let listener = html.find("window.addEventListener(\"error\"").unwrap();
         let rejection = html
             .find("window.addEventListener(\"unhandledrejection\"")
@@ -9500,7 +9859,8 @@ p::after { content: "日本語 <\/style><\/STYLE><\/StYlE><\/stylemore> </stylin
             rendered.slides()[0].html(),
             r#"<section data-slide-key="empty" data-empty-slots="a c i l t z" class="peitho-slide"></section>"#
         );
-        let html = render_pptx_measure_document(&rendered).unwrap();
+        let html = render_pptx_measure_document(&rendered.check_stylesheet_imports_with(|_| true))
+            .unwrap();
         let body = pptx_measure_slide_body(&html);
         assert!(!body.contains("<slot"));
         assert!(!body.contains("data-peitho-slot="));
@@ -9581,7 +9941,8 @@ p::after { content: "日本語 <\/style><\/STYLE><\/StYlE><\/stylemore> </stylin
             &LayoutAssets::default(),
         )
         .unwrap();
-        let html = render_pptx_measure_document(&rendered).unwrap();
+        let html = render_pptx_measure_document(&rendered.check_stylesheet_imports_with(|_| true))
+            .unwrap();
         let body = pptx_measure_slide_body(&html);
         for id in ["body:0", "body:1", "body:2", "image:0", "image:1"] {
             let prefix = format!(r#"data-peitho-frag="{id}""#);
@@ -9629,7 +9990,8 @@ p::after { content: "日本語 <\/style><\/STYLE><\/StYlE><\/stylemore> </stylin
         .unwrap();
         drop(highlighter);
         drop(dir);
-        let html = render_pptx_measure_document(&rendered).unwrap();
+        let html = render_pptx_measure_document(&rendered.check_stylesheet_imports_with(|_| true))
+            .unwrap();
         let body = pptx_measure_slide_body(&html);
         assert!(body.contains(r#"src="assets/0123456789abcdef-static.svg""#));
         assert_eq!(
@@ -9673,7 +10035,8 @@ p::after { content: "日本語 <\/style><\/STYLE><\/StYlE><\/stylemore> </stylin
             &LayoutAssets::default(),
         )
         .unwrap();
-        let error = render_pptx_measure_document(&rendered).unwrap_err();
+        let error = render_pptx_measure_document(&rendered.check_stylesheet_imports_with(|_| true))
+            .unwrap_err();
         assert!(error.message.contains("slide 'broken'"), "{error}");
         assert!(error.message.contains("slot 'body'"), "{error}");
         assert!(error.message.contains("fragment 'body:0'"), "{error}");
@@ -10798,6 +11161,10 @@ p::after { content: "日本語 <\/style><\/STYLE><\/StYlE><\/stylemore> </stylin
     }
 
     fn render_checked_with_css(checked: Deck<Checked>, theme_css: &str) -> Deck<Rendered> {
+        render_checked_with_theme(checked, ThemeCss::new(theme_css.to_owned()))
+    }
+
+    fn render_checked_with_theme(checked: Deck<Checked>, theme_css: ThemeCss) -> Deck<Rendered> {
         let (resolved, assets) = crate::phase::resolve_image_paths(checked, |request| {
             panic!(
                 "unexpected image resolver call for {} on slide {}",
@@ -10810,7 +11177,7 @@ p::after { content: "日本語 <\/style><\/STYLE><\/StYlE><\/stylemore> </stylin
         render_deck(
             resolved,
             &crate::highlight::Highlighter::defaults(),
-            ThemeCss::new(theme_css.to_owned()),
+            theme_css,
             EditAnnotations::Off,
             &LayoutAssets::default(),
         )

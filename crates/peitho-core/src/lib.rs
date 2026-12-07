@@ -64,7 +64,7 @@ pub use parser::{
 };
 pub use phase::{
     require_checked_for_render, resolve_image_paths, AssetPath, Checked, Deck, DeckLang,
-    ImageRequest, Mapped, Rendered,
+    ImageRequest, Mapped, Rendered, StylesheetImportReason, UnavailableStylesheetImports,
 };
 pub use present_config::{present_config_json, PresentConfig};
 pub use rehearsal::{
@@ -73,13 +73,23 @@ pub use rehearsal::{
 };
 pub use render::{
     find_private_annotation, render_deck, render_distribution_index, render_lint_document,
-    render_pdf_document, render_pptx_measure_document, render_present_index,
-    render_presenter_index, render_preview_error_index, render_preview_index, render_remote_index,
-    render_scroll_document, render_slide_capture_document, EditAnnotations, PrivateAnnotationHit,
-    ScrollOg, EDIT_COMMENT_PREFIX,
+    render_pdf_document, render_present_index, render_presenter_index, render_preview_error_index,
+    render_preview_index, render_remote_index, render_scroll_document,
+    render_slide_capture_document, EditAnnotations, PrivateAnnotationHit, ScrollOg,
+    EDIT_COMMENT_PREFIX,
 };
 pub use slide_source::{slide_sources_json, SlideSources};
 pub use theme::{build_theme_css, theme_fonts, CssFile, OverrideKeys, ThemeCss, ThemeFontAsset};
+
+#[cfg(not(test))]
+pub use render::render_pptx_measure_document;
+
+// Keep the existing attested capture unit test's call unchanged. Production
+// callers must supply the deck-bound check result to the renderer.
+#[cfg(test)]
+fn render_pptx_measure_document(deck: &Deck<Rendered>) -> Result<String> {
+    render::render_pptx_measure_document(&deck.check_stylesheet_imports_with(|_| true))
+}
 
 /// ```compile_fail
 /// use peitho_core::*;

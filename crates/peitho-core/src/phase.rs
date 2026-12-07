@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
@@ -14,7 +15,7 @@ use crate::{
     error::{BuildError, ErrorKind, Result},
     layout::Layout,
     math::MathAssets,
-    theme::OverrideKeys,
+    theme::{OverrideKeys, StylesheetImport},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -706,8 +707,55 @@ pub struct Rendered {
     slides: Vec<RenderedSlide>,
     css: String,
     font_scope_css: String,
+    stylesheet_imports: Vec<StylesheetImport>,
     math_assets: Option<MathAssets>,
     render_resources: crate::render::RenderResources,
+}
+
+/// Why a checked relative stylesheet import is not part of the output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StylesheetImportReason {
+    /// The in-root URL names a directory or an absent target.
+    Missing,
+    /// The path escapes the output root; it may still load when served.
+    OutsideOutput,
+}
+
+/// Relative stylesheet imports missing from or pointing outside one deck's output.
+/// Only core can construct this result; its borrow binds measurement to that deck.
+#[derive(Debug)]
+pub struct UnavailableStylesheetImports<'deck> {
+    deck: &'deck Deck<Rendered>,
+    imports: Vec<(&'deck StylesheetImport, StylesheetImportReason)>,
+}
+
+impl UnavailableStylesheetImports<'_> {
+    pub fn iter(&self) -> impl Iterator<Item = (Option<&str>, &str, StylesheetImportReason)> {
+        self.imports
+            .iter()
+            .map(|(import, reason)| (import.file_name.as_deref(), import.url.as_str(), *reason))
+    }
+
+    pub(crate) fn deck(&self) -> &Deck<Rendered> {
+        self.deck
+    }
+
+    /// Use empty stylesheets for either reason, preserving layers and conditions.
+    pub(crate) fn measurement_css(&self) -> Cow<'_, str> {
+        let css = self.deck.css();
+        if self.imports.is_empty() {
+            return Cow::Borrowed(css);
+        }
+        let mut measurement = String::with_capacity(css.len());
+        let mut offset = 0;
+        for (import, _) in &self.imports {
+            measurement.push_str(&css[offset..import.url_range.start]);
+            measurement.push_str("data:text/css,");
+            offset = import.url_range.end;
+        }
+        measurement.push_str(&css[offset..]);
+        Cow::Owned(measurement)
+    }
 }
 
 impl<P> Deck<P> {
@@ -1074,6 +1122,7 @@ impl Deck<Rendered> {
         slides: Vec<RenderedSlide>,
         css: String,
         font_scope_css: String,
+        stylesheet_imports: Vec<StylesheetImport>,
         math_assets: Option<MathAssets>,
         render_resources: crate::render::RenderResources,
     ) -> Self {
@@ -1083,6 +1132,7 @@ impl Deck<Rendered> {
                 slides,
                 css,
                 font_scope_css,
+                stylesheet_imports,
                 math_assets,
                 render_resources,
             },
@@ -1101,6 +1151,74 @@ impl Deck<Rendered> {
         &self.phase.css
     }
 
+    /// Check leading theme imports against the output root after assets are written.
+    /// Only relative path URLs are judged, using `output_root.join(path).is_file()`.
+    /// Trim ASCII C0 controls and space from the whole URL, preserving path whitespace.
+    /// Path parts are percent-decoded after excluding query and fragment suffixes.
+    /// Malformed escapes, encoded separators, and non-UTF-8 paths stay unjudged.
+    /// Relative paths are normalized; root escapes are `OutsideOutput` without I/O.
+    /// Directory URLs are `Missing` without I/O unless they escape the root.
+    ///
+    /// External callers cannot substitute an arbitrary existence predicate.
+    ///
+    /// ```compile_fail
+    /// use peitho_core::{Deck, Rendered};
+    /// fn unchecked_imports(deck: &Deck<Rendered>) {
+    ///     deck.check_stylesheet_imports(|_| true);
+    /// }
+    /// ```
+    ///
+    /// ```compile_fail
+    /// use peitho_core::{Deck, Rendered};
+    /// fn unchecked_imports(deck: &Deck<Rendered>) {
+    ///     deck.check_stylesheet_imports_with(|_| true);
+    /// }
+    /// ```
+    pub fn check_stylesheet_imports(&self, output_root: &Path) -> UnavailableStylesheetImports<'_> {
+        self.check_stylesheet_imports_with(|path| output_root.join(path).is_file())
+    }
+
+    pub(crate) fn check_stylesheet_imports_with(
+        &self,
+        exists: impl Fn(&str) -> bool,
+    ) -> UnavailableStylesheetImports<'_> {
+        let imports = self
+            .phase
+            .stylesheet_imports
+            .iter()
+            .filter_map(|import| {
+                let url = import.url.trim_matches(|ch| ch <= '\u{20}');
+                let path = url.split(['?', '#']).next().unwrap_or("");
+                if !crate::layout::is_deck_relative_reference(path) || !has_only_plain_escapes(path)
+                {
+                    return None;
+                }
+                let names_directory = matches!(path.rsplit('/').next(), Some("" | "." | ".."));
+                let Ok(path) = percent_encoding::percent_decode_str(path).decode_utf8() else {
+                    return None;
+                };
+                let mut components = Vec::new();
+                for component in path.split('/') {
+                    match component {
+                        "" | "." => {}
+                        ".." => {
+                            if components.pop().is_none() {
+                                return Some((import, StylesheetImportReason::OutsideOutput));
+                            }
+                        }
+                        _ => components.push(component),
+                    }
+                }
+                (names_directory || !exists(&components.join("/")))
+                    .then_some((import, StylesheetImportReason::Missing))
+            })
+            .collect();
+        UnavailableStylesheetImports {
+            deck: self,
+            imports,
+        }
+    }
+
     /// CSS that present and preview promote from shadow roots to document scope.
     pub fn font_scope_css(&self) -> &str {
         &self.phase.font_scope_css
@@ -1113,6 +1231,20 @@ impl Deck<Rendered> {
     pub(crate) fn render_resources(&self) -> &crate::render::RenderResources {
         &self.phase.render_resources
     }
+}
+
+/// Require valid percent escapes that do not encode path separators.
+fn has_only_plain_escapes(path: &str) -> bool {
+    path.as_bytes()
+        .split(|byte| *byte == b'%')
+        .skip(1)
+        .all(|part| {
+            part.get(..2).is_some_and(|hex| {
+                hex.iter().all(u8::is_ascii_hexdigit)
+                    && !hex.eq_ignore_ascii_case(b"2f")
+                    && !hex.eq_ignore_ascii_case(b"5c")
+            })
+        })
 }
 
 /// ```compile_fail

@@ -21,6 +21,7 @@ lol_html = "2"
 merman = { version = "0.7", features = ["render"] }
 miette = "7"
 png = "0.18.1"
+percent-encoding = "2.3.2"
 predicates = "3"
 pulldown-cmark = "0.13"
 qrcodegen = "1.8"

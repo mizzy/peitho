@@ -268,9 +268,26 @@ nothing else:
 All three sit next to the emitted `peitho.css`, which is what makes the
 relative URL above resolve.
 
-Peitho does not scan CSS for `url()`, so no other reference is resolved,
-copied, or checked. A stylesheet that names an image directly leaves nothing
-in the output to point at:
+Peitho checks only the theme CSS's leading `@import` statements with relative
+path URLs against the output root. Missing targets and paths outside the output
+produce a warning naming the CSS file and URL; PPTX export skips them. The
+imports remain in `peitho.css`: browsers ignore missing targets, and outside
+paths load only where those paths are served.
+
+Paths ending in `/`, `/.`, or `/..` name directories and are reported as missing
+unless they point outside the output.
+
+Imports nested inside an imported stylesheet are unchecked. Other unchecked
+forms include CSS-escaped URLs, rooted paths (`/x.css`), network/scheme URLs,
+query/fragment-only URLs, malformed percent escapes, non-UTF-8 paths, and
+encoded separators (`%2F`/`%5C`, any case). This list is not exhaustive: any
+import whose URL the prelude scanner does not read as a plain path is unchecked,
+including CSS escapes, unquoted `url()` values containing whitespace, quotes,
+or parentheses, and `var()`. Missing targets in these other forms can still make
+`export pptx` fail with "Unable to load STYLE" without a warning.
+
+Other CSS `url()` references are not resolved, copied, or checked. A stylesheet
+that names an image directly leaves nothing in the output to point at:
 
 ```css
 /* Not resolved: the file is never copied, and the build does not warn. */

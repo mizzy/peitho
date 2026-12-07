@@ -718,6 +718,10 @@ where everything landed, and writes PowerPoint shapes at those positions, so
 the layout HTML and CSS stay the only design source: there is no PowerPoint
 template to maintain.
 
+If a leading theme `@import` has a relative target that is missing or points
+outside the output, Peitho warns and skips it during PPTX export, allowing the
+export to succeed.
+
 What you can edit in PowerPoint:
 
 - Slot text, lists, and code blocks are text boxes. The first text of each slot

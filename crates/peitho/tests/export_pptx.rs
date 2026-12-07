@@ -9,12 +9,45 @@ use std::{
     time::{Duration, Instant},
 };
 
-use assert_cmd::Command;
+use assert_cmd::{assert::OutputAssertExt, Command};
 use peitho_core::manifest::{Manifest, ManifestSlide};
 use predicates::prelude::*;
 use tempfile::tempdir;
 
 mod util;
+
+#[test]
+#[ignore = "requires real Chrome"]
+fn export_pptx_warns_once_for_missing_stylesheet_import_and_succeeds() {
+    let Some(chrome) = util::test_chrome_path() else {
+        println!("skipping missing stylesheet import test: Chrome not found");
+        return;
+    };
+    let dir = tempdir().unwrap();
+    util::copy_deck_dir(&util::workspace_root().join("examples/keynote"), dir.path());
+    fs::write(
+        dir.path().join("css/00-missing.css"),
+        r#"@import url("fonts/missing/index.css") layer(fonts);"#,
+    )
+    .unwrap();
+
+    let output = Command::cargo_bin("peitho")
+        .unwrap()
+        .current_dir(dir.path())
+        .env("PEITHO_CHROME_PATH", chrome)
+        .args(["export", "pptx"])
+        .output()
+        .unwrap();
+    util::remove_retained_workspace_if_failed(&output);
+    output.assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "warning: 00-missing.css imports \"fonts/missing/index.css\", which is not a file in the output; browsers ignore it and PPTX export skips it",
+        ).count(1));
+    assert!(fs::read(dir.path().join("deck.pptx"))
+        .unwrap()
+        .starts_with(b"PK"));
+}
 
 #[path = "util/pptx_visual.rs"]
 mod pptx_visual;
@@ -2606,7 +2639,8 @@ fn with_plain_page<T>(
     let document = dir.path().join("plain.html");
     fs::write(
         &document,
-        peitho_core::render_pptx_measure_document(deck).unwrap(),
+        peitho_core::render_pptx_measure_document(&deck.check_stylesheet_imports(dir.path()))
+            .unwrap(),
     )
     .unwrap();
     let profile = dir.path().join("profile");
@@ -2681,7 +2715,11 @@ h1 { margin:0 0 24px; font:32px/40px sans-serif; }
 
 #[test]
 fn export_pptx_annotation_fixture_has_exact_fragment_annotations() {
-    let html = peitho_core::render_pptx_measure_document(&annotation_fixture()).unwrap();
+    let dir = tempdir().unwrap();
+    let html = peitho_core::render_pptx_measure_document(
+        &annotation_fixture().check_stylesheet_imports(dir.path()),
+    )
+    .unwrap();
     let mut attributes = Vec::new();
     let mut comments = Vec::new();
     lol_html::rewrite_str(

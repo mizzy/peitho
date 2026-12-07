@@ -3644,9 +3644,12 @@ fn pptx_raw_inline_html_href_is_encoded_at_the_relationship_boundary() {
 </section>"#,
         )],
     );
-    assert!(peitho_core::render_pptx_measure_document(&deck)
-        .unwrap()
-        .contains("href=\"https://x/?a|b\""));
+    let output = tempfile::tempdir().unwrap();
+    assert!(peitho_core::render_pptx_measure_document(
+        &deck.check_stylesheet_imports(output.path())
+    )
+    .unwrap()
+    .contains("href=\"https://x/?a|b\""));
     let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
     let results = m::capture_results(&plan);
     let captured = plan.complete(results).unwrap();
