@@ -633,6 +633,16 @@ Page size comes from the deck's [`resolution`](@/guide/frontmatter.md)
 frontmatter key when set. Export needs Chrome or Chromium, using the same
 discovery rules as `peitho lint` and `PEITHO_CHROME_PATH`.
 
+When Chrome fails during PDF or PowerPoint export, OG capture, lint, or an X
+screenshot embed, peitho keeps its working directory in the system temporary
+directory and reports it as `workspace kept at ...`. Chrome's own output is
+never printed with the error: when peitho captured it, it is saved to
+`chrome-stderr.log` in that directory, and the help names the file. Most of
+that log is routine Chrome logging unrelated to the failure, so start with
+what the help names first.
+Peitho does not delete kept directories; the operating system's temporary-file
+cleanup does.
+
 ### Scrollable HTML
 
 Export one scrollable HTML page with every slide:

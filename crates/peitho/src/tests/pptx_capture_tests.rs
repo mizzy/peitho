@@ -266,7 +266,7 @@ fn pptx_paragraph_columns_preserve_chrome_anchors() {
     let profile = tempfile::tempdir().unwrap();
     run_chrome_cdp_with_timeout(
         &chrome,
-        profile.path(),
+        KeptWorkspace::for_test(profile.path()),
         CHROME_ONE_SHOT_TIMEOUT,
         CdpExportKind::Pptx,
         |client, deadline| {
@@ -599,7 +599,7 @@ fn pptx_mixed_slots_preserve_chrome_frames_anchors_and_source_order() {
     let url = file_url(&workspace.path().join("index.html")).unwrap();
     run_chrome_cdp_with_timeout(
         &chrome,
-        profile.path(),
+        KeptWorkspace::for_test(profile.path()),
         CHROME_ONE_SHOT_TIMEOUT,
         CdpExportKind::Pptx,
         |client, deadline| {
@@ -1002,7 +1002,7 @@ fn pptx_tour_collapsed_header_rule_stays_native_on_both_facing_sides() {
     let url = file_url(&workspace.path().join("index.html")).unwrap();
     run_chrome_cdp_with_timeout(
         &chrome,
-        profile.path(),
+        KeptWorkspace::for_test(profile.path()),
         CHROME_ONE_SHOT_TIMEOUT,
         CdpExportKind::Pptx,
         |client, deadline| {
@@ -1131,7 +1131,7 @@ fn pptx_plan_dump() {
     let url = file_url(&out.join("index.html")).unwrap();
     run_chrome_cdp_with_timeout(
         &chrome,
-        profile.path(),
+        KeptWorkspace::for_test(profile.path()),
         CHROME_ONE_SHOT_TIMEOUT,
         CdpExportKind::Pptx,
         |client, deadline| {
@@ -1360,7 +1360,7 @@ pub(super) fn run_pixels() {
     let url = file_url(&workspace.path().join("index.html")).unwrap();
     run_chrome_cdp_with_timeout(
         &chrome,
-        profile.path(),
+        KeptWorkspace::for_test(profile.path()),
         CHROME_ONE_SHOT_TIMEOUT,
         CdpExportKind::Pptx,
         |client, deadline| capture_pixels(client, deadline, &artifacts, &url),
@@ -1864,7 +1864,7 @@ pub(super) fn run_capture_plan() {
     ));
     let url = file_url(&workspace.path().join("index.html")).unwrap();
     let profile = tempfile::tempdir().unwrap();
-    run_chrome_cdp_with_timeout(&chrome, profile.path(), CHROME_ONE_SHOT_TIMEOUT, CdpExportKind::Pptx, |client, deadline| {
+    run_chrome_cdp_with_timeout(&chrome, KeptWorkspace::for_test(profile.path()), CHROME_ONE_SHOT_TIMEOUT, CdpExportKind::Pptx, |client, deadline| {
         let ratio = artifacts.rendered.settings().aspect_ratio();
         let device_scale = 2.0;
         client.set_device_metrics(cdp::DeviceMetrics::new(ratio.width(), ratio.height(), device_scale)?, deadline)?;
@@ -1946,7 +1946,7 @@ pub(super) fn run_unloadable_font_probe() {
     .unwrap();
     let url = file_url(&workspace.path().join("index.html")).unwrap();
     let profile = tempfile::tempdir().unwrap();
-    run_chrome_cdp_with_timeout(&chrome, profile.path(), CHROME_ONE_SHOT_TIMEOUT, CdpExportKind::Pptx, |client, deadline| {
+    run_chrome_cdp_with_timeout(&chrome, KeptWorkspace::for_test(profile.path()), CHROME_ONE_SHOT_TIMEOUT, CdpExportKind::Pptx, |client, deadline| {
         let ratio = artifacts.rendered.settings().aspect_ratio();
         let device_scale = 2.0;
         client.set_device_metrics(cdp::DeviceMetrics::new(ratio.width(), ratio.height(), device_scale)?, deadline)?;
@@ -2126,7 +2126,7 @@ fn pptx_links_numbers_notes_preserve_chrome_facts_in_both_modes() {
         .unwrap();
         let profile = tempfile::tempdir().unwrap();
         let url = file_url(&workspace.path().join("index.html")).unwrap();
-        run_chrome_cdp_with_timeout(&chrome,profile.path(),CHROME_ONE_SHOT_TIMEOUT,CdpExportKind::Pptx,|client,deadline| {
+        run_chrome_cdp_with_timeout(&chrome,KeptWorkspace::for_test(profile.path()),CHROME_ONE_SHOT_TIMEOUT,CdpExportKind::Pptx,|client,deadline| {
             let ratio = artifacts.rendered.settings().aspect_ratio();
             client.set_device_metrics(cdp::DeviceMetrics::new(ratio.width(),ratio.height(),1.0)?,deadline)?;
             client.page_enable(deadline)?;

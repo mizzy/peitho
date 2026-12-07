@@ -217,6 +217,127 @@ fn present_cache_overlap_with_shell_override_is_refused_before_cleanup() {
 
 #[cfg(unix)]
 #[test]
+fn export_html_chrome_startup_failure_keeps_workspace_without_a_stderr_log() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("deck.md"), "# Source\n").unwrap();
+    let chrome = dir.path().join("non-executable-chrome");
+    fs::write(&chrome, "#!/bin/sh\nexit 23\n").unwrap();
+    fs::set_permissions(&chrome, fs::Permissions::from_mode(0o644)).unwrap();
+    let result = Command::cargo_bin("peitho")
+        .unwrap()
+        .current_dir(dir.path())
+        .env("PEITHO_CHROME_PATH", &chrome)
+        .env("NO_COLOR", "1")
+        .args([
+            "export",
+            "html",
+            "deck.md",
+            "--og-slide",
+            "1",
+            "--base-url",
+            "https://example.com/talk/",
+        ])
+        .assert();
+    let stderr = String::from_utf8_lossy(&result.get_output().stderr).into_owned();
+    let workspace = util::retained_workspace(&stderr);
+    let log_exists = workspace.join("chrome-stderr.log").exists();
+    let profile_exists = workspace.join("chrome-profile").is_dir();
+    util::remove_retained_workspace(&stderr);
+    result
+        .failure()
+        .stderr(predicate::str::contains(format!(
+            "failed to run Chrome at {} for ordered OG PNG capture",
+            chrome.display()
+        )))
+        .stderr(
+            predicate::str::contains(
+                "install Google Chrome or set PEITHO_CHROME_PATH=<absolute-path>",
+            )
+            .count(1),
+        )
+        .stderr(predicate::str::contains("workspace kept at"))
+        .stderr(predicate::str::contains("Chrome OG PNG export failed").not())
+        .stderr(predicate::str::contains("chrome-stderr.log").not());
+    assert!(!log_exists);
+    assert!(profile_exists);
+    assert!(!dir.path().join("html/og-capture.html").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn export_html_chrome_failure_keeps_only_profile_and_empty_stderr_log() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("deck.md"), "# Source\n").unwrap();
+    fs::create_dir(dir.path().join("css")).unwrap();
+    fs::write(
+        dir.path().join("css/theme.css"),
+        "@import url(missing.css);\n",
+    )
+    .unwrap();
+    let fake = dir.path().join("fake-chrome");
+    fs::write(
+        &fake,
+        r#"#!/bin/sh
+if [ -f "$PEITHO_TEST_CAPTURE" ]; then
+  printf present > "$PEITHO_TEST_CAPTURE_SEEN"
+fi
+exit 23
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    let result = Command::cargo_bin("peitho")
+        .unwrap()
+        .current_dir(dir.path())
+        .env("PEITHO_CHROME_PATH", &fake)
+        .env(
+            "PEITHO_TEST_CAPTURE",
+            dir.path().join("html/og-capture.html"),
+        )
+        .env("PEITHO_TEST_CAPTURE_SEEN", dir.path().join("capture-seen"))
+        .env("NO_COLOR", "1")
+        .args([
+            "export",
+            "html",
+            "deck.md",
+            "--og-slide",
+            "1",
+            "--base-url",
+            "https://example.com/talk/",
+        ])
+        .assert();
+    let stderr = String::from_utf8_lossy(&result.get_output().stderr).into_owned();
+    let workspace = util::retained_workspace(&stderr);
+    let log = fs::read(workspace.join("chrome-stderr.log"));
+    let mut entries = fs::read_dir(&workspace)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect::<Vec<_>>();
+    entries.sort();
+    util::remove_retained_workspace(&stderr);
+    result
+        .failure()
+        .stderr(predicate::str::contains("imports \"missing.css\"").count(1))
+        .stderr(predicate::str::contains("Chrome OG PNG export failed"))
+        .stderr(predicate::str::contains("og-capture.html").not())
+        .stderr(predicate::str::contains("chrome-stderr.log"))
+        .stderr(predicate::str::contains("workspace kept at"))
+        .stderr(predicate::str::contains("stderr:").not());
+    assert_eq!(log.unwrap(), b"");
+    assert_eq!(entries, ["chrome-profile", "chrome-stderr.log"]);
+    assert_eq!(
+        fs::read(dir.path().join("capture-seen")).unwrap(),
+        b"present"
+    );
+    assert!(workspace.starts_with(std::env::temp_dir()));
+    assert!(!dir.path().join("html/og-capture.html").exists());
+    assert!(!dir.path().join("html/og.png").exists());
+}
+
+#[cfg(unix)]
+#[test]
 fn export_html_reports_capture_cleanup_failure_as_warning() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempdir().unwrap();
@@ -233,7 +354,7 @@ exit 23
     .unwrap();
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
     let capture = dir.path().join("html/og-capture.html");
-    Command::cargo_bin("peitho")
+    let result = Command::cargo_bin("peitho")
         .unwrap()
         .current_dir(dir.path())
         .env("PEITHO_CHROME_PATH", &fake)
@@ -248,7 +369,9 @@ exit 23
             "--base-url",
             "https://example.com/talk/",
         ])
-        .assert()
+        .assert();
+    util::remove_retained_workspace(&String::from_utf8_lossy(&result.get_output().stderr));
+    result
         .failure()
         .stderr(predicate::str::contains(
             "warning: failed to remove temporary OG capture",
@@ -371,7 +494,7 @@ window.addEventListener("peitho:shadow-mounted", (event) => {{
         "---\naspect_ratio: 16:9\nresolution: 1280x720\n---\n# First\n\n---\n\n# Selected\n",
     )
     .unwrap();
-    Command::cargo_bin("peitho")
+    let result = Command::cargo_bin("peitho")
         .unwrap()
         .env("PEITHO_CHROME_PATH", chrome)
         .args(["export", "html"])
@@ -384,8 +507,9 @@ window.addEventListener("peitho:shadow-mounted", (event) => {{
             "--base-url",
             "HTTPS://Example.COM/talk?x=1#part",
         ])
-        .assert()
-        .success();
+        .assert();
+    util::remove_retained_workspace_if_failed(result.get_output());
+    result.success();
     assets.join().unwrap();
     let bytes = fs::read(out.join("og.png")).unwrap();
     let mut reader = png::Decoder::new(Cursor::new(bytes)).read_info().unwrap();
@@ -432,7 +556,7 @@ fn export_html_og_initialization_failure_never_writes_a_fresh_png() {
     fs::write(&deck, "# Broken\n").unwrap();
     fs::create_dir(&out).unwrap();
     fs::write(out.join("og.png"), b"previous PNG").unwrap();
-    Command::cargo_bin("peitho")
+    let result = Command::cargo_bin("peitho")
         .unwrap()
         .env("PEITHO_CHROME_PATH", chrome)
         .args(["export", "html"])
@@ -440,11 +564,15 @@ fn export_html_og_initialization_failure_never_writes_a_fresh_png() {
         .arg("-o")
         .arg(&out)
         .args(["--og-slide", "1", "--base-url", "https://example.com/"])
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains(
-            "OG layout initialization exploded",
-        ));
+        .assert();
+    let stderr = String::from_utf8_lossy(&result.get_output().stderr);
+    let workspace = util::retained_workspace(&stderr);
+    let log_exists = workspace.join("chrome-stderr.log").is_file();
+    util::remove_retained_workspace(&stderr);
+    assert!(log_exists);
+    result.failure().stderr(predicate::str::contains(
+        "OG layout initialization exploded",
+    ));
     assert_eq!(fs::read(out.join("og.png")).unwrap(), b"previous PNG");
     assert!(!out.join("og-capture.html").exists());
 }

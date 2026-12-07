@@ -13,13 +13,20 @@ fn export_error_report(error: miette::Report, kind: CdpExportKind) -> miette::Re
         kind,
     )
     .unwrap();
-    cdp_export_error(&mut process, error, kind)
+    let tmp = tempfile::tempdir().unwrap();
+    cdp_export_error(
+        &mut process,
+        error,
+        kind,
+        KeptWorkspace::for_test(tmp.path()),
+    )
 }
 
 #[cfg(unix)]
 #[test]
 fn cdp_export_error_waits_for_delayed_reader_eof_for_every_export_kind() {
     for kind in [CdpExportKind::Pdf, CdpExportKind::Og, CdpExportKind::Pptx] {
+        let tmp = tempfile::tempdir().unwrap();
         let mut child = std::process::Command::new("/bin/sh")
             .args(["-c", "exit 0"])
             .spawn()
@@ -41,13 +48,21 @@ fn cdp_export_error_waits_for_delayed_reader_eof_for_every_export_kind() {
             ));
         });
         let started = Instant::now();
-        let error = cdp_export_error(&mut process, miette::miette!("port timeout"), kind);
+        let error = cdp_export_error(
+            &mut process,
+            miette::miette!("port timeout"),
+            kind,
+            KeptWorkspace::for_test(tmp.path()),
+        );
         reader.join().unwrap();
         assert!(
-            error
-                .to_string()
-                .contains("stderr: fake chrome never published DevToolsActivePort"),
+            error.to_string().contains("caused by: port timeout"),
             "{error}"
+        );
+        assert!(!error.to_string().contains("stderr:"));
+        assert_eq!(
+            fs::read(tmp.path().join("chrome-stderr.log")).unwrap(),
+            b"fake chrome never published DevToolsActivePort\n"
         );
         assert!(
             started.elapsed() < Duration::from_secs(2),
@@ -60,6 +75,8 @@ fn cdp_export_error_waits_for_delayed_reader_eof_for_every_export_kind() {
 #[test]
 fn cdp_export_error_does_not_wait_for_a_descendant_to_close_stderr() {
     use std::os::unix::net::UnixStream;
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path().to_owned();
 
     // Model an inherited stderr pipe that stays open after Chrome is reaped.
     // Keep its writer here so the failure path can always be released and joined.
@@ -84,6 +101,7 @@ fn cdp_export_error_does_not_wait_for_a_descendant_to_close_stderr() {
             &mut process,
             miette::miette!(help = "keep the page still", "page did not settle"),
             CdpExportKind::Pptx,
+            KeptWorkspace::for_test(&workspace),
         );
         assert!(process.reaped);
         drop(process);
@@ -100,7 +118,11 @@ fn cdp_export_error_does_not_wait_for_a_descendant_to_close_stderr() {
     assert!(elapsed >= cdp::CHROME_STDERR_EOF_TIMEOUT, "{elapsed:?}");
     assert!(elapsed < bound, "{elapsed:?}");
     assert!(error.to_string().contains("page did not settle"));
-    assert!(error.to_string().contains("Chrome stderr before failure"));
+    assert!(!error.to_string().contains("Chrome stderr before failure"));
+    assert_eq!(
+        fs::read(tmp.path().join("chrome-stderr.log")).unwrap(),
+        b"Chrome stderr before failure\n"
+    );
     assert!(error
         .help()
         .unwrap()
@@ -112,9 +134,9 @@ fn cdp_export_error_does_not_wait_for_a_descendant_to_close_stderr() {
 #[test]
 fn cdp_export_errors_without_inner_help_keep_exact_export_help() {
     for (kind, expected) in [
-        (CdpExportKind::Pdf, "if an export workspace was kept, inspect its pdf.html and the Chrome stderr above"),
-        (CdpExportKind::Og, "inspect the Chrome stderr above; check the selected slide for layout script errors and fonts or images that failed to load"),
-        (CdpExportKind::Pptx, "if an export workspace was kept, inspect its pptx-measure.html, assets and the Chrome stderr above"),
+        (CdpExportKind::Pdf, "inspect pdf.html in the kept workspace\nChrome's own output is in chrome-stderr.log in the kept workspace; it also contains routine messages unrelated to the failure"),
+        (CdpExportKind::Og, "check the selected slide for layout script errors and fonts or images that failed to load\nChrome's own output is in chrome-stderr.log in the kept workspace; it also contains routine messages unrelated to the failure"),
+        (CdpExportKind::Pptx, "inspect pptx-measure.html and assets in the kept workspace\nChrome's own output is in chrome-stderr.log in the kept workspace; it also contains routine messages unrelated to the failure"),
     ] {
         let error = export_error_report(miette::miette!("capture failed"), kind);
         assert_eq!(error.help().unwrap().to_string(), expected);
@@ -125,9 +147,9 @@ fn cdp_export_errors_without_inner_help_keep_exact_export_help() {
 #[test]
 fn cdp_export_errors_prepend_inner_help_once_before_exact_export_help() {
     for (kind, expected) in [
-        (CdpExportKind::Pdf, "PDF flattening readiness must appear in data-peitho-pdf-flattened before the export deadline\nif an export workspace was kept, inspect its pdf.html and the Chrome stderr above"),
-        (CdpExportKind::Og, "OG capture readiness must appear in data-peitho-og-ready before the export deadline\ninspect the Chrome stderr above; check the selected slide for layout script errors and fonts or images that failed to load"),
-        (CdpExportKind::Pptx, "PPTX measurement readiness must appear in data-peitho-pptx-ready before the export deadline\nif an export workspace was kept, inspect its pptx-measure.html, assets and the Chrome stderr above"),
+        (CdpExportKind::Pdf, "PDF flattening readiness must appear in data-peitho-pdf-flattened before the export deadline\ninspect pdf.html in the kept workspace\nChrome's own output is in chrome-stderr.log in the kept workspace; it also contains routine messages unrelated to the failure"),
+        (CdpExportKind::Og, "OG capture readiness must appear in data-peitho-og-ready before the export deadline\ncheck the selected slide for layout script errors and fonts or images that failed to load\nChrome's own output is in chrome-stderr.log in the kept workspace; it also contains routine messages unrelated to the failure"),
+        (CdpExportKind::Pptx, "PPTX measurement readiness must appear in data-peitho-pptx-ready before the export deadline\ninspect pptx-measure.html and assets in the kept workspace\nChrome's own output is in chrome-stderr.log in the kept workspace; it also contains routine messages unrelated to the failure"),
     ] {
         let help = expected.split_once('\n').unwrap().0;
         let error = export_error_report(miette::miette!(help = help, "readiness timed out"), kind);
@@ -153,7 +175,7 @@ fn pptx_unsettled_page_error_keeps_location_and_explains_layout_mutations() {
     );
     let tmp = tempfile::tempdir().unwrap();
     let workspace = tmp.path().to_path_buf();
-    let error = keep_workspace_for_error(tmp, error);
+    let error = with_kept_workspace(tmp, |_| Err::<(), _>(error)).unwrap_err();
     let message = error.to_string();
     assert!(
         message.starts_with("Chrome PPTX export failed\ncaused by:"),
@@ -385,7 +407,7 @@ fn pptx_network_note_survives_measurement_capture_build_and_write_errors_as_one_
         .unwrap_err();
         let retained = tempfile::tempdir().unwrap();
         let retained_path = retained.path().to_owned();
-        let error = keep_workspace_for_error(retained, error);
+        let error = with_kept_workspace(retained, |_| Err::<(), _>(error)).unwrap_err();
         let report = render_diagnostic(&error);
         fs::remove_dir_all(retained_path).unwrap();
         let note = "note: deck: PPTX network activity did not stop within 20 seconds; in-flight URLs: \"https://example.test/pending\"; continuing with page measurement";
@@ -451,7 +473,8 @@ fn pptx_post_capture_failures_keep_location_and_workspace_without_blaming_chrome
     for (index, error) in errors.into_iter().enumerate() {
         let tmp = tempfile::tempdir().unwrap();
         let workspace = tmp.path().to_path_buf();
-        let error = keep_workspace_for_error(tmp, pptx_export_error(error));
+        let error =
+            with_kept_workspace(tmp, |_| Err::<(), _>(pptx_export_error(error))).unwrap_err();
         let message = error.to_string();
         assert!(
             message.starts_with("PPTX export failed\ncaused by:"),
@@ -668,7 +691,7 @@ fn pptx_located_errors_survive_export_and_retained_workspace_wrappers() {
         } else {
             (pptx_export_error(error), "PPTX export failed\ncaused by:")
         };
-        let error = keep_workspace_for_error(tmp, error);
+        let error = with_kept_workspace(tmp, |_| Err::<(), _>(error)).unwrap_err();
         assert_eq!(error.to_string().matches(&location.to_string()).count(), 1);
         assert!(error.to_string().starts_with(headline));
         if index == 0 {
