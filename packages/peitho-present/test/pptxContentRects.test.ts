@@ -80,6 +80,85 @@ it("matches the old Range list without selected inline containers, including blo
     ...elementRects.get(table)!, texts[3]
   ]);
   expect(rangeContentRects(range, isInlineContainer)).toEqual(old);
+  expect(rangeContentRects(range, () => false)).toEqual(old);
+});
+
+it("reuses one scratch Range for selected elements and text nodes", () => {
+  const { range } = fixture('<p style="display:block">ab</p><img style="display:inline">cd', "div");
+  const createRange = vi.spyOn(document, "createRange");
+  expect(rangeContentRects(range, () => false)).toEqual(Array.from(range.getClientRects()));
+  expect(createRange).toHaveBeenCalledTimes(1);
+});
+
+it("a selected inline SVG keeps its own box without reading child boxes or computed styles", () => {
+  const { content, range, elementRects, elementReads } = fixture("");
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  const bar = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+  svg.style.display = "inline";
+  svg.append(bar);
+  content.append(svg);
+  range.selectNode(svg);
+  elementRects.set(svg, [rect(0, 20, 40, 20)]);
+  elementRects.set(bar, [rect(10, 20, 5, 10)]);
+  const styles = vi.spyOn(window, "getComputedStyle");
+  expect(rangeContentRects(range, isInlineContainer)).toEqual(elementRects.get(svg));
+  expect(elementReads.mock.contexts).toEqual([svg]);
+  expect(styles).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["video", '<video style="display:inline"><source></video>'],
+  ["canvas", '<canvas style="display:inline">fallback</canvas>'],
+  ["object", '<object style="display:inline"><span style="display:inline">fallback</span></object>']
+])("a selected inline %s keeps its own box without reading child boxes or computed styles", (_, html) => {
+  const { content, range, elementRects, textRects, elementReads } = fixture(html);
+  const atomic = content.firstElementChild!;
+  const styles = vi.spyOn(window, "getComputedStyle");
+  expect(rangeContentRects(range, isInlineContainer)).toEqual([
+    ...elementRects.get(atomic)!, ...Array.from(textRects.values()).flat()
+  ]);
+  expect(elementReads.mock.contexts).toEqual([atomic]);
+  expect(styles).not.toHaveBeenCalled();
+});
+
+it("recognizes inline HTML containers using their own window's HTMLElement", () => {
+  const frame = document.createElement("iframe");
+  document.body.append(frame);
+  const view = frame.contentWindow!;
+  const span = view.document.createElement("span");
+  span.style.display = "inline";
+  span.textContent = "ab";
+  view.document.body.append(span);
+  expect(span).not.toBeInstanceOf(HTMLElement);
+  expect(isInlineContainer(span)).toBe(true);
+});
+
+it("an inline container under a boxed block is never passed to the predicate or style-read", () => {
+  const { content, range, elementRects, textRects, elementReads } = fixture(
+    '<div style="display:block"><span style="display:inline">ab</span></div>', "div");
+  const block = content.firstElementChild!;
+  const predicate = vi.fn(isInlineContainer);
+  const styles = vi.spyOn(window, "getComputedStyle");
+  expect(rangeContentRects(range, predicate)).toEqual([
+    ...elementRects.get(block)!, ...Array.from(textRects.values()).flat()
+  ]);
+  expect(elementReads.mock.contexts).toEqual([block]);
+  expect(predicate.mock.calls).toEqual([[block]]);
+  expect(styles.mock.calls).toEqual([[block]]);
+});
+
+it("hands over from a boxed block to a skipped sibling inline container while retaining its text", () => {
+  const { content, range, elementRects, textRects, elementReads } = fixture(
+    '<div style="display:block"><span style="display:inline">ab</span></div>'
+    + '<code style="display:inline"><em style="display:inline">cd</em></code>', "div");
+  const block = content.firstElementChild!;
+  const code = content.lastElementChild!;
+  const predicate = vi.fn(isInlineContainer);
+  expect(rangeContentRects(range, predicate)).toEqual([
+    ...elementRects.get(block)!, ...Array.from(textRects.values()).flat()
+  ]);
+  expect(elementReads.mock.contexts).toEqual([block]);
+  expect(predicate.mock.calls).toEqual([[block], [code]]);
 });
 
 it.each([false, true])("measurement probes ignore an inline container's changing rect count (inlineSlot=%s)", (inlineSlot) => {
@@ -148,8 +227,8 @@ it.each([
   ["br", '<br style="display:inline">'],
   ["img", '<img style="display:inline">'],
   ["span", '<span style="display:inline-block">atomic</span>']
-])("both guards compare a %s directly inside a skipped inline container", (tag, html) => {
-  const { slide, content, range, guard, elementRects } = fixture(
+])("both guards ignore a %s directly inside a skipped inline container but still compare its text", (tag, html) => {
+  const { slide, content, range, guard, elementRects, elementReads, textRects } = fixture(
     `<code style="display:inline"><span style="display:inline">ab</span>${html}<span style="display:inline">cd</span></code>`);
   const child = content.querySelector(`code > ${tag}${tag === "span" ? '[style="display:inline-block"]' : ""}`)!;
   elementRects.set(child, [rect(20, 20, 5, 10)]);
@@ -157,8 +236,14 @@ it.each([
   recordCaptureGuard(page, "code", range);
   expect(() => guard(() => {
     elementRects.set(child, [rect(20, 20 + 1 / 64, 5, 10)]);
+  })).not.toThrow();
+  expect(() => checkCaptureGeometry(page)).not.toThrow();
+  expect(elementReads.mock.contexts).not.toContain(child);
+  expect(() => guard(() => {
+    textRects.set(textRects.keys().next().value!, [rect(0, 20 + 1 / 64, 20, 10)]);
   })).toThrow("measurement probe changed layout");
   expect(() => checkCaptureGeometry(page)).toThrow(expect.objectContaining({ name: "PptxCaptureLayoutError" }));
+  expect(elementReads.mock.contexts).not.toContain(child);
 });
 
 it("measurement probes still ignore inserted zero-size probe rects and return the reading", () => {
@@ -195,7 +280,20 @@ it.each(["element", "range"] as const)("capture checks reuse recorded inline dec
   expect(styles).not.toHaveBeenCalled();
 });
 
-it("capture rejects an inline container inserted into a guarded range after recording", () => {
+it("capture rejects a top-level inline container inserted into a guarded range after recording", () => {
+  const { slide, content, range, elementRects, elementReads } = fixture();
+  const page = recordedPage(slide);
+  recordCaptureGuard(page, "code", range);
+  const inserted = document.createElement("span");
+  inserted.style.display = "inline";
+  inserted.append(document.createComment("inserted"));
+  elementRects.set(inserted, [rect(20, 20, 5, 10)]);
+  content.insertBefore(inserted, content.querySelector("code"));
+  expect(() => checkCaptureGeometry(page)).toThrow(expect.objectContaining({ name: "PptxCaptureLayoutError" }));
+  expect(elementReads.mock.contexts).toContain(inserted);
+});
+
+it("capture suppresses an element inserted inside a recorded skipped inline container", () => {
   const { slide, content, range, elementRects, elementReads } = fixture();
   const page = recordedPage(slide);
   recordCaptureGuard(page, "code", range);
@@ -204,8 +302,8 @@ it("capture rejects an inline container inserted into a guarded range after reco
   inserted.append(document.createComment("inserted"));
   elementRects.set(inserted, [rect(20, 20, 5, 10)]);
   content.querySelector("code")!.insertBefore(inserted, content.querySelector("span"));
-  expect(() => checkCaptureGeometry(page)).toThrow(expect.objectContaining({ name: "PptxCaptureLayoutError" }));
-  expect(elementReads.mock.contexts).toContain(inserted);
+  expect(() => checkCaptureGeometry(page)).not.toThrow();
+  expect(elementReads.mock.contexts).not.toContain(inserted);
 });
 
 it("capture keeps the recorded inline decision when computed display later changes", () => {
@@ -246,7 +344,7 @@ it("capture rejects changed text rect counts with unchanged distinct tops", () =
   expect(() => checkCaptureGeometry(page)).toThrow(expect.objectContaining({ name: "PptxCaptureLayoutError" }));
 });
 
-it("capture expands nested inline containers to text and replacement boxes in document order", () => {
+it("capture keeps only text rects under skipped nested inline containers in document order", () => {
   const { slide, content, range, elementRects, elementReads } = fixture(
     '<code style="display:inline"><span style="display:inline"><em style="display:inline">ab</em></span>'
     + '<!--ignored--><br style="display:inline"><span style="display:inline">cd</span></code>'
@@ -255,10 +353,8 @@ it("capture expands nested inline containers to text and replacement boxes in do
   elementRects.set(br, [rect(20, 20, 5, 10), rect(0, 30, 5, 10)]);
   const page = recordedPage(slide);
   recordCaptureGuard(page, "code", range);
-  expect(page.guards[0].before).toEqual([
-    [0, 20, 20, 10], [20, 20, 5, 10], [0, 30, 5, 10], [20, 20, 20, 10]
-  ]);
-  expect(elementReads.mock.contexts).toEqual([br]);
+  expect(page.guards[0].before).toEqual([[0, 20, 20, 10], [20, 20, 20, 10]]);
+  expect(elementReads.mock.contexts).toEqual([]);
 });
 
 it.each(["same text", "different texts"])("capture clamps selected text offsets within %s", (end) => {

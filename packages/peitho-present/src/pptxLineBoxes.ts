@@ -1,4 +1,7 @@
 import type { FragmentRasterReason } from "../../../bindings/FragmentRasterReason";
+
+export const NON_TEXT = "svg,canvas,video,audio,iframe,object,embed,input,select,textarea,button,progress,meter,img,picture";
+
 /** Out-of-flow probes read line-box static positions at direct-child segment edges. */
 export type ParagraphSource = { element: Element; nodes: Node[]; range?: Range; code: boolean };
 export type LineBox = { top: number; bottom: number; linePitchPx: number };
@@ -103,41 +106,37 @@ function segment({ source }: LineBoxInput, context: Context): InspectedSegment {
 }
 
 export function isInlineContainer(element: Element): boolean {
-  return element.ownerDocument.defaultView!.getComputedStyle(element).display === "inline" && element.hasChildNodes();
+  const view = element.ownerDocument.defaultView!;
+  return element instanceof view.HTMLElement && !element.matches(NON_TEXT) && element.hasChildNodes()
+    && view.getComputedStyle(element).display === "inline";
 }
 
 /**
- * Return top-level selected elements' border boxes and all selected text rects
- * in document order, clamping text to the range's offsets. An element is fully
- * selected when the range contains the boundary points immediately before and
- * after it (tested against selectNode()); partially selected elements add no box.
- *
- * The one difference from range.getClientRects() is that selected display:inline
- * elements with child nodes are recursively replaced by their children. Chrome
- * relayout can switch such a container between line boxes and descendant boxes
- * without moving content. Text rects under a skipped container still guard its content.
+ * Return range.getClientRects() minus selected inline containers' own boxes;
+ * nothing is added. Chrome reports such a container as line boxes or as
+ * per-descendant rects depending on its internal representation, and a relayout
+ * can switch that without moving content. Descendant element boxes stay
+ * suppressed; text rects under a skipped container still guard its content.
  */
 export function rangeContentRects(range: Range, isInlineContainer: (element: Element) => boolean): DOMRect[] {
   const root = range.commonAncestorContainer;
   const doc = root.ownerDocument ?? (root as Document);
   const walker = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
+  const selected = doc.createRange();
   const rects: DOMRect[] = [];
   let boxedElement: Element | null = null;
   for (let node: Node | null = root; node; node = walker.nextNode()) {
     if (!range.intersectsNode(node)) continue;
     if (node.nodeType === Node.TEXT_NODE) {
-      const selected = doc.createRange();
       selected.selectNodeContents(node);
       if (node === range.startContainer) selected.setStart(node, range.startOffset);
       if (node === range.endContainer) selected.setEnd(node, range.endOffset);
       rects.push(...Array.from(selected.getClientRects()));
     } else if (node instanceof Element && node.parentNode && !boxedElement?.contains(node)) {
-      const selected = doc.createRange();
       selected.selectNode(node);
       if (range.compareBoundaryPoints(Range.START_TO_START, selected) <= 0
         && range.compareBoundaryPoints(Range.END_TO_END, selected) >= 0) {
-        if (isInlineContainer(node)) continue;
-        rects.push(...Array.from(node.getClientRects()));
+        if (!isInlineContainer(node)) rects.push(...Array.from(node.getClientRects()));
         // Suppress descendant element boxes, but keep walking their text nodes.
         boxedElement = node;
       }

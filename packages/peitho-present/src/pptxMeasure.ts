@@ -286,7 +286,7 @@ import type { MeasuredPageNumber } from "../../../bindings/MeasuredPageNumber";
 import type { BoxStyle } from "../../../bindings/BoxStyle";
 import type { Rect } from "../../../bindings/Rect";
 import { waitForImages } from "./imagesReady";
-import { guardMeasurementProbes, inspectLineBoxes, measureLineBoxes, hasDisplacedInlineAncestor, textLineGeometry, containsGlyphMidpoint } from "./pptxLineBoxes";
+import { guardMeasurementProbes, inspectLineBoxes, measureLineBoxes, hasDisplacedInlineAncestor, textLineGeometry, containsGlyphMidpoint, NON_TEXT } from "./pptxLineBoxes";
 import type { InspectedLines, LineBox, ParagraphSource } from "./pptxLineBoxes";
 import { beginPptxMeasurement, completePptxMeasurement, failPptxMeasurement, recordCaptureGuard, withoutPptxTransitions,
   ERROR, REVEAL_HIDDEN, CAPTURE_KEEP, BOX_PAINT } from "./pptxCapture";
@@ -296,7 +296,6 @@ export type { PptxPageIdentity, PptxRasterIdentity, PptxCaptureClip,
   PptxBackgroundPreparation, PptxRasterPreparation, PptxDecorationDiagnostic } from "./pptxCapture";
 
 const MEASURED = "data-peitho-pptx-measured";
-const NON_TEXT = "svg,canvas,video,audio,iframe,object,embed,input,select,textarea,button,progress,meter,img,picture";
 const PARAGRAPH = "p,h1,h2,h3,h4,h5,h6,pre,figcaption,td,th";
 const BLOCK = `${PARAGRAPH},ul,ol,li,blockquote,table,thead,tbody,tfoot,tr,div,figure`;
 // Chrome 158 reports padding as 8.8px while layout uses 8.796875px (1/64px).
