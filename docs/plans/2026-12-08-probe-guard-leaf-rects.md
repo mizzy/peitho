@@ -95,6 +95,11 @@ only decide between proceeding and failing).
 
 - The same loop on the runners with the fix (runs 47861747882 and 47864004418): 0 failures in
   2,880 runs. At the measured rate about 23 were expected.
+- A copy of the tour deck with two more slides (a heading that is only inline code, a heading
+  that is only emphasis) and a layout paragraph holding empty `<span>` and `<b>` elements,
+  exported 480 times on the runners with the fix (run 47872182475): 0 failures, and the same
+  package bytes every time. This exercises childless elements and inline slot elements, but
+  it is a single deck, not a measurement of their rate.
 - Median time per run of the tour test on the runners: 19.2 s before, 14.5 s after (about
   1,400 runs each), so reading one range per text node costs nothing measurable.
 - The 20 packages of `export_pptx_fixture_matrix` exported with and without the fix on one
