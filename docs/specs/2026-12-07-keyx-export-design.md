@@ -1,10 +1,10 @@
 # Keynote Interchange Format export (`peitho export keyx`) — design
 
-**Status: design complete, awaiting the author's review.** Written
-2026-12-07. The author's Mac was updated the same day (macOS 27.2.1, Keynote
+**Status: approved by the author on 2026-12-07, together with the plan.**
+Written 2026-12-07. The author's Mac was updated the same day (macOS 27.2.1, Keynote
 Creator Studio 16.0), so statements about Keynote's behaviour are
-measurements unless they say otherwise. No implementation may start until
-the author approves this document.
+measurements unless they say otherwise. Implementation follows the plan's tasks, one
+GitHub issue each.
 
 ## Goal
 
