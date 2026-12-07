@@ -1,0 +1,658 @@
+# Editable Keynote export implementation plan
+
+<!-- constrained-by ../specs/2026-12-07-keyx-export-design.md -->
+<!-- constrained-by ../../CLAUDE.md -->
+
+Implement approach A from the [approved design](../specs/2026-12-07-keyx-export-design.md#author-decisions-2026-12-07). Its eight author decisions and closed Supported uses / Not supported lists bind every task. Reuse measurement → capture → layout derivation; add a sibling emitter consuming the sealed `ImageBytes`. The deliverable is an editable `.keyx` whose inherited objects follow their slide layout.
+
+## Files and boundaries
+
+Paths below are repository-relative. Each row names one responsibility; braces enumerate individual files with that responsibility.
+
+| Create / modify | File | Responsibility |
+|---|---|---|
+| Create | `crates/peitho-core/src/keyx/mod.rs` | Compose the emitter and return `KeyxOutput` / located build errors. |
+| Create | `crates/peitho-core/src/keyx/model.rs` | Serialize the supported JSON subset through typed values and checked point units. |
+| Create | `crates/peitho-core/src/keyx/package.rs` | Own minted references, resource registration, and deterministic ZIP output. |
+| Create | `crates/peitho-core/src/keyx/layout.rs` | Bind derived layouts and slots to Keynote placeholders and presets. |
+| Create | `crates/peitho-core/src/keyx/text.rs` | Emit native paragraphs, run differences, lists, and hyperlinks. |
+| Create | `crates/peitho-core/src/keyx/slide.rs` | Project each page's groups, decoration, background, notes, and number into slide objects. |
+| Create | `crates/peitho-core/src/keyx/test_support.rs` | Assemble probe packages from completed emitters behind `keyx-test-support`. |
+| Modify | `crates/peitho-core/src/lib.rs` | Expose the sealed Keynote export entry point. |
+| Modify | `crates/peitho-core/src/pptx/mod.rs` | Supply a narrow borrowed emission view. **PowerPoint-attested.** |
+| Modify | `crates/peitho-core/src/pptx/design.rs` | Supply read-only RGB channels. **PowerPoint-attested.** |
+| Modify | `Cargo.toml`, `Cargo.lock`, `crates/peitho-core/Cargo.toml`, `crates/peitho/Cargo.toml` | Declare dependencies and the non-default test-support feature. |
+| Create | `crates/peitho/tests/export_keyx.rs` | Exercise package structure, supported content, and CLI output. |
+| Create | `crates/peitho/tests/util/keyx_schema.rs` | Fetch, authenticate, cache, and run Apple's schemas. |
+| Create | `crates/peitho/tests/util/keyx_package.rs` | Independently inspect emitted ZIPs and resolve references. |
+| Create | `crates/peitho/tests/util/keyx_fixtures.rs` | Build supported-form probe inputs and the existing PPTX fixture matrix. |
+| Create | `crates/peitho/tests/fixtures/keyx/schema.sha256` | Pin the schema archive digest, without schema contents. |
+| Modify | `crates/peitho/src/main.rs` | Declare and dispatch the Keynote subcommand. |
+| Create | `crates/peitho/src/export_keyx.rs` | Own the Keynote CLI driver and export error presentation. |
+| Modify | `crates/peitho/src/labels.rs` | Render the diagnostics stream for the selected application. |
+| Create | `crates/peitho/src/tests/keyx_export_tests.rs` | Test driver failures and diagnostics before publishing bytes. |
+| Create | `scripts/keyx-keynote-check.sh`, `scripts/keyx-keynote-check.swift` | Run the development-machine Keynote inspection and image comparison. |
+| Create | `docs/testing/editable-keyx-keynote.md` | Maintain the acceptance checklist and actual run record. |
+| Create | `crates/peitho/tests/keyx_keynote_attestation.rs` | Require an acceptance record matching exporter source bytes. |
+| Modify | `.github/workflows/ci.yml` | Cache the authenticated schema for portable and Chrome tests. |
+| Modify | `site/content/guide/cli.md` | Document the approved command and observed editing behavior. |
+| Modify | `CLAUDE.md` | Record Keynote export invariants and acceptance gates. |
+| Modify | `docs/plans/2026-12-07-keyx-export.md` | Record the six implementation-time measurements beside their tasks. |
+
+Only two files under `pptx/` change. The exact new crate-internal surface is:
+
+```rust
+impl ImageBytes { pub(crate) fn emission_input(&self) -> EmissionInput<'_>; }
+pub(crate) struct EmissionInput<'a>; // Private fields; constructed only above.
+impl<'a> EmissionInput<'a> {
+    pub(crate) fn design(&self) -> &'a design::DesignInput;
+    pub(crate) fn pages(&self) -> impl ExactSizeIterator<
+        Item = (design::LayoutId, &'a layout::PageOverrides<std::sync::Arc<NativeImage>>)>;
+    pub(crate) fn diagnostics_with(&self, emission: Vec<capture::CaptureDiagnostic>) -> Vec<capture::CaptureDiagnostic>;
+}
+impl design::RgbColor { pub(crate) fn channels(self) -> [u8; 3]; }
+```
+
+The view reads private `ImageBytes.derived` / `.pages`, obtains each original layout ID inside `pptx`, and invokes the existing diagnostic deduplicator. `LayoutId`, `DesignInput::identified_layouts`, `NativeImage::{bytes,kind}`, and derivation's public read accessors already have sufficient visibility. Read `DerivedLayouts`, `PageOverrides`, `SlotGroup`, `SlotGeometry`, `ParagraphOverrides`, `RunOverrides`, tables, and picture placement through those accessors. Keep `PageOverrides::layout_id` restricted to `crate::pptx`; expose its value only through the view. Do not widen `derive`, raw capture results, constructors, fields, XML helpers, or the PPTX slide/package emitters. Move no code.
+
+Freeze these two additions in Task 4. Invariant (5) requires that task to rerun the **whole** [PowerPoint checklist](../testing/editable-pptx-powerpoint.md), package/XSD checks, host Chrome matrix, pinned visual test, and no-repair script, then record the actual outcomes and hash. Leave `layout.rs`, `layout/derivation.rs`, `slide.rs`, `package.rs`, `capture.rs`, `measure.rs`, `test_support.rs`, the page-side measurer, bootstrap, image orientation, and `src/cdp/**` unchanged.
+
+## Delivery rules
+
+Each numbered task is one red → green → refactor cycle. Test snippets specify concrete assertions and new fixture-helper contracts, implemented in the listed support files. Before final composition, test support assembles completed emitters directly; no public alternate builder, fabricated production capture, or unfinished production fallback is introduced. Commands below are for the future implementation, not this document-writing change.
+
+All package identities are created with their objects: invariant package-branded `LayoutRef`, layout-owned `PlaceholderRef`, kind-specific `PresetRef<K>`, and `DataRef`. Constructors and string serialization are private to registration. References cannot be created from strings; reject foreign-package handles at compile time and a foreign-layout placeholder before serialization. Bind the existing typed source `LayoutId` to the newly minted layout handle once; never recover a layout by its display name. Preset parents also use minted handles and can reference only already-created parents.
+
+Convert checked EMU to points with `/ 12700.0` and hundredths of a point with `/ 100.0` at the emitter boundary. Alpha/crop fractions use `/ 100000.0`; RGB uses channels `/ 255.0`. Keynote tracking is an em fraction: divide checked letter spacing by effective checked font size, both in hundredths. Its numeric baseline shift is points: multiply the checked baseline fraction by effective font size in points. Use exact line spacing in points. Never convert back to CSS pixels or repeat derivation's votes, grouping, native classification, capture, or font probing.
+
+Task 1 ends with reference checks and a manual Keynote 16 open; Task 2 adds schema validation. Later content tasks also run `cargo test -p peitho --test export_keyx keyx_schema_` and open their artifact in Keynote 16 using `com.apple.Keynote`. Register every completed content fixture in `fixtures::completed_packages()` for that schema suite. In each measurement task, append a **Measured** paragraph to that task in this plan before implementing the dependent mapping: versions, input/package hashes, requested values, observed values, selected mapping, and artifact paths. Copy acceptance outcomes into `docs/testing/editable-keyx-keynote.md`. An unperformed measurement or failed layout-following check is an unmet gate, not permission to guess, silently drop content, change decision 8, or claim completion. Keynote `.keyx` export is menu-only; scripts may open it, inspect it, export slide images, and save an edited test copy as `.key`.
+
+`KEYX_ARTIFACT_DIR=.screenshots/keyx` retains named packages and matching source decks across reboots; `.gitignore` already ignores `.screenshots/`. Chrome tests are explicitly ignored with a requirement message, run serially in the existing CI e2e job with `PEITHO_CHROME_PATH`; a requested Chrome test without Chrome fails. Keynote checks run on the development Mac, never as a silently skipped CI test.
+
+## Ordered tasks
+
+### 1. Prove the typed container and open the minimal package
+
+**Dependencies:** None. **Goal:** Generate one layout, one title placeholder, and one slide, then open it in Keynote 16 before adding other emitters.
+
+**Files:** `keyx/{mod,model,package,test_support}.rs`, core `lib.rs`, core/Peitho Cargo manifests, `tests/export_keyx.rs`, `util/keyx_{package,fixtures}.rs`, Keynote checklist.
+
+**Test:** `keyx_minimal_package` checks deterministic bytes, the three JSON entries, and reference resolution; an empty `Data/` needs no ZIP entry.
+
+```rust
+let bytes = fixtures::minimal_title_package()?;
+let package = KeyxPackage::read(&bytes)?;
+package.assert_all_references_resolve()?;
+assert_eq!((package.layout_count(), package.slide_count()), (1, 1));
+assert_eq!(bytes, fixtures::minimal_title_package()?);
+fixtures::retain("minimal.keyx", &bytes)?;
+fixtures::retain_minimal_source()?;
+```
+
+**Implementation:** Use serde structs/enums with finite point values, omitted-versus-null fields, and branded references. Register objects/references atomically; write UTF-8 `main.json`, `presets.json`, `{"package_version":"1.0"}` in `manifest.json`, and flat `Data/` resources with fixed ZIP order, timestamps, permissions, and compression. The independent checker imports no emitter model: walk all preset/parent/layout/indirect-resource references, including preset payloads. Reject duplicate entries/targets, missing targets, parent cycles, and escaping resource paths with JSON pointers.
+
+```rust
+Package::build(SizePt::new(960.0, 540.0)?, |mut p| {
+    let paragraph = p.add_paragraph_preset(fixtures::title_style());
+    let textbox = p.add_textbox_preset(paragraph, fixtures::probe_text_layout());
+    let layout = p.add_layout("minimal");
+    let title = p.add_title_placeholder(layout, textbox, fixtures::title_frame());
+    p.add_slide(layout).fill_text(title, "Title")?;
+    p.finish()
+})
+```
+
+Declare `keyx-test-support = []` in core and enable it only on Peitho's dev-dependency alongside `pptx-test-support`; gate raw probe construction behind it. Retain an equivalent source deck for later PDF comparison.
+
+**Verification:**
+
+```sh
+KEYX_ARTIFACT_DIR=.screenshots/keyx cargo test -p peitho --test export_keyx keyx_minimal_package -- --exact --nocapture
+open -a "/Applications/Keynote Creator Studio.app" .screenshots/keyx/minimal.keyx
+```
+
+Record the version, package hash, observed layout/title/slide count, and open outcome in the Keynote checklist before Task 2. No Swift helper yet.
+
+### 2. Add the authenticated Apple schema harness
+
+**Dependencies:** 1. **Goal:** Validate every emitted form on all platforms, with explicit cold-cache network requirements.
+
+**Files:** `Cargo.toml`, `Cargo.lock`, `crates/peitho/Cargo.toml`, `util/keyx_schema.rs`, `tests/export_keyx.rs`, `fixtures/keyx/schema.sha256`, `.github/workflows/ci.yml`.
+
+**Test:** `keyx_schema_emitted_packages` validates every completed fixture and rejects missing required fields/wrong enums with instance/schema pointers. `keyx_schema_cache_` tests inject downloads for cold/offline failure, warm success, corruption/hash mismatch, and unresolved schema references.
+
+```rust
+for bytes in fixtures::completed_packages()? {
+    schema::validate(&KeyxPackage::read(&bytes)?)?;
+}
+assert!(schema::validate(&fixtures::invalid_enum_package()?).is_err());
+assert!(cache_with_failing_download().load().is_err());
+```
+
+**Implementation:** Add dev-only [`jsonschema`](https://docs.rs/jsonschema/0.64.1/jsonschema/) (draft 2020-12, default remote resolution disabled) and [`ureq`](https://docs.rs/ureq/3.6.0/ureq/) with Rustls. Fetch `https://developer.apple.com/download/files/keynote-interchange-format-json-schema.zip` with a 30-second deadline. Pin SHA-256 `8d72b25e155597dbab95b18b208e193146f31de5009e005b13c6a449ffdea6d3`, computed from the design experiment's archive; a fresh download must match, never automatically repin. Cache `schema.zip` under a digest-named directory in `PEITHO_KEYX_SCHEMA_CACHE`, default `.screenshots/keyx/schema-cache` at the repository root. Authenticate before atomic installation and on every read. CI caches that directory keyed by the pin file. Commit no Apple schema.
+
+Load the archive's 242 JSON schemas into a registry under one synthetic base URI; prohibit other retrieval. Validate `main.json` against `Presentation.schema.json`, manifest against `Manifest.schema.json`, and preset entries against `Preset.schema.json` under `KeynoteInterchangeFormat-JSONSchema/`.
+
+```rust
+let schemas = schema::load_pinned()?;
+schemas.validate("Presentation.schema.json", &package.main)?;
+schemas.validate("Manifest.schema.json", &package.manifest)?;
+for preset in &package.presets {
+    schemas.validate("Preset.schema.json", preset)?;
+}
+```
+
+Only `keyx_schema_warm_cache`, `keyx_schema_emitted_packages`, and ignored `keyx_schema_export_fixture_matrix` acquire the pinned schema. Plain `cargo test --workspace` runs the first two: a cold cache needs network. Other tests do not fetch it. Offline without a verified cache, fail with this message, followed by URL, cache path, expected hash, and transport-error context:
+
+```text
+Keynote schema validation did not run: no verified cached schema and download failed.
+While online, warm the cache with:
+cargo test -p peitho --test export_keyx keyx_schema_warm_cache -- --exact --nocapture
+```
+
+No silent skip or offline opt-out; a verified warm cache works offline. Corruption, changed archive, or missing schema also fails loudly.
+
+**Verification:**
+
+```sh
+cargo test -p peitho --test export_keyx keyx_schema_warm_cache -- --exact --nocapture
+cargo test -p peitho --test export_keyx keyx_schema_
+```
+
+### 3. Add the Keynote check script and measure warnings
+
+**Dependencies:** 2. **Goal:** Inspect real Keynote 16 imports and produce slide comparisons for human acceptance.
+
+**Files:** Both Keynote scripts, fixture helpers, `tests/export_keyx.rs`, Keynote checklist.
+
+**Test:** Open the minimal package and deliberately broken preset/layout/resource/style copies. Check the good document's structure and view its PNG/PDF comparison.
+
+```swift
+let count = try readSlideCount(document)
+let title = try readTitle(document)
+assert(count == 1 && title == "Title")
+```
+
+**Measurement 6, inside this task:** Bring each document frontmost; record the Warnings panel's actual text per dropped-content kind, including cases with no panel. Determine whether Accessibility can read it and assert absence. Record the result here and in checklist checks 1–2 before implementing the detector. Unreadable warning state prints `manual warnings inspection required`, retains artifacts, and returns a distinct nonzero status; recorded screen inspection is then required. Open alone never proves no warnings.
+
+**Implementation:** Add positional modes `open FILE OUTDIR` and `compare FILE DECK OUTDIR`. Resolve `com.apple.Keynote`, require major version 16, inspect a scratch copy, and close only that copy. Compare mode exports every slide as PNG, runs the built Peitho binary's `export pdf DECK -o OUTDIR/reference.pdf`, renders PDF pages with PDFKit at the Keynote images' size, and writes side-by-side images for a human to view. Use `PEITHO_BIN` (default `target/debug/peitho`). Fail on slide-count/aspect-ratio mismatch or a 60-second operation/export timeout.
+
+```swift
+let images = try exportSlideImages(keynote, scratchCopy, deadlineSeconds: 60)
+let reference = try renderPDF(referencePDF, at: images.map(\.size))
+try writeSideBySide(images, reference, outputDirectory)
+```
+
+**Verification:**
+
+```sh
+scripts/keyx-keynote-check.sh open .screenshots/keyx/minimal.keyx .screenshots/keyx/minimal-open
+scripts/keyx-keynote-check.sh compare .screenshots/keyx/minimal.keyx .screenshots/keyx/minimal-source/deck.md .screenshots/keyx/minimal-compare
+```
+
+### 4. Read sealed derivation output and bind slide layouts
+
+**Dependencies:** 3. **Goal:** Reuse the original derived layout identity, declaration order, geometry, and group partition without exposing mutable derivation state.
+
+**Files:** `pptx/mod.rs`, `pptx/design.rs` (**both attested**), `keyx/{mod,model,layout,test_support}.rs`, test fixture/package helpers, `tests/export_keyx.rs`, the PowerPoint and Keynote checklist records.
+
+**Test:** `keyx_layout_binding` uses one captured fixture with ordered `title`, `zeta`, image, `alpha` slots, a layout without title, and an unfilled slot. Assert one title, first other text-bearing placeholder as body, remaining text/image slots tagged with their source slot name; an unfilled slot stays absent with its existing note. Assert distinct source layouts remain distinct even when backgrounds match.
+
+```rust
+assert_eq!(package.placeholder_kinds("ordered")?, [
+    DefinedTitle, DefinedBody, Tagged("image"), Tagged("alpha"),
+]);
+assert_eq!(package.slide_layout_ids()?, package.expected_layout_bindings()?);
+package.assert_all_references_resolve()?;
+```
+
+Land the two accessor additions in ONE commit so PowerPoint acceptance runs once; the full manual checklist requires the author at the machine; schedule it.
+
+Rejected: a sibling emitter without an accessor cannot read private `ImageBytes.derived` / `.pages`.
+
+**Implementation:** Add exactly the view and RGB accessor listed above. Register Keynote layouts from `DesignInput::identified_layouts`; keep a typed source-ID → `LayoutRef` binding, then emit pages in the view's original order. Map the already ordered `LayoutInput::placeholders` according to decision 8. Only `SlotGroup::Placeholder` and first-image `PicturePlacement::Placeholder` use those handles; later groups are user objects. Add the minimal typed image object for this attachment probe, using Task 1's resource registration. Preserve the existing missing-placeholder/frame errors as located export failures.
+
+```rust
+let input = images.emission_input();
+let layouts = LayoutBindings::register(&mut package, input.design())?;
+for (source_id, page) in input.pages() {
+    let layout = layouts.get(source_id)?;
+    fixtures::emit_layout_probe(&mut package, layout, page)?;
+}
+```
+
+**Measurement 4, inside this task:** Use generated title/body/tagged-text/tagged-image probe objects. Move each layout placeholder, change text font/size/color, and create a new slide from the layout. Record existing-slide and new-slide results, including tagged image replacement behavior. Verify attachment by observed edits, not repeated geometry. Keep decision 8's mapping; a failed follow test blocks the mapping until its cause is resolved. Record results here and in checklist checks 3–5. This probe establishes attachment; Task 10 measures full picture painting.
+
+**Verification:**
+
+```sh
+KEYX_ARTIFACT_DIR=.screenshots/keyx cargo test -p peitho --test export_keyx keyx_layout_binding -- --exact --nocapture
+cargo test -p peitho-core --doc
+scripts/keyx-keynote-check.sh open .screenshots/keyx/layouts.keyx .screenshots/keyx/layouts-open
+cargo test -p peitho-core --test pptx_package --test pptx_xsd
+cargo test -p peitho --test export_pptx
+PPTX_ARTIFACT_DIR=/private/tmp/peitho-pptx-review cargo test -p peitho --test export_pptx -- --ignored --test-threads=1 --skip pptx_visual_fidelity_and_regression
+scripts/pptx-e2e.sh cargo test -p peitho --test export_pptx pptx_visual_fidelity_and_regression -- --ignored --exact --test-threads=1
+scripts/pptx-powerpoint-check.sh /private/tmp/peitho-pptx-review/*.pptx
+cargo test -p peitho --test pptx_powerpoint_attestation
+```
+
+The last command passes only after the full existing PowerPoint checklist, including its additional links/notes/orientation decks, is rerun and honestly recorded. Do not replace the hash merely to make it pass.
+
+### 5. Put layout styles in presets and measure text geometry
+
+**Dependencies:** 4. **Goal:** Let layout style edits affect inherited slide text while preserving the measured first-line position.
+
+**Files:** `keyx/{model,package,layout,text}.rs`, fixture/package helpers, `tests/export_keyx.rs`, Keynote checklist.
+
+**Test:** `keyx_presets_and_text_geometry` covers title/body/tagged slots, short/wrapped text, Latin/Japanese text, centered/right text, measured first-line displacement, and keyed style overrides. Assert a paragraph preset plus text-box preset for each text placeholder, the same text-box reference on layout/slide, and omitted run style for inherited text.
+
+```rust
+assert_eq!(package.slide_box_preset(0, "title")?, package.layout_box_preset("title")?);
+assert!(package.first_title_run()?.get("style").is_none());
+assert_eq!(points_from_emu(12700), 1.0);
+assert_eq!(points_from_hundredths(4200), 42.0);
+```
+
+**Measurement 1, inside this task, before finalizing preset properties:** Compare the derived text frame and first line with Keynote for padding on all four edges, top/center/bottom `vertical_alignment`, `shrink_to_fit`, paragraph space-before, line pitch, wrapping, and keyed overrides. Include a box too small for its text. First measure whether the retained family name plus bold/italic selects the right Latin and Japanese faces in Keynote 16. If it does, use it. If it does not, **STOP and report to the author**: the only correct PostScript-name source is Chrome's font probe (`CSS.getPlatformFontsForNode` reports `postScriptName`); carrying it changes attested wire/capture files and requires a new author decision. No name synthesis or silent substitution. Derivation has already placed the frame at the first line and normalized its first paragraph's spacing for PowerPoint; measure how Keynote interprets that frame, avoiding a second inset or gap. Record the accepted text-box properties, verified font selection, and any correction expressed in retained checked units here and in checklist check 3. Do not infer a correction from PowerPoint behavior.
+
+**Implementation:** Add paragraph and text-box preset registration using typed handles. Convert colors through the new channels accessor plus existing alpha; carry measured font, size, alignment, tracking, spacing, and indent. Emit no built-in preset name without registering it. Preserve explicit `false`/zero differences. Higher list levels use sparse paragraph presets inheriting the slot's base preset for properties that differ from level one; do not claim the format supplies editable per-indent layout styles. Verify this preset chain in Keynote with layout edits.
+
+```rust
+let paragraph = presets.paragraph(slot_style)?;
+let textbox = presets.textbox(paragraph, measured_text_layout)?;
+layout.bind_text_placeholder(slot, textbox)?;
+slide.use_text_placeholder(slot, textbox)?;
+```
+
+**Verification:**
+
+```sh
+KEYX_ARTIFACT_DIR=.screenshots/keyx cargo test -p peitho --test export_keyx keyx_presets_and_text_geometry -- --exact --nocapture
+scripts/keyx-keynote-check.sh open .screenshots/keyx/text-geometry.keyx .screenshots/keyx/text-geometry-open
+```
+
+### 6. Emit paragraphs, sparse run styles, and editable code
+
+**Dependencies:** 5. **Goal:** Preserve text content and native editing, including independent groups in mixed slots.
+
+**Files:** `keyx/{model,text,slide}.rs`, fixture/package helpers, `tests/export_keyx.rs`.
+
+**Test:** `keyx_text_differences` covers bold/italic/strike, inline-code highlight, fenced-code syntax colors/blank lines, counted hard breaks, whitespace, JSON control escaping, and text/table/text or multiple-code grouping. Compare effective output against the inherited `TextStyles` level plus overrides; inherited runs have no style and differing runs reference only their sparse character preset.
+
+```rust
+assert_eq!(package.plain_text()?, fixtures::expected_text());
+assert_eq!(package.character_delta("bold-off")?, json!({"bold": false}));
+assert!(package.character_delta("inline-code")?.get("background_color").is_some());
+assert_eq!(package.text_group_count("mixed")?, 3);
+```
+
+**Implementation:** Traverse existing `SlotGroup` variants exhaustively. Use layout defaults for the placeholder group and `DesignInput::root_style` for free text groups; `EmptyText` explicitly accounts for positionless empty text. Preserve `break_before`, paragraph spacing/alignment/margins/first-line indent, baseline and highlight. Emit only `ParagraphStyleOverrides` / `RunStyleOverrides` plus the level-to-base differences from Task 5. Native code boxes and in-content decorations use `BoxInput` / `DecorationInput` and existing ownership in the same back-to-front order as PPTX. Serialize free text losslessly with serde JSON rather than applying XML character removal.
+
+```rust
+let style = presets.character_delta(run.style())?;
+paragraph.push_breaks(run.break_before());
+paragraph.push_run(TextRun::new(run.text(), style));
+```
+
+**Verification:**
+
+```sh
+KEYX_ARTIFACT_DIR=.screenshots/keyx cargo test -p peitho --test export_keyx keyx_text_differences -- --exact --nocapture
+scripts/keyx-keynote-check.sh open .screenshots/keyx/text.keyx .screenshots/keyx/text-open
+```
+
+### 7. Preserve list levels and numbering sequences
+
+**Dependencies:** 6. **Goal:** Render native lists without importing PowerPoint's repeated-`startAt` semantics into Keynote.
+
+**Files:** `keyx/{model,text}.rs`, fixture/package helpers, `tests/export_keyx.rs`.
+
+**Test:** `keyx_lists` covers bullets, nested numbering, non-one starts, same-level interruption, continuation paragraphs, nested plain paragraphs, adjacent source lists, and the existing nine-level clamp. Pin label color independently of run color and explicit no-label style when a list ends.
+
+```rust
+assert_eq!(package.numbered_ordinals("sequence")?, [3, 4, 5, 7, 8]);
+assert_eq!(package.list_levels("nested")?, [0, 1, 0]);
+assert_eq!(package.last_paragraph_list_label()?, NoLabel);
+assert_eq!(list_text_indent_ratio(25.5, 22.0), 25.5 / 22.0);
+```
+
+**Implementation:** Mint list-style preset handles, reference `list_style` on each paragraph, and write zero-based `list_level`. Resolve effective bullet/indent from its layout level plus paragraph overrides. `label_indent` is the label position in points; `text_indent` is `(text_start_pt - label_start_pt) / effective_font_size_pt`, never a point value. Reconstruct the sequence within each text container from `ListDecision` identity, fragment location, level, scheme, and run-start seed. Same-level interruption and scheme/scope changes reset it; deeper paragraphs preserve the parent counter. Write each actual ordinal explicitly as `list_start`, avoiding assumed continuation. Retain clamping notes; emit an adjacent-list warning only if Keynote actually merges the lists. Check these sequences in Keynote before accepting the mapping.
+
+```rust
+let ordinal = numbering.ordinal(fragment.location(), paragraph, effective.bullet)?;
+out.list_style = Some(presets.list(effective.list_style())?);
+out.list_level = Some(paragraph.level().number() - 1);
+out.list_start = ordinal;
+```
+
+**Verification:**
+
+```sh
+KEYX_ARTIFACT_DIR=.screenshots/keyx cargo test -p peitho --test export_keyx keyx_lists -- --exact --nocapture
+scripts/keyx-keynote-check.sh open .screenshots/keyx/lists.keyx .screenshots/keyx/lists-open
+```
+
+### 8. Emit text hyperlinks through the existing link decision
+
+**Dependencies:** 7. **Goal:** Keep supported external links clickable and retain styled plain text for the existing rejected forms.
+
+**Files:** `keyx/{model,text}.rs`, fixture/package helpers, `tests/export_keyx.rs`.
+
+**Test:** `keyx_links` reuses the links fixture for HTTP(S), mailto, tel, Unicode/percent-encoded targets, relative/fragment targets, and unsupported schemes in paragraphs, lists, and cells. Malformed absolute URLs still fail at the existing checked boundary.
+
+```rust
+assert_eq!(package.hyperlink_targets()?, fixtures::expected_external_urls());
+assert_eq!(package.hyperlink_text("plain-relative")?, None);
+assert_eq!(package.link_color("external")?, fixtures::measured_link_color());
+```
+
+**Implementation:** Match `LinkTarget` directly. An external link becomes a `HyperlinkField` constituent containing its run and a registered sparse character preset; a plain-text target stays a run with the shared note. Use the admitted `ExternalUrl` through its checked relationship-target encoding, retaining valid percent escapes. Do not reparse rendered HTML, add object links, or reference Keynote's built-in hyperlink style by an unresolved name. Open and click HTTP(S), mail, and tel test targets in Keynote; inspect the target when launching its recipient app cannot be completed and record that check as incomplete.
+
+```rust
+match run.link() {
+    Some(LinkTarget::External(url)) => out.push_hyperlink(url, styled_run),
+    None | Some(LinkTarget::PlainText(_)) => out.push_run(styled_run),
+}
+```
+
+**Verification:**
+
+```sh
+KEYX_ARTIFACT_DIR=.screenshots/keyx cargo test -p peitho --test export_keyx keyx_links -- --exact --nocapture
+scripts/keyx-keynote-check.sh open .screenshots/keyx/links.keyx .screenshots/keyx/links-open
+```
+
+### 9. Measure and emit native tables
+
+**Dependencies:** 8. **Goal:** Match measured cell geometry and styling with an editable Keynote table.
+
+**Files:** `keyx/{model,text,slide}.rs`, fixture/package helpers, `tests/export_keyx.rs`, Keynote checklist.
+
+**Test:** `keyx_tables` covers unequal column widths, unequal row heights, empty cells/rows, header/body fills, four-sided padding, shared borders, colored runs, and cell links. Use the existing unsupported-table fixtures to ensure their classified raster path remains unchanged.
+
+```rust
+assert_eq!(package.table_column_widths()?, fixtures::column_points());
+assert_eq!(package.table_row_heights()?, fixtures::row_points());
+assert_eq!(package.cell_text(1, 1)?, "1");
+assert_eq!(package.cell_strokes(1, 1)?, fixtures::resolved_cell_strokes());
+```
+
+**Measurement 2, inside this task:** Probe explicit column widths, `row_height`, cell padding, strokes on all edges, fills, empty rows, wrapping, and the first cell line against the checked derived geometry. Inspect actual dimensions and edit a cell. Determine whether rows grow and whether the already-positioned cell padding needs Keynote compensation. Record the field mapping, observed geometry, and compensation here and in checklist check 6 before finishing the emitter. `geometry.size` alone is known insufficient.
+
+**Implementation:** Use `TableOverrides::{columns,rows}` and every `CellOverrides` field; never remeasure edges or recompute the grid. Write explicit column-header widths and row heights, explicit cell style/strokes, native text `value` plus `unformatted_value`, and a text cell format to avoid coercing authored strings. Reuse text/list/link emitters with root defaults for cells. Do not let theme table defaults choose colors or dimensions.
+
+```rust
+table.column_headers = columns_from_checked(table_input.columns())?;
+table.content = table_input.rows().iter().map(emit_row).collect::<Result<_>>()?;
+assert_eq!(table.number_of_columns, table.column_headers.len());
+```
+
+**Verification:**
+
+```sh
+KEYX_ARTIFACT_DIR=.screenshots/keyx cargo test -p peitho --test export_keyx keyx_tables -- --exact --nocapture
+scripts/keyx-keynote-check.sh open .screenshots/keyx/tables.keyx .screenshots/keyx/tables-open
+```
+
+### 10. Measure pictures and carry every existing raster fallback
+
+**Dependencies:** 9. **Goal:** Preserve native pictures and the PPTX classifier's fragment/whole-slot pictures with their exact placement.
+
+**Files:** `keyx/{model,package,layout,slide}.rs`, fixture/package helpers, `tests/export_keyx.rs`, Keynote checklist.
+
+**Test:** `keyx_pictures_and_fallbacks` covers PNG/JPEG/GIF bytes, SVG/WebP conversions, oriented JPEG/PNG captures, contain/cover crops, uniform radius, opacity, alt text, first/remaining image-slot groups, math/cards, whole-slot raster, and hidden-by-CSS diagnostics. Verify shared media bytes deduplicate and every indirect filename resolves.
+
+```rust
+assert_eq!(package.native_resource_bytes()?, fixtures::native_image_bytes());
+assert_eq!(package.raster_placements()?, fixtures::captured_ink_frames_in_points());
+assert_eq!(package.picture_sources("image-slot")?, [PlaceholderSource, UserSource]);
+package.assert_all_references_resolve()?;
+```
+
+**Measurement 3, inside this task:** Compare placement, source crop, uniform rounded corners, opacity, and tagged image placeholders against Chrome/PDF. Replace the tagged image and edit its layout frame; record the native Keynote resource/mask/geometry representation that preserves the painted rect. Record results here and in checklist check 7 before implementing crop/corner mapping; do not assume DrawingML crop or corner values are Keynote path values.
+
+**Implementation:** Register `NativeImage::{bytes,kind}` directly through `DataRef`; use captured PNG and `placement` for raster variants. Consume `PicturePlacement` for inherited versus overridden versus free placement. Apply crop/radius only to native pictures, using the measured Keynote mapping. Keep the shared orientation/raster decision even if Keynote could accept more source formats. Preserve existing diagnostic reasons and alpha trimming; perform no second capture, hidden-content test, or image-format sniff.
+
+```rust
+let resource = package.add_media(image.bytes(), image.kind())?;
+let object = emit_picture(resource, picture_placement, opacity, crop, corner)?;
+slide.push(object);
+```
+
+**Verification:**
+
+```sh
+KEYX_ARTIFACT_DIR=.screenshots/keyx cargo test -p peitho --test export_keyx keyx_pictures_and_fallbacks -- --exact --nocapture
+scripts/keyx-keynote-check.sh open .screenshots/keyx/pictures.keyx .screenshots/keyx/pictures-open
+```
+
+### 11. Attach captured layout backgrounds and page overrides
+
+**Dependencies:** 10. **Goal:** Preserve layout decoration and inherit the modal background without adding duplicate editable content.
+
+**Files:** `keyx/{model,layout,slide}.rs`, fixture/package helpers, `tests/export_keyx.rs`.
+
+**Test:** `keyx_backgrounds` uses two layouts, equal decoded pixels with different capture encodings, and one differing page. Assert a layout image fill, omitted slide background when inherited, and an explicit page background only for the derived override. Check static layout text and image-owned border/shadow appear once.
+
+```rust
+assert!(package.slide_json(0)?.get("background").is_none());
+assert!(package.slide_json(2)?.get("background").is_some());
+assert_eq!(package.layout_background_resource_count()?, 2);
+```
+
+**Implementation:** Consume `LayoutInput::background_png` and `PageOverrides::background`; the decoded-pixel vote has already happened. Use image fills with `technique: "stretch"` and registered resources. If a layout has no PNG, use the existing `DesignInput::theme().colors.light1` default as a solid fill. Keep emitted native fragment decoration below its content and do not copy decoration already owned by the captured background. Inspect a new slide from every layout and a page with an override in Keynote.
+
+```rust
+layout.background = image_background(package.add_png(layout_png)?, Stretch);
+slide.background = page.background().map(|png| register_background(package, png)).transpose()?;
+```
+
+**Verification:**
+
+```sh
+KEYX_ARTIFACT_DIR=.screenshots/keyx cargo test -p peitho --test export_keyx keyx_backgrounds -- --exact --nocapture
+scripts/keyx-keynote-check.sh open .screenshots/keyx/backgrounds.keyx .screenshots/keyx/backgrounds-open
+```
+
+### 12. Preserve retained speaker notes
+
+**Dependencies:** 11. **Goal:** Put authored notes on the page they already belong to, with no positional reassignment.
+
+**Files:** `keyx/{model,slide}.rs`, fixture/package helpers, `tests/export_keyx.rs`.
+
+**Test:** `keyx_notes` covers absent/empty notes, blank lines, CRLF/CR/LF boundaries, whitespace, and Unicode. Compare values through the sealed capture fixture and inspect the presenter-notes pane in Keynote.
+
+```rust
+assert_eq!(package.note_text(0)?, Some("First\n\nThird".into()));
+assert_eq!(package.note_text(1)?, None);
+assert_eq!(package.note_text(2)?, Some(String::new()));
+```
+
+**Implementation:** Emit `Slide.note` from `PageOverrides::notes` only, splitting preserved lines into paragraphs and using a registered no-label list preset. Do not rerun Markdown parsing or include discarded public slides' notes. Add a notes-body location to any emission diagnostic; retain note content independently of slide text styles.
+
+```rust
+slide.note = page.notes().map(|text| emit_note(text, presets.no_list())).transpose()?;
+```
+
+**Verification:**
+
+```sh
+KEYX_ARTIFACT_DIR=.screenshots/keyx cargo test -p peitho --test export_keyx keyx_notes -- --exact --nocapture
+scripts/keyx-keynote-check.sh open .screenshots/keyx/notes.keyx .screenshots/keyx/notes-open
+```
+
+### 13. Measure page-number placeholders and choose the supported mapping
+
+**Dependencies:** 12. **Goal:** Preserve the measured number, position, style, visibility, and logical numbering of step copies.
+
+**Files:** `keyx/{model,layout,slide,mod}.rs`, fixture/package helpers, `tests/export_keyx.rs`, Keynote checklist.
+
+**Test:** `keyx_page_numbers` uses the existing links/numbers/notes decks: plain current, `current_of_total`, prefixed/decorated numbers, hidden numbers, missing measurement, and keyed geometry/style. Pin literal text independently of any field result.
+
+```rust
+assert_eq!(package.displayed_number_texts()?, [Some("Day 1 · 1"), None, Some("Day 3 · 3")]);
+assert_eq!(package.number_frames()?, fixtures::measured_number_frames());
+assert_eq!(package.missing_number_warnings()?, fixtures::expected_missing_number_warnings());
+```
+
+**Measurement 5, inside this task:** Test `slide_number` with the measured frame/preset, hidden visibility, prefix/suffix, literal total, and insertion/reordering. Record which forms retain the measured position/style and update automatically. If that placeholder cannot reproduce a form, emit that form as its exact measured literal and report the loss of automatic numbering. Never invent a slide-number text field: the format cannot insert one inside text. Record the resulting field-versus-literal rule here and in checklist check 8 before implementation.
+
+**Implementation:** Consume `PageNumberContent::{Field,Literal}` and `PageNumberOverrides`; keep all step-copy numbers literal. Use a typed `NumberEmission` decision derived from the recorded measurement for final pages. A hidden number explicitly suppresses the inherited number; a missing measurement keeps the existing warning/background behavior. Add a Keynote-specific located literal-number diagnostic without extending the shared PPTX diagnostic enum.
+
+```rust
+match number_emission(number, measured_number_policy)? {
+    NumberEmission::Placeholder(value) => slide.push(value),
+    NumberEmission::Literal { object, diagnostic } => {
+        slide.push(object);
+        diagnostics.push(diagnostic);
+    }
+}
+```
+
+**Verification:**
+
+```sh
+KEYX_ARTIFACT_DIR=.screenshots/keyx cargo test -p peitho --test export_keyx keyx_page_numbers -- --exact --nocapture
+scripts/keyx-keynote-check.sh open .screenshots/keyx/numbers.keyx .screenshots/keyx/numbers-open
+```
+
+### 14. Preserve public reveal pages without another reveal consumer
+
+**Dependencies:** 13. **Goal:** Emit exactly the retained final/step pages, their order, emphasis, notes, and logical page numbers.
+
+**Files:** `keyx/{mod,slide}.rs`, fixture/package helpers, `tests/export_keyx.rs`.
+
+**Test:** `keyx_reveal_pages` compares final and steps fixtures, including code emphasis, a hidden slot at an early step, `draft`, `present_only`, and `skip`. The public fixture has two retained logical slides, the first with two reveal steps.
+
+```rust
+assert_eq!(final_package.slide_count(), 2);
+assert_eq!(steps_package.slide_count(), 4);
+assert_eq!(steps_package.number_texts()?, ["1", "1", "1", "2"]);
+assert_eq!(steps_package.notes_for_logical_slide("first")?.len(), 3);
+```
+
+**Implementation:** Iterate the sealed page view verbatim; use its page identities only for location/reporting. Reuse the shared measurement document's expansion and final-page-only layout votes. Do not read `public_reveal` in a new renderer, create Keynote builds/transitions, or translate `skip` into a Keynote skip flag. Inspect every reveal position in Keynote and compare its captured emphasis/background.
+
+```rust
+for (layout_id, page) in images.emission_input().pages() {
+    emitter.emit_page(layouts.get(layout_id)?, page)?;
+}
+```
+
+**Verification:**
+
+```sh
+KEYX_ARTIFACT_DIR=.screenshots/keyx cargo test -p peitho --test export_keyx keyx_reveal_pages -- --exact --nocapture
+scripts/keyx-keynote-check.sh open .screenshots/keyx/reveal-steps.keyx .screenshots/keyx/reveal-steps-open
+```
+
+### 15. Compose the total emitter and its single diagnostics stream
+
+**Dependencies:** 14. **Goal:** Make the public `keyx::build(&ImageBytes)` complete over retained content, with every departure reported once.
+
+**Files:** `keyx/{mod,text,slide}.rs`, `crates/peitho/src/labels.rs`, fixture/package helpers, `tests/export_keyx.rs`.
+
+**Test:** `keyx_totality_and_diagnostics` runs all retained fragment kinds from the shared fixtures. Assert every native group emits content, every raster/whole-slot capture emits its picture, and upstream background/hidden dispositions retain their notes. Test logical-slide deduplication across reveal copies, deterministic stage order, a located serialization failure, and Keynote-specific number diagnostics. Existing PPTX diagnostic output must remain byte-identical.
+
+```rust
+let output = peitho_core::keyx::build(&images)?;
+fixtures::assert_retained_content_accounted_for(&output, &expected)?;
+assert_eq!(output.diagnostics, fixtures::expected_keynote_diagnostics());
+assert!(!render_all(&output.diagnostics).contains("PowerPoint"));
+```
+
+**Implementation:** Exhaustively consume groups/content; no catch-all omission branch. Reuse `EmissionInput::diagnostics_with` to merge planning/capture/derivation and shared emission facts through the existing deduplicator. Wrap those facts in `KeyxDiagnostic::Shared`; append/deduplicate Keynote-only emission facts by logical location and kind into the same `KeyxOutput.diagnostics`. Preserve structured severity/source locations. Parameterize the exhaustive labels formatter by application/format; keep `render_pptx_diagnostic` as its unchanged-output wrapper. Use Keynote/`.keyx` wording, and do not turn PowerPoint-specific behavior into an unmeasured Keynote assertion. Free text needs no XML-removal note because JSON retains it.
+
+```rust
+let shared = input.diagnostics_with(emitter.take_shared_diagnostics());
+let diagnostics = KeyxDiagnostics::finish(shared, emitter.take_keynote_diagnostics());
+Ok(KeyxOutput { bytes: package.finish()?, diagnostics })
+```
+
+**Verification:**
+
+```sh
+KEYX_ARTIFACT_DIR=.screenshots/keyx cargo test -p peitho --test export_keyx keyx_totality_and_diagnostics -- --exact --nocapture
+cargo test -p peitho --lib labels
+scripts/keyx-keynote-check.sh open .screenshots/keyx/totality.keyx .screenshots/keyx/totality-open
+```
+
+### 16. Wire the approved CLI in its own driver
+
+**Dependencies:** 15. **Goal:** Support `peitho export keyx [deck] [-o out.keyx]` with existing output, capture, and failure behavior.
+
+**Files:** `crates/peitho/src/main.rs`, `crates/peitho/src/export_keyx.rs`, `src/tests/keyx_export_tests.rs`, `tests/export_keyx.rs`, fixture helpers.
+
+**Test:** `export_keyx_cli_contract` checks default `deck.md` → adjacent `deck.keyx`, nested/explicit deck paths, `-o` and `--out`, rejected unsupported options, unknown frontmatter keys, and unchanged PPTX parsing. Driver tests check input overlap/symlinks before Chrome, resolved-asset-only reads, write/sink failures, retained failure workspace, network-idle help once, and output preservation before a successful build. `keyx_schema_export_fixture_matrix` uses real Chrome, `BuildTarget::Public`, and schema/reference checks for every emitted package.
+
+```rust
+Command::cargo_bin("peitho")?
+    .args(["export", "keyx", "--help"]).assert().success()
+    .stdout(predicate::str::contains("-o, --out <OUT>"));
+```
+
+**Implementation:** `main.rs` only declares `mod export_keyx`, `ExportCommand::Keyx { input, out }` (default `deck.md`, `#[arg(short, long)] out`), and dispatches to `export_keyx::export`. Keep the driver in `export_keyx.rs`: calling existing helpers is a smaller diff than parameterizing PPTX's driver and error/test surface. Reuse `build_artifacts`, `OutputFile`, workspace asset emission, `pptx-measure.html`, settling/measurement helpers, `CaptureExecutor`, per-operation deadlines, and CDP teardown. Keep Keynote output/error presentation and network-note formatting in the new file. Build while capture is alive; propagate Rust errors after Chrome shutdown. Print/flush the single diagnostics stream before `OutputFile::write`; preserve the network fact once in failure help. Leave the PPTX driver, `src/cdp/`, and `OutputFile` unchanged.
+
+```rust
+let images = ImageBytes::load(captured, |src| read_pptx_asset(workspace, assets, src))?;
+let output = peitho_core::keyx::build(&images)?;
+write_keyx_output(output, style, diagnostics_sink, |bytes| out.write(bytes))?;
+```
+
+**Verification:**
+
+```sh
+cargo test -p peitho --test export_keyx export_keyx_cli_contract -- --exact
+cargo test -p peitho --bin peitho keyx_export_tests
+KEYX_ARTIFACT_DIR=.screenshots/keyx cargo test -p peitho --test export_keyx keyx_schema_export_fixture_matrix -- --ignored --exact --test-threads=1 --nocapture
+cargo test -p peitho --test export_pptx export_pptx_cli_contract -- --exact
+```
+
+Open every matrix artifact in Keynote before reporting this task complete.
+
+### 17. Document editing behavior and require honest acceptance attestation
+
+**Dependencies:** 16. **Goal:** Ship the guide, invariant, and acceptance gate for the measured implementation.
+
+**Files:** `site/content/guide/cli.md`, `CLAUDE.md`, `docs/testing/editable-keyx-keynote.md`, `crates/peitho/tests/keyx_keynote_attestation.rs`, this plan's measurement records.
+
+**Test:** `keyx_keynote_attestation_matches_exporter_sources` fails until the actual checklist record exists. Cover changed bytes, added/removed/renamed files, ordering, length boundaries, symlinks/unexpected entries, and missing/duplicate/malformed hash lines, using the PowerPoint test's hashing algorithm.
+
+```rust
+assert_ne!(hash_sources(&original), hash_sources(&changed));
+assert_eq!(recorded_hash(&record)?, exporter_source_hash(root)?);
+assert!(recorded_hash("Exporter source hash: invalid").is_err());
+```
+
+**Implementation:** Hash `crates/peitho-core/src/keyx/**`, `crates/peitho/src/export_keyx.rs`, both Keynote scripts, and the existing PowerPoint attested set. A change to any PowerPoint-attested file now also requires the Keynote checklist. Sort repository-relative paths and hash length-prefixed paths/bytes exactly as `pptx_powerpoint_attestation.rs` does; do not hash the acceptance document itself. Require exactly one exporter-source hash line using the PowerPoint record's grammar, populated with the computed digest only after the full real-Keynote run. Record operator/date, macOS/Keynote versions, source/package/PDF hashes, script results, each numbered check's observed outcome, and explicitly incomplete checks. An incomplete required check leaves acceptance incomplete.
+
+The fixed checklist is: (1) every package opens, saves as an edited test `.key`, closes and reopens; (2) warnings and every diagnostic reconcile with every slide at full size; (3) title/body geometry and inherited style follow layout edits, while intentional differences remain; (4) tagged text/image placeholders follow their layout; (5) new slides from every layout inherit expected placeholders, styles, and background; (6) table cells edit and match measured sizing/strokes/fills; (7) pictures replace and retain measured crop/radius/orientation; (8) number visibility/reordering/literal behavior matches Task 13; (9) bullet/numbered lists continue and restart correctly when edited; (10) links are inspected and clicked; (11) notes are present only where authored and repeat on steps; (12) all final/step comparisons are viewed, including raster/hidden content, and public filtering is correct.
+
+Add an Editable Keynote guide section with the three approved forms, Keynote 16 requirement and `.pptx` route for earlier versions, measured layout-following behavior, native versus picture/background scope, font limitations, notes disclosure, and the measured number/reveal limits. Update the PowerPoint section's stale statement that only PowerPoint is tested while preserving the independently shipped `.pptx` → Keynote guidance. Add a CLAUDE invariant covering the sealed shared pipeline, typed references, sparse presets, totality/one stream, schema pin/offline failure, six measurement records, and Keynote attestation. Keep the three `public_reveal` consumers unchanged.
+
+```sh
+peitho export keyx
+peitho export keyx slides.md
+peitho export keyx slides.md -o out.keyx
+```
+
+**Verification:** Compare every matrix deck in both reveal modes using the matching retained source deck, view every side-by-side image, and complete the checklist on the final sources. Record the actual hash, then run:
+
+```sh
+scripts/keyx-keynote-check.sh compare .screenshots/keyx/two-column-final.keyx .screenshots/keyx/two-column-final-source/deck.md .screenshots/keyx/two-column-final-compare
+cargo test -p peitho --test keyx_keynote_attestation
+cargo test -p peitho --test pptx_powerpoint_attestation
+cargo test --workspace
+cargo test --workspace
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy -p peitho -p peitho-core -- -D warnings
+cargo fmt --all --check
+git diff --exit-code bindings/
+(cd packages/peitho-present && npm run build && npm test && npm run typecheck)
+git diff --exit-code packages/peitho-present/dist/shell.js packages/peitho-present/dist/preview.js packages/peitho-present/dist/remote.js packages/peitho-present/dist/viewer.js packages/peitho-present/dist/pptx-measure.js
+UPDATE_PPTX_MEASURE_FIXTURE=1 cargo test -p peitho-core --lib render::tests::pptx_measure_document_fixture_matches_rust_output -- --exact
+git diff --exit-code packages/peitho-present/test/fixtures/pptx-measure-document.html
+KEYX_ARTIFACT_DIR=.screenshots/keyx cargo test -p peitho --test export_keyx -- --ignored --test-threads=1
+```

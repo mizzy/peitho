@@ -66,6 +66,111 @@ fn lint_chrome_lookup_failure_does_not_keep_workspace() {
         .stderr(predicate::str::contains("workspace kept at").not());
 }
 
+#[cfg(unix)]
+#[test]
+fn lint_chrome_failure_keeps_stderr_in_log() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("deck.md"), "# Tiny\n").unwrap();
+    let fake = util::fake_chrome(dir.path());
+    let result = Command::cargo_bin("peitho")
+        .unwrap()
+        .current_dir(dir.path())
+        .env("PEITHO_CHROME_PATH", fake)
+        .env("NO_COLOR", "1")
+        .arg("lint")
+        .assert();
+    let stderr = String::from_utf8_lossy(&result.get_output().stderr).into_owned();
+    let workspace = util::retained_workspace(&stderr);
+    let log = fs::read(workspace.join("chrome-stderr.log"));
+    let html_exists = workspace.join("lint.html").is_file();
+    util::remove_retained_workspace(&stderr);
+    result
+        .failure()
+        .stderr(predicate::str::contains(
+            "Chrome failed during one-shot operation",
+        ))
+        .stderr(predicate::str::contains("chrome-stderr.log"))
+        .stderr(predicate::str::contains("fake Chrome failure").not())
+        .stderr(predicate::str::contains("stderr:").not());
+    assert_eq!(log.unwrap(), b"fake Chrome failure\n");
+    assert!(html_exists);
+}
+
+#[cfg(unix)]
+#[test]
+fn lint_parse_failure_keeps_original_outcome_even_when_log_write_fails() {
+    for block_log in [false, true] {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("deck.md"), "# Tiny\n").unwrap();
+        let fake = util::fake_chrome(dir.path());
+        let setup = if block_log {
+            r#"
+for arg in "$@"; do
+  case "$arg" in --user-data-dir=*) profile=${arg#--user-data-dir=} ;; esac
+done
+mkdir "${profile%/*}/chrome-stderr.log"
+"#
+        } else {
+            ""
+        };
+        fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\n{setup}\nprintf 'routine Chrome logging\\nPEITHO_LINT_DONE\\n' >&2\n"
+            ),
+        )
+        .unwrap();
+        let result = Command::cargo_bin("peitho")
+            .unwrap()
+            .current_dir(dir.path())
+            .env("PEITHO_CHROME_PATH", fake)
+            .env("NO_COLOR", "1")
+            .arg("lint")
+            .assert();
+        let stderr = String::from_utf8_lossy(&result.get_output().stderr).into_owned();
+        let workspace = util::retained_workspace(&stderr);
+        let log = fs::read(workspace.join("chrome-stderr.log"));
+        util::remove_retained_workspace(&stderr);
+        result
+            .failure()
+            .stderr(predicate::str::contains("no lint measurement chunks found"))
+            .stderr(predicate::str::contains("lint.html"))
+            .stderr(predicate::str::contains("chrome-stderr.log"))
+            .stderr(predicate::str::contains("routine Chrome logging").not());
+        if block_log {
+            assert!(
+                stderr.contains("note: failed to write chrome-stderr.log:"),
+                "{stderr}"
+            );
+            let help = stderr.split_once("help:").expect("parse failure help").1;
+            assert!(!help.contains("chrome-stderr.log"), "{help}");
+        } else {
+            assert_eq!(log.unwrap(), b"routine Chrome logging\nPEITHO_LINT_DONE\n");
+            assert!(stderr.lines().any(|line| line.trim() == "Chrome's own output is in chrome-stderr.log in the kept workspace; it also contains routine messages unrelated to the failure"), "{stderr}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn lint_success_still_reads_measurements_from_chrome_stderr() {
+    use base64::Engine as _;
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("deck.md"), "# Tiny\n").unwrap();
+    let payload = base64::engine::general_purpose::STANDARD.encode(r#"{"slides":[{"slide":1,"contentWidth":1280,"contentHeight":720,"boxWidth":1280,"boxHeight":720,"minFontSizePx":null,"minFontSample":null}]}"#);
+    let fake = util::fake_chrome(dir.path());
+    fs::write(&fake, format!("#!/bin/sh\nprintf 'routine Chrome logging\\nPEITHO_LINT_CHUNK 1/1 {payload}\\nPEITHO_LINT_DONE\\n' >&2\n")).unwrap();
+    Command::cargo_bin("peitho")
+        .unwrap()
+        .current_dir(dir.path())
+        .env("PEITHO_CHROME_PATH", fake)
+        .arg("lint")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("checked 1 slide(s): no warnings"))
+        .stderr(predicate::str::is_empty());
+}
+
 #[test]
 #[ignore]
 fn lint_reports_slide_vertical_overflow() {

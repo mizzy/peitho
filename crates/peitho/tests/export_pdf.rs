@@ -99,13 +99,21 @@ fn export_pdf_normal_destination_reaches_chrome() {
     let css = b".peitho-slide { color: black; }";
     fs::write(dir.path().join("theme.css"), css).unwrap();
     let fake = fake_chrome(dir.path());
-    Command::cargo_bin("peitho")
+    let result = Command::cargo_bin("peitho")
         .unwrap()
         .current_dir(dir.path())
         .env("PEITHO_CHROME_PATH", &fake)
         .args(["export", "pdf", "deck.md", "-o", "handout.pdf"])
-        .assert()
+        .assert();
+    let stderr = String::from_utf8_lossy(&result.get_output().stderr);
+    let log = fs::read(util::retained_workspace(&stderr).join("chrome-stderr.log"));
+    util::remove_retained_workspace(&stderr);
+    assert_eq!(log.unwrap(), b"fake Chrome failure\n");
+    result
         .failure()
+        .stderr(predicate::str::contains("chrome-stderr.log"))
+        .stderr(predicate::str::contains("fake Chrome failure").not())
+        .stderr(predicate::str::contains("stderr:").not())
         .stderr(predicate::str::contains("Chrome PDF export failed"))
         .stderr(predicate::str::contains(
             "before publishing DevToolsActivePort",
@@ -252,14 +260,16 @@ fn export_pdf_reports_shadow_mounted_failure_without_writing_pdf() {
     .unwrap();
     fs::write(&deck, "---\nlayouts: ./layouts\n---\n# Duplicated\n").unwrap();
 
-    Command::cargo_bin("peitho")
+    let result = Command::cargo_bin("peitho")
         .unwrap()
         .env("PEITHO_CHROME_PATH", chrome)
         .args(["export", "pdf"])
         .arg(&deck)
         .args(["-o"])
         .arg(&out)
-        .assert()
+        .assert();
+    util::remove_retained_workspace(&String::from_utf8_lossy(&result.get_output().stderr));
+    result
         .failure()
         .stderr(predicate::str::contains("PDF slide initialization failed"))
         .stderr(predicate::str::contains(

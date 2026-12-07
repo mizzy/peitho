@@ -633,6 +633,16 @@ Page size comes from the deck's [`resolution`](@/guide/frontmatter.md)
 frontmatter key when set. Export needs Chrome or Chromium, using the same
 discovery rules as `peitho lint` and `PEITHO_CHROME_PATH`.
 
+When Chrome fails during PDF or PowerPoint export, OG capture, lint, or an X
+screenshot embed, peitho keeps its working directory in the system temporary
+directory and reports it as `workspace kept at ...`. Chrome's own output is
+never printed with the error: when peitho captured it, it is saved to
+`chrome-stderr.log` in that directory, and the help names the file. Most of
+that log is routine Chrome logging unrelated to the failure, so start with
+what the help names first.
+Peitho does not delete kept directories; the operating system's temporary-file
+cleanup does.
+
 ### Scrollable HTML
 
 Export one scrollable HTML page with every slide:
@@ -817,8 +827,15 @@ that moment.
 `resolution` is PDF-only and does not affect the `.pptx`; the slide size
 follows `aspect_ratio`.
 
-Keynote opens `.pptx` files, so the same export is the way into Keynote.
-Peitho does not write `.key` files, and only PowerPoint is tested.
+Keynote opens `.pptx` files, so the same export is the way into Keynote:
+open the `.pptx` in Keynote and save it to get a `.key` file. Peitho does not
+write `.key` files. Checked once by hand with Keynote 14.3 and Keynote 16.0
+(not part of the automated tests): the layouts arrive as Keynote slide layouts
+under their names, slot text arrives as title and body placeholders, Markdown
+tables arrive as Keynote tables, and speaker notes arrive as presenter notes.
+In Keynote 14.3 the placeholders followed an edit of their slide layout. The
+only warning was about missing fonts, and the background colour of inline code
+is not shown.
 
 ## `peitho publish`
 
