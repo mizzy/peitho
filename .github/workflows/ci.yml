@@ -53,6 +53,12 @@ jobs:
           shared-key: tests
       - run: google-chrome --version
       - run: cargo test --workspace -- --ignored --test-threads=1 --skip pptx_visual_fidelity_and_regression
+
+  pptx-visual:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
       - name: PPTX fidelity and golden regression (pinned amd64 renderer)
         run: |
           mkdir -p .screenshots/pptx
