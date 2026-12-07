@@ -8,6 +8,7 @@ import type { PptxDecorationDiagnostic } from "../../../bindings/PptxDecorationD
 import type { PptxBackgroundPreparation } from "../../../bindings/PptxBackgroundPreparation";
 import type { PptxRasterPreparation } from "../../../bindings/PptxRasterPreparation";
 import type { Rect } from "../../../bindings/Rect";
+import { rangeContentRects } from "./pptxLineBoxes";
 
 export type { PptxPageIdentity, PptxRasterIdentity, PptxCaptureClip,
   PptxDecorationDiagnostic, PptxBackgroundPreparation, PptxRasterPreparation };
@@ -154,7 +155,7 @@ export function recordCaptureGuard(page: RecordedPage, label: string, source: El
       ...(frame ? [[frame.x, frame.y, frame.w, frame.h]] : []),
       ...(element ? [rectValues(element.getBoundingClientRect())] : []),
       ...(element === page.slide ? [[page.slide.scrollWidth, page.slide.scrollHeight]] : []),
-      ...(shallow ? [] : Array.from(range.getClientRects(), rectValues))
+      ...(shallow ? [] : Array.from(rangeContentRects(range), rectValues))
     ];
   };
   page.guards.push({ label, read, before: read(), checkNodes() {

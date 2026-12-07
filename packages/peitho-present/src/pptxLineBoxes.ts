@@ -103,13 +103,38 @@ function segment({ source }: LineBoxInput, context: Context): InspectedSegment {
 }
 
 /**
+ * Read selected leaf rects in document order. Chrome relayout can change an inline
+ * container's rect count without moving its text. Text and childless-element rects
+ * stay stable, so range.getClientRects() cannot serve as a before/after snapshot.
+ */
+export function rangeContentRects(range: Range): DOMRect[] {
+  const root = range.commonAncestorContainer;
+  const doc = root.ownerDocument ?? (root as Document);
+  const walker = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
+  const rects: DOMRect[] = [];
+  for (let node: Node | null = root; node; node = walker.nextNode()) {
+    if (!range.intersectsNode(node)) continue;
+    if (node.nodeType === Node.TEXT_NODE) {
+      const selected = doc.createRange();
+      selected.selectNodeContents(node);
+      if (node === range.startContainer) selected.setStart(node, range.startOffset);
+      if (node === range.endContainer) selected.setEnd(node, range.endOffset);
+      rects.push(...Array.from(selected.getClientRects()));
+    } else if (node instanceof Element && !node.hasChildNodes()) {
+      rects.push(...Array.from(node.getClientRects()));
+    }
+  }
+  return rects;
+}
+
+/**
  * Check vertical layout at read() return. Line-box probes are still present then;
  * slot width probes have been removed, so only their persistent effects are seen.
  */
 export function guardMeasurementProbes<T>(ranges: Range[], guards: Element[],
   context: { slide: Element; inlineSlot: boolean }, read: () => T): T {
   const vertical = (rect: DOMRect): number[] => [rect.top, rect.height];
-  const contentRects = (range: Range): number[][] => Array.from(range.getClientRects())
+  const contentRects = (range: Range): number[][] => rangeContentRects(range)
     .filter((rect) => rect.width !== 0 || rect.height !== 0) // Ignore the probes' zero-size rects.
     .map(vertical);
   const changed = (current: number[][], before: number[][]): boolean => current.length !== before.length

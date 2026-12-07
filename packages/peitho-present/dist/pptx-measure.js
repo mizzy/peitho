@@ -144,9 +144,28 @@ var PeithoPptxMeasure = (() => {
     range.setEndAfter(nodes.at(-1));
     return { kind: "native", segment: { start: nodes[0], end: nodes.at(-1).nextSibling, range } };
   }
+  function rangeContentRects(range) {
+    const root = range.commonAncestorContainer;
+    const doc = root.ownerDocument ?? root;
+    const walker = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
+    const rects = [];
+    for (let node = root; node; node = walker.nextNode()) {
+      if (!range.intersectsNode(node)) continue;
+      if (node.nodeType === Node.TEXT_NODE) {
+        const selected = doc.createRange();
+        selected.selectNodeContents(node);
+        if (node === range.startContainer) selected.setStart(node, range.startOffset);
+        if (node === range.endContainer) selected.setEnd(node, range.endOffset);
+        rects.push(...Array.from(selected.getClientRects()));
+      } else if (node instanceof Element && !node.hasChildNodes()) {
+        rects.push(...Array.from(node.getClientRects()));
+      }
+    }
+    return rects;
+  }
   function guardMeasurementProbes(ranges, guards, context, read) {
     const vertical = (rect) => [rect.top, rect.height];
-    const contentRects = (range) => Array.from(range.getClientRects()).filter((rect) => rect.width !== 0 || rect.height !== 0).map(vertical);
+    const contentRects = (range) => rangeContentRects(range).filter((rect) => rect.width !== 0 || rect.height !== 0).map(vertical);
     const changed = (current, before) => current.length !== before.length || current.some((rect, index) => rect.some((value, side) => !Number.isFinite(value) || value !== before[index][side]));
     const rangeRects = ranges.map(contentRects);
     const rootRects = guards.map((element) => vertical(element.getBoundingClientRect()));
@@ -355,7 +374,7 @@ var PeithoPptxMeasure = (() => {
         ...frame ? [[frame.x, frame.y, frame.w, frame.h]] : [],
         ...element ? [rectValues(element.getBoundingClientRect())] : [],
         ...element === page.slide ? [[page.slide.scrollWidth, page.slide.scrollHeight]] : [],
-        ...shallow ? [] : Array.from(range.getClientRects(), rectValues)
+        ...shallow ? [] : Array.from(rangeContentRects(range), rectValues)
       ];
     };
     page.guards.push({ label, read, before: read(), checkNodes() {
