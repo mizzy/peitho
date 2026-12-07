@@ -857,6 +857,145 @@ fn build_reports_cache_miss_when_chrome_is_unavailable() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn build_keeps_chrome_stderr_workspace_for_each_screenshot_embed_stage() {
+    use std::os::unix::fs::PermissionsExt;
+    for capture_stage in [false, true] {
+        let dir = tempdir().unwrap();
+        let deck = dir.path().join("deck.md");
+        write_tweet_deck(&deck);
+        let fake = util::fake_chrome(dir.path());
+        if capture_stage {
+            fs::write(
+                &fake,
+                r#"#!/bin/sh
+case "$*" in
+  *--dump-dom*) printf '<title>peitho-embed-height:200</title>'; exit 0 ;;
+esac
+printf 'fake Chrome failure\n' >&2
+exit 23
+"#,
+            )
+            .unwrap();
+            fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let result = Command::cargo_bin("peitho")
+            .unwrap()
+            .current_dir(dir.path())
+            .env("PEITHO_CHROME_PATH", fake)
+            .env("NO_COLOR", "1")
+            .args(["build", "deck.md"])
+            .assert();
+        let stderr = String::from_utf8_lossy(&result.get_output().stderr).into_owned();
+        let workspace = util::retained_workspace(&stderr);
+        let log = fs::read(workspace.join("chrome-stderr.log"));
+        let measure_html = workspace.join("embed-measure.html").is_file();
+        let capture_html = workspace.join("embed-capture.html").is_file();
+        util::remove_retained_workspace(&stderr);
+        let retry_help = "retry with Chrome and network access to X; set PEITHO_CHROME_PATH=<absolute-path> to choose Chrome";
+        let html_name = if capture_stage {
+            "embed-capture.html"
+        } else {
+            "embed-measure.html"
+        };
+        let inspect = format!("inspect {html_name} in the kept workspace");
+        let log_help = "Chrome's own output is in chrome-stderr.log in the kept workspace; it also contains routine messages unrelated to the failure";
+        assert_eq!(stderr.matches(retry_help).count(), 1, "{stderr}");
+        assert!(!stderr.contains("retry the build with Chrome"), "{stderr}");
+        let inspect_at = stderr.find(&inspect).expect("complete workspace/log help");
+        let log_at = stderr.find(log_help).expect("log help after writing");
+        assert!(
+            stderr.lines().any(|line| line.trim() == log_help),
+            "{stderr}"
+        );
+        let kept_line = format!("workspace kept at {}", workspace.display());
+        let kept_at = stderr.find(&kept_line).expect("kept workspace help");
+        let retry_at = stderr.find(retry_help).expect("renderer retry help");
+        assert!(
+            inspect_at < log_at && log_at < kept_at && kept_at < retry_at,
+            "{stderr}"
+        );
+        result
+            .failure()
+            .stderr(predicate::str::contains("line 3"))
+            .stderr(predicate::str::contains(
+                "Chrome failed during one-shot operation",
+            ))
+            .stderr(predicate::str::contains("chrome-stderr.log"))
+            .stderr(predicate::str::contains("workspace kept at"))
+            .stderr(predicate::str::contains("fake Chrome failure").not())
+            .stderr(predicate::str::contains("stderr:").not());
+        assert_eq!(log.unwrap(), b"fake Chrome failure\n");
+        assert!(measure_html);
+        assert_eq!(capture_html, capture_stage);
+        assert!(workspace.starts_with(std::env::temp_dir()));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn build_keeps_stderr_when_a_successful_embed_run_returns_unusable_output() {
+    for capture_stage in [false, true] {
+        let dir = tempdir().unwrap();
+        write_tweet_deck(&dir.path().join("deck.md"));
+        let chrome = util::fake_chrome(dir.path());
+        let title = if capture_stage { "200" } else { "invalid" };
+        fs::write(
+            &chrome,
+            format!(
+                r#"#!/bin/sh
+case "$*" in
+  *--dump-dom*)
+    printf 'measure Chrome log\n\377\000\n' >&2
+    /bin/sleep 0.1
+    printf '<title>peitho-embed-height:{title}</title>'
+    ;;
+  *) printf 'capture Chrome log\n\377\000\n123 bytes written to file\n' >&2 ;;
+esac
+exit 0
+"#
+            ),
+        )
+        .unwrap();
+        let result = Command::cargo_bin("peitho")
+            .unwrap()
+            .current_dir(dir.path())
+            .env("PEITHO_CHROME_PATH", chrome)
+            .env("NO_COLOR", "1")
+            .args(["build", "deck.md"])
+            .assert();
+        let stderr = String::from_utf8_lossy(&result.get_output().stderr).into_owned();
+        let workspace = util::retained_workspace(&stderr);
+        let log = fs::read(workspace.join("chrome-stderr.log"));
+        let capture_html = workspace.join("embed-capture.html").is_file();
+        util::remove_retained_workspace(&stderr);
+        result.failure()
+            .stderr(predicate::str::contains("line 3"))
+            .stderr(predicate::str::contains("workspace kept at"))
+            .stderr(predicate::str::contains("Chrome's own output is in chrome-stderr.log in the kept workspace; it also contains routine messages unrelated to the failure"))
+            .stderr(predicate::str::contains("measure Chrome log").not())
+            .stderr(predicate::str::contains("capture Chrome log").not())
+            .stderr(predicate::str::contains("Chrome failed during one-shot operation").not());
+        let expected: &[u8] = if capture_stage {
+            b"capture Chrome log\n\xff\0\n123 bytes written to file\n"
+        } else {
+            assert!(
+                stderr.contains("did not publish a valid rendered height"),
+                "{stderr}"
+            );
+            b"measure Chrome log\n\xff\0\n"
+        };
+        let log = log.expect("chrome-stderr.log must exist and be readable");
+        if capture_stage {
+            assert_eq!(log, expected);
+        } else {
+            assert!(expected.starts_with(&log), "unexpected log bytes: {log:?}");
+        }
+        assert_eq!(capture_html, capture_stage);
+    }
+}
+
 #[test]
 #[ignore]
 fn build_renders_official_tweet_embed_png() {

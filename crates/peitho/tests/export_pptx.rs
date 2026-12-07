@@ -251,7 +251,10 @@ fn export_pptx_shallow_asset_roots_allow_output_and_failure_preserves_existing_f
             .env("PEITHO_CHROME_PATH", fake)
             .args(["export", "pptx", "deck.md", "--out", output])
             .assert();
-        util::remove_retained_workspace(&String::from_utf8_lossy(&result.get_output().stderr));
+        let stderr = String::from_utf8_lossy(&result.get_output().stderr);
+        let log = fs::read(util::retained_workspace(&stderr).join("chrome-stderr.log"));
+        util::remove_retained_workspace(&stderr);
+        assert_eq!(log.unwrap(), b"fake Chrome failure\n");
         result
             .failure()
             .stderr(predicate::str::contains("Chrome PPTX export failed"))
@@ -259,7 +262,9 @@ fn export_pptx_shallow_asset_roots_allow_output_and_failure_preserves_existing_f
             .stderr(predicate::str::contains(
                 "before publishing DevToolsActivePort",
             ))
-            .stderr(predicate::str::contains("stderr: fake Chrome failure"))
+            .stderr(predicate::str::contains("fake Chrome failure").not())
+            .stderr(predicate::str::contains("stderr:").not())
+            .stderr(predicate::str::contains("chrome-stderr.log"))
             .stderr(predicate::str::contains("pptx-measure.html"))
             .stderr(predicate::str::contains("workspace kept at"));
         assert!(dir.path().join("chrome-started").is_file());

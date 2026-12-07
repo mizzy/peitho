@@ -21,17 +21,22 @@ pub fn fake_chrome(root: &Path) -> PathBuf {
 
 #[allow(dead_code)]
 pub fn remove_retained_workspace(stderr: &str) {
+    fs::remove_dir_all(retained_workspace(stderr)).unwrap();
+}
+
+#[allow(dead_code)]
+pub fn retained_workspace(stderr: &str) -> PathBuf {
     let path = stderr
         .lines()
         .find_map(|line| line.split_once("workspace kept at ").map(|(_, path)| path))
-        .expect("failed Chrome exports must retain their workspace");
+        .expect("failed Chrome operations must retain their workspace");
     let path = Path::new(path);
     assert!(
         path.is_dir(),
         "workspace was not retained: {}",
         path.display()
     );
-    fs::remove_dir_all(path).unwrap();
+    path.to_owned()
 }
 
 /// Clean up an unexpected failure when an export was expected to succeed.
