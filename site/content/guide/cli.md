@@ -817,8 +817,15 @@ that moment.
 `resolution` is PDF-only and does not affect the `.pptx`; the slide size
 follows `aspect_ratio`.
 
-Keynote opens `.pptx` files, so the same export is the way into Keynote.
-Peitho does not write `.key` files, and only PowerPoint is tested.
+Keynote opens `.pptx` files, so the same export is the way into Keynote:
+open the `.pptx` in Keynote and save it to get a `.key` file. Peitho does not
+write `.key` files. Checked once by hand with Keynote 14.3 and Keynote 16.0
+(not part of the automated tests): the layouts arrive as Keynote slide layouts
+under their names, slot text arrives as title and body placeholders, Markdown
+tables arrive as Keynote tables, and speaker notes arrive as presenter notes.
+In Keynote 14.3 the placeholders followed an edit of their slide layout. The
+only warning was about missing fonts, and the background colour of inline code
+is not shown.
 
 ## `peitho publish`
 
