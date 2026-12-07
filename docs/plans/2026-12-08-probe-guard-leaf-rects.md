@@ -66,15 +66,41 @@ Both before/after comparisons of a range read through it:
   was not seen failing. Its element guards keep their own `getBoundingClientRect()`.
 
 No comparison was loosened: no tolerance, retry, or catch. A moved, resized, added, or removed
-text box still fails, including a re-wrap that keeps the same line tops. What the guards no
-longer see is the border box of an element that has children, when that box changes while
-none of its text or childless descendants do; the guard elements passed to
-`guardMeasurementProbes` and the capture guards' own element rects cover the boxes those
-guards are about.
+text box still fails, including a re-wrap that keeps the same line tops.
+
+What the guards no longer compare is the border box of a selected element that has child
+nodes: the `<code>` in a `<pre>`, the `<p>`, `<li>` or `<thead>` children of a slot or
+fragment root, an inline `<em>` or `<code>` inside a range. A change of such a box is still
+caught when it moves any text or childless element, the guard elements' own rects, the
+slide's `scrollHeight`, a table's native frame, or the element source's own
+`getBoundingClientRect()`. What is no longer caught is a change of such a box that moves none
+of those: an inline box's vertical padding or border, a last child growing inside a
+fixed-height root, a pseudo-element or list marker that moves no text, and an element whose
+only children are comments or collapsed whitespace. None of these feeds a measured value.
+Conversely every nested text node and childless element is now compared, which the old list
+did only for direct children.
+
+Not measured, and unchanged by this fix: the guards also compare `getBoundingClientRect()` of
+their guard elements, and for an inline slot that element is an inline `<span>`. A bounding
+rect is the union of the element's rects, which is the same for both representations as long
+as the line's own box and its descendants' boxes share their vertical extent. All 23 measured
+failures had a block `<pre>` as the slot element, so they say nothing about inline guard
+elements.
 
 The other `getClientRects()` readers in the exporter take unions, extremes, or per-text-node
 rects of a single reading and are unchanged. The exported bytes are unchanged (the guards
 only decide between proceeding and failing).
+
+## After the fix
+
+- The same loop on the runners with the fix (runs 47861747882 and 47864004418): 0 failures in
+  2,880 runs. At the measured rate about 23 were expected.
+- Median time per run of the tour test on the runners: 19.2 s before, 14.5 s after (about
+  1,400 runs each), so reading one range per text node costs nothing measurable.
+- The 20 packages of `export_pptx_fixture_matrix` exported with and without the fix on one
+  machine are byte-identical (`cmp`).
+- Host Chrome: all 50 ignored pptx tests pass. Pinned renderer:
+  `pptx_visual_fidelity_and_regression` passes with no golden change.
 
 ## Tests
 
