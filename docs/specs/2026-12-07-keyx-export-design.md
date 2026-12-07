@@ -162,6 +162,8 @@ peitho export keyx slides.md            # → slides.keyx next to the deck
 peitho export keyx slides.md -o out.keyx
 ```
 
+`-o` has the long form `--out`, as in `export pptx` and `export pdf`.
+
 The deck is built as `BuildTarget::Public`, like `export pptx`. For that
 deck, each of the following is native, editable Keynote content. This is the
 content `export pptx` makes native today; every entry is an existing Peitho
@@ -215,7 +217,7 @@ fn main() {}
 | Math as native equations, video, layout-static text as editable text | Same as pptx: rasterized or left in the background, with the same `note:`. |
 | Converting `.keyx` to `.key` through Apple's web API | Not done (needs developer keys and uploads the deck to Apple). |
 | Reading or importing `.keyx` | Not supported; export only. |
-| A `.keyx`-specific frontmatter key or CLI option beyond `-o` | Rejected by the existing unknown-key / unknown-option errors. |
+| A `.keyx`-specific frontmatter key or CLI option beyond `-o` / `--out` | Rejected by the existing unknown-key / unknown-option errors. |
 
 ## Approach
 
@@ -353,4 +355,24 @@ with PowerPoint:
 - `docs/testing/`: the Keynote acceptance checklist and its attestation.
 - `site/content/guide/cli.md`: user documentation.
 
-The plan decides exact names and how much of `pptx/` is exposed or moved.
+The plan ([`docs/plans/2026-12-07-keyx-export.md`](../plans/2026-12-07-keyx-export.md))
+decides exact names. What it settled, because the author should know before
+approving:
+
+- Two attested pptx files change (`pptx/mod.rs`, `pptx/design.rs`): one
+  read-only view of the sealed `ImageBytes` and one colour accessor, with no
+  change to pptx output. They land in one commit, and that commit needs the
+  whole PowerPoint acceptance checklist rerun once, by hand.
+- The Keynote attestation hashes `keyx/**`, the keyx CLI driver
+  (`crates/peitho/src/export_keyx.rs`), the Keynote scripts, and the
+  PowerPoint attested set, because the Keynote output is derived from those
+  sources. From then on a change to any PowerPoint-attested file needs both
+  checklists.
+- The schema tests run under plain `cargo test --workspace` and need the
+  network once per machine (the archive is cached after its hash is checked);
+  offline with a cold cache they fail with the command that warms it. There
+  is no skip.
+- If Keynote does not select the right face from a font's family name plus
+  bold/italic, the text task stops and returns to the author: the PostScript
+  name would have to come from Chrome's font probe, which changes attested
+  capture files.
