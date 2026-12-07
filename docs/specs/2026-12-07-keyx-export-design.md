@@ -1,11 +1,11 @@
 # Keynote Interchange Format export (`peitho export keyx`) — design
 
-**Status: DRAFT, not approved.** Written 2026-12-07 before the author's Mac
-was updated to macOS 26. Sections marked **[needs Keynote 16]** contain
-nothing but the question to answer; they are filled in from measurements in
-real Keynote, never from the format documentation alone. No implementation
-plan exists yet and no implementation may start until the author approves
-this document.
+**Status: DRAFT, not approved.** First written 2026-12-07 on macOS 15 with
+Keynote 14.3; the Keynote 16 measurements below were taken the same day
+after the author's Mac was updated (macOS 27.2.1, Keynote Creator Studio
+16.0). Statements about Keynote's behaviour are measurements unless they say
+otherwise. No implementation plan exists yet and no implementation may start
+until the author approves this document.
 
 ## Goal
 
@@ -21,8 +21,8 @@ facts"). There is no output that Keynote reads as its own documented format.
 
 ## Author decisions (2026-12-07)
 
-1. **Real-Keynote verification**: the author's Mac will be updated to
-   macOS 26 so Keynote 16 runs on the development machine. Acceptance in
+1. **Real-Keynote verification**: the author's Mac was updated (macOS
+   27.2.1) and Keynote 16 installed, so it runs on the development machine. Acceptance in
    real Keynote is part of the design (see "Verification").
 2. **Guide note for today's route**: a separate, docs-only PR documents that
    the existing `.pptx` opens in Keynote and can be saved as `.key`. It ships
@@ -74,7 +74,69 @@ Artifacts: `/Users/mizzy/tmp/peitho-keynote-exp/` (see its `NOTES.md`).
   fonts). Layouts, title/body placeholders, native tables, and notes survive;
   saved as `.key`, slides follow edits to their slide layout.
 
-Nothing about how Keynote 16 renders a generated `.keyx` has been measured.
+## Measured facts (2026-12-07, macOS 27.2.1, Keynote Creator Studio 16.0)
+
+Keynote 16 is a separate App Store app (`com.apple.Keynote`,
+`/Applications/Keynote Creator Studio.app`); Keynote 14.3
+(`com.apple.iWork.Keynote`) stays installed beside it, so scripts address
+the app by bundle id. Artifacts: `/Users/mizzy/tmp/peitho-keynote-exp/k16/`.
+
+Opening the hand-written `hand.keyx`:
+
+- It opens without a dialog. The custom layout appears under its name, the
+  `title` and `body` placeholders are Keynote's own title and body (the
+  Appearance checkboxes follow `is_visible`), geometry is exact, presenter
+  notes are present, bold, italic, the link, bullets, numbering and Japanese
+  text render, and the document saves as `.key` by script.
+- **Geometry follows the layout.** Moving the layout's title by (+100, +50)
+  moved the slide's title from (54, 48) to (154, 98); the body followed its
+  layout placeholder the same way. The geometry a slide repeats in `.keyx`
+  does not detach it.
+- **Text style follows only where the slide does not state it.** The test
+  file wrote an explicit run style on the slide, and changing the layout
+  title's size from 42 to 60 left that slide at 42, while a new slide made
+  from the layout got 60. A slide must therefore carry only its differences
+  from the layout, as the pptx export does.
+- `ListLevelType.text_indent` is not points: a value of `18` produced an
+  indent of roughly a third of the slide. Keynote's own export writes values
+  such as `1.159` (see below). List labels did not take the run's colour.
+
+How Keynote 16 writes a Peitho deck (the existing `.pptx`, opened and
+exported with File > Export To; files `mini.keyx`, `tour.keyx`):
+
+- `theme` carries `locale` and `slide_layouts` (no `name`); each layout has
+  an `identifier` (UUID), `name`, an image `background`
+  (`technique: "stretch"`, resource in `Data/`), and `contents`.
+- A layout placeholder is a `textbox` with `source_kind: "placeholder"`,
+  `placeholder_info.defined.kind` `title` or `body`, prompt text, and a
+  `preset_identifier` naming a text-box style preset. That preset holds
+  `paragraph_properties.preset_identifier` (a paragraph style preset with the
+  full `character_properties`: font, size, colour, bold) and
+  `layout_properties` (padding, `vertical_alignment`, `shrink_to_fit`).
+  The pptx `code` placeholder became a `shape` with
+  `placeholder_info.tagged`.
+- A slide placeholder repeats the geometry and the same `preset_identifier`
+  and writes runs **without** a style; only differing runs name a character
+  preset (bold, italic, inline code), and a link is a `hyperlink` constituent
+  whose run uses `character-style-hyperlink`.
+- Lists: each paragraph names a list-style preset and its `list_level`; the
+  preset's levels hold `label`, `label_indent` (points) and `text_indent`
+  (a ratio).
+- The file holds 222 presets (380 KB) and a `stylesheet` of named styles for
+  a five-slide deck. A generated file needs far fewer; which are required is
+  not measured.
+- Notes are `Slide.note` paragraphs with a `note-0-liststyle` preset.
+- `.keyx` export is a menu command only: Keynote's scripting dictionary has
+  no export format for it, and `save ... in "x.keyx"` by script hung behind
+  an autosave error dialog.
+
+A deliberately broken file (missing image resource, unknown layout name, an
+invalid `underline` value) still opened: the image object was dropped, the
+slide fell back to the first layout, and Keynote opened a separate
+"警告" (Warnings) panel. The panel's text was not read (it shows its content
+only while the document window is frontmost). So Keynote drops content it
+cannot read without stopping; the exporter cannot rely on Keynote to refuse a
+bad file.
 
 ## Supported uses
 
@@ -118,8 +180,8 @@ fn main() {}
 
 - Layout decoration is the slide layout's background image, as in pptx.
 - Page numbers (`page_numbers` frontmatter) are exported as in pptx.
-  **[needs Keynote 16]** whether the `slide_number` placeholder can carry
-  the measured position and style, or the number stays a literal.
+  Not yet measured: whether the `slide_number` placeholder can carry the
+  measured position and style, or the number stays a literal.
 - `public_reveal: steps` produces one slide per reveal position, as in pptx
   (the format has no builds).
 - A fragment that pptx export rasterizes, hides with a `note:`, or turns
@@ -178,22 +240,29 @@ integers is decided in the plan, after reading `pptx::layout::derivation`.
 - Table mapping to `Table` (rows, cells, strokes, padding).
 - Diagnostics wording that says "Keynote" where pptx says "PowerPoint".
 
-### [needs Keynote 16] questions that decide the mapping
+### Questions that decide the mapping
 
-1. Does a slide placeholder follow its layout's geometry and style after the
-   file is opened, or only what it shares through presets? (Apple's sample
-   repeats geometry on the slide and links style by `preset_identifier`.)
-2. How does Keynote 16 itself write a Peitho deck? Open the existing
-   `.pptx`, export as `.keyx`, and read the result as the reference shape.
-3. Per-indent-level body styles are not in the format: what does a nested
-   list in a `body` placeholder look like, and must list levels be written
-   per paragraph?
-4. How are a text box's insets, vertical alignment, and first-line position
-   interpreted (pptx needed measured rules for each)?
-5. Inline code background, strikethrough, highlight: which character
-   properties exist and render?
-6. What does Keynote report for a file it partly rejects (it "drops the
-   object" for unusable values)? The export must never rely on silent drops.
+Answered by the measurements above:
+
+1. A slide placeholder follows its layout's geometry; it follows text style
+   only for properties the slide does not write.
+2. Keynote's own export is the reference shape: text-box preset → paragraph
+   preset → character properties, slide runs unstyled unless they differ.
+3. List levels are written per paragraph (`list_level` plus a list-style
+   preset), in the layout prompt and on slides.
+
+Still to measure in Keynote 16, before the mapping is fixed:
+
+4. How a text box's `layout_properties` padding, `vertical_alignment`,
+   `shrink_to_fit`, and the first line's position map to the measured CSS
+   geometry (pptx needed a measured rule for each).
+5. Which character properties render as inline-code background, highlight
+   and strikethrough (`background_color` and `strikethrough` exist).
+6. The minimal set of presets and stylesheet entries a generated file needs,
+   and the unit of `text_indent`.
+7. The text of the Warnings panel for each kind of dropped content, and
+   whether it can be read by script, so a test can assert "no warnings".
+8. Native tables: not yet opened from a generated `.keyx`.
 
 ## Verification
 
@@ -206,7 +275,7 @@ integers is decided in the plan, after reading `pptx::layout::derivation`.
 - **Real Keynote, the acceptance gate**: structural validity is not evidence
   that Keynote shows the deck correctly (the pptx work found a package that
   every validator passed and PowerPoint repaired). Therefore:
-  - before the mapping is designed in detail, the six questions above are
+  - before the mapping is designed in detail, the open questions above are
     answered in Keynote 16 and recorded in this document;
   - each implementation task that adds a content kind ends with opening its
     output in Keynote 16 (scripted where the dictionary allows, looked at on
