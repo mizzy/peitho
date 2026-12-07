@@ -21,8 +21,8 @@ use chrono::TimeZone;
 use clap::{CommandFactory, Parser, Subcommand, ValueHint};
 use clap_complete::{generate, Shell};
 use miette::IntoDiagnostic;
+pub(crate) use peitho_core::short_sha256_hex;
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 
 mod asset_resolution;
 mod diagnostics;
@@ -6412,10 +6412,6 @@ impl AssetResolver {
             ));
         }
         let bytes = fs::read(&source_abs).map_err(|err| asset_read_error(display_path, err))?;
-        let hash = short_sha256_hex(&bytes, 16);
-        if let Some(asset) = self.by_hash.get(&hash) {
-            return Ok(asset.clone());
-        }
         let basename = Path::new(display_path)
             .file_name()
             .and_then(|name| name.to_str())
@@ -6427,16 +6423,19 @@ impl AssetResolver {
                     "write a deck-relative path with a file name",
                 )
             })?;
-        let dist_rel = peitho_core::ResolvedImagePath::from_hashed_asset(&hash, basename).map_err(
-            |message| {
+        let dist_rel = peitho_core::ResolvedImagePath::from_hashed_asset(basename, &bytes)
+            .map_err(|message| {
                 peitho_core::BuildError::new(
                     peitho_core::error::ErrorKind::Asset,
                     None,
                     message,
-                    "keep generated asset paths under assets/",
+                    "use an asset with a valid file name",
                 )
-            },
-        )?;
+            })?;
+        let hash = dist_rel.content_hash().to_owned();
+        if let Some(asset) = self.by_hash.get(&hash) {
+            return Ok(asset.clone());
+        }
         let asset = peitho_core::ResolvedImageAsset {
             source_abs,
             dist_rel,
@@ -6478,21 +6477,6 @@ fn asset_read_error(path: &str, err: std::io::Error) -> peitho_core::BuildError 
             "make sure the file exists and can be read",
         ),
     }
-}
-
-pub(crate) fn short_sha256_hex(bytes: &[u8], hex_chars: usize) -> String {
-    use std::fmt::Write as _;
-
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    let hash: [u8; 32] = hasher.finalize().into();
-    let byte_count = hex_chars.div_ceil(2).min(hash.len());
-    let mut hex = String::with_capacity(byte_count * 2);
-    for byte in &hash[..byte_count] {
-        write!(&mut hex, "{byte:02x}").expect("writing to String cannot fail");
-    }
-    hex.truncate(hex_chars);
-    hex
 }
 
 fn core<T>(result: peitho_core::Result<T>) -> miette::Result<T> {

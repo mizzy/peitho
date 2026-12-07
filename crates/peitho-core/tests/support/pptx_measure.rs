@@ -56,23 +56,20 @@ pub fn render_with_css(source: &str, css: &str) -> Deck<Rendered> {
     render_with_layouts(source, css, &["measurement"])
 }
 
+const MEASUREMENT_LAYOUT: &str = r#"<section class="slide">
+<h1><slot name="title" accepts="inline" arity="1"></slot></h1>
+<slot name="body" accepts="blocks" arity="0..*"></slot>
+<slot name="code" accepts="code" arity="0..*"></slot>
+<slot name="image" accepts="image" arity="0..*"></slot>
+</section>"#;
+
 pub fn render_with_layouts(source: &str, css: &str, names: &[&str]) -> Deck<Rendered> {
     render_with_layout_sources(
         source,
         css,
         &names
             .iter()
-            .map(|name| {
-                (
-                    *name,
-                    r#"<section class="slide">
-<h1><slot name="title" accepts="inline" arity="1"></slot></h1>
-<slot name="body" accepts="blocks" arity="0..*"></slot>
-<slot name="code" accepts="code" arity="0..*"></slot>
-<slot name="image" accepts="image" arity="0..*"></slot>
-</section>"#,
-                )
-            })
+            .map(|name| (*name, MEASUREMENT_LAYOUT))
             .collect::<Vec<_>>(),
     )
 }
@@ -81,6 +78,19 @@ pub fn render_with_layout_sources(
     source: &str,
     css: &str,
     layouts: &[(&str, &str)],
+) -> Deck<Rendered> {
+    render_with_image_bytes(source, css, layouts, &[])
+}
+
+pub fn render_with_images(source: &str, images: &[(&str, &[u8])]) -> Deck<Rendered> {
+    render_with_image_bytes(source, "", &[("measurement", MEASUREMENT_LAYOUT)], images)
+}
+
+fn render_with_image_bytes(
+    source: &str,
+    css: &str,
+    layouts: &[(&str, &str)],
+    images: &[(&str, &[u8])],
 ) -> Deck<Rendered> {
     let highlighter = Highlighter::defaults();
     let temp = tempfile::tempdir().unwrap();
@@ -121,7 +131,18 @@ pub fn render_with_layout_sources(
         }
         Ok(ResolvedImageAsset {
             source_abs,
-            dist_rel: ResolvedImagePath::from_hashed_asset("0123456789abcdef", basename).unwrap(),
+            dist_rel: ResolvedImagePath::from_hashed_asset(
+                basename,
+                images
+                    .iter()
+                    .find(|(name, _)| *name == basename)
+                    .map_or_else(
+                        || fixture_image_bytes(basename),
+                        |(_, bytes)| bytes.to_vec(),
+                    )
+                    .as_slice(),
+            )
+            .unwrap(),
         })
     })
     .unwrap();
@@ -494,7 +515,7 @@ pub fn rich() -> PptxMeasurement {
     p["slots"][3]["fragments"] = json!([
         fragment(
             "image:0",
-            json!({"kind": "picture", "crop":null, "cornerRadius":{"px":0}, "opacity": 1.0, "src": "assets/0123456789abcdef-native.png"})
+            json!({"kind": "picture", "crop":null, "cornerRadius":{"px":0}, "opacity": 1.0, "src": image_src("native.png")})
         ),
         fragment("image:1", json!({"kind": "raster"})),
         fragment("image:2", json!({"kind": "raster"})),
@@ -574,7 +595,7 @@ pub fn mixed() -> PptxMeasurement {
     p["slots"][2]["frame"] = json!({"x":700.125,"y":50,"w":500.25,"h":600});
     p["slots"][3]["frame"] = json!({"x":30.125,"y":450.25,"w":100.5,"h":50.25});
     p["slots"][3]["fragments"] = json!(["native.png","native.jpg","native.gif","converted.svg","converted.webp","same.png"].iter().enumerate().map(|(i,name)| {
-        let content = if i == 3 || i == 4 {json!({"kind":"raster"})} else {json!({"kind":"picture","crop":null,"cornerRadius":{"px":0},"opacity":0.333333,"src":format!("assets/0123456789abcdef-{name}")})};
+        let content = if i == 3 || i == 4 {json!({"kind":"raster"})} else {json!({"kind":"picture","crop":null,"cornerRadius":{"px":0},"opacity":0.333333,"src":image_src(name)})};
         let mut f = fragment(&format!("image:{i}"),content);
         f["rect"] = json!({"x":30.125 + i as f64 * 110.5,"y":450.25,"w":100.5,"h":50.25});
         f
@@ -589,13 +610,32 @@ pub fn image_bytes(
     test_support::load_images(derived, read_image_bytes).unwrap()
 }
 
-pub fn read_image_bytes(src: &ResolvedImagePath) -> std::io::Result<Vec<u8>> {
-    match src.as_str() {
-        "assets/0123456789abcdef-native.png" | "assets/0123456789abcdef-same.png" => Ok(capture_png(2, 2, true).bytes().to_vec()),
-        "assets/0123456789abcdef-native.jpg" => Ok(include_bytes!("../fixtures/youtube-thumbnail.jpg").to_vec()),
-        "assets/0123456789abcdef-native.gif" => Ok(b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;".to_vec()),
-        _ => Err(std::io::Error::new(std::io::ErrorKind::NotFound, src.as_str())),
+pub fn fixture_image_bytes(name: &str) -> Vec<u8> {
+    match std::path::Path::new(name).extension().and_then(|ext| ext.to_str()) {
+        Some("jpg" | "jpeg") => include_bytes!("../fixtures/youtube-thumbnail.jpg").to_vec(),
+        Some("gif") => b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;".to_vec(),
+        Some("svg") => br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>"#.to_vec(),
+        _ => capture_png(2, 2, true).bytes().to_vec(),
     }
+}
+
+pub fn image_src(name: &str) -> String {
+    ResolvedImagePath::from_hashed_asset(name, &fixture_image_bytes(name))
+        .unwrap()
+        .as_str()
+        .to_owned()
+}
+
+pub fn read_image_bytes(src: &ResolvedImagePath) -> std::io::Result<Vec<u8>> {
+    for name in ["native.png", "same.png", "native.jpg", "native.gif"] {
+        if src.as_str() == image_src(name) {
+            return Ok(fixture_image_bytes(name));
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        src.as_str(),
+    ))
 }
 
 pub const URL_PROBES: [(&str, &str); 11] = [

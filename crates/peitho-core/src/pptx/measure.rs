@@ -107,7 +107,10 @@ pub(crate) fn measurement_content_kind(
         FragmentKind::Table => Ok(ContentKind::Table),
         FragmentKind::Image { src, alt } => match pptx_kind(src) {
             Some(PptxImageKind::Native) => Ok(ContentKind::Picture { src, alt }),
-            Some(PptxImageKind::NeedsCapture) => Ok(ContentKind::Raster { reason: None }),
+            Some(PptxImageKind::NeedsCapture { reason }) => Ok(ContentKind::Raster {
+                reason: Some(reason),
+            }),
+            Some(PptxImageKind::ConvertFormat) => Ok(ContentKind::Raster { reason: None }),
             None => Err("unsupported resolved image extension"),
         },
         FragmentKind::Math { .. }
@@ -454,7 +457,7 @@ pub enum TableRasterReason {
     UnsupportedCellBorders,
 }
 
-/// A DOM inspection decision. Validation restricts each reason to its applicable
+/// A source or DOM inspection decision. Validation restricts each reason to its applicable
 /// retained content kinds; a reason never changes the IR fragment identity.
 #[cfg_attr(any(test, feature = "ts-bindings"), derive(ts_rs::TS))]
 #[cfg_attr(
@@ -486,6 +489,8 @@ pub enum FragmentRasterReason {
     ZeroLineExtent,
     UnsupportedPicturePainting,
     UnsupportedPictureGeometry { property: String, value: String },
+    ExifOrientation,
+    UnreliableImageOrientation,
 }
 
 /// Fractions of the uncropped source image, checked together by validation.
@@ -2484,7 +2489,9 @@ fn validate_raster_reason(
     };
     let compatible = match fragment_reason {
         FragmentRasterReason::RawHtmlInContainer
-        | FragmentRasterReason::ThematicBreakInContainer => {
+        | FragmentRasterReason::ThematicBreakInContainer
+        | FragmentRasterReason::ExifOrientation
+        | FragmentRasterReason::UnreliableImageOrientation => {
             matches!(&kind, ContentKind::Raster { reason: Some(expected) } if expected == fragment_reason)
         }
         FragmentRasterReason::UnsupportedPictureGeometry { .. }
@@ -2576,6 +2583,8 @@ fn validate_raster_reason(
         }
         FragmentRasterReason::RawHtmlInContainer
         | FragmentRasterReason::ThematicBreakInContainer
+        | FragmentRasterReason::ExifOrientation
+        | FragmentRasterReason::UnreliableImageOrientation
         | FragmentRasterReason::UnseparableMarkerPaint
         | FragmentRasterReason::NonLeftListMarker
         | FragmentRasterReason::MultipleCellParagraphs

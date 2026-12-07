@@ -1524,7 +1524,7 @@ fn pptx_picture_placeholder_comparison_includes_height_after_conversion() {
             let mut page = m::page(key, 0, vec![], vec![]);
             let mut image = m::fragment(
                 "image:0",
-                json!({"kind":"picture","crop":null,"cornerRadius":{"px":0},"src":"assets/0123456789abcdef-native.png","opacity":1.0}),
+                json!({"kind":"picture","crop":null,"cornerRadius":{"px":0},"src":m::image_src("native.png"),"opacity":1.0}),
             );
             image["rect"] = json!({"x":30.125,"y":450.25,"w":100.5,"h":height});
             page["slots"][3]["frame"] = image["rect"].clone();
@@ -3392,7 +3392,7 @@ fn pptx_two_image_slot_votes_only_its_first_captured_picture() {
             m::fragment("image:0", json!({"kind":"raster"})),
             m::fragment(
                 "image:1",
-                json!({"kind":"picture","src":"assets/0123456789abcdef-native.png","opacity":1.0,"crop":null,"cornerRadius":{"px":0}}),
+                json!({"kind":"picture","src":m::image_src("native.png"),"opacity":1.0,"crop":null,"cornerRadius":{"px":0}}),
             ),
         ],
     );
@@ -3468,7 +3468,7 @@ fn pptx_image_set_reads_only_derived_native_fragments_and_deduplicates_sources()
     if let peitho_core::pptx::measure::MeasuredContent::Picture { src, .. } =
         &mut measured.pages[0].slots[3].fragments[5].content
     {
-        *src = "assets/0123456789abcdef-native.png".into();
+        *src = m::image_src("native.png");
     }
     measured.pages[0].slots[3].fragments[1].content =
         peitho_core::pptx::measure::MeasuredContent::Raster {
@@ -3489,10 +3489,7 @@ fn pptx_image_set_reads_only_derived_native_fragments_and_deduplicates_sources()
     .unwrap();
     assert_eq!(
         reads,
-        [
-            "assets/0123456789abcdef-native.png",
-            "assets/0123456789abcdef-native.gif"
-        ]
+        [m::image_src("native.png"), m::image_src("native.gif")]
     );
     support::assert_package_valid(&build(&images).unwrap().bytes).unwrap();
 }

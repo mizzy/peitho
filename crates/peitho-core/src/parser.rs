@@ -5031,11 +5031,9 @@ mod tests {
             assert_eq!(request.raw.as_str(), "images/diagram.png");
             Ok(crate::domain::ResolvedImageAsset {
                 source_abs: PathBuf::from("/deck/images/diagram.png"),
-                dist_rel: crate::domain::ResolvedImagePath::from_hashed_asset(
-                    "0123456789abcdef",
-                    "diagram.png",
-                )
-                .unwrap(),
+                dist_rel: crate::domain::ResolvedImagePath::from_string(
+                    "assets/0123456789abcdef-diagram.png".to_owned(),
+                ),
             })
         })
         .unwrap();

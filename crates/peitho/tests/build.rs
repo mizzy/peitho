@@ -964,6 +964,65 @@ fn build_copies_markdown_image_to_dist_assets() {
 }
 
 #[test]
+fn build_accepts_zero_byte_markdown_images_and_layout_scripts() {
+    for (image, script) in [(true, false), (false, true), (true, true)] {
+        let dir = tempdir().unwrap();
+        let deck = dir.path().join("deck.md");
+        let out = dir.path().join("dist");
+        fs::write(
+            &deck,
+            deck_with_assets(
+                "./empty.html",
+                if image {
+                    "# Empty\n\n![x](empty.png)\n"
+                } else {
+                    "# Empty\n"
+                },
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("empty.html"),
+            format!(
+                r#"<section>{}<h1><slot name="title" accepts="inline" arity="1"></slot></h1><slot name="hero" accepts="image" arity="0..1"></slot></section>"#,
+                if script { r#"<script src="empty.js"></script>"# } else { "" },
+            ),
+        )
+        .unwrap();
+        fs::write(dir.path().join("empty.png"), []).unwrap();
+        fs::write(dir.path().join("empty.js"), []).unwrap();
+        write_base_css(dir.path());
+
+        Command::cargo_bin("peitho")
+            .unwrap()
+            .args(["build"])
+            .arg(&deck)
+            .arg("--out")
+            .arg(&out)
+            .assert()
+            .success();
+
+        let assets = asset_files(&out);
+        assert_eq!(assets.len(), 1, "empty assets share their content hash");
+        assert!(fs::read(&assets[0]).unwrap().is_empty());
+        let asset_name = assets[0].file_name().unwrap().to_string_lossy();
+        let slide = fs::read_to_string(out.join("slides/000-empty.html")).unwrap();
+        if image {
+            assert!(
+                slide.contains(&format!(r#"<img src="assets/{asset_name}" alt="x">"#)),
+                "{slide}"
+            );
+        }
+        if script {
+            assert!(
+                slide.contains(&format!(r#"<script src="assets/{asset_name}">"#)),
+                "{slide}"
+            );
+        }
+    }
+}
+
+#[test]
 fn build_copies_sized_svg_markdown_image_byte_for_byte() {
     let dir = tempdir().unwrap();
     let deck = dir.path().join("deck.md");

@@ -1324,6 +1324,252 @@ fn export_pptx_minimal_smoke() {
 }
 
 #[test]
+#[ignore = "requires real Chrome; verifies oriented JPEG/PNG capture pixels and native image byte preservation"]
+fn export_pptx_exif_images_match_chrome_pixels() {
+    fn assert_native_picture_is_portrait(parts: &BTreeMap<String, String>, fixture: &str) {
+        const P: &str = "http://schemas.openxmlformats.org/presentationml/2006/main";
+        const A: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
+        let slide_path = "ppt/slides/slide1.xml";
+        let slide = roxmltree::Document::parse(&parts[slide_path]).unwrap();
+        let picture = slide
+            .descendants()
+            .find(|node| {
+                node.has_tag_name((P, "pic"))
+                    && node.descendants().any(|node| {
+                        node.has_tag_name((P, "cNvPr"))
+                            && node.attribute("descr") == Some("Measured image")
+                    })
+            })
+            .expect("the measured image must be a picture on the slide");
+        let relationships =
+            roxmltree::Document::parse(&parts["ppt/slides/_rels/slide1.xml.rels"]).unwrap();
+        let target = relationships
+            .descendants()
+            .find(|node| {
+                node.attribute("Type")
+                    .is_some_and(|kind| kind.ends_with("/slideLayout"))
+            })
+            .unwrap()
+            .attribute("Target")
+            .unwrap();
+        let layout_path = format!("ppt/{}", target.strip_prefix("../").unwrap());
+        let layout = roxmltree::Document::parse(&parts[&layout_path]).unwrap();
+        let extent = |shape: roxmltree::Node<'_, '_>| {
+            let properties = shape
+                .children()
+                .find(|node| node.has_tag_name((P, "spPr")))?;
+            let transform = properties
+                .children()
+                .find(|node| node.has_tag_name((A, "xfrm")))?;
+            let ext = transform
+                .children()
+                .find(|node| node.has_tag_name((A, "ext")))?;
+            Some((
+                ext.attribute("cx").unwrap().parse::<u64>().unwrap(),
+                ext.attribute("cy").unwrap().parse::<u64>().unwrap(),
+            ))
+        };
+        // Real EXIF exports carry this frame in the layout's picture
+        // placeholder; the slide's p:pic has no a:xfrm. Check both locations
+        // so a future slide-level override cannot hide a browser rotation.
+        let slide_extent = extent(picture);
+        let layout_extent = picture
+            .descendants()
+            .find(|node| node.has_tag_name((P, "ph")))
+            .and_then(|placeholder| {
+                let index = placeholder.attribute("idx").unwrap();
+                let shape = layout
+                    .descendants()
+                    .find(|node| {
+                        node.has_tag_name((P, "sp"))
+                            && node.descendants().any(|node| {
+                                node.has_tag_name((P, "ph"))
+                                    && node.attribute("type") == Some("pic")
+                                    && node.attribute("idx") == Some(index)
+                            })
+                    })
+                    .expect("the picture's inherited placeholder must exist in its layout");
+                extent(shape)
+            });
+        assert!(
+            slide_extent.is_some() || layout_extent.is_some(),
+            "{fixture}: picture has no frame in the slide or its layout"
+        );
+        for (part, frame) in [
+            (slide_path, slide_extent),
+            (layout_path.as_str(), layout_extent),
+        ] {
+            if let Some((cx, cy)) = frame {
+                assert!(cx > 0 && cx < cy, "{fixture}: stored 150x300 image must stay portrait in {part}: cx={cx}, cy={cy}");
+                eprintln!("{fixture}: picture extent in {part}: cx={cx}, cy={cy}");
+            }
+        }
+    }
+
+    let chrome = util::test_chrome_path().expect("Chrome is required for the EXIF image test");
+    for (name, capture_reason) in [
+        ("rot.jpg", Some("EXIF orientation")),
+        ("up.jpg", None),
+        ("o0.jpg", None),
+        ("long6.jpg", None),
+        ("rot.png", Some("EXIF orientation")),
+        ("one.png", None),
+        ("late.png", None),
+        (
+            "o9.jpg",
+            Some("orientation metadata could not be read reliably"),
+        ),
+        ("up.png", None),
+    ] {
+        let capture = capture_reason.is_some();
+        let dir = tempdir().unwrap();
+        let root = util::workspace_root();
+        for asset in ["layouts", "css"] {
+            util::copy_deck_dir(
+                &root.join("examples/image-showcase").join(asset),
+                &dir.path().join(asset),
+            );
+        }
+        let image = fs::read(
+            root.join("crates/peitho-core/tests/fixtures/exif-jpeg")
+                .join(name),
+        )
+        .unwrap();
+        fs::write(dir.path().join(name), &image).unwrap();
+        fs::write(
+            dir.path().join("deck.md"),
+            format!("# EXIF orientation\n\n![Measured image]({name})\n"),
+        )
+        .unwrap();
+        let result = Command::cargo_bin("peitho")
+            .unwrap()
+            .current_dir(dir.path())
+            .env("PEITHO_CHROME_PATH", &chrome)
+            .timeout(Duration::from_secs(60))
+            .args(["export", "pptx"])
+            .output()
+            .unwrap();
+        util::remove_retained_workspace_if_failed(&result);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "{name}: {stderr}");
+        let notes: Vec<_> = stderr
+            .lines()
+            .filter(|line| {
+                line.contains("EXIF orientation") || line.contains("orientation metadata")
+            })
+            .collect();
+        assert_eq!(notes.len(), usize::from(capture), "{name}: {stderr}");
+        if let Some(reason) = capture_reason {
+            assert!(notes[0].starts_with("note:"), "{}", notes[0]);
+            assert!(notes[0].contains(reason), "{}", notes[0]);
+        }
+        let bytes = fs::read(dir.path().join("deck.pptx")).unwrap();
+        let parts = package_parts(&bytes).unwrap();
+        let media: Vec<_> = parts
+            .iter()
+            .filter(|(path, _)| path.starts_with("ppt/media/"))
+            .collect();
+        let jpegs: Vec<_> = media
+            .iter()
+            .filter(|(_, bytes)| bytes.starts_with(b"\xff\xd8\xff"))
+            .collect();
+        if capture {
+            assert!(
+                jpegs.is_empty(),
+                "images needing capture must not embed JPEGs"
+            );
+            assert!(
+                !media
+                    .iter()
+                    .any(|(_, bytes)| bytes.as_slice() == image.as_slice()),
+                "source bytes needing capture must never be embedded"
+            );
+            let is_red = |pixel: &[u8]| pixel[0] > 180 && pixel[1] < 80 && pixel[2] < 80;
+            let rasters: Vec<_> = media
+                .iter()
+                .filter(|(_, bytes)| bytes.starts_with(b"\x89PNG\r\n\x1a\n"))
+                .map(|(_, bytes)| {
+                    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+                    decoder.set_transformations(
+                        png::Transformations::EXPAND | png::Transformations::STRIP_16,
+                    );
+                    let mut reader = decoder.read_info().unwrap();
+                    let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+                    let info = reader.next_frame(&mut pixels).unwrap();
+                    assert!(matches!(
+                        info.color_type,
+                        png::ColorType::Rgb | png::ColorType::Rgba
+                    ));
+                    pixels.truncate(info.buffer_size());
+                    (info, pixels)
+                })
+                .filter(|(info, pixels)| pixels.chunks_exact(info.color_type.samples()).any(is_red))
+                .collect();
+            assert_eq!(
+                rasters.len(),
+                1,
+                "exactly one PNG must contain the image's red region"
+            );
+            let (info, pixels) = &rasters[0];
+            let (width, height) = (info.width, info.height);
+            let red = |left, right, top, bottom| {
+                (top..bottom)
+                    .flat_map(|y| (left..right).map(move |x| (x, y)))
+                    .filter(|&(x, y)| {
+                        let i = ((y * width + x) as usize) * info.color_type.samples();
+                        is_red(&pixels[i..i + info.color_type.samples()])
+                    })
+                    .count()
+            };
+            // Ink clipping can add a device row, as in Chrome's 600x302 PNG.
+            let aspect_ratio = f64::from(width) / f64::from(height);
+            // Leave the middle 10% unjudged because the boundary can have
+            // antialiased pixels. Invalid Orientation 9 stays as stored;
+            // it is captured because its metadata is unreliable.
+            if name == "o9.jpg" {
+                let band_rows = height * 45 / 100;
+                let band_pixels = width as usize * band_rows as usize;
+                let bottom_red = red(0, width, height - band_rows, height);
+                assert!(band_pixels > 0 && bottom_red * 10 >= band_pixels * 9,
+                    "at least 90% of the bottom 45% must be red: {bottom_red}/{band_pixels} in {width}x{height} PNG");
+                assert_eq!(
+                    red(0, width, 0, band_rows),
+                    0,
+                    "the top 45% must contain no red"
+                );
+                assert!((0.485..=0.515).contains(&aspect_ratio),
+                    "Chrome must draw Orientation 9 portrait, within 3% of 1:2: {width}x{height} PNG");
+            } else {
+                let band_columns = width * 45 / 100;
+                let band_pixels = band_columns as usize * height as usize;
+                let left_red = red(0, band_columns, 0, height);
+                assert!(band_pixels > 0 && left_red * 10 >= band_pixels * 9,
+                    "at least 90% of the left 45% must be red: {left_red}/{band_pixels} in {width}x{height} PNG");
+                assert_eq!(
+                    red(width - band_columns, width, 0, height),
+                    0,
+                    "the right 45% must contain no red in {width}x{height} PNG"
+                );
+                assert!((1.94..=2.06).contains(&aspect_ratio),
+                    "Chrome must draw the oriented image landscape, within 3% of 2:1: {width}x{height} PNG");
+            }
+        } else {
+            assert_eq!(
+                media
+                    .iter()
+                    .filter(|(_, bytes)| bytes.as_slice() == image.as_slice())
+                    .count(),
+                1,
+                "native image bytes must be unchanged: {name}"
+            );
+            if matches!(name, "o0.jpg" | "long6.jpg" | "one.png" | "late.png") {
+                assert_native_picture_is_portrait(&package_xml(&bytes), name);
+            }
+        }
+    }
+}
+
+#[test]
 #[ignore = "requires real Chrome"]
 fn export_pptx_settle_waits_for_delayed_import_before_measuring_title() {
     let chrome = util::test_chrome_path().expect("Chrome is required for the settle regression");

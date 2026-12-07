@@ -317,9 +317,11 @@ fn pptx_network_note_survives_measurement_capture_build_and_write_errors_as_one_
     for phase in ["measurement", "capture", "build", "write"] {
         let workspace = tempfile::tempdir().unwrap();
         fs::create_dir(workspace.path().join("assets")).unwrap();
-        let image =
-            peitho_core::ResolvedImagePath::from_hashed_asset("0123456789abcdef", "native.png")
-                .unwrap();
+        let image = peitho_core::ResolvedImagePath::from_hashed_asset(
+            "native.png",
+            &measurement_fixture::fixture_image_bytes("native.png"),
+        )
+        .unwrap();
         if phase != "build" {
             fs::write(
                 workspace.path().join(image.as_str()),
@@ -347,7 +349,7 @@ fn pptx_network_note_survives_measurement_capture_build_and_write_errors_as_one_
                 "image:0",
                 serde_json::json!({
                     "kind": "picture", "crop": null, "cornerRadius": {"px":0}, "opacity": 1.0,
-                    "src": "assets/0123456789abcdef-native.png"
+                    "src": m::image_src("native.png")
                 }),
             )],
         );
@@ -430,8 +432,8 @@ fn pptx_post_capture_failures_keep_location_and_workspace_without_blaming_chrome
         pptx_package_error(PackageBuildError::Image(InvalidImageBytes::Read {
             location: location.clone(),
             source: peitho_core::ResolvedImagePath::from_hashed_asset(
-                "0123456789abcdef",
                 "picture.png",
+                &measurement_fixture::fixture_image_bytes("picture.png"),
             )
             .unwrap(),
             error: io::Error::other("image read sentinel"),
@@ -645,8 +647,8 @@ fn pptx_located_errors_survive_export_and_retained_workspace_wrappers() {
     let image = InvalidImageBytes::Read {
         location: location.clone(),
         source: peitho_core::ResolvedImagePath::from_hashed_asset(
-            "0123456789abcdef",
             "picture.png",
+            &measurement_fixture::fixture_image_bytes("picture.png"),
         )
         .unwrap(),
         error: io::Error::other("image read sentinel"),
@@ -694,8 +696,11 @@ fn pptx_native_images_are_read_only_from_emitted_resolved_assets() {
     fs::write(&source, b"source bytes").unwrap();
     let workspace = dir.path().join("workspace");
     fs::create_dir_all(workspace.join("assets")).unwrap();
-    let path = peitho_core::ResolvedImagePath::from_hashed_asset("0123456789abcdef", "picture.png")
-        .unwrap();
+    let path = peitho_core::ResolvedImagePath::from_hashed_asset(
+        "picture.png",
+        &measurement_fixture::fixture_image_bytes("picture.png"),
+    )
+    .unwrap();
     fs::write(workspace.join(path.as_str()), b"emitted bytes").unwrap();
     let assets = [peitho_core::ResolvedImageAsset {
         source_abs: source.clone(),

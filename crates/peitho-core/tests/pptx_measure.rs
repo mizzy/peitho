@@ -1655,7 +1655,7 @@ fn pptx_totality_validates_tables_picture_sources_and_nested_payloads() {
             crop: None,
             corner_radius: peitho_core::pptx::measure::MeasuredCornerRadius { px: 0.0 },
             opacity: 1.0,
-            src: format!("assets/0123456789abcdef-converted.{extension}"),
+            src: image_src(&format!("converted.{extension}")),
         };
         reject(
             &deck,
@@ -1904,7 +1904,7 @@ fn pptx_svg_picture_is_rejected_and_empty_table_cells_are_valid() {
         crop: None,
         corner_radius: peitho_core::pptx::measure::MeasuredCornerRadius { px: 0.0 },
         opacity: 1.0,
-        src: "assets/0123456789abcdef-converted.svg".into(),
+        src: image_src("converted.svg"),
     };
     reject(
         &deck,
@@ -2717,7 +2717,7 @@ fn pptx_content_pairing_preserves_empty_structure_and_picture_policy() {
     let ValidatedContent::Picture { src, .. } = images.fragments().next().unwrap().content() else {
         panic!("validated native picture")
     };
-    assert_eq!(src.as_str(), "assets/0123456789abcdef-native.png");
+    assert_eq!(src.as_str(), image_src("native.png"));
     assert!(matches!(
         images.fragments().nth(1).unwrap().content(),
         ValidatedContent::Raster { .. }
@@ -2761,7 +2761,7 @@ fn pptx_content_pairing_preserves_empty_structure_and_picture_policy() {
     let FontResolvedContent::Picture { src, .. } = image.content() else {
         panic!("resolved native picture")
     };
-    assert_eq!(src.as_str(), "assets/0123456789abcdef-native.png");
+    assert_eq!(src.as_str(), image_src("native.png"));
     assert!(matches!(
         page.slots()
             .nth(3)
@@ -6347,6 +6347,79 @@ fn pptx_picture_geometry_reasons_require_native_picture_ir_and_a_known_property(
             "reason":{"kind":"fragment","reason":{"kind":"unsupportedPictureGeometry","property":property,"value":"min(10px, 20%) 50%"}}});
         let measured: PptxMeasurement = serde_json::from_value(value).unwrap();
         assert_eq!(validate_measurement(&deck, &measured).is_ok(), valid);
+    }
+}
+
+#[test]
+fn pptx_orientation_reasons_require_matching_metadata_and_cannot_be_omitted() {
+    use peitho_core::pptx::measure::MeasuredContent;
+    for (bytes, expected_reason) in [
+        (
+            include_bytes!("fixtures/exif-jpeg/rot.jpg").as_slice(),
+            Some("exifOrientation"),
+        ),
+        (
+            include_bytes!("fixtures/exif-jpeg/rot.png").as_slice(),
+            Some("exifOrientation"),
+        ),
+        (
+            &include_bytes!("fixtures/exif-jpeg/rot.jpg")[..24],
+            Some("unreliableImageOrientation"),
+        ),
+        (include_bytes!("fixtures/exif-jpeg/up.jpg").as_slice(), None),
+        (include_bytes!("fixtures/exif-jpeg/up.png").as_slice(), None),
+        (
+            include_bytes!("fixtures/exif-jpeg/one.png").as_slice(),
+            None,
+        ),
+        (include_bytes!("fixtures/exif-jpeg/o0.jpg").as_slice(), None),
+        (
+            include_bytes!("fixtures/exif-jpeg/long6.jpg").as_slice(),
+            None,
+        ),
+    ] {
+        let deck = render_with_images(RICH, &[("native.png", bytes)]);
+        let raster = |reason| json!({"kind":"raster", "reason":{"kind":"fragment","reason":{"kind":reason}}});
+        let mut baseline = rich();
+        if let MeasuredContent::Picture { src, .. } =
+            &mut baseline.pages[0].slots[3].fragments[0].content
+        {
+            *src = peitho_core::ResolvedImagePath::from_hashed_asset("native.png", bytes)
+                .unwrap()
+                .as_str()
+                .to_owned();
+        }
+        for candidate in ["exifOrientation", "unreliableImageOrientation"] {
+            for (slot, fragment) in [(0, 0), (1, 0), (1, 2), (2, 0), (3, 0), (3, 1)] {
+                let mut value = serde_json::to_value(&baseline).unwrap();
+                if let Some(expected) = expected_reason {
+                    value["pages"][0]["slots"][3]["fragments"][0]["content"] = raster(expected);
+                }
+                value["pages"][0]["slots"][slot]["fragments"][fragment]["content"] =
+                    raster(candidate);
+                let measured: PptxMeasurement = serde_json::from_value(value).unwrap();
+                assert_eq!(validate_measurement(&deck, &measured).is_ok(),
+                    expected_reason == Some(candidate) && slot == 3 && fragment == 0,
+                    "expected={expected_reason:?}, candidate={candidate}, slot={slot}, fragment={fragment}");
+            }
+        }
+        for (content, native_valid) in [
+            (
+                serde_json::to_value(&baseline.pages[0].slots[3].fragments[0].content).unwrap(),
+                true,
+            ),
+            (json!({"kind":"raster"}), false),
+            (raster("unsupportedPicturePainting"), true),
+        ] {
+            let mut value = serde_json::to_value(&baseline).unwrap();
+            value["pages"][0]["slots"][3]["fragments"][0]["content"] = content.clone();
+            let measured: PptxMeasurement = serde_json::from_value(value).unwrap();
+            assert_eq!(
+                validate_measurement(&deck, &measured).is_ok(),
+                expected_reason.is_none() && native_valid,
+                "expected={expected_reason:?}, content={content}"
+            );
+        }
     }
 }
 

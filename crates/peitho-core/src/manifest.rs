@@ -787,7 +787,7 @@ mod tests {
         let checked = checked_deck("# Intro", title_body_layout());
         let assets = vec![ResolvedImageAsset {
             source_abs: std::path::PathBuf::from("/tmp/arch.png"),
-            dist_rel: ResolvedImagePath::from_hashed_asset("0123456789abcdef", "arch.png").unwrap(),
+            dist_rel: ResolvedImagePath::from_string("assets/0123456789abcdef-arch.png".to_owned()),
         }];
 
         let manifest = build_manifest(&checked, &assets);

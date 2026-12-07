@@ -248,6 +248,12 @@ fn fragment_raster_reason(reason: &peitho_core::pptx::measure::FragmentRasterRea
         FragmentRasterReason::UnsupportedPicturePainting => {
             "its CSS painting cannot be represented as a native picture".into()
         }
+        FragmentRasterReason::ExifOrientation => {
+            "its EXIF orientation cannot be safely carried by a native PPTX picture".into()
+        }
+        FragmentRasterReason::UnreliableImageOrientation => {
+            "its orientation metadata could not be read reliably".into()
+        }
         FragmentRasterReason::UnsupportedPictureGeometry { property, value } => {
             format!("computed {property} {value:?} cannot be represented as a native picture")
         }
@@ -631,6 +637,8 @@ mod tests {
             FragmentRasterReason::NoGlyphInk => FragmentRasterReason::NoGlyphInk => "no measurable native line geometry",
             FragmentRasterReason::ZeroLineExtent => FragmentRasterReason::ZeroLineExtent => "zero-height line box",
             FragmentRasterReason::UnsupportedPicturePainting => FragmentRasterReason::UnsupportedPicturePainting => "content is rasterized as a picture",
+            FragmentRasterReason::ExifOrientation => FragmentRasterReason::ExifOrientation => "EXIF orientation cannot be safely carried by a native PPTX picture",
+            FragmentRasterReason::UnreliableImageOrientation => FragmentRasterReason::UnreliableImageOrientation => "orientation metadata could not be read reliably",
             FragmentRasterReason::UnsupportedPictureGeometry { .. } => FragmentRasterReason::UnsupportedPictureGeometry { property: "object-position".into(), value: "min(10px, 20%) 50%".into() } => "computed object-position",
         };
         for reason in reasons {

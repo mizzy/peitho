@@ -78,10 +78,14 @@ pub fn slot_placeholder_kind(
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PptxImageKind {
     Native,
-    NeedsCapture,
+    NeedsCapture {
+        reason: measure::FragmentRasterReason,
+    },
+    /// Formats without native PPTX support require browser conversion.
+    ConvertFormat,
 }
 
 /// Unsupported Markdown-image extensions have no PPTX interpretation.
@@ -91,8 +95,11 @@ pub(crate) fn pptx_kind(src: &crate::domain::ResolvedImagePath) -> Option<PptxIm
         .to_str()?
         .to_ascii_lowercase();
     match extension.as_str() {
-        "png" | "jpg" | "jpeg" | "gif" => Some(PptxImageKind::Native),
-        "svg" | "webp" => Some(PptxImageKind::NeedsCapture),
+        "png" | "jpg" | "jpeg" | "gif" => Some(match src.orientation().needs_capture() {
+            None => PptxImageKind::Native,
+            Some(reason) => PptxImageKind::NeedsCapture { reason },
+        }),
+        "svg" | "webp" => Some(PptxImageKind::ConvertFormat),
         _ => None,
     }
 }
@@ -147,27 +154,33 @@ mod tests {
 
     #[test]
     fn pptx_image_accessor_covers_every_supported_extension() {
+        let png = include_bytes!("../../tests/fixtures/exif-jpeg/up.png").as_slice();
+        let jpeg = include_bytes!("../../tests/fixtures/exif-jpeg/up.jpg").as_slice();
+        let gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;".as_slice();
         let expected = [
-            ("png", PptxImageKind::Native),
-            ("jpg", PptxImageKind::Native),
-            ("jpeg", PptxImageKind::Native),
-            ("gif", PptxImageKind::Native),
-            ("svg", PptxImageKind::NeedsCapture),
-            ("webp", PptxImageKind::NeedsCapture),
+            ("png", Some(png), PptxImageKind::Native),
+            ("jpg", Some(jpeg), PptxImageKind::Native),
+            ("jpeg", Some(jpeg), PptxImageKind::Native),
+            ("gif", Some(gif), PptxImageKind::Native),
+            ("svg", None, PptxImageKind::ConvertFormat),
+            ("webp", None, PptxImageKind::ConvertFormat),
         ];
         for extension in RawImagePath::SUPPORTED_EXTENSIONS {
-            let kind = expected.iter().find(|(ext, _)| ext == extension).unwrap().1;
-            for ext in [extension.to_string(), extension.to_uppercase()] {
-                let path = ResolvedImagePath::from_hashed_asset(
-                    "0123456789abcdef",
-                    &format!("asset.{ext}"),
-                )
+            let (_, bytes, kind) = expected
+                .iter()
+                .find(|(ext, _, _)| ext == extension)
                 .unwrap();
-                assert_eq!(pptx_kind(&path), Some(kind));
+            for ext in [extension.to_string(), extension.to_uppercase()] {
+                let path = if let Some(bytes) = bytes {
+                    ResolvedImagePath::from_hashed_asset(&format!("asset.{ext}"), bytes).unwrap()
+                } else {
+                    ResolvedImagePath::from_string(format!("assets/test-asset.{ext}"))
+                };
+                assert_eq!(pptx_kind(&path), Some(kind.clone()));
             }
         }
         for name in ["asset.unknown", "asset"] {
-            let unknown = ResolvedImagePath::from_hashed_asset("0123456789abcdef", name).unwrap();
+            let unknown = ResolvedImagePath::from_string(format!("assets/test-{name}"));
             assert_eq!(pptx_kind(&unknown), None);
         }
     }
@@ -289,8 +302,8 @@ impl ImageBytes {
                 source: src.clone(),
                 error,
             })?;
-            // Extensions decide only whether the page needs a native image or
-            // a browser capture. Validated bytes alone decide package media kind.
+            // The shared classifier has already selected native pictures using
+            // the resolved image facts. Validated bytes decide package media kind.
             let kind = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
                 package::MediaKind::Png
             } else if bytes.starts_with(b"\xff\xd8\xff") {

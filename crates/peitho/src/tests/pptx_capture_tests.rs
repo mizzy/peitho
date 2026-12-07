@@ -5,6 +5,73 @@ use peitho_core::pptx::test_support::PlannedCaptureTestExt;
 #[path = "../../../peitho-core/tests/support/pptx_package.rs"]
 mod pptx_package_support;
 
+fn exif_image_deck(name: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for (source, target) in [
+        (
+            "examples/image-showcase/layouts/visual.html".to_owned(),
+            "layouts/visual.html",
+        ),
+        (
+            "examples/image-showcase/css/base.css".to_owned(),
+            "css/base.css",
+        ),
+    ] {
+        let target = dir.path().join(target);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::copy(workspace.join(source), target).unwrap();
+    }
+    fs::copy(
+        workspace
+            .join("crates/peitho-core/tests/fixtures/exif-jpeg")
+            .join(name),
+        dir.path().join(name),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("deck.md"),
+        format!("# EXIF orientation\n\n![Measured image]({name})\n"),
+    )
+    .unwrap();
+    dir
+}
+
+#[test]
+fn pptx_resolved_image_orientation_controls_measurement_classification() {
+    for (name, capture) in [
+        ("rot.jpg", true),
+        ("up.jpg", false),
+        ("o0.jpg", false),
+        ("long6.jpg", false),
+        ("rot.png", true),
+        ("one.png", false),
+        ("up.png", false),
+    ] {
+        let dir = exif_image_deck(name);
+        let artifacts =
+            build_cli_artifacts(&dir.path().join("deck.md"), BuildTarget::Public).unwrap();
+        let html = peitho_core::render_pptx_measure_document(&artifacts.rendered).unwrap();
+        let image = html
+            .split("data-peitho-frag=\"hero:0\"")
+            .nth(1)
+            .unwrap()
+            .split('>')
+            .next()
+            .unwrap();
+        assert_eq!(
+            image.contains("data-peitho-pptx-raster"),
+            capture,
+            "{name}: {image}"
+        );
+        assert_eq!(
+            image.contains("exifOrientation"),
+            capture,
+            "{name}: {image}"
+        );
+    }
+}
+
 fn paragraph_columns_fixture_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pptx-paragraph-columns/deck.md")
 }

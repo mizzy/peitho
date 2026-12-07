@@ -820,7 +820,7 @@ fn pptx_image_only_deck_uses_the_resolved_root_style() {
     let measured = m::measurement(vec![json!({
         "key":"slide-1", "step":0, "pageNumber":null,
         "rootStyle":{"style":root,"align":"right","linePitchPx":37.5},
-        "slots":[m::slot("image",vec![m::fragment("image:0",json!({"kind":"picture","crop":null,"cornerRadius":{"px":0},"src":"assets/0123456789abcdef-native.png","opacity":1.0}))])]
+        "slots":[m::slot("image",vec![m::fragment("image:0",json!({"kind":"picture","crop":null,"cornerRadius":{"px":0},"src":m::image_src("native.png"),"opacity":1.0}))])]
     })]);
     let captured = capture(&deck, &measured);
     let derived = test_support::derive(&captured).unwrap().0;
