@@ -39,9 +39,25 @@ jobs:
       - run: cargo clippy -p peitho -p peitho-core -- -D warnings
       - run: cargo fmt --all --check
 
+  # The real-Chrome tests run serially in two shards on separate runners.
+  # The shards split by test name and are exact complements, so every test
+  # runs in exactly one of them: names containing `export_pptx_` go to the
+  # `export_pptx` shard, except `export_pptx_fixture_matrix` (the longest
+  # single test), which runs with everything else in the `rest` shard.
   e2e:
+    name: e2e (${{ matrix.shard.name }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard:
+          - name: export_pptx
+            run: cargo test --workspace -- --ignored --test-threads=1 --skip pptx_visual_fidelity_and_regression --skip export_pptx_fixture_matrix export_pptx_
+          - name: rest
+            run: |
+              cargo test --workspace -- --ignored --test-threads=1 --skip pptx_visual_fidelity_and_regression --skip export_pptx_
+              cargo test --workspace -- --ignored --test-threads=1 export_pptx_fixture_matrix
     env:
       PEITHO_CHROME_PATH: /usr/bin/google-chrome
     steps:
@@ -52,7 +68,7 @@ jobs:
         with:
           shared-key: tests
       - run: google-chrome --version
-      - run: cargo test --workspace -- --ignored --test-threads=1 --skip pptx_visual_fidelity_and_regression
+      - run: ${{ matrix.shard.run }}
 
   pptx-visual:
     runs-on: ubuntu-latest
