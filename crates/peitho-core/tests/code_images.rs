@@ -36,7 +36,7 @@ struct FixtureEmbedRenderer;
 
 impl EmbedRenderer for FixtureEmbedRenderer {
     fn render(&self, _url: &str, _params: EmbedRenderParams) -> Result<Vec<u8>> {
-        Ok(b"\x89PNG\r\n\x1a\nfixture tweet".to_vec())
+        Ok(include_bytes!("fixtures/exif-jpeg/up.png").to_vec())
     }
 }
 
@@ -98,14 +98,15 @@ fn renders_code_image_as_resolved_svg_img() {
     .unwrap();
     let layouts = peitho_core::Layouts::new(vec![layout]).unwrap();
     let checked = check_deck(dispatch_by_convention(transformed, &layouts).unwrap()).unwrap();
-    let dist_rel = ResolvedImagePath::from_hashed_asset("0123456789abcdef", "diagram.svg").unwrap();
-
-    let (resolved, _assets) = resolve_image_paths(checked, |request| {
+    let (resolved, assets) = resolve_image_paths(checked, |request| {
         let source_abs = temp.path().join(request.raw.as_str());
         assert!(fs::metadata(&source_abs).unwrap().is_file());
+        let dist_rel =
+            ResolvedImagePath::from_hashed_asset("diagram.svg", &fs::read(&source_abs).unwrap())
+                .unwrap();
         Ok(ResolvedImageAsset {
             source_abs,
-            dist_rel: dist_rel.clone(),
+            dist_rel,
         })
     })
     .unwrap();
@@ -120,7 +121,7 @@ fn renders_code_image_as_resolved_svg_img() {
     let html = rendered.slides()[0].html();
 
     assert!(html.contains("<img"));
-    assert!(html.contains(r#"src="assets/0123456789abcdef-diagram.svg""#));
+    assert!(html.contains(&format!(r#"src="{}""#, assets[0].dist_rel.as_str())));
     assert!(html.contains(r#"alt="diagram (mermaid)""#));
 }
 
@@ -153,14 +154,15 @@ fn renders_builtin_embed_through_existing_png_image_pipeline() {
     .unwrap();
     let layouts = peitho_core::Layouts::new(vec![layout]).unwrap();
     let checked = check_deck(dispatch_by_convention(transformed, &layouts).unwrap()).unwrap();
-    let dist_rel = ResolvedImagePath::from_hashed_asset("0123456789abcdef", "tweet.png").unwrap();
-
     let (resolved, assets) = resolve_image_paths(checked, |request| {
         let source_abs = temp.path().join(request.raw.as_str());
         assert_eq!(&fs::read(&source_abs).unwrap()[..8], b"\x89PNG\r\n\x1a\n");
+        let dist_rel =
+            ResolvedImagePath::from_hashed_asset("tweet.png", &fs::read(&source_abs).unwrap())
+                .unwrap();
         Ok(ResolvedImageAsset {
             source_abs,
-            dist_rel: dist_rel.clone(),
+            dist_rel,
         })
     })
     .unwrap();

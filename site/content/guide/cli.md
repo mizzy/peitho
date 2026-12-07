@@ -727,7 +727,10 @@ What you can edit in PowerPoint:
   layout carries its own position and formatting).
 - Markdown tables are PowerPoint tables.
 - Markdown images are pictures (PNG, JPEG, and GIF as they are, animation
-  included).
+  included). The exception is a JPEG or PNG whose EXIF orientation tag makes
+  the browser turn or mirror it (a phone photo stored sideways), or whose
+  orientation data cannot be read: PowerPoint ignores the tag, so the export
+  embeds a picture of what the browser drew instead, and says so in a `note:`.
 - Speaker notes become the slide's notes. They are in the `.pptx` even though
   `peitho build` and `peitho export pdf` leave them out; delete them in
   PowerPoint before handing the file to someone who should not read them.

@@ -4189,7 +4189,7 @@ Second **paragraph**.
         )
         .unwrap();
         let image_path =
-            ResolvedImagePath::from_hashed_asset("0123456789abcdef", "diagram.png").unwrap();
+            ResolvedImagePath::from_string("assets/0123456789abcdef-diagram.png".to_owned());
         let (resolved, assets) = crate::phase::resolve_image_paths(checked, |request| {
             assert_eq!(request.raw.as_str(), "images/diagram.png");
             Ok(crate::domain::ResolvedImageAsset {
@@ -8956,10 +8956,9 @@ Paragraph after heading.
             .map(|fragment| {
                 fragment
                     .try_map_image_src::<ResolvedImagePath, (), _>(|_| {
-                        Ok(
-                            ResolvedImagePath::from_hashed_asset("0123456789abcdef", "image.png")
-                                .unwrap(),
-                        )
+                        Ok(ResolvedImagePath::from_string(
+                            "assets/0123456789abcdef-image.png".to_owned(),
+                        ))
                     })
                     .unwrap()
             })
@@ -9521,11 +9520,9 @@ p::after { content: "日本語 <\/style><\/STYLE><\/StYlE><\/stylemore> </stylin
             SourceFragment::image(
                 9,
                 "picture",
-                ResolvedImagePath::from_hashed_asset(
-                    "0123456789abcdef",
-                    &format!("picture.{extension}"),
-                )
-                .unwrap(),
+                ResolvedImagePath::from_string(format!(
+                    "assets/0123456789abcdef-picture.{extension}"
+                )),
             )
         };
         let fragments = BTreeMap::from([
@@ -10708,7 +10705,7 @@ p::after { content: "日本語 <\/style><\/STYLE><\/StYlE><\/stylemore> </stylin
         for (layout, raw, basename) in pairs {
             by_layout.entry((*layout).to_owned()).or_default().insert(
                 (*raw).to_owned(),
-                ResolvedImagePath::from_hashed_asset("0123456789abcdef", basename).unwrap(),
+                ResolvedImagePath::from_string(format!("assets/0123456789abcdef-{basename}")),
             );
         }
         LayoutAssets::new(by_layout)

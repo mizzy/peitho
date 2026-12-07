@@ -948,10 +948,14 @@ fn pptx_build_fixture_matrix_covers_every_diagnostic_kind() {
         FragmentRasterReason::MultipleCellParagraphs => Some(17),
         FragmentRasterReason::TextLeavingCell => Some(18),
         FragmentRasterReason::UnrepresentableInlineContent => Some(19),
+        FragmentRasterReason::ExifOrientation => Some(20),
+        FragmentRasterReason::UnreliableImageOrientation => Some(21),
         FragmentRasterReason::RawHtmlInContainer => None,
         FragmentRasterReason::ThematicBreakInContainer => None,
     }
     let reasons = [
+        FragmentRasterReason::ExifOrientation,
+        FragmentRasterReason::UnreliableImageOrientation,
         FragmentRasterReason::EmbeddedElement { tag: "svg".into() },
         FragmentRasterReason::RightToLeft,
         FragmentRasterReason::UnsupportedAlignment {
@@ -981,6 +985,30 @@ fn pptx_build_fixture_matrix_covers_every_diagnostic_kind() {
         },
     ];
     let reason_fixtures = reasons.iter().map(|reason| {
+        if matches!(
+            reason,
+            FragmentRasterReason::ExifOrientation
+                | FragmentRasterReason::UnreliableImageOrientation
+        ) {
+            let deck = m::render_with_images(
+                m::RICH,
+                &[(
+                    "native.png",
+                    if matches!(reason, FragmentRasterReason::ExifOrientation) {
+                        include_bytes!("fixtures/exif-jpeg/rot.png").as_slice()
+                    } else {
+                        &include_bytes!("fixtures/exif-jpeg/rot.jpg")[..24]
+                    },
+                )],
+            );
+            let mut measured = m::rich();
+            measured.pages[0].slots[3].fragments[0].content = MeasuredContent::Raster {
+                reason: Some(peitho_core::pptx::measure::RasterReason::Fragment(
+                    reason.clone(),
+                )),
+            };
+            return (deck, measured);
+        }
         if matches!(
             reason,
             FragmentRasterReason::InlineMidLineWrap

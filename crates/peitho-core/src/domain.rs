@@ -481,25 +481,27 @@ pub struct RawImagePath(String);
 /// this type, not [`RawImagePath`], so callers cannot accidentally emit a raw
 /// author-written path into generated HTML.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedImagePath(String);
+pub struct ResolvedImagePath {
+    path: String,
+    orientation: crate::image_orientation::ExifOrientation,
+}
 
 impl ResolvedImagePath {
     // Test-only escape hatch. Do not make this public; it bypasses hashed
     // asset validation and the resolver boundary.
     #[cfg(test)]
     pub(crate) fn from_string(value: String) -> Self {
-        Self(value)
+        Self {
+            path: value,
+            orientation: crate::image_orientation::ExifOrientation::Absent,
+        }
     }
 
-    /// Build a resolved `assets/<hash>-<basename>` path from resolver output.
+    /// Build an `assets/<hash>-<basename>` path from the resolved image bytes.
     ///
-    /// The hash must be the fixed 16-hex prefix chosen by the CLI resolver, and
-    /// the basename must not contain path separators or URL delimiters.
-    pub fn from_hashed_asset(hash: &str, basename: &str) -> Result<Self, String> {
-        let valid_hash = hash.len() == 16 && hash.chars().all(|c| c.is_ascii_hexdigit());
-        if !valid_hash {
-            return Err("asset hash must be 16 hex characters".to_owned());
-        }
+    /// Both the 16-hex SHA-256 prefix and orientation are derived from the same
+    /// buffer. The basename cannot contain path or URL delimiters.
+    pub fn from_hashed_asset(basename: &str, bytes: &[u8]) -> Result<Self, String> {
         let valid_basename = !basename.is_empty()
             && !basename.contains('/')
             && !basename.contains('\\')
@@ -514,12 +516,27 @@ impl ResolvedImagePath {
                 "asset basename must not contain path separators, queries, or fragments".to_owned(),
             );
         }
-        Ok(Self(format!("assets/{hash}-{basename}")))
+        Ok(Self {
+            path: format!("assets/{}-{basename}", crate::short_sha256_hex(bytes, 16)),
+            orientation: crate::image_orientation::image_orientation(bytes),
+        })
     }
 
     /// Return the distribution-relative path to use in generated HTML.
     pub fn as_str(&self) -> &str {
-        &self.0
+        &self.path
+    }
+
+    /// The SHA-256 prefix already present in the path, for content deduplication.
+    pub fn content_hash(&self) -> &str {
+        self.path["assets/".len()..]
+            .split_once('-')
+            .expect("resolved asset paths contain a hash and basename")
+            .0
+    }
+
+    pub(crate) fn orientation(&self) -> crate::image_orientation::ExifOrientation {
+        self.orientation
     }
 }
 
@@ -1849,9 +1866,9 @@ mod tests {
             .with_reveal_span(span);
         let mapped = fragment
             .try_map_image_src(|_| {
-                Ok::<_, String>(
-                    ResolvedImagePath::from_hashed_asset("0123456789abcdef", "a.png").unwrap(),
-                )
+                Ok::<_, String>(ResolvedImagePath::from_string(
+                    "assets/0123456789abcdef-a.png".to_owned(),
+                ))
             })
             .unwrap();
 
@@ -2062,22 +2079,46 @@ mod tests {
     }
 
     #[test]
-    fn resolved_image_path_rejects_invalid_hash() {
-        let err = ResolvedImagePath::from_hashed_asset("not-a-hash", "arch.png").unwrap_err();
-        assert_eq!(err, "asset hash must be 16 hex characters");
+    fn resolved_image_path_accepts_empty_assets_without_orientation() {
+        let path = ResolvedImagePath::from_hashed_asset("empty.png", &[]).unwrap();
+        assert_eq!(path.as_str(), "assets/e3b0c44298fc1c14-empty.png");
+        assert_eq!(path.content_hash(), "e3b0c44298fc1c14");
+        assert_eq!(
+            path.orientation(),
+            crate::image_orientation::ExifOrientation::Absent
+        );
+    }
+
+    #[test]
+    fn resolved_image_path_binds_hash_and_orientation_to_the_same_bytes() {
+        let rotated = include_bytes!("../tests/fixtures/exif-jpeg/rot.jpg");
+        let upright = include_bytes!("../tests/fixtures/exif-jpeg/up.jpg");
+        let rotated = ResolvedImagePath::from_hashed_asset("image.jpg", rotated).unwrap();
+        let upright = ResolvedImagePath::from_hashed_asset("image.jpg", upright).unwrap();
+        assert_eq!(
+            rotated.orientation(),
+            crate::image_orientation::ExifOrientation::Transformed
+        );
+        assert_eq!(
+            upright.orientation(),
+            crate::image_orientation::ExifOrientation::Absent
+        );
+        assert_eq!(rotated.as_str(), "assets/dcb7c55c3f98f830-image.jpg");
+        assert_eq!(upright.as_str(), "assets/b5ed7cf4dda39ed0-image.jpg");
+        assert_eq!(rotated.content_hash(), "dcb7c55c3f98f830");
+        assert_eq!(upright.content_hash(), "b5ed7cf4dda39ed0");
     }
 
     #[test]
     fn resolved_image_path_rejects_url_delimiters_in_basename() {
-        let err =
-            ResolvedImagePath::from_hashed_asset("0123456789abcdef", "arch.png#frag").unwrap_err();
+        let bytes = include_bytes!("../tests/fixtures/exif-jpeg/up.png");
+        let err = ResolvedImagePath::from_hashed_asset("arch.png#frag", bytes).unwrap_err();
         assert_eq!(
             err,
             "asset basename must not contain path separators, queries, or fragments"
         );
 
-        let err =
-            ResolvedImagePath::from_hashed_asset("0123456789abcdef", "arch.png?v=1").unwrap_err();
+        let err = ResolvedImagePath::from_hashed_asset("arch.png?v=1", bytes).unwrap_err();
         assert_eq!(
             err,
             "asset basename must not contain path separators, queries, or fragments"

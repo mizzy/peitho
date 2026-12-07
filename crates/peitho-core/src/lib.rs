@@ -8,7 +8,9 @@ mod emphasis;
 pub mod error;
 mod fence_info;
 mod generic_oembed;
+mod hash;
 pub mod highlight;
+mod image_orientation;
 pub mod include;
 mod json;
 pub mod layout;
@@ -41,6 +43,7 @@ pub use code_images::parse_deck_and_transform;
 pub use domain::{AspectRatio, RawImagePath, ResolvedImageAsset, ResolvedImagePath};
 pub use embed_card::builtin_oembed_request_url;
 pub use error::{BuildError, Result};
+pub use hash::short_sha256_hex;
 pub use layout::{
     describe_layouts, parse_layout, Layout, LayoutAssetRef, LayoutAssets, LayoutSummary, Layouts,
     SlotSummary,
