@@ -25,6 +25,7 @@ pub(crate) use peitho_core::short_sha256_hex;
 use serde::Serialize;
 
 mod asset_resolution;
+mod chrome_workspace;
 mod diagnostics;
 mod docs;
 mod doctor;
@@ -33,6 +34,7 @@ mod new_cmd;
 mod output_root;
 
 use asset_resolution::{resolve_assets, Provenance, ResolvedAssets};
+use chrome_workspace::{with_kept_workspace, write_chrome_stderr_log, KeptWorkspace};
 use diagnostics::{plain_diagnostic_text, render_diagnostic, DeckDiagnostic, LabelStyle};
 use output_root::{BuildInput, CacheRoot, OutputFile, OutputRoot};
 use peitho::{browser, cdp, server};
@@ -131,10 +133,12 @@ impl peitho_core::code_images::EmbedRenderer for CliEmbedRenderer {
                 "make the system temporary directory writable and retry",
             )
         })?;
-        render_embed_with_chrome(&chrome, temp.path(), normalized_url, params).map_err(|err| {
+        with_kept_workspace(temp, |workspace| {
+            render_embed_with_chrome(&chrome, workspace, normalized_url, params)
+        }).map_err(|err| {
             const RETRY_HELP: &str = "retry with Chrome and network access to X; set PEITHO_CHROME_PATH=<absolute-path> to choose Chrome";
             let help = match diagnostics::report_help(&err) {
-                Some(inner) => format!("{inner}; {RETRY_HELP}"),
+                Some(inner) => format!("{inner}\n{RETRY_HELP}"),
                 None => RETRY_HELP.to_string(),
             };
             cli_embed_renderer_error(&err, help)
@@ -1178,13 +1182,13 @@ fn export_pptx(input: PathBuf, out: Option<PathBuf>) -> miette::Result<()> {
 fn with_export_workspace<T>(
     artifacts: &BuildArtifacts,
     emit: impl FnOnce(&OutputRoot) -> miette::Result<()>,
-    export: impl FnOnce(&Path, &Path) -> miette::Result<T>,
+    export: impl FnOnce(&Path, KeptWorkspace<'_>) -> miette::Result<T>,
 ) -> miette::Result<T> {
     let tmp = tempfile::tempdir().into_diagnostic()?;
     let workspace = OutputRoot::new(tmp.path(), &artifacts.input_paths)?;
     emit(&workspace)?;
     let chrome = locate_chrome()?;
-    export(&chrome, tmp.path()).map_err(|error| keep_workspace_for_error(tmp, error))
+    with_kept_workspace(tmp, |workspace| export(&chrome, workspace))
 }
 
 /// Render the builder's sole diagnostics stream completely before publishing bytes.
@@ -1379,14 +1383,19 @@ fn export_og_image(
     let capture_path = out.join("og-capture.html");
     out.write_file("og-capture.html", capture_html)
         .into_diagnostic()?;
-    let result = run_chrome_capture_with_timeout(
-        &chrome,
-        &capture_path,
-        out,
-        resolution.width(),
-        resolution.height(),
-        CHROME_ONE_SHOT_TIMEOUT,
-    );
+    let result = tempfile::tempdir().into_diagnostic().and_then(|tmp| {
+        with_kept_workspace(tmp, |workspace| {
+            run_chrome_capture_with_timeout(
+                &chrome,
+                &capture_path,
+                workspace,
+                out,
+                resolution.width(),
+                resolution.height(),
+                CHROME_ONE_SHOT_TIMEOUT,
+            )
+        })
+    });
     if let Err(err) = out.remove_file("og-capture.html") {
         eprintln!(
             "{}failed to remove temporary OG capture {}: {err}",
@@ -1800,21 +1809,6 @@ fn provenance_human(source: &Provenance) -> String {
         Provenance::DeckAdjacent(path) => format!("deck-adjacent ({})", path.display()),
         Provenance::Builtin => "built-in".to_owned(),
     }
-}
-
-fn keep_workspace_for_error(tmp: tempfile::TempDir, err: miette::Report) -> miette::Report {
-    let kept = tmp.keep();
-    let kept_note = format!("workspace kept at {}", kept.display());
-    let help = match diagnostics::report_help(&err) {
-        Some(inner) => format!("{inner}\n{kept_note}"),
-        None => kept_note,
-    };
-    let message = err.to_string();
-    miette::Report::new(ExportDiagnostic {
-        source: err,
-        message,
-        help,
-    })
 }
 
 /// Add export context without flattening a located error or its source chain.
@@ -3380,7 +3374,7 @@ fn embed_dump_has_complete_title(stdout: &[u8]) -> bool {
 }
 
 fn render_embed_with_invoker<F>(
-    temp_dir: &Path,
+    workspace: KeptWorkspace<'_>,
     normalized_url: &str,
     params: peitho_core::code_images::EmbedRenderParams,
     mut invoke: F,
@@ -3388,6 +3382,7 @@ fn render_embed_with_invoker<F>(
 where
     F: FnMut(&[OsString], ChromeCompletion) -> miette::Result<ChromeOutput>,
 {
+    let temp_dir = workspace.path();
     let measure_wrapper_path = temp_dir.join("embed-measure.html");
     fs::write(
         &measure_wrapper_path,
@@ -3401,7 +3396,8 @@ where
 
     let measure_args = embed_measure_args(&measure_profile, &measure_wrapper_url, params);
     let measured = invoke(&measure_args, ChromeCompletion::EmbedMeasured)?;
-    let height = parse_embed_height(&measured.stdout)?;
+    let height = parse_embed_height(&measured.stdout)
+        .map_err(|error| write_chrome_stderr_log(workspace, &measured.stderr, error))?;
 
     let capture_wrapper_path = temp_dir.join("embed-capture.html");
     fs::write(
@@ -3421,18 +3417,20 @@ where
         height,
         params,
     );
-    invoke(&capture_args, ChromeCompletion::PngWritten)?;
-    fs::read(&output_path).into_diagnostic()
+    let captured = invoke(&capture_args, ChromeCompletion::PngWritten)?;
+    fs::read(&output_path)
+        .into_diagnostic()
+        .map_err(|error| write_chrome_stderr_log(workspace, &captured.stderr, error))
 }
 
 fn render_embed_with_chrome(
     chrome: &Path,
-    temp_dir: &Path,
+    workspace: KeptWorkspace<'_>,
     normalized_url: &str,
     params: peitho_core::code_images::EmbedRenderParams,
 ) -> miette::Result<Vec<u8>> {
-    render_embed_with_invoker(temp_dir, normalized_url, params, |args, completion| {
-        run_one_shot_chrome(chrome, args, completion, CHROME_ONE_SHOT_TIMEOUT)
+    render_embed_with_invoker(workspace, normalized_url, params, |args, completion| {
+        run_one_shot_chrome(chrome, workspace, args, completion, CHROME_ONE_SHOT_TIMEOUT)
     })
 }
 
@@ -3496,14 +3494,11 @@ impl ChromeCompletion {
         }
     }
 
-    fn timeout_help(&self) -> &'static str {
+    fn output_failure_help(&self) -> &'static str {
         match self {
-            Self::LintResultLogged => {
-                "retry lint; if a lint workspace was kept, inspect lint.html there"
-            }
-            Self::EmbedMeasured | Self::PngWritten => {
-                "retry the build with Chrome and network access to X"
-            }
+            Self::LintResultLogged => "retry lint; inspect lint.html in the kept workspace",
+            Self::EmbedMeasured => "inspect embed-measure.html in the kept workspace",
+            Self::PngWritten => "inspect embed-capture.html in the kept workspace",
         }
     }
 
@@ -3566,6 +3561,7 @@ fn scan_for_needle(buffer: &[u8], scanned: &mut usize, needle: &[u8]) -> bool {
 
 fn run_one_shot_chrome(
     chrome: &Path,
+    workspace: KeptWorkspace<'_>,
     args: &[OsString],
     completion: ChromeCompletion,
     timeout: Duration,
@@ -3576,8 +3572,8 @@ fn run_one_shot_chrome(
     })
     .map_err(|err| chrome_process_error(chrome, err, &completion))?;
 
-    match outcome {
-        ProcessOutcome::Ready { stdout, stderr } => Ok(chrome_output(stdout, stderr)),
+    let (stderr, error) = match outcome {
+        ProcessOutcome::Ready { stdout, stderr } => return Ok(chrome_output(stdout, stderr)),
         ProcessOutcome::Exited {
             status,
             stdout,
@@ -3592,28 +3588,37 @@ fn run_one_shot_chrome(
             {
                 return Ok(chrome_output(stdout, stderr));
             }
-            if !status.success() {
-                return Err(miette::miette!(
-                    help = "check that Chrome can run in headless mode",
-                    "Chrome failed during one-shot operation with status {}\nstderr: {}",
-                    status,
-                    String::from_utf8_lossy(&stderr).trim()
-                ));
-            }
-            Err(miette::miette!(
-                help = format!("expected {} before Chrome exited", completion.description()),
-                "Chrome completed before one-shot output was ready\nstderr: {}",
-                String::from_utf8_lossy(&stderr).trim()
-            ))
+            let error = if !status.success() {
+                miette::miette!(
+                    help = format!(
+                        "check that Chrome can run in headless mode; {}",
+                        completion.output_failure_help()
+                    ),
+                    "Chrome failed during one-shot operation with status {status}"
+                )
+            } else {
+                miette::miette!(
+                    help = format!(
+                        "expected {} before Chrome exited; {}",
+                        completion.description(),
+                        completion.output_failure_help()
+                    ),
+                    "Chrome completed before one-shot output was ready"
+                )
+            };
+            (stderr, error)
         }
-        ProcessOutcome::TimedOut { stderr } => Err(miette::miette!(
-            help = completion.timeout_help(),
-            "Chrome timed out after {}s waiting for {}\nstderr: {}",
-            timeout.as_secs(),
-            completion.description(),
-            String::from_utf8_lossy(&stderr).trim(),
-        )),
-    }
+        ProcessOutcome::TimedOut { stderr } => (
+            stderr,
+            miette::miette!(
+                help = completion.output_failure_help(),
+                "Chrome timed out after {}s waiting for {}",
+                timeout.as_secs(),
+                completion.description(),
+            ),
+        ),
+    };
+    Err(write_chrome_stderr_log(workspace, &stderr, error))
 }
 
 #[derive(Debug)]
@@ -4062,22 +4067,25 @@ fn chrome_export_args(profile: &Path) -> Vec<OsString> {
     ]
 }
 
-fn run_chrome_print(chrome: &Path, workspace: &Path, out: &OutputFile) -> miette::Result<()> {
+fn run_chrome_print(
+    chrome: &Path,
+    workspace: KeptWorkspace<'_>,
+    out: &OutputFile,
+) -> miette::Result<()> {
     run_chrome_print_with_timeout(chrome, workspace, out, CHROME_ONE_SHOT_TIMEOUT)
 }
 
 fn run_chrome_print_with_timeout(
     chrome: &Path,
-    workspace: &Path,
+    workspace: KeptWorkspace<'_>,
     out: &OutputFile,
     timeout: Duration,
 ) -> miette::Result<()> {
     let abs_out = absolute_path_for_output(out.path())?;
-    let profile = workspace.join("chrome-profile");
-    let url = file_url(&workspace.join("pdf.html"))?;
+    let url = file_url(&workspace.path().join("pdf.html"))?;
     run_chrome_cdp_with_timeout(
         chrome,
-        &profile,
+        workspace,
         timeout,
         CdpExportKind::Pdf,
         |client, deadline| {
@@ -4239,14 +4247,13 @@ fn pptx_export_error(error: miette::Report) -> miette::Report {
 
 fn run_chrome_pptx_with_timeout(
     chrome: &Path,
-    workspace: &Path,
+    workspace: KeptWorkspace<'_>,
     artifacts: &BuildArtifacts,
     out: &OutputFile,
     timeout: Duration,
 ) -> miette::Result<usize> {
-    let profile = workspace.join("chrome-profile");
-    run_pptx_export_with(workspace, artifacts, out, timeout, |capture| {
-        run_chrome_cdp_with_timeout(chrome, &profile, timeout, CdpExportKind::Pptx, capture)
+    run_pptx_export_with(workspace.path(), artifacts, out, timeout, |capture| {
+        run_chrome_cdp_with_timeout(chrome, workspace, timeout, CdpExportKind::Pptx, capture)
     })
 }
 
@@ -4309,16 +4316,16 @@ fn run_pptx_export_with<C: PptxCaptureClient>(
 fn run_chrome_capture_with_timeout(
     chrome: &Path,
     capture: &Path,
+    workspace: KeptWorkspace<'_>,
     out: &OutputRoot,
     width: u32,
     height: u32,
     timeout: Duration,
 ) -> miette::Result<()> {
-    let profile = tempfile::tempdir().into_diagnostic()?;
     let url = file_url(capture)?;
     run_chrome_cdp_with_timeout(
         chrome,
-        profile.path(),
+        workspace,
         timeout,
         CdpExportKind::Og,
         |client, deadline| {
@@ -4360,26 +4367,27 @@ impl CdpExportKind {
 
     fn help(self) -> &'static str {
         match self {
-            Self::Pdf => "if an export workspace was kept, inspect its pdf.html and the Chrome stderr above",
-            Self::Og => "inspect the Chrome stderr above; check the selected slide for layout script errors and fonts or images that failed to load",
-            Self::Pptx => "if an export workspace was kept, inspect its pptx-measure.html, assets and the Chrome stderr above",
+            Self::Pdf => "inspect pdf.html in the kept workspace",
+            Self::Og => "check the selected slide for layout script errors and fonts or images that failed to load",
+            Self::Pptx => "inspect pptx-measure.html and assets in the kept workspace",
         }
     }
 }
 
 fn run_chrome_cdp_with_timeout<T>(
     chrome: &Path,
-    profile: &Path,
+    workspace: KeptWorkspace<'_>,
     timeout: Duration,
     kind: CdpExportKind,
     export: impl FnOnce(&mut cdp::CdpClient, Instant) -> miette::Result<T>,
 ) -> miette::Result<T> {
-    fs::create_dir_all(profile).into_diagnostic()?;
-    let args = chrome_export_args(profile);
+    let profile = workspace.path().join("chrome-profile");
+    fs::create_dir_all(&profile).into_diagnostic()?;
+    let args = chrome_export_args(&profile);
     let deadline = Instant::now() + timeout;
     let mut process = CdpChromeProcess::spawn(chrome, &args, kind)?;
     let result = (|| {
-        let port = cdp::wait_for_devtools_port(profile, deadline, || {
+        let port = cdp::wait_for_devtools_port(&profile, deadline, || {
             process.ensure_running_before_devtools_port()
         })?;
         let discovered_url = cdp::fetch_page_websocket_url(port, deadline)?;
@@ -4394,7 +4402,7 @@ fn run_chrome_cdp_with_timeout<T>(
     })();
     match result {
         Ok(output) => Ok(output),
-        Err(err) => Err(cdp_export_error(&mut process, err, kind)),
+        Err(err) => Err(cdp_export_error(&mut process, err, kind, workspace)),
     }
 }
 
@@ -4531,33 +4539,29 @@ fn cdp_export_error(
     process: &mut CdpChromeProcess,
     err: miette::Error,
     kind: CdpExportKind,
+    workspace: KeptWorkspace<'_>,
 ) -> miette::Error {
     let cleanup_error = process.kill_and_reap().err();
     process.wait_for_stderr_eof();
-    let stderr = String::from_utf8_lossy(&process.stderr);
-    let stderr = if stderr.trim().is_empty() {
-        "(empty)"
-    } else {
-        stderr.trim()
-    };
     let cleanup = cleanup_error
         .map(|cleanup_err| {
             format!("\ncleanup error: failed to kill and reap Chrome: {cleanup_err}")
         })
         .unwrap_or_default();
     let message = format!(
-        "Chrome {} export failed\ncaused by: {err}\nstderr: {stderr}{cleanup}",
+        "Chrome {} export failed\ncaused by: {err}{cleanup}",
         kind.label()
     );
     let help = match diagnostics::report_help(&err) {
         Some(inner) => format!("{inner}\n{}", kind.help()),
         None => kind.help().to_owned(),
     };
-    miette::Report::new(ExportDiagnostic {
+    let error = miette::Report::new(ExportDiagnostic {
         source: err,
         message,
         help,
-    })
+    });
+    write_chrome_stderr_log(workspace, &process.stderr, error)
 }
 
 fn absolute_path_for_output(out: &Path) -> miette::Result<PathBuf> {
@@ -6568,6 +6572,8 @@ fn layout_name(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    mod chrome_stderr_tests;
     mod pptx_export_tests;
     use base64::Engine as _;
     use chrono::TimeZone;
@@ -6903,7 +6909,7 @@ contexts:
         let temp = tempfile::tempdir().unwrap();
         let mut invocations = Vec::new();
         let png = render_embed_with_invoker(
-            temp.path(),
+            KeptWorkspace::for_test(temp.path()),
             "https://x.com/a/status/1",
             BUILTIN_EMBED_PARAMS,
             |args, completion| {
@@ -12134,7 +12140,7 @@ contexts:
         let url = file_url(&out.join("index.html")).unwrap();
         run_chrome_cdp_with_timeout(
             &chrome,
-            profile.path(),
+            KeptWorkspace::for_test(profile.path()),
             CHROME_ONE_SHOT_TIMEOUT,
             CdpExportKind::Pptx,
             |client, deadline| {
@@ -12462,7 +12468,8 @@ contexts:
         let workspace = tmp.path().to_path_buf();
         fs::write(workspace.join("pdf.html"), "<html></html>").unwrap();
 
-        let err = keep_workspace_for_error(tmp, miette::miette!("export failed"));
+        let err = with_kept_workspace(tmp, |_| Err::<(), _>(miette::miette!("export failed")))
+            .unwrap_err();
         let message = err.to_string();
 
         assert!(message.contains("export failed"), "actual error: {message}");
@@ -13190,6 +13197,42 @@ contexts:
 
     #[cfg(unix)]
     #[test]
+    fn one_shot_chrome_spawn_failures_preserve_original_diagnostics_without_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing_chrome = dir.path().join("missing-chrome");
+        for completion in [
+            ChromeCompletion::LintResultLogged,
+            ChromeCompletion::EmbedMeasured,
+            ChromeCompletion::PngWritten,
+        ] {
+            let spawn_error = std::process::Command::new(&missing_chrome)
+                .spawn()
+                .err()
+                .unwrap();
+            let expected = chrome_process_error(
+                &missing_chrome,
+                ProcessRunError::Spawn(spawn_error),
+                &completion,
+            );
+            let error = run_one_shot_chrome(
+                &missing_chrome,
+                KeptWorkspace::for_test(dir.path()),
+                &[],
+                completion,
+                Duration::from_secs(5),
+            )
+            .unwrap_err();
+            assert_eq!(error.to_string(), expected.to_string());
+            assert_eq!(
+                error.help().unwrap().to_string(),
+                "install Google Chrome or set PEITHO_CHROME_PATH=<absolute-path>"
+            );
+            assert!(!dir.path().join("chrome-stderr.log").exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn one_shot_chrome_runner_rejects_successful_lint_exit_without_done_signal() {
         let dir = tempfile::tempdir().unwrap();
         let fake_chrome = dir.path().join("fake-chrome");
@@ -13202,6 +13245,7 @@ printf 'JavaScript exploded before lint payload\n' >&2
 
         let err = run_one_shot_chrome(
             Path::new("/bin/sh"),
+            KeptWorkspace::for_test(dir.path()),
             &[fake_chrome.clone().into_os_string()],
             ChromeCompletion::LintResultLogged,
             CHROME_ONE_SHOT_TIMEOUT,
@@ -13219,7 +13263,7 @@ printf 'JavaScript exploded before lint payload\n' >&2
             "actual help: {help}"
         );
         assert!(
-            message.contains("JavaScript exploded"),
+            !message.contains("JavaScript exploded"),
             "actual error: {message}"
         );
     }
@@ -13238,6 +13282,7 @@ exec sleep 30
 
         let err = run_one_shot_chrome(
             Path::new("/bin/sh"),
+            KeptWorkspace::for_test(dir.path()),
             &[fake_chrome.clone().into_os_string()],
             ChromeCompletion::LintResultLogged,
             Duration::from_millis(100),
@@ -13248,9 +13293,13 @@ exec sleep 30
         assert!(message.contains("timed out"), "actual error: {message}");
         let help = err.help().expect("help must be present").to_string();
         assert!(help.contains("retry lint"), "actual help: {help}");
-        assert!(help.contains("lint workspace"), "actual help: {help}");
+        assert_eq!(
+            help.lines().next(),
+            Some("retry lint; inspect lint.html in the kept workspace"),
+            "actual help: {help}"
+        );
         assert!(help.contains("lint.html"), "actual help: {help}");
-        assert!(!help.contains("chrome-stderr.log"), "actual help: {help}");
+        assert!(help.contains("chrome-stderr.log"), "actual help: {help}");
         assert!(!help.contains("retry export"), "actual help: {help}");
         assert!(!help.contains("export command"), "actual help: {help}");
     }
@@ -13318,7 +13367,7 @@ p {{ font-size: 32px; }}
         // stderr handling, and kill/reap behavior as PDF and OG capture.
         run_chrome_cdp_with_timeout(
             &chrome,
-            &dir.path().join("chrome-profile"),
+            KeptWorkspace::for_test(dir.path()),
             Duration::from_secs(30),
             CdpExportKind::Og,
             |client, deadline| {
@@ -13421,7 +13470,7 @@ p {{ font-size: 32px; }}
 
     #[cfg(unix)]
     #[test]
-    fn og_cdp_early_exit_and_timeout_report_stderr_and_reap_chrome() {
+    fn og_cdp_early_exit_and_timeout_keep_stderr_workspace_and_reap_chrome() {
         use std::os::unix::fs::PermissionsExt;
         for (body, expected, timeout) in [
             (
@@ -13436,27 +13485,39 @@ p {{ font-size: 32px; }}
             let pid_file = dir.path().join("pid");
             write_script(&fake, &format!("#!/bin/sh\nprintf '%s' \"$$\" > '{}'\nprintf 'OG diagnostic sentinel\\n' >&2\n{body}\n", pid_file.display()));
             fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+            let tmp = tempfile::tempdir().unwrap();
             let capture = dir.path().join("og-capture.html");
             let png = dir.path().join("og.png");
             fs::write(&capture, "<!doctype html>").unwrap();
-            let err = run_chrome_capture_with_timeout(
-                &fake,
-                &capture,
-                &OutputRoot::new(dir.path(), &[]).unwrap(),
-                1280,
-                720,
-                timeout,
-            )
+            let err = with_kept_workspace(tmp, |workspace| {
+                run_chrome_capture_with_timeout(
+                    &fake,
+                    &capture,
+                    workspace,
+                    &OutputRoot::new(dir.path(), &[]).unwrap(),
+                    1280,
+                    720,
+                    timeout,
+                )
+            })
             .unwrap_err();
+            let help = err.help().unwrap().to_string();
+            let workspace = chrome_test_util::retained_workspace(&help);
+            let log = fs::read(workspace.join("chrome-stderr.log"));
+            let html_exists = workspace.join("og-capture.html").is_file();
+            chrome_test_util::remove_retained_workspace(&help);
             let message = err.to_string();
             assert!(message.contains("Chrome OG PNG export failed"), "{message}");
             assert!(message.contains(expected), "{message}");
             assert!(
-                message.contains("stderr: OG diagnostic sentinel"),
+                !message.contains("OG diagnostic sentinel") && !message.contains("stderr:"),
                 "{message}"
             );
-            let help = err.help().unwrap().to_string();
             assert!(!help.contains("og-capture.html"), "{help}");
+            assert!(help.contains("chrome-stderr.log"), "{help}");
+            assert_eq!(log.unwrap(), b"OG diagnostic sentinel\n");
+            assert!(!html_exists);
+            assert!(workspace.starts_with(env::temp_dir()));
             for detail in ["selected slide", "layout script", "fonts", "images"] {
                 assert!(help.contains(detail), "{help}");
             }
@@ -13494,7 +13555,7 @@ p {{ font-size: 32px; }}
         let started = Instant::now();
         let err = run_chrome_print_with_timeout(
             &fake_chrome,
-            &workspace,
+            KeptWorkspace::for_test(&workspace),
             &OutputFile::new(&dir.path().join("out.pdf"), &[]).unwrap(),
             Duration::from_secs(2),
         )
@@ -13517,7 +13578,8 @@ p {{ font-size: 32px; }}
             "actual error: {message}"
         );
         assert!(
-            message.contains("stderr: fake chrome never published DevToolsActivePort"),
+            !message.contains("fake chrome never published DevToolsActivePort")
+                && !message.contains("stderr:"),
             "actual error: {message}"
         );
 
@@ -13556,7 +13618,7 @@ p {{ font-size: 32px; }}
 
         let err = run_chrome_print_with_timeout(
             &fake_chrome,
-            &workspace,
+            KeptWorkspace::for_test(&workspace),
             &OutputFile::new(&dir.path().join("out.pdf"), &[]).unwrap(),
             Duration::from_secs(10),
         )
@@ -13572,7 +13634,8 @@ p {{ font-size: 32px; }}
             "dead Chrome produced the port-timeout error instead of the exited-before-port error: {message}"
         );
         assert!(
-            message.contains("fake chrome exited before DevToolsActivePort"),
+            !message.contains("fake chrome exited before DevToolsActivePort")
+                && !message.contains("stderr:"),
             "actual error: {message}"
         );
 

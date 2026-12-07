@@ -28,8 +28,7 @@ const FONT_SIZE_WAIVED_HELP: &str =
     "the layout CSS lowers the minimum for this text; remove --peitho-lint-min-font-size if the small size is unintended";
 const FONT_SIZE_WAIVER_VALUE_HELP: &str =
     "use a length in pt or px, such as 12pt, or 0 to accept any size";
-const LINT_PARSE_HELP: &str =
-    "rerun lint and inspect lint.html and chrome-stderr.log in the kept workspace";
+const LINT_PARSE_HELP: &str = "rerun lint and inspect lint.html in the kept workspace";
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 struct SlideMeasurement {
@@ -172,23 +171,11 @@ pub(crate) fn run(
     let workspace = crate::OutputRoot::new(tmp.path(), &artifacts.input_paths)?;
     emit_lint_workspace(&workspace, &artifacts)?;
     let chrome = crate::locate_chrome()?;
-    let chrome_log = match run_chrome_lint(&chrome, tmp.path()) {
-        Ok(stderr) => stderr,
-        Err(err) => return Err(crate::keep_workspace_for_error(tmp, err)),
-    };
-    let chrome_log = String::from_utf8_lossy(&chrome_log);
-    let measurements = match parse_lint_measurements(&chrome_log, artifacts.slide_count) {
-        Ok(measurements) => measurements,
-        Err(err) => {
-            if let Err(write_err) = write_chrome_stderr_log(tmp.path(), &chrome_log) {
-                return Err(crate::keep_workspace_for_error(
-                    tmp,
-                    append_chrome_stderr_log_write_failure(err, write_err),
-                ));
-            }
-            return Err(crate::keep_workspace_for_error(tmp, err));
-        }
-    };
+    let measurements = crate::with_kept_workspace(tmp, |workspace| {
+        let chrome_log = run_chrome_lint(&chrome, workspace)?;
+        parse_lint_measurements(&String::from_utf8_lossy(&chrome_log), artifacts.slide_count)
+            .map_err(|err| crate::write_chrome_stderr_log(workspace, &chrome_log, err))
+    })?;
     reject_invalid_font_size_waivers(&measurements)?;
     write_lint_report(&measurements, stdout, style)
 }
@@ -211,44 +198,6 @@ fn reject_invalid_font_size_waivers(measurements: &[SlideMeasurement]) -> miette
     Ok(())
 }
 
-fn write_chrome_stderr_log(workspace: &Path, chrome_log: &str) -> miette::Result<()> {
-    let log_path = workspace.join("chrome-stderr.log");
-    fs::write(&log_path, chrome_log).map_err(|err| {
-        miette::miette!(
-            help = "rerun lint and inspect lint.html in the kept workspace",
-            "failed to write Chrome stderr log to {}\ncaused by: {err}",
-            log_path.display()
-        )
-    })
-}
-
-fn append_chrome_stderr_log_write_failure(
-    parse_error: miette::Report,
-    write_error: miette::Report,
-) -> miette::Report {
-    let mut help_parts: Vec<String> = Vec::new();
-    for help in [
-        crate::diagnostics::report_help(&parse_error),
-        crate::diagnostics::report_help(&write_error),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if !help_parts.contains(&help) {
-            help_parts.push(help);
-        }
-    }
-    let message = format!(
-        "{}\nnote: failed to write chrome-stderr.log: {}",
-        parse_error, write_error
-    );
-    if help_parts.is_empty() {
-        miette::miette!("{message}")
-    } else {
-        miette::miette!(help = help_parts.join("\n"), "{message}")
-    }
-}
-
 fn emit_lint_workspace(
     workspace: &crate::OutputRoot,
     artifacts: &crate::BuildArtifacts,
@@ -259,15 +208,16 @@ fn emit_lint_workspace(
     Ok(())
 }
 
-fn run_chrome_lint(chrome: &Path, workspace: &Path) -> miette::Result<Vec<u8>> {
-    let profile = workspace.join("chrome-profile");
+fn run_chrome_lint(chrome: &Path, workspace: crate::KeptWorkspace<'_>) -> miette::Result<Vec<u8>> {
+    let profile = workspace.path().join("chrome-profile");
     fs::create_dir_all(&profile).into_diagnostic()?;
-    let lint_html = workspace.join("lint.html");
-    let lint_pdf = workspace.join("lint.pdf");
+    let lint_html = workspace.path().join("lint.html");
+    let lint_pdf = workspace.path().join("lint.pdf");
     let url = crate::file_url(&lint_html)?;
     let args = crate::chrome_print_args(&profile, &lint_pdf, &url);
     let output = crate::run_one_shot_chrome(
         chrome,
+        workspace,
         &args,
         crate::ChromeCompletion::LintResultLogged,
         crate::CHROME_ONE_SHOT_TIMEOUT,
@@ -828,7 +778,7 @@ mod tests {
             "expected {needle:?} in {message:?}"
         );
         let help = err.help().expect("help must be present").to_string();
-        assert!(help.contains("chrome-stderr.log"), "actual help: {help}");
+        assert!(!help.contains("chrome-stderr.log"), "actual help: {help}");
         message
     }
 
@@ -1725,10 +1675,15 @@ mod tests {
 
     #[test]
     fn chrome_stderr_log_write_failure_keeps_parse_error_primary() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join("chrome-stderr.log")).unwrap();
         let parse_error = lint_parse_error("primary parse failure".to_owned());
-        let write_error = miette::miette!("disk refused chrome-stderr.log");
-
-        let message = append_chrome_stderr_log_write_failure(parse_error, write_error).to_string();
+        let error = crate::write_chrome_stderr_log(
+            crate::KeptWorkspace::for_test(tmp.path()),
+            b"Chrome output",
+            parse_error,
+        );
+        let message = error.to_string();
 
         assert!(
             message.contains("primary parse failure"),
@@ -1738,10 +1693,17 @@ mod tests {
             message.contains("failed to write chrome-stderr.log"),
             "actual error: {message}"
         );
-        assert!(
-            message.contains("disk refused chrome-stderr.log"),
-            "actual error: {message}"
-        );
+        assert_eq!(error.help().unwrap().to_string(), LINT_PARSE_HELP);
+        assert!(!error
+            .help()
+            .unwrap()
+            .to_string()
+            .contains("chrome-stderr.log"));
+        assert!(error
+            .source()
+            .unwrap()
+            .to_string()
+            .contains("primary parse failure"));
     }
 
     #[test]
