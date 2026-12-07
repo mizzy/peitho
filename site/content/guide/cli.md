@@ -797,7 +797,9 @@ or delete slides and those numbers do not renumber. In both modes the total in
 every "/ total" is stale.
 
 PowerPoint's Reset Slide returns a slide to its layout: text keeps its
-content, direct formatting is dropped, a slide whose position or formatting
+content, direct formatting is dropped (including bold, italic, underline,
+strike, and highlight inside placeholder text; links keep their colour and
+underline), a slide whose position or formatting
 differed from the layout takes the layout's values, and every placeholder of
 the layout the slide did not use appears as an empty placeholder (not shown in
 a slide show).
