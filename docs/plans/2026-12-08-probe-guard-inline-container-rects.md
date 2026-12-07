@@ -135,8 +135,16 @@ Final version (this record's "Fix"):
   machine are byte-identical (`cmp`).
 - Host Chrome: all 50 ignored pptx tests pass (12 in the binary, 38 in `export_pptx`). Pinned
   renderer: `pptx_visual_fidelity_and_regression` passes with no golden change.
-- Not measured: the time per run with the final version, and any deck in which an inline slot
-  hit the false positive.
+- Time per run of the tour test: on one Mac, six runs each, 13.8–14.2 s without the fix and
+  13.7–14.1 s with it. On the runners the median with the final version was 21.5 s (run
+  47893631053), against 19.2 s without the fix and 14.5 s with the first version in earlier
+  runs; the first version did more work per node than the final one, so those medians
+  mostly show differences between runs, not the cost of the helper.
+- Not measured: any deck in which an inline slot hit the false positive; whether a `<ruby>`
+  (not `display: inline` in current Chrome), MathML or SVG box can flip representation the
+  same way (they keep their own box in the list, as before the fix); and, in real Chrome,
+  that the helper with no inline container equals `range.getClientRects()` rect for rect
+  (the unit tests compare against a model of that list written in the test).
 
 ## Tests
 
