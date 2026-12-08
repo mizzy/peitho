@@ -971,6 +971,9 @@ pub struct MeasuredPageNumber {
     pub style: MeasuredRunStyle,
     pub align: TextAlign,
     pub line_pitch_px: f64,
+    /// True when the text, laid out without soft wraps, is wider than the content box
+    /// (so Chrome wrapped it, or one unbreakable line overflows); false when the theme forbids wrapping.
+    pub soft_wrapped: bool,
 }
 
 #[cfg_attr(any(test, feature = "ts-bindings"), derive(ts_rs::TS))]
