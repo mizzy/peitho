@@ -38,6 +38,18 @@ open -a "/Applications/Keynote Creator Studio.app" .screenshots/keyx/minimal.key
    Mark any check that could not be performed as pending; do not infer an
    application outcome from JSON or test results.
 
+## Schema cache
+
+The default schema cache, `.screenshots/keyx/schema-cache`, is per checkout:
+a new git worktree is cold. Set `PEITHO_KEYX_SCHEMA_CACHE` to an absolute
+path to share one cache across worktrees. A relative value resolves against
+the repository root; an empty value is an error. A cold cache requires curl
+and network access. To warm it while online:
+
+```sh
+cargo test -p peitho --test export_keyx keyx_schema_warm_cache -- --exact --nocapture
+```
+
 ## Run record
 
 ### Task 1: minimal package

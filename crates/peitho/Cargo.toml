@@ -30,6 +30,7 @@ url.workspace = true
 assert_cmd.workspace = true
 html-escape.workspace = true
 insta.workspace = true
+jsonschema.workspace = true
 lol_html.workspace = true
 peitho-core = { path = "../peitho-core", features = ["pptx-test-support", "keyx-test-support"] }
 png.workspace = true

@@ -8,11 +8,233 @@ use zip::{CompressionMethod, DateTime, ZipArchive};
 mod fixtures;
 #[path = "util/keyx_package.rs"]
 mod keyx_package;
+#[path = "util/keyx_schema.rs"]
+mod schema;
 #[allow(clippy::result_large_err)]
 #[path = "../../peitho-core/tests/support/pptx_measure.rs"]
 mod source_support;
 
 use keyx_package::KeyxPackage;
+
+#[test]
+fn keyx_schema_warm_cache() -> Result<(), Box<dyn Error>> {
+    schema::load_pinned()?;
+    Ok(())
+}
+
+#[test]
+fn keyx_schema_emitted_packages() -> Result<(), Box<dyn Error>> {
+    let schemas = schema::load_pinned()?;
+    for bytes in fixtures::completed_packages()? {
+        schemas.validate(&KeyxPackage::read(&bytes)?)?;
+    }
+    let bytes = fixtures::minimal_title_package()?;
+    let mut invalid_manifest = KeyxPackage::read(&bytes)?;
+    invalid_manifest.manifest["package_version"] = json!("invalid");
+    let mut invalid_preset = KeyxPackage::read(&bytes)?;
+    invalid_preset.presets[1]
+        .as_object_mut()
+        .unwrap()
+        .remove("identifier");
+    for (package, instance_pointer, schema_pointer) in [
+        (
+            fixtures::missing_required_field_package()?,
+            "main.json#/slide_size",
+            "Size.schema.json#/required",
+        ),
+        (
+            fixtures::invalid_enum_package()?,
+            "main.json#/slides/0/contents/0/source_kind",
+            "SlideObject.SourceKind.schema.json#/oneOf",
+        ),
+        (
+            invalid_manifest,
+            "manifest.json#/package_version",
+            "Manifest.schema.json#/properties/package_version/pattern",
+        ),
+        (
+            invalid_preset,
+            "presets.json#/1",
+            "Preset.schema.json#/required",
+        ),
+    ] {
+        let error = schemas.validate(&package).unwrap_err().to_string();
+        assert!(error.contains(&format!("{instance_pointer}: ")), "{error}");
+        assert!(error.contains(schema_pointer), "{error}");
+    }
+
+    for (index, preset) in KeyxPackage::read(&bytes)?
+        .presets
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+    {
+        let mut package = KeyxPackage::read(&bytes)?;
+        let (field, schema_pointer) = if preset["properties"].get("stroke").is_some() {
+            (
+                "stroke",
+                "Stylesheet.ShapeStyle.ShapeProperties.schema.json#/properties/stroke/oneOf",
+            )
+        } else {
+            (
+                "alignment",
+                "ParagraphProperties.schema.json#/properties/alignment/oneOf",
+            )
+        };
+        package.presets[index]["properties"][field] = json!(42);
+        let error = schemas.validate(&package).unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("presets.json#/{index}/properties/{field}: ")),
+            "{error}"
+        );
+        assert!(error.contains(schema_pointer), "{error}");
+    }
+
+    let mut orphan = KeyxPackage::read(&bytes)?;
+    orphan
+        .presets
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"identifier": "unused", "properties": {}}));
+    let error = schemas.validate(&orphan).unwrap_err().to_string();
+    assert!(error.contains("presets.json#/2"), "{error}");
+    assert!(error.contains("never referenced"), "{error}");
+
+    let mut unknown_site = KeyxPackage::read(&bytes)?;
+    unknown_site.main["preset_identifier"] = unknown_site.presets[0]["identifier"].clone();
+    let error = schemas.validate(&unknown_site).unwrap_err().to_string();
+    assert!(error.contains("main.json#/preset_identifier"), "{error}");
+    assert!(error.contains("unsupported reference site"), "{error}");
+
+    let mut nested_unknown_site = KeyxPackage::read(&bytes)?;
+    nested_unknown_site.presets[0]["properties"]["unknown/site"] =
+        json!({"preset_identifier": nested_unknown_site.presets[1]["identifier"]});
+    let error = schemas
+        .validate(&nested_unknown_site)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("presets.json#/0/properties/unknown~1site/preset_identifier"),
+        "{error}"
+    );
+    assert!(error.contains("unsupported reference site"), "{error}");
+
+    let mut parent_chain = KeyxPackage::read(&bytes)?;
+    let paragraph_index = parent_chain
+        .presets
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|p| p["properties"].get("character_properties").is_some())
+        .unwrap();
+    parent_chain.presets[paragraph_index]["parent_identifier"] = json!("parent");
+    parent_chain
+        .presets
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"identifier": "parent", "properties": {}}));
+    schemas.validate(&parent_chain)?;
+    parent_chain.presets[2]["properties"]["alignment"] = json!(42);
+    let error = schemas.validate(&parent_chain).unwrap_err().to_string();
+    assert!(
+        error.contains("presets.json#/2/properties/alignment"),
+        "{error}"
+    );
+    assert!(
+        error.contains("ParagraphProperties.schema.json#/properties/alignment/oneOf"),
+        "{error}"
+    );
+
+    let textbox_index = KeyxPackage::read(&bytes)?
+        .presets
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|p| p["properties"].get("stroke").is_some())
+        .unwrap();
+    let mut regressions = Vec::new();
+    let mut reject =
+        |package: &KeyxPackage, pointer: &str, message: &str| match schemas.validate(package) {
+            Ok(()) => regressions.push(format!("{pointer}: unexpectedly accepted")),
+            Err(error) => {
+                let error = error.to_string();
+                if !error.contains(pointer) || !error.contains(message) {
+                    regressions.push(format!("{pointer}: missing diagnostic {message:?}"));
+                }
+            }
+        };
+    let mut preset_sibling = KeyxPackage::read(&bytes)?;
+    preset_sibling.presets[0]["extra"] =
+        json!({"preset_identifier": preset_sibling.presets[0]["identifier"]});
+    reject(
+        &preset_sibling,
+        "presets.json#/0/extra/preset_identifier",
+        "unsupported reference site",
+    );
+    let mut manifest_reference = KeyxPackage::read(&bytes)?;
+    manifest_reference.manifest["extra"] =
+        json!({"preset_identifier": manifest_reference.presets[0]["identifier"]});
+    reject(
+        &manifest_reference,
+        "manifest.json#/extra/preset_identifier",
+        "unsupported reference site",
+    );
+    for site in [
+        "/slides/0/contents/0/object/textbox/text/paragraphs/0",
+        "/slides/0/contents/0/object/textbox/text/paragraphs/0/contents/0/run",
+    ] {
+        let mut unsupported = KeyxPackage::read(&bytes)?;
+        let id = unsupported.presets[paragraph_index]["identifier"].clone();
+        unsupported.main.pointer_mut(site).unwrap()["preset_identifier"] = id;
+        reject(
+            &unsupported,
+            &format!("main.json#{site}/preset_identifier"),
+            "unsupported reference site",
+        );
+    }
+    for field in ["following_style", "list_style"] {
+        let mut unsupported = KeyxPackage::read(&bytes)?;
+        unsupported.presets[paragraph_index]["properties"][field] =
+            unsupported.presets[paragraph_index]["identifier"].clone();
+        reject(
+            &unsupported,
+            &format!("presets.json#/{paragraph_index}/properties/{field}"),
+            "unsupported reference site",
+        );
+    }
+
+    let mut multiple_kinds = KeyxPackage::read(&bytes)?;
+    multiple_kinds.main["slides"][0]["contents"][0]["object"]["textbox"]["text"]["paragraphs"][0]
+        ["style"] =
+        json!({"preset_identifier": multiple_kinds.presets[textbox_index]["identifier"]});
+    reject(
+        &multiple_kinds,
+        &format!("presets.json#/{textbox_index}"),
+        "used as more than one kind",
+    );
+
+    let mut deep_enum = KeyxPackage::read(&bytes)?;
+    let leaf =
+        "/slides/0/contents/0/object/textbox/text/paragraphs/0/contents/0/run/style/underline";
+    deep_enum.main["slides"][0]["contents"][0]["object"]["textbox"]["text"]["paragraphs"][0]
+        ["contents"][0]["run"]["style"] = json!({"underline": "invalid"});
+    let text = "large-instance-🦀".repeat(200);
+    deep_enum.main["slides"][0]["contents"][0]["object"]["textbox"]["text"]["paragraphs"][0]
+        ["contents"][0]["run"]["string"] = json!(text);
+    let error = schemas.validate(&deep_enum).unwrap_err().to_string();
+    if !error.lines().any(|line| {
+        line.starts_with(&format!("main.json#{leaf}: "))
+            && line.contains("CharacterProperties.UnderlineType.schema.json#")
+    }) {
+        regressions.push("nested union error lost its leaf instance/schema pointers".to_owned());
+    }
+    if error.contains(&text) {
+        regressions.push("union error dumped the whole large instance".to_owned());
+    }
+    assert!(regressions.is_empty(), "{}", regressions.join("\n"));
+    Ok(())
+}
 
 #[test]
 fn keyx_minimal_package() -> Result<(), Box<dyn Error>> {

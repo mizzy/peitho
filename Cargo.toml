@@ -16,6 +16,8 @@ clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
 html-escape = "0.2"
 if-addrs = "0.15.0"
+# 0.65 fixes the reference-compilation slowdown observed with Apple's schemas.
+jsonschema = { version = "0.65.0", default-features = false }
 katex-rs = "=0.2.4"
 lol_html = "2"
 merman = { version = "0.7", features = ["render"] }
