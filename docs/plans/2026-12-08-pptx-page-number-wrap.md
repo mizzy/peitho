@@ -117,4 +117,7 @@ A number that Chrome wrapped keeps `wrap="square"` and today's behaviour.
   test (passes with the existing goldens: LibreOffice draws the unwrapped
   number on the same pixels),
   `scripts/pptx-powerpoint-check.sh`, and the manual PowerPoint checklist
-  with a new attestation hash.
+  with a new attestation hash. The checklist was run once on 2026-12-08 for
+  this change and Issue #838 together (the #838 branch merged in first;
+  packages byte-identical with and without it); required check 15 was
+  added for the one-line page number.
