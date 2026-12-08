@@ -107,7 +107,7 @@ fn pptx_layout_modes_inherit_and_override_deterministically() {
     }
     // Enabled measured numbers contribute their own geometry and resolved style.
     for (i, page) in pages.iter_mut().enumerate().take(2) {
-        page["pageNumber"] = json!({"rect": {"x":1100.5,"y":680,"w":40,"h":20 + i}, "text":{"prefix":"","number":(i+1).to_string(),"suffix":""},"style":m::style(),"align":"right","linePitchPx":23.25});
+        page["pageNumber"] = json!({"rect": {"x":1100.5,"y":680,"w":40,"h":20 + i}, "text":{"prefix":"","number":(i+1).to_string(),"suffix":""},"style":m::style(),"align":"right","softWrapped":false,"linePitchPx":23.25});
     }
     let measured = m::measurement(pages);
     let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();

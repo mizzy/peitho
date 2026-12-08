@@ -2,8 +2,9 @@
 
 use super::design::Name;
 use super::design::{
-    Bullet, DesignInput, FontPair, FontSize, LineSpacing, ParagraphIndent, Rect, TextAlignment,
-    TextSpacing, TextStyle, TextStyles, ThemeInput, NOTES_BODY_INDEX, NOTES_BODY_NAME,
+    BodyWrap, Bullet, DesignInput, FontPair, FontSize, LineSpacing, ParagraphIndent, Rect,
+    TextAlignment, TextSpacing, TextStyle, TextStyles, ThemeInput, NOTES_BODY_INDEX,
+    NOTES_BODY_NAME,
 };
 use super::layout::{shape_xml, xml_attribute, PlaceholderType, GROUP};
 use super::package::SplitXml;
@@ -82,6 +83,7 @@ pub(super) fn notes_master(input: &DesignInput) -> String {
             kind,
             frame,
             text_styles,
+            BodyWrap::Square,
         ));
     }
     format!("<p:cSld>{}<p:spTree>{GROUP}{shapes}</p:spTree></p:cSld>{COLOR_MAP}<p:notesStyle>{}</p:notesStyle>", background(input), text_styles(&styles))

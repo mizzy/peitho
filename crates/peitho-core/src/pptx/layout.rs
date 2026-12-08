@@ -4,8 +4,8 @@ mod derivation;
 pub use derivation::*;
 
 use super::design::{
-    is_xml_character, BulletCharacter, LayoutInput, Name, Placeholder, PlaceholderContent,
-    PlaceholderKind, PngBytes, Rect, TextStyles, Typeface, SLIDE_NUMBER_NAME,
+    is_xml_character, BodyWrap, BulletCharacter, LayoutInput, Name, Placeholder,
+    PlaceholderContent, PlaceholderKind, PngBytes, Rect, TextStyles, Typeface, SLIDE_NUMBER_NAME,
 };
 use super::master;
 use super::package::{MediaKind, PartWriter};
@@ -110,6 +110,7 @@ pub(super) fn prepare(input: &LayoutInput) -> PreparedLayout<'_> {
                 kind,
                 frame: input.frame,
                 text_styles: input.content.text_styles().cloned(),
+                wrap: BodyWrap::Square,
             }
         })
         .collect();
@@ -118,6 +119,7 @@ pub(super) fn prepare(input: &LayoutInput) -> PreparedLayout<'_> {
         index: next_index,
         kind: PlaceholderKind::SlideNumber,
         frame: number.frame,
+        wrap: number.wrap,
         text_styles: Some(
             TextStyles::new(number.style.clone(), vec![]).expect("single style fits level limit"),
         ),
@@ -144,6 +146,7 @@ fn placeholder_shape(placeholder: &Placeholder) -> String {
         placeholder.kind.into(),
         placeholder.frame,
         placeholder.text_styles.as_ref(),
+        placeholder.wrap,
     )
 }
 
@@ -153,6 +156,7 @@ pub(super) fn shape_xml(
     kind: PlaceholderType,
     frame: Rect,
     styles: Option<&TextStyles>,
+    wrap: BodyWrap,
 ) -> String {
     let reference_xml = kind.reference_xml(index);
     let shape_id = index
@@ -163,7 +167,7 @@ pub(super) fn shape_xml(
         xml_attribute(name), transform(frame),
     );
     if let Some(styles) = styles {
-        xml.push_str("<p:txBody><a:bodyPr wrap=\"square\" anchor=\"t\" lIns=\"0\" tIns=\"0\" rIns=\"0\" bIns=\"0\"><a:noAutofit/></a:bodyPr><a:lstStyle>");
+        xml.push_str(&format!("<p:txBody><a:bodyPr wrap=\"{}\" anchor=\"t\" lIns=\"0\" tIns=\"0\" rIns=\"0\" bIns=\"0\"><a:noAutofit/></a:bodyPr><a:lstStyle>", wrap.as_str()));
         xml.push_str(&master::text_styles(styles));
         xml.push_str("</a:lstStyle>");
         if kind == PlaceholderType::SlideNumber {

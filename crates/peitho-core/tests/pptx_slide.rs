@@ -3882,7 +3882,7 @@ fn pptx_hyperlinks_require_nonempty_resolving_ids() {
 fn pptx_steps_without_copies_keep_number_fields_and_absent_measurements_stay_absent() {
     let source = "---\npublic_reveal: steps\npage_numbers: current\n---\n# One\n\n---\n\n# Two\n";
     let mut one = m::page("one", 0, vec![], vec![]);
-    one["pageNumber"] = json!({"rect":m::rect(),"text":{"prefix":"","number":"1","suffix":""},"style":m::style(),"align":"right","linePitchPx":23.25});
+    one["pageNumber"] = json!({"rect":m::rect(),"text":{"prefix":"","number":"1","suffix":""},"style":m::style(),"align":"right","softWrapped":false,"linePitchPx":23.25});
     let measured = m::measurement(vec![one, m::page("two", 0, vec![], vec![])]);
     let deck = m::render(source);
     let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
@@ -4045,10 +4045,42 @@ fn pptx_page_number_modes_preserve_the_same_prefix_logical_number_and_suffix() {
 }
 
 #[test]
+fn pptx_page_number_wrap_is_emitted_on_slide_and_layout() {
+    let source = "---\npage_numbers: current\n---\n# One\n";
+    for (soft_wrapped, expected) in [(false, "none"), (true, "square")] {
+        let mut page = m::page("one", 0, vec![], vec![]);
+        page["pageNumber"] = json!({"rect":m::rect(),"text":{"prefix":"","number":"1","suffix":""},
+            "style":m::style(),"align":"right","linePitchPx":23.25,"softWrapped":soft_wrapped});
+        let measured = m::measurement(vec![page]);
+        let (bytes, _) = package(&derive(source, &measured));
+        for part in ["ppt/slides/slide1.xml", "ppt/slideLayouts/slideLayout1.xml"] {
+            let xml = xml(&bytes, part);
+            let document = Document::parse(&xml).unwrap();
+            let number = shape(&document, "Slide number");
+            let body = number
+                .descendants()
+                .find(|node| node.has_tag_name("bodyPr"))
+                .unwrap();
+            assert_eq!(
+                body.attribute("wrap"),
+                Some(expected),
+                "{part}, softWrapped={soft_wrapped}"
+            );
+            for other in document
+                .descendants()
+                .filter(|node| node.has_tag_name("bodyPr") && *node != body)
+            {
+                assert_eq!(other.attribute("wrap"), Some("square"), "{part}");
+            }
+        }
+    }
+}
+
+#[test]
 fn pptx_page_number_fields_preserve_the_measured_prefix_and_total_suffix() {
     let source = "---\npage_numbers: current_of_total\n---\n# One\n";
     let mut p = m::page("one", 0, vec![], vec![]);
-    p["pageNumber"] = json!({"rect":m::rect(),"text":{"prefix":"Day 1 · ","number":"1","suffix":" / 1"},"style":m::style(),"align":"right","linePitchPx":23.25});
+    p["pageNumber"] = json!({"rect":m::rect(),"text":{"prefix":"Day 1 · ","number":"1","suffix":" / 1"},"style":m::style(),"align":"right","softWrapped":false,"linePitchPx":23.25});
     let measured = m::measurement(vec![p]);
     let derived = derive(source, &measured);
     let (bytes, _) = package(&derived);
@@ -4082,7 +4114,7 @@ fn pptx_page_number_measurement_number_must_equal_its_logical_number() {
     let deck = m::render("---\npage_numbers: current\n---\n# One\n");
     for number in ["", "2", "11", "01", "1 / 3"] {
         let mut p = m::page("one", 0, vec![], vec![]);
-        p["pageNumber"] = json!({"rect":m::rect(),"text":{"prefix":"Day 1 · ","number":number,"suffix":" / 1"},"style":m::style(),"align":"right","linePitchPx":23.25});
+        p["pageNumber"] = json!({"rect":m::rect(),"text":{"prefix":"Day 1 · ","number":number,"suffix":" / 1"},"style":m::style(),"align":"right","softWrapped":false,"linePitchPx":23.25});
         let measured = m::measurement(vec![p]);
         let error = validate_measurement(&deck, &measured).unwrap_err();
         assert!(matches!(
@@ -4227,7 +4259,7 @@ fn pptx_page_number_inheritance_compares_once_converted_geometry_and_style() {
     let mut pages = Vec::new();
     for (index, key) in ["one", "two"].into_iter().enumerate() {
         let mut p = m::page(key, 0, vec![], vec![]);
-        p["pageNumber"] = json!({"rect":m::rect(),"text":{"prefix":"","number":(index+1).to_string(),"suffix":""},"style":m::style(),"align":"right","linePitchPx":23.25});
+        p["pageNumber"] = json!({"rect":m::rect(),"text":{"prefix":"","number":(index+1).to_string(),"suffix":""},"style":m::style(),"align":"right","softWrapped":false,"linePitchPx":23.25});
         if index == 1 {
             p["pageNumber"]["rect"]["x"] = json!(20.500001);
             p["pageNumber"]["rect"]["y"] = json!(40.250001);

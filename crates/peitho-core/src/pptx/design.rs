@@ -722,6 +722,23 @@ pub struct PlaceholderInput {
 pub struct PageNumberInput {
     pub frame: Rect,
     pub style: TextStyle,
+    pub wrap: BodyWrap,
+}
+
+/// DrawingML text-body wrapping decided by the measured content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum BodyWrap {
+    Square,
+    None,
+}
+
+impl BodyWrap {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Square => "square",
+            Self::None => "none",
+        }
+    }
 }
 
 /// Signature-checked PNG bytes. Decodability is not guaranteed.
@@ -970,6 +987,7 @@ pub struct Placeholder {
     pub(super) kind: PlaceholderKind,
     pub(super) frame: Rect,
     pub(super) text_styles: Option<TextStyles>,
+    pub(super) wrap: BodyWrap,
 }
 
 impl Placeholder {

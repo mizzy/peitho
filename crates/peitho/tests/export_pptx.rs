@@ -3704,6 +3704,73 @@ fn assert_theme_failure(css: &str, expected_messages: &[&str]) {
 
 #[test]
 #[ignore = "requires real Chrome"]
+fn export_pptx_page_numbers_preserve_chrome_wrapping() {
+    let chrome = util::test_chrome_path().expect("Chrome is required for page-number wrapping");
+    let source = (1..=12)
+        .map(|index| format!("# Slide {index}\n\nBody.\n"))
+        .collect::<Vec<_>>()
+        .join("\n---\n\n");
+    let source = with_frontmatter_setting(&source, "page_numbers", "current_of_total");
+    for (extra_css, expected) in [
+        ("", "none"),
+        (
+            ".peitho-slide[data-peitho-page-number]::after { width: 20px; }",
+            "square",
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        let source = if extra_css.is_empty() {
+            source.clone()
+        } else {
+            fs::write(
+                dir.path().join("theme.css"),
+                format!("{}\n{extra_css}", include_str!("../../../themes/base.css")),
+            )
+            .unwrap();
+            with_frontmatter_setting(&source, "css", "theme.css")
+        };
+        fs::write(dir.path().join("deck.md"), source).unwrap();
+        let result = Command::cargo_bin("peitho")
+            .unwrap()
+            .current_dir(dir.path())
+            .env("PEITHO_CHROME_PATH", &chrome)
+            .timeout(Duration::from_secs(120))
+            .args(["export", "pptx"])
+            .output()
+            .unwrap();
+        util::remove_retained_workspace_if_failed(&result);
+        result.assert().success();
+        let parts = package_xml(&fs::read(dir.path().join("deck.pptx")).unwrap());
+        assert_eq!(slides(&parts).count(), 12);
+        let layouts: Vec<_> = parts
+            .iter()
+            .filter(|(path, _)| path.starts_with("ppt/slideLayouts/") && path.ends_with(".xml"))
+            .map(|(_, xml)| xml.as_str())
+            .collect();
+        assert_eq!(layouts.len(), 1);
+        for xml in slides(&parts).chain(layouts) {
+            let document = roxmltree::Document::parse(xml).unwrap();
+            let numbers: Vec<_> = document
+                .descendants()
+                .filter(|node| {
+                    node.has_tag_name("sp")
+                        && node.descendants().any(|child| {
+                            child.has_tag_name("ph") && child.attribute("type") == Some("sldNum")
+                        })
+                })
+                .collect();
+            assert_eq!(numbers.len(), 1, "{xml}");
+            let body = numbers[0]
+                .descendants()
+                .find(|node| node.has_tag_name("bodyPr"))
+                .unwrap();
+            assert_eq!(body.attribute("wrap"), Some(expected), "{extra_css}: {xml}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires real Chrome"]
 fn export_pptx_default_theme_uses_jetbrains_mono_for_block_and_inline_code_in_japanese_deck() {
     let chrome = util::test_chrome_path().expect("Chrome is required for default theme code fonts");
     let dir = tempdir().unwrap();

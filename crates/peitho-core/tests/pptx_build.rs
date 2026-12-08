@@ -48,7 +48,7 @@ fn mixed_deck() -> (peitho_core::Deck<peitho_core::Rendered>, PptxMeasurement) {
         panic!("table fixture");
     }
     let number = json!({"rect":m::rect(), "text":{"prefix":"", "number":"1", "suffix":" / 2"},
-        "style":m::style(), "align":"right", "linePitchPx":23.25});
+        "style":m::style(), "align":"right", "linePitchPx":23.25,"softWrapped":false});
     first.page_number = Some(serde_json::from_value(number.clone()).unwrap());
     let mut last = first.clone();
     last.step = 1;
@@ -1145,7 +1145,7 @@ fn shape_id_overflow_reaches_shapes_and_page_number_allocations() {
     for (index, page) in measured.pages.iter_mut().enumerate() {
         page.page_number = Some(serde_json::from_value(json!({
             "rect": m::rect(), "text": {"prefix":"", "number":(index + 1).to_string(), "suffix":" / 2"},
-            "style": m::style(), "align":"right", "linePitchPx":23.25,
+            "style": m::style(), "align":"right", "linePitchPx":23.25,"softWrapped":false,
         })).unwrap());
     }
     let capture = captured(&deck, &measured, |_| {}).unwrap();

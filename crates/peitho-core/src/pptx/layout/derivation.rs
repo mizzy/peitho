@@ -190,6 +190,7 @@ pub struct PageNumberOverrides {
     style: ParagraphStyleOverrides,
     run_style: RunStyleOverrides,
     content: PageNumberContent,
+    wrap: BodyWrap,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -701,6 +702,9 @@ impl PageOverrides {
 }
 
 impl PageNumberOverrides {
+    pub fn wrap(&self) -> BodyWrap {
+        self.wrap
+    }
     pub fn content(&self) -> &PageNumberContent {
         &self.content
     }
@@ -1031,6 +1035,7 @@ struct NumberData {
     frame: Rect,
     paragraph: ParagraphData,
     content: PageNumberContent,
+    wrap: BodyWrap,
 }
 struct PageData<'a> {
     id: PptxPageIdentity,
@@ -2629,6 +2634,11 @@ fn convert_page<'a>(
             };
             let measured = number.measured();
             Ok(NumberData {
+                wrap: if measured.soft_wrapped {
+                    BodyWrap::Square
+                } else {
+                    BodyWrap::None
+                },
                 content: PageNumberContent::Field(PageNumberText {
                     prefix: number.text().prefix().into(),
                     current: number.text().current().into(),
@@ -2913,6 +2923,7 @@ pub(crate) fn derive(capture: &PlannedCapture<'_>) -> Result<DerivedLayouts> {
         .map(|frame| PageNumberInput {
             frame,
             style: modal_style(numbers.iter().map(|n| &n.paragraph), &root),
+            wrap: mode(numbers.iter().map(|n| (n.wrap, 1))).expect("voting page numbers"),
         });
         layouts.push(page.context.check(LayoutInput::new(
             page.layout.clone(),
@@ -3106,6 +3117,7 @@ pub(crate) fn derive(capture: &PlannedCapture<'_>) -> Result<DerivedLayouts> {
                         context.invariant(LayoutInvariant::MissingPageNumberDefaults)
                     })?;
                     Ok(PageNumberOverrides {
+                        wrap: number.wrap,
                         content: match number.content {
                             PageNumberContent::Field(text) if has_step_copies => {
                                 PageNumberContent::Literal(text)

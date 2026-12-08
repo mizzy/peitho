@@ -348,7 +348,7 @@ fn pptx_master_defaults_follow_modal_root_and_level_one_title_styles() {
 fn pptx_step_page_number_without_voting_defaults_is_a_located_invariant() {
     let deck = m::render("---\npublic_reveal: steps\npage_numbers: current\n---\n# One\n\n::: {reveal}\n\nLater.\n\n:::\n");
     let mut first = m::page("one", 0, vec![], vec![]);
-    first["pageNumber"] = json!({"rect":m::rect(),"text":{"prefix":"","number":"1","suffix":""},"style":m::style(),"align":"right","linePitchPx":30});
+    first["pageNumber"] = json!({"rect":m::rect(),"text":{"prefix":"","number":"1","suffix":""},"style":m::style(),"align":"right","softWrapped":false,"linePitchPx":30});
     let measured = m::measurement(vec![
         first,
         m::page(
@@ -851,12 +851,99 @@ fn pptx_image_only_deck_uses_the_resolved_root_style() {
 }
 
 #[test]
+fn pptx_page_number_wrap_votes_by_page_with_first_occurrence_breaking_ties() {
+    use design::BodyWrap;
+    for (wrapped, expected) in [
+        (vec![false], BodyWrap::None),
+        (vec![true], BodyWrap::Square),
+        (vec![false, true], BodyWrap::None),
+        (vec![true, false], BodyWrap::Square),
+        (vec![true, false, false], BodyWrap::None),
+        (vec![false, true, true], BodyWrap::Square),
+    ] {
+        let names = ["One", "Two", "Three"];
+        let source = format!(
+            "---\npage_numbers: current\n---\n{}",
+            names[..wrapped.len()]
+                .iter()
+                .map(|name| format!("# {name}\n"))
+                .collect::<Vec<_>>()
+                .join("\n---\n\n")
+        );
+        let pages = wrapped.iter().enumerate().map(|(index, soft_wrapped)| {
+            let mut page = m::page(&names[index].to_lowercase(), 0, vec![], vec![]);
+            page["pageNumber"] = json!({"rect":m::rect(),"text":{"prefix":"","number":(index+1).to_string(),"suffix":""},
+                "style":m::style(),"align":"right","linePitchPx":23.25,"softWrapped":soft_wrapped});
+            page
+        }).collect();
+        let deck = m::render(&source);
+        let measured = m::measurement(pages);
+        let captured = capture(&deck, &measured);
+        let derived = test_support::derive(&captured).unwrap().0;
+        assert_eq!(
+            derived.design().first_layout().page_number().unwrap().wrap,
+            expected,
+            "{wrapped:?}"
+        );
+        for (page, soft_wrapped) in derived.pages().iter().zip(wrapped) {
+            let number = page.page_number().unwrap();
+            assert_eq!(
+                number.wrap(),
+                if soft_wrapped {
+                    BodyWrap::Square
+                } else {
+                    BodyWrap::None
+                }
+            );
+            assert!(number.transform().is_none());
+            assert!(number.style().alignment().is_none());
+            assert!(number.run_style().font_size().is_none());
+        }
+    }
+}
+
+#[test]
+fn pptx_page_number_wrap_votes_only_fully_revealed_pages() {
+    use design::BodyWrap;
+    let deck = m::render("---\npublic_reveal: steps\npage_numbers: current\n---\n# One\n\n::: {reveal}\n\nLater.\n\n:::\n\n---\n\n# Two\n");
+    let mut pages = vec![
+        m::page("one", 0, vec![], vec![]),
+        m::page(
+            "one",
+            1,
+            vec![m::fragment("body:0", m::text("Later."))],
+            vec![],
+        ),
+        m::page("two", 0, vec![], vec![]),
+    ];
+    for (index, page) in pages.iter_mut().enumerate() {
+        page["pageNumber"] = json!({"rect":m::rect(),"text":{"prefix":"","number":if index < 2 { "1" } else { "2" },"suffix":""},
+            "style":m::style(),"align":"right","linePitchPx":23.25,"softWrapped":index != 1});
+    }
+    let measured = m::measurement(pages);
+    let captured = capture(&deck, &measured);
+    let derived = test_support::derive(&captured).unwrap().0;
+    assert_eq!(
+        derived.design().first_layout().page_number().unwrap().wrap,
+        BodyWrap::None
+    );
+    assert_eq!(
+        derived.pages()[0].page_number().unwrap().wrap(),
+        BodyWrap::Square
+    );
+    assert_eq!(
+        derived.pages()[1].page_number().unwrap().wrap(),
+        BodyWrap::None
+    );
+}
+
+#[test]
 fn pptx_page_number_metrics_use_checked_values_and_allow_independent_overrides() {
     use peitho_core::pptx::design::TextAlignment;
     let deck = m::render("---\npage_numbers: current\n---\n# One\n\n---\n\n# Two\n\n---\n\n# Three\n\n---\n\n# Four\n");
     let mut pages: Vec<_> = ["one", "two", "three", "four"].into_iter().enumerate().map(|(i,key)| {
         let mut page = m::page(key,0,vec![],vec![]);
-        page["pageNumber"] = json!({"rect":{"x":100,"y":600,"w":80,"h":24},"text":{"prefix":"","number":(i+1).to_string(),"suffix":""},"style":m::style(),"align":"right","linePitchPx":23.25});
+        page["pageNumber"] = json!({"rect":{"x":100,"y":600,"w":80,"h":24},"text":{"prefix":"","number":(i+1).to_string(),"suffix":""},"style":m::style(),"align":"right","softWrapped":false,"linePitchPx":23.25});
         page
     }).collect();
     pages[2]["pageNumber"]["rect"] = json!({"x":110,"y":610,"w":90,"h":28});

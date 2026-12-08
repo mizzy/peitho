@@ -12,4 +12,8 @@ rect: Rect,
 /**
  * Exact attr(page-number) boundary measured by the page.
  */
-text: MeasuredPageNumberText, style: MeasuredRunStyle, align: TextAlign, linePitchPx: number, };
+text: MeasuredPageNumberText, style: MeasuredRunStyle, align: TextAlign, linePitchPx: number, 
+/**
+ * Whether Chrome soft-wrapped the page-number text.
+ */
+softWrapped: boolean, };

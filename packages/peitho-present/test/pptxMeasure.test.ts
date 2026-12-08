@@ -1074,7 +1074,7 @@ it.each(["content-box", "border-box"])("page numbers measure content geometry, a
   } });
   const result = await measured();
   expect(result.pages[0].pageNumber).toMatchObject({
-    text: { prefix: "", number: "3", suffix: "" }, align: "right", linePitchPx: 23.25,
+    text: { prefix: "", number: "3", suffix: "" }, align: "right", linePitchPx: 23.25, softWrapped: false,
     rect: { x: 120, y: 626, w: boxSizing === "content-box" ? 80 : 46, h: boxSizing === "content-box" ? 40 : 16 }
   });
 });
@@ -3862,6 +3862,99 @@ const numberStyle = { position: "absolute", left: "1150.25px", top: "680.5px", w
   content: 'attr(data-peitho-page-number) " / " "12"',
   fontSize: "18px", color: "oklch(0.5 0.1 250 / 0.5)" };
 
+/** Model the used width only for fresh computed styles under the probe rule. */
+function pageNumberWidthProbe(slide: Element, pseudo: string, width: string | Error) {
+  const reads = vi.fn();
+  const readStyle = vi.mocked(window.getComputedStyle).getMockImplementation()!;
+  vi.spyOn(window, "getComputedStyle").mockImplementation((element, selector) => {
+    const base = readStyle(element, selector);
+    const injected = document.head.querySelector<HTMLStyleElement>("style[data-peitho-pptx-capture]");
+    const layer = injected?.sheet?.cssRules[0] as CSSGroupingRule | undefined;
+    const rule = Array.from(layer?.cssRules ?? []).find(candidate => "style" in candidate
+      && (candidate as CSSStyleRule).style.getPropertyValue("width") === "max-content") as CSSStyleRule | undefined;
+    if (element !== slide || selector !== pseudo || !rule) return base;
+    reads();
+    expect(document.head.firstChild).toBe(injected);
+    expect(injected!.textContent).toMatch(/^@layer peitho-pptx-capture/);
+    expect(Array.from(document.head.querySelectorAll("style[data-peitho-pptx-capture]"))
+      .some(node => node.textContent?.includes("transition: none !important"))).toBe(true);
+    expect(rule.selectorText.endsWith(pseudo)).toBe(true);
+    const target = rule.selectorText.slice(0, -pseudo.length);
+    expect(Array.from(document.querySelectorAll(target))).toEqual([slide]);
+    for (const [property, value] of Object.entries({ "white-space": "nowrap", width: "max-content", "min-width": "0px", "max-width": "none" })) {
+      expect(rule.style.getPropertyValue(property)).toBe(value);
+      expect(rule.style.getPropertyPriority(property)).toBe("important");
+    }
+    if (width instanceof Error) throw width;
+    return new Proxy(base, { get(target, property) {
+      return property === "width" ? width : Reflect.get(target, property);
+    } });
+  });
+  return reads;
+}
+
+it.each(["content-box", "border-box"].flatMap(boxSizing => ["::before", "::after"].flatMap(pseudo => [
+  { difference: 0, softWrapped: false },
+  { difference: 10, softWrapped: true },
+  { difference: 1 / 128, softWrapped: false },
+  { difference: 1 / 64, softWrapped: false },
+  { difference: 1 / 64 + 1 / 128, softWrapped: true }
+].map(test => ({ boxSizing, pseudo, ...test })))))(
+  "page-number soft wrapping compares unwrapped content width: %j", async ({ boxSizing, pseudo, difference, softWrapped }) => {
+    const browser = layout();
+    const slide = fixture("", [{ key: "intro", step: 3 }, { key: "intro", step: 4 }]);
+    const copy = slide.cloneNode(true) as Element;
+    copy.setAttribute("data-peitho-step", "4");
+    slide.after(copy);
+    slide.setAttribute("data-peitho-page-number", "3");
+    const style = { ...numberStyle, boxSizing, paddingLeft: "11px", paddingRight: "17px",
+      borderLeftWidth: "2px", borderRightWidth: "4px" };
+    browser.pseudos.set(slide, { [pseudo]: style });
+    const originalStyle = slide.getAttribute("style");
+    const reads = pageNumberWidthProbe(slide, pseudo, `${80 + difference}px`);
+    const result = (await measured()).pages[0].pageNumber;
+    expect(result).toMatchObject({ softWrapped, text: { prefix: "", number: "3", suffix: " / 12" },
+      rect: { x: 1163.25, y: 680.5, w: boxSizing === "border-box" ? 46 : 80, h: 22.5 } });
+    expect(reads).toHaveBeenCalledTimes(1);
+    expect(document.head.querySelector("style[data-peitho-pptx-capture]")).toBeNull();
+    expect(slide.getAttribute("data-peitho-page-number")).toBe("3");
+    expect(slide.getAttribute("style")).toBe(originalStyle);
+    expect(window.getComputedStyle(slide, pseudo).width).toBe("80px");
+  });
+
+it.each(["auto", "max-content", "50%"])("omits a page number with a non-pixel probe width: %s", async width => {
+  const browser = layout();
+  const slide = fixture("");
+  slide.setAttribute("data-peitho-page-number", "3");
+  browser.pseudos.set(slide, { "::after": numberStyle });
+  const reads = pageNumberWidthProbe(slide, "::after", width);
+  expect((await measured()).pages[0].pageNumber).toBeNull();
+  expect(reads).toHaveBeenCalledTimes(1);
+  expect(document.head.querySelector("style[data-peitho-pptx-capture]")).toBeNull();
+  expect(slide.getAttribute("data-peitho-page-number")).toBe("3");
+});
+
+it("restores the page-number probe stylesheet when a computed-style read throws", async () => {
+  const browser = layout();
+  const slide = fixture("");
+  slide.setAttribute("data-peitho-page-number", "3");
+  browser.pseudos.set(slide, { "::after": numberStyle });
+  pageNumberWidthProbe(slide, "::after", new Error("probe read failed"));
+  await expect(measured()).rejects.toThrow("probe read failed");
+  expect(document.head.querySelector("style[data-peitho-pptx-capture]")).toBeNull();
+  expect(slide.getAttribute("data-peitho-page-number")).toBe("3");
+});
+
+it("does not probe a page-number candidate that failed an earlier check", async () => {
+  const browser = layout();
+  const slide = fixture("");
+  slide.setAttribute("data-peitho-page-number", "3");
+  browser.pseudos.set(slide, { "::after": { ...numberStyle, width: "auto" } });
+  const reads = pageNumberWidthProbe(slide, "::after", new Error("must not probe"));
+  expect((await measured()).pages[0].pageNumber).toBeNull();
+  expect(reads).not.toHaveBeenCalled();
+});
+
 it.each([false, true])("sentinel suppresses transitions across value-specific rules and flushes the restored attribute (inline important: %s)", async inlineImportant => {
   const browser = layout();
   const slide = fixture("", [{ key: "intro", step: 3 }]);
@@ -3924,7 +4017,7 @@ it.each([false, true])("sentinel suppresses transitions across value-specific ru
     const result: PptxMeasurement = JSON.parse(await api.measurePptx(document));
     expect(result.pages[0].rootStyle.style.color).toEqual({ r: 17, g: 34, b: 51, a: 1 });
     expect(result.pages[0].pageNumber).toMatchObject({ text: { prefix: "", number: "1", suffix: "" },
-      style: { color: { r: 17, g: 34, b: 51, a: 1 } }, rect: { x: 108, y: 0, w: 80, h: 20 } });
+      style: { color: { r: 17, g: 34, b: 51, a: 1 } }, rect: { x: 108, y: 0, w: 80, h: 20 }, softWrapped: false });
     expect(transitioning).toBe(false);
     expect(restoredFlushes).toBe(1);
     expect(slide.getAttribute("data-peitho-page-number")).toBe("1");
@@ -4017,7 +4110,7 @@ it.each([
   browser.pseudos.set(slide, { "::after": numberStyle });
   const number = (await measured()).pages[0].pageNumber;
   if (measurable) {
-    expect(number).toMatchObject({ text: { prefix: "", number: "3", suffix: " / 12" }, rect: { x: 1150.25, y: 680.5, w: 80, h: 22.5 } });
+    expect(number).toMatchObject({ text: { prefix: "", number: "3", suffix: " / 12" }, rect: { x: 1150.25, y: 680.5, w: 80, h: 22.5 }, softWrapped: false });
   } else {
     expect(number).toBeNull();
   }
@@ -4031,7 +4124,7 @@ it("measures only root page-number pseudo-elements in the supported used-pixel q
   browser.pseudos.set(slide, { "::before": { ...numberStyle, position: "static" }, "::after": { ...numberStyle,
     opacity: "0.5" } });
   expect((await measured()).pages[0].pageNumber).toMatchObject({ text: { prefix: "", number: "3", suffix: " / 12" }, rect: { x: 1152.25, y: 683.5,
-    w: 80, h: 22.5 },
+    w: 80, h: 22.5 }, softWrapped: false,
     style: { sizePx: 18, color: { r: 49, g: 102, b: 154, a: 128 / 255 * 0.25 }, highlight: null } });
   slide.removeAttribute("data-peitho-page-number");
   expect((await measured()).pages[0].pageNumber).toBeNull();

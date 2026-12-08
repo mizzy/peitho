@@ -971,6 +971,8 @@ pub struct MeasuredPageNumber {
     pub style: MeasuredRunStyle,
     pub align: TextAlign,
     pub line_pitch_px: f64,
+    /// Whether Chrome soft-wrapped the page-number text.
+    pub soft_wrapped: bool,
 }
 
 #[cfg_attr(any(test, feature = "ts-bindings"), derive(ts_rs::TS))]

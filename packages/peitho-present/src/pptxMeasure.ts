@@ -258,6 +258,9 @@
  *   through positioning or a transform, including margins, border/padding and
  *   box-sizing, returning only the content box. Alignment and line pitch come
  *   from the pseudo's computed text style using the paragraph helpers.
+ *   Page-number softWrapped compares its content width to a fresh nowrap
+ *   max-content probe of the same pseudo in capture's first cascade layer,
+ *   using the shared text geometry tolerance and restoring the rule synchronously.
  *   Each page also carries the root's computed run style, line pitch and alignment.
  *   Never remove page-number/total attributes. A null measurement
  *   leaves the number fully painted, including an in-flow number. Otherwise hide
@@ -2457,6 +2460,13 @@ class Measurement {
       if (contentWidth <= 0 || contentHeight <= 0 || linePitchPx <= 0) continue;
       const run = this.runStyle(this.slide, style);
       run.color = this.color(this.textFill(style), this.opacity(this.slide) * Number(style.opacity));
+      const selector = `section.peitho-slide[data-slide-key="${this.capturePage.key}"][data-peitho-step="${this.capturePage.step}"]${pseudo}`;
+      const unwrappedWidth = withoutPptxTransitions(this.capturePage,
+        () => this.win.getComputedStyle(this.slide, pseudo).width,
+        [`${selector} { white-space: nowrap !important; width: max-content !important; min-width: 0 !important; max-width: none !important; }`]);
+      if (!/^-?(?:\d+(?:\.\d*)?|\.\d+)px$/.test(unwrappedWidth)) continue;
+      const unwrappedContentWidth = px(unwrappedWidth, "unwrapped page number width")
+        - (style.boxSizing === "border-box" ? extras[0] + extras[2] : 0);
       candidates.push({ pseudo: this.pseudo(this.slide, pseudo)!, measured: {
         text,
         rect: {
@@ -2466,7 +2476,8 @@ class Measurement {
             + top + px(style.marginTop, "page number margin-top") + extras[1],
           w: contentWidth, h: contentHeight
         },
-        style: run, align, linePitchPx
+        style: run, align, linePitchPx,
+        softWrapped: unwrappedContentWidth > contentWidth + GEOMETRY_TOLERANCE_PX
       } });
     }
     if (candidates.length !== 1) return null;
