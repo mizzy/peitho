@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::{Cursor, Read, Write},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     path::Path,
     sync::mpsc,
     thread,
@@ -1965,7 +1965,7 @@ enum HttpReply {
 }
 
 /// One server thread; dropping it releases even the deliberately held socket.
-/// Only ignored Chrome tests call this helper.
+/// Records nonempty requests other than OPTIONS, including truncated requests.
 struct SettleHttpServer {
     origin: String,
     requests: mpsc::Receiver<String>,
@@ -2005,6 +2005,10 @@ impl SettleHttpServer {
                     }
                     request.extend_from_slice(&buffer[..count]);
                     assert!(request.len() <= 16384, "fixture request is too large");
+                }
+                if request.is_empty() {
+                    // A client may open a connection it never uses.
+                    continue;
                 }
                 let request = String::from_utf8(request).unwrap();
                 if !request.starts_with("OPTIONS ") {
@@ -2049,6 +2053,23 @@ impl Drop for SettleHttpServer {
             let _ = thread.join();
         }
     }
+}
+
+#[test]
+fn settle_http_server_ignores_a_connection_closed_without_a_request() {
+    let server = SettleHttpServer::start(HttpReply::Hold);
+    let address = server.origin.strip_prefix("http://").unwrap();
+    drop(TcpStream::connect(address).unwrap());
+
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream
+        .write_all(b"GET /real HTTP/1.1\r\nHost: x\r\n\r\n")
+        .unwrap();
+    let request = server
+        .requests
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+    assert!(request.starts_with("GET /real "), "{request:?}");
 }
 
 #[test]
@@ -2103,11 +2124,11 @@ img { display:block; width:160px; height:auto; }"#;
     };
     let delayed = export("delayed.pptx");
     for server in [&font, &image] {
-        assert!(server
+        let request = server
             .requests
             .recv_timeout(Duration::from_secs(1))
-            .unwrap()
-            .starts_with("GET "));
+            .unwrap();
+        assert!(request.starts_with("GET "), "{request:?}");
     }
     let encoded_font = base64::engine::general_purpose::STANDARD.encode(FONT);
     let encoded_image = base64::engine::general_purpose::STANDARD.encode(IMAGE);
