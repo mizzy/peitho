@@ -13,6 +13,7 @@ pub mod highlight;
 mod image_orientation;
 pub mod include;
 mod json;
+pub mod keyx;
 pub mod layout;
 pub mod manifest;
 pub mod mapping;
