@@ -1144,7 +1144,8 @@ fn collect_characters<'a>(
     }
 }
 
-fn east_asian(character: char) -> bool {
+/// The single Latin / East Asian character classification, shared with the Keynote exporter (#867).
+pub(crate) fn east_asian(character: char) -> bool {
     matches!(character, '\u{1100}'..='\u{11ff}' | '\u{2e80}'..='\u{a4cf}' | '\u{a960}'..='\u{a97f}'
         | '\u{ac00}'..='\u{d7ff}' | '\u{f900}'..='\u{faff}' | '\u{fe30}'..='\u{fe4f}'
         | '\u{ff01}'..='\u{ffef}' | '\u{16fe0}'..='\u{18dff}'

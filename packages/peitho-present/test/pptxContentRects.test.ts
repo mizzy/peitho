@@ -59,7 +59,7 @@ function recordedPage(slide: Element): RecordedPage {
     key: "slide", step: 0, slide, clip: { x: 0, y: 0, width: 100, height: 100 },
     fragments: [], guards: [], backgroundPrepared: false, textDecorators: [], pageNumber: null,
     diagnostics: [], isolation: [], ancestors: [], outside: [], mutations: new Map(),
-    styleNodes: new Map(), keeps: new Map(), tag: "test"
+    keeps: new Map(), tag: "test"
   };
 }
 
