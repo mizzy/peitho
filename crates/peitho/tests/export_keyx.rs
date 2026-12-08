@@ -237,6 +237,46 @@ fn keyx_schema_emitted_packages() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn keyx_broken_probe_packages() -> Result<(), Box<dyn Error>> {
+    let schemas = schema::load_pinned()?;
+    for (name, bytes) in fixtures::broken_probe_packages()? {
+        let package = KeyxPackage::read(&bytes)?;
+        let (pointer, message) = match name {
+            "broken-preset.keyx" => (
+                "main.json#/slides/0/contents/0/object/textbox/preset_identifier",
+                "missing preset target",
+            ),
+            "broken-layout.keyx" => ("main.json#/slides/0/layout", "missing layout target"),
+            "broken-resource.keyx" => (
+                "main.json#/slides/0/background/standard/image/resource/indirect/filename",
+                "missing resource target",
+            ),
+            "broken-style.keyx" => {
+                package.assert_all_references_resolve()?;
+                let error = schemas.validate(&package).unwrap_err().to_string();
+                assert!(
+                    error.contains("main.json#/slides/0/contents/0/object/textbox/text/paragraphs/0/contents/0/run/style/underline: "),
+                    "{name}: {error}"
+                );
+                assert!(
+                    error.contains("CharacterProperties.UnderlineType.schema.json#"),
+                    "{name}: {error}"
+                );
+                continue;
+            }
+            _ => panic!("unexpected broken probe {name}"),
+        };
+        let error = package
+            .assert_all_references_resolve()
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(&format!("{pointer}: ")), "{name}: {error}");
+        assert!(error.contains(message), "{name}: {error}");
+    }
+    Ok(())
+}
+
+#[test]
 fn keyx_minimal_package() -> Result<(), Box<dyn Error>> {
     let bytes = fixtures::minimal_title_package()?;
     let package = KeyxPackage::read(&bytes)?;

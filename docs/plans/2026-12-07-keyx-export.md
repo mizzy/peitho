@@ -192,6 +192,30 @@ scripts/keyx-keynote-check.sh open .screenshots/keyx/minimal.keyx .screenshots/k
 scripts/keyx-keynote-check.sh compare .screenshots/keyx/minimal.keyx .screenshots/keyx/minimal-source/deck.md .screenshots/keyx/minimal-compare
 ```
 
+**As built** — the script does not assert the minimal structure (`count == 1 && title == "Title"`) as the snippet above does: the same script opens the broken probes, whose structure legitimately differs, so it writes `structure.txt` and the checklist has a person read it.
+
+**Measured** — Measurement 6, by hand on 2026-12-08 (Keynote 16.0, macOS 27.2.1, Japanese UI), before the detector was written.
+
+Method: hand-edited copies of the Task 1 minimal package, opened with `open -a "/Applications/Keynote Creator Studio.app" FILE`, document brought frontmost, Warnings panel read through Accessibility (System Events; the terminal process was already trusted, `AXIsProcessTrusted()` = true).
+
+| Package | What was broken | Keynote's behaviour | Warnings panel text (static texts, in order) |
+|---|---|---|---|
+| minimal.keyx | nothing | opens; title font Helvetica-Bold | `このプレゼンテーションの警告はありません。` |
+| broken-preset | slide textbox `preset_identifier` names a missing preset | opens; NO warning; the title silently falls back to font `HiraKakuProN-W3` | `このプレゼンテーションの警告はありません。` |
+| broken-layout | slide `layout` names a missing layout | opens; slide uses the default (first) layout | `このプレゼンテーションは外観が変わることがあります。` / `Keynoteで開いたときに変更された内容のリストです。` / `1つ以上のスライドレイアウトが見つからなかったため、代わりにデフォルトレイアウトが使用されました。` |
+| broken-resource | slide background image resource `missing.png` not in Data/ | opens | first two lines as above, then `一部のコンテンツは、サポートされていないか読み取り不可能だったため削除されました。` |
+| broken-style | run style `underline: "wavy-bogus"` (invalid enum) | opens; title still drawn | same three lines as broken-resource |
+
+Other facts:
+
+- The panel is a floating window of the Keynote process (AX subrole `AXFloatingWindow`) titled `警告 - <document name>`; it follows the frontmost document. Its AXStaticText values are readable; the window title also appears as one AXStaticText (ignore it).
+- When a package with warnings is opened the panel appears by itself. For a package without warnings no panel appears unless it is already showing; it can be shown with the View menu item `警告を表示` (the item reads `警告を非表示` while the panel is showing). When shown for a clean document it contains the single "no warnings" line.
+- Only the Japanese UI was measured. English strings were NOT measured.
+- A missing preset produces no warning at all, so the Warnings panel cannot detect it; the structural read (font) and the package checker are what catch it.
+- Keynote's scripting interface reports an extra empty 0×0 text item per slide (its hidden default body item).
+
+The detector requires the measured text as well as the line-count shape; English menu titles are an unmeasured convenience and English panel text requires manual inspection. An exit status of 0 establishes only the measured no-warnings state, which includes the silent missing-preset case; it does not establish that content survived or that the slide looks right. Later measurement, same day: the panel is hidden while Keynote is not the active application, the Warnings menu item is disabled when no document is open, and the panel's own close button hides it in every state. Script run results are in the checklist's run record.
+
 ### 4. Read sealed derivation output and bind slide layouts
 
 **Dependencies:** 3. **Goal:** Reuse the original derived layout identity, declaration order, geometry, and group partition without exposing mutable derivation state.

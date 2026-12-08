@@ -50,6 +50,142 @@ and network access. To warm it while online:
 cargo test -p peitho --test export_keyx keyx_schema_warm_cache -- --exact --nocapture
 ```
 
+## Task 3: inspect structure, warnings, and slide comparisons
+
+Run on the development Mac with a visible desktop and Keynote 16 installed.
+The wrapper compiles Swift into a temporary directory. It resolves
+`com.apple.Keynote`, checks installed alternatives if LaunchServices selects
+another major version, and opens a uniquely named scratch copy with the
+selected Keynote 16 application. It closes only that copy with `saving no`,
+including on failures and handled HUP, INT, and TERM signals. It never quits
+Keynote or closes any other open document. Before opening, Swift writes
+the unique scratch name and a recovery AppleScript into the wrapper's temp
+directory. The wrapper's exit trap attempts an exact-name `saving no` close
+even if Swift aborts; errors from that last-resort close are ignored.
+
+Generate all five packages and the matching source. The broken probes edit
+the valid package's JSON; they are deliberately excluded from the valid
+fixture matrix. The test asserts that the independent checker rejects the
+missing preset, layout, and resource at their JSON pointers, and that Apple's
+schema rejects the invalid underline enum at its leaf pointer.
+
+```sh
+KEYX_ARTIFACT_DIR=.screenshots/keyx \
+  cargo test -p peitho --test export_keyx keyx_broken_probe_packages -- --exact --nocapture
+shasum -a 256 .screenshots/keyx/minimal.keyx .screenshots/keyx/broken-*.keyx
+cargo build -p peitho
+```
+
+The terminal running the script must already have Accessibility permission.
+The script checks `AXIsProcessTrusted()` without requesting permission.
+It also sends Apple events to Keynote; the first time a terminal does that,
+macOS shows its own Automation consent prompt.
+Fallback window PNGs require an existing Screen Recording grant. If that
+grant is absent or capture fails, `capture.txt` records why PNGs could not be
+saved; no screen capture prompt or full-screen capture is used.
+
+Use the plan's verification commands from the repository root, with new or
+empty output directories. Repeated runs need a different directory or the
+previous run's artifacts moved aside.
+
+```sh
+scripts/keyx-keynote-check.sh open .screenshots/keyx/minimal.keyx .screenshots/keyx/minimal-open
+scripts/keyx-keynote-check.sh compare .screenshots/keyx/minimal.keyx .screenshots/keyx/minimal-source/deck.md .screenshots/keyx/minimal-compare
+scripts/keyx-keynote-check.sh open .screenshots/keyx/broken-preset.keyx .screenshots/keyx/broken-preset-open
+scripts/keyx-keynote-check.sh open .screenshots/keyx/broken-layout.keyx .screenshots/keyx/broken-layout-open
+scripts/keyx-keynote-check.sh open .screenshots/keyx/broken-resource.keyx .screenshots/keyx/broken-resource-open
+scripts/keyx-keynote-check.sh open .screenshots/keyx/broken-style.keyx .screenshots/keyx/broken-style-open
+```
+
+1. Read `structure.txt`: Keynote version, document width/height, layout names,
+   slide count, and each slide's base layout, title visibility, text, font,
+   font size, geometry, image count, and presenter notes. Include Keynote's
+   hidden default body item. For minimal, expect 960 × 540, layout `minimal`,
+   one slide, title showing, and `Title` in Helvetica-Bold at 42 pt at
+   (54, 48), 852 × 44. In broken-preset, look for the measured silent font
+   substitution; an exit status of 0 does not make that package valid.
+2. Read `warnings.txt` and compare it with Measurement 6 below. The document
+   window must exist and be AX main before the ten-second follow wait starts.
+   Use the enabled Warnings item's logical state: Show means hidden, Hide
+   means shown. Show if hidden, then wait for the scratch-titled floating
+   panel. If still missing or stale after about three seconds, force one
+   enabled hide/show cycle and continue within the same bound. Re-raise
+   scratch while another title is present; failure records the observed
+   title. Skip disabled items and unreadable separator titles. Read the
+   panel's static texts in order, excluding the title.
+   Exactly one content line confirms no warnings only if it matches the
+   measured no-warnings text. Three or more lines confirm warnings only if
+   the first two match the measured warning introduction. All other shapes,
+   unreadable states, or unmeasured languages require manual inspection.
+   English `Show Warnings` / `Hide Warnings` titles are included but unmeasured;
+   English warning text is not assumed.
+3. Confirm panel visibility returns to its pre-import state. Check both
+   initially hidden and initially visible panels, and leave an unrelated
+   document open to verify that it remains open and unchanged. After activating
+   Keynote and settling, record visibility before import: prefer the enabled
+   item's title; otherwise use floating-panel presence, including bare `警告`
+   / `Warnings`. After closing scratch and raising the saved original window,
+   restore through the enabled item and verify its title while a document
+   remains. With no documents, hide any panel through AXCloseButton; a shown
+   target gets the existing cannot-reopen note in `warnings.txt` and stderr
+   without changing classification. Other failed or unreadable restoration
+   requires manual inspection. All verification is bounded.
+4. In `compare` mode, inspect every `compare-NN.png`: Peitho PDF on the left,
+   Keynote on the right, with a thin divider and no font-dependent labels.
+   `keynote/` retains every Keynote slide PNG and `reference.pdf` retains the
+   Peitho export. Slide counts must agree. Document/PNG/PDF aspect ratios
+   must agree within 0.5%; that is a geometry check only. There are no pixel
+   metrics or visual acceptance thresholds. Record what a human actually
+   saw, including the known Task 1 black background.
+5. A Keynote operation or export is bounded by 60 seconds. Retain artifacts
+   on failures. For manual warning inspection, inspect `document-window.png`
+   and, if present, `warnings-window.png` (only the scratch document's
+   Keynote windows, selected by PID and window ID, captured with
+   `/usr/sbin/screencapture -x -l WINDOW_ID OUT.png`). If PNGs are unavailable,
+   use `capture.txt` and record a direct on-screen inspection. Do not record
+   an unread warning state or an unviewed comparison as passed.
+
+| Exit status | Meaning |
+|---|---|
+| 0 | Measured no-warnings state; human structure and image checks still required. |
+| 1 | Other failure, including export/count/aspect/timeout or scratch-close failure. |
+| 2 | Usage or environment error: arguments, inputs, output directory, Peitho binary, or no Keynote 16. |
+| 3 | Warnings present; texts printed and retained. Comparison still runs when requested. |
+| 4 | `manual warnings inspection required`; artifacts retained. Comparison still runs when requested. |
+
+Handled signals return the conventional 128 + signal number after cleanup.
+An export failure takes precedence over warning status; failed panel
+restoration requires manual inspection. A clean Warnings panel cannot detect
+the measured missing-preset fallback, and opening alone cannot prove that
+content survived.
+
+### Measurement 6: what Keynote reports for dropped content
+
+Measured by hand on 2026-12-08 (Keynote 16.0, macOS 27.2.1, Japanese UI), before the detector was written.
+
+Method: hand-edited copies of the Task 1 minimal package, opened with `open -a "/Applications/Keynote Creator Studio.app" FILE`, document brought frontmost, Warnings panel read through Accessibility (System Events; the terminal process was already trusted, `AXIsProcessTrusted()` = true).
+
+| Package | What was broken | Keynote's behaviour | Warnings panel text (static texts, in order) |
+|---|---|---|---|
+| minimal.keyx | nothing | opens; title font Helvetica-Bold | `このプレゼンテーションの警告はありません。` |
+| broken-preset | slide textbox `preset_identifier` names a missing preset | opens; NO warning; the title silently falls back to font `HiraKakuProN-W3` | `このプレゼンテーションの警告はありません。` |
+| broken-layout | slide `layout` names a missing layout | opens; slide uses the default (first) layout | `このプレゼンテーションは外観が変わることがあります。` / `Keynoteで開いたときに変更された内容のリストです。` / `1つ以上のスライドレイアウトが見つからなかったため、代わりにデフォルトレイアウトが使用されました。` |
+| broken-resource | slide background image resource `missing.png` not in Data/ | opens | first two lines as above, then `一部のコンテンツは、サポートされていないか読み取り不可能だったため削除されました。` |
+| broken-style | run style `underline: "wavy-bogus"` (invalid enum) | opens; title still drawn | same three lines as broken-resource |
+
+Other facts:
+
+- The panel is a floating window of the Keynote process (AX subrole `AXFloatingWindow`) titled `警告 - <document name>`; it follows the frontmost document. Its AXStaticText values are readable; the window title also appears as one AXStaticText (ignore it).
+- When a package with warnings is opened the panel appears by itself. For a package without warnings no panel appears unless it is already showing; it can be shown with the View menu item `警告を表示` (the item reads `警告を非表示` while the panel is showing). When shown for a clean document it contains the single "no warnings" line.
+- Only the Japanese UI was measured. English strings were NOT measured.
+- A missing preset produces no warning at all, so the Warnings panel cannot detect it; the structural read (font) and the package checker are what catch it.
+- Keynote's scripting interface reports an extra empty 0×0 text item per slide (its hidden default body item).
+
+The measurement scripts and transcripts are in `.screenshots/keyx/m6/` on
+the development Mac (not committed). The probes were hand-edited copies of the
+minimal package; the generated probes recorded under Task 3 below apply the
+same edits.
+
 ## Run record
 
 ### Task 1: minimal package
@@ -74,3 +210,104 @@ cargo test -p peitho --test export_keyx keyx_schema_warm_cache -- --exact --noca
 - Not checked in this run: editing the layout and watching the slide follow
   (Task 4), and the layout's placeholder list in Keynote's layout editor (the
   count above comes from the slide's default title item).
+
+### Task 3: script runs and human comparisons
+
+2026-12-08, macOS 27.2.1, Keynote 16.0, Japanese UI. The terminal already had
+Accessibility trust and Screen Recording permission; no permission was
+requested.
+
+**Status: the matrix below passed on the script revision named there; the
+items under "Not done" are still open.** Earlier runs were made while the
+script was being fixed and cover several working-tree revisions. Someone else
+was using the same Mac during part of them; another application coming to the
+front hides Keynote's floating Warnings panel, so the unexplained status-4
+runs on earlier revisions may have been that collision and not a script
+defect. The script now names that cause in its manual-inspection reason.
+
+Packages (`keyx_broken_probe_packages` passed: the reference checker rejects
+the missing preset, layout and resource, and the schema rejects the invalid
+enum):
+
+| Package | SHA-256 |
+|---|---|
+| `minimal.keyx` | `980d208722def42eea3cc154b41de5ad2e30cb0e05165cf952fe98b24d3098b9` |
+| `broken-preset.keyx` | `b33743cfa4ce366b6f049528cf861ea11ef9a20a9a48e8a81f2cdc14570cbc94` |
+| `broken-layout.keyx` | `bf8e0a55d25402ef3193e9f672c5004823b9c62c30d1e97598dbc8a149e751ab` |
+| `broken-resource.keyx` | `ea119e1ba88be1fd2149dc473720a96b2c060f854a4572ee3ab6892cd376e817` |
+| `broken-style.keyx` | `e1db244cf1f18ae436af57e99cbed1f8cf5c8f1311d5c5946415203b3b11fdff` |
+
+What was observed:
+
+- First run of the first version: `structure.txt` was correct, then the menu
+  search failed (`Accessibility AXTitle: -25200`), the window capture aborted
+  the process (`CGS_REQUIRE_INIT`, status 134), and the scratch document was
+  left open. Fixed: unreadable menu titles are skipped, captures use
+  `screencapture -l`, and the wrapper closes the scratch document by its
+  unique name even after an abort.
+- No other document open, panel hidden before the run (repeated on three
+  revisions): `minimal` → 0 with the no-warnings line; `broken-preset` → 0
+  with the no-warnings line and `structure.txt` showing the title in
+  `HiraKakuProN-W3` at 12 pt, the silent fallback; `broken-layout`,
+  `broken-resource` and `broken-style` → 3 with exactly the three measured
+  lines each. Afterwards no document and no panel remained.
+- `compare` on `minimal` → 0: one Keynote PNG (960 × 540), `reference.pdf`,
+  and `compare-01.png`. Looking at the image: the title is drawn in the same
+  face and size on both sides; Keynote's title sits about 1 px to the right
+  and 4 px lower than the PDF's. Keynote's exported image has a white
+  background although the editor showed the slide black (Task 1 record). Text
+  position is Task 5's measurement and backgrounds are Task 11; neither was
+  judged here.
+- Another document open, panel hidden before: `broken-style` and
+  `broken-layout` → 3, `minimal` → 0; the panel was hidden again afterwards
+  and the other document stayed open and unchanged in every run.
+- Another document open, panel showing before: `broken-style` and
+  `broken-layout` → 3 with the panel still showing afterwards. `minimal` was
+  unstable on the revision before the last one: of four runs, two returned 0
+  and two returned 4 (`Warnings panel did not follow the scratch document`),
+  and the panel's visibility was not restored in two of them. The last
+  revision changes how visibility is decided (the enabled View menu item's
+  title when a document is open, the panel window only when none is) and is
+  unverified.
+- SIGTERM during a run → status 143, scratch document closed, other document
+  untouched.
+- Facts measured along the way: with no document open the Warnings menu item
+  is disabled and cannot hide the panel; the panel's own close button hides
+  it in every state; an already visible panel retitles to a newly opened
+  document within about 1.5 s when that document becomes the main window.
+
+Matrix on the reviewed script (`keyx-keynote-check.sh` SHA-256 `c997cd83…`,
+`keyx-keynote-check.swift` `b8cfbb6b…`; the complete values are in the pull
+request description), every run checked for exit status, the View menu item
+after the run, and the list of open documents:
+
+| State before the run | Runs | Result |
+|---|---|---|
+| Another clean document open, panel showing | `minimal`, `broken-style` ×2, `broken-layout` | 0, 3, 3, 3; item still `警告を非表示`; other document still open |
+| Another document open, panel hidden | `minimal`, `broken-style` | 0, 3; item still `警告を表示`; other document still open |
+| No other document | `broken-style`, `minimal` | 3, 0; no document left open |
+| `compare` on `minimal`, another application frontmost | one run | 0; `compare-01.png`, `keynote/`, `reference.pdf` written; the previously frontmost application was frontmost again afterwards |
+| `PEITHO_BIN` naming a directory | one run | 2 before Keynote was touched |
+
+The revision before it differs only outside the panel state machine (messages,
+restoring the frontmost application, input checks, removed duplication) and
+passed twelve runs: panel showing with another document (`minimal` ×3,
+`broken-style`, `broken-layout`), panel hidden with another document
+(`minimal` ×2, `broken-style`), and no other document (`broken-style`,
+`minimal`, `broken-preset`, `broken-resource`), with the expected status and
+restored state every time. In the "another clean document, panel showing"
+state a broken probe never returned 0, so the panel did not show the other
+document's stale no-warnings line under the scratch title in these runs (four
+runs across both revisions; not a proof).
+
+The forced hide/show cycle after three seconds was present in every passing
+run; whether it is needed was not isolated.
+
+Not done:
+
+- A run in which another application is brought to the front on purpose
+  (the reason text added for it has not been seen on screen).
+- The manual-inspection path's window PNGs (`document-window.png` was written
+  in one status-4 run; `warnings-window.png` has not been seen).
+- An operation timeout or export failure, and cleanup after it.
+- The English UI.
