@@ -24,6 +24,18 @@ use peitho_core::pptx::capture::{
 use peitho_core::pptx::links::{LinkTarget, PlainTextReason};
 
 #[test]
+fn pptx_page_number_requires_soft_wrapped() {
+    use peitho_core::pptx::measure::MeasuredPageNumber;
+    let value = json!({"rect":rect(),"text":{"prefix":"","number":"1","suffix":""},
+        "style":style(),"align":"right","linePitchPx":23.25});
+    let error = serde_json::from_value::<MeasuredPageNumber>(value).unwrap_err();
+    assert!(
+        error.to_string().contains("missing field `softWrapped`"),
+        "{error}"
+    );
+}
+
+#[test]
 fn pptx_displacement_is_tagged_and_absence_preserves_the_wire() {
     use peitho_core::pptx::measure::MeasuredParagraph;
     let original = serde_json::to_value(
@@ -5086,7 +5098,7 @@ fn pptx_capture_counts_only_enabled_pages_without_measured_numbers() {
         ));
         let mut measured = baseline();
         let number: MeasuredPageNumber =
-            serde_json::from_value(json!({"rect":rect(), "text":{"prefix":"","number":"1","suffix":""}, "style":style(), "align":"right", "linePitchPx":23.25})).unwrap();
+            serde_json::from_value(json!({"rect":rect(), "text":{"prefix":"","number":"1","suffix":""}, "style":style(), "align":"right", "softWrapped":false,"linePitchPx":23.25})).unwrap();
         for &index in measured_pages {
             let mut number = number.clone();
             number.text.number = (index + 1).to_string();

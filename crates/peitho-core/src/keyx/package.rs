@@ -11,7 +11,7 @@ use serde::{Serialize, Serializer};
 use zip::{write::SimpleFileOptions, CompressionMethod, DateTime, ZipWriter};
 
 use super::model::{
-    CanvasObject, Fill, FramePt, ImageFill, ImageTechnique, IndirectResource, InvalidValue,
+    CanvasObject, Fill, FramePt, Image, ImageFill, ImageTechnique, IndirectResource, InvalidValue,
     Manifest, ParagraphStyle, PlaceholderDefinition, PlaceholderInfo, PlaceholderKind,
     Presentation, Property, Resource, SizePt, Slide, SlideBackground, SlideLayout, SlideObject,
     SourceKind, Text, TextLayout, Textbox, Theme,
@@ -45,15 +45,19 @@ pub struct PresetRef<'package, K> {
     kind: PhantomData<K>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MediaKind {
     Png,
+    Jpeg,
+    Gif,
 }
 
 impl MediaKind {
     fn extension(self) -> &'static str {
         match self {
             Self::Png => "png",
+            Self::Jpeg => "jpg",
+            Self::Gif => "gif",
         }
     }
 }
@@ -148,43 +152,6 @@ struct TextboxProperties<'package> {
 }
 
 /// A generative scope: neither this package nor any handle can escape it.
-///
-/// A valid probe uses only handles minted inside the same build:
-///
-/// ```
-/// use peitho_core::keyx::test_support::{Package, SizePt};
-/// let bytes = Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
-///     let layout = p.add_layout("minimal").unwrap();
-///     p.add_slide(layout);
-///     p.finish()
-/// }).unwrap();
-/// assert!(bytes.starts_with(b"PK"));
-/// ```
-///
-/// A foreign-package layout is a compile error even if its ordinal matches:
-///
-/// ```compile_fail
-/// use peitho_core::keyx::test_support::{Package, SizePt};
-/// let size = SizePt::new(960.0, 540.0).unwrap();
-/// Package::build(size, |mut first| {
-///     let foreign = first.add_layout("first").unwrap();
-///     Package::build(size, |mut second| {
-///         second.add_slide(foreign);
-///     });
-/// });
-/// ```
-///
-/// A text-box preset cannot stand in for a paragraph preset:
-///
-/// ```compile_fail
-/// use peitho_core::keyx::test_support::{Package, ParagraphStyle, RgbColor, SizePt, TextLayout};
-/// Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
-///     let ink = RgbColor::new(0.09, 0.09, 0.09).unwrap();
-///     let paragraph = p.add_paragraph_preset(ParagraphStyle::new("Helvetica-Bold", 42.0, true, ink).unwrap());
-///     let textbox = p.add_textbox_preset(paragraph, TextLayout::new(0.0, false).unwrap());
-///     p.add_textbox_preset(textbox, TextLayout::new(0.0, false).unwrap());
-/// });
-/// ```
 pub struct Package<'package> {
     main: Presentation<'package>,
     presets: Vec<Preset<'package>>,
@@ -296,16 +263,78 @@ impl<'package> Package<'package> {
         preset: PresetRef<'package, TextboxPreset>,
         frame: FramePt,
     ) -> Result<PlaceholderRef<'package>, PackageError> {
+        self.add_text_placeholder(
+            layout,
+            preset,
+            frame,
+            PlaceholderInfo::Defined(PlaceholderDefinition {
+                kind: PlaceholderKind::Title,
+            }),
+            "Title",
+        )
+    }
+
+    pub(super) fn add_text_placeholder(
+        &mut self,
+        layout: LayoutRef<'package>,
+        preset: PresetRef<'package, TextboxPreset>,
+        frame: FramePt,
+        info: PlaceholderInfo,
+        prompt: &str,
+    ) -> Result<PlaceholderRef<'package>, PackageError> {
+        self.add_placeholder(
+            layout,
+            info,
+            CanvasObject::Textbox(Textbox {
+                geometry: frame,
+                preset_identifier: preset,
+                text: Text::single(prompt),
+            }),
+        )
+    }
+
+    pub(super) fn add_image_placeholder(
+        &mut self,
+        layout: LayoutRef<'package>,
+        frame: FramePt,
+        data: DataRef<'package>,
+        info: PlaceholderInfo,
+    ) -> Result<PlaceholderRef<'package>, PackageError> {
+        self.add_placeholder(
+            layout,
+            info,
+            CanvasObject::Image(Image {
+                geometry: frame,
+                resource: Resource::Indirect(IndirectResource { filename: data }),
+                is_placeholder: true,
+            }),
+        )
+    }
+
+    fn add_placeholder(
+        &mut self,
+        layout: LayoutRef<'package>,
+        info: PlaceholderInfo,
+        object: CanvasObject<'package>,
+    ) -> Result<PlaceholderRef<'package>, PackageError> {
         let contents = &mut self.main.theme.slide_layouts[layout.index].contents;
-        if contents.iter().any(|object| {
-            matches!(
-                &object.placeholder_info,
-                PlaceholderInfo::Defined(PlaceholderDefinition {
-                    kind: PlaceholderKind::Title
-                })
-            )
-        }) {
-            return Err(PackageError::DuplicateTitlePlaceholder);
+        for existing in contents
+            .iter()
+            .filter_map(|object| object.placeholder_info.as_ref())
+        {
+            match (existing, &info) {
+                (PlaceholderInfo::Defined(a), PlaceholderInfo::Defined(b)) if a.kind == b.kind => {
+                    return Err(if b.kind == PlaceholderKind::Title {
+                        PackageError::DuplicateTitlePlaceholder
+                    } else {
+                        PackageError::DuplicatePlaceholder
+                    });
+                }
+                (PlaceholderInfo::Tagged(a), PlaceholderInfo::Tagged(b)) if a == b => {
+                    return Err(PackageError::DuplicatePlaceholder);
+                }
+                _ => {}
+            }
         }
         let reference = PlaceholderRef {
             layout,
@@ -313,14 +342,8 @@ impl<'package> Package<'package> {
         };
         contents.push(SlideObject {
             source_kind: SourceKind::Placeholder,
-            object: CanvasObject::Textbox(Textbox {
-                geometry: frame,
-                preset_identifier: preset,
-                text: Text::single("Title"),
-            }),
-            placeholder_info: PlaceholderInfo::Defined(PlaceholderDefinition {
-                kind: PlaceholderKind::Title,
-            }),
+            object,
+            placeholder_info: Some(info),
         });
         Ok(reference)
     }
@@ -339,8 +362,16 @@ impl<'package> Package<'package> {
         }
     }
 
-    /// Container probe seam; image validation belongs to the later picture emitter.
+    /// Register one resource per (media kind, byte sequence).
+    /// Image validation belongs to the picture emitter.
     pub fn add_data_resource(&mut self, kind: MediaKind, bytes: Vec<u8>) -> DataRef<'package> {
+        if let Some(existing) = self
+            .data
+            .iter()
+            .find(|data| data.reference.kind == kind && data.bytes == bytes)
+        {
+            return existing.reference;
+        }
         let reference = DataRef {
             index: self.data.len(),
             kind,
@@ -414,18 +445,87 @@ impl<'package> SlideWriter<'_, 'package> {
         placeholder: PlaceholderRef<'package>,
         text: impl Into<String>,
     ) -> Result<(), PackageError> {
+        self.fill_text_at(placeholder, None, Text::single(text))
+    }
+
+    fn placeholder(
+        &self,
+        placeholder: PlaceholderRef<'package>,
+    ) -> Result<SlideObject<'package>, PackageError> {
         if placeholder.layout != self.slide.layout {
             return Err(PackageError::ForeignLayoutPlaceholder);
         }
         if self.filled_placeholders.contains(&placeholder.index) {
             return Err(PackageError::PlaceholderAlreadyFilled);
         }
-        let mut object = self.layouts[placeholder.layout.index].contents[placeholder.index].clone();
-        let CanvasObject::Textbox(textbox) = &mut object.object;
-        textbox.text = Text::single(text);
+        Ok(self.layouts[placeholder.layout.index].contents[placeholder.index].clone())
+    }
+
+    pub(super) fn fill_text_at(
+        &mut self,
+        placeholder: PlaceholderRef<'package>,
+        frame: Option<FramePt>,
+        text: Text,
+    ) -> Result<(), PackageError> {
+        let mut object = self.placeholder(placeholder)?;
+        let CanvasObject::Textbox(textbox) = &mut object.object else {
+            return Err(PackageError::WrongPlaceholderKind);
+        };
+        textbox.text = text;
+        if let Some(frame) = frame {
+            textbox.geometry = frame;
+        }
         self.slide.contents.push(object);
         self.filled_placeholders.insert(placeholder.index);
         Ok(())
+    }
+
+    pub(super) fn fill_image(
+        &mut self,
+        placeholder: PlaceholderRef<'package>,
+        frame: Option<FramePt>,
+        data: DataRef<'package>,
+    ) -> Result<(), PackageError> {
+        let mut object = self.placeholder(placeholder)?;
+        let CanvasObject::Image(image) = &mut object.object else {
+            return Err(PackageError::WrongPlaceholderKind);
+        };
+        image.resource = Resource::Indirect(IndirectResource { filename: data });
+        if let Some(frame) = frame {
+            image.geometry = frame;
+        }
+        self.slide.contents.push(object);
+        self.filled_placeholders.insert(placeholder.index);
+        Ok(())
+    }
+
+    pub(super) fn add_textbox(
+        &mut self,
+        frame: FramePt,
+        preset: PresetRef<'package, TextboxPreset>,
+        text: Text,
+    ) {
+        self.slide.contents.push(SlideObject {
+            source_kind: SourceKind::User,
+            object: CanvasObject::Textbox(Textbox {
+                geometry: frame,
+                preset_identifier: preset,
+                text,
+            }),
+            placeholder_info: None,
+        });
+    }
+
+    pub(super) fn add_image(&mut self, frame: FramePt, data: DataRef<'package>) {
+        self.slide.contents.push(SlideObject {
+            source_kind: SourceKind::User,
+            object: CanvasObject::Image(Image {
+                geometry: frame,
+                resource: Resource::Indirect(IndirectResource { filename: data }),
+                is_placeholder: false,
+            }),
+            placeholder_info: None,
+        });
     }
 }
 
@@ -434,7 +534,9 @@ pub enum PackageError {
     InvalidValue(InvalidValue),
     DuplicateLayoutName,
     DuplicateTitlePlaceholder,
+    DuplicatePlaceholder,
     ForeignLayoutPlaceholder,
+    WrongPlaceholderKind,
     PlaceholderAlreadyFilled,
     NoSlides,
     Json(serde_json::Error),
@@ -449,11 +551,15 @@ impl fmt::Display for PackageError {
             Self::DuplicateTitlePlaceholder => {
                 f.write_str("the layout already has a title placeholder")
             }
+            Self::DuplicatePlaceholder => f.write_str("the layout already has this placeholder"),
             Self::ForeignLayoutPlaceholder => {
                 f.write_str("the placeholder belongs to another layout")
             }
+            Self::WrongPlaceholderKind => {
+                f.write_str("the placeholder has a different object kind")
+            }
             Self::PlaceholderAlreadyFilled => {
-                f.write_str("the slide's title placeholder is already filled")
+                f.write_str("the slide's placeholder is already filled")
             }
             Self::NoSlides => f.write_str("a Keynote package must contain at least one slide"),
             Self::Json(e) => e.fmt(f),
@@ -502,6 +608,75 @@ mod tests {
             RgbColor::new(0.09, 0.09, 0.09).unwrap(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn keyx_data_resources_deduplicate_by_kind_and_bytes() {
+        let bytes = Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
+            let first = p.add_data_resource(MediaKind::Png, b"same".to_vec());
+            let again = p.add_data_resource(MediaKind::Png, b"same".to_vec());
+            assert_eq!(first.index, again.index);
+            let jpeg = p.add_data_resource(MediaKind::Jpeg, b"same".to_vec());
+            assert_ne!(first.index, jpeg.index);
+            let different = p.add_data_resource(MediaKind::Png, b"different".to_vec());
+            assert_ne!(first.index, different.index);
+            let layout = p.add_layout("resources").unwrap();
+            p.add_slide(layout);
+            p.finish().unwrap()
+        });
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let names: Vec<_> = (0..archive.len())
+            .map(|index| archive.by_index(index).unwrap().name().to_owned())
+            .filter(|name| name.starts_with("Data/"))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "Data/resource-1.png",
+                "Data/resource-2.jpg",
+                "Data/resource-3.png"
+            ]
+        );
+    }
+
+    #[test]
+    fn keyx_tagged_image_handles_reject_foreign_and_wrong_kind_fills_atomically() {
+        Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
+            let first = p.add_layout("first").unwrap();
+            let second = p.add_layout("second").unwrap();
+            let data = p.add_data_resource(MediaKind::Png, Vec::new());
+            let frame = FramePt::new(10.0, 20.0, 30.0, 40.0).unwrap();
+            let image = p
+                .add_image_placeholder(first, frame, data, PlaceholderInfo::Tagged("image".into()))
+                .unwrap();
+            assert!(matches!(
+                p.add_image_placeholder(
+                    first,
+                    frame,
+                    data,
+                    PlaceholderInfo::Tagged("image".into())
+                ),
+                Err(PackageError::DuplicatePlaceholder)
+            ));
+            let mut foreign = p.add_slide(second);
+            assert!(matches!(
+                foreign.fill_image(image, None, data),
+                Err(PackageError::ForeignLayoutPlaceholder)
+            ));
+            assert!(foreign.slide.contents.is_empty());
+            let mut own = p.add_slide(first);
+            assert!(matches!(
+                own.fill_text(image, "wrong kind"),
+                Err(PackageError::WrongPlaceholderKind)
+            ));
+            assert!(own.slide.contents.is_empty());
+            own.fill_image(image, None, data).unwrap();
+            assert!(matches!(
+                own.fill_image(image, None, data),
+                Err(PackageError::PlaceholderAlreadyFilled)
+            ));
+            assert_eq!(own.slide.contents.len(), 1);
+        });
     }
 
     #[test]
@@ -557,10 +732,17 @@ mod tests {
             let textbox = p.add_textbox_preset(paragraph, TextLayout::new(0.0, false).unwrap());
             let layout = p.add_layout("minimal").unwrap();
             let frame = FramePt::new(54.0, 48.0, 852.0, 44.0).unwrap();
-            let body = p.add_title_placeholder(layout, textbox, frame).unwrap();
-            let PlaceholderInfo::Defined(info) =
-                &mut p.main.theme.slide_layouts[layout.index].contents[body.index].placeholder_info;
-            info.kind = PlaceholderKind::Body;
+            let body = p
+                .add_text_placeholder(
+                    layout,
+                    textbox,
+                    frame,
+                    PlaceholderInfo::Defined(PlaceholderDefinition {
+                        kind: PlaceholderKind::Body,
+                    }),
+                    "Body",
+                )
+                .unwrap();
             let title = p
                 .add_title_placeholder(layout, textbox, frame)
                 .expect("a body placeholder must not prevent registering a title");
@@ -580,10 +762,17 @@ mod tests {
             let textbox = p.add_textbox_preset(paragraph, TextLayout::new(0.0, false).unwrap());
             let layout = p.add_layout("minimal").unwrap();
             let frame = FramePt::new(54.0, 48.0, 852.0, 44.0).unwrap();
-            let body = p.add_title_placeholder(layout, textbox, frame).unwrap();
-            let PlaceholderInfo::Defined(info) =
-                &mut p.main.theme.slide_layouts[layout.index].contents[body.index].placeholder_info;
-            info.kind = PlaceholderKind::Body;
+            let body = p
+                .add_text_placeholder(
+                    layout,
+                    textbox,
+                    frame,
+                    PlaceholderInfo::Defined(PlaceholderDefinition {
+                        kind: PlaceholderKind::Body,
+                    }),
+                    "Body",
+                )
+                .unwrap();
             let title = p.add_title_placeholder(layout, textbox, frame).unwrap();
             let mut slide = p.add_slide(layout);
             slide.fill_text(body, "Body").unwrap();
@@ -685,8 +874,8 @@ mod tests {
             let layout = p.add_layout("resource probe").unwrap();
             let data = p.add_data_resource(MediaKind::Png, b"probe bytes".to_vec());
             assert!(matches!(p.data[data.index].reference.kind, MediaKind::Png));
-            for _ in 1..10 {
-                p.add_data_resource(MediaKind::Png, Vec::new());
+            for index in 1..10 {
+                p.add_data_resource(MediaKind::Png, vec![index]);
             }
             p.set_layout_background(layout, data);
             let title = p

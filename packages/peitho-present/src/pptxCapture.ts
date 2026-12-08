@@ -385,7 +385,7 @@ function styleRules(node: HTMLStyleElement): string {
 }
 
 /** A synchronous probe uses capture's transition suppression and first CSS layer. */
-export function withoutPptxTransitions<T>(page: RecordedPage, run: () => T): T {
+export function withoutPptxTransitions<T>(page: RecordedPage, run: () => T, rules: string[] = []): T {
   const doc = page.slide.ownerDocument;
   const declaration = doc.createElement("span").style;
   disableTransitions(declaration);
@@ -403,10 +403,17 @@ export function withoutPptxTransitions<T>(page: RecordedPage, run: () => T): T {
       disableTransitions(style);
     }
     flush();
-    return run();
+    const probe = rules.length ? stylesheet(page, rules) : null;
+    try { return run(); }
+    finally {
+      if (probe) {
+        probe.remove();
+        page.styleNodes.delete(probe);
+      }
+    }
   } finally {
     try {
-      // The probe has restored its attribute. Commit those final values while
+      // The probe has restored its attribute and rules. Commit final values while
       // transitions are still disabled, then restore the original cascade.
       flush();
     } finally {

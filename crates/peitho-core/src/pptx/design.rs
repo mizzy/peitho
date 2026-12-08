@@ -130,6 +130,10 @@ impl RgbColor {
         self.3
     }
 
+    pub(crate) fn channels(self) -> [u8; 3] {
+        [self.0, self.1, self.2]
+    }
+
     /// Composite a checked measured colour once at the opaque scheme boundary.
     pub fn over(self, background: OpaqueColor) -> OpaqueColor {
         let alpha = self.3.get();
@@ -722,6 +726,23 @@ pub struct PlaceholderInput {
 pub struct PageNumberInput {
     pub frame: Rect,
     pub style: TextStyle,
+    pub wrap: BodyWrap,
+}
+
+/// DrawingML text-body wrapping decided by the measured content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum BodyWrap {
+    Square,
+    NoWrap,
+}
+
+impl BodyWrap {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Square => "square",
+            Self::NoWrap => "none",
+        }
+    }
 }
 
 /// Signature-checked PNG bytes. Decodability is not guaranteed.
@@ -970,6 +991,7 @@ pub struct Placeholder {
     pub(super) kind: PlaceholderKind,
     pub(super) frame: Rect,
     pub(super) text_styles: Option<TextStyles>,
+    pub(super) wrap: BodyWrap,
 }
 
 impl Placeholder {

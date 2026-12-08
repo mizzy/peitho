@@ -567,7 +567,7 @@ ${rules.join("\n")}
   function styleRules(node) {
     return Array.from(node.sheet?.cssRules ?? [], (rule) => rule.cssText).join("\n");
   }
-  function withoutPptxTransitions(page, run) {
+  function withoutPptxTransitions(page, run, rules = []) {
     const doc = page.slide.ownerDocument;
     const declaration = doc.createElement("span").style;
     disableTransitions(declaration);
@@ -584,7 +584,15 @@ ${rules.join("\n")}
         disableTransitions(style);
       }
       flush();
-      return run();
+      const probe2 = rules.length ? stylesheet(page, rules) : null;
+      try {
+        return run();
+      } finally {
+        if (probe2) {
+          probe2.remove();
+          page.styleNodes.delete(probe2);
+        }
+      }
     } finally {
       try {
         flush();
@@ -2786,6 +2794,18 @@ ${rules.join("\n")}
         if (contentWidth <= 0 || contentHeight <= 0 || linePitchPx <= 0) continue;
         const run = this.runStyle(this.slide, style);
         run.color = this.color(this.textFill(style), this.opacity(this.slide) * Number(style.opacity));
+        let softWrapped = false;
+        if (!forbidsSoftWraps(style)) {
+          const selector = `section.peitho-slide[data-slide-key="${this.capturePage.key}"][data-peitho-step="${this.capturePage.step}"]${pseudo}`;
+          const unwrappedWidth = withoutPptxTransitions(
+            this.capturePage,
+            () => this.win.getComputedStyle(this.slide, pseudo).width,
+            [`${selector} { text-wrap-mode: nowrap !important; width: max-content !important; min-width: 0 !important; max-width: none !important; }`]
+          );
+          if (!/^-?(?:\d+(?:\.\d*)?|\.\d+)px$/.test(unwrappedWidth)) continue;
+          const unwrappedContentWidth = px(unwrappedWidth, "unwrapped page number width") - (style.boxSizing === "border-box" ? extras[0] + extras[2] : 0);
+          softWrapped = unwrappedContentWidth > contentWidth + GEOMETRY_TOLERANCE_PX;
+        }
         candidates.push({ pseudo: this.pseudo(this.slide, pseudo), measured: {
           text,
           rect: {
@@ -2796,7 +2816,8 @@ ${rules.join("\n")}
           },
           style: run,
           align,
-          linePitchPx
+          linePitchPx,
+          softWrapped
         } });
       }
       if (candidates.length !== 1) return null;
@@ -2812,6 +2833,9 @@ ${rules.join("\n")}
       return candidate.measured;
     }
   };
+  function forbidsSoftWraps(style) {
+    return style.textWrapMode === "nowrap" || !style.textWrapMode && ["nowrap", "pre"].includes(style.whiteSpace);
+  }
   function quotedContent(content) {
     let rest = content.trim();
     let result = "";

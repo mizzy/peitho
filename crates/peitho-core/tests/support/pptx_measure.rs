@@ -520,7 +520,7 @@ pub fn rich() -> PptxMeasurement {
         fragment("image:1", json!({"kind": "raster"})),
         fragment("image:2", json!({"kind": "raster"})),
     ]);
-    p["pageNumber"] = json!({"rect": rect(), "text": {"prefix":"", "number":"1", "suffix":" / 1"}, "style": style(), "align":"right", "linePitchPx":23.25});
+    p["pageNumber"] = json!({"rect": rect(), "text": {"prefix":"", "number":"1", "suffix":" / 1"}, "style": style(), "align":"right", "softWrapped":false,"linePitchPx":23.25});
     p["slots"][1]["fragments"][2]["rect"]["w"] = json!(600.0);
     p["slots"][1]["fragments"][2]["rect"]["h"] = json!(77.25);
     // Cells use their own measured row/column boxes, not the table's box.
@@ -737,7 +737,7 @@ pub fn links_numbers_notes(steps: bool) -> PptxMeasurement {
         page["slots"][1]["fragments"][0]["rect"] = json!({"x":40,"y":100,"w":680,"h":272.79});
         page["slots"][2]["frame"] = json!({"x":800,"y":100,"w":400,"h":100});
         page["slots"][2]["fragments"][0]["rect"] = json!({"x":800,"y":100,"w":400,"h":30.31});
-        page["pageNumber"] = json!({"rect":{"x":1100.5,"y":680.25,"w":100.25,"h":23.25},"text":{"prefix":"","number":"1","suffix":" / 3"},"style":style(),"align":"right","linePitchPx":23.25});
+        page["pageNumber"] = json!({"rect":{"x":1100.5,"y":680.25,"w":100.25,"h":23.25},"text":{"prefix":"","number":"1","suffix":" / 3"},"style":style(),"align":"right","softWrapped":false,"linePitchPx":23.25});
         pages.push(page);
     }
     pages.push(page(
@@ -752,7 +752,7 @@ pub fn links_numbers_notes(steps: bool) -> PptxMeasurement {
         vec![fragment("body:0", text("No notes."))],
         vec![],
     );
-    last["pageNumber"] = json!({"rect":{"x":1090.25,"y":670.5,"w":110.5,"h":25},"text":{"prefix":"","number":"3","suffix":" / 3"},"style":style(),"align":"center","linePitchPx":24.25});
+    last["pageNumber"] = json!({"rect":{"x":1090.25,"y":670.5,"w":110.5,"h":25},"text":{"prefix":"","number":"3","suffix":" / 3"},"style":style(),"align":"center","softWrapped":false,"linePitchPx":24.25});
     last["pageNumber"]["style"]["sizePx"] = json!(25.5);
     pages.push(last);
     for page in &mut pages {

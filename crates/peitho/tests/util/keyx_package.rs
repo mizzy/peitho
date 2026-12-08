@@ -13,6 +13,13 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 type Targets = BTreeMap<String, String>;
 type StyleNames = BTreeMap<String, Vec<String>>;
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum PlaceholderKind<'a> {
+    DefinedTitle,
+    DefinedBody,
+    Tagged(&'a str),
+}
+
 struct References {
     presets: Targets,
     layout_ids: Targets,
@@ -122,6 +129,76 @@ fn check_directory(bytes: &[u8], start: u64, indexed_count: usize) -> Result<()>
 }
 
 impl KeyxPackage {
+    pub fn data_entries_with_bytes(&self, bytes: &[u8]) -> usize {
+        self.entries
+            .iter()
+            .filter(|(name, content)| {
+                name.starts_with("Data/") && name.as_str() != "Data/" && content.as_slice() == bytes
+            })
+            .count()
+    }
+
+    pub fn layout_named(&self, name: &str) -> Result<&Value> {
+        self.main
+            .pointer("/theme/slide_layouts")
+            .and_then(Value::as_array)
+            .and_then(|layouts| layouts.iter().find(|layout| layout["name"] == name))
+            .ok_or_else(|| {
+                error(
+                    "main.json#/theme/slide_layouts",
+                    format!("missing layout {name:?}"),
+                )
+            })
+    }
+
+    pub fn placeholder_kinds(&self, name: &str) -> Result<Vec<PlaceholderKind<'_>>> {
+        self.layout_named(name)?["contents"]
+            .as_array()
+            .ok_or_else(|| error("main.json#/theme/slide_layouts", "missing contents"))?
+            .iter()
+            .map(|object| {
+                let info = &object["placeholder_info"];
+                match info["defined"]["kind"].as_str() {
+                    Some("title") => Ok(PlaceholderKind::DefinedTitle),
+                    Some("body") => Ok(PlaceholderKind::DefinedBody),
+                    _ => info["tagged"]
+                        .as_str()
+                        .map(PlaceholderKind::Tagged)
+                        .ok_or_else(|| {
+                            error("main.json#/theme/slide_layouts", "unknown placeholder kind")
+                        }),
+                }
+            })
+            .collect()
+    }
+
+    pub fn slide_layout_ids(&self) -> Result<Vec<&str>> {
+        self.main["slides"]
+            .as_array()
+            .ok_or_else(|| error("main.json#/slides", "expected an array"))?
+            .iter()
+            .enumerate()
+            .map(|(index, slide)| {
+                string(
+                    &slide["layout"],
+                    &format!("main.json#/slides/{index}/layout"),
+                )
+            })
+            .collect()
+    }
+
+    pub fn expected_layout_bindings(&self, source_layouts: &[&str]) -> Result<Vec<&str>> {
+        source_layouts
+            .iter()
+            .map(|name| {
+                string(
+                    &self.layout_named(name)?["identifier"],
+                    "main.json#/theme/slide_layouts/identifier",
+                )
+            })
+            .collect()
+    }
+
     pub fn read(bytes: &[u8]) -> Result<Self> {
         let mut zip = ZipArchive::new(Cursor::new(bytes))?;
         check_directory(bytes, zip.central_directory_start(), zip.len())?;
@@ -254,6 +331,7 @@ impl KeyxPackage {
         for (document, root) in [("main.json", &self.main), ("presets.json", &self.presets)] {
             self.walk(root, &format!("{document}#"), &references)?;
         }
+        self.assert_slide_placeholders(slides)?;
         // Parents can point forward in a hand-written package, so cycle
         // detection is independent of the emitter's registration order.
         let mut completed = BTreeSet::new();
@@ -273,6 +351,81 @@ impl KeyxPackage {
                 current = parent;
             }
             completed.extend(path);
+        }
+        Ok(())
+    }
+
+    fn assert_slide_placeholders(&self, slides: &[Value]) -> Result<()> {
+        for (slide_index, slide) in slides.iter().enumerate() {
+            let Some(contents) = slide.get("contents") else {
+                continue;
+            };
+            let location = format!("main.json#/slides/{slide_index}/contents");
+            let contents = contents
+                .as_array()
+                .ok_or_else(|| error(&location, "expected an array"))?;
+            let mut claimed = BTreeSet::new();
+            for (object_index, object) in contents.iter().enumerate() {
+                let object_location = format!("{location}/{object_index}");
+                let location = format!("{object_location}/placeholder_info");
+                // Absence is a user object; null and non-string values are invalid.
+                match object.get("source_kind").map(Value::as_str) {
+                    Some(Some("placeholder")) => {
+                        let info = object
+                            .get("placeholder_info")
+                            .filter(|info| info.is_object())
+                            .ok_or_else(|| {
+                                error(&location, "placeholder object requires placeholder_info")
+                            })?;
+                        let layouts = self
+                            .main
+                            .pointer("/theme/slide_layouts")
+                            .and_then(Value::as_array)
+                            .ok_or_else(|| error(&location, "missing attached layout"))?;
+                        let candidates: Vec<_> = layouts
+                            .iter()
+                            .filter(|layout| {
+                                layout.get("identifier") == slide.get("layout")
+                                    || layout.get("name") == slide.get("layout")
+                            })
+                            .collect();
+                        let [layout] = candidates.as_slice() else {
+                            return Err(error(
+                                &location,
+                                "placeholder requires exactly one attached layout",
+                            ));
+                        };
+                        let matches: Vec<_> = layout["contents"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .enumerate()
+                            .filter(|(_, object)| object.get("placeholder_info") == Some(info))
+                            .map(|(index, _)| index)
+                            .collect();
+                        let [matched] = matches.as_slice() else {
+                            return Err(error(&location, format!("placeholder_info must match exactly one object in the attached layout; found {}", matches.len())));
+                        };
+                        if !claimed.insert(*matched) {
+                            return Err(error(&location, "layout placeholder is already claimed by another object on this slide"));
+                        }
+                    }
+                    Some(Some("user")) | None => {
+                        if object.get("placeholder_info").is_some() {
+                            return Err(error(
+                                &location,
+                                "user object must not have placeholder_info",
+                            ));
+                        }
+                    }
+                    Some(_) => {
+                        return Err(error(
+                            &format!("{object_location}/source_kind"),
+                            "source_kind must be \"placeholder\", \"user\", or absent",
+                        ));
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -391,6 +544,17 @@ mod tests {
         )
     }
 
+    fn placeholder_documents() -> (Value, Value) {
+        let (mut main, presets) = documents();
+        let info = json!({"defined": {"kind": "body"}});
+        let contents = json!([
+            {"source_kind": "placeholder", "placeholder_info": info, "object": {}}
+        ]);
+        main["theme"]["slide_layouts"][0]["contents"] = contents.clone();
+        main["slides"][0]["contents"] = contents;
+        (main, presets)
+    }
+
     fn archive(main: Value, presets: Value, extras: &[(&str, &[u8])]) -> Vec<u8> {
         archive_with_manifest(main, presets, json!({"package_version": "1.0"}), extras)
     }
@@ -427,8 +591,165 @@ mod tests {
             .and_then(|p| p.assert_all_references_resolve())
             .unwrap_err()
             .to_string();
-        assert!(error.contains(pointer), "{error}");
-        assert!(error.contains(message), "{error}");
+        let (location, detail) = error.split_once(": ").expect("a located checker error");
+        assert!(location.contains(pointer), "{error}");
+        assert!(detail.contains(message), "{error}");
+    }
+
+    #[test]
+    fn keyx_checker_requires_unique_attached_placeholder_and_no_user_placeholder() {
+        let (main, presets) = placeholder_documents();
+        KeyxPackage::read(&archive(main.clone(), presets.clone(), &[]))
+            .unwrap()
+            .assert_all_references_resolve()
+            .unwrap();
+
+        for (changed, message) in [
+            (json!({"tagged": "body"}), "must match exactly one"),
+            (Value::Null, "requires placeholder_info"),
+        ] {
+            let mut invalid = main.clone();
+            invalid["slides"][0]["contents"][0]["placeholder_info"] = changed;
+            rejection(
+                invalid,
+                presets.clone(),
+                "main.json#/slides/0/contents/0/placeholder_info",
+                message,
+            );
+        }
+        let mut missing = main.clone();
+        missing["slides"][0]["contents"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("placeholder_info");
+        rejection(
+            missing,
+            presets.clone(),
+            "main.json#/slides/0/contents/0/placeholder_info",
+            "requires placeholder_info",
+        );
+        let mut duplicate = main.clone();
+        let repeated = duplicate["theme"]["slide_layouts"][0]["contents"][0].clone();
+        duplicate["theme"]["slide_layouts"][0]["contents"]
+            .as_array_mut()
+            .unwrap()
+            .push(repeated);
+        rejection(
+            duplicate,
+            presets.clone(),
+            "main.json#/slides/0/contents/0/placeholder_info",
+            "must match exactly one",
+        );
+
+        let mut foreign = main.clone();
+        foreign["theme"]["slide_layouts"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "identifier": "foreign", "name": "other", "contents": []
+            }));
+        foreign["slides"][0]["layout"] = json!("foreign");
+        rejection(
+            foreign,
+            presets.clone(),
+            "main.json#/slides/0/contents/0/placeholder_info",
+            "must match exactly one",
+        );
+
+        for source in [Some("user"), None] {
+            let mut user = main.clone();
+            if let Some(source) = source {
+                user["slides"][0]["contents"][0]["source_kind"] = json!(source);
+            } else {
+                user["slides"][0]["contents"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("source_kind");
+            }
+            rejection(
+                user.clone(),
+                presets.clone(),
+                "main.json#/slides/0/contents/0/placeholder_info",
+                "user object must not have placeholder_info",
+            );
+            user["slides"][0]["contents"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("placeholder_info");
+            KeyxPackage::read(&archive(user, presets.clone(), &[]))
+                .unwrap()
+                .assert_all_references_resolve()
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn keyx_checker_rejects_unsupported_source_kinds() {
+        let (main, presets) = placeholder_documents();
+        for source in [
+            json!("layout"),
+            json!("unknown"),
+            json!("user "),
+            Value::Null,
+            json!(0),
+            json!(true),
+            json!([]),
+            json!({}),
+        ] {
+            for with_info in [true, false] {
+                let mut invalid = main.clone();
+                invalid["slides"][0]["contents"][0]["source_kind"] = source.clone();
+                if !with_info {
+                    invalid["slides"][0]["contents"][0]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("placeholder_info");
+                }
+                rejection(
+                    invalid,
+                    presets.clone(),
+                    "main.json#/slides/0/contents/0/source_kind",
+                    "source_kind must be \"placeholder\", \"user\", or absent",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn keyx_checker_rejects_repeated_placeholder_claims_per_slide() {
+        let (main, presets) = placeholder_documents();
+        let mut duplicate = main.clone();
+        let mut repeated = duplicate["slides"][0]["contents"][0].clone();
+        repeated["object"] = json!({"different_content": true});
+        duplicate["slides"][0]["contents"]
+            .as_array_mut()
+            .unwrap()
+            .push(repeated);
+        rejection(
+            duplicate,
+            presets.clone(),
+            "main.json#/slides/0/contents/1/placeholder_info",
+            "layout placeholder is already claimed by another object on this slide",
+        );
+
+        // Claims are scoped to one slide, and different placeholders on the
+        // same slide can each be claimed once.
+        let mut valid = main;
+        let second = json!({"source_kind": "placeholder", "placeholder_info": {"tagged": "body"}, "object": {}});
+        valid["theme"]["slide_layouts"][0]["contents"]
+            .as_array_mut()
+            .unwrap()
+            .push(second.clone());
+        valid["slides"][0]["contents"]
+            .as_array_mut()
+            .unwrap()
+            .push(second);
+        let next_slide = valid["slides"][0].clone();
+        valid["slides"].as_array_mut().unwrap().push(next_slide);
+        KeyxPackage::read(&archive(valid, presets, &[]))
+            .unwrap()
+            .assert_all_references_resolve()
+            .unwrap();
     }
 
     #[test]

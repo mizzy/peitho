@@ -3,7 +3,7 @@
 use peitho_core::pptx::test_support;
 
 use peitho_core::pptx::design::{
-    Bullet, BulletCharacter, DesignInput, FontPair, FontSize, LayoutInput, LetterSpacing,
+    BodyWrap, Bullet, BulletCharacter, DesignInput, FontPair, FontSize, LayoutInput, LetterSpacing,
     LineSpacing, Name, OpaqueColor, PageNumberInput, ParagraphIndent, PlaceholderContent,
     PlaceholderInput, PlaceholderKind, PngBytes, Rect, RgbColor, SlideSize, TextAlignment,
     TextSpacing, TextStyle, TextStyles, ThemeColors, ThemeFonts, ThemeInput, Typeface,
@@ -117,6 +117,7 @@ pub fn design_input() -> DesignInput {
             Some(PngBytes::new(BACKGROUND).unwrap()),
             vec![title.clone(), body.clone(), picture],
             Some(PageNumberInput {
+                wrap: BodyWrap::Square,
                 frame: Rect {
                     x: 10668000,
                     y: 6400800,

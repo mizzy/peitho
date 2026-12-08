@@ -91,6 +91,19 @@ pub struct RgbColor {
 }
 
 impl RgbColor {
+    pub(super) fn from_checked(color: crate::pptx::design::RgbColor) -> Self {
+        let [red, green, blue] = color
+            .channels()
+            .map(|channel| Finite(f64::from(channel) / 255.0));
+        Self {
+            color_space: ColorSpace::Srgb,
+            red,
+            green,
+            blue,
+            alpha: Finite(f64::from(color.alpha().get()) / 100000.0),
+        }
+    }
+
     pub fn new(red: f64, green: f64, blue: f64) -> Result<Self, InvalidValue> {
         let component = |v| {
             Finite::checked(
@@ -279,19 +292,30 @@ pub(super) struct Slide<'package> {
 pub(super) struct SlideObject<'package> {
     pub source_kind: SourceKind,
     pub object: CanvasObject<'package>,
-    pub placeholder_info: PlaceholderInfo,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub placeholder_info: Option<PlaceholderInfo>,
 }
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum SourceKind {
     Placeholder,
+    User,
 }
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum CanvasObject<'package> {
     Textbox(Textbox<'package>),
+    Image(Image<'package>),
+}
+
+/// Attachment probe only; crop, opacity and painting belong to Task 10.
+#[derive(Clone, Serialize)]
+pub(super) struct Image<'package> {
+    pub geometry: FramePt,
+    pub resource: Resource<'package>,
+    pub is_placeholder: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -306,6 +330,7 @@ pub(super) struct Textbox<'package> {
 #[serde(rename_all = "snake_case")]
 pub(super) enum PlaceholderInfo {
     Defined(PlaceholderDefinition),
+    Tagged(String),
 }
 
 #[derive(Clone, Serialize)]
@@ -313,12 +338,10 @@ pub(super) struct PlaceholderDefinition {
     pub kind: PlaceholderKind,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum PlaceholderKind {
     Title,
-    // Unit tests exercise collision rules before a body emitter exists.
-    #[cfg(test)]
     Body,
 }
 
@@ -328,6 +351,17 @@ pub(super) struct Text {
 }
 
 impl Text {
+    pub(super) fn paragraphs(paragraphs: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            paragraphs: paragraphs
+                .into_iter()
+                .map(|string| Paragraph {
+                    contents: vec![Constituent::Run(TextRun { string })],
+                })
+                .collect(),
+        }
+    }
+
     pub(super) fn single(text: impl Into<String>) -> Self {
         Self {
             paragraphs: vec![Paragraph {
@@ -378,13 +412,13 @@ pub(super) enum ImageTechnique {
     Stretch,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Resource<'package> {
     Indirect(IndirectResource<'package>),
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub(super) struct IndirectResource<'package> {
     #[serde(serialize_with = "super::package::serialize_data_ref")]
     pub filename: DataRef<'package>,
