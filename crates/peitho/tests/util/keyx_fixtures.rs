@@ -46,13 +46,18 @@ pub fn unsupported_text_package(kind: &str) -> Result<ProbeOutput> {
         test_support::CapturePlanTestExt, ImageBytes,
     };
     let source = match kind {
-        "list" => "# Test\n\n- Text.\n",
+        "list" | "bullet-color" => "# Test\n\n- Text.\n",
         "link" => "# Test\n\n[Text.](https://example.com/)\n",
         "code" => "# Test\n\n```rust\nlet x = 1;\n```\n",
+        "empty-code" => "# Test\n\nBefore.\n\n```\n```\n",
+        "picture-decoration" | "picture-box" => "# Test\n\n![Picture](native.png)\n",
+        "font-pair" => "# Test\n\nLatin 日本語.\n",
         _ => "# Test\n\nText.\n",
     };
-    let mut paragraph = if kind == "list" {
+    let mut paragraph = if matches!(kind, "list" | "bullet-color") {
         m::item("Text.", 0, false, None)
+    } else if kind == "font-pair" {
+        m::paragraph("Latin 日本語.")
     } else {
         m::paragraph("Text.")
     };
@@ -64,7 +69,10 @@ pub fn unsupported_text_package(kind: &str) -> Result<ProbeOutput> {
         "baseline" => run["style"]["baselineShift"] = json!("super"),
         "highlight" => run["style"]["highlight"] = m::color(255, 255, 0, 0.5),
         "code" => run["text"] = json!("let x = 1;"),
-        "list" | "box" | "decoration" => {}
+        "run-newline" => run["text"] = json!("Text.\nnext"),
+        "bullet-color" => paragraph["list"]["marker"]["color"] = m::color(200, 20, 30, 1.0),
+        "list" | "box" | "box-border" | "decoration" | "font-pair" | "empty-code"
+        | "picture-decoration" | "picture-box" | "unpainted-radius" | "background-paint" => {}
         _ => panic!("unknown unsupported-text fixture {kind}"),
     }
     let mut fragment = m::fragment(
@@ -74,22 +82,67 @@ pub fn unsupported_text_package(kind: &str) -> Result<ProbeOutput> {
     if kind == "box" {
         fragment["box"]["fill"] = m::color(240, 240, 240, 1.0);
     }
+    if kind == "box-border" {
+        fragment["box"]["border"] = json!({"color":m::color(0,0,0,1.0),"widthPx":1.0});
+    }
+    if kind == "unpainted-radius" {
+        fragment["box"]["radiusPx"] = json!(4.0);
+    }
+    if kind == "background-paint" {
+        fragment["box"] = json!({"fill":m::color(240,240,240,1.0),
+            "border":{"color":m::color(0,0,0,1.0),"widthPx":1.0},
+            "radiusPx":4.0,"ownership":"background"});
+    }
     if kind == "decoration" {
         fragment["decorations"] =
             json!([{"rect":m::rect(),"fill":m::color(51,85,119,1.0),"border":null}]);
     }
-    let page = if kind == "code" {
+    let mut page = if kind == "code" {
         m::page("test", 0, vec![], vec![fragment])
+    } else if kind == "empty-code" {
+        fragment["id"] = json!("code:0");
+        fragment["rect"] = Value::Null;
+        fragment["content"] = json!({"kind":"text","paragraphs":[],"textEndPx":0});
+        m::page(
+            "test",
+            0,
+            vec![m::fragment("body:0", m::text("Before."))],
+            vec![fragment],
+        )
+    } else if matches!(kind, "picture-decoration" | "picture-box") {
+        m::page("test", 0, vec![], vec![])
     } else {
         m::page("test", 0, vec![fragment], vec![])
     };
+    if matches!(kind, "picture-decoration" | "picture-box") {
+        let mut picture = m::fragment(
+            "image:0",
+            json!({"kind":"picture", "src":m::image_src("native.png"),
+            "crop":null,"cornerRadius":{"px":0},"opacity":1.0}),
+        );
+        if kind == "picture-decoration" {
+            picture["decorations"] =
+                json!([{"rect":m::rect(),"fill":m::color(51,85,119,1.0),"border":null}]);
+        } else {
+            picture["box"]["fill"] = m::color(240, 240, 240, 1.0);
+        }
+        page["slots"][3] = m::slot("image", vec![picture]);
+    }
     let deck = m::render(source);
     let measured = m::measurement(vec![page]);
     let plan = CapturePlan::new(validate_measurement(&deck, &measured)?, 1.0)?;
     let mut results = m::capture_results(&plan);
-    for report in results.fonts.values_mut() {
+    for (id, report) in &mut results.fonts {
         for font in &mut report.fonts {
-            font.font.family = Typeface::new("Helvetica")?;
+            font.font.family = Typeface::new(
+                if kind == "font-pair"
+                    && id.script == peitho_core::pptx::capture::FontScript::EastAsian
+                {
+                    "Hiragino Sans"
+                } else {
+                    "Helvetica"
+                },
+            )?;
             font.font.custom = false;
         }
     }
@@ -122,7 +175,7 @@ pub fn text_geometry_package() -> Result<ProbeOutput> {
         if index > 0 {
             source.push_str("\n---\n\n");
         }
-        source.push_str(&format!("<!-- {{\"key\":\"{key}\"}} -->\n# Title Latin\n\n::: {{slot=body}}\n\n短い本文。\n\n日本語の折り返しを測定する長い段落です。同じ書式をレイアウトから継承します。\n\n:::\n\n::: {{slot=tagged}}\n\nTagged paragraph with a measured first line displacement.\n\nPlain paragraph.\n\nDeeper plain paragraph.\n\n:::\n"));
+        source.push_str(&format!("<!-- {{\"key\":\"{key}\"}} -->\n# Title Latin\n\n::: {{slot=body}}\n\n短い本文。\n\n日本語の折り返しを測定する長い段落です。同じ書式をレイアウトから継承します。\n\n:::\n\n::: {{slot=tagged}}\n\nTagged paragraph with a measured  \nfirst line displacement.\n\nPlain paragraph.\n\nDeeper plain paragraph.\n\n:::\n"));
         let styled = |mut paragraph: Value, family: &str, size: f64| {
             paragraph["linePitchPx"] = json!(40);
             for run in paragraph["runs"].as_array_mut().unwrap() {
@@ -157,14 +210,15 @@ pub fn text_geometry_package() -> Result<ProbeOutput> {
         wrapped["spaceBeforePx"] = json!(12);
         wrapped["softWrapped"] = json!(true);
         let mut tagged = styled(
-            m::paragraph("Tagged paragraph with a measured first line displacement."),
+            m::paragraph("Tagged paragraph with a measured\nfirst line displacement."),
             "Helvetica",
             32.0,
         );
-        tagged["softWrapped"] = json!(true);
         tagged["marginLeftPx"] = json!(24);
         tagged["displacement"] = json!({"kind":"firstLineIndent","px":40});
-        tagged["runs"][0]["style"]["letterSpacingPx"] = json!(4.0 / 3.0);
+        for run in tagged["runs"].as_array_mut().unwrap() {
+            run["style"]["letterSpacingPx"] = json!(4.0 / 3.0);
+        }
         let mut plain_one = styled(m::paragraph("Plain paragraph."), "Helvetica", 32.0);
         let mut plain_two = styled(m::paragraph("Deeper plain paragraph."), "Helvetica", 32.0);
         for paragraph in [&mut plain_one, &mut plain_two] {
@@ -197,7 +251,14 @@ pub fn text_geometry_package() -> Result<ProbeOutput> {
                         .map(|p| {
                             p["spaceBeforePx"].as_f64().unwrap()
                                 + p["linePitchPx"].as_f64().unwrap()
-                                    * if p["softWrapped"] == true { 2.0 } else { 1.0 }
+                                    * (if p["softWrapped"] == true { 2.0 } else { 1.0 }
+                                        + p["runs"]
+                                            .as_array()
+                                            .unwrap()
+                                            .iter()
+                                            .map(|run| run["breakBefore"].as_u64().unwrap())
+                                            .sum::<u64>()
+                                            as f64)
                         })
                         .sum();
                     let mut f = m::fragment(

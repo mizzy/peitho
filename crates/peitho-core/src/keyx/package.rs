@@ -33,12 +33,12 @@ pub struct PlaceholderRef<'package> {
     index: usize,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParagraphPreset {}
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextboxPreset {}
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PresetRef<'package, K> {
     id: PresetId,
     brand: Brand<'package>,
@@ -74,7 +74,7 @@ struct RegisteredData<'package> {
     bytes: Vec<u8>,
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(into = "String")]
 struct PresetId(usize);
 
@@ -288,7 +288,7 @@ impl<'package> Package<'package> {
             CanvasObject::Textbox(Textbox {
                 geometry: TextFramePt::new(frame),
                 preset_identifier: preset,
-                text: Text::single(prompt),
+                text: Text::single(preset, prompt),
             }),
         )
     }
@@ -445,7 +445,15 @@ impl<'package> SlideWriter<'_, 'package> {
         placeholder: PlaceholderRef<'package>,
         text: impl Into<String>,
     ) -> Result<(), PackageError> {
-        self.fill_text_at(placeholder, None, Text::single(text))
+        let object = self.placeholder(placeholder)?;
+        let CanvasObject::Textbox(textbox) = object.object else {
+            return Err(PackageError::WrongPlaceholderKind);
+        };
+        self.fill_text_at(
+            placeholder,
+            None,
+            Text::single(textbox.preset_identifier, text),
+        )
     }
 
     fn placeholder(
@@ -471,6 +479,9 @@ impl<'package> SlideWriter<'_, 'package> {
         let CanvasObject::Textbox(textbox) = &mut object.object else {
             return Err(PackageError::WrongPlaceholderKind);
         };
+        if textbox.preset_identifier != text.preset() {
+            return Err(PackageError::MismatchedTextPreset);
+        }
         textbox.text = text;
         if let Some(frame) = frame {
             textbox.geometry = TextFramePt::new(frame);
@@ -499,17 +510,12 @@ impl<'package> SlideWriter<'_, 'package> {
         Ok(())
     }
 
-    pub(super) fn add_textbox(
-        &mut self,
-        frame: FramePt,
-        preset: PresetRef<'package, TextboxPreset>,
-        text: Text<'package>,
-    ) {
+    pub(super) fn add_textbox(&mut self, frame: FramePt, text: Text<'package>) {
         self.slide.contents.push(SlideObject {
             source_kind: SourceKind::User,
             object: CanvasObject::Textbox(Textbox {
                 geometry: TextFramePt::new(frame),
-                preset_identifier: preset,
+                preset_identifier: text.preset(),
                 text,
             }),
             placeholder_info: None,
@@ -537,6 +543,7 @@ pub enum PackageError {
     DuplicatePlaceholder,
     ForeignLayoutPlaceholder,
     WrongPlaceholderKind,
+    MismatchedTextPreset,
     PlaceholderAlreadyFilled,
     NoSlides,
     Json(serde_json::Error),
@@ -557,6 +564,9 @@ impl fmt::Display for PackageError {
             }
             Self::WrongPlaceholderKind => {
                 f.write_str("the placeholder has a different object kind")
+            }
+            Self::MismatchedTextPreset => {
+                f.write_str("text was built with a different text-box preset")
             }
             Self::PlaceholderAlreadyFilled => {
                 f.write_str("the slide's placeholder is already filled")
@@ -683,7 +693,7 @@ mod tests {
     fn keyx_foreign_layout_placeholder_is_rejected_without_mutating_the_slide() {
         Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
             let paragraph = p.add_paragraph_preset(title_style());
-            let textbox = p.add_textbox_preset(paragraph, TextLayout::new(0.0, false).unwrap());
+            let textbox = p.add_textbox_preset(paragraph, TextLayout::measured());
             let first = p.add_layout("first").unwrap();
             let second = p.add_layout("second").unwrap();
             let title = p
@@ -707,7 +717,7 @@ mod tests {
     fn keyx_registration_and_fill_reject_duplicates_atomically() {
         Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
             let paragraph = p.add_paragraph_preset(title_style());
-            let textbox = p.add_textbox_preset(paragraph, TextLayout::new(0.0, false).unwrap());
+            let textbox = p.add_textbox_preset(paragraph, TextLayout::measured());
             let layout = p.add_layout("minimal").unwrap();
             assert!(p.add_layout("minimal").is_err());
             let frame = FramePt::new(54.0, 48.0, 852.0, 44.0).unwrap();
@@ -729,7 +739,7 @@ mod tests {
     fn keyx_title_registration_checks_the_placeholder_kind() {
         Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
             let paragraph = p.add_paragraph_preset(title_style());
-            let textbox = p.add_textbox_preset(paragraph, TextLayout::new(0.0, false).unwrap());
+            let textbox = p.add_textbox_preset(paragraph, TextLayout::measured());
             let layout = p.add_layout("minimal").unwrap();
             let frame = FramePt::new(54.0, 48.0, 852.0, 44.0).unwrap();
             let body = p
@@ -759,7 +769,7 @@ mod tests {
     fn keyx_slide_fills_each_placeholder_once_independently() {
         Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
             let paragraph = p.add_paragraph_preset(title_style());
-            let textbox = p.add_textbox_preset(paragraph, TextLayout::new(0.0, false).unwrap());
+            let textbox = p.add_textbox_preset(paragraph, TextLayout::measured());
             let layout = p.add_layout("minimal").unwrap();
             let frame = FramePt::new(54.0, 48.0, 852.0, 44.0).unwrap();
             let body = p
@@ -795,7 +805,7 @@ mod tests {
     fn keyx_fill_text_changes_the_slide_but_keeps_the_layout_prompt() {
         let bytes = Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
             let paragraph = p.add_paragraph_preset(title_style());
-            let textbox = p.add_textbox_preset(paragraph, TextLayout::new(0.0, false).unwrap());
+            let textbox = p.add_textbox_preset(paragraph, TextLayout::measured());
             let layout = p.add_layout("minimal").unwrap();
             let title = p
                 .add_title_placeholder(
@@ -834,7 +844,7 @@ mod tests {
     fn keyx_package_omits_every_optional_field_when_unset() {
         let bytes = Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
             let paragraph = p.add_paragraph_preset(title_style());
-            let textbox = p.add_textbox_preset(paragraph, TextLayout::new(0.0, false).unwrap());
+            let textbox = p.add_textbox_preset(paragraph, TextLayout::measured());
             let layout = p.add_layout("minimal").unwrap();
             let title = p
                 .add_title_placeholder(
@@ -870,7 +880,7 @@ mod tests {
         let bytes = Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
             let parent = p.add_paragraph_preset(title_style());
             let child = p.add_paragraph_preset_with_parent(parent, title_style());
-            let textbox = p.add_textbox_preset(child, TextLayout::new(0.0, false).unwrap());
+            let textbox = p.add_textbox_preset(child, TextLayout::measured());
             let layout = p.add_layout("resource probe").unwrap();
             let data = p.add_data_resource(MediaKind::Png, b"probe bytes".to_vec());
             assert!(matches!(p.data[data.index].reference.kind, MediaKind::Png));

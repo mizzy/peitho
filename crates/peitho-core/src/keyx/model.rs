@@ -352,20 +352,33 @@ pub struct TextLayout {
 }
 
 impl TextLayout {
+    /// Measurement 1's production policy; no caller-supplied layout values.
+    pub fn measured() -> Self {
+        let zero = Finite::hundredths(0);
+        Self {
+            padding: InsetsPt {
+                left: zero,
+                top: zero,
+                right: zero,
+                bottom: zero,
+            },
+            vertical_alignment: VerticalAlignment::Top,
+            shrink_to_fit: false,
+        }
+    }
+
+    #[cfg(feature = "keyx-test-support")]
     pub fn new(padding: f64, shrink_to_fit: bool) -> Result<Self, InvalidValue> {
         Self::from_edges([padding; 4], shrink_to_fit)
     }
 
     /// Left, top, right, bottom, in points. Used by the isolated Measurement 1 probe.
     #[cfg(feature = "keyx-test-support")]
-    pub fn with_edges(
-        edges: [f64; 4],
-        _: VerticalAlignment,
-        shrink_to_fit: bool,
-    ) -> Result<Self, InvalidValue> {
+    pub fn with_edges(edges: [f64; 4], shrink_to_fit: bool) -> Result<Self, InvalidValue> {
         Self::from_edges(edges, shrink_to_fit)
     }
 
+    #[cfg(feature = "keyx-test-support")]
     fn from_edges(edges: [f64; 4], shrink_to_fit: bool) -> Result<Self, InvalidValue> {
         let [left, top, right, bottom] = edges.map(|padding| {
             Finite::checked(
@@ -525,13 +538,30 @@ pub(super) enum PlaceholderKind {
 
 #[derive(Clone, Serialize)]
 pub(super) struct Text<'package> {
+    #[serde(skip)]
+    preset: PresetRef<'package, TextboxPreset>,
     pub paragraphs: Vec<Paragraph<'package>>,
 }
 
-impl Text<'_> {
+impl<'package> Text<'package> {
+    pub(super) fn new(
+        preset: PresetRef<'package, TextboxPreset>,
+        paragraphs: Vec<Paragraph<'package>>,
+    ) -> Self {
+        Self { preset, paragraphs }
+    }
+
+    pub(super) fn preset(&self) -> PresetRef<'package, TextboxPreset> {
+        self.preset
+    }
+
     #[cfg(feature = "keyx-test-support")]
-    pub(super) fn paragraphs(paragraphs: impl IntoIterator<Item = String>) -> Self {
+    pub(super) fn paragraphs(
+        preset: PresetRef<'package, TextboxPreset>,
+        paragraphs: impl IntoIterator<Item = String>,
+    ) -> Self {
         Self {
+            preset,
             paragraphs: paragraphs
                 .into_iter()
                 .map(|string| Paragraph {
@@ -545,8 +575,12 @@ impl Text<'_> {
         }
     }
 
-    pub(super) fn single(text: impl Into<String>) -> Self {
+    pub(super) fn single(
+        preset: PresetRef<'package, TextboxPreset>,
+        text: impl Into<String>,
+    ) -> Self {
         Self {
+            preset,
             paragraphs: vec![Paragraph {
                 contents: vec![Constituent::Run(TextRun {
                     string: text.into(),
@@ -645,6 +679,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn keyx_measured_text_layout_is_infallible_and_fixed() {
+        assert_eq!(
+            serde_json::to_value(TextLayout::measured()).unwrap(),
+            serde_json::json!({
+                "padding":{"left":0.0,"top":0.0,"right":0.0,"bottom":0.0},
+                "vertical_alignment":"top","shrink_to_fit":false
+            })
+        );
+    }
+
+    #[test]
     fn keyx_text_geometry_always_keeps_width_and_natural_height() {
         let frame = FramePt {
             width_valid: Some(false),
@@ -691,16 +736,27 @@ mod tests {
         for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             assert!(FramePt::new(bad, 48.0, 852.0, 44.0).is_err());
             assert!(FramePt::new(54.0, bad, 852.0, 44.0).is_err());
-            assert!(TextLayout::new(bad, false).is_err());
         }
-        assert!(TextLayout::new(-1.0, false).is_err());
-        assert!(TextLayout::new(50_000_001.0, false).is_err());
-        assert!(TextLayout::new(0.0, false).is_ok());
         for bad in [f64::NAN, f64::INFINITY, -0.01, 1.01] {
             assert!(RgbColor::new(bad, 0.0, 0.0).is_err());
             assert!(RgbColor::new(0.0, bad, 0.0).is_err());
             assert!(RgbColor::new(0.0, 0.0, bad).is_err());
         }
+    }
+
+    #[cfg(feature = "keyx-test-support")]
+    #[test]
+    fn keyx_probe_padding_is_finite_and_nonnegative() {
+        for bad in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -1.0,
+            50_000_001.0,
+        ] {
+            assert!(TextLayout::new(bad, false).is_err());
+        }
+        assert!(TextLayout::new(0.0, false).is_ok());
     }
 
     #[test]

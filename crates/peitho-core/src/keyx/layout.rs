@@ -109,7 +109,7 @@ struct LayoutBindings<'package> {
 pub(super) struct BoundLayout<'package> {
     reference: LayoutRef<'package>,
     placeholders: Vec<(Name, PlaceholderRef<'package>)>,
-    text_presets: Vec<(Name, TextPresets<'package>)>,
+    text_presets: Vec<(Name, PlaceholderRef<'package>, TextPresets<'package>)>,
 }
 
 impl<'package> LayoutBindings<'package> {
@@ -157,7 +157,7 @@ impl<'package> LayoutBindings<'package> {
                 };
                 let handle = match styles {
                     Some(styles) => {
-                        let presets = TextPresets::register(package, styles)?;
+                        let presets = TextPresets::register(package, styles);
                         let handle = package.add_text_placeholder(
                             reference,
                             presets.textbox,
@@ -165,7 +165,7 @@ impl<'package> LayoutBindings<'package> {
                             info,
                             tag,
                         )?;
-                        text_presets.push((placeholder.name.clone(), presets));
+                        text_presets.push((placeholder.name.clone(), handle, presets));
                         handle
                     }
                     None => package.add_image_placeholder(reference, frame, image, info)?,
@@ -186,15 +186,15 @@ impl<'package> LayoutBindings<'package> {
 }
 
 impl<'package> BoundLayout<'package> {
-    pub(super) fn text_presets(
+    pub(super) fn text_placeholder(
         &self,
         name: &Name,
         location: &MeasurementLocation,
-    ) -> Result<&TextPresets<'package>, LayoutError> {
+    ) -> Result<(PlaceholderRef<'package>, &TextPresets<'package>), LayoutError> {
         self.text_presets
             .iter()
-            .find(|(candidate, _)| candidate == name)
-            .map(|(_, presets)| presets)
+            .find(|(candidate, _, _)| candidate == name)
+            .map(|(_, handle, presets)| (*handle, presets))
             .ok_or_else(|| LayoutError::MissingPlaceholder {
                 location: location.clone(),
             })

@@ -435,6 +435,16 @@ impl KeyxPackage {
                     if key == "textbox" {
                         self.assert_textbox_policy(child, &location)?;
                     }
+                    if key == "run"
+                        && child["string"]
+                            .as_str()
+                            .is_some_and(|text| text.contains(['\n', '\r', '\u{000B}', '\u{2029}']))
+                    {
+                        return Err(error(
+                            &pointer(&location, "string"),
+                            "run string contains a paragraph break; use separate paragraphs or U+2028 line breaks",
+                        ));
+                    }
                     self.assert_measured_text(child, &location)?;
                 }
             }

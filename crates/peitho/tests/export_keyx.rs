@@ -29,6 +29,8 @@ fn keyx_rejects_text_owned_by_later_tasks() -> Result<(), Box<dyn Error>> {
         ("code", "task 6"),
         ("box", "task 6"),
         ("decoration", "task 6"),
+        ("bullet-color", "task 7"),
+        ("font-pair", "Issue #867"),
     ] {
         let result = fixtures::unsupported_text_package(kind);
         let error = match result {
@@ -43,7 +45,49 @@ fn keyx_rejects_text_owned_by_later_tasks() -> Result<(), Box<dyn Error>> {
             "{kind}: {error}"
         );
         assert!(error.to_string().contains(task), "{kind}: {error}");
+        if kind == "bullet-color" {
+            assert!(error.to_string().contains("bullet colors"), "{error}");
+        }
     }
+    Ok(())
+}
+
+#[test]
+fn keyx_audits_nonemitted_and_picture_fragments() -> Result<(), Box<dyn Error>> {
+    for (kind, fragment, property) in [
+        ("empty-code", "code:0", "code boxes"),
+        ("picture-decoration", "image:0", "decorations"),
+        ("picture-box", "image:0", "box style"),
+    ] {
+        let error = fixtures::unsupported_text_package(kind)
+            .map(|_| ())
+            .expect_err("lost fragment paint or code");
+        assert!(error.to_string().contains(fragment), "{kind}: {error}");
+        assert!(error.to_string().contains(property), "{kind}: {error}");
+    }
+    Ok(())
+}
+
+#[test]
+fn keyx_box_audit_matches_shape_paint_ownership() -> Result<(), Box<dyn Error>> {
+    for kind in ["unpainted-radius", "background-paint"] {
+        fixtures::unsupported_text_package(kind)?;
+    }
+    for kind in ["box", "box-border"] {
+        let error = fixtures::unsupported_text_package(kind)
+            .map(|_| ())
+            .expect_err("lost shape paint");
+        assert!(error.to_string().contains("box style"), "{kind}: {error}");
+    }
+    Ok(())
+}
+
+#[test]
+fn keyx_rejects_paragraph_breaks_at_emission() -> Result<(), Box<dyn Error>> {
+    let error = fixtures::unsupported_text_package("run-newline")
+        .map(|_| ())
+        .expect_err("emitted a paragraph break in run text");
+    assert!(error.to_string().contains("paragraph break"), "{error}");
     Ok(())
 }
 
@@ -109,9 +153,39 @@ fn keyx_checker_enforces_measured_text_invariants() -> Result<(), Box<dyn Error>
 }
 
 #[test]
+fn keyx_checker_rejects_paragraph_breaks_in_runs() -> Result<(), Box<dyn Error>> {
+    let bytes = fixtures::minimal_title_package()?;
+    for owner in ["/theme/slide_layouts/0", "/slides/0"] {
+        let path =
+            format!("{owner}/contents/0/object/textbox/text/paragraphs/0/contents/0/run/string");
+        for separator in ['\n', '\r', '\u{000B}', '\u{2029}'] {
+            let mut package = KeyxPackage::read(&bytes)?;
+            *package.main.pointer_mut(&path).unwrap() = json!(format!("first{separator}second"));
+            package.assert_probe_references_resolve()?;
+            let error = package
+                .assert_all_references_resolve()
+                .expect_err("accepted a paragraph break in a run");
+            assert!(error.to_string().contains(&path), "{error}");
+        }
+        let mut package = KeyxPackage::read(&bytes)?;
+        *package.main.pointer_mut(&path).unwrap() = json!("first\u{2028}second");
+        package.assert_all_references_resolve()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn keyx_presets_and_text_geometry() -> Result<(), Box<dyn Error>> {
     let output = fixtures::text_geometry_package()?;
     let package = KeyxPackage::read(&output.bytes)?;
+    for slide in package.main["slides"].as_array().unwrap() {
+        let tagged = package.text_placeholder(slide, "tagged")?;
+        let continuation = tagged["text"]["paragraphs"][0]["contents"][1]["run"]["string"]
+            .as_str()
+            .ok_or("hard line break lost its run")?;
+        assert_eq!(continuation, "\u{2028}first line displacement.");
+        assert!(!continuation.contains('\n'));
+    }
     package.assert_all_references_resolve()?;
     assert_eq!((package.layout_count(), package.slide_count()), (1, 4));
     let layout = package.layout_named("text-geometry")?;
@@ -300,7 +374,7 @@ fn keyx_text_property_probe() -> Result<(), Box<dyn Error>> {
             .collect::<String>(),
         "c83917dca2566db5c7bcffd49eb2237a92bdacee044f6cd6666c4e9317de30d2"
     );
-    assert_eq!((package.layout_count(), package.slide_count()), (47, 47));
+    assert_eq!((package.layout_count(), package.slide_count()), (54, 54));
     let mut texts = std::collections::BTreeSet::new();
     for (index, name) in [
         "baseline",
@@ -673,6 +747,8 @@ fn keyx_text_property_probe() -> Result<(), Box<dyn Error>> {
         "run-sparse-font",
         "mixed-script-helvetica",
         "list-free-hanging",
+        "run-line-separator",
+        "run-vertical-tab",
     ]
     .into_iter()
     .enumerate()
@@ -688,12 +764,21 @@ fn keyx_text_property_probe() -> Result<(), Box<dyn Error>> {
         let paragraph_id = &box_style["paragraph_properties"]["preset_identifier"];
         let style = package.preset_properties(paragraph_id.as_str().unwrap())?;
         match name {
-            "run-newline" => {
+            "run-newline" | "run-line-separator" | "run-vertical-tab" => {
+                let first = match name {
+                    "run-line-separator" => "first line\u{2028}second line",
+                    "run-vertical-tab" => "first line\u{000B}second line",
+                    _ => "first line\nsecond line",
+                };
                 assert_eq!(style["space_before"], 18.0);
+                assert_eq!(
+                    textbox["geometry"],
+                    package.main["slides"][41]["contents"][0]["object"]["textbox"]["geometry"]
+                );
                 assert_eq!(
                     paragraphs,
                     &json!([
-                        {"contents":[{"run":{"string":"first line\nsecond line"}}]},
+                        {"contents":[{"run":{"string":first}}]},
                         {"contents":[{"run":{"string":"third paragraph"}}]},
                     ])
                 );
@@ -736,6 +821,66 @@ fn keyx_text_property_probe() -> Result<(), Box<dyn Error>> {
                 );
             }
             _ => unreachable!(),
+        }
+    }
+    for (offset, (name, alignment)) in [
+        ("tracking-0.1", "left"),
+        ("right-indent-100", "left"),
+        ("align-center", "center"),
+        ("align-right", "right"),
+        ("align-justified", "justified"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let index = 49 + offset;
+        assert_eq!(package.main["theme"]["slide_layouts"][index]["name"], name);
+        let textbox = &package.main["slides"][index]["contents"][0]["object"]["textbox"];
+        assert_eq!(
+            textbox["geometry"],
+            package.main["slides"][0]["contents"][0]["object"]["textbox"]["geometry"]
+        );
+        let box_style =
+            package.preset_properties(textbox["preset_identifier"].as_str().unwrap())?;
+        let paragraph = package.preset_properties(
+            box_style["paragraph_properties"]["preset_identifier"]
+                .as_str()
+                .unwrap(),
+        )?;
+        assert_eq!(paragraph["alignment"], alignment);
+        let paragraphs = textbox["text"]["paragraphs"].as_array().unwrap();
+        if name == "tracking-0.1" {
+            assert_eq!(paragraph["character_properties"]["tracking"], 0.1);
+            assert_eq!(
+                paragraphs,
+                &vec![
+                    json!({"contents":[{"run":{"string":"Tracking AAAAAAAAAA"}}]}),
+                    json!({"contents":[{"run":{"string":"Tracking AAAAAAAAAA","style":{"tracking":0.0}}}]})
+                ]
+            );
+        } else {
+            let wrapping = if matches!(name, "align-center" | "align-right") {
+                assert_eq!(paragraphs.len(), 2);
+                assert_eq!(
+                    paragraphs[0]["contents"][0]["run"]["string"],
+                    format!("{name}: short line")
+                );
+                &paragraphs[1]
+            } else {
+                assert_eq!(paragraphs.len(), 1);
+                &paragraphs[0]
+            };
+            let run = &wrapping["contents"][0]["run"];
+            let string = run["string"].as_str().unwrap();
+            assert!(string.starts_with(name));
+            assert!(
+                string.len() > 330,
+                "{name}: needs at least three lines of text"
+            );
+            assert!(run.get("style").is_none());
+            if name == "right-indent-100" {
+                assert_eq!(paragraph["right_indent"], 100.0);
+            }
         }
     }
     assert_eq!(bytes, fixtures::text_probe_package()?);

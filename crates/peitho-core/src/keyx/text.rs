@@ -9,12 +9,16 @@ use crate::pptx::{
 
 use super::{
     model::{
-        Alignment, CharacterFill, CharacterProperties, Color, Constituent, Finite, InvalidValue,
-        Paragraph, ParagraphFormatting, ParagraphLineSpacing, ParagraphStyle, Property, RgbColor,
-        Text, TextLayout, TextRun,
+        Alignment, CharacterFill, CharacterProperties, Color, Constituent, Finite, Paragraph,
+        ParagraphFormatting, ParagraphLineSpacing, ParagraphStyle, Property, RgbColor, Text,
+        TextLayout, TextRun,
     },
     package::{Package, ParagraphPreset, PresetRef, TextboxPreset},
 };
+
+// Measurement 1, Keynote 16, probes 42/48/49: U+2028 breaks only the line;
+// LF and vertical tab start paragraphs and reapply space-before.
+const KEYNOTE_LINE_BREAK: &str = "\u{2028}";
 
 pub(super) fn points_from_emu(value: impl Into<i64>) -> f64 {
     value.into() as f64 / 12700.0
@@ -42,8 +46,8 @@ fn tracking(style: &TextStyle) -> Finite {
 /// Measurement 1: zero padding and top alignment keep the first line fixed.
 /// TextFramePt supplies the matching mandatory geometry: natural height and
 /// fixed width, preserving derivation's position, size and wrapping column.
-fn measured_text_layout() -> Result<TextLayout, InvalidValue> {
-    TextLayout::new(0.0, false)
+fn measured_text_layout() -> TextLayout {
+    TextLayout::measured()
 }
 
 pub(super) fn paragraph_style(style: &TextStyle) -> ParagraphStyle {
@@ -167,28 +171,22 @@ impl<'package> LevelPresets<'_, 'package> {
 }
 
 impl<'package> TextPresets<'package> {
-    pub(super) fn register(
-        package: &mut Package<'package>,
-        styles: &TextStyles,
-    ) -> Result<Self, InvalidValue> {
+    pub(super) fn register(package: &mut Package<'package>, styles: &TextStyles) -> Self {
         Self::new(package, TextDefaults::Slot(styles.clone()))
     }
 
-    fn new(package: &mut Package<'package>, defaults: TextDefaults) -> Result<Self, InvalidValue> {
+    fn new(package: &mut Package<'package>, defaults: TextDefaults) -> Self {
         let paragraph = package.add_paragraph_preset(paragraph_style(defaults.first()));
-        let textbox = package.add_textbox_preset(paragraph, measured_text_layout()?);
-        Ok(Self {
+        let textbox = package.add_textbox_preset(paragraph, measured_text_layout());
+        Self {
             textbox,
             paragraph,
             defaults,
             levels: RefCell::default(),
-        })
+        }
     }
 
-    pub(super) fn root(
-        package: &mut Package<'package>,
-        style: &TextStyle,
-    ) -> Result<Self, InvalidValue> {
+    pub(super) fn root(package: &mut Package<'package>, style: &TextStyle) -> Self {
         Self::new(package, TextDefaults::Root(style.clone()))
     }
 
@@ -293,34 +291,13 @@ fn ensure_supported(
     presets: &TextPresets<'_>,
     fragments: &[FragmentOverrides<TextContent>],
 ) -> Result<(), UnsupportedContent> {
-    use crate::pptx::{design::FontPair, measure::DecorationOwnership};
+    use crate::pptx::design::FontPair;
     for fragment in fragments {
+        ensure_fragment_supported(fragment)?;
         let reject = |content| UnsupportedContent {
             location: fragment.location().clone(),
             content,
         };
-        let box_style = fragment.box_style();
-        // An unpainted BoxInput still retains a frame; positioning already
-        // consumed that geometry. Its painting properties are checked below.
-        let _positioned_frame = box_style.frame();
-        // id/location identify the diagnostic; content().paragraphs() is traversed below.
-        let _identity = (fragment.id(), fragment.location());
-        for (present, content) in [
-            (fragment.is_code(), "code boxes (task 6)"),
-            (!fragment.decorations().is_empty(), "decorations (task 6)"),
-            (
-                box_style.fill().is_some()
-                    || box_style.border().is_some()
-                    || box_style.radius().get() != 0
-                    || box_style.corner_adjustment().get() != 0
-                    || box_style.ownership() != DecorationOwnership::Shape,
-                "box style (task 6)",
-            ),
-        ] {
-            if present {
-                return Err(reject(content));
-            }
-        }
         for paragraph in fragment.content().paragraphs() {
             let defaults = presets.defaults.style(paragraph.level());
             // Public layout defaults allow exhaustive destructuring, so a new
@@ -351,18 +328,18 @@ fn ensure_supported(
             );
             for (present, content) in [
                 (
+                    style.bullet_color().is_some() || bullet_color.is_some(),
+                    "bullet colors (task 7)",
+                ),
+                (
                     paragraph.list().is_some()
                         || style.bullet().is_some()
                         || *bullet != Bullet::None,
                     "lists and native bullets (task 7)",
                 ),
                 (
-                    style.bullet_color().is_some() || bullet_color.is_some(),
-                    "bullet colors (task 7)",
-                ),
-                (
                     latin != east_asian,
-                    "distinct Latin/East Asian font families (task 6)",
+                    "distinct Latin/East Asian font families (Issue #867)",
                 ),
             ] {
                 if present {
@@ -371,9 +348,9 @@ fn ensure_supported(
             }
             for run in paragraph.runs() {
                 let style = run.style();
-                // text/break_before are emitted verbatim; these style accessors
-                // map to task-5 properties. East Asian fonts must agree with the
-                // single retained family instead of being silently discarded.
+                // text is retained and break_before counts line breaks. These
+                // style accessors map to task-5 properties. East Asian fonts must
+                // agree with the single retained family instead of being silently discarded.
                 let _mapped = (
                     run.text(),
                     run.break_before(),
@@ -384,6 +361,10 @@ fn ensure_supported(
                     style.letter_spacing(),
                 );
                 for (present, content) in [
+                    (
+                        run.text().contains(['\n', '\r', '\u{000B}', '\u{2029}']),
+                        "paragraph breaks in run text",
+                    ),
                     (run.link().is_some(), "links (task 8)"),
                     (style.underline(), "underline (task 6)"),
                     (style.strike(), "strikethrough (task 6)"),
@@ -391,7 +372,7 @@ fn ensure_supported(
                     (style.highlight().is_some(), "highlight (task 6)"),
                     (
                         style.east_asian().unwrap_or(east_asian) != style.latin().unwrap_or(latin),
-                        "distinct Latin/East Asian font overrides (task 6)",
+                        "distinct Latin/East Asian font overrides (Issue #867)",
                     ),
                 ] {
                     if present {
@@ -404,14 +385,49 @@ fn ensure_supported(
     Ok(())
 }
 
+/// Audit paint and code even when a group emits no text or carries a picture.
+/// The private derivation fields require this complete accessor list: identity
+/// and frame locate the fragment; radius/corner adjustment matter only with
+/// Shape-owned fill or border, matching pptx::slide::fragment_decoration.
+pub(super) fn ensure_fragment_supported<C>(
+    fragment: &FragmentOverrides<C>,
+) -> Result<(), UnsupportedContent> {
+    use crate::pptx::measure::DecorationOwnership;
+    let box_style = fragment.box_style();
+    let _retained = (
+        fragment.id(),
+        box_style.radius(),
+        box_style.corner_adjustment(),
+    );
+    for (present, content) in [
+        (fragment.is_code(), "code boxes (task 6)"),
+        (!fragment.decorations().is_empty(), "decorations (task 6)"),
+        (
+            box_style.frame().is_some()
+                && box_style.ownership() == DecorationOwnership::Shape
+                && (box_style.fill().is_some() || box_style.border().is_some()),
+            "box style (task 6)",
+        ),
+    ] {
+        if present {
+            return Err(UnsupportedContent {
+                location: fragment.location().clone(),
+                content,
+            });
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn emit<'package>(
     package: &mut Package<'package>,
     presets: &TextPresets<'package>,
     fragments: &[FragmentOverrides<TextContent>],
 ) -> Result<Text<'package>, UnsupportedContent> {
     ensure_supported(presets, fragments)?;
-    Ok(Text {
-        paragraphs: fragments
+    Ok(Text::new(
+        presets.textbox,
+        fragments
             .iter()
             .flat_map(|f| f.content().paragraphs())
             .map(|paragraph| {
@@ -423,7 +439,7 @@ pub(super) fn emit<'package>(
                     .runs()
                     .iter()
                     .map(|run| {
-                        let mut string = "\n".repeat(run.break_before());
+                        let mut string = KEYNOTE_LINE_BREAK.repeat(run.break_before());
                         string.push_str(run.text());
                         Constituent::Run(TextRun {
                             string,
@@ -434,7 +450,7 @@ pub(super) fn emit<'package>(
                 Paragraph { contents, style }
             })
             .collect(),
-    })
+    ))
 }
 
 #[cfg(test)]
@@ -445,9 +461,8 @@ mod tests {
         TextSpacing, Typeface,
     };
 
-    #[test]
-    fn keyx_native_marker_levels_leave_first_line_indent_to_task_7() {
-        let base = TextStyle {
+    fn base_style() -> TextStyle {
+        TextStyle {
             font_size: FontSize::new(2400).unwrap(),
             letter_spacing: LetterSpacing::new(0).unwrap(),
             color: crate::pptx::design::RgbColor::new(17, 34, 51),
@@ -463,7 +478,41 @@ mod tests {
             indent: ParagraphIndent::default(),
             bullet: Bullet::None,
             bullet_color: None,
-        };
+        }
+    }
+
+    #[test]
+    fn keyx_text_cannot_fill_another_presets_placeholder() {
+        use super::super::model::{FramePt, SizePt};
+        Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut package| {
+            let first = TextPresets::root(&mut package, &base_style());
+            let second = TextPresets::root(&mut package, &base_style());
+            let layout = package.add_layout("binding").unwrap();
+            let placeholder = package
+                .add_title_placeholder(
+                    layout,
+                    second.textbox,
+                    FramePt::new(54.0, 48.0, 852.0, 44.0).unwrap(),
+                )
+                .unwrap();
+            let wrong = emit(&mut package, &first, &[]).unwrap();
+            let right = emit(&mut package, &second, &[]).unwrap();
+            let mut slide = package.add_slide(layout);
+            let error = slide
+                .fill_text_at(placeholder, None, wrong)
+                .expect_err("accepted text built with another slot's presets");
+            assert!(matches!(
+                error,
+                super::super::package::PackageError::MismatchedTextPreset
+            ));
+            assert!(error.to_string().contains("preset"), "{error}");
+            slide.fill_text_at(placeholder, None, right).unwrap();
+        });
+    }
+
+    #[test]
+    fn keyx_native_marker_levels_leave_first_line_indent_to_task_7() {
+        let base = base_style();
         let mut deeper = base.clone();
         deeper.font_size = FontSize::new(1800).unwrap();
         deeper.indent = ParagraphIndent::new(18 * 12700, -12 * 12700).unwrap();

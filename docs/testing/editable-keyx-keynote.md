@@ -249,6 +249,8 @@ one property, labelled with its own name. On a copy:
    written with `height_valid` false.
 4. In `text-geometry.keyx`, change the layout's text font and size and check
    that inheriting slide text follows and a keyed override keeps its own.
+5. `open` on `text-probe.keyx` must report one warning only: the missing
+   font of `family-missing`.
 
 ## Run record
 
@@ -409,9 +411,9 @@ SHA-256 `8ffffa726a9b899918e705a52d5f77024a088237a986c27aed1f63ecf04ada80`.
 ### Task 5: text presets and geometry (Measurement 1)
 
 2026-12-08, macOS 27.2.1, Keynote 16.0, Japanese UI. `text-probe.keyx`
-SHA-256 `e39a2824fa97854d10b7bd1627b1d1c339ace25f3c15d412e49a5e427d3bc641`,
+SHA-256 `87d093df43c33c18c61bf282a23f5ecda8e888efb1633f23275386f95ebc8ec0`,
 `text-geometry.keyx`
-`6cc61f5163afd66451dd91914480d1f4ed1e56063d8b3522b6b9c482effe4a8c`.
+`49bac4e1fddc0f90f6941a0f4f046fed285aa9945105d1ae7bdacde47ed6bd13`.
 
 - `open` on `text-geometry.keyx` returned 0: four slides, the no-warnings
   line.
@@ -426,6 +428,19 @@ SHA-256 `e39a2824fa97854d10b7bd1627b1d1c339ace25f3c15d412e49a5e427d3bc641`,
 - Step 4: after setting the layout's text to Courier 30 pt, the three
   inheriting slides showed Courier 30 pt in the title, body and tagged text,
   and the keyed-override title kept Hiragino Sans.
+- Step 4 was run on the earlier `text-geometry.keyx` (`6cc61f51…`), before
+  its list paragraphs were replaced; `open` was repeated on the final one.
+- `open` on `text-probe.keyx` returned 3 with exactly one warning, the
+  missing font of the `family-missing` probe. That is the expected result
+  for the probe package.
+- A review asked for more probes (slides 36–54): tracking is a fraction of
+  the font size, the right indent and the three non-left alignments behave
+  as written; family names whose
+  PostScript names differ resolved to the right faces; a run style with one
+  property changed only that property; `\n` in a run string was a paragraph
+  break and U+2028 a line break, so line breaks are now written as U+2028;
+  Japanese text in a Latin-font run is drawn in Keynote's fallback face
+  (Issue #867).
 - Not done: the vertical position against Chrome's PDF (no real deck can be
-  exported yet); the same edits by hand in the layout editor; other font
-  families and weights.
+  exported yet); the same edits by hand in the layout editor; weights other
+  than regular and bold.

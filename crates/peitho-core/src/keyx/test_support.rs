@@ -168,7 +168,6 @@ pub fn layout_probe(
 pub fn text_property_probe() -> Result<Vec<u8>, ProbeError> {
     use super::model::{
         Finite, ParagraphLineSpacing, PlaceholderDefinition, PlaceholderInfo, PlaceholderKind,
-        VerticalAlignment,
     };
     use std::io::{Cursor, Write};
 
@@ -194,12 +193,15 @@ pub fn text_property_probe() -> Result<Vec<u8>, ProbeError> {
     #[derive(Clone, Copy)]
     enum ProbeText {
         Common,
-        Newline,
+        Separated(char),
         Bold,
         Size,
         Font,
         Mixed,
         Hanging,
+        Tracking,
+        Wrapping,
+        Aligned,
     }
     use crate::pptx::design::{
         Bullet, FontPair, FontSize, LetterSpacing, LineSpacing, ParagraphIndent, TextAlignment,
@@ -220,6 +222,9 @@ pub fn text_property_probe() -> Result<Vec<u8>, ProbeError> {
         family: &'static str,
         bold: bool,
         italic: bool,
+        alignment: TextAlignment,
+        tracking: Option<Finite>,
+        right_indent: Option<Finite>,
         layout_frame: Option<FramePt>,
         slide_geometry: ProbeGeometry,
         user: bool,
@@ -239,6 +244,9 @@ pub fn text_property_probe() -> Result<Vec<u8>, ProbeError> {
         family: "Helvetica",
         bold: false,
         italic: false,
+        alignment: TextAlignment::Left,
+        tracking: None,
+        right_indent: None,
         layout_frame: None,
         slide_geometry: ProbeGeometry::RepeatLayout,
         user: false,
@@ -480,7 +488,7 @@ pub fn text_property_probe() -> Result<Vec<u8>, ProbeError> {
         Case {
             name: "run-newline",
             space_before: 1800,
-            text: ProbeText::Newline,
+            text: ProbeText::Separated('\n'),
             ..base.clone()
         },
         Case {
@@ -507,6 +515,48 @@ pub fn text_property_probe() -> Result<Vec<u8>, ProbeError> {
             name: "list-free-hanging",
             width: 240.0,
             text: ProbeText::Hanging,
+            ..base.clone()
+        },
+        Case {
+            name: "run-line-separator",
+            space_before: 1800,
+            text: ProbeText::Separated('\u{2028}'),
+            ..base.clone()
+        },
+        Case {
+            name: "run-vertical-tab",
+            space_before: 1800,
+            text: ProbeText::Separated('\u{000B}'),
+            ..base.clone()
+        },
+        Case {
+            name: "tracking-0.1",
+            tracking: Some(Finite::hundredths(10)),
+            text: ProbeText::Tracking,
+            ..base.clone()
+        },
+        Case {
+            name: "right-indent-100",
+            right_indent: Some(Finite::hundredths(10000)),
+            text: ProbeText::Wrapping,
+            ..base.clone()
+        },
+        Case {
+            name: "align-center",
+            alignment: TextAlignment::Center,
+            text: ProbeText::Aligned,
+            ..base.clone()
+        },
+        Case {
+            name: "align-right",
+            alignment: TextAlignment::Right,
+            text: ProbeText::Aligned,
+            ..base.clone()
+        },
+        Case {
+            name: "align-justified",
+            alignment: TextAlignment::Justify,
+            text: ProbeText::Wrapping,
             ..base
         },
     ]);
@@ -527,7 +577,7 @@ pub fn text_property_probe() -> Result<Vec<u8>, ProbeError> {
                     color: crate::pptx::design::RgbColor::new(17, 34, 51),
                     bold: case.bold,
                     italic: case.italic,
-                    alignment: TextAlignment::Left,
+                    alignment: case.alignment,
                     line_spacing: LineSpacing::new(case.line_pitch).expect("fixed probe pitch"),
                     space_before: TextSpacing::new(case.space_before).expect("fixed probe spacing"),
                     indent: ParagraphIndent::default(),
@@ -535,6 +585,14 @@ pub fn text_property_probe() -> Result<Vec<u8>, ProbeError> {
                     bullet_color: None,
                 };
                 let mut paragraph_style = text::paragraph_style(&style);
+                if let Some(tracking) = case.tracking {
+                    paragraph_style
+                        .character_properties
+                        .as_mut()
+                        .expect("probe character properties")
+                        .tracking = tracking.into();
+                }
+                paragraph_style.right_indent = case.right_indent.into();
                 if let Some(multiplier) = case.relative_line_spacing {
                     paragraph_style.line_spacing =
                         ParagraphLineSpacing::relative(multiplier)?.into();
@@ -543,7 +601,7 @@ pub fn text_property_probe() -> Result<Vec<u8>, ProbeError> {
                 let paragraph = package.add_paragraph_preset(paragraph_style);
                 let textbox = package.add_textbox_preset(
                     paragraph,
-                    TextLayout::with_edges(case.padding, VerticalAlignment::Top, case.shrink)?,
+                    TextLayout::with_edges(case.padding, case.shrink)?,
                 );
                 let layout = package.add_layout(case.name)?;
                 let frame =
@@ -551,21 +609,25 @@ pub fn text_property_probe() -> Result<Vec<u8>, ProbeError> {
                         .unwrap_or(FramePt::new(54.0, 96.0, case.width, case.height)?);
                 let sample = "Agjp WXYZ 0123456789 / 日本語 あいうえお 漢字";
                 let contents = if index < 22 {
-                    Text::paragraphs([
-                        format!("{}\n{sample}", case.name),
-                        format!("Second paragraph: {sample}"),
-                    ])
+                    Text::paragraphs(
+                        textbox,
+                        [
+                            format!("{}\n{sample}", case.name),
+                            format!("Second paragraph: {sample}"),
+                        ],
+                    )
                 } else {
-                    Text::paragraphs([
-                        case.name.to_owned(),
-                        sample.to_owned(),
-                        format!("Second paragraph: {sample}"),
-                    ])
+                    Text::paragraphs(
+                        textbox,
+                        [
+                            case.name.to_owned(),
+                            sample.to_owned(),
+                            format!("Second paragraph: {sample}"),
+                        ],
+                    )
                 };
                 if case.user {
-                    package
-                        .add_slide(layout)
-                        .add_textbox(frame, textbox, contents);
+                    package.add_slide(layout).add_textbox(frame, contents);
                 } else {
                     let placeholder = package.add_text_placeholder(
                         layout,
@@ -595,6 +657,12 @@ pub fn text_property_probe() -> Result<Vec<u8>, ProbeError> {
         cases: &[Case],
         paragraph_properties: &[ParagraphStyle],
     ) -> Result<Vec<u8>, PackageError> {
+        const WRAPPING_TEXT: &str = concat!(
+            "Letters and words keep this paragraph long enough to wrap in the measured text column. ",
+            "Its repeated sentences make alignment, justification and the right margin visible on several lines. ",
+            "The quick brown fox jumps over the lazy dog while another line continues across the slide. ",
+            "The final sentence leaves a short last line so the alignment difference remains easy to see."
+        );
         let mut archive = ZipArchive::new(Cursor::new(bytes))?;
         let mut main: Value = serde_json::from_reader(archive.by_name("main.json")?)?;
         let mut presets: Value = serde_json::from_reader(archive.by_name("presets.json")?)?;
@@ -636,10 +704,13 @@ pub fn text_property_probe() -> Result<Vec<u8>, ProbeError> {
             let run = |string: &str| serde_json::json!({"run":{"string":string}});
             let paragraphs = match case.text {
                 ProbeText::Common => None,
-                ProbeText::Newline => Some(serde_json::json!([
-                    {"contents":[run("first line\nsecond line")]},
-                    {"contents":[run("third paragraph")]}
-                ])),
+                ProbeText::Separated(separator) => {
+                    let first = format!("first line{separator}second line");
+                    Some(serde_json::json!([
+                        {"contents":[run(&first)]},
+                        {"contents":[run("third paragraph")]}
+                    ]))
+                }
                 ProbeText::Bold | ProbeText::Size => {
                     let delta = match case.text {
                         ProbeText::Bold => serde_json::json!({"bold":true}),
@@ -659,6 +730,17 @@ pub fn text_property_probe() -> Result<Vec<u8>, ProbeError> {
                     "contents":[run("A list-free hanging paragraph wraps across several lines so its first line starts at 6 pt and following lines start at 18 pt, without any list marker.")],
                     "style":{"preset_identifier":paragraph_id,"left_indent":18.0,"first_line_indent":6.0}
                 }])),
+                ProbeText::Tracking => Some(serde_json::json!([
+                    {"contents":[run("Tracking AAAAAAAAAA")]},
+                    {"contents":[{"run":{"string":"Tracking AAAAAAAAAA","style":{"tracking":0.0}}}]}
+                ])),
+                ProbeText::Wrapping => Some(serde_json::json!([
+                    {"contents":[run(&format!("{}: {WRAPPING_TEXT}", case.name))]}
+                ])),
+                ProbeText::Aligned => Some(serde_json::json!([
+                    {"contents":[run(&format!("{}: short line", case.name))]},
+                    {"contents":[run(&format!("{}: {WRAPPING_TEXT}", case.name))]}
+                ])),
             };
             if let Some(paragraphs) = paragraphs {
                 main["slides"][index]["contents"][0]["object"]["textbox"]["text"]["paragraphs"] =
@@ -748,6 +830,17 @@ fn emit_layout_probe<'package>(
             });
         }
     }
+    // Match the PPTX decoration walk before any group can be skipped or emitted.
+    for slot in page.slots() {
+        for group in slot.groups() {
+            for fragment in group.text_fragments() {
+                text::ensure_fragment_supported(fragment)?;
+            }
+            if let Some(fragment) = group.content_fragment() {
+                text::ensure_fragment_supported(fragment)?;
+            }
+        }
+    }
     let mut objects = Vec::new();
     for slot in page.slots() {
         let location = MeasurementLocation::Slot {
@@ -766,22 +859,19 @@ fn emit_layout_probe<'package>(
                         continue;
                     }
                     let frame = text_frame(slot.geometry(), &location)?;
+                    let (placeholder, presets) = layout.text_placeholder(slot.name(), &location)?;
                     objects.push((
                         location.clone(),
                         ProbeObject::Text {
-                            placeholder: Some(layout.placeholder(slot.name(), &location)?),
+                            placeholder: Some(placeholder),
                             frame,
-                            text: text::emit(
-                                package,
-                                layout.text_presets(slot.name(), &location)?,
-                                fragments,
-                            )?,
+                            text: text::emit(package, presets, fragments)?,
                         },
                     ));
                 }
                 SlotGroup::TextBox { fragments, frame } => {
                     if root_preset.is_none() {
-                        *root_preset = Some(TextPresets::root(package, root_style)?);
+                        *root_preset = Some(TextPresets::root(package, root_style));
                     }
                     objects.push((
                         location.clone(),
@@ -848,12 +938,7 @@ fn emit_layout_probe<'package>(
     }
     let mut slide = package.add_slide(layout.reference());
     for (location, object) in objects {
-        fill_probe_object(
-            &mut slide,
-            &location,
-            object,
-            root_preset.as_ref().map(|presets| presets.textbox),
-        )?;
+        fill_probe_object(&mut slide, &location, object)?;
     }
     Ok(())
 }
@@ -862,7 +947,6 @@ fn fill_probe_object<'package>(
     slide: &mut SlideWriter<'_, 'package>,
     location: &MeasurementLocation,
     object: ProbeObject<'package>,
-    root_preset: Option<PresetRef<'package, TextboxPreset>>,
 ) -> Result<(), ProbeError> {
     let located = |source| ProbeError::Fill {
         location: location.clone(),
@@ -884,7 +968,6 @@ fn fill_probe_object<'package>(
             frame.ok_or_else(|| ProbeError::MissingFrame {
                 location: location.clone(),
             })?,
-            root_preset.expect("free text registered its root style"),
             text,
         ),
         ProbeObject::Image {
@@ -934,13 +1017,15 @@ mod tests {
                     PlaceholderInfo::Tagged("image".into()),
                 )
                 .unwrap();
+            let paragraph = package.add_paragraph_preset(ParagraphStyle::default());
+            let text_preset = package.add_textbox_preset(paragraph, TextLayout::measured());
             let image = || ProbeObject::Image {
                 placeholder: Some(placeholder),
                 frame: None,
                 data,
             };
             let mut foreign = package.add_slide(other);
-            let error = fill_probe_object(&mut foreign, &location, image(), None).unwrap_err();
+            let error = fill_probe_object(&mut foreign, &location, image()).unwrap_err();
             assert!(
                 matches!(&error, ProbeError::Fill { location: actual, source } if actual == &location && matches!(source.as_ref(), PackageError::ForeignLayoutPlaceholder))
             );
@@ -949,14 +1034,14 @@ mod tests {
             let wrong = ProbeObject::Text {
                 placeholder: Some(placeholder),
                 frame: None,
-                text: Text::single("wrong kind"),
+                text: Text::single(text_preset, "wrong kind"),
             };
-            let error = fill_probe_object(&mut own, &location, wrong, None).unwrap_err();
+            let error = fill_probe_object(&mut own, &location, wrong).unwrap_err();
             assert!(
                 matches!(&error, ProbeError::Fill { location: actual, source } if actual == &location && matches!(source.as_ref(), PackageError::WrongPlaceholderKind))
             );
-            fill_probe_object(&mut own, &location, image(), None).unwrap();
-            let error = fill_probe_object(&mut own, &location, image(), None).unwrap_err();
+            fill_probe_object(&mut own, &location, image()).unwrap();
+            let error = fill_probe_object(&mut own, &location, image()).unwrap_err();
             assert!(
                 matches!(&error, ProbeError::Fill { location: actual, source } if actual == &location && matches!(source.as_ref(), PackageError::PlaceholderAlreadyFilled))
             );
