@@ -9,7 +9,7 @@ and creates another for each background preparation.
 
 In a measured 126-page deck with 383 `@font-face` rules, each forced layout
 after style insertion/removal took 116.6 ms, versus 5.9 ms when adding/removing
-the same universal rule inside an existing layer with CSSOM. Export took 119 s;
+the same universal rule inside an existing layer with CSSOM. Export took 119 s with the released binary (117 s in a build with timing logs);
 about 75 s was attributed to these layouts. A connection between the cost and
 `@font-face` processing is an unverified inference, not an established cause.
 
@@ -67,25 +67,48 @@ reusing its fixture, capture API, geometry, and CSSOM helpers; then implement.
 - Verify native jsdom layer insertRule/deleteRule support. Report any missing
   capability; do not weaken production code or introduce a new CSSOM shim.
 
-## Gates for this run
+## Gates
 
-Run in packages/peitho-present: `npm run build && npm test && npm run typecheck`.
-Then regenerate the committed measurement fixture from the repository root:
-
-```sh
-UPDATE_PPTX_MEASURE_FIXTURE=1 CARGO_TARGET_DIR=/private/tmp/peitho-issue-869-target cargo test -p peitho-core --lib render::tests::pptx_measure_document_fixture_matches_rust_output -- --exact
-```
-
-Inspect generated bundle/fixture diffs and confirm unrelated bundles and wire
-bindings remain unchanged. Every Cargo command uses that one target directory.
-Do not commit or copy the repository. The full repository pre-commit gates
-remain in CLAUDE.md; this run does not claim those broader gates passed.
-Chrome/export E2E, ignored browser tests, and scripts/pptx-e2e.sh are explicitly
-excluded. Do not edit docs/testing/editable-pptx-powerpoint.md or update its hash:
-PowerPoint attestation is expected to fail until a human reruns its checklist.
+The gates in CLAUDE.md apply. The change touches sources hashed by
+`pptx_powerpoint_attestation`, so that test fails until the PowerPoint
+acceptance checklist has been rerun and its record rewritten.
 
 ## Known difference
 
-The capture element now stays in head after measurement, including after probe
-cleanup and raster restore. Its nextSibling is recorded once at creation rather
-than once per style insertion. Temporary rules still leave at the same points.
+The capture element stays in head from its first use to the end of the
+document's life, also while its layer holds no rules. Its position is checked
+as before: the next sibling is recorded when a group enters an empty layer and
+compared while the layer holds rules. While the layer is empty the sibling is
+not compared, because no capture element existed in that state before. The
+element itself (connected, parent, text, attribute, enabled sheet, one layer
+block) is checked on every geometry check and before every insert.
+
+## As built (measured 2026-12-08)
+
+Same machine and Chrome, release builds with timing logs, one run each. The
+real deck has 126 pages.
+
+| Stage | Before | After |
+|---|---|---|
+| Measurement call | 48.4 s | 2.7 s |
+| `prepareBackground` (126) | 18.4 s | 0.45 s |
+| Capture in total (probes, 26 rasters, 126 backgrounds) | 64.7 s | 38.3 s |
+| Background screenshots (126) | 31.9 s | 30.7 s |
+| Whole export | 117 s | 46 s |
+
+What remains is mostly the screenshots (0.25 s per page), which this change
+does not touch.
+
+Output comparison, before against after:
+
+- Eleven matrix decks from `examples/` and `peitho-tour`: every `.pptx` is
+  byte-identical.
+- The real deck: 482 of 487 package entries are byte-identical. The other five
+  (two cover backgrounds, two raster pictures and the XML of the slide that
+  holds one of them) differ between any two runs of the unchanged exporter too
+  (five baseline runs, five different results). The cover runs an infinite CSS
+  animation, and the two pictures are drawn by a layout script that uses random
+  strokes. The values after the change lie inside the range the baseline runs
+  show.
+- `examples/live-showcase` also differs between two baseline runs in one image
+  (CSS animation); the run after the change happened to match the first one.

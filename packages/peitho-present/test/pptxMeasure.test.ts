@@ -1030,7 +1030,7 @@ it("a dropped inner capture rule is a located error", async () => {
   });
   expect(() => api.preparePptxBackground(document, { key: "intro", step: 3 }))
     .toThrow("PptxCaptureDomError: page intro step 3: capture stylesheet rule count differs; a rule did not parse or was blocked");
-  expectEmptyCaptureSheet();
+  expect(document.head.querySelector("style[data-peitho-pptx-capture]")).toBeNull();
 });
 
 it("persistent capture sheet adds one head node and removes none across probes, raster and background", async () => {
@@ -1080,6 +1080,80 @@ it("persistent capture sheet is reused by a second successful measurement on the
   expectEmptyCaptureSheet();
   expect(() => api.preparePptxBackground(document, { key: "intro", step: 3 })).not.toThrow();
 });
+
+it.each(["insert sibling", "remove original sibling"].flatMap(change =>
+  ["after measurement", "after raster restore"].map(when => ({ change, when }))))(
+  "persistent capture sheet accepts $change while empty $when", async ({ change, when }) => {
+    const browser = layout();
+    const slide = fixture(`<div data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0" data-peitho-pptx-raster>Card</div>`);
+    slide.setAttribute("data-peitho-page-number", "3");
+    browser.pseudos.set(slide, { "::after": numberStyle });
+    browser.pseudos.set(slide.querySelector("div")!, { "::before": { content: '"card"' } });
+    const original = document.createElement("meta");
+    const inserted = document.createElement("meta");
+    document.head.prepend(original);
+    try {
+      const api = await captureApi();
+      await api.measurePptx(document);
+      const node = captureStyle();
+      expect(node.nextSibling).toBe(original);
+      if (when === "after raster restore") {
+        api.isolatePptxRaster(document, { key: "intro", step: 3, fragment: "body:0" });
+        api.restorePptxRaster(document);
+      }
+      expectEmptyCaptureSheet();
+      if (change === "insert sibling") node.after(inserted);
+      else original.remove();
+      api.isolatePptxRaster(document, { key: "intro", step: 3, fragment: "body:0" });
+      expect(captureLayer().cssRules.length).toBeGreaterThan(0);
+      api.restorePptxRaster(document);
+      expectEmptyCaptureSheet();
+      api.preparePptxBackground(document, { key: "intro", step: 3 });
+      expect(captureStyle()).toBe(node);
+      expect(captureLayer().cssRules.length).toBeGreaterThan(0);
+    } finally {
+      original.remove();
+      inserted.remove();
+    }
+  });
+
+it("persistent capture sheet rejects a different sibling after background preparation", async () => {
+  const browser = layout();
+  const slide = fixture(`<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">Text</p>`);
+  browser.pseudos.set(slide.querySelector("p")!, { "::after": { content: '"decoration"' } });
+  const api = await captureApi();
+  const capture = await import("../src/pptxCapture");
+  const guards = vi.spyOn(capture, "recordCaptureGuard");
+  await api.measurePptx(document);
+  const page = guards.mock.calls[0][0];
+  api.preparePptxBackground(document, { key: "intro", step: 3 });
+  expect(captureLayer().cssRules.length).toBeGreaterThan(0);
+  const sibling = document.createElement("meta");
+  captureStyle().after(sibling);
+  try {
+    expect(() => capture.checkCaptureGeometry(page)).toThrow(
+      "PptxCaptureDomError: page intro step 3: injected capture stylesheet changed");
+  } finally {
+    sibling.remove();
+  }
+});
+
+it.each(["disabled sheet", "moved node", "edited text"])(
+  "persistent capture sheet rejects %s before a second measurement probe inserts rules", async target => {
+    const browser = layout();
+    const slide = fixture("");
+    slide.setAttribute("data-peitho-page-number", "3");
+    browser.pseudos.set(slide, { "::after": numberStyle });
+    const api = await captureApi();
+    await api.measurePptx(document);
+    expectEmptyCaptureSheet();
+    const node = captureStyle();
+    if (target === "disabled sheet") node.sheet!.disabled = true;
+    if (target === "moved node") document.body.append(node);
+    if (target === "edited text") node.textContent += " ";
+    await expect(api.measurePptx(document)).rejects.toThrow(
+      "PptxCaptureDomError: page intro step 3: injected capture stylesheet changed");
+  });
 
 it("persistent capture sheet stays lazy when no operation needs rules", async () => {
   layout();
@@ -1140,12 +1214,14 @@ it.each(["missing sheet", "missing layer", "extra top-level rule", "wrong groupi
     const slide = fixture(`<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">Text</p>`);
     browser.pseudos.set(slide.querySelector("p")!, { "::after": { content: '"keep"' } });
     const api = await captureApi();
+    const capture = await import("../src/pptxCapture");
+    const guards = vi.spyOn(capture, "recordCaptureGuard");
     await api.measurePptx(document);
+    const page = guards.mock.calls[0][0];
     const prepend = document.head.prepend.bind(document.head);
-    let node: HTMLStyleElement | undefined;
     vi.spyOn(document.head, "prepend").mockImplementation((...nodes) => {
       prepend(...nodes);
-      node = nodes[0] as HTMLStyleElement;
+      const node = nodes[0] as HTMLStyleElement;
       const sheet = node.sheet!;
       if (target === "missing sheet") vi.spyOn(node, "sheet", "get").mockReturnValue(null);
       if (target === "missing layer") sheet.deleteRule(0);
@@ -1155,14 +1231,12 @@ it.each(["missing sheet", "missing layer", "extra top-level rule", "wrong groupi
         sheet.insertRule("@media all {}", 0);
       }
     });
-    try {
-      expect(() => api.preparePptxBackground(document, { key: "intro", step: 3 }))
-        .toThrow("PptxCaptureDomError: page intro step 3: capture stylesheet rule count differs; a rule did not parse or was blocked");
-      expect(Array.from(node!.sheet?.cssRules ?? []).filter(rule => "cssRules" in rule)
-        .flatMap(rule => Array.from((rule as CSSGroupingRule).cssRules))).toEqual([]);
-    } finally {
-      node?.remove();
-    }
+    expect(() => api.preparePptxBackground(document, { key: "intro", step: 3 }))
+      .toThrow("PptxCaptureDomError: page intro step 3: capture stylesheet rule count differs; a rule did not parse or was blocked");
+    expect(document.head.querySelector("style[data-peitho-pptx-capture]")).toBeNull();
+    // Inspect the registry independently of the operation's terminal error.
+    document.documentElement.removeAttribute(capture.ERROR);
+    expect(() => capture.checkCaptureGeometry(page)).not.toThrow();
   });
 
 it.each(["unparsable rule", "dropped rule", "extra rule", "throw after insert"])(

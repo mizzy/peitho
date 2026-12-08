@@ -552,7 +552,7 @@ var PeithoPptxMeasure = (() => {
   var CaptureSheet = class {
     node;
     parent;
-    next;
+    next = null;
     layer;
     expected = [];
     constructor(doc) {
@@ -561,10 +561,10 @@ var PeithoPptxMeasure = (() => {
       this.node.textContent = CAPTURE_SHEET_TEXT;
       this.parent = doc.head;
       this.parent.prepend(this.node);
-      this.next = this.node.nextSibling;
     }
     insert(rules) {
       const group = { sheet: this, rules: [] };
+      const firstInsert = this.layer === void 0;
       let before;
       try {
         const parsed = this.node.sheet?.cssRules;
@@ -575,6 +575,7 @@ var PeithoPptxMeasure = (() => {
         this.layer ??= layer;
         if (layer !== this.layer) throw new Error(CAPTURE_RULE_COUNT_ERROR);
         before = new Set(Array.from(layer.cssRules));
+        if (!this.expected.length) this.next = this.node.nextSibling;
         rules.forEach((text, index) => {
           const rule = layer.cssRules[layer.insertRule(text, index)];
           group.rules.push({ rule, text: rule.cssText });
@@ -590,6 +591,7 @@ var PeithoPptxMeasure = (() => {
           if (!before.has(this.layer.cssRules[index])) this.layer.deleteRule(index);
         }
       }
+      if (firstInsert) this.node.remove();
       throw new Error(CAPTURE_RULE_COUNT_ERROR);
     }
     remove(group) {
@@ -603,7 +605,7 @@ var PeithoPptxMeasure = (() => {
     check() {
       try {
         const sheet = this.node.sheet;
-        if (!this.node.isConnected || this.node.parentNode !== this.parent || this.node.nextSibling !== this.next || this.node.textContent !== CAPTURE_SHEET_TEXT || this.node.attributes.length !== 1 || this.node.getAttribute("data-peitho-pptx-capture") !== "" || !sheet || sheet.disabled || sheet.cssRules.length !== 1 || sheet.cssRules[0] !== this.layer) return false;
+        if (!this.node.isConnected || this.node.parentNode !== this.parent || this.expected.length > 0 && this.node.nextSibling !== this.next || this.node.textContent !== CAPTURE_SHEET_TEXT || this.node.attributes.length !== 1 || this.node.getAttribute("data-peitho-pptx-capture") !== "" || !sheet || sheet.disabled || sheet.cssRules.length !== 1 || sheet.cssRules[0] !== this.layer) return false;
         const rules = this.layer.cssRules;
         return rules.length === this.expected.length && this.expected.every(({ rule, text }, index) => rules[index] === rule && rules[index].cssText === text);
       } catch {
@@ -614,9 +616,14 @@ var PeithoPptxMeasure = (() => {
   function stylesheet(page, rules) {
     const doc = page.slide.ownerDocument;
     let sheet = captureSheets.get(doc);
-    if (!sheet) captureSheets.set(doc, sheet = new CaptureSheet(doc));
+    if (sheet && !sheet.check()) {
+      fail("PptxCaptureDomError", `${pageLabel(page)}: injected capture stylesheet changed`);
+    }
+    if (!sheet) sheet = new CaptureSheet(doc);
     try {
-      return sheet.insert(rules);
+      const group = sheet.insert(rules);
+      captureSheets.set(doc, sheet);
+      return group;
     } catch {
       fail("PptxCaptureDomError", `${pageLabel(page)}: ${CAPTURE_RULE_COUNT_ERROR}`);
     }

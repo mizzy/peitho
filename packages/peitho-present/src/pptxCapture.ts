@@ -367,7 +367,7 @@ type RuleGroup = { sheet: CaptureSheet; rules: CaptureRule[] };
 class CaptureSheet {
   private readonly node: HTMLStyleElement;
   private readonly parent: HTMLHeadElement;
-  private readonly next: Node | null;
+  private next: Node | null = null;
   private layer?: CSSGroupingRule;
   private expected: CaptureRule[] = [];
 
@@ -379,11 +379,11 @@ class CaptureSheet {
     this.node.textContent = CAPTURE_SHEET_TEXT;
     this.parent = doc.head;
     this.parent.prepend(this.node);
-    this.next = this.node.nextSibling;
   }
 
   insert(rules: string[]): RuleGroup {
     const group: RuleGroup = { sheet: this, rules: [] };
+    const firstInsert = this.layer === undefined;
     let before: Set<CSSRule> | undefined;
     try {
       const parsed = this.node.sheet?.cssRules;
@@ -394,6 +394,8 @@ class CaptureSheet {
       this.layer ??= layer;
       if (layer !== this.layer) throw new Error(CAPTURE_RULE_COUNT_ERROR);
       before = new Set(Array.from(layer.cssRules));
+      // With no active rules, the old capture nodes were absent from head.
+      if (!this.expected.length) this.next = this.node.nextSibling;
       // New style nodes used to be prepended, placing newer groups before older
       // ones in document order. Insert at the start, keeping each group's order.
       rules.forEach((text, index) => {
@@ -412,6 +414,7 @@ class CaptureSheet {
         if (!before.has(this.layer.cssRules[index])) this.layer.deleteRule(index);
       }
     }
+    if (firstInsert) this.node.remove();
     throw new Error(CAPTURE_RULE_COUNT_ERROR);
   }
 
@@ -427,7 +430,8 @@ class CaptureSheet {
   check(): boolean {
     try {
       const sheet = this.node.sheet;
-      if (!this.node.isConnected || this.node.parentNode !== this.parent || this.node.nextSibling !== this.next
+      if (!this.node.isConnected || this.node.parentNode !== this.parent
+        || (this.expected.length > 0 && this.node.nextSibling !== this.next)
         || this.node.textContent !== CAPTURE_SHEET_TEXT || this.node.attributes.length !== 1
         || this.node.getAttribute("data-peitho-pptx-capture") !== "" || !sheet || sheet.disabled
         || sheet.cssRules.length !== 1 || sheet.cssRules[0] !== this.layer) return false;
@@ -443,8 +447,15 @@ class CaptureSheet {
 function stylesheet(page: RecordedPage, rules: string[]): RuleGroup {
   const doc = page.slide.ownerDocument;
   let sheet = captureSheets.get(doc);
-  if (!sheet) captureSheets.set(doc, sheet = new CaptureSheet(doc));
-  try { return sheet.insert(rules); }
+  if (sheet && !sheet.check()) {
+    fail("PptxCaptureDomError", `${pageLabel(page)}: injected capture stylesheet changed`);
+  }
+  if (!sheet) sheet = new CaptureSheet(doc);
+  try {
+    const group = sheet.insert(rules);
+    captureSheets.set(doc, sheet);
+    return group;
+  }
   catch {
     fail("PptxCaptureDomError", `${pageLabel(page)}: ${CAPTURE_RULE_COUNT_ERROR}`);
   }
