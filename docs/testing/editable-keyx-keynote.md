@@ -294,6 +294,27 @@ On copies of `lists.keyx` and `text-probe.keyx`, export the slide images:
 2. Probe slides 70–83: read the label and text columns from the pixels and
    compare them with the plan's Task 7 **Measured** table.
 
+## Task 8: hyperlinks
+
+```sh
+KEYX_ARTIFACT_DIR=.screenshots/keyx \
+  cargo test -p peitho --test export_keyx keyx_links -- --exact --nocapture
+KEYX_ARTIFACT_DIR=.screenshots/keyx \
+  cargo test -p peitho --test export_keyx keyx_task8_link_probes -- --exact --nocapture
+scripts/keyx-keynote-check.sh open .screenshots/keyx/links.keyx .screenshots/keyx/links-open
+```
+
+On copies of `links.keyx` and `text-probe.keyx`:
+
+1. Export each document from Keynote as PDF and list the link annotations
+   per page. They must equal the `hyperlink` targets in the package's
+   `main.json`, string for string, on the same slides.
+2. Export the slide images. Probe slide 84 is blue and underlined, slide 85
+   looks like its surrounding text, slide 89 shows two differently styled
+   links.
+3. Click an HTTP(S), a `mailto:` and a `tel:` link in Keynote and check what
+   opens. If this cannot be done, record it as not done.
+
 ## Run record
 
 ### Task 1: minimal package
@@ -524,3 +545,20 @@ SHA-256 `87d093df43c33c18c61bf282a23f5ecda8e888efb1633f23275386f95ebc8ec0`,
   final files, measured again in full.
 - Not done: comparison with Chrome's PDF (synthetic fixture geometry);
   editing a list in Keynote's UI.
+
+### Task 8: hyperlinks
+
+2026-12-09, macOS 27.2.1, Keynote 16.0, Japanese UI. `links.keyx` SHA-256
+`bd641b8de8a90655d81e7fbcd5e794d8ae6d5f3f4754afea8595a6e7efef2e50`,
+`text-probe.keyx`
+`fe72a1f28be07534ce6277fd2a3a8904dc0ac88aecd0bbfe7bc90cabd87ddb5e`.
+
+- `open` on `links.keyx` returned 0: eleven slides, the no-warnings line.
+- Step 1 passed: 26 of 26 targets in `links.keyx` and 7 of 7 in the probe
+  slides came back unchanged in Keynote's PDF export.
+- Step 2 passed by eye. An unstyled link got no link colour or underline
+  from Keynote.
+- Step 3 was not done: clicking needs UI scripting, which needs an
+  accessibility permission. The targets were inspected through step 1 only.
+- The first slide of `links.keyx` overlaps some lines; its geometry is the
+  synthetic pptx links fixture and was not compared with Chrome.

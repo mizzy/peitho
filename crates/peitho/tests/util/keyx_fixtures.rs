@@ -38,7 +38,227 @@ pub fn completed_packages() -> Result<Vec<Vec<u8>>> {
         text_geometry_package()?.bytes,
         text_differences_package()?.bytes,
         lists_package()?.bytes,
+        links_package()?.bytes,
     ])
+}
+
+const LINKS_LAYOUT: &str = r#"<section><slot name="title" accepts="inline" arity="1"></slot><slot name="body" accepts="blocks" arity="0..*"></slot><slot name="code" accepts="code" arity="0..*"></slot><slot name="image" accepts="image" arity="0..*"></slot></section>"#;
+const LINK_PROBE_LAYOUT: &str =
+    r#"<section><slot name="body" accepts="blocks" arity="1"></slot></section>"#;
+pub const LINK_PROBES: [(&str, &str); 7] = [
+    ("link-http-styled", "http://example.com/"),
+    ("link-inherited", "https://example.com/inherited"),
+    ("link-mailto", "mailto:speaker@example.com"),
+    ("link-tel", "tel:+1234"),
+    (
+        "link-encoded-unicode",
+        "https://example.com/%2f/\u{2603}?q=\u{96ea}&encoded=%E2%9C%93",
+    ),
+    ("link-adjacent-styles", "https://example.com/styled"),
+    ("link-numbered-item", "https://example.com/list"),
+];
+pub const ENCODED_UNICODE_URL: &str =
+    "https://example.com/%2f/%E2%98%83?q=%E9%9B%AA&encoded=%E2%9C%93";
+
+/// Project the existing PPTX links fixture onto completed Keynote content.
+/// Keep its URL probes, classified plain links, list and code links; tables
+/// remain an explicit negative control until Task 9.
+fn links_input(table: bool) -> Result<(String, Vec<Value>)> {
+    use crate::source_support as m;
+    let mut source = m::links_numbers_notes_source(false)
+        .replace("page_numbers: current_of_total\n", "")
+        .replace("<!-- {\"page_number\":false} -->", "")
+        .replace("<!-- First <&> note\n\nSecond note -->", "")
+        .replace("<!-- Hidden notes -->", "");
+    let mut measured = serde_json::to_value(m::links_numbers_notes(false))?;
+    if !table {
+        let start = source
+            .find("| Link |")
+            .ok_or("missing shared links table")?;
+        let end = source[start..]
+            .find("\n\n- ")
+            .ok_or("missing shared links list")?
+            + start;
+        source.replace_range(start..end, "");
+    }
+    for page in measured["pages"].as_array_mut().unwrap() {
+        page["pageNumber"] = Value::Null;
+        if !table {
+            let fragments = page["slots"][1]["fragments"].as_array_mut().unwrap();
+            fragments.retain(|f| f["content"]["kind"] != "table");
+            for (index, fragment) in fragments.iter_mut().enumerate() {
+                fragment["id"] = json!(format!("body:{index}"));
+            }
+        }
+    }
+    Ok((source, measured["pages"].as_array().unwrap().clone()))
+}
+
+fn link_run(text: &str, href: Option<&str>) -> Value {
+    let mut run = crate::source_support::run(text);
+    run["style"]["fontFamily"] = json!("Helvetica");
+    run["style"]["sizePx"] = json!(32);
+    run["style"]["color"] = crate::source_support::color(0, 0, 0, 1.0);
+    run["href"] = json!(href);
+    run
+}
+
+fn link_probe_cases() -> Vec<(&'static str, String, Value)> {
+    use crate::source_support as m;
+    LINK_PROBES
+        .into_iter()
+        .enumerate()
+        .map(|(index, (name, href))| {
+            let mut run = link_run("click here", Some(href));
+            if matches!(index, 0 | 5) {
+                run["style"]["color"] = m::color(0, 0, 255, 1.0);
+                run["style"]["underline"] = json!(true);
+            }
+            let mut runs = vec![link_run(&format!("{name}: "), None), run];
+            if index == 5 {
+                let mut second = link_run(" then here", Some(href));
+                second["style"]["color"] = m::color(255, 0, 0, 1.0);
+                second["style"]["bold"] = json!(true);
+                runs.push(second);
+            }
+            let mut paragraph = if index == 6 {
+                let mut item = m::item("", 0, true, Some(1));
+                item["marginLeftPx"] = json!(32);
+                item["list"]["hangingPx"] = json!(32);
+                item["list"]["marker"]["color"] = m::color(0, 0, 0, 1.0);
+                item
+            } else {
+                m::paragraph("")
+            };
+            paragraph["linePitchPx"] = json!(40);
+            paragraph["runs"] = json!(runs);
+            let source = format!(
+                "<!-- {{\"key\":\"{name}\",\"layout\":\"{name}\"}} -->\n{}{}: [{}](<{href}>)\n",
+                if index == 6 { "1. " } else { "" },
+                name,
+                if index == 5 {
+                    "click here then here"
+                } else {
+                    "click here"
+                }
+            );
+            (name, source, paragraph)
+        })
+        .collect()
+}
+
+pub fn links_source() -> Result<String> {
+    let (source, _) = links_input(false)?;
+    Ok(extend_links_input(source, Vec::new()).0)
+}
+
+fn extend_links_input(mut source: String, mut pages: Vec<Value>) -> (String, Vec<Value>) {
+    use crate::source_support as m;
+    // One authored link spans two counted hard breaks. Every run piece keeps
+    // its target, while the two U+2028 characters must stay outside the fields.
+    let mut after = link_run("after", Some("https://example.com/break"));
+    after["breakBefore"] = json!(2);
+    after["style"]["underline"] = json!(true);
+    let mut breaks = m::paragraph("");
+    breaks["linePitchPx"] = json!(40);
+    breaks["runs"] = json!([link_run("before", Some("https://example.com/break")), after]);
+    let mut cases = vec![("link-break", "<!-- {\"key\":\"link-break\",\"layout\":\"link-break\"} -->\n[before\\\n\\\nafter](https://example.com/break)\n".to_owned(), breaks)];
+    cases.extend(link_probe_cases());
+    for (name, case_source, paragraph) in cases {
+        source.push_str("\n---\n\n");
+        source.push_str(&case_source);
+        let mut slot = m::slot(
+            "body",
+            vec![m::fragment(
+                "body:0",
+                json!({"kind":"text","paragraphs":[paragraph]}),
+            )],
+        );
+        let frame = json!({"x":72,"y":128,"w":1136,"h":320});
+        slot["frame"] = frame.clone();
+        slot["fragments"][0]["rect"] = frame;
+        pages.push(json!({"key":name,"step":0,"rootStyle":m::root_style(),"pageNumber":null,"slots":[slot]}));
+    }
+    (source, pages)
+}
+
+fn links_package_from(source: String, pages: Vec<Value>) -> Result<ProbeOutput> {
+    let (source, pages) = extend_links_input(source, pages);
+    let mut layouts = vec![
+        ("measurement", LINKS_LAYOUT),
+        ("link-break", LINK_PROBE_LAYOUT),
+    ];
+    layouts.extend(LINK_PROBES.map(|(name, _)| (name, LINK_PROBE_LAYOUT)));
+    text_package_from_measurement(&source, &layouts, pages)
+}
+
+pub fn links_package() -> Result<ProbeOutput> {
+    let (source, pages) = links_input(false)?;
+    links_package_from(source, pages)
+}
+
+pub fn empty_link_package(break_before: usize) -> Result<ProbeOutput> {
+    let (source, mut pages) = links_input(false)?;
+    let runs = pages[0]["slots"][1]["fragments"][0]["content"]["paragraphs"][0]["runs"]
+        .as_array_mut()
+        .unwrap();
+    let mut empty = runs[0].clone();
+    empty["text"] = json!("");
+    empty["breakBefore"] = json!(break_before);
+    empty["style"]["underline"] = json!(true);
+    runs.push(empty);
+    links_package_from(source, pages)
+}
+
+pub fn links_table_package() -> Result<ProbeOutput> {
+    let (source, pages) = links_input(true)?;
+    links_package_from(source, pages)
+}
+
+pub fn list_link_package(href: &str) -> Result<ProbeOutput> {
+    let (source, mut pages) = links_input(false)?;
+    pages[0]["slots"][1]["fragments"][1]["content"]["paragraphs"][0]["runs"][0]["href"] =
+        json!(href);
+    links_package_from(source.replace("(tel:+1234)", &format!("({href})")), pages)
+}
+
+pub fn invalid_link_package(href: &str, cell: bool) -> Result<ProbeOutput> {
+    let (source, mut pages) = links_input(cell)?;
+    let run = if cell {
+        &mut pages[0]["slots"][1]["fragments"][1]["content"]["rows"][1]["cells"][0]["paragraphs"][0]
+            ["runs"][0]
+    } else {
+        &mut pages[0]["slots"][1]["fragments"][0]["content"]["paragraphs"][0]["runs"][0]
+    };
+    run["href"] = json!(href);
+    links_package_from(source, pages)
+}
+
+pub fn expected_external_urls() -> Vec<&'static str> {
+    let mut targets: Vec<_> = crate::source_support::URL_PROBES
+        .into_iter()
+        .map(|(_, encoded)| encoded)
+        .collect();
+    targets.extend([
+        "mailto:speaker@example.com",
+        crate::source_support::URL_PROBES[0].1,
+        "tel:+1234",
+        "https://example.com/later",
+        "https://example.com/code",
+        "https://example.com/break",
+        "https://example.com/break",
+    ]);
+    for (index, (_, href)) in LINK_PROBES.into_iter().enumerate() {
+        targets.push(if index == 4 {
+            ENCODED_UNICODE_URL
+        } else {
+            href
+        });
+        if index == 5 {
+            targets.push(href);
+        }
+    }
+    targets
 }
 
 pub fn lists_source() -> String {
@@ -414,7 +634,6 @@ pub fn unsupported_text_package(kind: &str) -> Result<ProbeOutput> {
     };
     let source = match kind {
         "list" | "bullet-color" => "# Test\n\n- Text.\n",
-        "link" => "# Test\n\n[Text.](https://example.com/)\n",
         "break-highlight" | "break-underline" | "break-strike" => "# Test\n\nfirst  \nsecond\n",
         "code" => "# Test\n\n```rust\nlet x = 1;\n```\n",
         "empty-code" => "# Test\n\nBefore.\n\n```\n```\n",
@@ -432,7 +651,6 @@ pub fn unsupported_text_package(kind: &str) -> Result<ProbeOutput> {
     };
     let run = &mut paragraph["runs"][0];
     match kind {
-        "link" => run["href"] = json!("https://example.com/"),
         "underline" => run["style"]["underline"] = json!(true),
         "strike" => run["style"]["strike"] = json!(true),
         "baseline" => run["style"]["baselineShift"] = json!("super"),
@@ -774,11 +992,97 @@ pub fn text_geometry_package() -> Result<ProbeOutput> {
 }
 
 pub fn text_probe_package() -> Result<Vec<u8>> {
+    append_link_probes(&task7_text_probe_package()?)
+}
+
+pub fn task7_text_probe_package() -> Result<Vec<u8>> {
     text_probe_package_with_lists(true)
 }
 
 pub fn task6_text_probe_package() -> Result<Vec<u8>> {
     text_probe_package_with_lists(false)
+}
+
+/// Copy the seven completed production text boxes, rebasing only registered
+/// preset identities. The first 83 slides, layouts and presets stay untouched.
+fn append_link_probes(bytes: &[u8]) -> Result<Vec<u8>> {
+    fn import_presets(value: &mut Value, source: &KeyxPackage, presets: &mut Value) -> Result<()> {
+        match value {
+            Value::Object(object) => {
+                for (key, child) in object {
+                    if matches!(key.as_str(), "preset_identifier" | "parent_identifier") {
+                        let id = child
+                            .as_str()
+                            .ok_or("missing production preset identifier")?;
+                        let imported_id = format!("text-probe-links-{id}");
+                        if !presets
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|p| p["identifier"] == imported_id)
+                        {
+                            let mut preset = source.preset(id)?.clone();
+                            preset["identifier"] = json!(imported_id);
+                            import_presets(&mut preset, source, presets)?;
+                            presets.as_array_mut().unwrap().push(preset);
+                        }
+                        *child = json!(imported_id);
+                    } else {
+                        import_presets(child, source, presets)?;
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for child in items {
+                    import_presets(child, source, presets)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    let production = KeyxPackage::read(&links_package()?.bytes)?;
+    let mut archive = ZipArchive::new(Cursor::new(bytes))?;
+    let mut main: Value = serde_json::from_reader(archive.by_name("main.json")?)?;
+    let mut presets: Value = serde_json::from_reader(archive.by_name("presets.json")?)?;
+    for (index, (name, _)) in LINK_PROBES.into_iter().enumerate() {
+        let number = 84 + index;
+        let production_layout = &production.layout_named(name)?["identifier"];
+        let slide = production.main["slides"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| &s["layout"] == production_layout)
+            .ok_or("missing production link probe")?;
+        let mut textbox = slide["contents"][0]["object"]["textbox"].clone();
+        import_presets(&mut textbox, &production, &mut presets)?;
+        let layout = format!("text-probe-layout-{number}");
+        main["theme"]["slide_layouts"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"identifier":layout,"name":name,"contents":[]}));
+        main["slides"].as_array_mut().unwrap().push(json!({
+            "identifier":format!("text-probe-slide-{number}"),"layout":layout,
+            "contents":[{"source_kind":"user","object":{"textbox":textbox}}],
+        }));
+    }
+    let mut output = ZipWriter::new(Cursor::new(Vec::new()));
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index)?;
+        let options = SimpleFileOptions::default()
+            .compression_method(entry.compression())
+            .last_modified_time(entry.last_modified().unwrap_or_default())
+            .unix_permissions(entry.unix_mode().unwrap_or(0o644));
+        output.start_file(entry.name(), options)?;
+        match entry.name() {
+            "main.json" => serde_json::to_writer(&mut output, &main)?,
+            "presets.json" => serde_json::to_writer(&mut output, &presets)?,
+            _ => {
+                std::io::copy(&mut entry, &mut output)?;
+            }
+        }
+    }
+    Ok(output.finish()?.into_inner())
 }
 
 fn text_probe_package_with_lists(lists: bool) -> Result<Vec<u8>> {

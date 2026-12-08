@@ -6,19 +6,20 @@ use crate::pptx::{
     capture::{CaptureDiagnostic, DiagnosticKind},
     design::{Bullet, FontSize, ListLevel, NumberingScheme, TextAlignment, TextStyle, TextStyles},
     layout::{
-        FragmentOverrides, PageOverrides, ParagraphOverrides, ParagraphStyleOverrides,
-        RunStyleOverrides, SlotGroup, SlotOverrides, TextContent,
+        PageOverrides, ParagraphOverrides, ParagraphStyleOverrides, RunOverrides,
+        RunStyleOverrides, SlotGroup, SlotOverrides,
     },
+    links::LinkTarget,
     measure::MeasurementLocation,
 };
 
 use super::{
     model::{
         Alignment, CharacterDelta, CharacterFill, CharacterFormatting, CharacterProperties, Color,
-        Constituent, Finite, InvalidValue, ListLabel, ListLevelProperties, ListNumberLabel,
-        ListStringLabel, ListStyle, NumberDecoration, NumberFormat, NumberKind, Paragraph,
-        ParagraphLineSpacing, ParagraphStyle, Property, RgbColor, Text, TextLayout, TextLine,
-        TextRun,
+        Constituent, Finite, HyperlinkField, InvalidValue, ListLabel, ListLevelProperties,
+        ListNumberLabel, ListStringLabel, ListStyle, NumberDecoration, NumberFormat, NumberKind,
+        Paragraph, ParagraphLineSpacing, ParagraphStyle, Property, RgbColor, Text, TextLayout,
+        TextLine, TextRun,
     },
     package::{ParagraphPreset, PresetRef, Registrations, TextboxPreset},
 };
@@ -639,66 +640,68 @@ pub(super) struct UnsupportedContent {
     pub content: String,
 }
 
-/// Check paragraph and run properties for the text group being emitted.
+/// Only ensure_supported constructs this proof, binding runs to their checked base style.
+struct AuditedRuns<'text> {
+    runs: &'text [RunOverrides],
+    base: &'text TextStyle,
+}
+
+/// Check the inherited style and every run before granting access to emission.
 /// The sealed types have private fields: list every new text accessor here.
 /// Page-wide fragment paint and code checks belong to audit_page.
-fn ensure_supported(
-    presets: &TextPresets<'_>,
-    fragments: &[FragmentOverrides<TextContent>],
-) -> Result<(), UnsupportedContent> {
+fn ensure_supported<'text>(
+    runs: &'text [RunOverrides],
+    base: &'text TextStyle,
+    location: &MeasurementLocation,
+) -> Result<AuditedRuns<'text>, UnsupportedContent> {
     use crate::pptx::design::FontPair;
-    for fragment in fragments {
-        let reject = |content: &str| UnsupportedContent {
-            location: fragment.location().clone(),
-            content: content.to_owned(),
-        };
-        for paragraph in fragment.content().paragraphs() {
-            let defaults = presets.defaults.style(paragraph.level());
-            // Public layout defaults allow exhaustive destructuring, so a new
-            // field here requires a deliberate decision at compile time.
-            let TextStyle {
-                font_size: _,
-                letter_spacing: _,
-                color: _,
-                bold: _,
-                italic: _,
-                fonts,
-                alignment: _,
-                line_spacing: _,
-                space_before: _,
-                indent: _,
-                bullet: _,
-                bullet_color: _,
-            } = defaults;
-            let FontPair { latin, east_asian } = fonts;
-            // The list plan and paragraph_overrides project paragraph geometry.
-            if latin != east_asian {
-                return Err(reject(
-                    "distinct Latin/East Asian font families (Issue #867)",
-                ));
-            }
-            for run in paragraph.runs() {
-                let style = run.style();
-                // Text, break counts and supported style accessors need no audit: emit/run_overrides consume them.
-                for (present, content) in [
-                    (
-                        run.text().contains(UNSUPPORTED_RUN_SEPARATORS),
-                        "paragraph breaks or literal line separators in run text",
-                    ),
-                    (run.link().is_some(), "links (task 8)"),
-                    (
-                        style.east_asian().unwrap_or(east_asian) != style.latin().unwrap_or(latin),
-                        "distinct Latin/East Asian font overrides (Issue #867)",
-                    ),
-                ] {
-                    if present {
-                        return Err(reject(content));
-                    }
-                }
+    let reject = |content: &str| UnsupportedContent {
+        location: location.clone(),
+        content: content.to_owned(),
+    };
+    // Public layout defaults allow exhaustive destructuring, so a new
+    // field here requires a deliberate decision at compile time.
+    let TextStyle {
+        font_size: _,
+        letter_spacing: _,
+        color: _,
+        bold: _,
+        italic: _,
+        fonts,
+        alignment: _,
+        line_spacing: _,
+        space_before: _,
+        indent: _,
+        bullet: _,
+        bullet_color: _,
+    } = base;
+    let FontPair { latin, east_asian } = fonts;
+    // The list plan and paragraph_overrides project paragraph geometry.
+    if latin != east_asian {
+        return Err(reject(
+            "distinct Latin/East Asian font families (Issue #867)",
+        ));
+    }
+    for run in runs {
+        let style = run.style();
+        // emit_runs consumes counted breaks and classified links;
+        // run_overrides consumes supported character properties.
+        for (present, content) in [
+            (
+                run.text().contains(UNSUPPORTED_RUN_SEPARATORS),
+                "paragraph breaks or literal line separators in run text",
+            ),
+            (
+                style.east_asian().unwrap_or(east_asian) != style.latin().unwrap_or(latin),
+                "distinct Latin/East Asian font overrides (Issue #867)",
+            ),
+        ] {
+            if present {
+                return Err(reject(content));
             }
         }
     }
-    Ok(())
+    Ok(AuditedRuns { runs, base })
 }
 
 /// A page whose every fragment passed the paint/code audit, including groups
@@ -753,6 +756,52 @@ impl<I> AuditedGroup<'_, I> {
     }
 }
 
+/// Only run emission can construct this styled, separator-free text piece.
+/// Hyperlink fields accept this type; counted break runs cannot be wrapped.
+#[derive(Clone, serde::Serialize)]
+#[serde(transparent)]
+pub(super) struct TextPiece<'package>(TextRun<'package>);
+
+impl<'package> TextPiece<'package> {
+    fn into_constituent(self, link: Option<&LinkTarget>) -> Constituent<'package> {
+        match link {
+            Some(LinkTarget::External(url)) if !self.0.string.is_empty() => {
+                Constituent::Hyperlink(HyperlinkField::new(url, self))
+            }
+            // The remaining External case has empty text.
+            Some(LinkTarget::External(_)) | Some(LinkTarget::PlainText(_)) | None => {
+                Constituent::Run(self.0)
+            }
+        }
+    }
+}
+
+/// Emit audited text pieces and separate, unstyled counted breaks.
+fn emit_runs<'package>(
+    package: &mut Registrations<'package>,
+    audited: AuditedRuns<'_>,
+) -> Vec<Constituent<'package>> {
+    audited
+        .runs
+        .iter()
+        .flat_map(|run| {
+            let breaks = (run.break_before() > 0).then(|| {
+                Constituent::Run(TextRun {
+                    string: KEYNOTE_LINE_BREAK.repeat(run.break_before()),
+                    style: None,
+                })
+            });
+            let text = TextPiece(TextRun {
+                string: run.text().to_owned(),
+                style: run_overrides(run.style(), audited.base)
+                    .map(|delta| CharacterFormatting::new(package.add_character_preset(delta))),
+            });
+            let text = text.into_constituent(run.link());
+            breaks.into_iter().chain(std::iter::once(text))
+        })
+        .collect()
+}
+
 pub(super) fn emit<'package, I>(
     package: &mut Registrations<'package>,
     presets: &TextPresets<'package>,
@@ -760,12 +809,16 @@ pub(super) fn emit<'package, I>(
     diagnostics: &mut Vec<CaptureDiagnostic>,
 ) -> Result<Text<'package>, UnsupportedContent> {
     let fragments = group.group.text_fragments();
-    ensure_supported(presets, fragments)?;
     let mut numbering = Numbering::default();
     let mut in_list = false;
     let mut paragraphs = Vec::new();
     for fragment in fragments {
         for paragraph in fragment.content().paragraphs() {
+            let audited = ensure_supported(
+                paragraph.runs(),
+                presets.defaults.style(paragraph.level()),
+                fragment.location(),
+            )?;
             let reject = |content: &str| UnsupportedContent {
                 location: fragment.location().clone(),
                 content: content.to_owned(),
@@ -785,25 +838,7 @@ pub(super) fn emit<'package, I>(
             let is_list = paragraph.list().is_some() || effective.has_label();
             let plan = presets.list_style(paragraph, effective, in_list);
             in_list = is_list;
-            let contents = paragraph
-                .runs()
-                .iter()
-                .flat_map(|run| {
-                    let breaks = (run.break_before() > 0).then(|| {
-                        Constituent::Run(TextRun {
-                            string: KEYNOTE_LINE_BREAK.repeat(run.break_before()),
-                            style: None,
-                        })
-                    });
-                    let text = Constituent::Run(TextRun {
-                        string: run.text().to_owned(),
-                        style: run_overrides(run.style(), level.style).map(|delta| {
-                            CharacterFormatting::new(package.add_character_preset(delta))
-                        }),
-                    });
-                    breaks.into_iter().chain(std::iter::once(text))
-                })
-                .collect();
+            let contents = emit_runs(package, audited);
             paragraphs.push(
                 Paragraph::resolved(
                     package,
@@ -846,6 +881,36 @@ mod tests {
             bullet: Bullet::None,
             bullet_color: None,
         }
+    }
+
+    #[test]
+    fn keyx_empty_linked_text_stays_an_ordinary_run() {
+        use super::super::model::SizePt;
+        use crate::pptx::links::classify_link;
+
+        let link = classify_link("https://example.com/").unwrap();
+        Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut package| {
+            let delta = CharacterDelta::new(CharacterProperties {
+                underline: TextLine::Single.into(),
+                ..CharacterProperties::default()
+            })
+            .unwrap();
+            let styled =
+                CharacterFormatting::new(package.registrations().add_character_preset(delta));
+            for style in [None, Some(styled)] {
+                let run = TextRun {
+                    string: String::new(),
+                    style,
+                };
+                let expected = serde_json::to_value(&run).unwrap();
+                let constituent = TextPiece(run).into_constituent(Some(&link));
+                assert!(matches!(constituent, Constituent::Run(_)));
+                assert_eq!(
+                    serde_json::to_value(constituent).unwrap(),
+                    serde_json::json!({"run": expected})
+                );
+            }
+        });
     }
 
     #[test]
