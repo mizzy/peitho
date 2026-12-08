@@ -61,7 +61,18 @@ including on failures and handled HUP, INT, and TERM signals. It never quits
 Keynote or closes any other open document. Before opening, Swift writes
 the unique scratch name and a recovery AppleScript into the wrapper's temp
 directory. The wrapper's exit trap attempts an exact-name `saving no` close
-even if Swift aborts; errors from that last-resort close are ignored.
+even if Swift aborts (trying the name with and without `.keyx`); if that
+close fails it prints `could not close scratch document …` and the document
+must be closed by hand. After an abort it also says that panel visibility and
+the front window were not restored. The scratch copy lives in the wrapper's
+temporary directory and is removed on every trapped exit.
+
+The script brings Keynote to the front. At the end it reactivates the
+application that was frontmost before the run, but only if Keynote is still
+frontmost then; if Keynote was not running it is left running, with a note.
+If Keynote quits during a run the script fails and does not relaunch it.
+`compare` uses `PEITHO_BIN` (default `target/debug/peitho`; empty means
+unset), which must be a regular executable file.
 
 Generate all five packages and the matching source. The broken probes edit
 the valid package's JSON; they are deliberately excluded from the valid
@@ -124,7 +135,9 @@ scripts/keyx-keynote-check.sh open .screenshots/keyx/broken-style.keyx .screensh
    document open to verify that it remains open and unchanged. After activating
    Keynote and settling, record visibility before import: prefer the enabled
    item's title; otherwise use floating-panel presence, including bare `警告`
-   / `Warnings`. After closing scratch and raising the saved original window,
+   / `Warnings`, which is trusted only while Keynote is the active
+   application (an inactive Keynote hides the panel, so that reading requires
+   manual inspection). After closing scratch and raising the saved original window,
    restore through the enabled item and verify its title while a document
    remains. With no documents, hide any panel through AXCloseButton; a shown
    target gets the existing cannot-reopen note in `warnings.txt` and stderr
@@ -276,29 +289,31 @@ What was observed:
   it in every state; an already visible panel retitles to a newly opened
   document within about 1.5 s when that document becomes the main window.
 
-Matrix on the reviewed script (`keyx-keynote-check.sh` SHA-256 `c997cd83…`,
-`keyx-keynote-check.swift` `b8cfbb6b…`; the complete values are in the pull
-request description), every run checked for exit status, the View menu item
-after the run, and the list of open documents:
+Runs on the committed script (the two files' SHA-256 values are in the pull
+request description). Another application was frontmost before every run,
+and each run was checked for exit status, the View menu item afterwards, the
+list of open documents, and the frontmost application afterwards:
 
 | State before the run | Runs | Result |
 |---|---|---|
-| Another clean document open, panel showing | `minimal`, `broken-style` ×2, `broken-layout` | 0, 3, 3, 3; item still `警告を非表示`; other document still open |
-| Another document open, panel hidden | `minimal`, `broken-style` | 0, 3; item still `警告を表示`; other document still open |
 | No other document | `broken-style`, `minimal` | 3, 0; no document left open |
-| `compare` on `minimal`, another application frontmost | one run | 0; `compare-01.png`, `keynote/`, `reference.pdf` written; the previously frontmost application was frontmost again afterwards |
-| `PEITHO_BIN` naming a directory | one run | 2 before Keynote was touched |
+| Another clean document open, panel hidden | `minimal`, `broken-layout`, `broken-style` | 0, 3, 3; item still `警告を表示`; other document still open |
+| `compare` on `minimal` | one run | 0 |
 
-The revision before it differs only outside the panel state machine (messages,
-restoring the frontmost application, input checks, removed duplication) and
-passed twelve runs: panel showing with another document (`minimal` ×3,
-`broken-style`, `broken-layout`), panel hidden with another document
-(`minimal` ×2, `broken-style`), and no other document (`broken-style`,
-`minimal`, `broken-preset`, `broken-resource`), with the expected status and
-restored state every time. In the "another clean document, panel showing"
-state a broken probe never returned 0, so the panel did not show the other
-document's stale no-warnings line under the scratch title in these runs (four
-runs across both revisions; not a proof).
+After every run the application that had been frontmost was frontmost again.
+
+Two earlier revisions differ from the committed one only outside the panel
+state machine (messages, restoring the frontmost application, input checks,
+not relaunching Keynote, removed duplication). On them, twenty runs returned
+the expected status and restored the state every time: panel showing with
+another clean document (`minimal` ×4, `broken-style` ×3, `broken-layout` ×2),
+panel hidden with another document (`minimal` ×3, `broken-style` ×2), and no
+other document (`broken-style` ×2, `minimal` ×2, `broken-preset`,
+`broken-resource`); `PEITHO_BIN` naming a directory returned 2 before Keynote
+was touched. With the panel showing another clean document, a broken probe
+never returned 0, so the panel did not show the other document's stale
+no-warnings line under the scratch title (five runs; not a proof). The
+"panel showing" state was not repeated on the committed revision.
 
 The forced hide/show cycle after three seconds was present in every passing
 run; whether it is needed was not isolated.

@@ -426,7 +426,11 @@ final class Check {
                 with timeout of 60 seconds
                     if application \(appleString(appURL.path)) is running then
                         tell application \(appleString(appURL.path))
-                            if exists document scratchName then close document scratchName saving no
+                            if exists document scratchName then
+                                close document scratchName saving no
+                            else if exists document (scratchName & ".keyx") then
+                                close document (scratchName & ".keyx") saving no
+                            end if
                         end tell
                     end if
                 end timeout
@@ -443,10 +447,14 @@ final class Check {
                 ignoringSignals: Bool = false) throws -> String {
         let source = """
         with timeout of \(max(1, Int(seconds))) seconds
-            tell application \(appleString(appURL.path))
-                if (version as text) is not "16" and (version as text) does not start with "16." then error "Refusing to script a Keynote version other than 16."
-                \(body)
-            end tell
+            if application \(appleString(appURL.path)) is running then
+                tell application \(appleString(appURL.path))
+                    if (version as text) is not "16" and (version as text) does not start with "16." then error "Refusing to script a Keynote version other than 16."
+                    \(body)
+                end tell
+            else
+                error "Keynote is no longer running"
+            end if
         end timeout
         """
         let file = temporary.appendingPathComponent("operation.applescript")
@@ -760,7 +768,9 @@ final class Check {
                 diagnostic("note: Keynote was left running")
             }
             if let previousApplication, !previousApplication.isTerminated,
-               previousApplication.bundleIdentifier != keynoteBundleID {
+               previousApplication.bundleIdentifier != keynoteBundleID,
+               let keynote = application,
+               NSWorkspace.shared.frontmostApplication?.processIdentifier == keynote.processIdentifier {
                 previousApplication.activate(options: [])
             }
         }
@@ -897,6 +907,10 @@ func main() -> Int32 {
     var check: Check?
     var status: Int32 = 0
     do {
+        guard let stateDirectory = ProcessInfo.processInfo.environment["PEITHO_KEYX_CHECK_STATE_DIR"], !stateDirectory.isEmpty,
+              args.count >= (args.first == "compare" ? 4 : 3) else {
+            throw CheckError(description: "Run this check through scripts/keyx-keynote-check.sh.", status: 2)
+        }
         // Connect to the window server before any window metadata/preflight
         // calls. Actual screenshots are delegated to /usr/sbin/screencapture.
         _ = NSApplication.shared
@@ -923,9 +937,6 @@ func main() -> Int32 {
                 throw CheckError(description: "OUTDIR must be new or empty so artifacts cannot be confused with an older run: \(output.path)", status: 2)
             }
         } else { try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true) }
-        guard let stateDirectory = ProcessInfo.processInfo.environment["PEITHO_KEYX_CHECK_STATE_DIR"], !stateDirectory.isEmpty else {
-            throw CheckError(description: "Run this check through scripts/keyx-keynote-check.sh.", status: 2)
-        }
         let (app, version) = try keynote16()
         let session = try Check(appURL: app, version: version, input: input, output: output,
                                 temporary: URL(fileURLWithPath: stateDirectory, isDirectory: true))

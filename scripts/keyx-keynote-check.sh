@@ -63,7 +63,8 @@ set +e
 wait "$check_pid"
 check_status=$?
 # Forwarded signals exit from forward_signal before reaching this point.
-if [ "$check_status" -ge 128 ]; then
+if [ "$check_status" -ge 128 ] && [ "$check_status" -ne 129 ] &&
+    [ "$check_status" -ne 130 ] && [ "$check_status" -ne 143 ]; then
     printf 'check aborted; Warnings panel visibility and the front window were not restored\n' >&2
 fi
 exit "$check_status"
