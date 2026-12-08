@@ -16,16 +16,17 @@ use super::{
         Constituent, Finite, Paragraph, ParagraphFormatting, ParagraphLineSpacing, ParagraphStyle,
         Property, RgbColor, Text, TextLayout, TextLine, TextRun,
     },
-    package::{Package, ParagraphPreset, PresetRef, TextboxPreset},
+    package::{ParagraphPreset, PresetRef, Registrations, TextboxPreset},
 };
 
 // Measurement 1, Keynote 16, probes 42/48/49: U+2028 breaks only the line;
 // LF and vertical tab start paragraphs and reapply space-before.
 const KEYNOTE_LINE_BREAK: &str = "\u{2028}";
 
-// FF and NEL are unmeasured; reject them alongside paragraph separators.
-const UNSUPPORTED_RUN_SEPARATORS: [char; 6] =
-    ['\n', '\r', '\u{000B}', '\u{000C}', '\u{0085}', '\u{2029}'];
+// Only break_before may produce U+2028; FF and NEL remain unmeasured separators.
+const UNSUPPORTED_RUN_SEPARATORS: [char; 7] = [
+    '\n', '\r', '\u{000B}', '\u{000C}', '\u{0085}', '\u{2028}', '\u{2029}',
+];
 
 pub(super) fn points_from_emu(value: impl Into<i64>) -> f64 {
     value.into() as f64 / 12700.0
@@ -180,11 +181,11 @@ impl<'package> LevelPresets<'_, 'package> {
 }
 
 impl<'package> TextPresets<'package> {
-    pub(super) fn register(package: &mut Package<'package>, styles: &TextStyles) -> Self {
+    pub(super) fn register(package: &mut Registrations<'package>, styles: &TextStyles) -> Self {
         Self::new(package, TextDefaults::Slot(styles.clone()))
     }
 
-    fn new(package: &mut Package<'package>, defaults: TextDefaults) -> Self {
+    fn new(package: &mut Registrations<'package>, defaults: TextDefaults) -> Self {
         let paragraph = package.add_paragraph_preset(paragraph_style(defaults.first()));
         let textbox = package.add_textbox_preset(paragraph, measured_text_layout());
         Self {
@@ -195,13 +196,13 @@ impl<'package> TextPresets<'package> {
         }
     }
 
-    pub(super) fn root(package: &mut Package<'package>, style: &TextStyle) -> Self {
+    pub(super) fn root(package: &mut Registrations<'package>, style: &TextStyle) -> Self {
         Self::new(package, TextDefaults::Root(style.clone()))
     }
 
     fn level(
         &self,
-        package: &mut Package<'package>,
+        package: &mut Registrations<'package>,
         level: ListLevel,
     ) -> LevelPresets<'_, 'package> {
         let style = self.defaults.style(level);
@@ -360,7 +361,7 @@ fn ensure_supported(
                 for (present, content) in [
                     (
                         run.text().contains(UNSUPPORTED_RUN_SEPARATORS),
-                        "paragraph breaks or unmeasured separators in run text",
+                        "paragraph breaks or literal line separators in run text",
                     ),
                     (run.link().is_some(), "links (task 8)"),
                     (
@@ -431,7 +432,7 @@ impl<I> AuditedGroup<'_, I> {
 }
 
 pub(super) fn emit<'package, I>(
-    package: &mut Package<'package>,
+    package: &mut Registrations<'package>,
     presets: &TextPresets<'package>,
     group: &AuditedGroup<'_, I>,
 ) -> Result<Text<'package>, UnsupportedContent> {
@@ -474,6 +475,7 @@ pub(super) fn emit<'package, I>(
 
 #[cfg(test)]
 mod tests {
+    use super::super::package::Package;
     use super::*;
     use crate::pptx::design::{
         BulletCharacter, FontPair, FontSize, LetterSpacing, LineSpacing, ParagraphIndent,
@@ -504,8 +506,8 @@ mod tests {
     fn keyx_text_cannot_fill_another_presets_placeholder() {
         use super::super::model::{FramePt, SizePt};
         Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut package| {
-            let first = TextPresets::root(&mut package, &base_style());
-            let second = TextPresets::root(&mut package, &base_style());
+            let first = TextPresets::root(package.registrations(), &base_style());
+            let second = TextPresets::root(package.registrations(), &base_style());
             let layout = package.add_layout("binding").unwrap();
             let placeholder = package
                 .add_title_placeholder(
@@ -516,7 +518,7 @@ mod tests {
                 .unwrap();
             let wrong = Text::new(first.textbox, Vec::new());
             let right = Text::new(second.textbox, Vec::new());
-            let mut slide = package.add_slide(layout);
+            let mut slide = package.add_slide(layout).unwrap();
             let error = slide
                 .fill_text_at(placeholder, None, wrong)
                 .expect_err("accepted text built with another slot's presets");

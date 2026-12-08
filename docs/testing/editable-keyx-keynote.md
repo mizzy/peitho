@@ -257,6 +257,8 @@ one property, labelled with its own name. On a copy:
 ```sh
 KEYX_ARTIFACT_DIR=.screenshots/keyx \
   cargo test -p peitho --test export_keyx keyx_text_differences -- --exact --nocapture
+KEYX_ARTIFACT_DIR=.screenshots/keyx \
+  cargo test -p peitho --test export_keyx keyx_task6_text_property_probes -- --exact --nocapture
 scripts/keyx-keynote-check.sh open .screenshots/keyx/text.keyx .screenshots/keyx/text-open
 ```
 

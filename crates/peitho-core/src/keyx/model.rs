@@ -544,7 +544,7 @@ pub(super) enum CanvasObject<'package> {
 }
 
 /// Decoration is a separate, fixed-size native shape behind all page content.
-/// Border-only shapes retain an absent fill pending the dedicated Keynote probes.
+/// Keynote 16, probes 65–67: absent fill is unfilled, has no shadow, and matches alpha-0 fill.
 #[derive(Clone, Serialize)]
 pub(super) struct PaintShape {
     pub geometry: FramePt,

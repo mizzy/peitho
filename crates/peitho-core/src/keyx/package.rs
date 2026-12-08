@@ -152,31 +152,17 @@ struct TextboxProperties<'package> {
 /// A generative scope: neither this package nor any handle can escape it.
 pub struct Package<'package> {
     main: Presentation<'package>,
+    registrations: Registrations<'package>,
+}
+
+/// Registration-only access while a page is open. No constructor, layout
+/// mutation or slide creation is available outside the package owner.
+pub struct Registrations<'package> {
     presets: Vec<Preset<'package>>,
     data: Vec<RegisteredData<'package>>,
-    next_slide: usize,
 }
 
-impl Package<'_> {
-    pub fn build<T>(size: SizePt, build: impl for<'package> FnOnce(Package<'package>) -> T) -> T {
-        build(Package {
-            main: Presentation {
-                type_identifier: "com.apple.apps.content-language.presentation",
-                theme: Theme {
-                    locale: "en_US",
-                    slide_layouts: Vec::new(),
-                },
-                slide_size: size,
-                slides: Vec::new(),
-            },
-            presets: Vec::new(),
-            data: Vec::new(),
-            next_slide: 1,
-        })
-    }
-}
-
-impl<'package> Package<'package> {
+impl<'package> Registrations<'package> {
     pub(super) fn add_character_preset(
         &mut self,
         delta: CharacterDelta,
@@ -266,6 +252,75 @@ impl<'package> Package<'package> {
         }
     }
 
+    /// Register one resource per (media kind, byte sequence).
+    /// Image validation belongs to the picture emitter.
+    pub fn add_data_resource(&mut self, kind: MediaKind, bytes: Vec<u8>) -> DataRef<'package> {
+        if let Some(existing) = self
+            .data
+            .iter()
+            .find(|data| data.reference.kind == kind && data.bytes == bytes)
+        {
+            return existing.reference;
+        }
+        let reference = DataRef {
+            index: self.data.len(),
+            kind,
+            brand: PhantomData,
+        };
+        self.data.push(RegisteredData { reference, bytes });
+        reference
+    }
+}
+
+impl Package<'_> {
+    pub fn build<T>(size: SizePt, build: impl for<'package> FnOnce(Package<'package>) -> T) -> T {
+        build(Package {
+            main: Presentation {
+                type_identifier: "com.apple.apps.content-language.presentation",
+                theme: Theme {
+                    locale: "en_US",
+                    slide_layouts: Vec::new(),
+                },
+                slide_size: size,
+                slides: Vec::new(),
+            },
+            registrations: Registrations {
+                presets: Vec::new(),
+                data: Vec::new(),
+            },
+        })
+    }
+}
+
+impl<'package> Package<'package> {
+    pub(super) fn registrations(&mut self) -> &mut Registrations<'package> {
+        &mut self.registrations
+    }
+
+    pub fn add_paragraph_preset(
+        &mut self,
+        style: ParagraphStyle,
+    ) -> PresetRef<'package, ParagraphPreset> {
+        self.registrations.add_paragraph_preset(style)
+    }
+
+    pub fn add_paragraph_preset_with_parent(
+        &mut self,
+        parent: PresetRef<'package, ParagraphPreset>,
+        style: ParagraphStyle,
+    ) -> PresetRef<'package, ParagraphPreset> {
+        self.registrations
+            .add_paragraph_preset_with_parent(parent, style)
+    }
+
+    pub fn add_textbox_preset(
+        &mut self,
+        paragraph: PresetRef<'package, ParagraphPreset>,
+        layout: TextLayout,
+    ) -> PresetRef<'package, TextboxPreset> {
+        self.registrations.add_textbox_preset(paragraph, layout)
+    }
+
     pub fn add_layout(
         &mut self,
         name: impl Into<String>,
@@ -347,7 +402,13 @@ impl<'package> Package<'package> {
         info: PlaceholderInfo,
         object: CanvasObject<'package>,
     ) -> Result<PlaceholderRef<'package>, PackageError> {
-        let contents = &mut self.main.theme.slide_layouts[layout.index].contents;
+        let contents = &mut self
+            .main
+            .theme
+            .slide_layouts
+            .get_mut(layout.index)
+            .ok_or(PackageError::MissingLayout)?
+            .contents;
         for existing in contents
             .iter()
             .filter_map(|object| object.placeholder_info.as_ref())
@@ -378,22 +439,29 @@ impl<'package> Package<'package> {
         Ok(reference)
     }
 
-    pub fn add_slide(&mut self, layout: LayoutRef<'package>) -> SlideWriter<'_, 'package> {
-        let index = self.main.slides.len();
+    pub fn add_slide(
+        &mut self,
+        layout: LayoutRef<'package>,
+    ) -> Result<SlideWriter<'_, 'package>, PackageError> {
         let slide = self.new_slide(layout);
+        let placeholders = &self
+            .main
+            .theme
+            .slide_layouts
+            .get(layout.index)
+            .ok_or(PackageError::MissingLayout)?
+            .contents;
         self.main.slides.push(slide);
-        SlideWriter {
-            slide: &mut self.main.slides[index],
-            placeholders: &self.main.theme.slide_layouts[layout.index].contents,
+        Ok(SlideWriter {
+            slide: self.main.slides.last_mut().ok_or(PackageError::NoSlides)?,
+            placeholders,
             filled_placeholders: BTreeSet::new(),
-        }
+        })
     }
 
-    fn new_slide(&mut self, layout: LayoutRef<'package>) -> Slide<'package> {
-        let identifier = format!("slide-{}", self.next_slide);
-        self.next_slide += 1;
+    fn new_slide(&self, layout: LayoutRef<'package>) -> Slide<'package> {
         Slide {
-            identifier,
+            identifier: format!("slide-{}", self.main.slides.len() + 1),
             layout,
             contents: Vec::new(),
         }
@@ -401,15 +469,22 @@ impl<'package> Package<'package> {
 
     /// Keep the page writer alive while its emitter registers sparse presets.
     /// The writer borrows only the local page and a snapshot of its placeholders.
-    pub(super) fn with_slide<E>(
+    pub(super) fn with_slide<E: From<PackageError>>(
         &mut self,
         layout: LayoutRef<'package>,
-        emit: impl FnOnce(&mut Self, &mut SlideWriter<'_, 'package>) -> Result<(), E>,
+        emit: impl FnOnce(&mut Registrations<'package>, &mut SlideWriter<'_, 'package>) -> Result<(), E>,
     ) -> Result<(), E> {
-        let placeholders = self.main.theme.slide_layouts[layout.index].contents.clone();
+        let placeholders = self
+            .main
+            .theme
+            .slide_layouts
+            .get(layout.index)
+            .ok_or(PackageError::MissingLayout)?
+            .contents
+            .clone();
         let mut slide = self.new_slide(layout);
         emit(
-            self,
+            &mut self.registrations,
             &mut SlideWriter {
                 slide: &mut slide,
                 placeholders: &placeholders,
@@ -420,32 +495,27 @@ impl<'package> Package<'package> {
         Ok(())
     }
 
-    /// Register one resource per (media kind, byte sequence).
-    /// Image validation belongs to the picture emitter.
     pub fn add_data_resource(&mut self, kind: MediaKind, bytes: Vec<u8>) -> DataRef<'package> {
-        if let Some(existing) = self
-            .data
-            .iter()
-            .find(|data| data.reference.kind == kind && data.bytes == bytes)
-        {
-            return existing.reference;
-        }
-        let reference = DataRef {
-            index: self.data.len(),
-            kind,
-            brand: PhantomData,
-        };
-        self.data.push(RegisteredData { reference, bytes });
-        reference
+        self.registrations.add_data_resource(kind, bytes)
     }
 
-    pub fn set_layout_background(&mut self, layout: LayoutRef<'package>, data: DataRef<'package>) {
-        self.main.theme.slide_layouts[layout.index].background = Some(SlideBackground {
+    pub fn set_layout_background(
+        &mut self,
+        layout: LayoutRef<'package>,
+        data: DataRef<'package>,
+    ) -> Result<(), PackageError> {
+        self.main
+            .theme
+            .slide_layouts
+            .get_mut(layout.index)
+            .ok_or(PackageError::MissingLayout)?
+            .background = Some(SlideBackground {
             standard: Fill::Image(ImageFill {
                 resource: Resource::Indirect(IndirectResource { filename: data }),
                 technique: ImageTechnique::Stretch,
             }),
         });
+        Ok(())
     }
 
     /// Same metadata and deflate level as the PPTX writer. JSON-first order
@@ -464,10 +534,11 @@ impl<'package> Package<'package> {
             ),
             (
                 "presets.json".to_owned(),
-                serde_json::to_vec(&self.presets)?,
+                serde_json::to_vec(&self.registrations.presets)?,
             ),
         ];
         let data: BTreeMap<_, _> = self
+            .registrations
             .data
             .into_iter()
             .map(|resource| {
@@ -535,7 +606,10 @@ impl<'package> SlideWriter<'_, 'package> {
         if self.filled_placeholders.contains(&placeholder.index) {
             return Err(PackageError::PlaceholderAlreadyFilled);
         }
-        Ok(self.placeholders[placeholder.index].clone())
+        self.placeholders
+            .get(placeholder.index)
+            .cloned()
+            .ok_or(PackageError::MissingPlaceholder)
     }
 
     pub(super) fn fill_text_at(
@@ -611,6 +685,8 @@ pub enum PackageError {
     DuplicateTitlePlaceholder,
     DuplicatePlaceholder,
     ForeignLayoutPlaceholder,
+    MissingLayout,
+    MissingPlaceholder,
     WrongPlaceholderKind,
     MismatchedTextPreset,
     PlaceholderAlreadyFilled,
@@ -630,6 +706,10 @@ impl fmt::Display for PackageError {
             Self::DuplicatePlaceholder => f.write_str("the layout already has this placeholder"),
             Self::ForeignLayoutPlaceholder => {
                 f.write_str("the placeholder belongs to another layout")
+            }
+            Self::MissingLayout => f.write_str("the slide layout is not registered"),
+            Self::MissingPlaceholder => {
+                f.write_str("the placeholder is not registered in this layout")
             }
             Self::WrongPlaceholderKind => {
                 f.write_str("the placeholder has a different object kind")
@@ -690,11 +770,37 @@ mod tests {
     }
 
     #[test]
+    fn keyx_unregistered_placeholder_returns_an_error() {
+        let error = Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
+            let layout = p.add_layout("lookup").unwrap();
+            let missing = PlaceholderRef { layout, index: 0 };
+            p.add_slide(layout)
+                .unwrap()
+                .fill_text(missing, "text")
+                .expect_err("accepted an unregistered placeholder")
+        });
+        assert!(error.to_string().contains("not registered"), "{error}");
+    }
+
+    #[test]
+    fn keyx_unregistered_slide_layout_returns_an_error() {
+        let error = Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
+            let missing = LayoutRef {
+                index: 0,
+                brand: PhantomData,
+            };
+            p.with_slide(missing, |_, _| Ok::<_, PackageError>(()))
+                .expect_err("accepted an unregistered layout")
+        });
+        assert!(error.to_string().contains("not registered"), "{error}");
+    }
+
+    #[test]
     fn keyx_page_writer_registers_presets_and_keeps_paint_behind_existing_content() {
         use crate::keyx::model::{CharacterFill, Color};
         let bytes = Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
             let layout = p.add_layout("page-writer").unwrap();
-            p.add_slide(layout);
+            p.add_slide(layout).unwrap();
             p.with_slide(layout, |p, slide| {
                 let paragraph = p.add_paragraph_preset(title_style());
                 let textbox = p.add_textbox_preset(paragraph, TextLayout::measured());
@@ -714,7 +820,7 @@ mod tests {
                 Ok::<_, PackageError>(())
             })
             .unwrap();
-            p.add_slide(layout);
+            p.add_slide(layout).unwrap();
             p.finish().unwrap()
         });
         let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
@@ -755,7 +861,7 @@ mod tests {
             let different = p.add_data_resource(MediaKind::Png, b"different".to_vec());
             assert_ne!(first.index, different.index);
             let layout = p.add_layout("resources").unwrap();
-            p.add_slide(layout);
+            p.add_slide(layout).unwrap();
             p.finish().unwrap()
         });
         let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
@@ -792,13 +898,13 @@ mod tests {
                 ),
                 Err(PackageError::DuplicatePlaceholder)
             ));
-            let mut foreign = p.add_slide(second);
+            let mut foreign = p.add_slide(second).unwrap();
             assert!(matches!(
                 foreign.fill_image(image, None, data),
                 Err(PackageError::ForeignLayoutPlaceholder)
             ));
             assert!(foreign.slide.contents.is_empty());
-            let mut own = p.add_slide(first);
+            let mut own = p.add_slide(first).unwrap();
             assert!(matches!(
                 own.fill_text(image, "wrong kind"),
                 Err(PackageError::WrongPlaceholderKind)
@@ -827,7 +933,7 @@ mod tests {
                     FramePt::new(54.0, 48.0, 852.0, 44.0).unwrap(),
                 )
                 .unwrap();
-            let mut slide = p.add_slide(second);
+            let mut slide = p.add_slide(second).unwrap();
             assert!(matches!(
                 slide.fill_text(title, "Wrong layout"),
                 Err(PackageError::ForeignLayoutPlaceholder)
@@ -847,7 +953,7 @@ mod tests {
             let frame = FramePt::new(54.0, 48.0, 852.0, 44.0).unwrap();
             let title = p.add_title_placeholder(layout, textbox, frame).unwrap();
             assert!(p.add_title_placeholder(layout, textbox, frame).is_err());
-            let mut slide = p.add_slide(layout);
+            let mut slide = p.add_slide(layout).unwrap();
             slide.fill_text(title, "Title").unwrap();
             assert!(matches!(
                 slide.fill_text(title, "Again"),
@@ -908,7 +1014,7 @@ mod tests {
                 )
                 .unwrap();
             let title = p.add_title_placeholder(layout, textbox, frame).unwrap();
-            let mut slide = p.add_slide(layout);
+            let mut slide = p.add_slide(layout).unwrap();
             slide.fill_text(body, "Body").unwrap();
             slide
                 .fill_text(title, "A different title")
@@ -919,7 +1025,10 @@ mod tests {
                     Err(PackageError::PlaceholderAlreadyFilled)
                 ));
             }
-            p.add_slide(layout).fill_text(title, "Next slide").unwrap();
+            p.add_slide(layout)
+                .unwrap()
+                .fill_text(title, "Next slide")
+                .unwrap();
             assert_eq!(p.main.slides[0].contents.len(), 2);
             assert_eq!(p.main.slides[1].contents.len(), 1);
         });
@@ -939,6 +1048,7 @@ mod tests {
                 )
                 .unwrap();
             p.add_slide(layout)
+                .unwrap()
                 .fill_text(title, "A different title")
                 .unwrap();
             p.finish().unwrap()
@@ -977,8 +1087,11 @@ mod tests {
                     FramePt::new(54.0, 48.0, 852.0, 44.0).unwrap(),
                 )
                 .unwrap();
-            p.add_slide(layout).fill_text(title, "Title").unwrap();
-            let Preset::Textbox(preset) = &mut p.presets[1] else {
+            p.add_slide(layout)
+                .unwrap()
+                .fill_text(title, "Title")
+                .unwrap();
+            let Preset::Textbox(preset) = &mut p.registrations.presets[1] else {
                 unreachable!()
             };
             preset.properties.fill = Property::Omitted;
@@ -1007,11 +1120,14 @@ mod tests {
             let textbox = p.add_textbox_preset(child, TextLayout::measured());
             let layout = p.add_layout("resource probe").unwrap();
             let data = p.add_data_resource(MediaKind::Png, b"probe bytes".to_vec());
-            assert!(matches!(p.data[data.index].reference.kind, MediaKind::Png));
+            assert!(matches!(
+                p.registrations.data[data.index].reference.kind,
+                MediaKind::Png
+            ));
             for index in 1..10 {
                 p.add_data_resource(MediaKind::Png, vec![index]);
             }
-            p.set_layout_background(layout, data);
+            p.set_layout_background(layout, data).unwrap();
             let title = p
                 .add_title_placeholder(
                     layout,
@@ -1019,7 +1135,10 @@ mod tests {
                     FramePt::new(54.0, 48.0, 852.0, 44.0).unwrap(),
                 )
                 .unwrap();
-            p.add_slide(layout).fill_text(title, "Title").unwrap();
+            p.add_slide(layout)
+                .unwrap()
+                .fill_text(title, "Title")
+                .unwrap();
             p.finish().unwrap()
         });
         let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();

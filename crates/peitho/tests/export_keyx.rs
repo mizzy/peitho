@@ -51,6 +51,8 @@ fn keyx_checker_enforces_paint_shape_invariants() -> Result<(), Box<dyn Error>> 
         "preset",
         "text",
         "placeholder",
+        "placeholder-info-only",
+        "placeholder-info-no-source",
         "order",
     ] {
         let mut package = KeyxPackage::read(&bytes)?;
@@ -80,6 +82,17 @@ fn keyx_checker_enforces_paint_shape_invariants() -> Result<(), Box<dyn Error>> 
                     .as_object_mut()
                     .unwrap()
                     .remove("placeholder_info");
+            }
+            "placeholder-info-only" | "placeholder-info-no-source" => {
+                let mut object = package.main["slides"][1]["contents"][0].clone();
+                object["placeholder_info"] = json!({"tagged":"paint"});
+                if case == "placeholder-info-no-source" {
+                    object.as_object_mut().unwrap().remove("source_kind");
+                }
+                package.main["theme"]["slide_layouts"][1]["contents"]
+                    .as_array_mut()
+                    .unwrap()
+                    .insert(0, object);
             }
             "order" => package.main["slides"][1]["contents"]
                 .as_array_mut()
@@ -500,12 +513,86 @@ fn keyx_box_audit_matches_shape_paint_ownership() -> Result<(), Box<dyn Error>> 
 
 #[test]
 fn keyx_rejects_run_separators_at_emission() -> Result<(), Box<dyn Error>> {
-    for kind in ["run-newline", "run-form-feed", "run-next-line"] {
+    for kind in [
+        "run-newline",
+        "run-form-feed",
+        "run-next-line",
+        "run-line-separator",
+        "run-line-separator-plain",
+    ] {
         let error = fixtures::unsupported_text_package(kind)
             .map(|_| ())
             .expect_err("emitted an unsupported separator in run text");
         assert!(error.to_string().contains("run text"), "{kind}: {error}");
     }
+    Ok(())
+}
+
+#[test]
+fn keyx_checker_rejects_styled_line_separators() -> Result<(), Box<dyn Error>> {
+    let bytes = fixtures::text_differences_package()?.bytes;
+    let mut package = KeyxPackage::read(&bytes)?;
+    let run = &mut package.main["slides"][0]["contents"][0]["object"]["textbox"]["text"]
+        ["paragraphs"][0]["contents"][1]["run"];
+    assert!(run["style"]["preset_identifier"].is_string());
+    run["string"] = json!("styled\u{2028}text");
+    package.assert_probe_references_resolve()?;
+    let error = package
+        .assert_all_references_resolve()
+        .expect_err("accepted U+2028 in a styled run");
+    assert!(error.to_string().contains("U+2028"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn keyx_task6_package_hashes_are_stable() -> Result<(), Box<dyn Error>> {
+    for (bytes, expected) in [
+        (
+            fixtures::text_differences_package()?.bytes,
+            "8ab2880a00a96b8e2706cea94c63013e1212fc3ef5f360434486aea413a7c386",
+        ),
+        (
+            fixtures::text_probe_package()?,
+            "f89af46d5d5dc12309df2883293c5325018c4ff16d87319df3ce435d55cd8669",
+        ),
+    ] {
+        assert_eq!(
+            Sha256::digest(bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>(),
+            expected
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn keyx_deck_reuses_its_root_text_preset() -> Result<(), Box<dyn Error>> {
+    let bytes = fixtures::root_preset_reuse_package()?.bytes;
+    let package = KeyxPackage::read(&bytes)?;
+    package.validate_emitted(&schema::load_pinned()?)?;
+    let ids = package.main["slides"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|slide| {
+            let free = slide["contents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|o| o["source_kind"] == "user")
+                .unwrap();
+            free["object"]["textbox"]["preset_identifier"].clone()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(ids.len(), 2);
+    assert_eq!(ids[0], ids[1]);
+    assert_eq!(
+        package.presets.as_array().unwrap().len(),
+        4,
+        "one slot preset pair and one shared root preset pair"
+    );
     Ok(())
 }
 
@@ -1692,7 +1779,7 @@ fn keyx_schema_emitted_packages() -> Result<(), Box<dyn Error>> {
         let layout = p.add_layout("schema-parent")?;
         let title =
             p.add_title_placeholder(layout, textbox, FramePt::new(54.0, 48.0, 852.0, 44.0)?)?;
-        p.add_slide(layout).fill_text(title, "Parent schema")?;
+        p.add_slide(layout)?.fill_text(title, "Parent schema")?;
         p.finish()
     })?;
     let level_package = KeyxPackage::read(&level_bytes)?;

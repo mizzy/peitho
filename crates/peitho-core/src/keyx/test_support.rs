@@ -8,7 +8,7 @@
 //! use peitho_core::keyx::test_support::{Package, SizePt};
 //! let bytes = Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
 //!     let layout = p.add_layout("minimal").unwrap();
-//!     p.add_slide(layout);
+//!     p.add_slide(layout)?;
 //!     p.finish()
 //! }).unwrap();
 //! assert!(bytes.starts_with(b"PK"));
@@ -22,7 +22,7 @@
 //! Package::build(size, |mut first| {
 //!     let foreign = first.add_layout("first").unwrap();
 //!     Package::build(size, |mut second| {
-//!         second.add_slide(foreign);
+//!         second.add_slide(foreign).unwrap();
 //!     });
 //! });
 //! ```
@@ -43,7 +43,7 @@ pub use super::layout::LayoutError;
 pub use super::model::{FramePt, InvalidValue, ParagraphStyle, RgbColor, SizePt, TextLayout};
 pub use super::package::{
     DataRef, LayoutRef, MediaKind, Package, PackageError, ParagraphPreset, PlaceholderRef,
-    PresetRef, SlideWriter, TextboxPreset,
+    PresetRef, Registrations, SlideWriter, TextboxPreset,
 };
 pub use super::slide::PageEmissionError as ProbeError;
 
@@ -54,6 +54,85 @@ use crate::pptx::{
 };
 
 use super::{layout, model::Text, slide, text};
+
+/// Exercise the production slide callback's capabilities from compile tests.
+/// Registration and writing the current slide are allowed:
+///
+/// ```
+/// use peitho_core::keyx::test_support::{with_slide, Package, SizePt, ParagraphStyle, TextLayout, FramePt, MediaKind};
+/// Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
+///     let paragraph = p.add_paragraph_preset(ParagraphStyle::default());
+///     let textbox = p.add_textbox_preset(paragraph, TextLayout::measured());
+///     let layout = p.add_layout("scoped").unwrap();
+///     let title = p.add_title_placeholder(layout, textbox, FramePt::new(10.0, 20.0, 300.0, 80.0).unwrap()).unwrap();
+///     with_slide(&mut p, layout, |registrations, slide| {
+///         let paragraph = registrations.add_paragraph_preset(ParagraphStyle::default());
+///         registrations.add_textbox_preset(paragraph, TextLayout::measured());
+///         registrations.add_data_resource(MediaKind::Png, Vec::new());
+///         slide.fill_text(title, "Text")
+///     }).unwrap();
+/// });
+/// ```
+///
+/// A callback cannot add a layout:
+///
+/// ```compile_fail
+/// use peitho_core::keyx::test_support::{with_slide, Package, PackageError, SizePt};
+/// Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
+///     let layout = p.add_layout("scoped").unwrap();
+///     with_slide(&mut p, layout, |registrations, _| {
+///         registrations.add_layout("late")?;
+///         Ok::<_, PackageError>(())
+///     }).unwrap();
+/// });
+/// ```
+///
+/// A callback cannot add a placeholder after its snapshot was taken:
+///
+/// ```compile_fail
+/// use peitho_core::keyx::test_support::{with_slide, Package, PackageError, SizePt, ParagraphStyle, TextLayout, FramePt};
+/// Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
+///     let layout = p.add_layout("scoped").unwrap();
+///     with_slide(&mut p, layout, |registrations, _| {
+///         let paragraph = registrations.add_paragraph_preset(ParagraphStyle::default());
+///         let textbox = registrations.add_textbox_preset(paragraph, TextLayout::measured());
+///         registrations.add_title_placeholder(layout, textbox, FramePt::new(10.0, 20.0, 300.0, 80.0).unwrap())?;
+///         Ok::<_, PackageError>(())
+///     }).unwrap();
+/// });
+/// ```
+///
+/// A callback cannot append another slide:
+///
+/// ```compile_fail
+/// use peitho_core::keyx::test_support::{with_slide, Package, PackageError, SizePt};
+/// Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
+///     let layout = p.add_layout("scoped").unwrap();
+///     with_slide(&mut p, layout, |registrations, _| {
+///         registrations.add_slide(layout)?;
+///         Ok::<_, PackageError>(())
+///     }).unwrap();
+/// });
+/// ```
+///
+/// Nor can it recursively open another slide callback:
+///
+/// ```compile_fail
+/// use peitho_core::keyx::test_support::{with_slide, Package, PackageError, SizePt};
+/// Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
+///     let layout = p.add_layout("scoped").unwrap();
+///     with_slide(&mut p, layout, |registrations, _| {
+///         with_slide(registrations, layout, |_, _| Ok::<_, PackageError>(()))
+///     }).unwrap();
+/// });
+/// ```
+pub fn with_slide<'package, E: From<PackageError>>(
+    package: &mut Package<'package>,
+    layout: LayoutRef<'package>,
+    emit: impl FnOnce(&mut Registrations<'package>, &mut SlideWriter<'_, 'package>) -> Result<(), E>,
+) -> Result<(), E> {
+    package.with_slide(layout, emit)
+}
 
 #[derive(Debug)]
 pub struct ProbeOutput {
@@ -86,19 +165,12 @@ fn probe(
     let (bytes, diagnostics) = layout::emit(
         images,
         placeholder_png,
-        |mut package, design, pages| -> Result<_, ProbeError> {
-            let mut root_preset = None;
+        scope,
+        |mut emitter, pages| -> Result<_, ProbeError> {
             for (layout, page) in pages {
-                slide::emit(
-                    &mut package,
-                    layout,
-                    page,
-                    design.root_style(),
-                    &mut root_preset,
-                    scope,
-                )?;
+                emitter.emit(layout, page)?;
             }
-            Ok((package.finish()?, Vec::new()))
+            Ok((emitter.finish()?, Vec::new()))
         },
     )?;
     Ok(ProbeOutput { bytes, diagnostics })
@@ -568,7 +640,7 @@ pub fn text_property_probe() -> Result<Vec<u8>, ProbeError> {
                     )
                 };
                 if case.user {
-                    package.add_slide(layout).add_textbox(frame, contents);
+                    package.add_slide(layout)?.add_textbox(frame, contents);
                 } else {
                     let placeholder = package.add_text_placeholder(
                         layout,
@@ -579,7 +651,7 @@ pub fn text_property_probe() -> Result<Vec<u8>, ProbeError> {
                         }),
                         case.name,
                     )?;
-                    package.add_slide(layout).fill_text_at(
+                    package.add_slide(layout)?.fill_text_at(
                         placeholder,
                         match case.slide_geometry {
                             ProbeGeometry::Override(frame) => Some(frame),

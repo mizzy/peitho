@@ -525,7 +525,9 @@ impl KeyxPackage {
                             ));
                         }
                     }
-                    if object["source_kind"] == "placeholder" {
+                    if object["source_kind"] == "placeholder"
+                        || object.get("placeholder_info").is_some()
+                    {
                         return Err(error(&location, "paint shape cannot be a placeholder"));
                     }
                 }
@@ -783,6 +785,17 @@ impl KeyxPackage {
                         return Err(error(
                             &pointer(&location, "string"),
                             "run string contains a paragraph break or unmeasured separator; use separate paragraphs or U+2028 line breaks",
+                        ));
+                    }
+                    if key == "run"
+                        && child.get("style").is_some()
+                        && child["string"]
+                            .as_str()
+                            .is_some_and(|text| text.contains('\u{2028}'))
+                    {
+                        return Err(error(
+                            &pointer(&location, "string"),
+                            "styled run must not contain U+2028",
                         ));
                     }
                     self.assert_measured_text(child, &location)?;

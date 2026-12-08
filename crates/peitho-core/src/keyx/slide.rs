@@ -3,7 +3,7 @@
 use std::{fmt, sync::Arc};
 
 use crate::pptx::{
-    design::TextStyle,
+    design::DesignInput,
     layout::{
         ContentOverrides, FragmentOverrides, PageOverrides, PicturePlacement, SlotGeometry,
         SlotGroup,
@@ -170,141 +170,172 @@ fn text_frame(
     }
 }
 
-pub(super) fn emit<'package>(
-    package: &mut Package<'package>,
-    layout: &BoundLayout<'package>,
-    page: &PageOverrides<Arc<NativeImage>>,
-    root_style: &TextStyle,
-    root_preset: &mut Option<TextPresets<'package>>,
+/// One package owns one design and one lazily registered root preset. Page
+/// callers receive no package accessor or root-style/cache arguments.
+pub(super) struct DeckEmitter<'design, 'package> {
+    package: Package<'package>,
+    design: &'design DesignInput,
+    root_preset: Option<TextPresets<'package>>,
     scope: PageScope,
-) -> Result<(), PageEmissionError> {
-    for (unsupported, content) in [
-        (
-            page.background().is_some(),
-            "page background overrides (task 11)",
-        ),
-        (page.page_number().is_some(), "page numbers (task 13)"),
-        (page.notes().is_some(), "speaker notes (task 12)"),
-    ] {
-        if unsupported {
-            return Err(PageEmissionError::UnsupportedContent {
-                location: page.page().location(),
-                content,
-            });
+}
+
+impl<'design, 'package> DeckEmitter<'design, 'package> {
+    pub(super) fn new(
+        package: Package<'package>,
+        design: &'design DesignInput,
+        scope: PageScope,
+    ) -> Self {
+        Self {
+            package,
+            design,
+            root_preset: None,
+            scope,
         }
     }
-    let audited = text::audit_page(page)?;
-    package.with_slide(layout.reference(), |package, slide| {
-        let mut objects = Vec::new();
-        for (slot, group) in audited.into_groups(slide) {
-            let location = MeasurementLocation::Slot {
-                key: page.page().key.clone(),
-                step: page.page().step,
-                slot: slot.name().as_str().into(),
-            };
-            match group.group() {
-                SlotGroup::Placeholder { fragments } => {
-                    if fragments
-                        .iter()
-                        .all(|fragment| fragment.content().paragraphs().is_empty())
-                        && slot.geometry() == SlotGeometry::NoPlaceholder
-                    {
-                        continue;
-                    }
-                    let frame = text_frame(slot.geometry(), &location)?;
-                    let (placeholder, presets) = layout.text_placeholder(slot.name(), &location)?;
-                    objects.push((
-                        location.clone(),
-                        PageObject::Text {
-                            placeholder: Some(placeholder),
-                            frame,
-                            text: text::emit(package, presets, &group)?,
-                        },
-                    ));
-                }
-                SlotGroup::TextBox { frame, .. } => {
-                    if root_preset.is_none() {
-                        *root_preset = Some(TextPresets::root(package, root_style));
-                    }
-                    objects.push((
-                        location.clone(),
-                        PageObject::Text {
-                            placeholder: None,
-                            frame: Some(layout::frame(*frame)?),
-                            text: text::emit(
-                                package,
-                                root_preset
-                                    .as_ref()
-                                    .expect("free text registered its root style"),
-                                &group,
-                            )?,
-                        },
-                    ));
-                }
-                SlotGroup::EmptyText { .. } => (), // Explicit, positionless IR accounting.
-                SlotGroup::Content { fragment } => match fragment.content() {
-                    ContentOverrides::Picture {
-                        src,
-                        opacity,
-                        crop,
-                        corner,
-                        picture,
-                        ..
-                    } => {
-                        if scope == PageScope::Text {
-                            return Err(PageEmissionError::UnsupportedContent {
-                                location: fragment.location().clone(),
-                                content: "pictures (task 10)",
-                            });
-                        }
-                        if opacity.get() != 100000 || crop.is_some() || corner.get() != 0 {
-                            return Err(PageEmissionError::UnsupportedContent {
-                                location: fragment.location().clone(),
-                                content: "picture painting (task 10)",
-                            });
-                        }
-                        let (placeholder, rect) = match picture {
-                            PicturePlacement::Placeholder { transform, .. } => (
-                                Some(layout.placeholder(slot.name(), &location)?),
-                                *transform,
-                            ),
-                            PicturePlacement::Free { frame, .. } => (None, Some(*frame)),
-                        };
-                        let kind = match src.kind() {
-                            crate::pptx::package::MediaKind::Png => MediaKind::Png,
-                            crate::pptx::package::MediaKind::Jpeg => MediaKind::Jpeg,
-                            crate::pptx::package::MediaKind::Gif => MediaKind::Gif,
-                        };
-                        let data = package.add_data_resource(kind, src.bytes().to_vec());
-                        objects.push((
-                            fragment.location().clone(),
-                            PageObject::Image {
-                                placeholder,
-                                frame: rect.map(layout::frame).transpose()?,
-                                data,
-                            },
-                        ));
-                    }
-                    ContentOverrides::Table { .. } => {
-                        return Err(PageEmissionError::UnsupportedContent {
-                            location: fragment.location().clone(),
-                            content: "tables (task 9)",
-                        });
-                    }
-                    ContentOverrides::Raster { .. } => {
-                        return Err(PageEmissionError::UnsupportedContent {
-                            location: fragment.location().clone(),
-                            content: "rasters (task 10)",
-                        });
-                    }
-                },
+
+    pub(super) fn finish(self) -> Result<Vec<u8>, PackageError> {
+        self.package.finish()
+    }
+
+    pub(super) fn emit(
+        &mut self,
+        layout: &BoundLayout<'package>,
+        page: &PageOverrides<Arc<NativeImage>>,
+    ) -> Result<(), PageEmissionError> {
+        for (unsupported, content) in [
+            (
+                page.background().is_some(),
+                "page background overrides (task 11)",
+            ),
+            (page.page_number().is_some(), "page numbers (task 13)"),
+            (page.notes().is_some(), "speaker notes (task 12)"),
+        ] {
+            if unsupported {
+                return Err(PageEmissionError::UnsupportedContent {
+                    location: page.page().location(),
+                    content,
+                });
             }
         }
-        for (location, object) in objects {
-            fill_object(slide, &location, object)?;
-        }
-        Ok(())
-    })
+        let audited = text::audit_page(page)?;
+        self.package
+            .with_slide(layout.reference(), |registrations, slide| {
+                let mut objects = Vec::new();
+                for (slot, group) in audited.into_groups(slide) {
+                    let location = MeasurementLocation::Slot {
+                        key: page.page().key.clone(),
+                        step: page.page().step,
+                        slot: slot.name().as_str().into(),
+                    };
+                    match group.group() {
+                        SlotGroup::Placeholder { fragments } => {
+                            if fragments
+                                .iter()
+                                .all(|fragment| fragment.content().paragraphs().is_empty())
+                                && slot.geometry() == SlotGeometry::NoPlaceholder
+                            {
+                                continue;
+                            }
+                            let frame = text_frame(slot.geometry(), &location)?;
+                            let (placeholder, presets) =
+                                layout.text_placeholder(slot.name(), &location)?;
+                            objects.push((
+                                location.clone(),
+                                PageObject::Text {
+                                    placeholder: Some(placeholder),
+                                    frame,
+                                    text: text::emit(registrations, presets, &group)?,
+                                },
+                            ));
+                        }
+                        SlotGroup::TextBox { frame, .. } => {
+                            if self.root_preset.is_none() {
+                                self.root_preset = Some(TextPresets::root(
+                                    registrations,
+                                    self.design.root_style(),
+                                ));
+                            }
+                            objects.push((
+                                location.clone(),
+                                PageObject::Text {
+                                    placeholder: None,
+                                    frame: Some(layout::frame(*frame)?),
+                                    text: text::emit(
+                                        registrations,
+                                        self.root_preset
+                                            .as_ref()
+                                            .expect("free text registered its root style"),
+                                        &group,
+                                    )?,
+                                },
+                            ));
+                        }
+                        SlotGroup::EmptyText { .. } => (), // Explicit, positionless IR accounting.
+                        SlotGroup::Content { fragment } => match fragment.content() {
+                            ContentOverrides::Picture {
+                                src,
+                                opacity,
+                                crop,
+                                corner,
+                                picture,
+                                ..
+                            } => {
+                                if self.scope == PageScope::Text {
+                                    return Err(PageEmissionError::UnsupportedContent {
+                                        location: fragment.location().clone(),
+                                        content: "pictures (task 10)",
+                                    });
+                                }
+                                if opacity.get() != 100000 || crop.is_some() || corner.get() != 0 {
+                                    return Err(PageEmissionError::UnsupportedContent {
+                                        location: fragment.location().clone(),
+                                        content: "picture painting (task 10)",
+                                    });
+                                }
+                                let (placeholder, rect) = match picture {
+                                    PicturePlacement::Placeholder { transform, .. } => (
+                                        Some(layout.placeholder(slot.name(), &location)?),
+                                        *transform,
+                                    ),
+                                    PicturePlacement::Free { frame, .. } => (None, Some(*frame)),
+                                };
+                                let kind = match src.kind() {
+                                    crate::pptx::package::MediaKind::Png => MediaKind::Png,
+                                    crate::pptx::package::MediaKind::Jpeg => MediaKind::Jpeg,
+                                    crate::pptx::package::MediaKind::Gif => MediaKind::Gif,
+                                };
+                                let data =
+                                    registrations.add_data_resource(kind, src.bytes().to_vec());
+                                objects.push((
+                                    fragment.location().clone(),
+                                    PageObject::Image {
+                                        placeholder,
+                                        frame: rect.map(layout::frame).transpose()?,
+                                        data,
+                                    },
+                                ));
+                            }
+                            ContentOverrides::Table { .. } => {
+                                return Err(PageEmissionError::UnsupportedContent {
+                                    location: fragment.location().clone(),
+                                    content: "tables (task 9)",
+                                });
+                            }
+                            ContentOverrides::Raster { .. } => {
+                                return Err(PageEmissionError::UnsupportedContent {
+                                    location: fragment.location().clone(),
+                                    content: "rasters (task 10)",
+                                });
+                            }
+                        },
+                    }
+                }
+                for (location, object) in objects {
+                    fill_object(slide, &location, object)?;
+                }
+                Ok(())
+            })
+    }
 }
 
 fn fill_object<'package>(
@@ -389,13 +420,13 @@ mod tests {
                 frame: None,
                 data,
             };
-            let mut foreign = package.add_slide(other);
+            let mut foreign = package.add_slide(other).unwrap();
             let error = fill_object(&mut foreign, &location, image()).unwrap_err();
             assert!(
                 matches!(&error, PageEmissionError::Fill { location: actual, source } if actual == &location && matches!(source.as_ref(), PackageError::ForeignLayoutPlaceholder))
             );
             assert!(error.to_string().starts_with(&format!("{location}: ")));
-            let mut own = package.add_slide(first);
+            let mut own = package.add_slide(first).unwrap();
             let wrong = PageObject::Text {
                 placeholder: Some(placeholder),
                 frame: None,

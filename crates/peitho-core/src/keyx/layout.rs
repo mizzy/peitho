@@ -15,6 +15,7 @@ use super::{
         FramePt, InvalidValue, PlaceholderDefinition, PlaceholderInfo, PlaceholderKind, SizePt,
     },
     package::{DataRef, LayoutRef, MediaKind, Package, PackageError, PlaceholderRef},
+    slide::{DeckEmitter, PageScope},
     text::{points_from_emu, TextPresets},
 };
 
@@ -28,9 +29,9 @@ type Emission = (Vec<u8>, Vec<CaptureDiagnostic>);
 pub(super) fn emit<'input, E>(
     images: &'input ImageBytes,
     image: &PngBytes,
+    scope: PageScope,
     emit: impl for<'package, 'layout> FnOnce(
-        Package<'package>,
-        &'input DesignInput,
+        DeckEmitter<'input, 'package>,
         &mut dyn ExactSizeIterator<Item = EmissionPage<'layout, 'input, 'package>>,
     ) -> Result<Emission, E>,
 ) -> Result<Emission, E>
@@ -57,7 +58,7 @@ where
                     .expect("the sealed input's layout was registered");
                 (layout, page)
             });
-            emit(package, input.design(), &mut pages)
+            emit(DeckEmitter::new(package, input.design(), scope), &mut pages)
         },
     )?;
     Ok((bytes, input.diagnostics_with(diagnostics)))
@@ -126,7 +127,7 @@ impl<'package> LayoutBindings<'package> {
             // and the complete background policy belong to Task 11.
             if let Some(png) = layout.background_png() {
                 let data = package.add_data_resource(MediaKind::Png, png.as_slice().to_vec());
-                package.set_layout_background(reference, data);
+                package.set_layout_background(reference, data)?;
             }
             let mut placeholders = Vec::new();
             let mut text_presets = Vec::new();
@@ -157,7 +158,7 @@ impl<'package> LayoutBindings<'package> {
                 };
                 let handle = match styles {
                     Some(styles) => {
-                        let presets = TextPresets::register(package, styles);
+                        let presets = TextPresets::register(package.registrations(), styles);
                         let handle = package.add_text_placeholder(
                             reference,
                             presets.textbox,

@@ -26,7 +26,7 @@ pub fn minimal_title_package() -> Result<Vec<u8>> {
         let layout = p.add_layout("minimal")?;
         let title =
             p.add_title_placeholder(layout, textbox, FramePt::new(54.0, 48.0, 852.0, 44.0)?)?;
-        p.add_slide(layout).fill_text(title, "Title")?;
+        p.add_slide(layout)?.fill_text(title, "Title")?;
         p.finish()
     })?)
 }
@@ -169,6 +169,17 @@ fn text_package_from_measurement(
     text_package_from(&images)
 }
 
+pub fn root_preset_reuse_package() -> Result<ProbeOutput> {
+    use crate::source_support as m;
+    let source = "<!-- {\"key\":\"root-a\"} -->\n```\none\n```\n\n```\ntwo\n```\n\n---\n\n<!-- {\"key\":\"root-b\"} -->\n```\nthree\n```\n\n```\nfour\n```\n";
+    let layout = r#"<section><slot name="code" accepts="code" arity="1..*"></slot></section>"#;
+    let pages = [("root-a",["one","two"]),("root-b",["three","four"])].into_iter().map(|(key,lines)| {
+        json!({"key":key,"step":0,"rootStyle":m::root_style(),"pageNumber":null,"slots":[m::slot("code",
+            lines.into_iter().enumerate().map(|(i,text)|m::fragment(&format!("code:{i}"),m::text(text))).collect())]})
+    }).collect();
+    text_package_from_measurement(source, &[("root-reuse", layout)], pages)
+}
+
 pub fn unsupported_text_package(kind: &str) -> Result<ProbeOutput> {
     use crate::source_support as m;
     use peitho_core::pptx::{
@@ -205,6 +216,11 @@ pub fn unsupported_text_package(kind: &str) -> Result<ProbeOutput> {
         "run-newline" => run["text"] = json!("Text.\nnext"),
         "run-form-feed" => run["text"] = json!("Text.\u{000C}next"),
         "run-next-line" => run["text"] = json!("Text.\u{0085}next"),
+        "run-line-separator" => {
+            run["text"] = json!("Text.\u{2028}next");
+            run["style"]["highlight"] = m::color(255, 224, 128, 0.5);
+        }
+        "run-line-separator-plain" => run["text"] = json!("Text.\u{2028}next"),
         "bullet-color" => paragraph["list"]["marker"]["color"] = m::color(200, 20, 30, 1.0),
         "list" | "box" | "box-border" | "decoration" | "font-pair" | "empty-code"
         | "picture-decoration" | "picture-box" | "unpainted-radius" | "background-paint"
