@@ -12,10 +12,10 @@ use zip::{write::SimpleFileOptions, CompressionMethod, DateTime, ZipWriter};
 
 use super::model::{
     CanvasObject, CharacterDelta, Fill, FramePt, Image, ImageFill, ImageTechnique,
-    IndirectResource, InvalidValue, Manifest, PaintShape, ParagraphStyle, PlaceholderDefinition,
-    PlaceholderInfo, PlaceholderKind, Presentation, Property, Resource, SizePt, Slide,
-    SlideBackground, SlideLayout, SlideObject, SourceKind, Stroke, Text, TextFramePt, TextLayout,
-    Textbox, Theme,
+    IndirectResource, InvalidValue, ListStyle, Manifest, PaintShape, ParagraphStyle,
+    PlaceholderDefinition, PlaceholderInfo, PlaceholderKind, Presentation, Property, Resource,
+    SizePt, Slide, SlideBackground, SlideLayout, SlideObject, SourceKind, Stroke, Text,
+    TextFramePt, TextLayout, Textbox, Theme,
 };
 
 // Invariance prevents a handle from being coerced to a nested package's brand.
@@ -40,6 +40,8 @@ pub enum ParagraphPreset {}
 pub enum TextboxPreset {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CharacterPreset {}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListPreset {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PresetRef<'package, K> {
@@ -132,6 +134,7 @@ enum Preset<'package> {
     Paragraph(RegisteredPreset<ParagraphStyle>),
     Textbox(RegisteredPreset<TextboxProperties<'package>>),
     Character(RegisteredPreset<CharacterDelta>),
+    List(RegisteredPreset<ListStyle>),
 }
 
 #[derive(Serialize)]
@@ -163,6 +166,31 @@ pub struct Registrations<'package> {
 }
 
 impl<'package> Registrations<'package> {
+    pub(super) fn add_list_preset(&mut self, style: ListStyle) -> PresetRef<'package, ListPreset> {
+        // Numbering identity is tracked per container, never by preset identity.
+        let id = self
+            .presets
+            .iter()
+            .find_map(|preset| match preset {
+                Preset::List(preset) if preset.properties == style => Some(preset.identifier),
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                let id = PresetId(self.presets.len());
+                self.presets.push(Preset::List(RegisteredPreset {
+                    identifier: id,
+                    parent_identifier: None,
+                    properties: style,
+                }));
+                id
+            });
+        PresetRef {
+            id,
+            brand: PhantomData,
+            kind: PhantomData,
+        }
+    }
+
     pub(super) fn add_character_preset(
         &mut self,
         delta: CharacterDelta,

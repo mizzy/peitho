@@ -24,6 +24,13 @@ pub enum PlaceholderKind<'a> {
     Tagged(&'a str),
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum ListLabel {
+    NoLabel,
+    Bullet,
+    Number,
+}
+
 struct References {
     presets: Targets,
     layout_ids: Targets,
@@ -150,6 +157,98 @@ fn check_directory(bytes: &[u8], start: u64, indexed_count: usize) -> Result<()>
 }
 
 impl KeyxPackage {
+    pub fn paragraphs_named(&self, layout_name: &str) -> Result<Vec<&Value>> {
+        let layout = &self.layout_named(layout_name)?["identifier"];
+        Ok(self.main["slides"]
+            .as_array()
+            .ok_or("missing slides")?
+            .iter()
+            .filter(|s| &s["layout"] == layout)
+            .flat_map(|s| s["contents"].as_array().into_iter().flatten())
+            .flat_map(|o| {
+                o["object"]["textbox"]["text"]["paragraphs"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+            })
+            .collect())
+    }
+
+    pub fn list_properties(&self, paragraph: &Value) -> Result<&Value> {
+        let id = paragraph["list_style"]["preset_identifier"]
+            .as_str()
+            .ok_or("missing list-style preset")?;
+        self.preset_properties(id)
+    }
+
+    pub fn list_level_properties(&self, paragraph: &Value) -> Result<&Value> {
+        let level = paragraph["list_level"]
+            .as_u64()
+            .ok_or("missing list level")? as usize;
+        self.list_properties(paragraph)?["levels"]
+            .as_array()
+            .and_then(|levels| levels.get(level))
+            .ok_or_else(|| error("main.json#", "list level outside style"))
+    }
+
+    pub fn list_label(&self, paragraph: &Value) -> Result<ListLabel> {
+        let label = &self.list_level_properties(paragraph)?["label"];
+        if label == "none" {
+            Ok(ListLabel::NoLabel)
+        } else if label.get("number").is_some() {
+            Ok(ListLabel::Number)
+        } else if label.get("string").is_some() {
+            Ok(ListLabel::Bullet)
+        } else {
+            Err(error("main.json#", "unknown list label"))
+        }
+    }
+
+    pub fn numbered_ordinals(&self, name: &str) -> Result<Vec<u32>> {
+        let mut ordinals = Vec::new();
+        for paragraph in self.paragraphs_named(name)? {
+            if paragraph.get("list_style").is_some()
+                && self.list_label(paragraph)? == ListLabel::Number
+            {
+                let ordinal = paragraph["list_start"]
+                    .as_u64()
+                    .ok_or("numbered paragraph lacks explicit list_start")?;
+                ordinals.push(ordinal.try_into()?);
+            }
+        }
+        Ok(ordinals)
+    }
+
+    pub fn list_levels(&self, name: &str) -> Result<Vec<u8>> {
+        self.paragraphs_named(name)?
+            .into_iter()
+            .filter(|p| p.get("list_style").is_some())
+            .map(|p| {
+                Ok(p["list_level"]
+                    .as_u64()
+                    .ok_or("missing list level")?
+                    .try_into()?)
+            })
+            .collect()
+    }
+
+    pub fn last_paragraph_list_label(&self) -> Result<ListLabel> {
+        let paragraph = self.main["slides"]
+            .as_array()
+            .ok_or("missing slides")?
+            .iter()
+            .flat_map(|s| s["contents"].as_array().into_iter().flatten())
+            .flat_map(|o| {
+                o["object"]["textbox"]["text"]["paragraphs"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+            })
+            .last()
+            .ok_or("missing final paragraph")?;
+        self.list_label(paragraph)
+    }
+
     pub fn preset(&self, identifier: &str) -> Result<&Value> {
         self.presets
             .as_array()
@@ -861,12 +960,22 @@ impl KeyxPackage {
             .or(self.inherited_property(box_id, path)?)
             .and_then(Value::as_str)
             .ok_or_else(|| error(location, "text box must name its paragraph preset"))?;
+        let mut labeled = false;
         for (index, paragraph) in textbox["text"]["paragraphs"]
             .as_array()
             .into_iter()
             .flatten()
             .enumerate()
         {
+            let paragraph_location = format!("{location}/text/paragraphs/{index}");
+            let label = self.assert_list_paragraph(paragraph, &paragraph_location)?;
+            if label.is_none() && labeled {
+                return Err(error(
+                    &format!("{paragraph_location}/list_style"),
+                    "paragraph after a list must explicitly select a list-style preset",
+                ));
+            }
+            labeled = label == Some(true);
             if let Some(style) = paragraph.get("style") {
                 let location =
                     format!("{location}/text/paragraphs/{index}/style/preset_identifier");
@@ -885,8 +994,106 @@ impl KeyxPackage {
                     current = parent.to_owned();
                 }
             }
+            if labeled {
+                let id = paragraph["style"]["preset_identifier"]
+                    .as_str()
+                    .unwrap_or(base);
+                for field in ["left_indent", "first_line_indent"] {
+                    let path = format!("/{field}");
+                    let value = paragraph["style"]
+                        .get(field)
+                        .or(self.inherited_property(id, &path)?);
+                    if value.is_some_and(|value| value.as_f64() != Some(0.0)) {
+                        return Err(error(
+                            &paragraph_location,
+                            "native list placement must not add paragraph indents",
+                        ));
+                    }
+                }
+            }
         }
         Ok(())
+    }
+
+    fn assert_list_paragraph(&self, paragraph: &Value, location: &str) -> Result<Option<bool>> {
+        let Some(style) = paragraph.get("list_style") else {
+            if paragraph.get("list_level").is_some() || paragraph.get("list_start").is_some() {
+                return Err(error(
+                    &format!("{location}/list_style"),
+                    "list_level/list_start require a list-style preset",
+                ));
+            }
+            return Ok(None);
+        };
+        let style_location = format!("{location}/list_style");
+        let fields = style
+            .as_object()
+            .ok_or_else(|| error(&style_location, "expected a list-style preset reference"))?;
+        if fields.len() != 1 || !fields.contains_key("preset_identifier") {
+            return Err(error(
+                &style_location,
+                "expected only a list-style preset reference",
+            ));
+        }
+        let id = string(&style["preset_identifier"], &style_location)?;
+        let levels = self
+            .inherited_property(id, "/levels")?
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                error(
+                    &style_location,
+                    "reference does not resolve to a list-style preset with levels",
+                )
+            })?;
+        if levels.is_empty() || levels.len() > 9 {
+            return Err(error(
+                &style_location,
+                "list-style levels must contain 1 through 9 entries",
+            ));
+        }
+        let level = paragraph["list_level"]
+            .as_u64()
+            .filter(|&level| level <= 8)
+            .ok_or_else(|| {
+                error(
+                    &format!("{location}/list_level"),
+                    "list_level must be an explicit integer in 0..=8",
+                )
+            })? as usize;
+        let level = levels.get(level).ok_or_else(|| {
+            error(
+                &format!("{location}/list_level"),
+                "list_level is outside its style's levels",
+            )
+        })?;
+        let label = &level["label"];
+        let numbered = label.get("number").is_some();
+        if let Some(start) = paragraph.get("list_start") {
+            if !numbered {
+                return Err(error(
+                    &format!("{location}/list_start"),
+                    "list_start is allowed only on a numbered label",
+                ));
+            }
+            if !start
+                .as_u64()
+                .is_some_and(|start| (1..=u64::from(u32::MAX)).contains(&start))
+            {
+                return Err(error(
+                    &format!("{location}/list_start"),
+                    "list_start must be an explicit positive u32 ordinal",
+                ));
+            }
+        } else if numbered {
+            return Err(error(
+                &format!("{location}/list_start"),
+                "numbered labels require explicit list_start",
+            ));
+        }
+        if label != "none" && !numbered && label.get("string").is_none() {
+            return Err(error(&style_location, "unknown list label"));
+        }
+        Ok(Some(label != "none"))
     }
 
     fn assert_slide_placeholders(&self, slides: &[Value]) -> Result<()> {

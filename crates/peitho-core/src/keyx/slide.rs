@@ -3,6 +3,7 @@
 use std::{fmt, sync::Arc};
 
 use crate::pptx::{
+    capture::CaptureDiagnostic,
     design::DesignInput,
     layout::{
         ContentOverrides, FragmentOverrides, PageOverrides, PicturePlacement, SlotGeometry,
@@ -40,7 +41,7 @@ pub enum PageEmissionError {
     },
     UnsupportedContent {
         location: MeasurementLocation,
-        content: &'static str,
+        content: String,
     },
 }
 
@@ -102,9 +103,9 @@ pub(super) fn fragment_shapes<C>(
     fragment: &FragmentOverrides<C>,
     shapes: &mut Vec<PaintShape>,
 ) -> Result<(), UnsupportedContent> {
-    let reject = |content| UnsupportedContent {
+    let reject = |content: &str| UnsupportedContent {
         location: fragment.location().clone(),
-        content,
+        content: content.to_owned(),
     };
     let color = |color| CharacterFill {
         color: Color::Rgba(RgbColor::from_checked(color)),
@@ -177,6 +178,7 @@ pub(super) struct DeckEmitter<'design, 'package> {
     design: &'design DesignInput,
     root_preset: Option<TextPresets<'package>>,
     scope: PageScope,
+    diagnostics: Vec<CaptureDiagnostic>,
 }
 
 impl<'design, 'package> DeckEmitter<'design, 'package> {
@@ -190,11 +192,12 @@ impl<'design, 'package> DeckEmitter<'design, 'package> {
             design,
             root_preset: None,
             scope,
+            diagnostics: Vec::new(),
         }
     }
 
-    pub(super) fn finish(self) -> Result<Vec<u8>, PackageError> {
-        self.package.finish()
+    pub(super) fn finish(self) -> Result<(Vec<u8>, Vec<CaptureDiagnostic>), PackageError> {
+        Ok((self.package.finish()?, self.diagnostics))
     }
 
     pub(super) fn emit(
@@ -213,7 +216,7 @@ impl<'design, 'package> DeckEmitter<'design, 'package> {
             if unsupported {
                 return Err(PageEmissionError::UnsupportedContent {
                     location: page.page().location(),
-                    content,
+                    content: content.to_owned(),
                 });
             }
         }
@@ -244,7 +247,12 @@ impl<'design, 'package> DeckEmitter<'design, 'package> {
                                 PageObject::Text {
                                     placeholder: Some(placeholder),
                                     frame,
-                                    text: text::emit(registrations, presets, &group)?,
+                                    text: text::emit(
+                                        registrations,
+                                        presets,
+                                        &group,
+                                        &mut self.diagnostics,
+                                    )?,
                                 },
                             ));
                         }
@@ -266,6 +274,7 @@ impl<'design, 'package> DeckEmitter<'design, 'package> {
                                             .as_ref()
                                             .expect("free text registered its root style"),
                                         &group,
+                                        &mut self.diagnostics,
                                     )?,
                                 },
                             ));
@@ -283,13 +292,13 @@ impl<'design, 'package> DeckEmitter<'design, 'package> {
                                 if self.scope == PageScope::Text {
                                     return Err(PageEmissionError::UnsupportedContent {
                                         location: fragment.location().clone(),
-                                        content: "pictures (task 10)",
+                                        content: "pictures (task 10)".into(),
                                     });
                                 }
                                 if opacity.get() != 100000 || crop.is_some() || corner.get() != 0 {
                                     return Err(PageEmissionError::UnsupportedContent {
                                         location: fragment.location().clone(),
-                                        content: "picture painting (task 10)",
+                                        content: "picture painting (task 10)".into(),
                                     });
                                 }
                                 let (placeholder, rect) = match picture {
@@ -318,13 +327,13 @@ impl<'design, 'package> DeckEmitter<'design, 'package> {
                             ContentOverrides::Table { .. } => {
                                 return Err(PageEmissionError::UnsupportedContent {
                                     location: fragment.location().clone(),
-                                    content: "tables (task 9)",
+                                    content: "tables (task 9)".into(),
                                 });
                             }
                             ContentOverrides::Raster { .. } => {
                                 return Err(PageEmissionError::UnsupportedContent {
                                     location: fragment.location().clone(),
-                                    content: "rasters (task 10)",
+                                    content: "rasters (task 10)".into(),
                                 });
                             }
                         },

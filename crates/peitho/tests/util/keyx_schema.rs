@@ -9,14 +9,14 @@
 //!   Parent presets retain their descendants' kind.
 //! - CharacterProperties.preset_identifier -> CharacterProperties.schema.json.
 //!   A run's sparse style adopts exactly the registered character delta.
+//! - ListProperties.preset_identifier -> ListProperties.schema.json.
+//!   Paragraph list_style adopts a registered list preset, independently of text styles.
 //!
 //! Other preset_identifier sites and string following_style/list_style in preset bodies are
 //! unsupported until their emitter task adds them. Mixed-kind use and unused presets also fail.
 //!
-//! This gate is for Peitho's emitted packages, not arbitrary Keynote output. Measured 2026-12-08:
-//! k16 hand2.keyx, mini.keyx and tour.keyx all fail at their first unsupported reference site:
-//! `main.json#/slides/0/contents/0/object/textbox/text/paragraphs/0/list_style/preset_identifier: unsupported reference site`.
-//! mini.keyx and tour.keyx also each contain 6 tableName-N-shapeStyle presets with
+//! This gate is for Peitho's emitted packages, not arbitrary Keynote output.
+//! Keynote's mini.keyx and tour.keyx each contain 6 tableName-N-shapeStyle presets with
 //! paragraph_properties: null. ShapeProperties' non-null $ref would reject those values once the
 //! unsupported sites are mapped; that later task must decide how to handle this case.
 
@@ -60,12 +60,14 @@ static ACQUISITION: Mutex<()> = Mutex::new(());
 const SHAPE_PROPERTIES: &str = "Stylesheet.ShapeStyle.ShapeProperties.schema.json";
 const PARAGRAPH_PROPERTIES: &str = "ParagraphProperties.schema.json";
 const CHARACTER_PROPERTIES: &str = "CharacterProperties.schema.json";
+const LIST_PROPERTIES: &str = "ListProperties.schema.json";
 
 fn property_schema(site: &str, field: &str) -> Option<&'static str> {
     match (site, field) {
         ("Textbox.schema.json", "preset_identifier") => Some(SHAPE_PROPERTIES),
         (PARAGRAPH_PROPERTIES, "preset_identifier") => Some(PARAGRAPH_PROPERTIES),
         (CHARACTER_PROPERTIES, "preset_identifier") => Some(CHARACTER_PROPERTIES),
+        (LIST_PROPERTIES, "preset_identifier") => Some(LIST_PROPERTIES),
         _ => None,
     }
 }
@@ -276,10 +278,15 @@ impl Schemas {
         let presentation = compile("Presentation.schema.json")?;
         let manifest = compile("Manifest.schema.json")?;
         let preset = compile("Preset.schema.json")?;
-        let properties = [SHAPE_PROPERTIES, PARAGRAPH_PROPERTIES, CHARACTER_PROPERTIES]
-            .into_iter()
-            .map(|name| Ok((name, compile(name)?)))
-            .collect::<Result<_>>()?;
+        let properties = [
+            SHAPE_PROPERTIES,
+            PARAGRAPH_PROPERTIES,
+            CHARACTER_PROPERTIES,
+            LIST_PROPERTIES,
+        ]
+        .into_iter()
+        .map(|name| Ok((name, compile(name)?)))
+        .collect::<Result<_>>()?;
         drop(registry);
         Ok(Self {
             presentation,

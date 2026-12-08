@@ -55,6 +55,15 @@ use crate::pptx::{
 
 use super::{layout, model::Text, slide, text};
 
+/// The exhaustive production mapping includes this variant, which derivation's
+/// measured marker vocabulary does not currently produce. Probe it explicitly.
+pub fn decimal_paren_right_number_format() -> serde_json::Value {
+    serde_json::to_value(text::list_number_format(
+        crate::pptx::design::NumberingScheme::DecimalParenRight,
+    ))
+    .expect("number format contains only enum and boolean fields")
+}
+
 /// Exercise the production slide callback's capabilities from compile tests.
 /// Registration and writing the current slide are allowed:
 ///
@@ -170,7 +179,7 @@ fn probe(
             for (layout, page) in pages {
                 emitter.emit(layout, page)?;
             }
-            Ok((emitter.finish()?, Vec::new()))
+            Ok(emitter.finish()?)
         },
     )?;
     Ok(ProbeOutput { bytes, diagnostics })
