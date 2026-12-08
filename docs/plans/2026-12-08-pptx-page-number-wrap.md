@@ -83,6 +83,10 @@ A number that Chrome wrapped keeps `wrap="square"` and today's behaviour.
   already does. Following the CSS anchor edge is not part of this change.
 - Body text can also overflow when PowerPoint breaks lines elsewhere than
   Chrome. That is a different input (wrapped paragraphs), not covered here.
+- `softWrapped` is "the unwrapped text is wider than the box". That is also
+  true for one line that overflows a box under the theme's own
+  `white-space: nowrap`, and for content with a preserved line break (the
+  probe collapses it). Both keep `wrap="square"`, which is today's output.
 - Inference, not measured: an author `!important` rule in an earlier cascade
   layer than capture's cannot exist (capture's layer is prepended), so the
   probe rule is expected to win; no theme with layered `!important` width on
