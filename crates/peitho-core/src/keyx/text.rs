@@ -12,9 +12,9 @@ use crate::pptx::{
 
 use super::{
     model::{
-        Alignment, CharacterFill, CharacterProperties, Color, Constituent, Finite, Paragraph,
-        ParagraphFormatting, ParagraphLineSpacing, ParagraphStyle, Property, RgbColor, Text,
-        TextLayout, TextRun,
+        Alignment, CharacterDelta, CharacterFill, CharacterFormatting, CharacterProperties, Color,
+        Constituent, Finite, Paragraph, ParagraphFormatting, ParagraphLineSpacing, ParagraphStyle,
+        Property, RgbColor, Text, TextLayout, TextLine, TextRun,
     },
     package::{Package, ParagraphPreset, PresetRef, TextboxPreset},
 };
@@ -68,6 +68,7 @@ pub(super) fn paragraph_style(style: &TextStyle) -> ParagraphStyle {
             italic: style.italic.into(),
             character_fill: fill(style.color).into(),
             tracking: tracking(style).into(),
+            ..CharacterProperties::default()
         }),
         line_spacing: ParagraphLineSpacing::exact(style.line_spacing).into(),
         space_before: Finite::hundredths(style.space_before.get()).into(),
@@ -98,6 +99,7 @@ fn character_difference(style: &TextStyle, base: &TextStyle) -> Option<Character
         italic: difference(style.italic, base.italic),
         character_fill: difference(style.color, base.color).map(fill),
         tracking: difference(tracking(style), tracking(base)),
+        ..CharacterProperties::default()
     };
     (!properties.is_empty()).then_some(properties)
 }
@@ -262,9 +264,7 @@ fn paragraph_overrides(style: &ParagraphStyleOverrides, base: &TextStyle) -> Par
     properties
 }
 
-fn run_overrides(style: &RunStyleOverrides, base: &TextStyle) -> Option<CharacterProperties> {
-    // CharacterProperties explicitly inherits omitted run properties from the
-    // paragraph style in effect. Inline character deltas need no preset adoption.
+fn run_overrides(style: &RunStyleOverrides, base: &TextStyle) -> Option<CharacterDelta> {
     let mut properties = CharacterProperties {
         font_name: style.latin().map(|name| name.as_str().to_owned()).into(),
         font_size: style
@@ -274,16 +274,24 @@ fn run_overrides(style: &RunStyleOverrides, base: &TextStyle) -> Option<Characte
         bold: style.bold().into(),
         italic: style.italic().into(),
         character_fill: style.color().map(fill).into(),
+        strikethrough: style.strike().then_some(TextLine::Single).into(),
+        underline: style.underline().then_some(TextLine::Single).into(),
+        baseline_shift: style
+            .baseline_shift()
+            .map(|shift| Finite::baseline(shift, style.font_size().unwrap_or(base.font_size)))
+            .into(),
+        background_color: style
+            .highlight()
+            .map(|color| Color::Rgba(RgbColor::from_checked(color)))
+            .into(),
         ..CharacterProperties::default()
     };
     let letter_spacing = style.letter_spacing().unwrap_or(base.letter_spacing);
     let font_size = style.font_size().unwrap_or(base.font_size);
-    if style.letter_spacing().is_some()
-        || (style.font_size().is_some() && letter_spacing.get() != 0)
-    {
-        properties.tracking = Finite::tracking(letter_spacing, font_size).into();
-    }
-    (!properties.is_empty()).then_some(properties)
+    // Checked absolute spacing can differ while the emitted em ratio stays
+    // inherited, for example 1 pt / 24 pt and 1.5 pt / 36 pt.
+    properties.tracking = difference(Finite::tracking(letter_spacing, font_size), tracking(base));
+    CharacterDelta::new(properties)
 }
 
 #[derive(Debug)]
@@ -325,14 +333,7 @@ fn ensure_supported(
             } = defaults;
             let FontPair { latin, east_asian } = fonts;
             let style = paragraph.style();
-            let _mapped = (
-                style.alignment(),
-                style.line_spacing(),
-                style.space_before(),
-                style.margin_left(),
-                style.margin_right(),
-                style.first_line(),
-            );
+            // Paragraph geometry accessors need no audit here: paragraph_overrides emits them.
             for (present, content) in [
                 (
                     style.bullet_color().is_some() || bullet_color.is_some(),
@@ -355,28 +356,13 @@ fn ensure_supported(
             }
             for run in paragraph.runs() {
                 let style = run.style();
-                // text is retained and break_before counts line breaks. These
-                // style accessors map to task-5 properties. East Asian fonts must
-                // agree with the single retained family instead of being silently discarded.
-                let _mapped = (
-                    run.text(),
-                    run.break_before(),
-                    style.font_size(),
-                    style.color(),
-                    style.bold(),
-                    style.italic(),
-                    style.letter_spacing(),
-                );
+                // Text, break counts and supported style accessors need no audit: emit/run_overrides consume them.
                 for (present, content) in [
                     (
                         run.text().contains(UNSUPPORTED_RUN_SEPARATORS),
                         "paragraph breaks or unmeasured separators in run text",
                     ),
                     (run.link().is_some(), "links (task 8)"),
-                    (style.underline(), "underline (task 6)"),
-                    (style.strike(), "strikethrough (task 6)"),
-                    (style.baseline_shift().is_some(), "baseline shift (task 6)"),
-                    (style.highlight().is_some(), "highlight (task 6)"),
                     (
                         style.east_asian().unwrap_or(east_asian) != style.latin().unwrap_or(latin),
                         "distinct Latin/East Asian font overrides (Issue #867)",
@@ -392,42 +378,11 @@ fn ensure_supported(
     Ok(())
 }
 
-/// Audit paint and code even when a group emits no text or carries a picture.
-/// The private derivation fields require this complete accessor list: identity
-/// and frame locate the fragment; radius/corner adjustment matter only with
-/// Shape-owned fill or border, matching pptx::slide::fragment_decoration.
-fn ensure_fragment_supported<C>(fragment: &FragmentOverrides<C>) -> Result<(), UnsupportedContent> {
-    use crate::pptx::measure::DecorationOwnership;
-    let box_style = fragment.box_style();
-    let _retained = (
-        fragment.id(),
-        box_style.radius(),
-        box_style.corner_adjustment(),
-    );
-    for (present, content) in [
-        (fragment.is_code(), "code boxes (task 6)"),
-        (!fragment.decorations().is_empty(), "decorations (task 6)"),
-        (
-            box_style.frame().is_some()
-                && box_style.ownership() == DecorationOwnership::Shape
-                && (box_style.fill().is_some() || box_style.border().is_some()),
-            "box style (task 6)",
-        ),
-    ] {
-        if present {
-            return Err(UnsupportedContent {
-                location: fragment.location().clone(),
-                content,
-            });
-        }
-    }
-    Ok(())
-}
-
 /// A page whose every fragment passed the paint/code audit, including groups
 /// that a content emitter can skip. Only audit_page can construct this wrapper.
 pub(super) struct AuditedPage<'page, I> {
     page: &'page PageOverrides<I>,
+    shapes: Vec<super::model::PaintShape>,
 }
 
 /// Minted only by an audited page's group iterator; callers cannot substitute
@@ -439,23 +394,28 @@ pub(super) struct AuditedGroup<'page, I> {
 pub(super) fn audit_page<I>(
     page: &PageOverrides<I>,
 ) -> Result<AuditedPage<'_, I>, UnsupportedContent> {
+    let mut shapes = Vec::new();
     for slot in page.slots() {
         for group in slot.groups() {
             for fragment in group.text_fragments() {
-                ensure_fragment_supported(fragment)?;
+                super::slide::fragment_shapes(fragment, &mut shapes)?;
             }
             if let Some(fragment) = group.content_fragment() {
-                ensure_fragment_supported(fragment)?;
+                super::slide::fragment_shapes(fragment, &mut shapes)?;
             }
         }
     }
-    Ok(AuditedPage { page })
+    Ok(AuditedPage { page, shapes })
 }
 
 impl<'page, I> AuditedPage<'page, I> {
-    pub(super) fn groups(
-        &self,
+    /// Consuming this audit is the only route to its groups. Paint is already
+    /// behind all content when the first group becomes available to the emitter.
+    pub(super) fn into_groups(
+        self,
+        slide: &mut super::package::SlideWriter<'_, '_>,
     ) -> impl Iterator<Item = (&'page SlotOverrides<I>, AuditedGroup<'page, I>)> {
+        slide.prepend_paint(self.shapes);
         self.page.slots().iter().flat_map(|slot| {
             slot.groups()
                 .iter()
@@ -490,13 +450,20 @@ pub(super) fn emit<'package, I>(
                 let contents = paragraph
                     .runs()
                     .iter()
-                    .map(|run| {
-                        let mut string = KEYNOTE_LINE_BREAK.repeat(run.break_before());
-                        string.push_str(run.text());
-                        Constituent::Run(TextRun {
-                            string,
-                            style: run_overrides(run.style(), level.style),
-                        })
+                    .flat_map(|run| {
+                        let breaks = (run.break_before() > 0).then(|| {
+                            Constituent::Run(TextRun {
+                                string: KEYNOTE_LINE_BREAK.repeat(run.break_before()),
+                                style: None,
+                            })
+                        });
+                        let text = Constituent::Run(TextRun {
+                            string: run.text().to_owned(),
+                            style: run_overrides(run.style(), level.style).map(|delta| {
+                                CharacterFormatting::new(package.add_character_preset(delta))
+                            }),
+                        });
+                        breaks.into_iter().chain(std::iter::once(text))
                     })
                     .collect();
                 Paragraph { contents, style }

@@ -11,10 +11,11 @@ use serde::{Serialize, Serializer};
 use zip::{write::SimpleFileOptions, CompressionMethod, DateTime, ZipWriter};
 
 use super::model::{
-    CanvasObject, Fill, FramePt, Image, ImageFill, ImageTechnique, IndirectResource, InvalidValue,
-    Manifest, ParagraphStyle, PlaceholderDefinition, PlaceholderInfo, PlaceholderKind,
-    Presentation, Property, Resource, SizePt, Slide, SlideBackground, SlideLayout, SlideObject,
-    SourceKind, Text, TextFramePt, TextLayout, Textbox, Theme,
+    CanvasObject, CharacterDelta, Fill, FramePt, Image, ImageFill, ImageTechnique,
+    IndirectResource, InvalidValue, Manifest, PaintShape, ParagraphStyle, PlaceholderDefinition,
+    PlaceholderInfo, PlaceholderKind, Presentation, Property, Resource, SizePt, Slide,
+    SlideBackground, SlideLayout, SlideObject, SourceKind, Stroke, Text, TextFramePt, TextLayout,
+    Textbox, Theme,
 };
 
 // Invariance prevents a handle from being coerced to a nested package's brand.
@@ -37,6 +38,8 @@ pub struct PlaceholderRef<'package> {
 pub enum ParagraphPreset {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextboxPreset {}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CharacterPreset {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PresetRef<'package, K> {
@@ -128,18 +131,13 @@ struct RegisteredPreset<T> {
 enum Preset<'package> {
     Paragraph(RegisteredPreset<ParagraphStyle>),
     Textbox(RegisteredPreset<TextboxProperties<'package>>),
+    Character(RegisteredPreset<CharacterDelta>),
 }
 
 #[derive(Serialize)]
 struct ParagraphAdoption<'package> {
     #[serde(serialize_with = "serialize_preset_ref")]
     preset_identifier: PresetRef<'package, ParagraphPreset>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "snake_case")]
-enum Stroke {
-    Empty,
 }
 
 #[derive(Serialize)]
@@ -156,6 +154,7 @@ pub struct Package<'package> {
     main: Presentation<'package>,
     presets: Vec<Preset<'package>>,
     data: Vec<RegisteredData<'package>>,
+    next_slide: usize,
 }
 
 impl Package<'_> {
@@ -172,11 +171,42 @@ impl Package<'_> {
             },
             presets: Vec::new(),
             data: Vec::new(),
+            next_slide: 1,
         })
     }
 }
 
 impl<'package> Package<'package> {
+    pub(super) fn add_character_preset(
+        &mut self,
+        delta: CharacterDelta,
+    ) -> PresetRef<'package, CharacterPreset> {
+        // CharacterProperties explicitly inherits absent keys from the paragraph
+        // in effect. No parent is required by Apple's schema: deduplicate only
+        // the delta, so the same override can inherit from different paragraphs.
+        let id = self
+            .presets
+            .iter()
+            .find_map(|preset| match preset {
+                Preset::Character(preset) if preset.properties == delta => Some(preset.identifier),
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                let id = PresetId(self.presets.len());
+                self.presets.push(Preset::Character(RegisteredPreset {
+                    identifier: id,
+                    parent_identifier: None,
+                    properties: delta,
+                }));
+                id
+            });
+        PresetRef {
+            id,
+            brand: PhantomData,
+            kind: PhantomData,
+        }
+    }
+
     pub fn add_paragraph_preset(
         &mut self,
         style: ParagraphStyle,
@@ -350,16 +380,44 @@ impl<'package> Package<'package> {
 
     pub fn add_slide(&mut self, layout: LayoutRef<'package>) -> SlideWriter<'_, 'package> {
         let index = self.main.slides.len();
-        self.main.slides.push(Slide {
-            identifier: format!("slide-{}", index + 1),
-            layout,
-            contents: Vec::new(),
-        });
+        let slide = self.new_slide(layout);
+        self.main.slides.push(slide);
         SlideWriter {
             slide: &mut self.main.slides[index],
-            layouts: &self.main.theme.slide_layouts,
+            placeholders: &self.main.theme.slide_layouts[layout.index].contents,
             filled_placeholders: BTreeSet::new(),
         }
+    }
+
+    fn new_slide(&mut self, layout: LayoutRef<'package>) -> Slide<'package> {
+        let identifier = format!("slide-{}", self.next_slide);
+        self.next_slide += 1;
+        Slide {
+            identifier,
+            layout,
+            contents: Vec::new(),
+        }
+    }
+
+    /// Keep the page writer alive while its emitter registers sparse presets.
+    /// The writer borrows only the local page and a snapshot of its placeholders.
+    pub(super) fn with_slide<E>(
+        &mut self,
+        layout: LayoutRef<'package>,
+        emit: impl FnOnce(&mut Self, &mut SlideWriter<'_, 'package>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let placeholders = self.main.theme.slide_layouts[layout.index].contents.clone();
+        let mut slide = self.new_slide(layout);
+        emit(
+            self,
+            &mut SlideWriter {
+                slide: &mut slide,
+                placeholders: &placeholders,
+                filled_placeholders: BTreeSet::new(),
+            },
+        )?;
+        self.main.slides.push(slide);
+        Ok(())
     }
 
     /// Register one resource per (media kind, byte sequence).
@@ -435,11 +493,22 @@ impl<'package> Package<'package> {
 
 pub struct SlideWriter<'writer, 'package> {
     slide: &'writer mut Slide<'package>,
-    layouts: &'writer [SlideLayout<'package>],
+    placeholders: &'writer [SlideObject<'package>],
     filled_placeholders: BTreeSet<usize>,
 }
 
 impl<'package> SlideWriter<'_, 'package> {
+    pub(super) fn prepend_paint(&mut self, shapes: Vec<PaintShape>) {
+        self.slide.contents.splice(
+            0..0,
+            shapes.into_iter().map(|shape| SlideObject {
+                source_kind: SourceKind::User,
+                object: CanvasObject::Shape(shape),
+                placeholder_info: None,
+            }),
+        );
+    }
+
     pub fn fill_text(
         &mut self,
         placeholder: PlaceholderRef<'package>,
@@ -466,7 +535,7 @@ impl<'package> SlideWriter<'_, 'package> {
         if self.filled_placeholders.contains(&placeholder.index) {
             return Err(PackageError::PlaceholderAlreadyFilled);
         }
-        Ok(self.layouts[placeholder.layout.index].contents[placeholder.index].clone())
+        Ok(self.placeholders[placeholder.index].clone())
     }
 
     pub(super) fn fill_text_at(
@@ -618,6 +687,61 @@ mod tests {
             RgbColor::new(0.09, 0.09, 0.09).unwrap(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn keyx_page_writer_registers_presets_and_keeps_paint_behind_existing_content() {
+        use crate::keyx::model::{CharacterFill, Color};
+        let bytes = Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
+            let layout = p.add_layout("page-writer").unwrap();
+            p.add_slide(layout);
+            p.with_slide(layout, |p, slide| {
+                let paragraph = p.add_paragraph_preset(title_style());
+                let textbox = p.add_textbox_preset(paragraph, TextLayout::measured());
+                slide.add_textbox(
+                    FramePt::new(54.0, 96.0, 852.0, 240.0).unwrap(),
+                    Text::single(textbox, "content"),
+                );
+                let shape = |x| PaintShape {
+                    geometry: FramePt::new(x, 96.0, 30.0, 40.0).unwrap(),
+                    fill: Some(CharacterFill {
+                        color: Color::Rgba(RgbColor::new(0.1, 0.2, 0.3).unwrap()),
+                    }),
+                    stroke: Stroke::Empty,
+                    path: None,
+                };
+                slide.prepend_paint(vec![shape(10.0), shape(20.0)]);
+                Ok::<_, PackageError>(())
+            })
+            .unwrap();
+            p.add_slide(layout);
+            p.finish().unwrap()
+        });
+        let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let main: serde_json::Value =
+            serde_json::from_reader(zip.by_name("main.json").unwrap()).unwrap();
+        let slides = main["slides"].as_array().unwrap();
+        assert_eq!(
+            slides
+                .iter()
+                .map(|s| s["identifier"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["slide-1", "slide-2", "slide-3"]
+        );
+        let contents = slides[1]["contents"].as_array().unwrap();
+        assert_eq!(
+            contents[0]["object"]["shape"]["geometry"]["position"]["x"],
+            10.0
+        );
+        assert_eq!(
+            contents[1]["object"]["shape"]["geometry"]["position"]["x"],
+            20.0
+        );
+        assert_eq!(
+            contents[2]["object"]["textbox"]["text"]["paragraphs"][0]["contents"][0]["run"]
+                ["string"],
+            "content"
+        );
     }
 
     #[test]

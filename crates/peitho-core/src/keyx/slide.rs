@@ -1,0 +1,442 @@
+//! Emit one audited page: paint first, then every checked group in derivation order.
+
+use std::{fmt, sync::Arc};
+
+use crate::pptx::{
+    design::TextStyle,
+    layout::{
+        ContentOverrides, FragmentOverrides, PageOverrides, PicturePlacement, SlotGeometry,
+        SlotGroup,
+    },
+    measure::{DecorationOwnership, MeasurementLocation},
+    NativeImage,
+};
+
+use super::{
+    layout::{self, BoundLayout, LayoutError},
+    model::{
+        CharacterFill, Color, FramePt, InvalidValue, PaintShape, RgbColor, ShapePath, Stroke, Text,
+    },
+    package::{DataRef, MediaKind, Package, PackageError, PlaceholderRef, SlideWriter},
+    text::{self, TextPresets, UnsupportedContent},
+};
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum PageScope {
+    Text,
+    Attachment,
+}
+
+#[derive(Debug)]
+pub enum PageEmissionError {
+    Package(PackageError),
+    Layout(LayoutError),
+    Fill {
+        location: MeasurementLocation,
+        source: Box<PackageError>,
+    },
+    MissingFrame {
+        location: MeasurementLocation,
+    },
+    UnsupportedContent {
+        location: MeasurementLocation,
+        content: &'static str,
+    },
+}
+
+impl fmt::Display for PageEmissionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Package(error) => error.fmt(f),
+            Self::Layout(error) => error.fmt(f),
+            Self::Fill { location, source } => write!(f, "{location}: {source}"),
+            Self::MissingFrame { location } => write!(f, "{location}: text has no shape frame"),
+            Self::UnsupportedContent { location, content } => write!(
+                f,
+                "{location}: {content} is not supported by the completed Keynote emitters"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for PageEmissionError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Package(error) => Some(error),
+            Self::Layout(error) => Some(error),
+            Self::Fill { source, .. } => Some(source.as_ref()),
+            _ => None,
+        }
+    }
+}
+
+impl From<PackageError> for PageEmissionError {
+    fn from(error: PackageError) -> Self {
+        Self::Package(error)
+    }
+}
+impl From<InvalidValue> for PageEmissionError {
+    fn from(error: InvalidValue) -> Self {
+        Self::Package(error.into())
+    }
+}
+
+impl From<LayoutError> for PageEmissionError {
+    fn from(error: LayoutError) -> Self {
+        Self::Layout(error)
+    }
+}
+
+impl From<text::UnsupportedContent> for PageEmissionError {
+    fn from(error: text::UnsupportedContent) -> Self {
+        Self::UnsupportedContent {
+            location: error.location,
+            content: error.content,
+        }
+    }
+}
+
+/// Append each box before its in-content decorations. The page audit collects
+/// all of them before any editable content, in the same order as pptx.
+pub(super) fn fragment_shapes<C>(
+    fragment: &FragmentOverrides<C>,
+    shapes: &mut Vec<PaintShape>,
+) -> Result<(), UnsupportedContent> {
+    let reject = |content| UnsupportedContent {
+        location: fragment.location().clone(),
+        content,
+    };
+    let color = |color| CharacterFill {
+        color: Color::Rgba(RgbColor::from_checked(color)),
+    };
+    let box_style = fragment.box_style();
+    // Location carries identity, paint is independent of code status, and corner_adjustment already encodes radius.
+    if box_style.ownership() == DecorationOwnership::Shape
+        && (box_style.fill().is_some() || box_style.border().is_some())
+    {
+        // Validate paint even for positionless EmptyText: no shape may lose a
+        // requested border or fill simply because its content emits nothing.
+        let stroke = Stroke::from_border(box_style.border())
+            .map_err(|_| reject("box border width outside Keynote's 0.25..=100 point range"))?;
+        let frame = box_style
+            .frame()
+            .ok_or_else(|| reject("box fill/border without a frame"))?;
+        shapes.push(PaintShape {
+            geometry: layout::frame(frame).map_err(|_| reject("box geometry"))?,
+            fill: box_style.fill().map(color),
+            stroke,
+            path: ShapePath::rounded(frame, box_style.corner_adjustment()),
+        });
+    }
+    for decoration in fragment.decorations() {
+        shapes.push(PaintShape {
+            geometry: layout::frame(decoration.frame())
+                .map_err(|_| reject("decoration geometry"))?,
+            fill: decoration.fill().map(color),
+            stroke: Stroke::from_border(decoration.border()).map_err(|_| {
+                reject("decoration border width outside Keynote's 0.25..=100 point range")
+            })?,
+            path: None,
+        });
+    }
+    Ok(())
+}
+
+enum PageObject<'package> {
+    Text {
+        placeholder: Option<PlaceholderRef<'package>>,
+        frame: Option<FramePt>,
+        text: Text<'package>,
+    },
+    Image {
+        placeholder: Option<PlaceholderRef<'package>>,
+        frame: Option<FramePt>,
+        data: DataRef<'package>,
+    },
+}
+
+fn text_frame(
+    geometry: SlotGeometry,
+    location: &MeasurementLocation,
+) -> Result<Option<FramePt>, PageEmissionError> {
+    match geometry {
+        SlotGeometry::Inherited => Ok(None),
+        SlotGeometry::Override(rect) => Ok(Some(layout::frame(rect)?)),
+        SlotGeometry::NoFrame | SlotGeometry::NoPlaceholder | SlotGeometry::Content => {
+            Err(PageEmissionError::MissingFrame {
+                location: location.clone(),
+            })
+        }
+    }
+}
+
+pub(super) fn emit<'package>(
+    package: &mut Package<'package>,
+    layout: &BoundLayout<'package>,
+    page: &PageOverrides<Arc<NativeImage>>,
+    root_style: &TextStyle,
+    root_preset: &mut Option<TextPresets<'package>>,
+    scope: PageScope,
+) -> Result<(), PageEmissionError> {
+    for (unsupported, content) in [
+        (
+            page.background().is_some(),
+            "page background overrides (task 11)",
+        ),
+        (page.page_number().is_some(), "page numbers (task 13)"),
+        (page.notes().is_some(), "speaker notes (task 12)"),
+    ] {
+        if unsupported {
+            return Err(PageEmissionError::UnsupportedContent {
+                location: page.page().location(),
+                content,
+            });
+        }
+    }
+    let audited = text::audit_page(page)?;
+    package.with_slide(layout.reference(), |package, slide| {
+        let mut objects = Vec::new();
+        for (slot, group) in audited.into_groups(slide) {
+            let location = MeasurementLocation::Slot {
+                key: page.page().key.clone(),
+                step: page.page().step,
+                slot: slot.name().as_str().into(),
+            };
+            match group.group() {
+                SlotGroup::Placeholder { fragments } => {
+                    if fragments
+                        .iter()
+                        .all(|fragment| fragment.content().paragraphs().is_empty())
+                        && slot.geometry() == SlotGeometry::NoPlaceholder
+                    {
+                        continue;
+                    }
+                    let frame = text_frame(slot.geometry(), &location)?;
+                    let (placeholder, presets) = layout.text_placeholder(slot.name(), &location)?;
+                    objects.push((
+                        location.clone(),
+                        PageObject::Text {
+                            placeholder: Some(placeholder),
+                            frame,
+                            text: text::emit(package, presets, &group)?,
+                        },
+                    ));
+                }
+                SlotGroup::TextBox { frame, .. } => {
+                    if root_preset.is_none() {
+                        *root_preset = Some(TextPresets::root(package, root_style));
+                    }
+                    objects.push((
+                        location.clone(),
+                        PageObject::Text {
+                            placeholder: None,
+                            frame: Some(layout::frame(*frame)?),
+                            text: text::emit(
+                                package,
+                                root_preset
+                                    .as_ref()
+                                    .expect("free text registered its root style"),
+                                &group,
+                            )?,
+                        },
+                    ));
+                }
+                SlotGroup::EmptyText { .. } => (), // Explicit, positionless IR accounting.
+                SlotGroup::Content { fragment } => match fragment.content() {
+                    ContentOverrides::Picture {
+                        src,
+                        opacity,
+                        crop,
+                        corner,
+                        picture,
+                        ..
+                    } => {
+                        if scope == PageScope::Text {
+                            return Err(PageEmissionError::UnsupportedContent {
+                                location: fragment.location().clone(),
+                                content: "pictures (task 10)",
+                            });
+                        }
+                        if opacity.get() != 100000 || crop.is_some() || corner.get() != 0 {
+                            return Err(PageEmissionError::UnsupportedContent {
+                                location: fragment.location().clone(),
+                                content: "picture painting (task 10)",
+                            });
+                        }
+                        let (placeholder, rect) = match picture {
+                            PicturePlacement::Placeholder { transform, .. } => (
+                                Some(layout.placeholder(slot.name(), &location)?),
+                                *transform,
+                            ),
+                            PicturePlacement::Free { frame, .. } => (None, Some(*frame)),
+                        };
+                        let kind = match src.kind() {
+                            crate::pptx::package::MediaKind::Png => MediaKind::Png,
+                            crate::pptx::package::MediaKind::Jpeg => MediaKind::Jpeg,
+                            crate::pptx::package::MediaKind::Gif => MediaKind::Gif,
+                        };
+                        let data = package.add_data_resource(kind, src.bytes().to_vec());
+                        objects.push((
+                            fragment.location().clone(),
+                            PageObject::Image {
+                                placeholder,
+                                frame: rect.map(layout::frame).transpose()?,
+                                data,
+                            },
+                        ));
+                    }
+                    ContentOverrides::Table { .. } => {
+                        return Err(PageEmissionError::UnsupportedContent {
+                            location: fragment.location().clone(),
+                            content: "tables (task 9)",
+                        });
+                    }
+                    ContentOverrides::Raster { .. } => {
+                        return Err(PageEmissionError::UnsupportedContent {
+                            location: fragment.location().clone(),
+                            content: "rasters (task 10)",
+                        });
+                    }
+                },
+            }
+        }
+        for (location, object) in objects {
+            fill_object(slide, &location, object)?;
+        }
+        Ok(())
+    })
+}
+
+fn fill_object<'package>(
+    slide: &mut SlideWriter<'_, 'package>,
+    location: &MeasurementLocation,
+    object: PageObject<'package>,
+) -> Result<(), PageEmissionError> {
+    let located = |source| PageEmissionError::Fill {
+        location: location.clone(),
+        source: Box::new(source),
+    };
+    match object {
+        PageObject::Text {
+            placeholder: Some(placeholder),
+            frame,
+            text,
+        } => slide
+            .fill_text_at(placeholder, frame, text)
+            .map_err(located)?,
+        PageObject::Text {
+            placeholder: None,
+            frame,
+            text,
+        } => slide.add_textbox(
+            frame.ok_or_else(|| PageEmissionError::MissingFrame {
+                location: location.clone(),
+            })?,
+            text,
+        ),
+        PageObject::Image {
+            placeholder: Some(placeholder),
+            frame,
+            data,
+        } => slide
+            .fill_image(placeholder, frame, data)
+            .map_err(located)?,
+        PageObject::Image {
+            placeholder: None,
+            frame,
+            data,
+        } => slide.add_image(
+            frame.ok_or_else(|| PageEmissionError::MissingFrame {
+                location: location.clone(),
+            })?,
+            data,
+        ),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::model::{ParagraphStyle, SizePt, TextLayout};
+    use super::*;
+
+    #[test]
+    fn keyx_probe_fill_failures_keep_fragment_context() {
+        use super::super::model::PlaceholderInfo;
+        let location = MeasurementLocation::Fragment {
+            key: "slide".into(),
+            step: 2,
+            slot: "image".into(),
+            fragment: "image:0".into(),
+            line: Some(12),
+        };
+        Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut package| {
+            let first = package.add_layout("first").unwrap();
+            let other = package.add_layout("other").unwrap();
+            let data = package.add_data_resource(MediaKind::Png, Vec::new());
+            let placeholder = package
+                .add_image_placeholder(
+                    first,
+                    FramePt::new(10.0, 20.0, 30.0, 40.0).unwrap(),
+                    data,
+                    PlaceholderInfo::Tagged("image".into()),
+                )
+                .unwrap();
+            let paragraph = package.add_paragraph_preset(ParagraphStyle::default());
+            let text_preset = package.add_textbox_preset(paragraph, TextLayout::measured());
+            let image = || PageObject::Image {
+                placeholder: Some(placeholder),
+                frame: None,
+                data,
+            };
+            let mut foreign = package.add_slide(other);
+            let error = fill_object(&mut foreign, &location, image()).unwrap_err();
+            assert!(
+                matches!(&error, PageEmissionError::Fill { location: actual, source } if actual == &location && matches!(source.as_ref(), PackageError::ForeignLayoutPlaceholder))
+            );
+            assert!(error.to_string().starts_with(&format!("{location}: ")));
+            let mut own = package.add_slide(first);
+            let wrong = PageObject::Text {
+                placeholder: Some(placeholder),
+                frame: None,
+                text: Text::single(text_preset, "wrong kind"),
+            };
+            let error = fill_object(&mut own, &location, wrong).unwrap_err();
+            assert!(
+                matches!(&error, PageEmissionError::Fill { location: actual, source } if actual == &location && matches!(source.as_ref(), PackageError::WrongPlaceholderKind))
+            );
+            fill_object(&mut own, &location, image()).unwrap();
+            let error = fill_object(&mut own, &location, image()).unwrap_err();
+            assert!(
+                matches!(&error, PageEmissionError::Fill { location: actual, source } if actual == &location && matches!(source.as_ref(), PackageError::PlaceholderAlreadyFilled))
+            );
+            assert_eq!(
+                error.to_string(),
+                format!("{location}: the slide's placeholder is already filled")
+            );
+        });
+    }
+
+    #[test]
+    fn keyx_missing_text_frame_retains_the_slot_location() {
+        let location = MeasurementLocation::Slot {
+            key: "slide".into(),
+            step: 2,
+            slot: "zeta".into(),
+        };
+        for geometry in [
+            SlotGeometry::NoFrame,
+            SlotGeometry::NoPlaceholder,
+            SlotGeometry::Content,
+        ] {
+            let error = text_frame(geometry, &location).unwrap_err();
+            assert!(
+                matches!(&error, PageEmissionError::MissingFrame { location: actual } if actual == &location)
+            );
+            assert_eq!(
+                error.to_string(),
+                "slide 'slide' step 2, slot 'zeta': text has no shape frame"
+            );
+        }
+    }
+}

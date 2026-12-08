@@ -17,18 +17,342 @@ mod source_support;
 use keyx_package::KeyxPackage;
 
 #[test]
+fn keyx_breaks_before_styled_text_are_unstyled() -> Result<(), Box<dyn Error>> {
+    for kind in ["break-highlight", "break-underline", "break-strike"] {
+        let bytes = fixtures::unsupported_text_package(kind)?.bytes;
+        let package = KeyxPackage::read(&bytes)?;
+        package.assert_all_references_resolve()?;
+        let textbox = package.text_placeholder(&package.main["slides"][0], "body")?;
+        let contents = textbox["text"]["paragraphs"][0]["contents"]
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            contents.len(),
+            3,
+            "{kind}: breaks must not carry the following style"
+        );
+        assert_eq!(contents[0], json!({"run":{"string":"first"}}));
+        assert_eq!(contents[1], json!({"run":{"string":"\u{2028}"}}));
+        assert_eq!(contents[2]["run"]["string"], "second");
+        assert!(contents[2]["run"]["style"]["preset_identifier"].is_string());
+    }
+    Ok(())
+}
+
+#[test]
+fn keyx_checker_enforces_paint_shape_invariants() -> Result<(), Box<dyn Error>> {
+    let bytes = fixtures::text_differences_package()?.bytes;
+    let mut accepted = Vec::new();
+    for case in [
+        "missing-geometry",
+        "null-geometry",
+        "missing-stroke",
+        "null-stroke",
+        "preset",
+        "text",
+        "placeholder",
+        "order",
+    ] {
+        let mut package = KeyxPackage::read(&bytes)?;
+        let preset = package.main["slides"][1]["contents"][2]["object"]["textbox"]
+            ["preset_identifier"]
+            .clone();
+        let shape = &mut package.main["slides"][1]["contents"][0]["object"]["shape"];
+        match case {
+            "missing-geometry" => {
+                shape.as_object_mut().unwrap().remove("geometry");
+            }
+            "null-geometry" => shape["geometry"] = serde_json::Value::Null,
+            "missing-stroke" => {
+                shape.as_object_mut().unwrap().remove("stroke");
+            }
+            "null-stroke" => shape["stroke"] = serde_json::Value::Null,
+            "preset" => shape["preset_identifier"] = preset,
+            "text" => shape["text"] = json!({"paragraphs":[]}),
+            "placeholder" => {
+                let contents = package.main["slides"][1]["contents"]
+                    .as_array_mut()
+                    .unwrap();
+                contents[0]["placeholder_info"] = contents[2]["placeholder_info"].clone();
+                contents[0]["source_kind"] = json!("placeholder");
+                contents[2]["source_kind"] = json!("user");
+                contents[2]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("placeholder_info");
+            }
+            "order" => package.main["slides"][1]["contents"]
+                .as_array_mut()
+                .unwrap()
+                .swap(0, 2),
+            _ => unreachable!("paint shape corruption"),
+        }
+        package.assert_probe_references_resolve()?;
+        if package.assert_all_references_resolve().is_ok() {
+            accepted.push(case);
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "accepted invalid paint shapes: {accepted:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn keyx_checker_rejects_character_preset_parents() -> Result<(), Box<dyn Error>> {
+    let bytes = fixtures::text_differences_package()?.bytes;
+    let schemas = schema::load_pinned()?;
+    let mut package = KeyxPackage::read(&bytes)?;
+    let id = package.run_named("bold-off")?["style"]["preset_identifier"].clone();
+    let parent = package.run_named("italic")?["style"]["preset_identifier"].clone();
+    let preset = package
+        .presets
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|p| p["identifier"] == id)
+        .unwrap();
+    preset["parent_identifier"] = parent;
+    package.assert_probe_references_resolve()?;
+    let error = package
+        .assert_all_references_resolve()
+        .expect_err("accepted a parented character delta");
+    assert!(error.to_string().contains("parent_identifier"), "{error}");
+    for parent in [json!("not-a-registered-preset"), serde_json::Value::Null] {
+        let mut package = KeyxPackage::read(&bytes)?;
+        let preset = package
+            .presets
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|p| p["identifier"] == id)
+            .unwrap();
+        preset["parent_identifier"] = parent;
+        let error = package
+            .validate_emitted(&schemas)
+            .expect_err("character parents must be rejected before schema traversal");
+        assert!(
+            error
+                .to_string()
+                .contains("must not have parent_identifier"),
+            "followed a character parent before rejecting it: {error}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn keyx_text_fixtures_have_light_backgrounds() -> Result<(), Box<dyn Error>> {
+    let white = source_support::capture_png_color(1280, 720, false, [255, 255, 255, 255]);
+    for bytes in [
+        fixtures::text_differences_package()?.bytes,
+        fixtures::text_geometry_package()?.bytes,
+    ] {
+        let package = KeyxPackage::read(&bytes)?;
+        assert_eq!(
+            package.data_entries_with_bytes(white.bytes()),
+            1,
+            "dark text needs a light slide background"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn keyx_text_differences() -> Result<(), Box<dyn Error>> {
+    let output = fixtures::text_differences_package()?;
+    let package = KeyxPackage::read(&output.bytes)?;
+    package.validate_emitted(&schema::load_pinned()?)?;
+    assert_eq!(package.plain_text()?, fixtures::expected_text());
+    assert_eq!(package.character_delta("bold-off")?, json!({"bold":false}));
+    assert_eq!(package.character_delta("italic")?, json!({"italic":true}));
+    assert_eq!(
+        package.character_delta("strike")?,
+        json!({"strikethrough":"single"})
+    );
+    assert_eq!(
+        package.character_delta("underline")?,
+        json!({"underline":"single"})
+    );
+    assert_eq!(
+        package.character_delta("super")?,
+        json!({"baseline_shift":7.2})
+    );
+    assert_eq!(
+        package.character_delta("sub")?,
+        json!({"baseline_shift":-6.0})
+    );
+    assert_eq!(
+        package.character_delta("inline-code")?,
+        json!({"background_color":{"rgba":{
+        "color_space":"srgb","red":1.0,"green":224.0/255.0,"blue":128.0/255.0,"alpha":0.5}}})
+    );
+    assert!(package
+        .run_named("Inherited bold text. ")?
+        .get("style")
+        .is_none());
+    assert_eq!(
+        package.run_named("bold-off")?["style"],
+        package.run_named("bold-again")?["style"]
+    );
+    assert_eq!(package.text_group_count("mixed")?, 3);
+    // Both checked size and spacing change proportionally: their Keynote
+    // tracking ratio is inherited. Baseline shift uses the effective 36 pt.
+    assert_eq!(
+        package.character_delta("large-super")?,
+        json!({"font_size":36.0,"baseline_shift":10.8})
+    );
+    let base = package.effective_characters("Inherited bold text. ")?;
+    assert_eq!(
+        base,
+        json!({"font_name":"Helvetica","font_size":24.0,"bold":true,"italic":false,
+        "tracking":1.0/24.0,"character_fill":{"color":{"rgba":{"color_space":"srgb","red":17.0/255.0,"green":34.0/255.0,"blue":51.0/255.0,"alpha":1.0}}}})
+    );
+    for (name, key, value) in [
+        ("bold-off", "bold", json!(false)),
+        ("italic", "italic", json!(true)),
+        ("strike", "strikethrough", json!("single")),
+        ("underline", "underline", json!("single")),
+        ("super", "baseline_shift", json!(7.2)),
+        ("sub", "baseline_shift", json!(-6.0)),
+    ] {
+        let mut expected = base.clone();
+        expected[key] = value;
+        assert_eq!(package.effective_characters(name)?, expected, "{name}");
+    }
+    let keyword = package.effective_characters("    let")?;
+    assert_eq!(keyword["font_name"], "Courier");
+    assert_eq!(keyword["font_size"], 18.0);
+    assert_eq!(
+        keyword["character_fill"]["color"]["rgba"]["red"],
+        190.0 / 255.0
+    );
+    let free = package.run_named("    second-code  \tend")?;
+    assert_eq!(
+        package.character_delta(free)?,
+        json!({"font_name":"Courier","font_size":18.0})
+    );
+    assert_eq!(
+        package.effective_characters("    second-code  \tend")?["bold"],
+        false
+    );
+    let raw = std::str::from_utf8(package.main_json_bytes())?;
+    assert!(raw.contains("\\u0001"));
+    assert!(raw.contains("\\t"));
+    assert!(!raw.contains('\u{0001}'));
+    let objects = package.main["slides"][1]["contents"].as_array().unwrap();
+    assert_eq!(objects.len(), 5);
+    assert!(objects[..2]
+        .iter()
+        .all(|o| o["object"].get("shape").is_some()));
+    assert!(objects[2..]
+        .iter()
+        .all(|o| o["object"].get("textbox").is_some()));
+    let shape = &objects[0]["object"]["shape"];
+    // Frames are already inset to the stroke centre by sealed derivation.
+    assert_eq!(
+        shape["geometry"],
+        json!({"position":{"x":31.5,"y":121.5},"size":{"width":447.0,"height":162.0}})
+    );
+    assert_eq!(shape["stroke"]["line"]["width"], 3.0);
+    assert_eq!(shape["stroke"]["line"]["color"]["rgba"]["alpha"], 0.5);
+    assert_eq!(shape["fill"]["color"]["rgba"]["alpha"], 0.75);
+    assert!(shape["path"]["bezier"]["path"]
+        .as_str()
+        .unwrap()
+        .contains('A'));
+    assert_eq!(objects[1]["object"]["shape"]["stroke"], "empty");
+    assert_eq!(output.bytes, fixtures::text_differences_package()?.bytes);
+    fixtures::retain("text.keyx", &output.bytes)?;
+    Ok(())
+}
+
+#[test]
+fn keyx_checker_enforces_sparse_character_presets() -> Result<(), Box<dyn Error>> {
+    let bytes = fixtures::minimal_title_package()?;
+    let run_path = "/slides/0/contents/0/object/textbox/text/paragraphs/0/contents/0/run";
+    for (style, properties) in [
+        (json!({"bold":true}), json!({"bold":true})),
+        (
+            json!({"preset_identifier":"character","bold":true}),
+            json!({"bold":true}),
+        ),
+        (json!({"preset_identifier":"character"}), json!({})),
+        (
+            json!({"preset_identifier":"character"}),
+            json!({"alignment":"left"}),
+        ),
+    ] {
+        let mut package = KeyxPackage::read(&bytes)?;
+        package.main.pointer_mut(run_path).unwrap()["style"] = style;
+        package
+            .presets
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"identifier":"character","properties":properties}));
+        package.assert_probe_references_resolve()?;
+        assert!(
+            package.assert_all_references_resolve().is_err(),
+            "accepted inline or invalid character style"
+        );
+    }
+    let bytes = fixtures::text_differences_package()?.bytes;
+    let mut package = KeyxPackage::read(&bytes)?;
+    let preset = package
+        .preset(
+            package.run_named("bold-off")?["style"]["preset_identifier"]
+                .as_str()
+                .unwrap(),
+        )?
+        .clone();
+    let mut duplicate = preset;
+    duplicate["identifier"] = json!("duplicate-character");
+    package.presets.as_array_mut().unwrap().push(duplicate);
+    assert!(
+        package.assert_all_references_resolve().is_err(),
+        "accepted duplicate character delta"
+    );
+    Ok(())
+}
+
+#[test]
+fn keyx_schema_checks_character_preset_properties() -> Result<(), Box<dyn Error>> {
+    let bytes = fixtures::text_differences_package()?.bytes;
+    let schemas = schema::load_pinned()?;
+    for (run, property, bad) in [
+        ("bold-off", "bold", json!("false")),
+        ("strike", "strikethrough", json!(true)),
+        ("underline", "underline", json!("bogus")),
+        ("super", "baseline_shift", json!("7.2")),
+        ("inline-code", "background_color", json!(42)),
+    ] {
+        let mut package = KeyxPackage::read(&bytes)?;
+        let id = package.run_named(run)?["style"]["preset_identifier"].clone();
+        let index = package
+            .presets
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|p| p["identifier"] == id)
+            .unwrap();
+        package.presets[index]["properties"][property] = bad;
+        let error = schemas.validate(&package).unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("presets.json#/{index}/properties/{property}: ")),
+            "{error}"
+        );
+        assert!(error.contains("CharacterProperties"), "{error}");
+    }
+    Ok(())
+}
+
+#[test]
 fn keyx_rejects_text_owned_by_later_tasks() -> Result<(), Box<dyn Error>> {
     use peitho_core::keyx::test_support::ProbeError;
     for (kind, task) in [
         ("list", "task 7"),
         ("link", "task 8"),
-        ("underline", "task 6"),
-        ("strike", "task 6"),
-        ("baseline", "task 6"),
-        ("highlight", "task 6"),
-        ("code", "task 6"),
-        ("box", "task 6"),
-        ("decoration", "task 6"),
         ("bullet-color", "task 7"),
         ("font-pair", "Issue #867"),
     ] {
@@ -53,31 +377,123 @@ fn keyx_rejects_text_owned_by_later_tasks() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn keyx_audits_nonemitted_and_picture_fragments() -> Result<(), Box<dyn Error>> {
-    for (kind, fragment, property) in [
-        ("empty-code", "code:0", "code boxes"),
-        ("picture-decoration", "image:0", "decorations"),
-        ("picture-box", "image:0", "box style"),
-    ] {
+fn keyx_accounts_for_empty_text_and_rejects_pictures() -> Result<(), Box<dyn Error>> {
+    fixtures::unsupported_text_package("empty-code")?;
+    for kind in ["picture-decoration", "picture-box"] {
         let error = fixtures::unsupported_text_package(kind)
             .map(|_| ())
             .expect_err("lost fragment paint or code");
-        assert!(error.to_string().contains(fragment), "{kind}: {error}");
-        assert!(error.to_string().contains(property), "{kind}: {error}");
+        assert!(error.to_string().contains("image:0"), "{kind}: {error}");
+        assert!(error.to_string().contains("task 10"), "{kind}: {error}");
     }
+    Ok(())
+}
+
+#[test]
+fn keyx_mixed_slots_reject_later_task_content() -> Result<(), Box<dyn Error>> {
+    for (kind, task) in [("table", "task 9"), ("raster", "task 10")] {
+        let error =
+            fixtures::later_text_content_package(kind).expect_err("emitted later-task content");
+        assert!(error.to_string().contains(task), "{kind}: {error}");
+        assert!(error.to_string().contains("body:"), "{kind}: {error}");
+    }
+    Ok(())
+}
+
+#[test]
+fn keyx_text_probe_names_later_page_tasks() -> Result<(), Box<dyn Error>> {
+    for (kind, task) in [("notes", "task 12"), ("numbers", "task 13")] {
+        let error =
+            fixtures::later_text_content_package(kind).expect_err("emitted later page properties");
+        assert!(error.to_string().contains(task), "{kind}: {error}");
+    }
+    Ok(())
+}
+
+#[test]
+fn keyx_paint_rejects_inexpressible_properties_and_audits_empty_text() -> Result<(), Box<dyn Error>>
+{
+    for (kind, property) in [
+        ("box-thin", "box border width"),
+        ("box-wide", "box border width"),
+        ("decoration-thin", "decoration border width"),
+    ] {
+        let error =
+            fixtures::unsupported_text_package(kind).expect_err("approximated inexpressible paint");
+        assert!(error.to_string().contains(property), "{kind}: {error}");
+        assert!(
+            matches!(
+                error.downcast_ref::<peitho_core::keyx::test_support::ProbeError>(),
+                Some(peitho_core::keyx::test_support::ProbeError::UnsupportedContent { .. })
+            ),
+            "{kind}: {error}"
+        );
+    }
+    // Sealed validation already forbids paint on a rectless fragment. Keep
+    // that gate, and account for valid, positionless empty text explicitly.
+    for kind in ["empty-box", "empty-decoration"] {
+        let error = fixtures::unsupported_text_package(kind).expect_err("lost rectless paint");
+        assert!(
+            error
+                .to_string()
+                .contains("fragment without a rect must not carry box paint or decorations"),
+            "{kind}: {error}"
+        );
+    }
+    let output = fixtures::unsupported_text_package("empty-code")?;
+    let package = KeyxPackage::read(&output.bytes)?;
+    package.validate_emitted(&schema::load_pinned()?)?;
+    assert_eq!(
+        package.main["slides"][0]["contents"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(package.plain_text()?, ["test", "Before."]);
     Ok(())
 }
 
 #[test]
 fn keyx_box_audit_matches_shape_paint_ownership() -> Result<(), Box<dyn Error>> {
     for kind in ["unpainted-radius", "background-paint"] {
-        fixtures::unsupported_text_package(kind)?;
+        let output = fixtures::unsupported_text_package(kind)?;
+        let package = KeyxPackage::read(&output.bytes)?;
+        assert!(
+            package.main["slides"][0]["contents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|o| o["object"].get("shape").is_none()),
+            "{kind}: duplicated captured paint"
+        );
     }
-    for kind in ["box", "box-border"] {
-        let error = fixtures::unsupported_text_package(kind)
-            .map(|_| ())
-            .expect_err("lost shape paint");
-        assert!(error.to_string().contains("box style"), "{kind}: {error}");
+    for kind in ["box", "box-border", "decoration"] {
+        let output = fixtures::unsupported_text_package(kind)?;
+        let package = KeyxPackage::read(&output.bytes)?;
+        let shape = &package.main["slides"][0]["contents"][0]["object"]["shape"];
+        assert!(shape.is_object(), "{kind}");
+        assert!(
+            shape.get("path").is_none(),
+            "{kind}: rectangle acquired a radius"
+        );
+        if kind == "box-border" {
+            assert!(shape.get("fill").is_none());
+        } else {
+            assert_eq!(shape["stroke"], "empty");
+        }
+    }
+    for kind in [
+        "box",
+        "box-border",
+        "decoration",
+        "underline",
+        "strike",
+        "baseline",
+        "highlight",
+        "code",
+    ] {
+        fixtures::unsupported_text_package(kind)?;
     }
     Ok(())
 }
@@ -182,10 +598,14 @@ fn keyx_presets_and_text_geometry() -> Result<(), Box<dyn Error>> {
     let package = KeyxPackage::read(&output.bytes)?;
     for slide in package.main["slides"].as_array().unwrap() {
         let tagged = package.text_placeholder(slide, "tagged")?;
-        let continuation = tagged["text"]["paragraphs"][0]["contents"][1]["run"]["string"]
+        assert_eq!(
+            tagged["text"]["paragraphs"][0]["contents"][1],
+            json!({"run":{"string":"\u{2028}"}})
+        );
+        let continuation = tagged["text"]["paragraphs"][0]["contents"][2]["run"]["string"]
             .as_str()
             .ok_or("hard line break lost its run")?;
-        assert_eq!(continuation, "\u{2028}first line displacement.");
+        assert_eq!(continuation, "first line displacement.");
         assert!(!continuation.contains('\n'));
     }
     package.assert_all_references_resolve()?;
@@ -317,10 +737,11 @@ fn keyx_presets_and_text_geometry() -> Result<(), Box<dyn Error>> {
             "line_spacing":{"kind":"exact","value":24.0}
         })
     );
-    let delta = &keyed_title["text"]["paragraphs"][0]["contents"][0]["run"]["style"];
+    let delta =
+        package.character_delta(&keyed_title["text"]["paragraphs"][0]["contents"][0]["run"])?;
     assert_eq!(
         delta,
-        &json!({"font_name":"Hiragino Sans", "font_size":30.0,"bold":false,"italic":false,"tracking":0.0,
+        json!({"font_name":"Hiragino Sans", "font_size":30.0,"bold":false,"italic":false,"tracking":0.0,
             "character_fill":{"color":{"rgba":{"color_space":"srgb","red":1.0,"green":128.0/255.0,"blue":0.0,"alpha":0.25}}}})
     );
     assert_eq!(
@@ -337,12 +758,12 @@ fn keyx_presets_and_text_geometry() -> Result<(), Box<dyn Error>> {
         0.0
     );
     assert_eq!(
-        keyed_tagged["text"]["paragraphs"][0]["contents"][0]["run"]["style"],
+        package.character_delta(&keyed_tagged["text"]["paragraphs"][0]["contents"][0]["run"])?,
         json!({"font_size":30.0,"tracking":1.0/30.0})
     );
     let keyed_body = package.text_placeholder(keyed, "body")?;
     assert_eq!(
-        keyed_body["text"]["paragraphs"][1]["contents"][0]["run"]["style"],
+        package.character_delta(&keyed_body["text"]["paragraphs"][1]["contents"][0]["run"])?,
         json!({"bold":false})
     );
     assert_eq!(
@@ -376,7 +797,35 @@ fn keyx_text_property_probe() -> Result<(), Box<dyn Error>> {
             .collect::<String>(),
         "c83917dca2566db5c7bcffd49eb2237a92bdacee044f6cd6666c4e9317de30d2"
     );
-    assert_eq!((package.layout_count(), package.slide_count()), (54, 54));
+    let mut task5_main = package.main.clone();
+    task5_main["slides"].as_array_mut().unwrap().truncate(54);
+    task5_main["theme"]["slide_layouts"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(54);
+    let task5 = json!({"main":task5_main,"presets":&package.presets.as_array().unwrap()[..108],"manifest":package.manifest});
+    assert_eq!(
+        Sha256::digest(serde_json::to_vec(&task5)?)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>(),
+        "9d2f04652e7636d4ba86c87e67cc74427dd02e90198eaf913bf610d07f0e3330"
+    );
+    let mut task6_main = package.main.clone();
+    task6_main["slides"].as_array_mut().unwrap().truncate(64);
+    task6_main["theme"]["slide_layouts"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(64);
+    let task6 = json!({"main":task6_main,"presets":&package.presets.as_array().unwrap()[..115],"manifest":package.manifest});
+    assert_eq!(
+        Sha256::digest(serde_json::to_vec(&task6)?)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>(),
+        "852f8b7cd4d4e42e7e27a6aa3366339e86f5bc453dea02387d2efd87b1bcc20f"
+    );
+    assert_eq!((package.layout_count(), package.slide_count()), (69, 69));
     let mut texts = std::collections::BTreeSet::new();
     for (index, name) in [
         "baseline",
@@ -891,6 +1340,168 @@ fn keyx_text_property_probe() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn keyx_task6_text_property_probes() -> Result<(), Box<dyn Error>> {
+    let bytes = fixtures::text_probe_package()?;
+    let package = KeyxPackage::read(&bytes)?;
+    package.validate_probe(&schema::load_pinned()?)?;
+    let names = [
+        "char-preset-bold",
+        "char-preset-parented",
+        "strike",
+        "underline",
+        "superscript",
+        "subscript",
+        "highlight",
+        "code-whitespace",
+        "code-box",
+        "control-chars",
+    ];
+    for (index, name) in names.into_iter().enumerate() {
+        let slide = &package.main["slides"][54 + index];
+        assert_eq!(slide["layout"], package.layout_named(name)?["identifier"]);
+        let contents = slide["contents"].as_array().unwrap();
+        assert_eq!(contents.len(), if name == "code-box" { 2 } else { 1 });
+        let textbox = contents
+            .iter()
+            .find_map(|o| o["object"].get("textbox"))
+            .unwrap();
+        let preset = package.preset_properties(textbox["preset_identifier"].as_str().unwrap())?;
+        let paragraph = package.preset_properties(
+            preset["paragraph_properties"]["preset_identifier"]
+                .as_str()
+                .unwrap(),
+        )?;
+        assert_eq!(paragraph["character_properties"]["font_name"], "Helvetica");
+        assert_eq!(paragraph["character_properties"]["font_size"], 24.0);
+        assert!(textbox["text"].to_string().contains(name));
+    }
+    let slide_runs = |index: usize| {
+        &package.main["slides"][index]["contents"][0]["object"]["textbox"]["text"]["paragraphs"][0]
+            ["contents"]
+    };
+    assert_eq!(
+        package.character_delta(&slide_runs(54)[1]["run"])?,
+        json!({"bold":true})
+    );
+    assert_eq!(
+        package.character_delta(&slide_runs(55)[1]["run"])?,
+        slide_runs(55)[3]["run"]["style"]
+    );
+    assert_eq!(
+        package.character_delta(&slide_runs(56)[1]["run"])?,
+        json!({"strikethrough":"single"})
+    );
+    assert_eq!(
+        package.character_delta(&slide_runs(57)[1]["run"])?,
+        json!({"underline":"single"})
+    );
+    assert_eq!(
+        package.character_delta(&slide_runs(58)[1]["run"])?,
+        json!({"baseline_shift":7.2})
+    );
+    assert_eq!(
+        package.character_delta(&slide_runs(59)[1]["run"])?,
+        json!({"baseline_shift":-6.0})
+    );
+    assert!(package
+        .character_delta(&slide_runs(60)[1]["run"])?
+        .get("background_color")
+        .is_some());
+    assert_eq!(
+        slide_runs(61)[1]["run"]["string"],
+        "    a  b\tc\u{2028}\u{2028}    a  b\tc"
+    );
+    assert_eq!(slide_runs(63)[1]["run"]["string"], "a\u{0001}b\u{007f}c\td");
+    assert!(package.main["slides"][62]["contents"][0]["object"]
+        .get("shape")
+        .is_some());
+    fixtures::retain("text-probe.keyx", &bytes)?;
+    Ok(())
+}
+
+#[test]
+fn keyx_round1_measurement_probes() -> Result<(), Box<dyn Error>> {
+    let bytes = fixtures::text_probe_package()?;
+    let package = KeyxPackage::read(&bytes)?;
+    package.validate_probe(&schema::load_pinned()?)?;
+    let names = [
+        "shape-border-only",
+        "shape-border-alpha0",
+        "shape-fill-no-stroke",
+        "break-before-highlight",
+        "break-before-underline",
+    ];
+    for (offset, name) in names.into_iter().enumerate() {
+        let slide = &package.main["slides"][64 + offset];
+        let layout = package.layout_named(name)?;
+        assert_eq!(slide["layout"], layout["identifier"]);
+        assert!(
+            layout.get("background").is_none(),
+            "measure on the default background"
+        );
+        let contents = slide["contents"].as_array().unwrap();
+        let textbox = contents
+            .iter()
+            .find_map(|o| o["object"].get("textbox"))
+            .unwrap();
+        let box_style =
+            package.preset_properties(textbox["preset_identifier"].as_str().unwrap())?;
+        let style = package.preset_properties(
+            box_style["paragraph_properties"]["preset_identifier"]
+                .as_str()
+                .unwrap(),
+        )?;
+        assert_eq!(style["character_properties"]["font_name"], "Helvetica");
+        assert_eq!(style["character_properties"]["font_size"], 24.0);
+        assert!(textbox["text"].to_string().contains(name));
+        if offset < 3 {
+            assert_eq!(contents.len(), 2);
+            let shape = &contents[0]["object"]["shape"];
+            assert!(shape.get("preset_identifier").is_none());
+            assert!(shape.get("shadow").is_none());
+            let right = shape["geometry"]["position"]["x"].as_f64().unwrap()
+                + shape["geometry"]["size"]["width"].as_f64().unwrap();
+            assert!(
+                textbox["geometry"]["position"]["x"].as_f64().unwrap() > right,
+                "label must sit beside the shape"
+            );
+            if offset == 0 {
+                assert!(shape.get("fill").is_none());
+                assert!(shape["stroke"]["line"].is_object());
+            }
+            if offset == 1 {
+                assert_eq!(shape["fill"]["color"]["rgba"]["alpha"], 0.0);
+                assert!(shape["stroke"]["line"].is_object());
+            }
+            if offset == 2 {
+                assert!(shape["fill"].is_object());
+                assert_eq!(shape["stroke"], "empty");
+            }
+        } else {
+            assert_eq!(contents.len(), 1);
+            let paragraphs = textbox["text"]["paragraphs"].as_array().unwrap();
+            let current = &paragraphs[1]["contents"];
+            let old = &paragraphs[2]["contents"];
+            assert_eq!(current.as_array().unwrap().len(), 3);
+            assert_eq!(current[0], json!({"run":{"string":"first"}}));
+            assert_eq!(current[1], json!({"run":{"string":"\u{2028}"}}));
+            assert_eq!(current[2]["run"]["string"], "second");
+            assert_eq!(old[0], json!({"run":{"string":"first"}}));
+            assert_eq!(old[1]["run"]["string"], "\u{2028}second");
+            assert_eq!(old[1]["run"]["style"], current[2]["run"]["style"]);
+            let delta = package.character_delta(&current[2]["run"])?;
+            if offset == 3 {
+                assert!(delta["background_color"].is_object());
+            } else {
+                assert_eq!(delta, json!({"underline":"single"}));
+            }
+        }
+    }
+    fixtures::retain("text-probe.keyx", &bytes)?;
+    Ok(())
+}
+
+#[test]
 fn keyx_layout_binding() -> Result<(), Box<dyn Error>> {
     use keyx_package::PlaceholderKind::{DefinedBody, DefinedTitle, Tagged};
     use peitho_core::pptx::capture::DiagnosticKind;
@@ -1343,7 +1954,7 @@ fn keyx_broken_probe_packages() -> Result<(), Box<dyn Error>> {
                 "missing resource target",
             ),
             "broken-style.keyx" => {
-                package.assert_all_references_resolve()?;
+                package.assert_probe_references_resolve()?;
                 let error = schemas.validate(&package).unwrap_err().to_string();
                 assert!(
                     error.contains("main.json#/slides/0/contents/0/object/textbox/text/paragraphs/0/contents/0/run/style/underline: "),

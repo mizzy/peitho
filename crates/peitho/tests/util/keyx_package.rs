@@ -39,6 +39,23 @@ pub struct KeyxPackage {
     entries: BTreeMap<String, Vec<u8>>,
 }
 
+pub enum RunLookup<'a> {
+    Name(&'a str),
+    Run(&'a Value),
+}
+
+impl<'a> From<&'a str> for RunLookup<'a> {
+    fn from(name: &'a str) -> Self {
+        Self::Name(name)
+    }
+}
+
+impl<'a> From<&'a Value> for RunLookup<'a> {
+    fn from(run: &'a Value) -> Self {
+        Self::Run(run)
+    }
+}
+
 fn error(location: &str, message: impl std::fmt::Display) -> Box<dyn Error> {
     format!("{location}: {message}").into()
 }
@@ -142,6 +159,160 @@ impl KeyxPackage {
 
     pub fn preset_properties(&self, identifier: &str) -> Result<&Value> {
         Ok(&self.preset(identifier)?["properties"])
+    }
+
+    pub fn run_named(&self, name: &str) -> Result<&Value> {
+        self.main["slides"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|s| s["contents"].as_array().into_iter().flatten())
+            .flat_map(|o| {
+                o["object"]["textbox"]["text"]["paragraphs"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+            })
+            .flat_map(|p| p["contents"].as_array().into_iter().flatten())
+            .map(|c| &c["run"])
+            .find(|r| r["string"] == name)
+            .ok_or_else(|| error("main.json#", format!("missing run {name:?}")))
+    }
+
+    pub fn character_delta<'a>(&self, name_or_run: impl Into<RunLookup<'a>>) -> Result<Value> {
+        let run = match name_or_run.into() {
+            RunLookup::Name(name) => self.run_named(name)?,
+            RunLookup::Run(run) => run,
+        };
+        let Some(style) = run.get("style") else {
+            return Ok(serde_json::json!({}));
+        };
+        let identifier = string(
+            &style["preset_identifier"],
+            "main.json#/run/style/preset_identifier",
+        )?;
+        Ok(self.preset_properties(identifier)?.clone())
+    }
+
+    pub fn plain_text(&self) -> Result<Vec<String>> {
+        self.main["slides"]
+            .as_array()
+            .ok_or("missing slides")?
+            .iter()
+            .flat_map(|s| s["contents"].as_array().into_iter().flatten())
+            .filter_map(|o| o["object"].get("textbox"))
+            .map(|t| {
+                t["text"]["paragraphs"]
+                    .as_array()
+                    .ok_or("missing paragraphs")?
+                    .iter()
+                    .map(|p| {
+                        p["contents"]
+                            .as_array()
+                            .ok_or("missing contents")?
+                            .iter()
+                            .map(|c| {
+                                c["run"]["string"]
+                                    .as_str()
+                                    .map(str::to_owned)
+                                    .ok_or("missing string")
+                            })
+                            .collect::<std::result::Result<Vec<_>, _>>()
+                            .map(|runs| runs.concat())
+                    })
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map(|paragraphs| paragraphs.join("\n"))
+                    .map_err(Into::into)
+            })
+            .collect()
+    }
+
+    pub fn main_json_bytes(&self) -> &[u8] {
+        &self.entries["main.json"]
+    }
+
+    /// Independently resolve the paragraph chain and character delta, so tests
+    /// compare what the reader inherits rather than only checking sparse keys.
+    pub fn effective_characters(&self, name: &str) -> Result<Value> {
+        fn overlay(base: &mut Value, delta: &Value) {
+            if let (Some(base), Some(delta)) = (base.as_object_mut(), delta.as_object()) {
+                for (key, value) in delta {
+                    if let Some(inherited) = base.get_mut(key) {
+                        overlay(inherited, value);
+                    } else {
+                        base.insert(key.clone(), value.clone());
+                    }
+                }
+            } else {
+                *base = delta.clone();
+            }
+        }
+        let resolve = |identifier: &str| -> Result<Value> {
+            let mut chain = Vec::new();
+            let mut id = identifier;
+            loop {
+                let preset = self.preset(id)?;
+                chain.push(&preset["properties"]);
+                let Some(parent) = preset["parent_identifier"].as_str() else {
+                    break;
+                };
+                id = parent;
+            }
+            let mut properties = serde_json::json!({});
+            for delta in chain.into_iter().rev() {
+                overlay(&mut properties, delta);
+            }
+            Ok(properties)
+        };
+        for slide in self.main["slides"].as_array().ok_or("missing slides")? {
+            for object in slide["contents"].as_array().ok_or("missing contents")? {
+                let Some(textbox) = object["object"].get("textbox") else {
+                    continue;
+                };
+                for paragraph in textbox["text"]["paragraphs"]
+                    .as_array()
+                    .ok_or("missing paragraphs")?
+                {
+                    for constituent in paragraph["contents"].as_array().ok_or("missing runs")? {
+                        let run = &constituent["run"];
+                        if run["string"] != name {
+                            continue;
+                        }
+                        let box_style = resolve(
+                            textbox["preset_identifier"]
+                                .as_str()
+                                .ok_or("missing box preset")?,
+                        )?;
+                        let base_id = paragraph["style"]["preset_identifier"]
+                            .as_str()
+                            .or(box_style["paragraph_properties"]["preset_identifier"].as_str())
+                            .ok_or("missing paragraph preset")?;
+                        let mut style = resolve(base_id)?;
+                        if let Some(delta) = paragraph.get("style") {
+                            overlay(&mut style, delta);
+                        }
+                        let mut characters = style["character_properties"].clone();
+                        if let Some(id) = run["style"]["preset_identifier"].as_str() {
+                            overlay(&mut characters, &resolve(id)?);
+                        }
+                        return Ok(characters);
+                    }
+                }
+            }
+        }
+        Err(error("main.json#", format!("missing run {name:?}")))
+    }
+
+    pub fn text_group_count(&self, layout_name: &str) -> Result<usize> {
+        let layout = &self.layout_named(layout_name)?["identifier"];
+        Ok(self.main["slides"]
+            .as_array()
+            .ok_or("missing slides")?
+            .iter()
+            .filter(|s| &s["layout"] == layout)
+            .flat_map(|s| s["contents"].as_array().into_iter().flatten())
+            .filter(|o| o["object"].get("textbox").is_some())
+            .count())
     }
 
     pub fn text_placeholder<'a>(&self, owner: &'a Value, slot: &str) -> Result<&'a Value> {
@@ -296,14 +467,179 @@ impl KeyxPackage {
     }
 
     pub fn assert_all_references_resolve(&self) -> Result<()> {
+        self.assert_character_presets()?;
         self.assert_probe_references_resolve()?;
+        self.assert_paint_shapes()?;
         self.assert_measured_text(&self.main, "main.json#")
+    }
+
+    fn assert_paint_shapes(&self) -> Result<()> {
+        for (owners, path) in [
+            (&self.main["slides"], "main.json#/slides"),
+            (
+                &self.main["theme"]["slide_layouts"],
+                "main.json#/theme/slide_layouts",
+            ),
+        ] {
+            for (owner_index, owner) in owners
+                .as_array()
+                .ok_or("missing slides or layouts")?
+                .iter()
+                .enumerate()
+            {
+                let mut content_seen = false;
+                for (index, object) in owner["contents"]
+                    .as_array()
+                    .ok_or("missing contents")?
+                    .iter()
+                    .enumerate()
+                {
+                    let Some(shape) = object["object"].get("shape") else {
+                        content_seen = true;
+                        continue;
+                    };
+                    let location = format!("{path}/{owner_index}/contents/{index}/object/shape");
+                    if content_seen {
+                        return Err(error(
+                            &location,
+                            "paint shapes must precede every content object",
+                        ));
+                    }
+                    if !shape.get("geometry").is_some_and(Value::is_object) {
+                        return Err(error(
+                            &pointer(&location, "geometry"),
+                            "paint shape must carry geometry",
+                        ));
+                    }
+                    if shape.get("stroke").is_none_or(Value::is_null) {
+                        return Err(error(
+                            &pointer(&location, "stroke"),
+                            "paint shape must carry an explicit stroke",
+                        ));
+                    }
+                    for field in ["preset_identifier", "text"] {
+                        if shape.get(field).is_some() {
+                            return Err(error(
+                                &pointer(&location, field),
+                                "paint shapes have no preset or text",
+                            ));
+                        }
+                    }
+                    if object["source_kind"] == "placeholder" {
+                        return Err(error(&location, "paint shape cannot be a placeholder"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn assert_character_presets(&self) -> Result<()> {
+        const KEYS: &[&str] = &[
+            "font_name",
+            "font_size",
+            "bold",
+            "italic",
+            "tracking",
+            "character_fill",
+            "strikethrough",
+            "underline",
+            "baseline_shift",
+            "background_color",
+        ];
+        fn runs(value: &Value, location: &str, targets: &mut BTreeSet<String>) -> Result<()> {
+            match value {
+                Value::Object(object) => {
+                    if let Some(run) = object.get("run") {
+                        let at = pointer(location, "run");
+                        if run.get("preset_identifier").is_some() {
+                            return Err(error(
+                                &at,
+                                "run adopts character presets through style only",
+                            ));
+                        }
+                        if let Some(style) = run.get("style") {
+                            let fields = style.as_object().ok_or_else(|| {
+                                error(&at, "run style must be a preset reference")
+                            })?;
+                            if fields.len() != 1 || !fields.contains_key("preset_identifier") {
+                                return Err(error(
+                                    &at,
+                                    "run style must contain only preset_identifier",
+                                ));
+                            }
+                            targets.insert(string(&style["preset_identifier"], &at)?.to_owned());
+                        }
+                    }
+                    for (key, child) in object {
+                        runs(child, &pointer(location, key), targets)?;
+                    }
+                }
+                Value::Array(items) => {
+                    for (i, child) in items.iter().enumerate() {
+                        runs(child, &format!("{location}/{i}"), targets)?;
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+        let mut targets = BTreeSet::new();
+        runs(&self.main, "main.json#", &mut targets)?;
+        for id in targets {
+            let preset = self.preset(&id)?;
+            let properties = preset["properties"]
+                .as_object()
+                .ok_or("missing character properties")?;
+            if properties.is_empty() || properties.keys().any(|key| !KEYS.contains(&key.as_str())) {
+                return Err(error(
+                    "presets.json#",
+                    format!("character preset {id:?} must contain a nonempty character delta"),
+                ));
+            }
+            if preset.get("parent_identifier").is_some() {
+                return Err(error(
+                    "presets.json#",
+                    format!("character preset {id:?} must not have parent_identifier"),
+                ));
+            }
+        }
+        let mut deltas = BTreeMap::new();
+        for (index, preset) in self
+            .presets
+            .as_array()
+            .ok_or("missing presets")?
+            .iter()
+            .enumerate()
+        {
+            let Some(properties) = preset["properties"].as_object() else {
+                continue;
+            };
+            // Include orphan character presets, so an unused duplicate cannot
+            // evade the independent uniqueness gate.
+            if !properties.is_empty() && properties.keys().all(|key| KEYS.contains(&key.as_str())) {
+                if preset.get("parent_identifier").is_some() {
+                    return Err(error(
+                        &format!("presets.json#/{index}/parent_identifier"),
+                        "character preset cannot have a parent",
+                    ));
+                }
+                let key = serde_json::to_string(properties)?;
+                if let Some(previous) = deltas.insert(key, index) {
+                    return Err(error(
+                        &format!("presets.json#/{index}"),
+                        format!("duplicate character delta from preset {previous}"),
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Product entry: Apple schemas, structure and the measured text policy.
     pub fn validate_emitted(&self, schemas: &crate::schema::Schemas) -> Result<()> {
-        schemas.validate(self)?;
-        self.assert_all_references_resolve()
+        self.assert_all_references_resolve()?;
+        schemas.validate(self)
     }
 
     /// Measurement controls deliberately violate the product text policy.

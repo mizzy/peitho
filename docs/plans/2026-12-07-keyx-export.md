@@ -400,6 +400,35 @@ paragraph.push_breaks(run.break_before());
 paragraph.push_run(TextRun::new(run.text(), style));
 ```
 
+**As built** (2026-12-08):
+
+- `keyx/slide.rs` owns the single page emitter. It audits the page, writes the page's paint shapes, and only then yields the slot groups, so a caller cannot emit text without the boxes behind it or with them in front. The traversal over `SlotGroup` is exhaustive: the placeholder group uses the layout's level presets, later text groups are free text boxes against the root style, `EmptyText` emits nothing but its paint is still audited, and tables, pictures and rasters fail with the task that owns them. The test-support probe calls this emitter with a scope parameter.
+- A run that differs from its paragraph references a character preset that holds only the differing properties. Presets are deduplicated package-wide by that delta and have no parent; an inheriting run has no style. This replaces Task 5's inline run styles.
+- Run properties added: `strikethrough` and `underline` (`single`), `baseline_shift` in points (the derived fraction times the run's own font size; Keynote's `baseline` enum is not used because it also shrinks the glyphs), and `background_color` for inline-code highlight.
+- Code keeps its spaces, tabs and blank lines. A counted hard break is one style-less run of U+2028 characters, never part of a styled run.
+- A shape-owned painted box and each in-content decoration become a Keynote `shape` behind the text, in the pptx emitter's order (slot, group, text fragments, content fragment; box before decorations), with the frame and corner adjustment derivation already computed for the stroke's centre line. A rounded box is a bezier path of four arcs. A stroke outside Keynote's 0.25–100 pt range is an emission error naming the property.
+- Free text is written by serde JSON as is; control characters are escaped, not removed.
+- The fixtures use a white slide so the Keynote renders can be read by eye.
+
+**Measured** — 2026-12-08, Keynote 16.0 (macOS 27.2.1, Japanese UI). `text.keyx` SHA-256 `8ab2880a00a96b8e2706cea94c63013e1212fc3ef5f360434486aea413a7c386`; probes are slides 55–69 of `text-probe.keyx` `f89af46d5d5dc12309df2883293c5325018c4ff16d87319df3ce435d55cd8669`. Method: scratch copies, slide images exported and read by eye; no numeric measurement in this task.
+
+| Written | Observed |
+|---|---|
+| run referencing a parentless character preset `{"bold": true}` | only that run is bold; identical to the inline style with the same delta |
+| `strikethrough` / `underline` `single` | struck / underlined run |
+| `baseline_shift` positive / negative | run raised / lowered at its written size |
+| `background_color` on a mid-line run | a highlight behind that run only |
+| leading spaces, double spaces, a tab, an empty line between two U+2028 | all kept |
+| U+0001, U+007F and a tab in a run | no warning on import |
+| filled, stroked, rounded shape under a text box | drawn behind the text |
+| stroked shape with `fill` absent and no preset | unfilled, no shadow; identical to an explicit alpha-0 fill |
+| filled shape with stroke `empty` | no outline, no shadow |
+| U+2028 as its own run before a highlighted or underlined run, and inside that run | no visible difference; the separate run is kept so the break never carries a style |
+
+`open` on `text.keyx` returned 0 with the no-warnings line.
+
+Not measured: positions of this content against Chrome (the fixture geometry is synthetic); `double` strike or underline and wavy underline (derivation carries on/off only); character presets edited in Keynote's UI.
+
 **Verification:**
 
 ```sh

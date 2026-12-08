@@ -3,7 +3,9 @@
 use serde::{Serialize, Serializer};
 use std::{fmt, num::NonZeroU32};
 
-use super::package::{DataRef, LayoutRef, ParagraphPreset, PresetRef, TextboxPreset};
+use super::package::{
+    CharacterPreset, DataRef, LayoutRef, ParagraphPreset, PresetRef, TextboxPreset,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InvalidValue(&'static str);
@@ -44,6 +46,16 @@ impl Finite {
         Self::ratio(
             i64::from(spacing.get()),
             NonZeroU32::new(size.get()).expect("checked positive font size"),
+        )
+    }
+
+    pub(super) fn baseline(
+        shift: crate::pptx::design::Baseline,
+        size: crate::pptx::design::FontSize,
+    ) -> Self {
+        Self::ratio(
+            i64::from(shift.get()) * i64::from(size.get()),
+            NonZeroU32::new(10_000_000).expect("baseline fraction times hundredths"),
         )
     }
 
@@ -142,7 +154,7 @@ impl TextFramePt {
 }
 
 /// Opaque sRGB components in the inclusive range 0 through 1.
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct RgbColor {
     color_space: ColorSpace,
     red: Finite,
@@ -189,19 +201,19 @@ impl RgbColor {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum ColorSpace {
     Srgb,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Color {
     Rgba(RgbColor),
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 pub(super) struct CharacterFill {
     pub color: Color,
 }
@@ -234,7 +246,7 @@ pub struct ParagraphStyle {
     pub(super) right_indent: Property<Finite>,
 }
 
-#[derive(Clone, Default, Serialize)]
+#[derive(Clone, Default, PartialEq, Serialize)]
 pub(super) struct CharacterProperties {
     #[serde(skip_serializing_if = "Property::is_omitted")]
     pub font_name: Property<String>,
@@ -248,6 +260,20 @@ pub(super) struct CharacterProperties {
     pub italic: Property<bool>,
     #[serde(skip_serializing_if = "Property::is_omitted")]
     pub tracking: Property<Finite>,
+    #[serde(skip_serializing_if = "Property::is_omitted")]
+    pub strikethrough: Property<TextLine>,
+    #[serde(skip_serializing_if = "Property::is_omitted")]
+    pub underline: Property<TextLine>,
+    #[serde(skip_serializing_if = "Property::is_omitted")]
+    pub baseline_shift: Property<Finite>,
+    #[serde(skip_serializing_if = "Property::is_omitted")]
+    pub background_color: Property<Color>,
+}
+
+#[derive(Clone, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum TextLine {
+    Single,
 }
 
 impl CharacterProperties {
@@ -258,6 +284,21 @@ impl CharacterProperties {
             && self.character_fill.is_omitted()
             && self.italic.is_omitted()
             && self.tracking.is_omitted()
+            && self.strikethrough.is_omitted()
+            && self.underline.is_omitted()
+            && self.baseline_shift.is_omitted()
+            && self.background_color.is_omitted()
+    }
+}
+
+/// Only a nonempty delta can be registered; inheritance has no character style.
+#[derive(PartialEq, Serialize)]
+#[serde(transparent)]
+pub(super) struct CharacterDelta(CharacterProperties);
+
+impl CharacterDelta {
+    pub(super) fn new(properties: CharacterProperties) -> Option<Self> {
+        (!properties.is_empty()).then_some(Self(properties))
     }
 }
 
@@ -401,7 +442,7 @@ impl TextLayout {
 }
 
 /// Absence inherits; null explicitly clears; a value overrides.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub(super) enum Property<T> {
     #[default]
     Omitted,
@@ -499,6 +540,90 @@ pub(super) enum SourceKind {
 pub(super) enum CanvasObject<'package> {
     Textbox(Textbox<'package>),
     Image(Image<'package>),
+    Shape(PaintShape),
+}
+
+/// Decoration is a separate, fixed-size native shape behind all page content.
+/// Border-only shapes retain an absent fill pending the dedicated Keynote probes.
+#[derive(Clone, Serialize)]
+pub(super) struct PaintShape {
+    pub geometry: FramePt,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fill: Option<CharacterFill>,
+    pub stroke: Stroke,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<ShapePath>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Stroke {
+    Empty,
+    Line(LineStroke),
+}
+
+#[derive(Clone, Serialize)]
+pub(super) struct LineStroke {
+    color: Color,
+    width: Finite,
+    pattern: StrokePattern,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum StrokePattern {
+    Solid,
+}
+
+impl Stroke {
+    pub(super) fn from_border(
+        border: Option<&crate::pptx::layout::BorderInput>,
+    ) -> Result<Self, InvalidValue> {
+        border.map_or(Ok(Self::Empty), |border| {
+            let points = f64::from(border.width().get()) / 12700.0;
+            Ok(Self::Line(LineStroke {
+                color: Color::Rgba(RgbColor::from_checked(border.color())),
+                width: Finite::checked(
+                    points,
+                    |n| (0.25..=100.0).contains(&n),
+                    "stroke width is outside Keynote's 0.25..=100 point range",
+                )?,
+                pattern: StrokePattern::Solid,
+            }))
+        })
+    }
+}
+
+#[derive(Clone, Serialize)]
+pub(super) struct ShapePath {
+    bezier: BezierPath,
+}
+
+#[derive(Clone, Serialize)]
+struct BezierPath {
+    path: String,
+}
+
+impl ShapePath {
+    pub(super) fn rounded(
+        frame: crate::pptx::design::Rect,
+        corner: crate::pptx::design::CornerAdjustment,
+    ) -> Option<Self> {
+        if corner.get() == 0 {
+            return None;
+        }
+        let width = f64::from(frame.width) / 12700.0;
+        let height = f64::from(frame.height) / 12700.0;
+        // The retained adjustment already accounts for the half-stroke inset
+        // and CSS's used radius. Do not calculate either again from BoxInput.
+        let radius = f64::from(frame.width.min(frame.height)) * f64::from(corner.get())
+            / (12700.0 * 100000.0);
+        let right = width - radius;
+        let bottom = height - radius;
+        // Apple's Path accepts all SVG commands, including exact circular arcs.
+        // Tight path bounds equal geometry, so no rescaling space is necessary.
+        Some(Self { bezier: BezierPath { path: format!("M {radius} 0 L {right} 0 A {radius} {radius} 0 0 1 {width} {radius} L {width} {bottom} A {radius} {radius} 0 0 1 {right} {height} L {radius} {height} A {radius} {radius} 0 0 1 0 {bottom} L 0 {radius} A {radius} {radius} 0 0 1 {radius} 0 Z") } })
+    }
 }
 
 /// Attachment probe only; crop, opacity and painting belong to Task 10.
@@ -594,7 +719,7 @@ impl<'package> Text<'package> {
 
 #[derive(Clone, Serialize)]
 pub(super) struct Paragraph<'package> {
-    pub contents: Vec<Constituent>,
+    pub contents: Vec<Constituent<'package>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub style: Option<ParagraphFormatting<'package>>,
 }
@@ -623,15 +748,30 @@ impl<'package> ParagraphFormatting<'package> {
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum Constituent {
-    Run(TextRun),
+pub(super) enum Constituent<'package> {
+    Run(TextRun<'package>),
 }
 
 #[derive(Clone, Serialize)]
-pub(super) struct TextRun {
+pub(super) struct TextRun<'package> {
     pub string: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub style: Option<CharacterProperties>,
+    pub style: Option<CharacterFormatting<'package>>,
+}
+
+/// A run can adopt a registered delta but cannot carry inline properties.
+#[derive(Clone, Serialize)]
+pub(super) struct CharacterFormatting<'package> {
+    #[serde(serialize_with = "super::package::serialize_preset_ref")]
+    preset_identifier: PresetRef<'package, CharacterPreset>,
+}
+
+impl<'package> CharacterFormatting<'package> {
+    pub(super) fn new(preset: PresetRef<'package, CharacterPreset>) -> Self {
+        Self {
+            preset_identifier: preset,
+        }
+    }
 }
 
 #[derive(Serialize)]

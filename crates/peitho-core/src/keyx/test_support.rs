@@ -45,96 +45,20 @@ pub use super::package::{
     DataRef, LayoutRef, MediaKind, Package, PackageError, ParagraphPreset, PlaceholderRef,
     PresetRef, SlideWriter, TextboxPreset,
 };
-
-use std::{fmt, sync::Arc};
+pub use super::slide::PageEmissionError as ProbeError;
 
 use crate::pptx::{
     capture::CaptureDiagnostic,
     design::{PngBytes, TextStyle},
-    layout::{ContentOverrides, PageOverrides, PicturePlacement, SlotGeometry, SlotGroup},
-    measure::MeasurementLocation,
-    ImageBytes, NativeImage,
+    ImageBytes,
 };
 
-use super::{
-    layout::{self, BoundLayout},
-    model::Text,
-    text::{self, TextPresets},
-};
+use super::{layout, model::Text, slide, text};
 
 #[derive(Debug)]
 pub struct ProbeOutput {
     pub bytes: Vec<u8>,
     pub diagnostics: Vec<CaptureDiagnostic>,
-}
-
-#[derive(Debug)]
-pub enum ProbeError {
-    Package(PackageError),
-    Layout(LayoutError),
-    Fill {
-        location: MeasurementLocation,
-        source: Box<PackageError>,
-    },
-    MissingFrame {
-        location: MeasurementLocation,
-    },
-    UnsupportedContent {
-        location: MeasurementLocation,
-        content: &'static str,
-    },
-}
-
-impl fmt::Display for ProbeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Package(error) => error.fmt(f),
-            Self::Layout(error) => error.fmt(f),
-            Self::Fill { location, source } => write!(f, "{location}: {source}"),
-            Self::MissingFrame { location } => write!(f, "{location}: text has no shape frame"),
-            Self::UnsupportedContent { location, content } => write!(
-                f,
-                "{location}: {content} is outside the layout attachment probe"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for ProbeError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Package(error) => Some(error),
-            Self::Layout(error) => Some(error),
-            Self::Fill { source, .. } => Some(source.as_ref()),
-            _ => None,
-        }
-    }
-}
-
-impl From<PackageError> for ProbeError {
-    fn from(error: PackageError) -> Self {
-        Self::Package(error)
-    }
-}
-impl From<InvalidValue> for ProbeError {
-    fn from(error: InvalidValue) -> Self {
-        Self::Package(error.into())
-    }
-}
-
-impl From<LayoutError> for ProbeError {
-    fn from(error: LayoutError) -> Self {
-        Self::Layout(error)
-    }
-}
-
-impl From<text::UnsupportedContent> for ProbeError {
-    fn from(error: text::UnsupportedContent) -> Self {
-        Self::UnsupportedContent {
-            location: error.location,
-            content: error.content,
-        }
-    }
 }
 
 /// Task 4 attachment probe over one sealed derivation. It is deliberately not
@@ -143,18 +67,35 @@ pub fn layout_probe(
     images: &ImageBytes,
     placeholder_png: &PngBytes,
 ) -> Result<ProbeOutput, ProbeError> {
+    probe(images, placeholder_png, slide::PageScope::Attachment)
+}
+
+/// Assemble completed text/paint emitters; content owned by later tasks fails.
+pub fn text_probe(
+    images: &ImageBytes,
+    placeholder_png: &PngBytes,
+) -> Result<ProbeOutput, ProbeError> {
+    probe(images, placeholder_png, slide::PageScope::Text)
+}
+
+fn probe(
+    images: &ImageBytes,
+    placeholder_png: &PngBytes,
+    scope: slide::PageScope,
+) -> Result<ProbeOutput, ProbeError> {
     let (bytes, diagnostics) = layout::emit(
         images,
         placeholder_png,
         |mut package, design, pages| -> Result<_, ProbeError> {
             let mut root_preset = None;
             for (layout, page) in pages {
-                emit_layout_probe(
+                slide::emit(
                     &mut package,
                     layout,
                     page,
                     design.root_style(),
                     &mut root_preset,
+                    scope,
                 )?;
             }
             Ok((package.finish()?, Vec::new()))
@@ -781,285 +722,4 @@ pub fn text_property_probe() -> Result<Vec<u8>, ProbeError> {
         &probe_cases,
         &paragraph_properties,
     )?)
-}
-
-enum ProbeObject<'package> {
-    Text {
-        placeholder: Option<PlaceholderRef<'package>>,
-        frame: Option<FramePt>,
-        text: Text<'package>,
-    },
-    Image {
-        placeholder: Option<PlaceholderRef<'package>>,
-        frame: Option<FramePt>,
-        data: DataRef<'package>,
-    },
-}
-
-fn text_frame(
-    geometry: SlotGeometry,
-    location: &MeasurementLocation,
-) -> Result<Option<FramePt>, ProbeError> {
-    match geometry {
-        SlotGeometry::Inherited => Ok(None),
-        SlotGeometry::Override(rect) => Ok(Some(layout::frame(rect)?)),
-        SlotGeometry::NoFrame | SlotGeometry::NoPlaceholder | SlotGeometry::Content => {
-            Err(ProbeError::MissingFrame {
-                location: location.clone(),
-            })
-        }
-    }
-}
-
-fn emit_layout_probe<'package>(
-    package: &mut Package<'package>,
-    layout: &BoundLayout<'package>,
-    page: &PageOverrides<Arc<NativeImage>>,
-    root_style: &TextStyle,
-    root_preset: &mut Option<TextPresets<'package>>,
-) -> Result<(), ProbeError> {
-    for (unsupported, content) in [
-        (page.background().is_some(), "page background overrides"),
-        (page.page_number().is_some(), "page numbers"),
-        (page.notes().is_some(), "speaker notes"),
-    ] {
-        if unsupported {
-            return Err(ProbeError::UnsupportedContent {
-                location: page.page().location(),
-                content,
-            });
-        }
-    }
-    let audited = text::audit_page(page)?;
-    let mut objects = Vec::new();
-    for (slot, group) in audited.groups() {
-        let location = MeasurementLocation::Slot {
-            key: page.page().key.clone(),
-            step: page.page().step,
-            slot: slot.name().as_str().into(),
-        };
-        match group.group() {
-            SlotGroup::Placeholder { fragments } => {
-                if fragments
-                    .iter()
-                    .all(|fragment| fragment.content().paragraphs().is_empty())
-                    && slot.geometry() == SlotGeometry::NoPlaceholder
-                {
-                    continue;
-                }
-                let frame = text_frame(slot.geometry(), &location)?;
-                let (placeholder, presets) = layout.text_placeholder(slot.name(), &location)?;
-                objects.push((
-                    location.clone(),
-                    ProbeObject::Text {
-                        placeholder: Some(placeholder),
-                        frame,
-                        text: text::emit(package, presets, &group)?,
-                    },
-                ));
-            }
-            SlotGroup::TextBox { frame, .. } => {
-                if root_preset.is_none() {
-                    *root_preset = Some(TextPresets::root(package, root_style));
-                }
-                objects.push((
-                    location.clone(),
-                    ProbeObject::Text {
-                        placeholder: None,
-                        frame: Some(layout::frame(*frame)?),
-                        text: text::emit(
-                            package,
-                            root_preset
-                                .as_ref()
-                                .expect("free text registered its root style"),
-                            &group,
-                        )?,
-                    },
-                ));
-            }
-            SlotGroup::EmptyText { .. } => (), // Explicit, positionless IR accounting.
-            SlotGroup::Content { fragment } => match fragment.content() {
-                ContentOverrides::Picture {
-                    src,
-                    opacity,
-                    crop,
-                    corner,
-                    picture,
-                    ..
-                } => {
-                    if opacity.get() != 100000 || crop.is_some() || corner.get() != 0 {
-                        return Err(ProbeError::UnsupportedContent {
-                            location: fragment.location().clone(),
-                            content: "picture painting",
-                        });
-                    }
-                    let (placeholder, rect) = match picture {
-                        PicturePlacement::Placeholder { transform, .. } => (
-                            Some(layout.placeholder(slot.name(), &location)?),
-                            *transform,
-                        ),
-                        PicturePlacement::Free { frame, .. } => (None, Some(*frame)),
-                    };
-                    let kind = match src.kind() {
-                        crate::pptx::package::MediaKind::Png => MediaKind::Png,
-                        crate::pptx::package::MediaKind::Jpeg => MediaKind::Jpeg,
-                        crate::pptx::package::MediaKind::Gif => MediaKind::Gif,
-                    };
-                    let data = package.add_data_resource(kind, src.bytes().to_vec());
-                    objects.push((
-                        fragment.location().clone(),
-                        ProbeObject::Image {
-                            placeholder,
-                            frame: rect.map(layout::frame).transpose()?,
-                            data,
-                        },
-                    ));
-                }
-                ContentOverrides::Table { .. } | ContentOverrides::Raster { .. } => {
-                    return Err(ProbeError::UnsupportedContent {
-                        location: fragment.location().clone(),
-                        content: "table/raster content",
-                    });
-                }
-            },
-        }
-    }
-    let mut slide = package.add_slide(layout.reference());
-    for (location, object) in objects {
-        fill_probe_object(&mut slide, &location, object)?;
-    }
-    Ok(())
-}
-
-fn fill_probe_object<'package>(
-    slide: &mut SlideWriter<'_, 'package>,
-    location: &MeasurementLocation,
-    object: ProbeObject<'package>,
-) -> Result<(), ProbeError> {
-    let located = |source| ProbeError::Fill {
-        location: location.clone(),
-        source: Box::new(source),
-    };
-    match object {
-        ProbeObject::Text {
-            placeholder: Some(placeholder),
-            frame,
-            text,
-        } => slide
-            .fill_text_at(placeholder, frame, text)
-            .map_err(located)?,
-        ProbeObject::Text {
-            placeholder: None,
-            frame,
-            text,
-        } => slide.add_textbox(
-            frame.ok_or_else(|| ProbeError::MissingFrame {
-                location: location.clone(),
-            })?,
-            text,
-        ),
-        ProbeObject::Image {
-            placeholder: Some(placeholder),
-            frame,
-            data,
-        } => slide
-            .fill_image(placeholder, frame, data)
-            .map_err(located)?,
-        ProbeObject::Image {
-            placeholder: None,
-            frame,
-            data,
-        } => slide.add_image(
-            frame.ok_or_else(|| ProbeError::MissingFrame {
-                location: location.clone(),
-            })?,
-            data,
-        ),
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn keyx_probe_fill_failures_keep_fragment_context() {
-        use super::super::model::PlaceholderInfo;
-        let location = MeasurementLocation::Fragment {
-            key: "slide".into(),
-            step: 2,
-            slot: "image".into(),
-            fragment: "image:0".into(),
-            line: Some(12),
-        };
-        Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut package| {
-            let first = package.add_layout("first").unwrap();
-            let other = package.add_layout("other").unwrap();
-            let data = package.add_data_resource(MediaKind::Png, Vec::new());
-            let placeholder = package
-                .add_image_placeholder(
-                    first,
-                    FramePt::new(10.0, 20.0, 30.0, 40.0).unwrap(),
-                    data,
-                    PlaceholderInfo::Tagged("image".into()),
-                )
-                .unwrap();
-            let paragraph = package.add_paragraph_preset(ParagraphStyle::default());
-            let text_preset = package.add_textbox_preset(paragraph, TextLayout::measured());
-            let image = || ProbeObject::Image {
-                placeholder: Some(placeholder),
-                frame: None,
-                data,
-            };
-            let mut foreign = package.add_slide(other);
-            let error = fill_probe_object(&mut foreign, &location, image()).unwrap_err();
-            assert!(
-                matches!(&error, ProbeError::Fill { location: actual, source } if actual == &location && matches!(source.as_ref(), PackageError::ForeignLayoutPlaceholder))
-            );
-            assert!(error.to_string().starts_with(&format!("{location}: ")));
-            let mut own = package.add_slide(first);
-            let wrong = ProbeObject::Text {
-                placeholder: Some(placeholder),
-                frame: None,
-                text: Text::single(text_preset, "wrong kind"),
-            };
-            let error = fill_probe_object(&mut own, &location, wrong).unwrap_err();
-            assert!(
-                matches!(&error, ProbeError::Fill { location: actual, source } if actual == &location && matches!(source.as_ref(), PackageError::WrongPlaceholderKind))
-            );
-            fill_probe_object(&mut own, &location, image()).unwrap();
-            let error = fill_probe_object(&mut own, &location, image()).unwrap_err();
-            assert!(
-                matches!(&error, ProbeError::Fill { location: actual, source } if actual == &location && matches!(source.as_ref(), PackageError::PlaceholderAlreadyFilled))
-            );
-            assert_eq!(
-                error.to_string(),
-                format!("{location}: the slide's placeholder is already filled")
-            );
-        });
-    }
-
-    #[test]
-    fn keyx_missing_text_frame_retains_the_slot_location() {
-        let location = MeasurementLocation::Slot {
-            key: "slide".into(),
-            step: 2,
-            slot: "zeta".into(),
-        };
-        for geometry in [
-            SlotGeometry::NoFrame,
-            SlotGeometry::NoPlaceholder,
-            SlotGeometry::Content,
-        ] {
-            let error = text_frame(geometry, &location).unwrap_err();
-            assert!(
-                matches!(&error, ProbeError::MissingFrame { location: actual } if actual == &location)
-            );
-            assert_eq!(
-                error.to_string(),
-                "slide 'slide' step 2, slot 'zeta': text has no shape frame"
-            );
-        }
-    }
 }

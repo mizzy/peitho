@@ -252,6 +252,25 @@ one property, labelled with its own name. On a copy:
 5. `open` on `text-probe.keyx` must report one warning only: the missing
    font of `family-missing`.
 
+## Task 6: runs, code and paint shapes
+
+```sh
+KEYX_ARTIFACT_DIR=.screenshots/keyx \
+  cargo test -p peitho --test export_keyx keyx_text_differences -- --exact --nocapture
+scripts/keyx-keynote-check.sh open .screenshots/keyx/text.keyx .screenshots/keyx/text-open
+```
+
+On copies of `text.keyx` and `text-probe.keyx`, export the slide images and
+check by eye:
+
+1. `text.keyx` slide 1: bold off, italic, strike, underline, superscript,
+   subscript and the inline-code highlight each affect only their own word.
+   Slide 2: the code box and its marker bar are behind the code, the keyword
+   is coloured, indentation and the empty line are kept.
+2. Probe slides 55–69 match the plan's Task 6 **Measured** table. Slides 65
+   and 66 (border only, with and without an explicit transparent fill) must
+   look the same.
+
 ## Run record
 
 ### Task 1: minimal package
@@ -444,3 +463,19 @@ SHA-256 `87d093df43c33c18c61bf282a23f5ecda8e888efb1633f23275386f95ebc8ec0`,
 - Not done: the vertical position against Chrome's PDF (no real deck can be
   exported yet); the same edits by hand in the layout editor; weights other
   than regular and bold.
+
+### Task 6: runs, code and paint shapes
+
+2026-12-08, macOS 27.2.1, Keynote 16.0, Japanese UI. `text.keyx` SHA-256
+`8ab2880a00a96b8e2706cea94c63013e1212fc3ef5f360434486aea413a7c386`,
+`text-probe.keyx`
+`f89af46d5d5dc12309df2883293c5325018c4ff16d87319df3ce435d55cd8669`.
+
+- `open` on `text.keyx` returned 0: two slides, the no-warnings line.
+- Steps 1 and 2 passed by eye on exported slide images; the details are in
+  the plan's Task 6 **Measured** table. A border-only shape without a fill
+  was unfilled and had no shadow.
+- The first fixture used text almost the colour of the slide, so nothing
+  could be read; the fixtures now use a white slide.
+- Not done: comparison with Chrome's PDF (synthetic fixture geometry);
+  editing a character preset in Keynote's UI.
