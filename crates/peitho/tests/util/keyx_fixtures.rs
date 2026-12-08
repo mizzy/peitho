@@ -1,12 +1,14 @@
 use std::{
     env, fs,
+    io::{Cursor, Read, Write},
     path::{Path, PathBuf},
 };
 
 use peitho_core::keyx::test_support::{
     FramePt, Package, ParagraphStyle, RgbColor, SizePt, TextLayout,
 };
-use serde_json::json;
+use serde_json::{json, Value};
+use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
 
 use crate::keyx_package::KeyxPackage;
 
@@ -31,6 +33,82 @@ pub fn minimal_title_package() -> Result<Vec<u8>> {
 
 pub fn completed_packages() -> Result<Vec<Vec<u8>>> {
     Ok(vec![minimal_title_package()?])
+}
+
+// Deliberately bypass the emitter's typed handles. These are the four JSON
+// mutations measured in Keynote 16 on 2026-12-08, not valid export fixtures.
+pub fn broken_probe_packages() -> Result<Vec<(&'static str, Vec<u8>)>> {
+    let valid = minimal_title_package()?;
+    retain("minimal.keyx", &valid)?;
+    retain_minimal_source()?;
+    let mutations = [
+        (
+            "broken-preset.keyx",
+            "/slides/0/contents/0/object/textbox/preset_identifier",
+            json!("no-such-preset"),
+        ),
+        (
+            "broken-layout.keyx",
+            "/slides/0/layout",
+            json!("no-such-layout"),
+        ),
+        (
+            "broken-resource.keyx",
+            "/slides/0/background",
+            json!({"standard": {"image": {
+                "resource": {"indirect": {"filename": "missing.png"}},
+                "technique": "stretch"
+            }}}),
+        ),
+        (
+            "broken-style.keyx",
+            "/slides/0/contents/0/object/textbox/text/paragraphs/0/contents/0/run/style",
+            json!({"underline": "wavy-bogus"}),
+        ),
+    ];
+    mutations
+        .into_iter()
+        .map(|(name, pointer, value)| {
+            let bytes = edit_main_json(&valid, |main| {
+                let (parent, field) = pointer.rsplit_once('/').unwrap();
+                let object = main
+                    .pointer_mut(parent)
+                    .and_then(Value::as_object_mut)
+                    .ok_or_else(|| format!("probe mutation parent missing: main.json#{parent}"))?;
+                object.insert(field.to_owned(), value);
+                Ok(())
+            })?;
+            retain(name, &bytes)?;
+            Ok((name, bytes))
+        })
+        .collect()
+}
+
+fn edit_main_json(bytes: &[u8], edit: impl FnOnce(&mut Value) -> Result<()>) -> Result<Vec<u8>> {
+    let mut archive = ZipArchive::new(Cursor::new(bytes))?;
+    let mut main: Value = serde_json::from_reader(archive.by_name("main.json")?)?;
+    edit(&mut main)?;
+    let mut output = ZipWriter::new(Cursor::new(Vec::new()));
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index)?;
+        let options = SimpleFileOptions::default()
+            .compression_method(entry.compression())
+            .last_modified_time(entry.last_modified().unwrap_or_default())
+            .unix_permissions(entry.unix_mode().unwrap_or(0o644));
+        if entry.is_dir() {
+            output.add_directory(entry.name(), options)?;
+        } else {
+            output.start_file(entry.name(), options)?;
+            if entry.name() == "main.json" {
+                serde_json::to_writer(&mut output, &main)?;
+            } else {
+                let mut content = Vec::new();
+                entry.read_to_end(&mut content)?;
+                output.write_all(&content)?;
+            }
+        }
+    }
+    Ok(output.finish()?.into_inner())
 }
 
 pub fn invalid_enum_package() -> Result<KeyxPackage> {
