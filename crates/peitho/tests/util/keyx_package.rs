@@ -102,6 +102,244 @@ fn string<'a>(value: &'a Value, location: &str) -> Result<&'a str> {
         .ok_or_else(|| error(location, "expected a reference string"))
 }
 
+fn picture_geometry(value: &Value, at: &str) -> Result<[f64; 4]> {
+    let fields = value
+        .as_object()
+        .ok_or_else(|| error(at, "picture geometry required"))?;
+    for key in fields.keys() {
+        if !["position", "size", "width_valid", "height_valid"].contains(&key.as_str()) {
+            return Err(error(
+                &pointer(at, key),
+                "unsupported picture geometry field",
+            ));
+        }
+    }
+    for key in ["width_valid", "height_valid"] {
+        if value.get(key).is_some_and(|v| v != true) {
+            return Err(error(
+                &pointer(at, key),
+                "picture geometry must have a fixed size",
+            ));
+        }
+    }
+    for (group, keys) in [("position", ["x", "y"]), ("size", ["width", "height"])] {
+        if value[group].as_object().is_none_or(|fields| {
+            fields.len() != 2 || keys.iter().any(|key| !fields.contains_key(*key))
+        }) {
+            return Err(error(
+                &pointer(at, group),
+                format!("explicit picture {group} fields required"),
+            ));
+        }
+    }
+    let number = |group: &str, field: &str, positive: bool| {
+        value[group][field]
+            .as_f64()
+            .filter(|v| v.is_finite() && (!positive || *v > 0.0))
+            .ok_or_else(|| {
+                error(
+                    &format!("{at}/{group}/{field}"),
+                    if positive {
+                        "picture dimension must be positive"
+                    } else {
+                        "picture position must be finite"
+                    },
+                )
+            })
+    };
+    Ok([
+        number("position", "x", false)?,
+        number("position", "y", false)?,
+        number("size", "width", true)?,
+        number("size", "height", true)?,
+    ])
+}
+
+fn assert_rounded_picture_path(value: &Value, width: f64, height: f64, at: &str) -> Result<()> {
+    let fail = || error(at, "expected the mapped uniform rounded mask path");
+    let path = value
+        .pointer("/bezier/path")
+        .and_then(Value::as_str)
+        .ok_or_else(fail)?;
+    if value.as_object().is_none_or(|o| o.len() != 1)
+        || value["bezier"].as_object().is_none_or(|o| o.len() != 1)
+    {
+        return Err(fail());
+    }
+    let tokens: Vec<_> = path.split_whitespace().collect();
+    let radius: f64 = tokens
+        .get(1)
+        .and_then(|v| v.parse().ok())
+        .filter(|v: &f64| v.is_finite() && *v > 0.0)
+        .ok_or_else(fail)?;
+    if radius > width.min(height) / 2.0 {
+        return Err(error(
+            at,
+            "mask radius must not exceed half the shorter mask side",
+        ));
+    }
+    // Independent path-policy check: all four arcs must have the same radius,
+    // exact frame bounds, no transform and no extra subpath.
+    let right = width - radius;
+    let bottom = height - radius;
+    let expected = format!("M {radius} 0 L {right} 0 A {radius} {radius} 0 0 1 {width} {radius} L {width} {bottom} A {radius} {radius} 0 0 1 {right} {height} L {radius} {height} A {radius} {radius} 0 0 1 0 {bottom} L 0 {radius} A {radius} {radius} 0 0 1 {radius} 0 Z");
+    let expected: Vec<_> = expected.split_whitespace().collect();
+    if tokens.len() != expected.len()
+        || !tokens
+            .iter()
+            .zip(expected)
+            .all(|(a, b)| match (a.parse::<f64>(), b.parse::<f64>()) {
+                (Ok(a), Ok(b)) => a.is_finite() && (a - b).abs() < 1e-8,
+                _ => *a == b,
+            })
+    {
+        return Err(fail());
+    }
+    Ok(())
+}
+
+// Independent resource oracle. Follow block lengths rather than looking for
+// descriptor bytes inside compressed data or extension payloads.
+struct GifMetadata {
+    frames: usize,
+    loop_count: Option<u16>,
+}
+
+fn gif_metadata(bytes: &[u8]) -> GifMetadata {
+    let mut input = Cursor::new(bytes);
+    let skip = |input: &mut Cursor<&[u8]>, length: usize| -> Option<()> {
+        let end = input.position() + length as u64;
+        if end > bytes.len() as u64 {
+            return None;
+        }
+        input.set_position(end);
+        Some(())
+    };
+    let mut metadata = GifMetadata {
+        frames: 0,
+        loop_count: None,
+    };
+    let _ = (|| -> Option<()> {
+        let mut header = [0; 13];
+        input.read_exact(&mut header).ok()?;
+        if header[10] & 0x80 != 0 {
+            skip(&mut input, 3 << ((header[10] & 7) + 1))?;
+        }
+        loop {
+            let mut byte = [0];
+            input.read_exact(&mut byte).ok()?;
+            let mut loop_application = false;
+            let image = match byte[0] {
+                0x21 => {
+                    input.read_exact(&mut byte).ok()?;
+                    if byte[0] == 0xff {
+                        input.read_exact(&mut byte).ok()?;
+                        if byte[0] == 0 {
+                            continue;
+                        }
+                        let mut application = vec![0; usize::from(byte[0])];
+                        input.read_exact(&mut application).ok()?;
+                        loop_application =
+                            matches!(application.as_slice(), b"NETSCAPE2.0" | b"ANIMEXTS1.0");
+                    }
+                    false
+                }
+                0x2c => {
+                    let mut descriptor = [0; 9];
+                    input.read_exact(&mut descriptor).ok()?;
+                    if descriptor[8] & 0x80 != 0 {
+                        skip(&mut input, 3 << ((descriptor[8] & 7) + 1))?;
+                    }
+                    skip(&mut input, 1)?;
+                    true
+                }
+                _ => return Some(()),
+            };
+            loop {
+                input.read_exact(&mut byte).ok()?;
+                if byte[0] == 0 {
+                    break;
+                }
+                if loop_application && byte[0] == 3 {
+                    let mut count = [0; 3];
+                    input.read_exact(&mut count).ok()?;
+                    if count[0] == 1 {
+                        metadata.loop_count = Some(u16::from_le_bytes([count[1], count[2]]));
+                    }
+                } else {
+                    skip(&mut input, usize::from(byte[0]))?;
+                }
+            }
+            metadata.frames += usize::from(image);
+        }
+    })();
+    metadata
+}
+
+// Independent PNG oracle: seek over complete chunks rather than sharing the
+// production slice walker. No CRC checking or image decoding is needed.
+fn png_animation_plays(bytes: &[u8]) -> Option<u32> {
+    let mut input = Cursor::new(bytes);
+    input.set_position(8);
+    let mut plays = None;
+    let mut seen_idat = false;
+    loop {
+        let mut header = [0; 8];
+        input.read_exact(&mut header).ok()?;
+        let length = u32::from_be_bytes(header[..4].try_into().ok()?);
+        let end = input.position().checked_add(u64::from(length) + 4)?;
+        if end > bytes.len() as u64 {
+            return None;
+        }
+        match &header[4..] {
+            b"acTL" if !seen_idat => {
+                if length != 8 {
+                    return None;
+                }
+                let mut control = [0; 8];
+                input.read_exact(&mut control).ok()?;
+                let frames = u32::from_be_bytes(control[..4].try_into().ok()?);
+                plays = (frames >= 2).then(|| u32::from_be_bytes(control[4..].try_into().unwrap()));
+            }
+            b"IDAT" => seen_idat = true,
+            b"IEND" => return plays.filter(|_| seen_idat),
+            _ => {}
+        }
+        input.set_position(end);
+    }
+}
+
+/// None means still; Some records whether the animation repeats forever.
+fn animation_repeats(filename: &str, bytes: &[u8]) -> Option<bool> {
+    if filename.ends_with(".png") {
+        png_animation_plays(bytes).map(|plays| plays == 0)
+    } else if filename.ends_with(".gif") {
+        let gif = gif_metadata(bytes);
+        (gif.frames >= 2).then_some(gif.loop_count == Some(0))
+    } else {
+        None
+    }
+}
+
+fn assert_media_magic(filename: &str, bytes: &[u8], at: &str) -> Result<()> {
+    let matches = if filename.ends_with(".png") {
+        bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+    } else if filename.ends_with(".jpg") {
+        bytes.starts_with(b"\xff\xd8\xff")
+    } else if filename.ends_with(".gif") {
+        bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")
+    } else {
+        false
+    };
+    if !matches {
+        return Err(error(
+            at,
+            "resource magic bytes must match its file extension",
+        ));
+    }
+    Ok(())
+}
+
 fn target(targets: &mut Targets, name: &str, location: String) -> Result<()> {
     if let Some(previous) = targets.insert(name.to_owned(), location.clone()) {
         return Err(error(
@@ -473,6 +711,16 @@ impl KeyxPackage {
             .count()
     }
 
+    pub fn picture_bytes(&self, image: &Value) -> Result<&[u8]> {
+        let filename = image["resource"]["indirect"]["filename"]
+            .as_str()
+            .ok_or("missing picture filename")?;
+        self.entries
+            .get(&format!("Data/{filename}"))
+            .map(Vec::as_slice)
+            .ok_or_else(|| "missing picture bytes".into())
+    }
+
     pub fn layout_named(&self, name: &str) -> Result<&Value> {
         self.main
             .pointer("/theme/slide_layouts")
@@ -604,10 +852,331 @@ impl KeyxPackage {
 
     pub fn assert_all_references_resolve(&self) -> Result<()> {
         self.assert_character_presets()?;
+        // Completed fixtures use an image slot named "image". Derived-page
+        // callers also check each object against its actual source slot below.
+        self.assert_pictures(&self.main, "main.json#", "image")?;
+        for (filename, bytes) in &self.entries {
+            if filename.starts_with("Data/") && filename != "Data/" {
+                assert_media_magic(filename, bytes, &format!("archive#/{filename}"))?;
+            }
+        }
         self.assert_probe_references_resolve()?;
         self.assert_paint_shapes()?;
         self.assert_tables(&self.main, "main.json#")?;
         self.assert_measured_text(&self.main, "main.json#")
+    }
+
+    fn assert_pictures(&self, value: &Value, location: &str, image_slot: &str) -> Result<()> {
+        match value {
+            Value::Object(object) => {
+                if object
+                    .get("object")
+                    .is_some_and(|v| v.get("image").or_else(|| v.get("movie")).is_some())
+                {
+                    let expected_tag = (object
+                        .get("source_kind")
+                        .is_some_and(|v| v == "placeholder"))
+                    .then_some(image_slot);
+                    self.assert_picture_object(value, expected_tag, location)?;
+                }
+                for (key, child) in object {
+                    self.assert_pictures(child, &pointer(location, key), image_slot)?;
+                }
+            }
+            Value::Array(items) => {
+                for (i, child) in items.iter().enumerate() {
+                    self.assert_pictures(child, &format!("{location}/{i}"), image_slot)?;
+                }
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+
+    pub fn assert_picture_object(
+        &self,
+        object: &Value,
+        expected_tag: Option<&str>,
+        at: &str,
+    ) -> Result<()> {
+        let expected_info = expected_tag.map(|tag| serde_json::json!({"tagged":tag}));
+        if object.get("placeholder_info") != expected_info.as_ref() {
+            return Err(error(
+                &format!("{at}/placeholder_info"),
+                match expected_tag {
+                    Some(tag) => format!("picture requires the expected image slot tag {tag:?}"),
+                    None => "free picture must not have placeholder_info".into(),
+                },
+            ));
+        }
+        if expected_tag.is_some() && object["source_kind"] != "placeholder" {
+            return Err(error(
+                &format!("{at}/source_kind"),
+                "image slot target must be a placeholder",
+            ));
+        }
+        if let Some(image) = object["object"].get("image") {
+            self.assert_picture(
+                image,
+                object.get("source_kind"),
+                &format!("{at}/object/image"),
+            )
+        } else if let Some(movie) = object["object"].get("movie") {
+            self.assert_movie(movie, &format!("{at}/object/movie"))
+        } else {
+            Err(error(&format!("{at}/object"), "expected image or movie"))
+        }
+    }
+
+    fn assert_picture(&self, image: &Value, source: Option<&Value>, at: &str) -> Result<()> {
+        let fields = image
+            .as_object()
+            .ok_or_else(|| error(at, "expected picture object"))?;
+        for key in fields.keys() {
+            if ![
+                "geometry",
+                "resource",
+                "is_placeholder",
+                "opacity",
+                "description",
+                "mask",
+            ]
+            .contains(&key.as_str())
+            {
+                return Err(error(&pointer(at, key), "unsupported image field"));
+            }
+        }
+        let frame = picture_geometry(&image["geometry"], &format!("{at}/geometry"))?;
+        if image["is_placeholder"].as_bool() != Some(source.is_some_and(|v| v == "placeholder")) {
+            return Err(error(
+                &format!("{at}/is_placeholder"),
+                "is_placeholder must agree with source_kind",
+            ));
+        }
+        if let Some(opacity) = image.get("opacity") {
+            if !opacity
+                .as_f64()
+                .is_some_and(|v| v.is_finite() && (0.0..=1.0).contains(&v))
+            {
+                return Err(error(
+                    &format!("{at}/opacity"),
+                    "opacity must be a fraction in 0..=1",
+                ));
+            }
+        }
+        if image.get("description").is_some_and(|v| !v.is_string()) {
+            return Err(error(
+                &format!("{at}/description"),
+                "description must be a string",
+            ));
+        }
+        let resource = image["resource"]
+            .as_object()
+            .filter(|o| o.len() == 1 && o.contains_key("indirect"))
+            .ok_or_else(|| {
+                error(
+                    &format!("{at}/resource"),
+                    "picture requires one indirect registered resource",
+                )
+            })?;
+        let indirect = resource["indirect"].as_object().ok_or_else(|| {
+            error(
+                &format!("{at}/resource/indirect"),
+                "indirect resource object required",
+            )
+        })?;
+        if indirect.len() != 1 || !indirect.contains_key("filename") {
+            return Err(error(
+                &format!("{at}/resource/indirect"),
+                "unsupported resource field",
+            ));
+        }
+        let filename = indirect["filename"].as_str().ok_or_else(|| {
+            error(
+                &format!("{at}/resource/indirect/filename"),
+                "resource filename required",
+            )
+        })?;
+        if ![".png", ".jpg", ".gif"]
+            .iter()
+            .any(|ext| filename.ends_with(ext))
+        {
+            return Err(error(
+                &format!("{at}/resource/indirect/filename"),
+                "unsupported picture media extension",
+            ));
+        }
+        let resource_at = format!("{at}/resource/indirect/filename");
+        let bytes = self
+            .entries
+            .get(&format!("Data/{filename}"))
+            .ok_or_else(|| error(&resource_at, "picture resource does not resolve"))?;
+        assert_media_magic(filename, bytes, &resource_at)?;
+        if animation_repeats(filename, bytes).is_some() {
+            return Err(error(
+                &resource_at,
+                "image resource must be single-frame; an animated image requires a movie",
+            ));
+        }
+        if let Some(mask) = image.get("mask") {
+            let fields = mask
+                .as_object()
+                .ok_or_else(|| error(&format!("{at}/mask"), "mask geometry required"))?;
+            for key in fields.keys() {
+                if !["geometry", "path"].contains(&key.as_str()) {
+                    return Err(error(&format!("{at}/mask/{key}"), "unsupported mask field"));
+                }
+            }
+            if !fields.contains_key("geometry") {
+                return Err(error(&format!("{at}/mask"), "mask geometry required"));
+            }
+            let visible = picture_geometry(&mask["geometry"], &format!("{at}/mask/geometry"))?;
+            let [x, y, w, h] = frame;
+            let [mx, my, mw, mh] = visible;
+            if mx < x - 1e-8 || my < y - 1e-8 || mx + mw > x + w + 1e-8 || my + mh > y + h + 1e-8 {
+                return Err(error(
+                    &format!("{at}/mask/geometry"),
+                    "mask must be inside the resource frame",
+                ));
+            }
+            if let Some(path) = mask.get("path") {
+                assert_rounded_picture_path(path, mw, mh, &format!("{at}/mask/path"))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn assert_movie(&self, movie: &Value, at: &str) -> Result<()> {
+        let fields = movie
+            .as_object()
+            .ok_or_else(|| error(at, "expected movie object"))?;
+        for key in fields.keys() {
+            if matches!(key.as_str(), "title" | "caption") {
+                return Err(error(
+                    &pointer(at, key),
+                    "movie must not show a title or caption",
+                ));
+            }
+            if ![
+                "geometry",
+                "resource",
+                "opacity",
+                "description",
+                "aspect_ratio_locked",
+                "playback_options",
+                "poster_time",
+                "stroke",
+                "title_is_positioned_on_top",
+            ]
+            .contains(&key.as_str())
+            {
+                return Err(error(&pointer(at, key), "unsupported movie field"));
+            }
+        }
+        picture_geometry(&movie["geometry"], &format!("{at}/geometry"))?;
+        if !movie["opacity"]
+            .as_f64()
+            .is_some_and(|v| v.is_finite() && (0.0..=1.0).contains(&v))
+        {
+            return Err(error(
+                &format!("{at}/opacity"),
+                "movie opacity must be a fraction in 0..=1",
+            ));
+        }
+        if movie.get("description").is_some_and(|v| !v.is_string()) {
+            return Err(error(
+                &format!("{at}/description"),
+                "description must be a string",
+            ));
+        }
+        for (field, expected) in [
+            ("stroke", Value::from("empty")),
+            ("aspect_ratio_locked", Value::from(true)),
+            ("title_is_positioned_on_top", Value::from(true)),
+        ] {
+            if movie.get(field) != Some(&expected) {
+                return Err(error(
+                    &pointer(at, field),
+                    format!("movie {field} must be {expected}"),
+                ));
+            }
+        }
+        let poster = &movie["poster_time"];
+        if poster.as_object().is_none_or(|v| v.len() != 1)
+            || poster["seconds"].as_f64() != Some(0.0)
+        {
+            return Err(error(
+                &format!("{at}/poster_time"),
+                "movie poster_time must be zero seconds",
+            ));
+        }
+        let resource_at = format!("{at}/resource");
+        let resource = &movie["resource"];
+        if resource
+            .as_object()
+            .is_none_or(|v| v.len() != 1 || !v.contains_key("indirect"))
+            || resource["indirect"]
+                .as_object()
+                .is_none_or(|v| v.len() != 1 || !v.contains_key("filename"))
+        {
+            return Err(error(
+                &resource_at,
+                "movie requires one indirect registered resource",
+            ));
+        }
+        let filename_at = format!("{resource_at}/indirect/filename");
+        let filename = resource["indirect"]["filename"]
+            .as_str()
+            .filter(|v| v.ends_with(".gif") || v.ends_with(".png"))
+            .ok_or_else(|| {
+                error(
+                    &filename_at,
+                    "movie resource must be an animated image (GIF or PNG)",
+                )
+            })?;
+        let bytes = self
+            .entries
+            .get(&format!("Data/{filename}"))
+            .ok_or_else(|| error(&filename_at, "movie resource does not resolve"))?;
+        assert_media_magic(filename, bytes, &filename_at)?;
+        let repeating = animation_repeats(filename, bytes).ok_or_else(|| {
+            error(
+                &filename_at,
+                "movie resource must be an animated image (GIF or PNG)",
+            )
+        })?;
+        let playback_at = format!("{at}/playback_options");
+        let playback = &movie["playback_options"];
+        let keys = ["loop_option", "plays_across_slides", "volume"];
+        if playback
+            .as_object()
+            .is_none_or(|v| v.len() != keys.len() || keys.iter().any(|key| !v.contains_key(*key)))
+        {
+            return Err(error(
+                &playback_at,
+                "movie requires exactly loop_option, plays_across_slides and volume",
+            ));
+        }
+        if playback["volume"].as_f64() != Some(0.0) {
+            return Err(error(
+                &format!("{playback_at}/volume"),
+                "movie volume must be 0",
+            ));
+        }
+        if playback["plays_across_slides"] != false {
+            return Err(error(
+                &format!("{playback_at}/plays_across_slides"),
+                "movie plays_across_slides must be false",
+            ));
+        }
+        let expected_loop = if repeating { "repeating" } else { "none" };
+        if playback["loop_option"] != expected_loop {
+            return Err(error(
+                &format!("{playback_at}/loop_option"),
+                "movie loop_option must follow the animated image metadata; finite counts play once",
+            ));
+        }
+        Ok(())
     }
 
     fn assert_tables(&self, value: &Value, location: &str) -> Result<()> {
@@ -1659,6 +2228,160 @@ mod tests {
 
     use super::KeyxPackage;
 
+    #[test]
+    fn independent_gif_metadata_counts_complete_frames_before_any_stop() {
+        const STILL: &[u8] = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;";
+        let mut animated = STILL[..STILL.len() - 1].to_vec();
+        animated.extend_from_slice(&STILL[19..]);
+        for length in 0..animated.len() {
+            let metadata = super::gif_metadata(&animated[..length]);
+            let complete =
+                usize::from(length >= STILL.len() - 1) + usize::from(length >= animated.len() - 1);
+            assert_eq!(metadata.frames, complete, "prefix {length}");
+            assert_eq!(metadata.loop_count, None);
+        }
+        for count in [0u16, 1, 256, u16::MAX] {
+            let mut bytes = animated[..animated.len() - 1].to_vec();
+            let start = bytes.len();
+            bytes.extend_from_slice(b"\x21\xff\x0bNETSCAPE2.0\x03\x01");
+            bytes.extend_from_slice(&count.to_le_bytes());
+            bytes.extend_from_slice(b"\x00;");
+            for length in start..bytes.len() {
+                let metadata = super::gif_metadata(&bytes[..length]);
+                assert_eq!(metadata.frames, 2);
+                assert_eq!(
+                    metadata.loop_count,
+                    (length >= bytes.len() - 2).then_some(count)
+                );
+            }
+        }
+        for (mut bytes, expected) in [(STILL.to_vec(), 1), (animated.clone(), 2)] {
+            bytes.pop();
+            bytes.push(b'?');
+            bytes.extend_from_slice(&animated[19..]);
+            assert_eq!(super::gif_metadata(&bytes).frames, expected);
+        }
+        let mut bytes = STILL.to_vec();
+        bytes.extend_from_slice(&animated[19..]);
+        assert_eq!(super::gif_metadata(&bytes).frames, 1);
+    }
+
+    #[test]
+    fn keyx_checker_rejects_picture_magic_extension_mismatches() {
+        let bytes = crate::fixtures::pictures_package().unwrap().bytes;
+        let original = KeyxPackage::read(&bytes).unwrap();
+        original.assert_all_references_resolve().unwrap();
+        for extension in ["png", "jpg", "gif"] {
+            let filename = original
+                .entries
+                .keys()
+                .find(|name| name.ends_with(&format!(".{extension}")))
+                .unwrap();
+            for replacement in [b"\x89PNG\r\n\x1a\n".as_slice(), b"\xff\xd8\xff", b"GIF89a"] {
+                if original.entries[filename].starts_with(replacement) {
+                    continue;
+                }
+                let mut package = KeyxPackage::read(&bytes).unwrap();
+                package
+                    .entries
+                    .insert(filename.clone(), replacement.to_vec());
+                let error = package
+                    .assert_all_references_resolve()
+                    .expect_err("accepted bytes of another media kind")
+                    .to_string();
+                assert!(
+                    error.contains("magic") && error.contains("extension"),
+                    "{extension}: {error}"
+                );
+            }
+        }
+        let bytes =
+            crate::fixtures::gif_emission_package(&crate::fixtures::animated_probe_gif(), true)
+                .unwrap()
+                .bytes;
+        let mut package = KeyxPackage::read(&bytes).unwrap();
+        let filename = package
+            .entries
+            .keys()
+            .find(|name| name.ends_with(".gif"))
+            .unwrap()
+            .clone();
+        package
+            .entries
+            .insert(filename, b"\x89PNG\r\n\x1a\n".to_vec());
+        let error = package
+            .assert_all_references_resolve()
+            .expect_err("accepted PNG movie resource")
+            .to_string();
+        assert!(
+            error.contains("magic") && error.contains("extension"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn keyx_checker_rejects_wrong_picture_and_movie_tags_even_when_layout_matches() {
+        for animated in [false, true] {
+            let gif = if animated {
+                crate::fixtures::animated_probe_gif()
+            } else {
+                crate::source_support::fixture_image_bytes("native.gif")
+            };
+            let bytes = crate::fixtures::gif_emission_package(&gif, true)
+                .unwrap()
+                .bytes;
+            for tag in [
+                json!({"tagged":"wrong-slot"}),
+                json!({"defined":{"kind":"body"}}),
+                json!({}),
+            ] {
+                let mut package = KeyxPackage::read(&bytes).unwrap();
+                for path in ["/slides/0", "/theme/slide_layouts/0"] {
+                    let owner = package.main.pointer_mut(path).unwrap();
+                    for object in owner["contents"].as_array_mut().unwrap() {
+                        if object["object"]
+                            .get("image")
+                            .or_else(|| object["object"].get("movie"))
+                            .is_some()
+                        {
+                            object["placeholder_info"] = tag.clone();
+                        }
+                    }
+                }
+                let error = package
+                    .assert_all_references_resolve()
+                    .expect_err("accepted the wrong image slot tag")
+                    .to_string();
+                assert!(
+                    error.contains("placeholder_info") && error.contains("image"),
+                    "{error}"
+                );
+            }
+            let bytes = crate::fixtures::gif_emission_package(&gif, false)
+                .unwrap()
+                .bytes;
+            let mut package = KeyxPackage::read(&bytes).unwrap();
+            let object = package.main["slides"][0]["contents"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|o| {
+                    o["source_kind"] == "user"
+                        && o["object"]
+                            .get("image")
+                            .or_else(|| o["object"].get("movie"))
+                            .is_some()
+                })
+                .unwrap();
+            object["placeholder_info"] = json!({"tagged":"image"});
+            let error = package
+                .assert_all_references_resolve()
+                .expect_err("accepted tag on free picture")
+                .to_string();
+            assert!(error.contains("placeholder_info"), "{error}");
+        }
+    }
+
     fn documents() -> (Value, Value) {
         (
             json!({
@@ -2258,4 +2981,208 @@ mod tests {
             .assert_probe_references_resolve()
             .unwrap();
     }
+}
+#[test]
+fn keyx_png_image_resources_reject_animation_before_idat_only() -> Result<()> {
+    let still = crate::source_support::fixture_image_bytes("native.png");
+    let bytes = crate::fixtures::png_emission_package(&still, true)?.bytes;
+    let original = KeyxPackage::read(&bytes)?;
+    original.assert_all_references_resolve()?;
+    let image = original.main["slides"][0]["contents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|o| o["object"].get("image"))
+        .unwrap();
+    let filename = image["resource"]["indirect"]["filename"].as_str().unwrap();
+    for plays in [0, 3] {
+        let animated = crate::fixtures::animated_probe_png_with_plays(plays)?;
+        let control = animated.windows(4).position(|w| w == b"acTL").unwrap() - 4;
+        let mut one_frame = animated.clone();
+        one_frame[control + 8..control + 12].copy_from_slice(&1u32.to_be_bytes());
+        let mut late_control = animated.clone();
+        let chunk: Vec<_> = late_control.drain(control..control + 20).collect();
+        let end = late_control.len() - 12; // Move acTL just before IEND, after IDAT.
+        late_control.splice(end..end, chunk);
+        for (replacement, is_animated) in [
+            (animated.clone(), true),
+            (one_frame, false),
+            (late_control, false),
+            (animated[..animated.len() - 1].to_vec(), false),
+        ] {
+            let mut package = KeyxPackage::read(&bytes)?;
+            *package
+                .entries
+                .get_mut(&format!("Data/{filename}"))
+                .unwrap() = replacement;
+            let result = package.assert_all_references_resolve();
+            if is_animated {
+                let error = result
+                    .expect_err("accepted an APNG referenced by an image")
+                    .to_string();
+                assert!(
+                    error.contains("/object/image/resource/indirect/filename")
+                        && error.contains("single-frame"),
+                    "{error}"
+                );
+            } else {
+                result?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn keyx_picture_resources_follow_complete_frame_classification() -> Result<()> {
+    let bytes = crate::fixtures::pictures_package()?.bytes;
+    let original = KeyxPackage::read(&bytes)?;
+    original.assert_all_references_resolve()?;
+    let index = original.main["slides"][0]["contents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|o| o["object"]["image"]["description"] == "GIF")
+        .unwrap();
+    let root = format!("/slides/0/contents/{index}/object/image");
+    let filename = original.main.pointer(&root).unwrap()["resource"]["indirect"]["filename"]
+        .as_str()
+        .unwrap();
+    let animated = crate::fixtures::animated_probe_gif();
+    let mut stray = animated[..animated.len() - 1].to_vec();
+    stray.extend_from_slice(b"?ignored");
+    for replacement in [
+        animated.clone(),
+        animated[..animated.len() - 1].to_vec(),
+        stray,
+    ] {
+        let mut package = KeyxPackage::read(&bytes)?;
+        *package
+            .entries
+            .get_mut(&format!("Data/{filename}"))
+            .unwrap() = replacement;
+        let error = package
+            .assert_all_references_resolve()
+            .expect_err("accepted invalid image resource")
+            .to_string();
+        assert!(
+            error.contains(&format!("main.json#{root}/resource/indirect/filename"))
+                && error.contains("single-frame"),
+            "{error}"
+        );
+    }
+    let still = crate::source_support::fixture_image_bytes("native.gif");
+    let mut stray = still[..still.len() - 1].to_vec();
+    stray.extend_from_slice(b"?ignored");
+    for replacement in [
+        b"GIF89a".to_vec(),
+        animated[..animated.len() - 2].to_vec(),
+        still[..still.len() - 1].to_vec(),
+        stray,
+    ] {
+        let mut package = KeyxPackage::read(&bytes)?;
+        *package
+            .entries
+            .get_mut(&format!("Data/{filename}"))
+            .unwrap() = replacement;
+        package.assert_all_references_resolve()?;
+    }
+    // A renamed resource cannot evade the frame policy through its extension.
+    for extension in ["png", "jpg"] {
+        let mut package = KeyxPackage::read(&bytes)?;
+        let filename = package.main["slides"][0]["contents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|o| o["object"].get("image"))
+            .filter_map(|image| image["resource"]["indirect"]["filename"].as_str())
+            .find(|name| name.ends_with(&format!(".{extension}")))
+            .unwrap()
+            .to_owned();
+        *package
+            .entries
+            .get_mut(&format!("Data/{filename}"))
+            .unwrap() = animated.clone();
+        let error = package
+            .assert_all_references_resolve()
+            .expect_err("animated GIF hidden under a still extension")
+            .to_string();
+        assert!(
+            error.contains("/object/image/resource/indirect/filename")
+                && error.contains("magic bytes must match its file extension"),
+            "{error}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn keyx_movie_resources_require_animated_gifs_with_matching_loop_options() -> Result<()> {
+    let bytes =
+        crate::fixtures::gif_emission_package(&crate::fixtures::animated_probe_gif(), false)?.bytes;
+    let original = KeyxPackage::read(&bytes)?;
+    original.assert_all_references_resolve()?;
+    let index = original.main["slides"][0]["contents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|o| o["object"].get("movie").is_some())
+        .unwrap();
+    let root = format!("/slides/0/contents/{index}/object/movie");
+    let filename = original.main.pointer(&root).unwrap()["resource"]["indirect"]["filename"]
+        .as_str()
+        .unwrap();
+    let animated = crate::fixtures::animated_probe_gif();
+    let static_gif = crate::source_support::fixture_image_bytes("native.gif");
+    let mut invalid_header = animated.clone();
+    invalid_header[..6].copy_from_slice(b"PNG89a");
+    for (replacement, rule) in [
+        (static_gif, "must be an animated image"),
+        (
+            crate::source_support::fixture_image_bytes("native.png"),
+            "magic bytes must match its file extension",
+        ),
+        (invalid_header, "magic bytes must match its file extension"),
+        (
+            animated[..animated.len() - 2].to_vec(),
+            "must be an animated image",
+        ),
+        (
+            crate::fixtures::animated_probe_gif_with_loop(None),
+            "finite counts play once",
+        ),
+        (
+            crate::fixtures::animated_probe_gif_with_loop(Some(1)),
+            "finite counts play once",
+        ),
+        (
+            crate::fixtures::animated_probe_gif_with_loop(Some(256)),
+            "finite counts play once",
+        ),
+    ] {
+        let mut package = KeyxPackage::read(&bytes)?;
+        *package
+            .entries
+            .get_mut(&format!("Data/{filename}"))
+            .unwrap() = replacement;
+        let error = package
+            .assert_all_references_resolve()
+            .expect_err("accepted invalid movie resource or loop")
+            .to_string();
+        assert!(
+            error.contains(&format!("main.json#{root}")) && error.contains(rule),
+            "{error}"
+        );
+    }
+    let mut stray = animated[..animated.len() - 1].to_vec();
+    stray.extend_from_slice(b"?ignored");
+    for replacement in [animated[..animated.len() - 1].to_vec(), stray] {
+        let mut package = KeyxPackage::read(&bytes)?;
+        *package
+            .entries
+            .get_mut(&format!("Data/{filename}"))
+            .unwrap() = replacement;
+        package.assert_all_references_resolve()?;
+    }
+    Ok(())
 }

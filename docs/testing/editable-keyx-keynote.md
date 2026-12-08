@@ -338,6 +338,33 @@ On copies of `tables.keyx` and `text-probe.keyx`:
    "2026-01-01" and "=x") and export a PDF to check the cell link's target.
 4. Edit a cell, add a row, save, reopen. If not done, record that.
 
+## Task 10: pictures and raster fallbacks (Measurement 3)
+
+```sh
+KEYX_ARTIFACT_DIR=.screenshots/keyx \
+  cargo test -p peitho --test export_keyx keyx_pictures_and_fallbacks -- --exact --nocapture
+KEYX_ARTIFACT_DIR=.screenshots/keyx \
+  cargo test -p peitho --test export_keyx keyx_task10_picture_probes -- --exact --nocapture
+scripts/keyx-keynote-check.sh open .screenshots/keyx/pictures.keyx .screenshots/keyx/pictures-open
+```
+
+On copies of `pictures.keyx` and `text-probe.keyx`:
+
+1. Read the image and movie counts, positions and sizes of the probe slides
+   (129–159) and of every `pictures.keyx` slide through the scripting
+   interface.
+2. Export the slide images and read the edges and grid-cell colours from the
+   pixels. Compare with the plan's Task 10 **Measured** table: stretching
+   without a mask, the crop formula, the mask forms, corner radii, opacity,
+   alpha, JPEG and GIF, the tagged placeholder at its inherited and
+   overridden frame.
+3. Confirm the animated GIF and the animated PNG are movies: one movie at
+   the written frame, its repetition method, opacity and volume, and no
+   warning on open. The slides that write them as images (141, 158) must
+   lose the object. Slides 156 and 157 use a layout whose sample is a movie.
+4. Replace a tagged picture in Keynote, edit a layout's image frame, and
+   play the movie in a slideshow. If not done, record that.
+
 ## Run record
 
 ### Task 1: minimal package
@@ -603,4 +630,25 @@ SHA-256 `87d093df43c33c18c61bf282a23f5ecda8e888efb1633f23275386f95ebc8ec0`,
   lost in cells with one unstyled paragraph. Both were changed and
   `tables.keyx` was opened again.
 - Step 4 was not done.
+- Not done: comparison with Chrome's PDF (synthetic fixture geometry).
+
+### Task 10: pictures and raster fallbacks (Measurement 3)
+
+2026-12-09, macOS 27.2.1, Keynote 16.0, Japanese UI. `pictures.keyx` SHA-256
+`2f6ed3e50532df39ecfeaa2783b6f401491bbfc64092526d512cdc1a54b43084`,
+`text-probe.keyx`
+`254b229454cd1336abfe3e0a95f971104c70c936d2095d2f89fcb70f631fff0f`.
+
+- `open` on `pictures.keyx` returned 0: five slides, the no-warnings line.
+- Steps 1–3 passed; every observation is in the plan's Task 10 **Measured**
+  table. The crop and corner mapping was written only after its probes
+  (slides 129–151) were measured.
+- The animated GIF written as an image was dropped with Keynote's
+  "some objects could not be read and were removed" warning. By author
+  decision it is written as a movie; slides 152–157 and `pictures.keyx`
+  slide 4 were then measured: kept, placed, looping, no warning.
+- A review asked about animated PNGs. Measured: dropped as an image (slide
+  158), kept as a movie (slide 159). They now take the same path
+  (`pictures.keyx` slide 5).
+- Step 4 was not done (it needs Keynote's UI).
 - Not done: comparison with Chrome's PDF (synthetic fixture geometry).

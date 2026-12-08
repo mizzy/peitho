@@ -1,5 +1,7 @@
 #![allow(clippy::result_large_err)]
 
+use m::{fragment_fallback_fixture, inline_slot_raster_fixture};
+
 use peitho_core::pptx::test_support::CapturePlanTestExt;
 use peitho_core::pptx::test_support::CaptureResults;
 use peitho_core::pptx::test_support::PlannedCaptureTestExt;
@@ -770,27 +772,6 @@ fn pptx_build_reports_every_emission_kind_once_with_logical_locations() {
     }
 }
 
-fn inline_slot_raster_fixture() -> (peitho_core::Deck<peitho_core::Rendered>, PptxMeasurement) {
-    let source = "<!-- {\"key\":\"shared\"} -->\n::: {slot=title}\n\n# First\n\n## Second\n\n:::\n";
-    let deck = m::render_with_layout_sources(
-        source,
-        "",
-        &[(
-            "measurement",
-            r#"<section><h1><slot name="title" accepts="inline" arity="1..*"></slot></h1></section>"#,
-        )],
-    );
-    let mut value = json!({"key":"shared","step":0,"rootStyle":m::root_style(),"pageNumber":null,
-        "slots":[m::slot("title",vec![m::fragment("title:0",json!({"kind":"slotRaster"})),m::fragment("title:1",json!({"kind":"slotRaster"}))])]});
-    value["slots"][0]["raster"] = json!({"rect":m::rect(),
-        "reasons":[{"fragment":"title:1","reason":{"kind":"inlineMidLineWrap"}}]});
-    for fragment in value["slots"][0]["fragments"].as_array_mut().unwrap() {
-        fragment["rect"] = serde_json::Value::Null;
-    }
-    let measured = m::measurement(vec![value]);
-    (deck, measured)
-}
-
 #[test]
 fn inline_slot_raster_has_one_capture_one_picture_and_one_slot_note() {
     let (deck, measured) = inline_slot_raster_fixture();
@@ -1180,30 +1161,6 @@ fn shape_id_overflow_reaches_shapes_and_page_number_allocations() {
     test_support::emit_first_page_with_shape_id(&images, last_shape - 1)
         .unwrap()
         .unwrap();
-}
-
-fn fragment_fallback_fixture() -> (peitho_core::Deck<peitho_core::Rendered>, PptxMeasurement) {
-    let source = "---\npublic_reveal: steps\n---\n# Fallbacks\n\nBefore.\n\nMarker.\n\nAfter.\n\n```\nHidden code\n```\n\n::: {reveal}\n\nLater.\n\n:::\n";
-    let mut pages = Vec::new();
-    for step in 0..=1 {
-        let mut body = vec![
-            m::fragment("body:0", m::text("Before.")),
-            m::fragment(
-                "body:1",
-                json!({"kind":"raster","reason":{"kind":"fragment","reason":{"kind":"embeddedElement","tag":"svg"}}}),
-            ),
-            m::fragment("body:2", m::text("After.")),
-        ];
-        if step == 1 {
-            body.push(m::fragment("body:3", m::text("Later.")));
-        }
-        let mut hidden = m::fragment("code:0", json!({"kind":"hidden"}));
-        hidden["rect"] = serde_json::Value::Null;
-        let mut page = m::page("fallbacks", step, body, vec![hidden]);
-        page["slots"][2]["frame"] = json!({"x":900,"y":500,"w":200,"h":100});
-        pages.push(page);
-    }
-    (m::render(source), m::measurement(pages))
 }
 
 #[test]

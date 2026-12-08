@@ -16,19 +16,14 @@ use crate::pptx::{
 use super::{
     diagnostic::{CellPaddingCollector, KeynoteDiagnostic},
     layout::{self, BoundLayout, LayoutError},
+    media::ImageMediaError,
     model::{
-        CharacterFill, Color, FramePt, InvalidValue, PaintShape, RgbColor, ShapePath, Stroke,
-        Table, TableCell, Text,
+        CharacterFill, Color, FramePt, InvalidValue, PaintShape, Picture, PictureEffects, RgbColor,
+        ShapePath, Stroke, Table, TableCell, Text,
     },
-    package::{DataRef, MediaKind, Package, PackageError, PlaceholderRef, SlideWriter},
+    package::{MediaKind, Package, PackageError, PlaceholderRef, SlideWriter},
     text::{self, TextPresets, UnsupportedContent},
 };
-
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum PageScope {
-    Text,
-    Attachment,
-}
 
 pub(super) type Emission = (Vec<u8>, Vec<CaptureDiagnostic>, Vec<KeynoteDiagnostic>);
 
@@ -43,6 +38,10 @@ pub enum PageEmissionError {
     MissingFrame {
         location: MeasurementLocation,
     },
+    Image {
+        location: MeasurementLocation,
+        source: ImageMediaError,
+    },
     UnsupportedContent {
         location: MeasurementLocation,
         content: String,
@@ -56,6 +55,7 @@ impl fmt::Display for PageEmissionError {
             Self::Layout(error) => error.fmt(f),
             Self::Fill { location, source } => write!(f, "{location}: {source}"),
             Self::MissingFrame { location } => write!(f, "{location}: text has no shape frame"),
+            Self::Image { location, source } => write!(f, "{location}: {source}"),
             Self::UnsupportedContent { location, content } => write!(
                 f,
                 "{location}: {content} is not supported by the completed Keynote emitters"
@@ -70,6 +70,7 @@ impl std::error::Error for PageEmissionError {
             Self::Package(error) => Some(error),
             Self::Layout(error) => Some(error),
             Self::Fill { source, .. } => Some(source.as_ref()),
+            Self::Image { source, .. } => Some(source),
             _ => None,
         }
     }
@@ -154,10 +155,9 @@ enum PageObject<'package> {
         frame: Option<FramePt>,
         text: Text<'package>,
     },
-    Image {
+    Picture {
         placeholder: Option<PlaceholderRef<'package>>,
-        frame: Option<FramePt>,
-        data: DataRef<'package>,
+        picture: Picture<'package>,
     },
 }
 
@@ -182,22 +182,16 @@ pub(super) struct DeckEmitter<'design, 'package> {
     package: Package<'package>,
     design: &'design DesignInput,
     root_preset: Option<TextPresets<'package>>,
-    scope: PageScope,
     diagnostics: Vec<CaptureDiagnostic>,
     keynote_diagnostics: Vec<KeynoteDiagnostic>,
 }
 
 impl<'design, 'package> DeckEmitter<'design, 'package> {
-    pub(super) fn new(
-        package: Package<'package>,
-        design: &'design DesignInput,
-        scope: PageScope,
-    ) -> Self {
+    pub(super) fn new(package: Package<'package>, design: &'design DesignInput) -> Self {
         Self {
             package,
             design,
             root_preset: None,
-            scope,
             diagnostics: Vec::new(),
             keynote_diagnostics: Vec::new(),
         }
@@ -234,7 +228,7 @@ impl<'design, 'package> DeckEmitter<'design, 'package> {
             if unsupported {
                 return Err(PageEmissionError::UnsupportedContent {
                     location: page.page().location(),
-                    content: content.to_owned(),
+                    content: content.into(),
                 });
             }
         }
@@ -305,40 +299,37 @@ impl<'design, 'package> DeckEmitter<'design, 'package> {
                                 crop,
                                 corner,
                                 picture,
-                                ..
+                                frame,
                             } => {
-                                if self.scope == PageScope::Text {
-                                    return Err(PageEmissionError::UnsupportedContent {
-                                        location: fragment.location().clone(),
-                                        content: "pictures (task 10)".into(),
-                                    });
-                                }
-                                if opacity.get() != 100000 || crop.is_some() || corner.get() != 0 {
-                                    return Err(PageEmissionError::UnsupportedContent {
-                                        location: fragment.location().clone(),
-                                        content: "picture painting (task 10)".into(),
-                                    });
-                                }
-                                let (placeholder, rect) = match picture {
-                                    PicturePlacement::Placeholder { transform, .. } => (
-                                        Some(layout.placeholder(slot.name(), &location)?),
-                                        *transform,
-                                    ),
-                                    PicturePlacement::Free { frame, .. } => (None, Some(*frame)),
+                                let (placeholder, frame) = layout.picture_placement(
+                                    slot.name(),
+                                    &location,
+                                    Some(picture),
+                                    *frame,
+                                )?;
+                                let kind = src.kind().into();
+                                let located = |source| PageEmissionError::Image {
+                                    location: fragment.location().clone(),
+                                    source,
                                 };
-                                let kind = match src.kind() {
-                                    crate::pptx::package::MediaKind::Png => MediaKind::Png,
-                                    crate::pptx::package::MediaKind::Jpeg => MediaKind::Jpeg,
-                                    crate::pptx::package::MediaKind::Gif => MediaKind::Gif,
-                                };
-                                let data =
-                                    registrations.add_data_resource(kind, src.bytes().to_vec());
+                                let data = registrations
+                                    .add_data_resource(kind, src.bytes().to_vec())
+                                    .picture();
                                 objects.push((
                                     fragment.location().clone(),
-                                    PageObject::Image {
+                                    PageObject::Picture {
                                         placeholder,
-                                        frame: rect.map(layout::frame).transpose()?,
-                                        data,
+                                        picture: Picture::new(
+                                            frame,
+                                            data,
+                                            Some(PictureEffects {
+                                                opacity: *opacity,
+                                                crop: *crop,
+                                                corner: *corner,
+                                                description: picture.alt(),
+                                            }),
+                                        )
+                                        .map_err(located)?,
                                     },
                                 ));
                             }
@@ -420,11 +411,34 @@ impl<'design, 'package> DeckEmitter<'design, 'package> {
                                 objects
                                     .push((fragment.location().clone(), PageObject::Table(table)));
                             }
-                            ContentOverrides::Raster { .. } => {
-                                return Err(PageEmissionError::UnsupportedContent {
-                                    location: fragment.location().clone(),
-                                    content: "rasters (task 10)".into(),
-                                });
+                            ContentOverrides::Raster {
+                                png,
+                                placement,
+                                picture,
+                                ..
+                            } => {
+                                let (placeholder, frame) = layout.picture_placement(
+                                    slot.name(),
+                                    &location,
+                                    picture.as_ref(),
+                                    *placement,
+                                )?;
+                                let data = registrations
+                                    .add_data_resource(MediaKind::Png, png.as_slice().to_vec())
+                                    .picture();
+                                objects.push((
+                                    fragment.location().clone(),
+                                    PageObject::Picture {
+                                        placeholder,
+                                        // Capture already baked effects and alpha-trimmed its ink.
+                                        picture: Picture::new(frame, data, None)
+                                            .map_err(|source| PageEmissionError::Image {
+                                                location: fragment.location().clone(),
+                                                source,
+                                            })?
+                                            .described(picture.as_ref().map(PicturePlacement::alt)),
+                                    },
+                                ));
                             }
                         },
                     }
@@ -465,23 +479,14 @@ fn fill_object<'package>(
             })?,
             text,
         ),
-        PageObject::Image {
+        PageObject::Picture {
             placeholder: Some(placeholder),
-            frame,
-            data,
-        } => slide
-            .fill_image(placeholder, frame, data)
-            .map_err(located)?,
-        PageObject::Image {
+            picture,
+        } => slide.fill_picture(placeholder, picture).map_err(located)?,
+        PageObject::Picture {
             placeholder: None,
-            frame,
-            data,
-        } => slide.add_image(
-            frame.ok_or_else(|| PageEmissionError::MissingFrame {
-                location: location.clone(),
-            })?,
-            data,
-        ),
+            picture,
+        } => slide.add_picture(picture),
     }
     Ok(())
 }
@@ -504,21 +509,23 @@ mod tests {
         Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut package| {
             let first = package.add_layout("first").unwrap();
             let other = package.add_layout("other").unwrap();
-            let data = package.add_data_resource(MediaKind::Png, Vec::new());
+            let data = package
+                .add_data_resource(MediaKind::Png, Vec::new())
+                .picture();
             let placeholder = package
-                .add_image_placeholder(
+                .add_picture_placeholder(
                     first,
-                    FramePt::new(10.0, 20.0, 30.0, 40.0).unwrap(),
-                    data,
+                    Picture::new(FramePt::new(10.0, 20.0, 30.0, 40.0).unwrap(), data, None)
+                        .unwrap(),
                     PlaceholderInfo::Tagged("image".into()),
                 )
                 .unwrap();
             let paragraph = package.add_paragraph_preset(ParagraphStyle::default());
             let text_preset = package.add_textbox_preset(paragraph, TextLayout::measured());
-            let image = || PageObject::Image {
+            let image = || PageObject::Picture {
                 placeholder: Some(placeholder),
-                frame: None,
-                data,
+                picture: Picture::new(FramePt::new(10.0, 20.0, 30.0, 40.0).unwrap(), data, None)
+                    .unwrap(),
             };
             let mut foreign = package.add_slide(other).unwrap();
             let error = fill_object(&mut foreign, &location, image()).unwrap_err();

@@ -556,6 +556,7 @@ pub(super) enum SourceKind {
 pub(super) enum CanvasObject<'package> {
     Textbox(Textbox<'package>),
     Image(Image<'package>),
+    Movie(Movie<'package>),
     Shape(PaintShape),
     Table(Table<'package>),
 }
@@ -1009,20 +1010,267 @@ impl ShapePath {
         // and CSS's used radius. Do not calculate either again from BoxInput.
         let radius = f64::from(frame.width.min(frame.height)) * f64::from(corner.get())
             / (12700.0 * 100000.0);
+        Some(Self::rounded_points(width, height, radius))
+    }
+
+    fn rounded_points(width: f64, height: f64, radius: f64) -> Self {
         let right = width - radius;
         let bottom = height - radius;
         // Apple's Path accepts all SVG commands, including exact circular arcs.
         // Tight path bounds equal geometry, so no rescaling space is necessary.
-        Some(Self { bezier: BezierPath { path: format!("M {radius} 0 L {right} 0 A {radius} {radius} 0 0 1 {width} {radius} L {width} {bottom} A {radius} {radius} 0 0 1 {right} {height} L {radius} {height} A {radius} {radius} 0 0 1 0 {bottom} L 0 {radius} A {radius} {radius} 0 0 1 {radius} 0 Z") } })
+        Self { bezier: BezierPath { path: format!("M {radius} 0 L {right} 0 A {radius} {radius} 0 0 1 {width} {radius} L {width} {bottom} A {radius} {radius} 0 0 1 {right} {height} L {radius} {height} A {radius} {radius} 0 0 1 0 {bottom} L 0 {radius} A {radius} {radius} 0 0 1 {radius} 0 Z") } }
     }
 }
 
-/// Attachment probe only; crop, opacity and painting belong to Task 10.
+/// The only choice between the still and animated emitters. Both layout
+/// samples and slide pictures use this exhaustive match on registered facts.
+pub(super) enum Picture<'package> {
+    Image(Image<'package>),
+    Movie(Movie<'package>),
+}
+
+pub(super) struct PictureEffects<'a> {
+    pub opacity: crate::pptx::design::Alpha,
+    pub crop: Option<crate::pptx::design::SourceCrop>,
+    pub corner: crate::pptx::design::CornerAdjustment,
+    pub description: &'a str,
+}
+
+impl<'package> Picture<'package> {
+    pub(super) fn new(
+        frame: FramePt,
+        data: super::package::PictureRef<'package>,
+        effects: Option<PictureEffects<'_>>,
+    ) -> Result<Self, super::media::ImageMediaError> {
+        use super::{media::ImageMediaError, package::PictureRef};
+        Ok(match data {
+            PictureRef::Still(data) => Self::Image(match effects {
+                Some(effects) => Image::native(
+                    frame,
+                    data,
+                    effects.opacity,
+                    effects.crop,
+                    effects.corner,
+                    effects.description,
+                )
+                .map_err(ImageMediaError::InvalidValue)?,
+                None => Image::new(frame, data),
+            }),
+            PictureRef::Animated(data) => {
+                if effects
+                    .as_ref()
+                    .is_some_and(|e| e.crop.is_some() || e.corner.get() != 0)
+                {
+                    return Err(ImageMediaError::AnimatedMask);
+                }
+                Self::Movie(Movie::new(frame, data, effects))
+            }
+        })
+    }
+
+    pub(super) fn into_placeholder(self) -> Self {
+        match self {
+            Self::Image(image) => Self::Image(image.into_placeholder()),
+            // Tagged movie placeholders are supported by SlideObject.PlaceholderInfo;
+            // unlike Image, Movie has no is_placeholder field of its own.
+            Self::Movie(movie) => Self::Movie(movie),
+        }
+    }
+
+    pub(super) fn described(self, description: Option<&str>) -> Self {
+        match self {
+            Self::Image(image) => Self::Image(image.described(description)),
+            Self::Movie(mut movie) => {
+                movie.description = description.map(str::to_owned);
+                Self::Movie(movie)
+            }
+        }
+    }
+
+    pub(super) fn into_object(self) -> CanvasObject<'package> {
+        match self {
+            Self::Image(image) => CanvasObject::Image(image),
+            Self::Movie(movie) => CanvasObject::Movie(movie),
+        }
+    }
+}
+
+#[derive(Clone, Serialize)]
+pub(super) struct Movie<'package> {
+    geometry: FramePt,
+    resource: Resource<'package>,
+    opacity: Finite,
+    aspect_ratio_locked: bool,
+    playback_options: PlaybackOptions,
+    poster_time: MovieTime,
+    stroke: Stroke,
+    title_is_positioned_on_top: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+struct MovieTime {
+    seconds: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum MovieLoop {
+    None,
+    Repeating,
+}
+
+impl From<super::media::AnimationLoop> for MovieLoop {
+    fn from(looping: super::media::AnimationLoop) -> Self {
+        use super::media::AnimationLoop;
+        match looping {
+            AnimationLoop::Forever => Self::Repeating,
+            // Keynote has no finite repeat count, so finite animations play once.
+            AnimationLoop::Once | AnimationLoop::Finite(_) => Self::None,
+        }
+    }
+}
+
+#[derive(Clone, Serialize)]
+struct PlaybackOptions {
+    loop_option: MovieLoop,
+    plays_across_slides: bool,
+    volume: u8,
+}
+
+impl<'package> Movie<'package> {
+    fn new(
+        frame: FramePt,
+        data: super::package::AnimatedRef<'package>,
+        effects: Option<PictureEffects<'_>>,
+    ) -> Self {
+        Self {
+            geometry: frame,
+            resource: Resource::Indirect(IndirectResource {
+                filename: data.data(),
+            }),
+            opacity: effects.as_ref().map_or(Finite(1.0), |e| {
+                Finite(f64::from(e.opacity.get()) / 100000.0)
+            }),
+            aspect_ratio_locked: true,
+            playback_options: PlaybackOptions {
+                loop_option: data.looping().into(),
+                plays_across_slides: false,
+                volume: 0,
+            },
+            poster_time: MovieTime { seconds: 0 },
+            stroke: Stroke::Empty,
+            title_is_positioned_on_top: true,
+            description: effects.map(|e| e.description.to_owned()),
+        }
+    }
+}
+
+/// An image always owns a checked frame and a package-registered still resource.
 #[derive(Clone, Serialize)]
 pub(super) struct Image<'package> {
-    pub geometry: FramePt,
-    pub resource: Resource<'package>,
-    pub is_placeholder: bool,
+    geometry: FramePt,
+    resource: Resource<'package>,
+    is_placeholder: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    opacity: Option<Finite>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mask: Option<ImageMask>,
+}
+
+impl<'package> Image<'package> {
+    pub(super) fn new(frame: FramePt, data: super::package::ImageRef<'package>) -> Self {
+        Self {
+            geometry: frame,
+            resource: Resource::Indirect(IndirectResource {
+                filename: data.data(),
+            }),
+            is_placeholder: false,
+            opacity: None,
+            description: None,
+            mask: None,
+        }
+    }
+
+    pub(super) fn described(mut self, description: Option<&str>) -> Self {
+        self.description = description.map(str::to_owned);
+        self
+    }
+
+    pub(super) fn with_opacity(mut self, opacity: crate::pptx::design::Alpha) -> Self {
+        self.opacity = Some(Finite(f64::from(opacity.get()) / 100000.0));
+        self
+    }
+
+    pub(super) fn into_placeholder(mut self) -> Self {
+        self.is_placeholder = true;
+        self
+    }
+
+    /// Measurement 3, Keynote 16.0: uncropped image geometry, visible mask
+    /// geometry, and circular arcs in mask-local points (p4, p8 and p9).
+    pub(super) fn native(
+        frame: FramePt,
+        data: super::package::ImageRef<'package>,
+        opacity: crate::pptx::design::Alpha,
+        crop: Option<crate::pptx::design::SourceCrop>,
+        corner: crate::pptx::design::CornerAdjustment,
+        description: &str,
+    ) -> Result<Self, InvalidValue> {
+        let mapped = map_picture(frame, crop, corner)?;
+        Ok(Self {
+            geometry: mapped.geometry,
+            mask: mapped.mask,
+            ..Self::new(frame, data)
+                .with_opacity(opacity)
+                .described(Some(description))
+        })
+    }
+}
+
+#[derive(Clone, Serialize)]
+struct ImageMask {
+    geometry: FramePt,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<ShapePath>,
+}
+
+struct MappedPicture {
+    geometry: FramePt,
+    mask: Option<ImageMask>,
+}
+
+fn map_picture(
+    visible: FramePt,
+    crop: Option<crate::pptx::design::SourceCrop>,
+    corner: crate::pptx::design::CornerAdjustment,
+) -> Result<MappedPicture, InvalidValue> {
+    // Measurement 3 (p4-p7): expand and offset the whole image rectangle;
+    // the mask geometry is the object's visible position and size in Keynote.
+    let [left, top, right, bottom] = crop.map_or([0.0; 4], |c| {
+        c.sides().map(|side| f64::from(side.get()) / 100000.0)
+    });
+    let width = visible.size.width.0;
+    let height = visible.size.height.0;
+    let full_width = width / (1.0 - left - right);
+    let full_height = height / (1.0 - top - bottom);
+    let geometry = FramePt::new(
+        visible.position.x.0 - left * full_width,
+        visible.position.y.0 - top * full_height,
+        full_width,
+        full_height,
+    )?;
+    // Measurement 3 (p8-p9): four circular arcs in mask-local points preserve
+    // the written radius, including when the whole image is cropped.
+    let radius = width.min(height) * f64::from(corner.get()) / 100000.0;
+    let mask = (crop.is_some() || radius != 0.0).then(|| ImageMask {
+        geometry: visible,
+        path: (radius != 0.0).then(|| ShapePath::rounded_points(width, height, radius)),
+    });
+    Ok(MappedPicture { geometry, mask })
 }
 
 #[derive(Clone, Serialize)]
@@ -1332,6 +1580,24 @@ pub(super) struct Manifest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyx_movie_loop_policy_preserves_only_infinite_repetition() {
+        use super::super::media::AnimationLoop;
+        assert_eq!(MovieLoop::from(AnimationLoop::Once), MovieLoop::None);
+        assert_eq!(
+            MovieLoop::from(AnimationLoop::Forever),
+            MovieLoop::Repeating
+        );
+        for count in [1, 2, 256, u32::MAX] {
+            assert_eq!(
+                MovieLoop::from(AnimationLoop::Finite(
+                    std::num::NonZeroU32::new(count).unwrap()
+                )),
+                MovieLoop::None
+            );
+        }
+    }
 
     #[test]
     fn keyx_cell_text_shares_the_complete_first_style_and_styles_every_paragraph() {

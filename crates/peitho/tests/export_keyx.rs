@@ -17,10 +17,1251 @@ mod source_support;
 use keyx_package::KeyxPackage;
 
 #[test]
+fn keyx_task10_picture_probes() -> Result<(), Box<dyn Error>> {
+    let bytes = fixtures::text_probe_package()?;
+    fixtures::retain("text-probe.keyx", &bytes)?;
+    let package = KeyxPackage::read(&bytes)?;
+    assert_eq!(
+        package.slide_count(),
+        159,
+        "picture probes through slide 155 plus four review controls"
+    );
+    let stable_slides = serde_json::to_vec(&package.main["slides"].as_array().unwrap()[..159])?;
+    assert_eq!(
+        Sha256::digest(&stable_slides)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>(),
+        "791d38d52c25bafdb4a29a45c52484aa3436b646248f797e14ac1e7a05f206a3",
+        "slides 1-159 must remain byte-stable"
+    );
+    package.validate_probe(&schema::load_pinned()?)?;
+    let stable_slides = serde_json::to_vec(&package.main["slides"].as_array().unwrap()[..152])?;
+    assert_eq!(
+        Sha256::digest(&stable_slides)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>(),
+        "c6c40225f7cadd934d68be2add1317bdf46a627a221e5ba8b509d9c79887632b",
+        "Measurement 3 slides 1-152 must remain byte-stable"
+    );
+    let previous_bytes = fixtures::task9_complete_text_probe_package()?;
+    assert_eq!(
+        Sha256::digest(&previous_bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>(),
+        "a600730d8e643759aa83b69e322c6105387f8543df6227c027222e818a8ad64b"
+    );
+    let previous = KeyxPackage::read(&previous_bytes)?;
+    assert_eq!(
+        &package.main["slides"].as_array().unwrap()[..128],
+        previous.main["slides"].as_array().unwrap()
+    );
+    assert_eq!(
+        &package.main["theme"]["slide_layouts"].as_array().unwrap()[..128],
+        previous.main["theme"]["slide_layouts"].as_array().unwrap()
+    );
+    assert_eq!(
+        &package.presets.as_array().unwrap()[..previous.presets.as_array().unwrap().len()],
+        previous.presets.as_array().unwrap()
+    );
+    let pictures = |index: usize| {
+        package.main["slides"][128 + index]["contents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|o| o["object"].get("image"))
+            .collect::<Vec<_>>()
+    };
+    for (i, name) in fixtures::PICTURE_PROBES.iter().enumerate() {
+        let slide = &package.main["slides"][128 + i];
+        assert_eq!(
+            pictures(i).len(),
+            match i {
+                13 => 2,
+                23 | 24 | 26 => 0,
+                _ => 1,
+            },
+            "{name}"
+        );
+        let label = slide["contents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|o| o["object"].get("textbox"))
+            .unwrap();
+        assert_eq!(
+            label["text"]["paragraphs"][0]["contents"][0]["run"]["string"],
+            *name
+        );
+        assert_eq!(label["geometry"]["position"], json!({"x":20.0,"y":20.0}));
+    }
+    let frame =
+        |w: f64, h: f64| json!({"position":{"x":100.0,"y":120.0},"size":{"width":w,"height":h}});
+    assert_eq!(pictures(0)[0]["geometry"], frame(400.0, 200.0));
+    assert_eq!(pictures(1)[0]["geometry"], frame(200.0, 100.0));
+    assert_eq!(pictures(2)[0]["geometry"], frame(300.0, 200.0));
+    assert!(pictures(2)[0].get("mask").is_none());
+    assert_eq!(
+        pictures(3)[0]["geometry"],
+        json!({"position":{"x":0.0,"y":120.0},"size":{"width":400.0,"height":200.0}})
+    );
+    assert_eq!(pictures(3)[0]["mask"]["geometry"], frame(200.0, 200.0));
+    assert!(pictures(7)[0]["mask"]["path"]["bezier"]["path"]
+        .as_str()
+        .unwrap()
+        .starts_with("M 20 "));
+    assert!(pictures(8)[0]["mask"]["path"]["bezier"]["path"]
+        .as_str()
+        .unwrap()
+        .starts_with("M 40 "));
+    assert_eq!(pictures(9)[0]["opacity"], 0.5);
+    assert_eq!(pictures(13)[0]["resource"], pictures(13)[1]["resource"]);
+    assert_eq!(
+        package.data_entries_with_bytes(&fixtures::picture_grid_png(false)?),
+        1
+    );
+    assert_eq!(
+        package.data_entries_with_bytes(&source_support::fixture_image_bytes("native.jpg")),
+        1
+    );
+    assert_eq!(
+        package.data_entries_with_bytes(&fixtures::animated_probe_gif()),
+        1
+    );
+    assert_eq!(pictures(14)[0]["is_placeholder"], true);
+    assert_eq!(pictures(14)[0]["geometry"], frame(400.0, 200.0));
+    assert_eq!(pictures(15)[0]["is_placeholder"], true);
+    assert_eq!(
+        pictures(15)[0]["geometry"],
+        json!({"position":{"x":160.0,"y":180.0},"size":{"width":300.0,"height":150.0}})
+    );
+    assert_eq!(
+        package.main["slides"][142]["layout"],
+        package.main["slides"][143]["layout"]
+    );
+    assert_eq!(
+        pictures(16)[0]["description"],
+        "32 colored cells with a black outer border."
+    );
+    assert!(pictures(18)[0]["mask"].get("geometry").is_none());
+    assert!(pictures(19)[0].get("mask").is_none());
+    assert!(pictures(19)[0].get("instant_alpha_path").is_some());
+    assert!(pictures(21)[0]["mask"]["path"]["bezier"]
+        .get("space")
+        .is_some());
+    let movie = &package.main["slides"][151]["contents"][1]["object"]["movie"];
+    assert_eq!(movie["geometry"], pictures(12)[0]["geometry"]);
+    assert_eq!(movie["resource"], pictures(12)[0]["resource"]);
+    assert_eq!(
+        movie["playback_options"],
+        json!({"loop_option":"repeating","volume":0})
+    );
+    assert_eq!(movie["poster_time"], json!({"seconds":0}));
+    assert_eq!(movie["stroke"], "empty");
+    assert_eq!(movie["aspect_ratio_locked"], true);
+    assert!(movie.get("mask").is_none());
+    let static_placeholder = |owner: &serde_json::Value| {
+        owner["contents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|o| {
+                o["placeholder_info"]["tagged"] == "image" && o["object"].get("image").is_some()
+            })
+            .count()
+    };
+    for index in 152..155 {
+        let slide = &package.main["slides"][index];
+        let layout = package.main["theme"]["slide_layouts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["identifier"] == slide["layout"])
+            .unwrap();
+        assert_eq!(
+            static_placeholder(layout),
+            1,
+            "all controls have a tagged static layout sample"
+        );
+        assert_eq!(static_placeholder(slide), usize::from(index == 153));
+        let object = slide["contents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["object"].get("movie").is_some())
+            .unwrap();
+        assert_eq!(
+            object["source_kind"],
+            if index == 154 { "placeholder" } else { "user" }
+        );
+        assert_eq!(
+            object.get("placeholder_info"),
+            (index == 154).then_some(&json!({"tagged":"image"}))
+        );
+        assert_eq!(
+            object["object"]["movie"]["geometry"],
+            pictures(12)[0]["geometry"]
+        );
+        assert_eq!(
+            object["object"]["movie"]["playback_options"]["plays_across_slides"],
+            false
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn keyx_review_picture_probes_follow_production_layout_samples() -> Result<(), Box<dyn Error>> {
+    let bytes = fixtures::text_probe_package()?;
+    let package = KeyxPackage::read(&bytes)?;
+    assert_eq!(package.slide_count(), 159);
+    package.validate_probe(&schema::load_pinned()?)?;
+    let layout_for = |slide: &serde_json::Value| {
+        package.main["theme"]["slide_layouts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["identifier"] == slide["layout"])
+            .unwrap()
+    };
+    let movie_slide = &package.main["slides"][155];
+    let still_slide = &package.main["slides"][156];
+    assert_eq!(movie_slide["layout"], still_slide["layout"]);
+    let sample = layout_for(movie_slide)["contents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["object"].get("movie").is_some())
+        .ok_or("movie layout sample missing")?;
+    package.assert_picture_object(sample, Some("image"), "movie layout sample")?;
+    for (slide, kind) in [(movie_slide, "movie"), (still_slide, "image")] {
+        let picture = slide["contents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["object"].get(kind).is_some())
+            .ok_or("placeholder fill missing")?;
+        package.assert_picture_object(picture, Some("image"), "movie-sample fill")?;
+        assert_eq!(
+            picture["object"][kind]["geometry"],
+            sample["object"]["movie"]["geometry"]
+        );
+        assert_eq!(
+            picture["object"][kind]["geometry"],
+            json!({"position":{"x":100.0,"y":120.0},"size":{"width":400.0,"height":200.0}})
+        );
+        if kind == "movie" {
+            assert_eq!(
+                picture["object"][kind]["resource"],
+                sample["object"]["movie"]["resource"]
+            );
+        }
+    }
+    // Slide 153 already covers the still sample with no picture filling its slot.
+    let empty_slide = &package.main["slides"][152];
+    assert!(layout_for(empty_slide)["contents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|o| o["object"].get("image").is_some()
+            && o["placeholder_info"] == json!({"tagged":"image"})));
+    assert!(empty_slide["contents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|o| o["source_kind"] != "placeholder"
+            || o["object"]
+                .get("image")
+                .or_else(|| o["object"].get("movie"))
+                .is_none()));
+    let apng_slide = &package.main["slides"][157];
+    let pictures: Vec<_> = apng_slide["contents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|o| {
+            o["object"]
+                .get("image")
+                .or_else(|| o["object"].get("movie"))
+                .is_some()
+        })
+        .collect();
+    assert_eq!(pictures.len(), 1);
+    let error = package
+        .assert_picture_object(pictures[0], None, "free APNG")
+        .expect_err("the measured APNG-as-image negative control must be rejected")
+        .to_string();
+    assert!(
+        error.contains("/object/image/resource/indirect/filename")
+            && error.contains("single-frame"),
+        "{error}"
+    );
+    assert_eq!(
+        pictures[0]["object"]["image"]["geometry"],
+        json!({"position":{"x":100.0,"y":120.0},"size":{"width":400.0,"height":200.0}})
+    );
+    let png = package.picture_bytes(&pictures[0]["object"]["image"])?;
+    let apng_movie_slide = &package.main["slides"][158];
+    assert_eq!(apng_movie_slide["identifier"], "text-probe-slide-159");
+    assert_eq!(apng_movie_slide["layout"], apng_slide["layout"]);
+    assert_eq!(apng_movie_slide["contents"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        apng_movie_slide["contents"][0]["object"]["textbox"]["text"]["paragraphs"][0]["contents"]
+            [0]["run"]["string"],
+        "p18b-apng-as-movie"
+    );
+    let mut expected = package.main["slides"][151]["contents"][1].clone();
+    expected["object"]["movie"]["resource"] = pictures[0]["object"]["image"]["resource"].clone();
+    assert_eq!(apng_movie_slide["contents"][1], expected);
+    let movie = &apng_movie_slide["contents"][1]["object"]["movie"];
+    assert!(movie["resource"]["indirect"]["filename"]
+        .as_str()
+        .unwrap()
+        .ends_with(".png"));
+    assert_eq!(package.picture_bytes(movie)?, png);
+    let decoder = png::Decoder::new(Cursor::new(png));
+    let mut reader = decoder.read_info()?;
+    assert_eq!(
+        reader.info().animation_control.as_ref().unwrap().num_frames,
+        2
+    );
+    let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+    let first = reader.next_frame(&mut pixels)?;
+    assert!(pixels[..first.buffer_size()]
+        .chunks_exact(4)
+        .all(|p| p == [255, 0, 0, 255]));
+    let second = reader.next_frame(&mut pixels)?;
+    assert!(pixels[..second.buffer_size()]
+        .chunks_exact(4)
+        .all(|p| p == [0, 0, 255, 255]));
+    Ok(())
+}
+
+#[test]
+fn keyx_pictures_and_fallbacks() -> Result<(), Box<dyn Error>> {
+    let schemas = schema::load_pinned()?;
+    let (output, derived) = fixtures::pictures_package_with_derivation()?;
+    let package = KeyxPackage::read(&output.bytes)?;
+    package.validate_emitted(&schemas)?;
+    assert_derived_pictures(&package, &derived)?;
+    let images: Vec<_> = package.main["slides"][0]["contents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|o| o["object"].get("image").is_some())
+        .collect();
+    assert_eq!(
+        images.len(),
+        7,
+        "math, PNG/JPEG/GIF, SVG/WebP captures, repeated PNG"
+    );
+    assert_eq!(images[1]["source_kind"], "placeholder");
+    assert_eq!(images[2]["source_kind"], "user");
+    assert_eq!(images[1]["placeholder_info"], json!({"tagged":"image"}));
+    assert_eq!(images[1]["object"]["image"]["opacity"], 0.33333);
+    assert_eq!(images[1]["object"]["image"]["description"], "PNG");
+    for name in ["native.png", "native.jpg", "native.gif"] {
+        assert_eq!(
+            package.data_entries_with_bytes(&source_support::fixture_image_bytes(name)),
+            1,
+            "{name}"
+        );
+    }
+    assert_eq!(output.bytes, fixtures::pictures_package()?.bytes);
+    let overridden = package.main["slides"][2]["contents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["placeholder_info"]["tagged"] == "image")
+        .unwrap();
+    assert_eq!(overridden["source_kind"], "placeholder");
+    assert_eq!(
+        overridden["object"]["image"]["geometry"],
+        json!({"position":{"x":60.0,"y":315.0},"size":{"width":112.5,"height":75.0}})
+    );
+    let painted = fixtures::pictures_painting_package()?;
+    let painted = KeyxPackage::read(&painted.bytes)?;
+    painted.validate_emitted(&schemas)?;
+    let image = painted.main["slides"][0]["contents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["placeholder_info"]["tagged"] == "image")
+        .unwrap();
+    let image = &image["object"]["image"];
+    assert_eq!(
+        image["mask"]["geometry"]["position"],
+        json!({"x":286941.0/12700.0,"y":4288631.0/12700.0})
+    );
+    assert_eq!(
+        image["mask"]["geometry"]["size"],
+        json!({"width":75.37503937007874,"height":37.68748031496063})
+    );
+    assert!(image["mask"]["path"]["bezier"]["path"]
+        .as_str()
+        .unwrap()
+        .starts_with("M "));
+    let layout_sample = &painted.main["theme"]["slide_layouts"][0]["contents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["placeholder_info"]["tagged"] == "image")
+        .unwrap()["object"]["image"];
+    assert!(
+        layout_sample.get("mask").is_none(),
+        "mask belongs to the slide image"
+    );
+    let jpeg = KeyxPackage::read(&fixtures::jpeg_only_package()?.bytes)?;
+    assert_eq!(
+        jpeg.data_entries_with_bytes(&source_support::fixture_image_bytes("native.png")),
+        0,
+        "layout placeholder must use its actual resource, without a synthetic sample"
+    );
+    for fixture in fixtures::picture_fallback_fixtures()? {
+        assert_eq!(
+            fixture.output.diagnostics, fixture.shared,
+            "shared reasons, locations and deduplication must stay unchanged"
+        );
+        let package = KeyxPackage::read(&fixture.output.bytes)?;
+        package.validate_emitted(&schemas)?;
+        assert_derived_rasters(&package, &fixture)?;
+    }
+    fixtures::retain("pictures.keyx", &output.bytes)?;
+    Ok(())
+}
+
+fn assert_derived_rasters(
+    package: &KeyxPackage,
+    fixture: &fixtures::FallbackFixture,
+) -> Result<(), Box<dyn Error>> {
+    // Match captures within their own step page, retaining duplicate resources.
+    assert_eq!(package.slide_count(), fixture.picture_counts.len());
+    for ((slide, rasters), expected_count) in package.main["slides"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(&fixture.rasters)
+        .zip(&fixture.picture_counts)
+    {
+        let pictures: Vec<_> = slide["contents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|o| o["object"].get("image"))
+            .collect();
+        assert_eq!(
+            pictures.len(),
+            *expected_count,
+            "an image disappeared from a step page"
+        );
+        for (png, frame) in rasters {
+            let matching: Vec<_> = pictures
+                .iter()
+                .filter(|image| package.picture_bytes(image).unwrap() == png)
+                .collect();
+            let expected = rasters.iter().filter(|(bytes, _)| bytes == png).count();
+            assert_eq!(
+                matching.len(),
+                expected,
+                "captured image count on this step page"
+            );
+            let expected_frame_count = rasters
+                .iter()
+                .filter(|(bytes, geometry)| bytes == png && geometry == frame)
+                .count();
+            assert_eq!(
+                matching
+                    .iter()
+                    .filter(|image| image["geometry"] == *frame)
+                    .count(),
+                expected_frame_count
+            );
+            for image in matching {
+                assert!(
+                    image.get("opacity").is_none(),
+                    "capture already baked opacity"
+                );
+                assert!(
+                    image.get("mask").is_none(),
+                    "capture already baked crop/corners"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn keyx_raster_checker_detects_a_duplicate_dropped_from_one_step() -> Result<(), Box<dyn Error>> {
+    let fixtures = fixtures::picture_fallback_fixtures()?;
+    let fixture = &fixtures[0];
+    let mut package = KeyxPackage::read(&fixture.output.bytes)?;
+    assert_derived_rasters(&package, fixture)?;
+    assert!(
+        fixture.rasters[0]
+            .iter()
+            .any(|(png, _)| fixture.rasters[1].iter().any(|(other, _)| png == other)),
+        "fixture must repeat a PNG on two step pages"
+    );
+    let contents = package.main["slides"][1]["contents"]
+        .as_array_mut()
+        .unwrap();
+    let dropped = contents
+        .iter()
+        .position(|o| o["object"].get("image").is_some())
+        .unwrap();
+    contents.remove(dropped);
+    assert!(
+        matches!(
+            std::panic::catch_unwind(|| assert_derived_rasters(&package, fixture)),
+            Err(_) | Ok(Err(_))
+        ),
+        "a missing duplicate passed the raster checker"
+    );
+    Ok(())
+}
+
+#[test]
+fn keyx_asymmetric_crop_has_literal_geometry() -> Result<(), Box<dyn Error>> {
+    let bytes = fixtures::gif_emission_package_with_effects(
+        &source_support::fixture_image_bytes("native.gif"),
+        true,
+        json!({"l":0.1,"t":0.2,"r":0,"b":0.3}),
+        0.0,
+    )?
+    .bytes;
+    let package = KeyxPackage::read(&bytes)?;
+    let image = package.main["slides"][0]["contents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|o| o["object"].get("image"))
+        .unwrap();
+    assert_eq!(
+        image["geometry"],
+        json!({"position":{"x":55.55555555555555,"y":40.0},"size":{"width":444.44444444444446,"height":400.0}})
+    );
+    assert_eq!(
+        image["mask"]["geometry"],
+        json!({"position":{"x":100.0,"y":120.0},"size":{"width":400.0,"height":200.0}})
+    );
+    package.assert_all_references_resolve()?;
+    Ok(())
+}
+
+fn assert_derived_pictures(
+    package: &KeyxPackage,
+    derived: &peitho_core::pptx::layout::DerivedLayouts,
+) -> Result<(), Box<dyn Error>> {
+    assert_eq!(package.slide_count(), derived.pages().len());
+    use peitho_core::pptx::{
+        design::Rect,
+        layout::{ContentOverrides, PicturePlacement},
+    };
+    let points = |rect: Rect| {
+        [
+            f64::from(rect.x) / 12700.0,
+            f64::from(rect.y) / 12700.0,
+            f64::from(rect.width) / 12700.0,
+            f64::from(rect.height) / 12700.0,
+        ]
+    };
+    let frame = |value: &serde_json::Value| {
+        [
+            value["position"]["x"].as_f64().unwrap(),
+            value["position"]["y"].as_f64().unwrap(),
+            value["size"]["width"].as_f64().unwrap(),
+            value["size"]["height"].as_f64().unwrap(),
+        ]
+    };
+    let near = |actual: f64, expected: f64| {
+        assert!((actual - expected).abs() < 1e-9, "{actual} != {expected}")
+    };
+    let mut report = Vec::new();
+    for (page, slide) in derived
+        .pages()
+        .iter()
+        .zip(package.main["slides"].as_array().unwrap())
+    {
+        let mut images = slide["contents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|o| {
+                o["object"]
+                    .get("image")
+                    .or_else(|| o["object"].get("movie"))
+                    .map(|picture| (o, picture))
+            });
+        for slot in page.slots() {
+            for fragment in slot.content_fragments() {
+                let (placement, crop, adjustment, picture, raster) = match fragment.content() {
+                    ContentOverrides::Table { .. } => continue,
+                    ContentOverrides::Picture {
+                        frame,
+                        crop,
+                        corner,
+                        picture,
+                        ..
+                    } => (*frame, *crop, corner.get(), Some(picture), false),
+                    ContentOverrides::Raster {
+                        placement, picture, ..
+                    } => (*placement, None, 0, picture.as_ref(), true),
+                };
+                let (object, image) = images.next().ok_or("missing derived picture")?;
+                let movie = object["object"].get("movie").is_some();
+                let apng = page.page().key.as_str() == "pictures-animated-png";
+                assert_eq!(
+                    movie,
+                    apng || page.page().key.as_str() == "pictures-animated"
+                );
+                let inherited = matches!(picture, Some(PicturePlacement::Placeholder { .. }));
+                let visible = points(match picture {
+                    Some(PicturePlacement::Placeholder { transform, .. }) => transform
+                        .unwrap_or_else(|| {
+                            derived
+                                .design()
+                                .layouts()
+                                .next()
+                                .unwrap()
+                                .placeholders()
+                                .iter()
+                                .find(|p| &p.name == slot.name())
+                                .unwrap()
+                                .frame
+                        }),
+                    Some(PicturePlacement::Free { frame, .. }) => *frame,
+                    None => placement,
+                });
+                package.assert_picture_object(
+                    object,
+                    inherited.then_some(slot.name().as_str()),
+                    "derived picture",
+                )?;
+                assert_eq!(object["source_kind"] == "placeholder", inherited);
+                if movie {
+                    assert!(crop.is_none() && adjustment == 0);
+                    assert!(image.get("is_placeholder").is_none());
+                    assert_eq!(image["opacity"], 0.5);
+                    assert_eq!(
+                        image["description"],
+                        if apng {
+                            "Red and blue animated PNG"
+                        } else {
+                            "Red and blue animated GIF"
+                        }
+                    );
+                    assert_eq!(
+                        image["playback_options"],
+                        json!({"loop_option":"repeating", "plays_across_slides":false, "volume":0})
+                    );
+                    assert_eq!(image["title_is_positioned_on_top"], true);
+                    assert_eq!(
+                        package.picture_bytes(image)?,
+                        if apng {
+                            fixtures::animated_probe_png()?
+                        } else {
+                            fixtures::animated_probe_gif()
+                        }
+                    );
+                } else {
+                    assert_eq!(image["is_placeholder"], inherited);
+                }
+                // Independent oracle: start from the fixture's *derived*
+                // fractions and short-side adjustment, never the Keyx mapper.
+                let fractions = crop.map_or([0.0; 4], |c| {
+                    c.sides().map(|v| f64::from(v.get()) / 100000.0)
+                });
+                let [left, top, right, bottom] = fractions;
+                let [x, y, w, h] = visible;
+                let whole_w = w / (1.0 - left - right);
+                let whole_h = h / (1.0 - top - bottom);
+                let expected = [x - left * whole_w, y - top * whole_h, whole_w, whole_h];
+                for (actual, expected) in frame(&image["geometry"]).into_iter().zip(expected) {
+                    near(actual, expected);
+                }
+                let radius = w.min(h) * f64::from(adjustment) / 100000.0;
+                if crop.is_some() || radius > 0.0 {
+                    for (actual, expected) in
+                        frame(&image["mask"]["geometry"]).into_iter().zip(visible)
+                    {
+                        near(actual, expected);
+                    }
+                    if radius > 0.0 {
+                        let tokens: Vec<_> = image["mask"]["path"]["bezier"]["path"]
+                            .as_str()
+                            .unwrap()
+                            .split_whitespace()
+                            .collect();
+                        near(tokens[1].parse()?, radius);
+                        let arcs: Vec<_> = tokens.windows(3).filter(|v| v[0] == "A").collect();
+                        assert_eq!(arcs.len(), 4);
+                        for arc in arcs {
+                            near(arc[1].parse()?, radius);
+                            near(arc[2].parse()?, radius);
+                        }
+                    } else {
+                        assert!(image["mask"].get("path").is_none());
+                    }
+                } else {
+                    assert!(image.get("mask").is_none());
+                }
+                let filename = image["resource"]["indirect"]["filename"].as_str().unwrap();
+                report.push(json!({"page":page.page().key,"slot":slot.name().as_str(),
+                    "location":fragment.location().to_string(),"kind":if apng { "movie PNG" } else if movie { "movie GIF" } else if raster { "raster PNG" } else { filename.rsplit('.').next().unwrap() },
+                    "derived_frame_pt":visible,"crop_ltrb":fractions,"corner_adjustment":adjustment,
+                    "radius_pt":radius,"geometry":image["geometry"],"mask":image.get("mask")}));
+            }
+        }
+        assert!(images.next().is_none(), "unexpected emitted picture");
+    }
+    assert_eq!(report.len(), 23);
+    fixtures::retain(
+        "pictures-objects.json",
+        &serde_json::to_vec_pretty(&report)?,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn keyx_animated_gifs_use_movies_and_follow_the_loop_extension() -> Result<(), Box<dyn Error>> {
+    let schemas = schema::load_pinned()?;
+    for first in [true, false] {
+        for (count, expected) in [
+            (None, "none"),
+            (Some(0), "repeating"),
+            (Some(1), "none"),
+            (Some(2), "none"),
+            (Some(256), "none"),
+            (Some(u16::MAX), "none"),
+        ] {
+            let animated = fixtures::animated_probe_gif_with_loop(count);
+            let output = fixtures::gif_emission_package(&animated, first)?;
+            let package = KeyxPackage::read(&output.bytes)?;
+            package.validate_emitted(&schemas)?;
+            let object = package.main["slides"][0]["contents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|o| o["object"].get("movie").is_some())
+                .ok_or("movie missing")?;
+            let movie = &object["object"]["movie"];
+            assert_eq!(
+                object["source_kind"],
+                if first { "placeholder" } else { "user" }
+            );
+            if first {
+                assert_eq!(object["placeholder_info"], json!({"tagged":"image"}));
+                let layout_sample = package.main["theme"]["slide_layouts"][0]["contents"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|o| o["placeholder_info"]["tagged"] == "image")
+                    .ok_or("tagged layout movie missing")?;
+                assert!(layout_sample["object"].get("movie").is_some());
+            } else {
+                assert!(object.get("placeholder_info").is_none());
+            }
+            assert_eq!(
+                movie["geometry"],
+                json!({"position":{"x":100.0,"y":120.0},"size":{"width":400.0,"height":200.0}})
+            );
+            assert_eq!(movie["opacity"], 0.5);
+            assert_eq!(movie["description"], "GIF");
+            assert_eq!(
+                movie["playback_options"],
+                json!({"loop_option":expected,"plays_across_slides":false,"volume":0})
+            );
+            assert_eq!(movie["poster_time"], json!({"seconds":0}));
+            assert_eq!(movie["aspect_ratio_locked"], true);
+            assert_eq!(movie["stroke"], "empty");
+            assert_eq!(movie["title_is_positioned_on_top"], true);
+            for field in ["mask", "is_placeholder", "title", "caption"] {
+                assert!(movie.get(field).is_none(), "{field}");
+            }
+            assert_eq!(package.picture_bytes(movie)?, animated);
+            assert_eq!(package.data_entries_with_bytes(&animated), 1);
+            assert_eq!(
+                output.bytes,
+                fixtures::gif_emission_package(&animated, first)?.bytes
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn keyx_animated_pngs_use_movies_in_image_slots() -> Result<(), Box<dyn Error>> {
+    let schemas = schema::load_pinned()?;
+    for first in [true, false] {
+        for (plays, expected_loop) in [(0, "repeating"), (3, "none"), (u32::MAX, "none")] {
+            let animated = fixtures::animated_probe_png_with_plays(plays)?;
+            let output = fixtures::png_emission_package(&animated, first)?;
+            let package = KeyxPackage::read(&output.bytes)?;
+            let object = package.main["slides"][0]["contents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|o| o["object"].get("movie").is_some())
+                .ok_or("APNG movie missing")?;
+            let movie = &object["object"]["movie"];
+            package.assert_picture_object(object, first.then_some("image"), "APNG movie")?;
+            assert_eq!(
+                object["source_kind"],
+                if first { "placeholder" } else { "user" }
+            );
+            if first {
+                assert_eq!(object["placeholder_info"], json!({"tagged":"image"}));
+                let sample = package.main["theme"]["slide_layouts"][0]["contents"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|o| o["placeholder_info"]["tagged"] == "image")
+                    .ok_or("tagged APNG layout sample missing")?;
+                assert!(sample["object"].get("movie").is_some());
+                assert_eq!(sample["object"]["movie"]["resource"], movie["resource"]);
+            } else {
+                assert!(object.get("placeholder_info").is_none());
+            }
+            assert_eq!(
+                movie["geometry"],
+                json!({
+                    "position":{"x":100.0,"y":120.0},"size":{"width":400.0,"height":200.0}
+                })
+            );
+            assert_eq!(movie["opacity"], 0.5);
+            assert_eq!(movie["description"], "PNG");
+            assert_eq!(
+                movie["playback_options"],
+                json!({
+                    "loop_option":expected_loop,"plays_across_slides":false,"volume":0
+                })
+            );
+            assert!(movie["resource"]["indirect"]["filename"]
+                .as_str()
+                .unwrap()
+                .ends_with(".png"));
+            assert!(movie.get("mask").is_none());
+            assert_eq!(package.picture_bytes(movie)?, animated);
+            assert_eq!(package.data_entries_with_bytes(&animated), 1);
+            package.validate_emitted(&schemas)?;
+            assert_eq!(
+                output.bytes,
+                fixtures::png_emission_package(&animated, first)?.bytes
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn keyx_animated_image_masks_fail_with_their_fragment_location() -> Result<(), Box<dyn Error>> {
+    use peitho_core::keyx::test_support::ProbeError;
+    let schemas = schema::load_pinned()?;
+    for (extension, animated) in [
+        ("gif", fixtures::animated_probe_gif()),
+        ("png", fixtures::animated_probe_png()?),
+    ] {
+        let export = |bytes: &[u8], first, crop, radius| {
+            if extension == "png" {
+                fixtures::png_emission_package_with_effects(bytes, first, crop, radius)
+            } else {
+                fixtures::gif_emission_package_with_effects(bytes, first, crop, radius)
+            }
+        };
+        for first in [true, false] {
+            let fragment = if first { "image:0" } else { "image:1" };
+            for (crop, radius) in [
+                (json!({"l":0.25,"t":0,"r":0.25,"b":0}), 0.0),
+                (json!(null), 8.0),
+                (json!({"l":0.25,"t":0,"r":0.25,"b":0}), 8.0),
+            ] {
+                let failure = export(&animated, first, crop.clone(), radius)
+                    .err()
+                    .ok_or("accepted a masked animated image")?;
+                assert!(
+                    matches!(
+                        failure.downcast_ref::<ProbeError>(),
+                        Some(ProbeError::Image { .. })
+                    ),
+                    "{failure}"
+                );
+                let source = failure
+                    .source()
+                    .ok_or("image error lost its typed source")?;
+                assert_eq!(source.to_string(), "an animated image that is cropped or has rounded corners cannot be written to Keynote: a Keynote movie has no mask");
+                let Some(ProbeError::Image { source: typed, .. }) =
+                    failure.downcast_ref::<ProbeError>()
+                else {
+                    unreachable!();
+                };
+                fn same_source<E: Error + 'static>(source: &(dyn Error + 'static), typed: &E) {
+                    assert!(source
+                        .downcast_ref::<E>()
+                        .is_some_and(|source| std::ptr::eq(source, typed)));
+                }
+                same_source(source, typed);
+                assert_eq!(format!("{typed:?}"), "AnimatedMask");
+                let error = failure.to_string();
+                assert!(error.contains(&format!("slide '{extension}-picture' step 0, slot 'image', fragment '{fragment}' at source line")), "{error}");
+                assert!(error.ends_with("an animated image that is cropped or has rounded corners cannot be written to Keynote: a Keynote movie has no mask"), "{error}");
+                let still = source_support::fixture_image_bytes(&format!("native.{extension}"));
+                let output = export(&still, first, crop, radius)?;
+                KeyxPackage::read(&output.bytes)?.validate_emitted(&schemas)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn keyx_gif_export_uses_complete_frames_and_never_rejects_the_walk() -> Result<(), Box<dyn Error>> {
+    let still = source_support::fixture_image_bytes("native.gif");
+    let animated = fixtures::animated_probe_gif();
+    let mut stray = animated[..animated.len() - 1].to_vec();
+    stray.extend_from_slice(b"?ignored,;!");
+    let mut stopped = still[..still.len() - 1].to_vec();
+    stopped.push(b'?');
+    stopped.extend_from_slice(&animated[19..]);
+    for (bytes, movie) in [
+        (b"GIF89a".as_slice(), false),
+        (b"GIF89a\x01\x00\x01\x00\x00\x00\x00;", false),
+        (&still[..still.len() - 1], false),
+        (&stopped, false),
+        (&animated[..animated.len() - 2], false),
+        (&animated[..animated.len() - 1], true),
+        (&stray, true),
+    ] {
+        for first in [true, false] {
+            let output = fixtures::gif_emission_package(bytes, first)?;
+            let package = KeyxPackage::read(&output.bytes)?;
+            package.assert_all_references_resolve()?;
+            let object = package.main["slides"][0]["contents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|o| {
+                    o["object"]
+                        .get("movie")
+                        .or_else(|| o["object"].get("image"))
+                        .is_some_and(|p| package.picture_bytes(p).unwrap() == bytes)
+                })
+                .ok_or("GIF bytes disappeared")?;
+            assert_eq!(
+                object["object"].get("movie").is_some(),
+                movie,
+                "{} bytes, first {first}",
+                bytes.len()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn keyx_movie_checker_rejects_mutations() -> Result<(), Box<dyn Error>> {
+    let bytes = fixtures::gif_emission_package(&fixtures::animated_probe_gif(), false)?.bytes;
+    let original = KeyxPackage::read(&bytes)?;
+    original.assert_all_references_resolve()?;
+    let index = original.main["slides"][0]["contents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|o| o["object"].get("movie").is_some())
+        .unwrap();
+    let root = format!("/slides/0/contents/{index}/object/movie");
+    for (path, value, rule) in [
+        ("", json!("movie"), "expected movie object"),
+        ("/mask", json!({}), "unsupported movie field"),
+        ("/is_placeholder", json!(true), "unsupported movie field"),
+        (
+            "/title",
+            json!({"is_visible":true}),
+            "must not show a title or caption",
+        ),
+        (
+            "/caption",
+            json!({"is_visible":true}),
+            "must not show a title or caption",
+        ),
+        ("/geometry", json!(null), "picture geometry required"),
+        (
+            "/geometry/size/width",
+            json!(0),
+            "dimension must be positive",
+        ),
+        (
+            "/geometry/position/x",
+            json!(null),
+            "position must be finite",
+        ),
+        ("/opacity", json!(-0.1), "movie opacity"),
+        ("/opacity", json!(1.1), "movie opacity"),
+        ("/description", json!(false), "description must be a string"),
+        (
+            "/aspect_ratio_locked",
+            json!(false),
+            "aspect_ratio_locked must be true",
+        ),
+        ("/stroke", json!({}), "stroke must be"),
+        (
+            "/title_is_positioned_on_top",
+            json!(false),
+            "title_is_positioned_on_top must be true",
+        ),
+        (
+            "/poster_time",
+            json!({"seconds":1}),
+            "poster_time must be zero",
+        ),
+        ("/poster_time/extra", json!(0), "poster_time must be zero"),
+        (
+            "/resource",
+            json!({"base64_encoded":{"data":"AAAA"}}),
+            "one indirect registered resource",
+        ),
+        (
+            "/resource/indirect/extra",
+            json!(true),
+            "one indirect registered resource",
+        ),
+        (
+            "/resource/indirect/filename",
+            json!("resource.jpg"),
+            "must be an animated image",
+        ),
+        (
+            "/resource/indirect/filename",
+            json!("missing.gif"),
+            "does not resolve",
+        ),
+        ("/playback_options", json!({}), "exactly loop_option"),
+        (
+            "/playback_options/start_time",
+            json!({"seconds":1}),
+            "exactly loop_option",
+        ),
+        ("/playback_options/volume", json!(1), "volume must be 0"),
+        (
+            "/playback_options/plays_across_slides",
+            json!(true),
+            "plays_across_slides must be false",
+        ),
+        (
+            "/playback_options/loop_option",
+            json!("none"),
+            "loop_option must follow the animated image",
+        ),
+    ] {
+        let mut package = KeyxPackage::read(&bytes)?;
+        let target = format!("{root}{path}");
+        let (parent, key) = target.rsplit_once('/').unwrap();
+        package
+            .main
+            .pointer_mut(parent)
+            .ok_or("mutation parent missing")?[key] = value;
+        let error = package
+            .assert_all_references_resolve()
+            .expect_err("accepted broken movie")
+            .to_string();
+        assert!(
+            error.contains(&format!("main.json#{root}")) && error.contains(rule),
+            "{path}: {error}"
+        );
+    }
+    for field in [
+        "geometry",
+        "resource",
+        "opacity",
+        "aspect_ratio_locked",
+        "playback_options",
+        "poster_time",
+        "stroke",
+        "title_is_positioned_on_top",
+    ] {
+        let mut package = KeyxPackage::read(&bytes)?;
+        package
+            .main
+            .pointer_mut(&root)
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove(field);
+        let error = package
+            .assert_all_references_resolve()
+            .expect_err("accepted missing movie field")
+            .to_string();
+        assert!(
+            error.contains(&format!("main.json#{root}/{field}")),
+            "{field}: {error}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn keyx_schema_checks_movie_fields_and_tagged_placeholders() -> Result<(), Box<dyn Error>> {
+    let bytes = fixtures::gif_emission_package(&fixtures::animated_probe_gif(), true)?.bytes;
+    let schemas = schema::load_pinned()?;
+    let original = KeyxPackage::read(&bytes)?;
+    schemas.validate(&original)?;
+    let index = original.main["slides"][0]["contents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|o| o["object"].get("movie").is_some())
+        .unwrap();
+    let root = format!("/slides/0/contents/{index}/object/movie");
+    for (path, value, rule) in [
+        (
+            "/opacity",
+            json!("half"),
+            "Movie.schema.json#/properties/opacity/type",
+        ),
+        (
+            "/playback_options/loop_option",
+            json!("finite"),
+            "PlaybackOptions.LoopOption.schema.json#",
+        ),
+        (
+            "/playback_options/volume",
+            json!(2),
+            "PlaybackOptions.schema.json#/properties/volume/maximum",
+        ),
+        (
+            "/poster_time/seconds",
+            json!("zero"),
+            "Duration.schema.json#/oneOf/0/properties/seconds/type",
+        ),
+    ] {
+        let mut package = KeyxPackage::read(&bytes)?;
+        let target = format!("{root}{path}");
+        *package
+            .main
+            .pointer_mut(&target)
+            .ok_or("schema mutation field missing")? = value;
+        let error = schemas
+            .validate(&package)
+            .expect_err("schema accepted malformed movie field")
+            .to_string();
+        assert!(
+            error.contains(&format!("main.json#{target}")) && error.contains(rule),
+            "{error}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn keyx_picture_checker_rejects_mutations() -> Result<(), Box<dyn Error>> {
+    let bytes = fixtures::pictures_painting_package()?.bytes;
+    let original = KeyxPackage::read(&bytes)?;
+    let index = original.main["slides"][0]["contents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|o| o["placeholder_info"]["tagged"] == "image")
+        .unwrap();
+    let root = format!("/slides/0/contents/{index}/object/image");
+    let mask = &original.main.pointer(&root).unwrap()["mask"]["geometry"]["size"];
+    let w = mask["width"].as_f64().unwrap();
+    let h = mask["height"].as_f64().unwrap();
+    let rounded = |r: f64| {
+        let right = w - r;
+        let bottom = h - r;
+        format!("M {r} 0 L {right} 0 A {r} {r} 0 0 1 {w} {r} L {w} {bottom} A {r} {r} 0 0 1 {right} {h} L {r} {h} A {r} {r} 0 0 1 0 {bottom} L 0 {r} A {r} {r} 0 0 1 {r} 0 Z")
+    };
+    for (path, value, rule) in [
+        ("/geometry/size/width", json!(0), "positive"),
+        ("/geometry/size/height", json!(-1), "positive"),
+        ("/geometry/position/x", json!("0"), "finite"),
+        ("/geometry/position/y", json!(null), "finite"),
+        ("/geometry/height_valid", json!(false), "fixed"),
+        ("/geometry/width_valid", json!(false), "fixed"),
+        ("/geometry/angle", json!(90), "geometry field"),
+        ("/geometry/position/extra", json!(0), "position fields"),
+        ("/geometry/size/extra", json!(0), "size fields"),
+        ("/geometry", json!(null), "geometry"),
+        ("/opacity", json!(-0.1), "opacity"),
+        ("/opacity", json!(1.1), "opacity"),
+        ("/opacity", json!(null), "opacity"),
+        ("/description", json!(5), "description"),
+        ("/is_placeholder", json!(false), "is_placeholder"),
+        ("/is_placeholder", json!(null), "is_placeholder"),
+        ("/crop", json!({"l":25000}), "image field"),
+        (
+            "/resource",
+            json!({"base64_encoded":{"data":"AAAA"}}),
+            "indirect",
+        ),
+        ("/resource/indirect/extra", json!(true), "resource field"),
+        (
+            "/resource/indirect/filename",
+            json!("missing.png"),
+            "does not resolve",
+        ),
+        ("/mask", json!({}), "mask geometry"),
+        ("/mask/geometry/size/height", json!(0), "positive"),
+        ("/mask/geometry/position/x", json!(-9999), "inside"),
+        ("/mask/geometry/position/y", json!(-9999), "inside"),
+        ("/mask/geometry/size/width", json!(9999), "inside"),
+        ("/mask/geometry/size/height", json!(9999), "inside"),
+        ("/mask/corner_radius", json!(8), "mask field"),
+        ("/mask/path", json!({}), "rounded mask path"),
+        (
+            "/mask/path/bezier/path",
+            json!("M 1 0"),
+            "rounded mask path",
+        ),
+        ("/mask/path/bezier/extra", json!(true), "rounded mask path"),
+        (
+            "/mask/path/bezier/path",
+            json!(rounded(w.min(h) / 2.0 + 1.0)),
+            "half the shorter mask side",
+        ),
+        (
+            "/mask/path/bezier/path",
+            json!("M 0 0"),
+            "rounded mask path",
+        ),
+    ] {
+        let mut package = KeyxPackage::read(&bytes)?;
+        let pointer = format!("{root}{path}");
+        let (parent, field) = pointer.rsplit_once('/').unwrap();
+        package
+            .main
+            .pointer_mut(parent)
+            .ok_or("missing mutation parent")?[field] = value;
+        let error = package
+            .assert_all_references_resolve()
+            .expect_err("accepted broken picture")
+            .to_string();
+        assert!(
+            error.contains(&format!("main.json#{root}")) && error.contains(rule),
+            "{path}: {error}"
+        );
+    }
+    for opacity in [0.0, 1.0] {
+        let mut package = KeyxPackage::read(&bytes)?;
+        package.main.pointer_mut(&root).unwrap()["opacity"] = json!(opacity);
+        package.assert_all_references_resolve()?;
+    }
+    let mut package = KeyxPackage::read(&bytes)?;
+    package
+        .main
+        .pointer_mut(&format!("{root}/mask/path/bezier"))
+        .unwrap()["path"] = json!(rounded(w.min(h) / 2.0));
+    package.assert_all_references_resolve()?;
+    Ok(())
+}
+
+#[test]
 fn keyx_task9_table_probes() -> Result<(), Box<dyn Error>> {
     let bytes = fixtures::text_probe_package()?;
     let package = KeyxPackage::read(&bytes)?;
-    assert_eq!(package.slide_count(), 128);
+    assert_eq!(package.slide_count(), 159);
     package.validate_probe(&schema::load_pinned()?)?;
     let original_bytes = fixtures::task8_text_probe_package()?;
     assert_eq!(
@@ -188,7 +1429,7 @@ fn keyx_task9_table_padding_probes() -> Result<(), Box<dyn Error>> {
     let bytes = fixtures::text_probe_package()?;
     let package = KeyxPackage::read(&bytes)?;
     package.validate_probe(&schema::load_pinned()?)?;
-    assert_eq!((package.slide_count(), package.layout_count()), (128, 128));
+    assert_eq!((package.slide_count(), package.layout_count()), (159, 155));
     let mut prefix = package.main.clone();
     prefix["slides"].as_array_mut().unwrap().truncate(103);
     prefix["theme"]["slide_layouts"]
@@ -386,7 +1627,7 @@ fn keyx_task9_table_content_probes() -> Result<(), Box<dyn Error>> {
     let bytes = fixtures::text_probe_package()?;
     let package = KeyxPackage::read(&bytes)?;
     package.validate_probe(&schema::load_pinned()?)?;
-    assert_eq!((package.slide_count(), package.layout_count()), (128, 128));
+    assert_eq!((package.slide_count(), package.layout_count()), (159, 155));
     let mut prefix = package.main.clone();
     prefix["slides"].as_array_mut().unwrap().truncate(111);
     prefix["theme"]["slide_layouts"]
@@ -608,7 +1849,7 @@ fn keyx_task9_table_import_probes() -> Result<(), Box<dyn Error>> {
     let bytes = fixtures::text_probe_package()?;
     let package = KeyxPackage::read(&bytes)?;
     package.validate_probe(&schema::load_pinned()?)?;
-    assert_eq!((package.slide_count(), package.layout_count()), (128, 128));
+    assert_eq!((package.slide_count(), package.layout_count()), (159, 155));
     let mut prefix = package.main.clone();
     prefix["slides"].as_array_mut().unwrap().truncate(115);
     prefix["theme"]["slide_layouts"]
@@ -889,7 +2130,7 @@ fn keyx_task9_table_rich_and_resize_probes() -> Result<(), Box<dyn Error>> {
     let bytes = fixtures::text_probe_package()?;
     let package = KeyxPackage::read(&bytes)?;
     package.validate_probe(&schema::load_pinned()?)?;
-    assert_eq!((package.slide_count(), package.layout_count()), (128, 128));
+    assert_eq!((package.slide_count(), package.layout_count()), (159, 155));
     let mut prefix = package.main.clone();
     prefix["slides"].as_array_mut().unwrap().truncate(121);
     prefix["theme"]["slide_layouts"]
@@ -1037,7 +2278,7 @@ fn keyx_task9_table_right_indent_probe() -> Result<(), Box<dyn Error>> {
     let bytes = fixtures::text_probe_package()?;
     let package = KeyxPackage::read(&bytes)?;
     package.validate_probe(&schema::load_pinned()?)?;
-    assert_eq!((package.slide_count(), package.layout_count()), (128, 128));
+    assert_eq!((package.slide_count(), package.layout_count()), (159, 155));
     let mut prefix = package.main.clone();
     prefix["slides"].as_array_mut().unwrap().truncate(127);
     prefix["theme"]["slide_layouts"]
@@ -1049,7 +2290,9 @@ fn keyx_task9_table_right_indent_probe() -> Result<(), Box<dyn Error>> {
         serde_json::to_vec(&original.main)?
     );
     assert_eq!(
-        serde_json::to_vec(&package.presets)?,
+        serde_json::to_vec(
+            &package.presets.as_array().unwrap()[..original.presets.as_array().unwrap().len()]
+        )?,
         serde_json::to_vec(&original.presets)?
     );
     assert_eq!(package.manifest, original.manifest);
@@ -1160,7 +2403,8 @@ fn keyx_table_padding_emits_keynote_only_facts() -> Result<(), Box<dyn Error>> {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect::<String>(),
-        "4222e253d66d03de6e2d9011544db40621e43c4df4c75ca473d34b55b9a41e7f"
+        // Task 10 removed the unused Task 4 image sample and rebased Data refs.
+        "f98c5998b1dab82631221ad23370a8a50e28604ae55e83e707d57ffa1f5abbf4"
     );
     let comfortable = fixtures::table_comfortable_padding_package()?;
     KeyxPackage::read(&comfortable.bytes)?.validate_emitted(&schema::load_pinned()?)?;
@@ -1480,13 +2724,25 @@ fn keyx_tables_reject_inexpressible_cell_text_and_preserve_raster_classification
         "separateCellBorders",
         "unsupportedCellBorders",
     ] {
-        let error = fixtures::raster_table_package(reason)
-            .expect_err("reclassified raster table")
-            .to_string();
-        assert!(
-            error.contains("body:0") && error.contains("rasters (task 10)"),
-            "{reason}: {error}"
-        );
+        let output = fixtures::raster_table_package(reason)?;
+        let package = KeyxPackage::read(&output.bytes)?;
+        package.assert_all_references_resolve()?;
+        assert!(package.main["slides"][0]["contents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["object"].get("image").is_some()));
+        let reasons = output
+            .diagnostics
+            .iter()
+            .filter_map(|d| match d.kind {
+                peitho_core::pptx::capture::DiagnosticKind::RasterizedTable { reason } => {
+                    Some(reason)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(serde_json::to_value(reasons)?, json!([reason]));
     }
     Ok(())
 }
@@ -3178,20 +4434,37 @@ fn keyx_rejects_text_owned_by_later_tasks() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn keyx_accounts_for_empty_text_and_rejects_pictures() -> Result<(), Box<dyn Error>> {
+fn keyx_accounts_for_empty_text_and_picture_paint() -> Result<(), Box<dyn Error>> {
     fixtures::unsupported_text_package("empty-code")?;
     for kind in ["picture-decoration", "picture-box"] {
-        let error = fixtures::unsupported_text_package(kind)
-            .map(|_| ())
-            .expect_err("lost fragment paint or code");
-        assert!(error.to_string().contains("image:0"), "{kind}: {error}");
-        assert!(error.to_string().contains("task 10"), "{kind}: {error}");
+        let output = fixtures::unsupported_text_package(kind)?;
+        let package = KeyxPackage::read(&output.bytes)?;
+        package.assert_all_references_resolve()?;
+        let objects = package.main["slides"][0]["contents"].as_array().unwrap();
+        assert_eq!(
+            objects
+                .iter()
+                .filter(|o| o["object"].get("image").is_some())
+                .count(),
+            1
+        );
+        assert_eq!(
+            objects
+                .iter()
+                .filter(|o| o["object"].get("shape").is_some())
+                .count(),
+            1
+        );
+        assert!(
+            objects[0]["object"].get("shape").is_some(),
+            "paint must precede the picture"
+        );
     }
     Ok(())
 }
 
 #[test]
-fn keyx_mixed_slots_reject_later_task_content() -> Result<(), Box<dyn Error>> {
+fn keyx_mixed_slots_carry_tables_and_rasters() -> Result<(), Box<dyn Error>> {
     let table = fixtures::later_text_content_package("table")?;
     let table = KeyxPackage::read(&table.bytes)?;
     table.validate_emitted(&schema::load_pinned()?)?;
@@ -3200,10 +4473,14 @@ fn keyx_mixed_slots_reject_later_task_content() -> Result<(), Box<dyn Error>> {
         .unwrap()
         .iter()
         .any(|o| o["object"].get("table").is_some()));
-    let error =
-        fixtures::later_text_content_package("raster").expect_err("emitted later-task content");
-    assert!(error.to_string().contains("task 10"), "{error}");
-    assert!(error.to_string().contains("body:"), "{error}");
+    let raster = fixtures::later_text_content_package("raster")?;
+    let raster = KeyxPackage::read(&raster.bytes)?;
+    raster.validate_emitted(&schema::load_pinned()?)?;
+    assert!(raster.main["slides"][0]["contents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|o| o["object"].get("image").is_some()));
     Ok(())
 }
 
@@ -3343,7 +4620,8 @@ fn keyx_task6_package_hashes_are_stable() -> Result<(), Box<dyn Error>> {
     for (bytes, expected) in [
         (
             fixtures::text_differences_package()?.bytes,
-            "8ab2880a00a96b8e2706cea94c63013e1212fc3ef5f360434486aea413a7c386",
+            // Task 10 removed the unused image sample; content is unchanged.
+            "d2ac70b944f1348b0f453f5c86e3452802508252625cac52ecc9051b064455b1",
         ),
         (
             fixtures::task6_text_probe_package()?,
@@ -3706,7 +4984,7 @@ fn keyx_text_property_probe() -> Result<(), Box<dyn Error>> {
             .collect::<String>(),
         "852f8b7cd4d4e42e7e27a6aa3366339e86f5bc453dea02387d2efd87b1bcc20f"
     );
-    assert_eq!((package.layout_count(), package.slide_count()), (128, 128));
+    assert_eq!((package.layout_count(), package.slide_count()), (155, 159));
     let mut texts = std::collections::BTreeSet::new();
     for (index, name) in [
         "baseline",
@@ -4215,7 +5493,7 @@ fn keyx_text_property_probe() -> Result<(), Box<dyn Error>> {
             }
         }
     }
-    assert_eq!(bytes, fixtures::text_probe_package()?);
+    assert_eq!(bytes, fixtures::text_probe_package_uncached()?);
     fixtures::retain("text-probe.keyx", &bytes)?;
     Ok(())
 }
