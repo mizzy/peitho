@@ -510,7 +510,18 @@ impl Schemas {
         Ok(())
     }
 
+    /// Apply only Apple's pinned presentation schema, without Peitho checks.
+    pub fn validate_presentation(&self, main: &Value) -> Result<()> {
+        let errors = validation_errors(&self.presentation, "main.json#", main);
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("\n").into())
+        }
+    }
+
     pub fn validate(&self, package: &KeyxPackage) -> Result<()> {
+        self.validate_presentation(&package.main)?;
         let mut errors = Vec::new();
         let mut check = |validator: &Validator, file: &str, pointer: &str, value: &Value| {
             errors.extend(validation_errors(
@@ -519,7 +530,6 @@ impl Schemas {
                 value,
             ));
         };
-        check(&self.presentation, "main.json", "", &package.main);
         check(&self.manifest, "manifest.json", "", &package.manifest);
         for (index, preset) in package
             .presets

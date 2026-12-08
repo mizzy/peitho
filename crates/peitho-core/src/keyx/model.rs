@@ -3,12 +3,20 @@
 use serde::{Serialize, Serializer};
 use std::{fmt, num::NonZeroU32};
 
+use super::diagnostic::{CellPaddingCollector, CellPaddingRaise, CellSide};
 use super::package::{
     CharacterPreset, DataRef, LayoutRef, ListPreset, ParagraphPreset, PresetRef, TextboxPreset,
 };
+use super::text::RunContents;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InvalidValue(&'static str);
+
+impl InvalidValue {
+    pub(super) fn new(message: &'static str) -> Self {
+        Self(message)
+    }
+}
 
 impl fmt::Display for InvalidValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -378,7 +386,7 @@ impl ParagraphStyle {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct InsetsPt {
     left: Finite,
     top: Finite,
@@ -549,6 +557,358 @@ pub(super) enum CanvasObject<'package> {
     Textbox(Textbox<'package>),
     Image(Image<'package>),
     Shape(PaintShape),
+    Table(Table<'package>),
+}
+
+/// Dense native grid. Counts are serialized from the checked vectors, never stored
+/// independently. Measurement 2 (Keynote 16.0): the explicit grid determines
+/// size; disabling auto-resize preserves every row height and clips overflow.
+#[derive(Clone)]
+pub(super) struct Table<'package> {
+    geometry: FramePt,
+    columns: Vec<TableColumn>,
+    rows: Vec<TableRow<'package>>,
+}
+
+impl<'package> Table<'package> {
+    pub(super) fn new(
+        geometry: FramePt,
+        widths: Vec<f64>,
+        rows: Vec<(f64, Vec<TableCell<'package>>)>,
+    ) -> Result<Self, InvalidValue> {
+        if widths.is_empty() || rows.is_empty() {
+            return Err(InvalidValue("task 9: table must have columns and rows"));
+        }
+        let columns = widths
+            .into_iter()
+            .map(|width| {
+                Ok(TableColumn {
+                    column_width: Finite::positive(width)?,
+                    kind: "body",
+                    visibility_state: "visible",
+                })
+            })
+            .collect::<Result<Vec<_>, InvalidValue>>()?;
+        let rows = rows
+            .into_iter()
+            .map(|(height, cells)| {
+                if cells.len() != columns.len() {
+                    return Err(InvalidValue(
+                        "task 9: row cell count differs from column count",
+                    ));
+                }
+                Ok(TableRow {
+                    row_height: Finite::positive(height)?,
+                    cells,
+                    kind: "body",
+                    visibility_state: "visible",
+                })
+            })
+            .collect::<Result<Vec<_>, InvalidValue>>()?;
+        Ok(Self {
+            geometry,
+            columns,
+            rows,
+        })
+    }
+}
+
+impl Serialize for Table<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut out = serializer.serialize_struct("Table", 15)?;
+        out.serialize_field("geometry", &self.geometry)?;
+        out.serialize_field("number_of_columns", &self.columns.len())?;
+        out.serialize_field("number_of_rows", &self.rows.len())?;
+        out.serialize_field("number_of_header_rows", &0)?;
+        out.serialize_field("number_of_header_columns", &0)?;
+        out.serialize_field("number_of_footer_rows", &0)?;
+        out.serialize_field("default_column_width", &self.columns[0].column_width)?;
+        out.serialize_field("default_row_height", &self.rows[0].row_height)?;
+        out.serialize_field("aspect_ratio_locked", &false)?;
+        out.serialize_field("table_name_border_enabled", &false)?;
+        // Labels default to visible in Apple's schema. Hide them explicitly;
+        // the derived table owns no title or caption outside its grid.
+        out.serialize_field("title", &HiddenTableLabel { is_visible: false })?;
+        out.serialize_field("caption", &HiddenTableLabel { is_visible: false })?;
+        out.serialize_field("column_headers", &self.columns)?;
+        out.serialize_field("content", &self.rows)?;
+        out.serialize_field("visual_properties", &TableVisualProperties::explicit())?;
+        out.end()
+    }
+}
+
+#[derive(Serialize)]
+struct HiddenTableLabel {
+    is_visible: bool,
+}
+
+#[derive(Clone, Serialize)]
+struct TableColumn {
+    column_width: Finite,
+    kind: &'static str,
+    visibility_state: &'static str,
+}
+
+#[derive(Clone, Serialize)]
+struct TableRow<'package> {
+    row_height: Finite,
+    kind: &'static str,
+    visibility_state: &'static str,
+    cells: Vec<TableCell<'package>>,
+}
+
+/// Fill is always present (null means unfilled), and all four strokes are
+/// mandatory, including explicit empty strokes. Measurement 2: omitted fill
+/// draws white, null is transparent, and empty outer strokes draw nothing.
+#[derive(Clone, Serialize)]
+pub(super) struct TableCell<'package> {
+    value: String,
+    unformatted_value: RichCellValue<'package>,
+    cell_format: TextCellFormat,
+    cell_properties: CellProperties,
+    strokes: CellStrokes,
+    text_properties: ParagraphFormatting<'package>,
+}
+
+impl<'package> TableCell<'package> {
+    pub(super) fn new(
+        text: CellText<'package>,
+        derived_padding: [crate::pptx::design::CellMargin; 4],
+        fill: Option<CharacterFill>,
+        edges: [Stroke; 4],
+        row: usize,
+        column: usize,
+        diagnostics: &mut CellPaddingCollector<'_>,
+    ) -> Self {
+        let (padding, sides) = KeynoteCellPadding::compensate(derived_padding, &edges);
+        diagnostics.record(row, column, sides);
+        let [left_stroke, top_stroke, right_stroke, bottom_stroke] = edges;
+        Self {
+            value: text.plain_value(),
+            text_properties: text.text_properties.clone(),
+            unformatted_value: RichCellValue { rich_text: text },
+            cell_format: TextCellFormat {
+                format_type: "text",
+            },
+            cell_properties: CellProperties {
+                fill,
+                padding,
+                vertical_alignment: VerticalAlignment::Top,
+                // Measurement 2: false spills into empty neighbours. Derivation
+                // supplies no soft-wrap decision for cells, so keep wrapping.
+                text_wrap: true,
+            },
+            strokes: CellStrokes {
+                left: left_stroke,
+                top: top_stroke,
+                right: right_stroke,
+                bottom: bottom_stroke,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Serialize)]
+struct RichCellValue<'package> {
+    rich_text: CellText<'package>,
+}
+
+#[derive(Clone, Serialize)]
+pub(super) struct CellText<'package> {
+    #[serde(serialize_with = "serialize_cell_paragraphs")]
+    paragraphs: Vec<CellParagraph<'package>>,
+    #[serde(skip)]
+    text_properties: ParagraphFormatting<'package>,
+}
+
+/// Every cell paragraph carries its complete style, even when it has no overrides.
+#[derive(Clone, Serialize)]
+struct CellParagraph<'package> {
+    contents: RunContents<'package>,
+    style: ParagraphFormatting<'package>,
+    #[serde(flatten)]
+    list: Option<ListFormatting<'package>>,
+}
+
+fn serialize_cell_paragraphs<S: Serializer>(
+    paragraphs: &[CellParagraph<'_>],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    if paragraphs.is_empty() {
+        #[derive(Serialize)]
+        struct EmptyCellParagraph {
+            contents: [(); 0],
+        }
+        [EmptyCellParagraph { contents: [] }].serialize(serializer)
+    } else {
+        paragraphs.serialize(serializer)
+    }
+}
+
+impl<'package> CellText<'package> {
+    /// Measurement 2: plain cells use only cell-level properties; rich cells
+    /// use inline styles. Derive both from the same complete first style, and
+    /// require a style on every nonempty cell paragraph, including root ones.
+    pub(super) fn from_paragraphs(
+        paragraphs: Vec<Paragraph<'package>>,
+        root: ParagraphFormatting<'package>,
+    ) -> Self {
+        let paragraphs: Vec<_> = paragraphs
+            .into_iter()
+            .map(|paragraph| CellParagraph {
+                contents: paragraph.contents,
+                style: paragraph.style.unwrap_or_else(|| root.clone()),
+                list: paragraph.list,
+            })
+            .collect();
+        let text_properties = paragraphs.first().map_or(root, |p| p.style.clone());
+        Self {
+            paragraphs,
+            text_properties,
+        }
+    }
+
+    fn plain_value(&self) -> String {
+        self.paragraphs
+            .iter()
+            .map(|p| p.contents.plain_value())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+// Measurement 2 (Keynote 16.0): content starts at the grid edge plus the
+// greater of 1 pt and half the facing stroke, then the written padding.
+const MEASUREMENT_2_CELL_EDGE_INSET_EMU: i64 = 12_700;
+const MEASUREMENT_2_HORIZONTAL_PADDING_MIN_EMU: i64 = 25_400;
+const MEASUREMENT_2_VERTICAL_PADDING_MIN_EMU: i64 = 0;
+
+/// Only compensation can construct padding that is writable on a native cell.
+#[derive(Clone, Serialize)]
+#[serde(transparent)]
+struct KeynoteCellPadding(InsetsPt);
+
+impl KeynoteCellPadding {
+    fn compensate(
+        derived: [crate::pptx::design::CellMargin; 4],
+        strokes: &[Stroke; 4],
+    ) -> (Self, Vec<CellPaddingRaise>) {
+        let mut raised = Vec::new();
+        let [left, top, right, bottom] = std::array::from_fn(|i| {
+            let width = match &strokes[i] {
+                Stroke::Empty => 0,
+                Stroke::Line(line) => i64::from(line.width.get()),
+            };
+            let minimum = if i % 2 == 0 {
+                MEASUREMENT_2_HORIZONTAL_PADDING_MIN_EMU
+            } else {
+                MEASUREMENT_2_VERTICAL_PADDING_MIN_EMU
+            };
+            // Twice EMU preserves the half-EMU inset of an odd-width stroke.
+            // Clamp before the sole conversion to points, retaining the exact
+            // increase in the grid-edge-to-text distance as an emission fact.
+            // Bottom follows top; it was not separately measured.
+            let inset = width.max(2 * MEASUREMENT_2_CELL_EDGE_INSET_EMU);
+            let compensated = 2 * i64::from(derived[i].get()) - inset;
+            let padding = compensated.max(2 * minimum);
+            if padding > compensated {
+                raised.push(CellPaddingRaise::from_twice_emu(
+                    [
+                        CellSide::Left,
+                        CellSide::Top,
+                        CellSide::Right,
+                        CellSide::Bottom,
+                    ][i],
+                    (padding - compensated) as u64,
+                ));
+            }
+            Finite::ratio(
+                padding,
+                NonZeroU32::new(25_400).expect("twice EMU per point"),
+            )
+        });
+        (
+            Self(InsetsPt {
+                left,
+                top,
+                right,
+                bottom,
+            }),
+            raised,
+        )
+    }
+}
+
+#[derive(Clone, Serialize)]
+struct TextCellFormat {
+    format_type: &'static str,
+}
+#[derive(Clone, Serialize)]
+struct CellProperties {
+    fill: Option<CharacterFill>,
+    padding: KeynoteCellPadding,
+    vertical_alignment: VerticalAlignment,
+    text_wrap: bool,
+}
+#[derive(Clone, Serialize)]
+struct CellStrokes {
+    // Measurement 2: strokes are centred; the right/lower cell wins a shared
+    // edge. Derivation resolves that edge identically on both facing sides.
+    left: Stroke,
+    top: Stroke,
+    right: Stroke,
+    bottom: Stroke,
+}
+
+#[derive(Serialize)]
+struct TableVisualProperties {
+    overall_properties: TableOverallProperties,
+    body_stroke_properties: TableBodyStrokes,
+}
+#[derive(Serialize)]
+struct TableOverallProperties {
+    auto_resize: bool,
+    has_alternating_rows: bool,
+    alternating_rows_fill: Option<CharacterFill>,
+    behaves_like_spreadsheet: bool,
+    rounded_corners: bool,
+    writing_direction: &'static str,
+}
+#[derive(Serialize)]
+struct TableBodyStrokes {
+    border_strokes_visible: bool,
+    horizontal_strokes_visible: bool,
+    vertical_strokes_visible: bool,
+    horizontal_border_stroke: Stroke,
+    vertical_border_stroke: Stroke,
+    horizontal_stroke: Stroke,
+    vertical_stroke: Stroke,
+}
+impl TableVisualProperties {
+    fn explicit() -> Self {
+        Self {
+            overall_properties: TableOverallProperties {
+                // Measurement 2: true grows rows and perturbs even fitting
+                // heights (40 -> 41 pt, 30 -> 30.52 pt).
+                auto_resize: false,
+                has_alternating_rows: false,
+                alternating_rows_fill: None,
+                behaves_like_spreadsheet: false,
+                rounded_corners: false,
+                writing_direction: "left_to_right",
+            },
+            body_stroke_properties: TableBodyStrokes {
+                border_strokes_visible: true,
+                horizontal_strokes_visible: true,
+                vertical_strokes_visible: true,
+                horizontal_border_stroke: Stroke::Empty,
+                vertical_border_stroke: Stroke::Empty,
+                horizontal_stroke: Stroke::Empty,
+                vertical_stroke: Stroke::Empty,
+            },
+        }
+    }
 }
 
 /// Decoration is a separate, fixed-size native shape behind all page content.
@@ -573,7 +933,8 @@ pub(super) enum Stroke {
 #[derive(Clone, Serialize)]
 pub(super) struct LineStroke {
     color: Color,
-    width: Finite,
+    #[serde(serialize_with = "serialize_stroke_width")]
+    width: crate::pptx::design::LineWidth,
     pattern: StrokePattern,
 }
 
@@ -583,19 +944,41 @@ enum StrokePattern {
     Solid,
 }
 
+fn serialize_stroke_width<S: Serializer>(
+    width: &crate::pptx::design::LineWidth,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    Finite::emu(width.get()).serialize(serializer)
+}
+
 impl Stroke {
+    #[cfg(feature = "keyx-test-support")]
+    pub(super) fn probe_line(width: f64, color: RgbColor) -> Result<Self, InvalidValue> {
+        Finite::checked(
+            width,
+            |v| (0.25..=100.0).contains(&v),
+            "probe stroke width outside Keynote range",
+        )?;
+        Ok(Self::Line(LineStroke {
+            color: Color::Rgba(color),
+            width: crate::pptx::design::LineWidth::new((width * 12_700.0).round() as u32)
+                .expect("probe width checked against Keynote range"),
+            pattern: StrokePattern::Solid,
+        }))
+    }
     pub(super) fn from_border(
         border: Option<&crate::pptx::layout::BorderInput>,
     ) -> Result<Self, InvalidValue> {
         border.map_or(Ok(Self::Empty), |border| {
-            let points = f64::from(border.width().get()) / 12700.0;
+            let width = border.width();
+            if !(3_175..=1_270_000).contains(&width.get()) {
+                return Err(InvalidValue(
+                    "stroke width is outside Keynote's 0.25..=100 point range",
+                ));
+            }
             Ok(Self::Line(LineStroke {
                 color: Color::Rgba(RgbColor::from_checked(border.color())),
-                width: Finite::checked(
-                    points,
-                    |n| (0.25..=100.0).contains(&n),
-                    "stroke width is outside Keynote's 0.25..=100 point range",
-                )?,
+                width,
                 pattern: StrokePattern::Solid,
             }))
         })
@@ -698,10 +1081,7 @@ impl<'package> Text<'package> {
             paragraphs: paragraphs
                 .into_iter()
                 .map(|string| Paragraph {
-                    contents: vec![Constituent::Run(TextRun {
-                        string,
-                        style: None,
-                    })],
+                    contents: super::text::probe_contents(string),
                     style: None,
                     list: None,
                 })
@@ -709,17 +1089,25 @@ impl<'package> Text<'package> {
         }
     }
 
+    #[cfg(any(test, feature = "keyx-test-support"))]
     pub(super) fn single(
         preset: PresetRef<'package, TextboxPreset>,
         text: impl Into<String>,
+    ) -> Result<Self, InvalidValue> {
+        Ok(Self::from_layout_prompt(
+            preset,
+            super::text::literal_contents(text.into())?,
+        ))
+    }
+
+    pub(super) fn from_layout_prompt(
+        preset: PresetRef<'package, TextboxPreset>,
+        contents: RunContents<'package>,
     ) -> Self {
         Self {
             preset,
             paragraphs: vec![Paragraph {
-                contents: vec![Constituent::Run(TextRun {
-                    string: text.into(),
-                    style: None,
-                })],
+                contents,
                 style: None,
                 list: None,
             }],
@@ -729,7 +1117,7 @@ impl<'package> Text<'package> {
 
 #[derive(Clone, Serialize)]
 pub(super) struct Paragraph<'package> {
-    contents: Vec<Constituent<'package>>,
+    contents: RunContents<'package>,
     #[serde(skip_serializing_if = "Option::is_none")]
     style: Option<ParagraphFormatting<'package>>,
     #[serde(flatten)]
@@ -737,6 +1125,14 @@ pub(super) struct Paragraph<'package> {
 }
 
 impl<'package> Paragraph<'package> {
+    #[cfg(any(test, feature = "keyx-test-support"))]
+    pub(super) fn empty() -> Self {
+        Self {
+            contents: RunContents::default(),
+            style: None,
+            list: None,
+        }
+    }
     /// Project the same sealed list plan into the selected preset, explicit
     /// ordinal and paragraph indents. Callers cannot supply those separately.
     pub(super) fn resolved(
@@ -744,7 +1140,7 @@ impl<'package> Paragraph<'package> {
         level: &super::text::LevelPresets<'_, 'package>,
         plan: &super::text::ListPlan,
         mut properties: ParagraphStyle,
-        contents: Vec<Constituent<'package>>,
+        contents: RunContents<'package>,
     ) -> Result<Self, super::text::ListStyleError> {
         let (left, first) = plan.paragraph_indents();
         let (base_left, base_first) = level.paragraph_indents();
@@ -858,6 +1254,13 @@ pub(super) struct ParagraphFormatting<'package> {
 }
 
 impl<'package> ParagraphFormatting<'package> {
+    #[cfg(feature = "keyx-test-support")]
+    pub(super) fn probe_base(preset_identifier: PresetRef<'package, ParagraphPreset>) -> Self {
+        Self {
+            preset_identifier,
+            properties: ParagraphStyle::default(),
+        }
+    }
     /// A paragraph override replaces the inherited paragraph style in Keynote.
     /// Require the adopted preset together with its sparse override properties.
     pub(super) fn with_level(
@@ -869,56 +1272,6 @@ impl<'package> ParagraphFormatting<'package> {
             properties,
         }
     }
-}
-
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum Constituent<'package> {
-    Run(TextRun<'package>),
-    Hyperlink(HyperlinkField<'package>),
-}
-
-/// Apple's field contains exactly one run. Its destination can only come from
-/// the shared link decision and checked relationship-target encoding; its run
-/// can only be a styled text piece, never a counted break constituent.
-#[derive(Clone, Serialize)]
-pub(super) struct HyperlinkField<'package> {
-    target: HyperlinkTarget,
-    run: super::text::TextPiece<'package>,
-}
-
-impl<'package> HyperlinkField<'package> {
-    pub(super) fn new(
-        url: &crate::pptx::links::ExternalUrl,
-        run: super::text::TextPiece<'package>,
-    ) -> Self {
-        Self {
-            target: HyperlinkTarget {
-                url: url.relationship_target(),
-            },
-            run,
-        }
-    }
-}
-
-#[derive(Clone, Serialize)]
-struct HyperlinkTarget {
-    #[serde(serialize_with = "serialize_relationship_target")]
-    url: crate::pptx::links::RelationshipTarget,
-}
-
-fn serialize_relationship_target<S: serde::Serializer>(
-    target: &crate::pptx::links::RelationshipTarget,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    serializer.serialize_str(target.as_str())
-}
-
-#[derive(Clone, Serialize)]
-pub(super) struct TextRun<'package> {
-    pub string: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub style: Option<CharacterFormatting<'package>>,
 }
 
 /// A run can adopt a registered delta but cannot carry inline properties.
@@ -979,6 +1332,182 @@ pub(super) struct Manifest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyx_cell_text_shares_the_complete_first_style_and_styles_every_paragraph() {
+        use super::super::package::Package;
+        use crate::pptx::design::CellMargin;
+        Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut package| {
+            let preset = package.add_paragraph_preset(
+                ParagraphStyle::new(
+                    "Helvetica",
+                    24.0,
+                    false,
+                    RgbColor::new(0.0, 0.0, 0.0).unwrap(),
+                )
+                .unwrap(),
+            );
+            let root = ParagraphFormatting {
+                preset_identifier: preset,
+                properties: ParagraphStyle::default(),
+            };
+            let first_style = ParagraphFormatting {
+                preset_identifier: preset,
+                properties: ParagraphStyle {
+                    alignment: Alignment::Right.into(),
+                    left_indent: Finite::emu(25_400).into(),
+                    first_line_indent: Finite::emu(38_100).into(),
+                    line_spacing: ParagraphLineSpacing::exact(
+                        crate::pptx::design::LineSpacing::new(3000).unwrap(),
+                    )
+                    .into(),
+                    ..ParagraphStyle::default()
+                },
+            };
+            let first = Paragraph {
+                contents: super::super::text::literal_contents("First".into()).unwrap(),
+                style: Some(first_style.clone()),
+                list: None,
+            };
+            let second = Paragraph {
+                contents: super::super::text::literal_contents("Second".into()).unwrap(),
+                style: None,
+                list: None,
+            };
+            for paragraphs in [vec![first.clone()], vec![first, second]] {
+                let count = paragraphs.len();
+                let strokes = [Stroke::Empty, Stroke::Empty, Stroke::Empty, Stroke::Empty];
+                let location = crate::pptx::measure::MeasurementLocation::Fragment {
+                    key: "cell-style".into(),
+                    step: 0,
+                    slot: "body".into(),
+                    fragment: "body:0".into(),
+                    line: None,
+                };
+                let mut diagnostics = Vec::new();
+                let cell = TableCell::new(
+                    CellText::from_paragraphs(paragraphs, root.clone()),
+                    [CellMargin::new(0).unwrap(); 4],
+                    None,
+                    strokes,
+                    1,
+                    1,
+                    &mut CellPaddingCollector::new(&location, &mut diagnostics),
+                );
+                assert_eq!(diagnostics.len(), 1);
+                let wire = serde_json::to_value(cell).unwrap();
+                let paragraphs = wire["unformatted_value"]["rich_text"]["paragraphs"]
+                    .as_array()
+                    .unwrap();
+                assert_eq!(paragraphs.len(), count);
+                assert_eq!(
+                    wire["text_properties"],
+                    serde_json::to_value(&first_style).unwrap()
+                );
+                assert_eq!(wire["text_properties"], paragraphs[0]["style"]);
+                assert_eq!(paragraphs[0]["style"]["alignment"], "right");
+                assert_eq!(paragraphs[0]["style"]["left_indent"], 2.0);
+                assert_eq!(paragraphs[0]["style"]["first_line_indent"], 3.0);
+                assert_eq!(paragraphs[0]["style"]["line_spacing"]["value"], 30.0);
+                assert_eq!(
+                    paragraphs[0]["contents"][0],
+                    serde_json::json!({"run":{"string":"First"}})
+                );
+                if count == 2 {
+                    assert_eq!(paragraphs[1]["style"], serde_json::to_value(&root).unwrap());
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn keyx_cell_padding_compensates_measurement_2_insets_in_retained_units() {
+        use crate::pptx::design::{CellMargin, LineWidth};
+
+        let line = |width| {
+            Stroke::Line(LineStroke {
+                color: Color::Rgba(RgbColor::new(0.0, 0.0, 0.0).unwrap()),
+                width: LineWidth::new(width).unwrap(),
+                pattern: StrokePattern::Solid,
+            })
+        };
+        for (derived, strokes, expected, expected_raised) in [
+            (
+                [63_500, 50_800, 76_200, 38_100],
+                [Stroke::Empty, Stroke::Empty, Stroke::Empty, Stroke::Empty],
+                [4.0, 3.0, 5.0, 2.0],
+                vec![],
+            ),
+            (
+                [127_000; 4],
+                [line(76_200), line(101_600), line(25_400), line(6_350)],
+                [7.0, 6.0, 9.0, 9.0],
+                vec![],
+            ),
+            (
+                [127_000; 4],
+                [line(76_201), line(101_601), line(25_401), line(6_351)],
+                [
+                    177_799.0 / 25_400.0,
+                    152_399.0 / 25_400.0,
+                    228_599.0 / 25_400.0,
+                    9.0,
+                ],
+                vec![],
+            ),
+            (
+                [0, 3_175, 12_700, 1],
+                [Stroke::Empty, Stroke::Empty, line(101_600), line(76_200)],
+                [2.0, 0.0, 2.0, 0.0],
+                vec![
+                    (CellSide::Left, 76_200),
+                    (CellSide::Top, 19_050),
+                    (CellSide::Right, 127_000),
+                    (CellSide::Bottom, 76_198),
+                ],
+            ),
+            (
+                [38_100, 12_700, 38_099, 12_701],
+                [Stroke::Empty, line(25_400), Stroke::Empty, Stroke::Empty],
+                [2.0, 0.0, 2.0, 1.0 / 12_700.0],
+                vec![(CellSide::Right, 2)],
+            ),
+            (
+                [38_100, 12_700, 38_100, 12_700],
+                [line(25_401), line(25_401), line(25_400), line(25_400)],
+                [2.0, 0.0, 2.0, 0.0],
+                vec![(CellSide::Left, 1), (CellSide::Top, 1)],
+            ),
+        ] {
+            let (padding, raised) = KeynoteCellPadding::compensate(
+                derived.map(|v| CellMargin::new(v).unwrap()),
+                &strokes,
+            );
+            let [left, top, right, bottom] = expected;
+            assert_eq!(
+                serde_json::to_value(padding).unwrap(),
+                serde_json::json!({"left":left,"top":top,"right":right,"bottom":bottom})
+            );
+            assert_eq!(
+                raised,
+                expected_raised
+                    .into_iter()
+                    .map(|(side, amount_twice_emu)| {
+                        CellPaddingRaise::from_twice_emu(side, amount_twice_emu)
+                    })
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn keyx_table_grid_construction_rejects_missing_and_ragged_dimensions() {
+        let frame = FramePt::new(54.0, 100.0, 400.0, 120.0).unwrap();
+        assert!(Table::new(frame, Vec::new(), Vec::new()).is_err());
+        assert!(Table::new(frame, vec![120.0], Vec::new()).is_err());
+        assert!(Table::new(frame, vec![120.0], vec![(40.0, Vec::new())]).is_err());
+        assert!(Table::new(frame, vec![0.0], vec![(40.0, Vec::new())]).is_err());
+    }
 
     #[test]
     fn keyx_measured_text_layout_is_infallible_and_fixed() {

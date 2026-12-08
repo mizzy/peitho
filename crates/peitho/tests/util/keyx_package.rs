@@ -77,6 +77,17 @@ fn constituent_run(constituent: &Value) -> &Value {
         .unwrap_or(&constituent["hyperlink"]["run"])
 }
 
+fn explicit_rgba(color: &Value) -> bool {
+    color["rgba"]["color_space"] == "srgb"
+        && ["red", "green", "blue", "alpha"]
+            .into_iter()
+            .all(|channel| {
+                color["rgba"][channel]
+                    .as_f64()
+                    .is_some_and(|v| v.is_finite() && (0.0..=1.0).contains(&v))
+            })
+}
+
 fn filename_is_flat(name: &str) -> bool {
     !name.is_empty()
         && name != "."
@@ -595,7 +606,303 @@ impl KeyxPackage {
         self.assert_character_presets()?;
         self.assert_probe_references_resolve()?;
         self.assert_paint_shapes()?;
+        self.assert_tables(&self.main, "main.json#")?;
         self.assert_measured_text(&self.main, "main.json#")
+    }
+
+    fn assert_tables(&self, value: &Value, location: &str) -> Result<()> {
+        match value {
+            Value::Object(object) => {
+                for (key, child) in object {
+                    let at = pointer(location, key);
+                    if key == "table" {
+                        self.assert_table(child, &at)?;
+                    }
+                    self.assert_tables(child, &at)?;
+                }
+            }
+            Value::Array(items) => {
+                for (i, child) in items.iter().enumerate() {
+                    self.assert_tables(child, &format!("{location}/{i}"))?;
+                }
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+
+    fn assert_table(&self, table: &Value, location: &str) -> Result<()> {
+        let fail = |message: &str| error(location, message);
+        let positive = |value: &Value| value.as_f64().is_some_and(|v| v.is_finite() && v > 0.0);
+        let columns = table["column_headers"]
+            .as_array()
+            .ok_or_else(|| fail("explicit column headers required"))?;
+        if columns.is_empty() || table["number_of_columns"].as_u64() != Some(columns.len() as u64) {
+            return Err(fail("table column count differs from explicit headers"));
+        }
+        let rows = table["content"]
+            .as_array()
+            .ok_or_else(|| fail("explicit rows required"))?;
+        if rows.is_empty() || table["number_of_rows"].as_u64() != Some(rows.len() as u64) {
+            return Err(fail("table row count differs from content"));
+        }
+        for column in columns {
+            if !positive(&column["column_width"]) {
+                return Err(fail("column width must be explicit and positive"));
+            }
+            if column["kind"] != "body" || column["visibility_state"] != "visible" {
+                return Err(fail("explicit table policy requires visible body columns"));
+            }
+        }
+        if rows.iter().any(|row| !positive(&row["row_height"])) {
+            return Err(fail("row height must be explicit and positive"));
+        }
+        let width: f64 = columns
+            .iter()
+            .map(|c| c["column_width"].as_f64().unwrap())
+            .sum();
+        let height: f64 = rows.iter().map(|r| r["row_height"].as_f64().unwrap()).sum();
+        for (field, sum) in [("width", width), ("height", height)] {
+            if !table["geometry"]["size"][field]
+                .as_f64()
+                .is_some_and(|v| (v - sum).abs() < 1e-8)
+            {
+                return Err(fail("table geometry differs from explicit grid size"));
+            }
+        }
+        for (path, expected) in [
+            ("/number_of_header_rows", serde_json::json!(0)),
+            ("/number_of_header_columns", serde_json::json!(0)),
+            ("/number_of_footer_rows", serde_json::json!(0)),
+            ("/aspect_ratio_locked", serde_json::json!(false)),
+            ("/table_name_border_enabled", serde_json::json!(false)),
+            ("/title", serde_json::json!({"is_visible":false})),
+            ("/caption", serde_json::json!({"is_visible":false})),
+            ("/default_column_width", columns[0]["column_width"].clone()),
+            ("/default_row_height", rows[0]["row_height"].clone()),
+            (
+                "/visual_properties/overall_properties/auto_resize",
+                serde_json::json!(false),
+            ),
+            (
+                "/visual_properties/overall_properties/has_alternating_rows",
+                serde_json::json!(false),
+            ),
+            (
+                "/visual_properties/overall_properties/alternating_rows_fill",
+                Value::Null,
+            ),
+            (
+                "/visual_properties/overall_properties/behaves_like_spreadsheet",
+                serde_json::json!(false),
+            ),
+            (
+                "/visual_properties/overall_properties/rounded_corners",
+                serde_json::json!(false),
+            ),
+            (
+                "/visual_properties/overall_properties/writing_direction",
+                serde_json::json!("left_to_right"),
+            ),
+        ] {
+            if table.pointer(path) != Some(&expected) {
+                return Err(error(
+                    &format!("{location}{path}"),
+                    "explicit table policy differs",
+                ));
+            }
+        }
+        let body = &table["visual_properties"]["body_stroke_properties"];
+        for field in [
+            "horizontal_border_stroke",
+            "vertical_border_stroke",
+            "horizontal_stroke",
+            "vertical_stroke",
+        ] {
+            if body[field] != "empty" {
+                return Err(fail("explicit table policy requires empty region strokes"));
+            }
+        }
+        for field in [
+            "border_strokes_visible",
+            "horizontal_strokes_visible",
+            "vertical_strokes_visible",
+        ] {
+            if body[field] != true {
+                return Err(fail("explicit table policy requires enabled cell strokes"));
+            }
+        }
+        for (r, row) in rows.iter().enumerate() {
+            let at = format!("{location}/content/{r}");
+            let cells = row["cells"]
+                .as_array()
+                .ok_or_else(|| error(&at, "explicit cell count required"))?;
+            if cells.len() != columns.len() {
+                return Err(error(&at, "row cell count differs from columns"));
+            }
+            if row.get("row_index").is_some()
+                || row["kind"] != "body"
+                || row["visibility_state"] != "visible"
+            {
+                return Err(error(
+                    &at,
+                    "explicit table policy requires dense visible body rows",
+                ));
+            }
+            for (c, cell) in cells.iter().enumerate() {
+                let at = format!("{at}/cells/{c}");
+                self.assert_cell(cell, &at)?;
+                if c > 0 && cells[c - 1]["strokes"]["right"] != cell["strokes"]["left"] {
+                    return Err(error(&at, "shared edge differs between adjacent columns"));
+                }
+                if r > 0 && rows[r - 1]["cells"][c]["strokes"]["bottom"] != cell["strokes"]["top"] {
+                    return Err(error(&at, "shared edge differs between adjacent rows"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn assert_cell(&self, cell: &Value, location: &str) -> Result<()> {
+        let fail = |message: &str| error(location, message);
+        if cell.get("column_index").is_some() || cell.get("formula").is_some() {
+            return Err(fail("cells must be dense authored text without formulas"));
+        }
+        if cell["cell_format"] != serde_json::json!({"format_type":"text"}) {
+            return Err(fail("cell requires explicit text format"));
+        }
+        let props = &cell["cell_properties"];
+        if !props
+            .get("fill")
+            .is_some_and(|f| f.is_null() || explicit_rgba(&f["color"]))
+        {
+            return Err(fail("cell fill must be explicit color or null"));
+        }
+        for edge in ["left", "top", "right", "bottom"] {
+            if !props["padding"][edge]
+                .as_f64()
+                .is_some_and(|v| v.is_finite() && (0.0..=50_000_000.0).contains(&v))
+            {
+                return Err(fail("cell padding must be explicit on all four edges"));
+            }
+            // Measurement 2: Keynote enforces 2 pt horizontally; vertical
+            // padding has no minimum. Keep this oracle independent of emission.
+            if matches!(edge, "left" | "right") && props["padding"][edge].as_f64().unwrap() < 2.0 {
+                return Err(fail(
+                    "Measurement 2 requires horizontal padding of at least 2 pt",
+                ));
+            }
+            let stroke = &cell["strokes"][edge];
+            if stroke != "empty" {
+                let line = stroke
+                    .get("line")
+                    .ok_or_else(|| fail("cell stroke must be explicit on all four edges"))?;
+                if !line["width"]
+                    .as_f64()
+                    .is_some_and(|v| (0.25..=100.0).contains(&v))
+                {
+                    return Err(fail("cell stroke width out of range"));
+                }
+                if line["pattern"] != "solid" || !explicit_rgba(&line["color"]) {
+                    return Err(fail("cell stroke must have explicit solid color"));
+                }
+            }
+        }
+        if props["vertical_alignment"] != "top" {
+            return Err(fail("cell requires explicit top alignment"));
+        }
+        if props["text_wrap"] != true {
+            return Err(fail("cell requires explicit text wrapping"));
+        }
+        let base = cell["text_properties"]["preset_identifier"]
+            .as_str()
+            .ok_or_else(|| {
+                fail("cell requires explicit text_properties with a paragraph preset")
+            })?;
+        for field in [
+            "font_name",
+            "font_size",
+            "character_fill",
+            "bold",
+            "italic",
+            "tracking",
+        ] {
+            let property =
+                self.inherited_property(base, &format!("/character_properties/{field}"))?;
+            let explicit = property.is_some_and(|v| match field {
+                "font_name" => v.as_str().is_some_and(|v| !v.is_empty()),
+                "font_size" => v.as_f64().is_some_and(|v| v.is_finite() && v > 0.0),
+                "character_fill" => explicit_rgba(&v["color"]),
+                "bold" | "italic" => v.is_boolean(),
+                "tracking" => v.as_f64().is_some_and(f64::is_finite),
+                _ => unreachable!("closed character property list"),
+            });
+            if !explicit {
+                return Err(fail(
+                    "cell text preset must supply explicit root font and character properties",
+                ));
+            }
+        }
+        let paragraphs = cell
+            .pointer("/unformatted_value/rich_text/paragraphs")
+            .and_then(Value::as_array)
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| fail("cell requires explicit rich text paragraphs"))?;
+        let empty = cell["value"] == ""
+            && paragraphs.len() == 1
+            && paragraphs[0] == serde_json::json!({"contents":[]});
+        if !empty && paragraphs[0].get("style") != cell.get("text_properties") {
+            return Err(fail(
+                "cell text_properties must match the first inline paragraph style",
+            ));
+        }
+        let mut root = base;
+        while let Some(parent) = self.preset(root)?["parent_identifier"].as_str() {
+            root = parent;
+        }
+        let mut plain = Vec::new();
+        let mut labeled = false;
+        for (i, p) in paragraphs.iter().enumerate() {
+            let at = format!("{location}/unformatted_value/rich_text/paragraphs/{i}");
+            let label = self.assert_list_paragraph(p, &at)?;
+            if labeled && label.is_none() {
+                return Err(error(
+                    &at,
+                    "paragraph after a list must explicitly select a list-style preset",
+                ));
+            }
+            labeled = label == Some(true);
+            if !empty {
+                let style = p.get("style").ok_or_else(|| {
+                    error(&at, "cell paragraph requires an explicit inline style")
+                })?;
+                let mut id = string(&style["preset_identifier"], &at)?;
+                while id != root {
+                    id = self.preset(id)?["parent_identifier"]
+                        .as_str()
+                        .ok_or_else(|| {
+                            error(&at, "paragraph preset is not the cell root or a child")
+                        })?;
+                }
+            }
+            let contents = p["contents"]
+                .as_array()
+                .ok_or_else(|| error(&at, "rich text contents required"))?;
+            let text = contents
+                .iter()
+                .map(|c| {
+                    constituent_run(c)["string"]
+                        .as_str()
+                        .ok_or_else(|| error(&at, "rich text run string required"))
+                })
+                .collect::<Result<Vec<_>>>()?
+                .concat();
+            plain.push(text);
+        }
+        if cell["value"].as_str() != Some(plain.join("\n").as_str()) {
+            return Err(fail("cell value differs from rich text"));
+        }
+        Ok(())
     }
 
     fn assert_paint_shapes(&self) -> Result<()> {

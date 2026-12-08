@@ -3,7 +3,6 @@
 use std::{fmt, sync::Arc};
 
 use crate::pptx::{
-    capture::CaptureDiagnostic,
     design::{DesignInput, LayoutId, Name, PlaceholderContent, PngBytes, Rect},
     layout::PageOverrides,
     measure::MeasurementLocation,
@@ -15,7 +14,7 @@ use super::{
         FramePt, InvalidValue, PlaceholderDefinition, PlaceholderInfo, PlaceholderKind, SizePt,
     },
     package::{DataRef, LayoutRef, MediaKind, Package, PackageError, PlaceholderRef},
-    slide::{DeckEmitter, PageScope},
+    slide::{DeckEmitter, Emission, PageScope},
     text::{points_from_emu, TextPresets},
 };
 
@@ -23,7 +22,6 @@ type EmissionPage<'layout, 'input, 'package> = (
     &'layout BoundLayout<'package>,
     &'input PageOverrides<Arc<NativeImage>>,
 );
-type Emission = (Vec<u8>, Vec<CaptureDiagnostic>);
 
 /// Compose package construction and diagnostics around one sealed input.
 pub(super) fn emit<'input, E>(
@@ -40,7 +38,7 @@ where
 {
     let input = images.emission_input();
     let size = input.design().slide_size();
-    let (bytes, diagnostics) = Package::build(
+    let (bytes, diagnostics, keynote_diagnostics) = Package::build(
         SizePt::new(
             f64::from(size.width()) / 12700.0,
             f64::from(size.height()) / 12700.0,
@@ -61,7 +59,11 @@ where
             emit(DeckEmitter::new(package, input.design(), scope), &mut pages)
         },
     )?;
-    Ok((bytes, input.diagnostics_with(diagnostics)))
+    Ok((
+        bytes,
+        input.diagnostics_with(diagnostics),
+        keynote_diagnostics,
+    ))
 }
 
 #[derive(Debug)]
@@ -159,13 +161,9 @@ impl<'package> LayoutBindings<'package> {
                 let handle = match styles {
                     Some(styles) => {
                         let presets = TextPresets::register(package.registrations(), styles);
-                        let handle = package.add_text_placeholder(
-                            reference,
-                            presets.textbox,
-                            frame,
-                            info,
-                            tag,
-                        )?;
+                        let textbox = presets.textbox(package.registrations());
+                        let handle =
+                            package.add_text_placeholder(reference, textbox, frame, info, tag)?;
                         text_presets.push((placeholder.name.clone(), handle, presets));
                         handle
                     }

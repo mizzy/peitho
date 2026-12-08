@@ -14,9 +14,11 @@ use crate::pptx::{
 };
 
 use super::{
+    diagnostic::{CellPaddingCollector, KeynoteDiagnostic},
     layout::{self, BoundLayout, LayoutError},
     model::{
-        CharacterFill, Color, FramePt, InvalidValue, PaintShape, RgbColor, ShapePath, Stroke, Text,
+        CharacterFill, Color, FramePt, InvalidValue, PaintShape, RgbColor, ShapePath, Stroke,
+        Table, TableCell, Text,
     },
     package::{DataRef, MediaKind, Package, PackageError, PlaceholderRef, SlideWriter},
     text::{self, TextPresets, UnsupportedContent},
@@ -27,6 +29,8 @@ pub(super) enum PageScope {
     Text,
     Attachment,
 }
+
+pub(super) type Emission = (Vec<u8>, Vec<CaptureDiagnostic>, Vec<KeynoteDiagnostic>);
 
 #[derive(Debug)]
 pub enum PageEmissionError {
@@ -144,6 +148,7 @@ pub(super) fn fragment_shapes<C>(
 }
 
 enum PageObject<'package> {
+    Table(Table<'package>),
     Text {
         placeholder: Option<PlaceholderRef<'package>>,
         frame: Option<FramePt>,
@@ -179,6 +184,7 @@ pub(super) struct DeckEmitter<'design, 'package> {
     root_preset: Option<TextPresets<'package>>,
     scope: PageScope,
     diagnostics: Vec<CaptureDiagnostic>,
+    keynote_diagnostics: Vec<KeynoteDiagnostic>,
 }
 
 impl<'design, 'package> DeckEmitter<'design, 'package> {
@@ -193,11 +199,23 @@ impl<'design, 'package> DeckEmitter<'design, 'package> {
             root_preset: None,
             scope,
             diagnostics: Vec::new(),
+            keynote_diagnostics: Vec::new(),
         }
     }
 
-    pub(super) fn finish(self) -> Result<(Vec<u8>, Vec<CaptureDiagnostic>), PackageError> {
-        Ok((self.package.finish()?, self.diagnostics))
+    pub(super) fn take_keynote_diagnostics(&mut self) -> Vec<KeynoteDiagnostic> {
+        // Task 15 wraps shared facts in KeyxDiagnostic::Shared, renders these
+        // Keynote-only facts, and merges/deduplicates by logical location and kind.
+        std::mem::take(&mut self.keynote_diagnostics)
+    }
+
+    pub(super) fn finish(mut self) -> Result<Emission, PackageError> {
+        let keynote_diagnostics = self.take_keynote_diagnostics();
+        Ok((
+            self.package.finish()?,
+            self.diagnostics,
+            keynote_diagnostics,
+        ))
     }
 
     pub(super) fn emit(
@@ -324,11 +342,83 @@ impl<'design, 'package> DeckEmitter<'design, 'package> {
                                     },
                                 ));
                             }
-                            ContentOverrides::Table { .. } => {
-                                return Err(PageEmissionError::UnsupportedContent {
-                                    location: fragment.location().clone(),
-                                    content: "tables (task 9)".into(),
-                                });
+                            ContentOverrides::Table { frame, table } => {
+                                if self.root_preset.is_none() {
+                                    self.root_preset = Some(TextPresets::cells(
+                                        registrations,
+                                        self.design.root_style(),
+                                    ));
+                                }
+                                let presets = self
+                                    .root_preset
+                                    .as_ref()
+                                    .expect("table registered root defaults");
+                                let reject =
+                                    |content: String| PageEmissionError::UnsupportedContent {
+                                        location: fragment.location().clone(),
+                                        content,
+                                    };
+                                let mut rows = Vec::new();
+                                let mut padding_diagnostics = CellPaddingCollector::new(
+                                    fragment.location(),
+                                    &mut self.keynote_diagnostics,
+                                );
+                                for (r, row) in table.rows().iter().enumerate() {
+                                    let mut cells = Vec::new();
+                                    for (c, cell) in row.cells().iter().enumerate() {
+                                        let context = |message| {
+                                            reject(format!(
+                                                "table cell (task 9), row {} column {}: {message}",
+                                                r + 1,
+                                                c + 1
+                                            ))
+                                        };
+                                        let text = text::emit_cell(
+                                            registrations,
+                                            presets,
+                                            cell,
+                                            fragment.location(),
+                                            &mut self.diagnostics,
+                                        )
+                                        .map_err(|e| context(e.content))?;
+                                        let strokes = cell
+                                            .borders()
+                                            .each_ref()
+                                            .map(|b| Stroke::from_border(b.as_ref()));
+                                        let [left, top, right, bottom] = strokes;
+                                        let stroke_error = |e: InvalidValue| context(e.to_string());
+                                        let strokes = [
+                                            left.map_err(stroke_error)?,
+                                            top.map_err(stroke_error)?,
+                                            right.map_err(stroke_error)?,
+                                            bottom.map_err(stroke_error)?,
+                                        ];
+                                        cells.push(TableCell::new(
+                                            text,
+                                            cell.padding(),
+                                            cell.fill().map(|v| CharacterFill {
+                                                color: Color::Rgba(RgbColor::from_checked(v)),
+                                            }),
+                                            strokes,
+                                            r + 1,
+                                            c + 1,
+                                            &mut padding_diagnostics,
+                                        ));
+                                    }
+                                    rows.push((text::points_from_emu(row.height().get()), cells));
+                                }
+                                let table = Table::new(
+                                    layout::frame(*frame)?,
+                                    table
+                                        .columns()
+                                        .iter()
+                                        .map(|w| text::points_from_emu(w.get()))
+                                        .collect(),
+                                    rows,
+                                )
+                                .map_err(|e| reject(e.to_string()))?;
+                                objects
+                                    .push((fragment.location().clone(), PageObject::Table(table)));
                             }
                             ContentOverrides::Raster { .. } => {
                                 return Err(PageEmissionError::UnsupportedContent {
@@ -357,6 +447,7 @@ fn fill_object<'package>(
         source: Box::new(source),
     };
     match object {
+        PageObject::Table(table) => slide.add_table(table),
         PageObject::Text {
             placeholder: Some(placeholder),
             frame,
@@ -439,7 +530,7 @@ mod tests {
             let wrong = PageObject::Text {
                 placeholder: Some(placeholder),
                 frame: None,
-                text: Text::single(text_preset, "wrong kind"),
+                text: Text::single(text_preset, "wrong kind").unwrap(),
             };
             let error = fill_object(&mut own, &location, wrong).unwrap_err();
             assert!(
