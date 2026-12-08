@@ -280,6 +280,10 @@ impl std::error::Error for InvalidImageBytes {
 }
 
 impl ImageBytes {
+    pub(crate) fn emission_input(&self) -> EmissionInput<'_> {
+        EmissionInput { images: self }
+    }
+
     pub fn load(
         capture: &capture::PlannedCapture<'_>,
         read: impl FnMut(&crate::ResolvedImagePath) -> std::io::Result<Vec<u8>>,
@@ -326,6 +330,40 @@ impl ImageBytes {
             .map(|page| page.load_images(&mut load))
             .collect::<Result<_, _>>()?;
         Ok(Self { derived, pages })
+    }
+}
+
+pub(crate) struct EmissionInput<'a> {
+    images: &'a ImageBytes,
+}
+
+impl<'a> EmissionInput<'a> {
+    pub(crate) fn design(&self) -> &'a design::DesignInput {
+        self.images.derived.design()
+    }
+
+    pub(crate) fn pages(
+        &self,
+    ) -> impl ExactSizeIterator<
+        Item = (
+            design::LayoutId,
+            &'a layout::PageOverrides<std::sync::Arc<NativeImage>>,
+        ),
+    > {
+        self.images
+            .pages
+            .iter()
+            .map(|page| (page.layout_id(), page))
+    }
+
+    pub(crate) fn diagnostics_with(
+        &self,
+        emission: Vec<capture::CaptureDiagnostic>,
+    ) -> Vec<capture::CaptureDiagnostic> {
+        let mut diagnostics = self.images.derived.diagnostics().to_vec();
+        diagnostics.extend(emission);
+        capture::deduplicate_diagnostics(&mut diagnostics);
+        diagnostics
     }
 }
 
@@ -387,9 +425,9 @@ pub fn build(images: &ImageBytes) -> Result<PptxOutput, PackageBuildError> {
                     .map_err(PackageBuildError::Slide)?;
             }
             let bytes = package.finish().map_err(PackageBuildError::Package)?;
-            let mut diagnostics = derived.diagnostics().to_vec();
-            diagnostics.extend(emitter.into_diagnostics());
-            capture::deduplicate_diagnostics(&mut diagnostics);
+            let diagnostics = images
+                .emission_input()
+                .diagnostics_with(emitter.into_diagnostics());
             Ok(PptxOutput { bytes, diagnostics })
         };
         Ok(build())

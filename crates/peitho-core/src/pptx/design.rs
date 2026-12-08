@@ -130,6 +130,10 @@ impl RgbColor {
         self.3
     }
 
+    pub(crate) fn channels(self) -> [u8; 3] {
+        [self.0, self.1, self.2]
+    }
+
     /// Composite a checked measured colour once at the opaque scheme boundary.
     pub fn over(self, background: OpaqueColor) -> OpaqueColor {
         let alpha = self.3.get();

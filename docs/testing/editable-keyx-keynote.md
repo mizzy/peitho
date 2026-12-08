@@ -201,6 +201,33 @@ the development Mac (not committed). The probes were hand-edited copies of the
 minimal package; the generated probes recorded under Task 3 below apply the
 same edits.
 
+## Task 4: layouts and placeholders follow
+
+Generate and open the layout-binding package:
+
+```sh
+KEYX_ARTIFACT_DIR=.screenshots/keyx \
+  cargo test -p peitho --test export_keyx keyx_layout_binding -- --exact --nocapture
+scripts/keyx-keynote-check.sh open .screenshots/keyx/layouts.keyx .screenshots/keyx/layouts-open
+```
+
+Then, on a copy with a name of its own:
+
+1. Record every layout item and slide item (position, size, text, font, size,
+   colour).
+2. In layout `ordered`, move every placeholder and change its text font, size
+   and colour. In `clash`, move the defined body and the tagged `body`
+   placeholder to different places.
+3. Check existing slides: placeholders without their own geometry follow the
+   move; placeholders with their own geometry keep it; text style follows;
+   user objects and slides on other layouts do not change.
+4. Add a slide from each edited layout and record its items.
+5. Replace the tagged image on the new slide and record its frame.
+
+Editing a document Keynote imported makes Keynote autosave it as a `.key` in
+its own documents folder (iCloud when that is on). Close the copy without
+saving and remove that file afterwards.
+
 ## Run record
 
 ### Task 1: minimal package
@@ -335,3 +362,24 @@ Not done:
   in one status-4 run; `warnings-window.png` has not been seen).
 - An operation timeout or export failure, and cleanup after it.
 - The English UI.
+
+### Task 4: layout binding (Measurement 4)
+
+2026-12-08, macOS 27.2.1, Keynote 16.0, Japanese UI. Package `layouts.keyx`,
+SHA-256 `8ffffa726a9b899918e705a52d5f77024a088237a986c27aed1f63ecf04ada80`.
+
+- `open` returned 0: five slides, four layouts (`ordered`, `untitled`, `twin`,
+  `clash`), the no-warnings line.
+- Steps 1–5 above were done through Keynote's scripting interface, not by
+  hand in the layout editor. The observed values are in the plan's Task 4
+  **Measured** table. In short: defined title, defined body, tagged text and
+  tagged image all followed their layout on the existing slide and on a new
+  slide; per-slide geometry was kept; user objects and other layouts did not
+  move; a tagged placeholder named `body` stayed distinct from the defined
+  body; a replaced tagged image kept the placeholder's frame.
+- On a new slide the tagged text placeholder holds the layout's text as real
+  text.
+- Keynote autosaved the edited import into its iCloud documents folder; the
+  file was moved out and the copy closed without saving.
+- Not done: the same edits by hand in the layout editor; slot names equal to
+  Keynote's other predefined placeholder kinds.

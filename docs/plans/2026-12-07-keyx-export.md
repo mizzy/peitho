@@ -249,6 +249,35 @@ for (source_id, page) in input.pages() {
 
 **Measurement 4, inside this task:** Use generated title/body/tagged-text/tagged-image probe objects. Move each layout placeholder, change text font/size/color, and create a new slide from the layout. Record existing-slide and new-slide results, including tagged image replacement behavior. Verify attachment by observed edits, not repeated geometry. Keep decision 8's mapping; a failed follow test blocks the mapping until its cause is resolved. Record results here and in checklist checks 3–5. This probe establishes attachment; Task 10 measures full picture painting.
 
+**As built** — differences from the sketch above:
+
+- `LayoutBindings::get` does not exist, and `register` is private to `keyx::layout`: `emit` registers the layouts itself and yields `(&BoundLayout, page)` pairs, so a `LayoutId` from another derivation cannot be looked up and there is no missing-layout error.
+- `pptx::build` now calls `EmissionInput::diagnostics_with` instead of repeating "derived, then emission, then deduplicate", so that rule has one definition. This is the only edit to existing PPTX code; the package bytes and diagnostics are unchanged.
+- The two attested files carry no `cfg`: `keyx::{model, package, layout}` compile in every configuration behind a dead-code allowance in `keyx/mod.rs`, which a later task removes when the command uses them. Only `test_support` stays behind `keyx-test-support`.
+- `Package::add_data_resource` deduplicates by kind and bytes.
+- The independent checker, not one test, requires every placeholder object of a slide to match exactly one object of that slide's layout, and every user object to carry no placeholder information.
+- The fixture has a fourth layout, `clash` (text slots `zeta`, `body`, no title), for the name-clash measurement below.
+- `emit_layout_probe` in `test_support` walks a page's groups the way `pptx/slide.rs` does. It is a probe: the production walk of the slide task replaces and deletes it. Two probe choices currently live in `keyx::layout::emit`/`register`, not in `test_support`, and are not part of decision 8: `emit` takes a sample PNG, registers it even when no layout has a picture placeholder, and gives it to every tagged image placeholder; and every text placeholder's layout text, the defined title's included, is its slot name. The slide and picture tasks replace both.
+- `cargo test -p peitho-core --doc` runs no Keynote doctest (they need `keyx-test-support`); `cargo test --workspace` runs them.
+
+**Measured** — Measurement 4, 2026-12-08, Keynote 16.0 (macOS 27.2.1, Japanese UI), package `layouts.keyx` SHA-256 `8ffffa726a9b899918e705a52d5f77024a088237a986c27aed1f63ecf04ada80`. Method: a scratch copy opened in Keynote; layout items edited and slides added through Keynote's scripting interface (not the layout editor UI); every item's position, size, font, size and colour read back before and after; slide images exported and looked at. `scripts/keyx-keynote-check.sh open` on the same package returned 0 (no warnings).
+
+Edits: every item of layout `ordered` moved by (+60, +40) and its text set to Courier 30 pt red; in `clash` the defined body moved to (300, 200) and the tagged `body` placeholder moved to (500, 400) and set to 40 pt.
+
+| Object | Result |
+|---|---|
+| Slide 1 (`ordered`, no overrides): title, body, first image, tagged text `alpha` | all four took the new position and the new font, size and colour |
+| Slide 1: the later text group and the second image (user objects) | unchanged |
+| Slide 3 (`ordered`, title and first image carry their own position) | title stayed at (42, 60) and the image at (537, 150); title text took the new font, size and colour; body and `alpha` followed fully |
+| Slides on `untitled` and `twin` | unchanged, as were those layouts |
+| Slide 5 (`clash`) | the defined body moved to (300, 200) and kept 18.38 pt; the tagged `body` placeholder moved to (500, 400) and became 40 pt: Keynote keeps a tagged placeholder named `body` distinct from the defined body |
+| New slide from `ordered` | four items at the edited layout positions with the edited text style: empty title, empty body, the image placeholder with the layout's sample image, and the tagged text placeholder |
+| New slide: tagged text placeholder | contains the layout text (`alpha`) as real text, drawn in full colour on the exported slide image; the defined title and body are empty |
+| New slide: tagged image replaced with a 300 × 300 PNG | the image kept the placeholder's position and 90 × 45 size |
+| New slide from `clash` | empty defined body at (300, 200); tagged placeholder at (500, 400), 40 pt, containing `body` |
+
+Selected mapping: decision 8 as specified; attachment is confirmed for the defined title, the defined body, tagged text and tagged image, on existing and new slides. Consequence for the slide task: whatever text a tagged text placeholder has in the layout appears as content on every new slide made from it, so the production emitter must choose that text deliberately (the probe uses the slot name). Not measured: the same edits made by hand in the layout editor; how the replacement image is cropped or scaled inside the frame (Task 10); slot names equal to Keynote's other predefined kinds (`object`, `slide_number`); a picture slot named `title`, which becomes a tagged `title` placeholder. Side effect seen: after the scripted edits Keynote autosaved the imported document as a `.key` in its iCloud documents folder; it was moved out afterwards. Artifacts: `.screenshots/keyx/m4/` (before/after item lists, slide images, the edited `.key`).
+
 **Verification:**
 
 ```sh
