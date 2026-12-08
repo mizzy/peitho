@@ -11,13 +11,14 @@ use zip::ZipArchive;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 type Targets = BTreeMap<String, String>;
+type StyleNames = BTreeMap<String, Vec<String>>;
 
 struct References {
     presets: Targets,
     layout_ids: Targets,
     layout_names: Targets,
-    paragraph_style_names: Targets,
-    list_style_names: Targets,
+    paragraph_style_names: StyleNames,
+    list_style_names: StyleNames,
 }
 
 pub struct KeyxPackage {
@@ -59,8 +60,8 @@ fn target(targets: &mut Targets, name: &str, location: String) -> Result<()> {
     Ok(())
 }
 
-fn style_names(main: &Value, collection: &str) -> Result<Targets> {
-    let mut names = Targets::new();
+fn style_names(main: &Value, collection: &str) -> Result<StyleNames> {
+    let mut names = StyleNames::new();
     let location = format!("main.json#/stylesheet/{collection}");
     if let Some(styles) = main.pointer(&format!("/stylesheet/{collection}")) {
         let styles = styles
@@ -69,7 +70,10 @@ fn style_names(main: &Value, collection: &str) -> Result<Targets> {
         for (index, style) in styles.iter().enumerate() {
             if let Some(name) = style.get("name") {
                 let location = format!("{location}/{index}/name");
-                target(&mut names, string(name, &location)?, location)?;
+                names
+                    .entry(string(name, &location)?.to_owned())
+                    .or_default()
+                    .push(location);
             }
         }
     }
@@ -122,6 +126,7 @@ impl KeyxPackage {
         let mut zip = ZipArchive::new(Cursor::new(bytes))?;
         check_directory(bytes, zip.central_directory_start(), zip.len())?;
         let mut entries = BTreeMap::new();
+        let mut resource_names = Targets::new();
         for index in 0..zip.len() {
             let mut file = zip.by_index(index)?;
             let name = file.name().to_owned();
@@ -139,6 +144,13 @@ impl KeyxPackage {
                     format!("invalid package path {name:?}; resources must be flat"),
                 ));
             }
+            if name.starts_with("Data/") && name != "Data/" {
+                target(
+                    &mut resource_names,
+                    &name.to_ascii_lowercase(),
+                    location.clone(),
+                )?;
+            }
             let mut content = Vec::new();
             file.read_to_end(&mut content)?;
             entries.insert(name, content);
@@ -149,10 +161,17 @@ impl KeyxPackage {
                 .ok_or_else(|| error("archive#", format!("missing {name}")))?;
             serde_json::from_slice(bytes).map_err(|e| error(&format!("{name}#"), e))
         };
+        let manifest = document("manifest.json")?;
+        if manifest != serde_json::json!({"package_version": "1.0"}) {
+            return Err(error(
+                "manifest.json#",
+                "expected only package_version = \"1.0\"",
+            ));
+        }
         Ok(Self {
             main: document("main.json")?,
             presets: document("presets.json")?,
-            manifest: document("manifest.json")?,
+            manifest,
             entries,
         })
     }
@@ -282,13 +301,25 @@ impl KeyxPackage {
                             } else {
                                 &references.list_style_names
                             };
-                            if !references.presets.contains_key(reference)
-                                && !names.contains_key(reference)
-                            {
-                                return Err(error(
-                                    &location,
-                                    format!("missing style target {reference:?}"),
-                                ));
+                            if !references.presets.contains_key(reference) {
+                                match names.get(reference) {
+                                    None => {
+                                        return Err(error(
+                                            &location,
+                                            format!("missing style target {reference:?}"),
+                                        ))
+                                    }
+                                    Some(matches) if matches.len() > 1 => {
+                                        return Err(error(
+                                            &location,
+                                            format!(
+                                            "ambiguous style name {reference:?}, declared at {}",
+                                            matches.join(", "),
+                                        ),
+                                        ));
+                                    }
+                                    Some(_) => {}
+                                }
                             }
                         }
                         "layout" => {
@@ -361,18 +392,32 @@ mod tests {
     }
 
     fn archive(main: Value, presets: Value, extras: &[(&str, &[u8])]) -> Vec<u8> {
+        archive_with_manifest(main, presets, json!({"package_version": "1.0"}), extras)
+    }
+
+    fn archive_with_manifest(
+        main: Value,
+        presets: Value,
+        manifest: Value,
+        extras: &[(&str, &[u8])],
+    ) -> Vec<u8> {
         let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
         for (name, bytes) in [
             ("main.json", serde_json::to_vec(&main).unwrap()),
             ("presets.json", serde_json::to_vec(&presets).unwrap()),
-            ("manifest.json", br#"{"package_version":"1.0"}"#.to_vec()),
+            ("manifest.json", serde_json::to_vec(&manifest).unwrap()),
         ] {
             zip.start_file(name, SimpleFileOptions::default()).unwrap();
             zip.write_all(&bytes).unwrap();
         }
         for (name, bytes) in extras {
-            zip.start_file(*name, SimpleFileOptions::default()).unwrap();
-            zip.write_all(bytes).unwrap();
+            if name.ends_with('/') {
+                zip.add_directory(*name, SimpleFileOptions::default())
+                    .unwrap();
+            } else {
+                zip.start_file(*name, SimpleFileOptions::default()).unwrap();
+                zip.write_all(bytes).unwrap();
+            }
         }
         zip.finish().unwrap().into_inner()
     }
@@ -513,17 +558,129 @@ mod tests {
     }
 
     #[test]
-    fn keyx_checker_rejects_duplicate_style_names() {
+    fn keyx_checker_accepts_duplicate_style_names_without_by_name_references() {
         let (mut main, presets) = documents();
-        main["stylesheet"] = json!({"list_styles": [
-            {"name": "Plain", "properties": {}},
-            {"name": "Plain", "properties": {}}
-        ]});
+        main["stylesheet"] = json!({
+            "paragraph_styles": [{"name": "Shared", "properties": {}}, {"name": "Shared", "properties": {}}],
+            "list_styles": [{"name": "Shared", "properties": {}}, {"name": "Shared", "properties": {}}]
+        });
+        KeyxPackage::read(&archive(main, presets, &[]))
+            .unwrap()
+            .assert_all_references_resolve()
+            .unwrap();
+    }
+
+    #[test]
+    fn keyx_checker_rejects_ambiguous_by_name_style_references() {
+        for (field, collection) in [
+            ("following_style", "paragraph_styles"),
+            ("list_style", "list_styles"),
+        ] {
+            let (mut main, _) = documents();
+            main["stylesheet"] = json!({collection: [
+                {"name": "Shared", "properties": {}},
+                {"name": "Shared", "properties": {}}
+            ]});
+            let properties = serde_json::Map::from_iter([(field.to_owned(), json!("Shared"))]);
+            rejection(
+                main,
+                json!([{"identifier": "p", "properties": properties}]),
+                &format!("presets.json#/0/properties/{field}"),
+                "ambiguous",
+            );
+        }
+    }
+
+    #[test]
+    fn keyx_checker_resolves_style_preset_identifiers_before_names() {
+        let (mut main, _) = documents();
+        main["stylesheet"] = json!({
+            "paragraph_styles": [{"name": "style-id", "properties": {}}, {"name": "style-id", "properties": {}}],
+            "list_styles": [{"name": "style-id", "properties": {}}, {"name": "style-id", "properties": {}}]
+        });
+        let presets = json!([
+            {"identifier": "style-id", "properties": {}},
+            {"identifier": "p", "properties": {"following_style": "style-id", "list_style": "style-id"}}
+        ]);
+        KeyxPackage::read(&archive(main, presets, &[]))
+            .unwrap()
+            .assert_all_references_resolve()
+            .unwrap();
+    }
+
+    #[test]
+    fn keyx_checker_rejects_case_colliding_resource_entries() {
+        let (main, presets) = documents();
+        let error = KeyxPackage::read(&archive(
+            main,
+            presets,
+            &[("Data/image.png", b"first"), ("Data/IMAGE.PNG", b"second")],
+        ))
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(error.contains("archive#/entries/4"), "{error}");
+        assert!(error.contains("duplicate"), "{error}");
+    }
+
+    #[test]
+    fn keyx_checker_rejects_unsupported_manifest_version() {
+        let (main, presets) = documents();
+        let error = KeyxPackage::read(&archive_with_manifest(
+            main,
+            presets,
+            json!({"package_version": "2.0"}),
+            &[],
+        ))
+        .and_then(|p| p.assert_all_references_resolve())
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("manifest.json#"), "{error}");
+    }
+
+    #[test]
+    fn keyx_checker_rejects_extra_manifest_keys() {
+        let (main, presets) = documents();
+        let error = KeyxPackage::read(&archive_with_manifest(
+            main,
+            presets,
+            json!({"package_version": "1.0", "extra": true}),
+            &[],
+        ))
+        .and_then(|p| p.assert_all_references_resolve())
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("manifest.json#"), "{error}");
+    }
+
+    #[test]
+    fn keyx_checker_accepts_an_explicit_data_directory_entry() {
+        let (main, presets) = documents();
+        KeyxPackage::read(&archive(main, presets, &[("Data/", b"")]))
+            .unwrap()
+            .assert_all_references_resolve()
+            .unwrap();
+    }
+
+    #[test]
+    fn keyx_checker_rejects_control_characters_in_resource_names() {
+        let (mut main, presets) = documents();
+        let error = KeyxPackage::read(&archive(
+            main.clone(),
+            presets.clone(),
+            &[("Data/line\nbreak.png", b"x")],
+        ))
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(error.contains("archive#/entries/3"), "{error}");
+        assert!(error.contains("path"), "{error}");
+        main["slides"][0]["resource"] = json!({"indirect": {"filename": "line\nbreak.png"}});
         rejection(
             main,
             presets,
-            "main.json#/stylesheet/list_styles/1/name",
-            "duplicate",
+            "main.json#/slides/0/resource/indirect/filename",
+            "resource path",
         );
     }
 

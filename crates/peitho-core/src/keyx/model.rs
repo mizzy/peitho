@@ -317,6 +317,9 @@ pub(super) struct PlaceholderDefinition {
 #[serde(rename_all = "snake_case")]
 pub(super) enum PlaceholderKind {
     Title,
+    // Unit tests exercise collision rules before a body emitter exists.
+    #[cfg(test)]
+    Body,
 }
 
 #[derive(Clone, Serialize)]

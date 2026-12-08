@@ -1,7 +1,7 @@
 //! Registration is the only source of identities and their wire spelling.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt,
     io::{Cursor, Write},
     marker::PhantomData,
@@ -46,8 +46,22 @@ pub struct PresetRef<'package, K> {
 }
 
 #[derive(Clone, Copy, Debug)]
+pub enum MediaKind {
+    Png,
+}
+
+impl MediaKind {
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 pub struct DataRef<'package> {
     index: usize,
+    kind: MediaKind,
     brand: Brand<'package>,
 }
 
@@ -83,7 +97,11 @@ pub(super) fn serialize_preset_ref<S: Serializer, K>(
 }
 
 fn data_filename(reference: DataRef<'_>) -> String {
-    format!("resource-{}.png", reference.index + 1)
+    format!(
+        "resource-{}.{}",
+        reference.index + 1,
+        reference.kind.extension()
+    )
 }
 
 pub(super) fn serialize_data_ref<S: Serializer>(
@@ -279,7 +297,14 @@ impl<'package> Package<'package> {
         frame: FramePt,
     ) -> Result<PlaceholderRef<'package>, PackageError> {
         let contents = &mut self.main.theme.slide_layouts[layout.index].contents;
-        if !contents.is_empty() {
+        if contents.iter().any(|object| {
+            matches!(
+                &object.placeholder_info,
+                PlaceholderInfo::Defined(PlaceholderDefinition {
+                    kind: PlaceholderKind::Title
+                })
+            )
+        }) {
             return Err(PackageError::DuplicateTitlePlaceholder);
         }
         let reference = PlaceholderRef {
@@ -310,13 +335,15 @@ impl<'package> Package<'package> {
         SlideWriter {
             slide: &mut self.main.slides[index],
             layouts: &self.main.theme.slide_layouts,
+            filled_placeholders: BTreeSet::new(),
         }
     }
 
     /// Container probe seam; image validation belongs to the later picture emitter.
-    pub fn add_png_resource(&mut self, bytes: Vec<u8>) -> DataRef<'package> {
+    pub fn add_data_resource(&mut self, kind: MediaKind, bytes: Vec<u8>) -> DataRef<'package> {
         let reference = DataRef {
             index: self.data.len(),
+            kind,
             brand: PhantomData,
         };
         self.data.push(RegisteredData { reference, bytes });
@@ -332,8 +359,8 @@ impl<'package> Package<'package> {
         });
     }
 
-    /// Same metadata and deflate level as the PPTX writer. Keynote writes the
-    /// three JSON documents first, followed by resources sorted by filename.
+    /// Same metadata and deflate level as the PPTX writer. JSON-first order
+    /// matches Keynote; sorting resources by filename is Peitho's determinism choice.
     pub fn finish(self) -> Result<Vec<u8>, PackageError> {
         if self.main.slides.is_empty() {
             return Err(PackageError::NoSlides);
@@ -378,6 +405,7 @@ impl<'package> Package<'package> {
 pub struct SlideWriter<'writer, 'package> {
     slide: &'writer mut Slide<'package>,
     layouts: &'writer [SlideLayout<'package>],
+    filled_placeholders: BTreeSet<usize>,
 }
 
 impl<'package> SlideWriter<'_, 'package> {
@@ -389,13 +417,14 @@ impl<'package> SlideWriter<'_, 'package> {
         if placeholder.layout != self.slide.layout {
             return Err(PackageError::ForeignLayoutPlaceholder);
         }
-        if !self.slide.contents.is_empty() {
+        if self.filled_placeholders.contains(&placeholder.index) {
             return Err(PackageError::PlaceholderAlreadyFilled);
         }
         let mut object = self.layouts[placeholder.layout.index].contents[placeholder.index].clone();
         let CanvasObject::Textbox(textbox) = &mut object.object;
         textbox.text = Text::single(text);
         self.slide.contents.push(object);
+        self.filled_placeholders.insert(placeholder.index);
         Ok(())
     }
 }
@@ -522,6 +551,91 @@ mod tests {
     }
 
     #[test]
+    fn keyx_title_registration_checks_the_placeholder_kind() {
+        Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
+            let paragraph = p.add_paragraph_preset(title_style());
+            let textbox = p.add_textbox_preset(paragraph, TextLayout::new(0.0, false).unwrap());
+            let layout = p.add_layout("minimal").unwrap();
+            let frame = FramePt::new(54.0, 48.0, 852.0, 44.0).unwrap();
+            let body = p.add_title_placeholder(layout, textbox, frame).unwrap();
+            let PlaceholderInfo::Defined(info) =
+                &mut p.main.theme.slide_layouts[layout.index].contents[body.index].placeholder_info;
+            info.kind = PlaceholderKind::Body;
+            let title = p
+                .add_title_placeholder(layout, textbox, frame)
+                .expect("a body placeholder must not prevent registering a title");
+            assert_ne!(body.index, title.index);
+            assert!(matches!(
+                p.add_title_placeholder(layout, textbox, frame),
+                Err(PackageError::DuplicateTitlePlaceholder)
+            ));
+            assert_eq!(p.main.theme.slide_layouts[layout.index].contents.len(), 2);
+        });
+    }
+
+    #[test]
+    fn keyx_slide_fills_each_placeholder_once_independently() {
+        Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
+            let paragraph = p.add_paragraph_preset(title_style());
+            let textbox = p.add_textbox_preset(paragraph, TextLayout::new(0.0, false).unwrap());
+            let layout = p.add_layout("minimal").unwrap();
+            let frame = FramePt::new(54.0, 48.0, 852.0, 44.0).unwrap();
+            let body = p.add_title_placeholder(layout, textbox, frame).unwrap();
+            let PlaceholderInfo::Defined(info) =
+                &mut p.main.theme.slide_layouts[layout.index].contents[body.index].placeholder_info;
+            info.kind = PlaceholderKind::Body;
+            let title = p.add_title_placeholder(layout, textbox, frame).unwrap();
+            let mut slide = p.add_slide(layout);
+            slide.fill_text(body, "Body").unwrap();
+            slide
+                .fill_text(title, "A different title")
+                .expect("filling another placeholder must not block the title");
+            for placeholder in [body, title] {
+                assert!(matches!(
+                    slide.fill_text(placeholder, "Again"),
+                    Err(PackageError::PlaceholderAlreadyFilled)
+                ));
+            }
+            p.add_slide(layout).fill_text(title, "Next slide").unwrap();
+            assert_eq!(p.main.slides[0].contents.len(), 2);
+            assert_eq!(p.main.slides[1].contents.len(), 1);
+        });
+    }
+
+    #[test]
+    fn keyx_fill_text_changes_the_slide_but_keeps_the_layout_prompt() {
+        let bytes = Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
+            let paragraph = p.add_paragraph_preset(title_style());
+            let textbox = p.add_textbox_preset(paragraph, TextLayout::new(0.0, false).unwrap());
+            let layout = p.add_layout("minimal").unwrap();
+            let title = p
+                .add_title_placeholder(
+                    layout,
+                    textbox,
+                    FramePt::new(54.0, 48.0, 852.0, 44.0).unwrap(),
+                )
+                .unwrap();
+            p.add_slide(layout)
+                .fill_text(title, "A different title")
+                .unwrap();
+            p.finish().unwrap()
+        });
+        let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let main: serde_json::Value =
+            serde_json::from_reader(zip.by_name("main.json").unwrap()).unwrap();
+        assert_eq!(
+            main["theme"]["slide_layouts"][0]["contents"][0]["object"]["textbox"]["text"]
+                ["paragraphs"][0]["contents"][0]["run"]["string"],
+            "Title"
+        );
+        assert_eq!(
+            main["slides"][0]["contents"][0]["object"]["textbox"]["text"]["paragraphs"][0]
+                ["contents"][0]["run"]["string"],
+            "A different title"
+        );
+    }
+
+    #[test]
     fn keyx_cannot_finish_without_a_slide() {
         let result = Package::build(SizePt::new(960.0, 540.0).unwrap(), |p| p.finish());
         assert!(matches!(result, Err(PackageError::NoSlides)));
@@ -555,7 +669,6 @@ mod tests {
         assert!(main["theme"]["slide_layouts"][0]
             .get("background")
             .is_none());
-        assert!(main["slides"][0].get("background").is_none());
         for preset in presets.as_array().unwrap() {
             assert!(preset.get("parent_identifier").is_none());
             assert!(preset["properties"].get("fill").is_none());
@@ -570,9 +683,10 @@ mod tests {
             let child = p.add_paragraph_preset_with_parent(parent, title_style());
             let textbox = p.add_textbox_preset(child, TextLayout::new(0.0, false).unwrap());
             let layout = p.add_layout("resource probe").unwrap();
-            let data = p.add_png_resource(b"probe bytes".to_vec());
+            let data = p.add_data_resource(MediaKind::Png, b"probe bytes".to_vec());
+            assert!(matches!(p.data[data.index].reference.kind, MediaKind::Png));
             for _ in 1..10 {
-                p.add_png_resource(Vec::new());
+                p.add_data_resource(MediaKind::Png, Vec::new());
             }
             p.set_layout_background(layout, data);
             let title = p

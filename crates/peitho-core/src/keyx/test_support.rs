@@ -2,6 +2,6 @@
 
 pub use super::model::{FramePt, InvalidValue, ParagraphStyle, RgbColor, SizePt, TextLayout};
 pub use super::package::{
-    DataRef, LayoutRef, Package, PackageError, ParagraphPreset, PlaceholderRef, PresetRef,
-    SlideWriter, TextboxPreset,
+    DataRef, LayoutRef, MediaKind, Package, PackageError, ParagraphPreset, PlaceholderRef,
+    PresetRef, SlideWriter, TextboxPreset,
 };
