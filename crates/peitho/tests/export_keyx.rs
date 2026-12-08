@@ -17,6 +17,1822 @@ mod source_support;
 use keyx_package::KeyxPackage;
 
 #[test]
+fn keyx_task9_table_probes() -> Result<(), Box<dyn Error>> {
+    let bytes = fixtures::text_probe_package()?;
+    let package = KeyxPackage::read(&bytes)?;
+    assert_eq!(package.slide_count(), 128);
+    package.validate_probe(&schema::load_pinned()?)?;
+    let original_bytes = fixtures::task8_text_probe_package()?;
+    assert_eq!(
+        Sha256::digest(&original_bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>(),
+        "fe72a1f28be07534ce6277fd2a3a8904dc0ac88aecd0bbfe7bc90cabd87ddb5e"
+    );
+    let original = KeyxPackage::read(&original_bytes)?;
+    assert_eq!(
+        &package.main["slides"].as_array().unwrap()[..90],
+        original.main["slides"].as_array().unwrap()
+    );
+    assert_eq!(
+        &package.main["theme"]["slide_layouts"].as_array().unwrap()[..90],
+        original.main["theme"]["slide_layouts"].as_array().unwrap()
+    );
+    assert_eq!(
+        &package.presets.as_array().unwrap()[..original.presets.as_array().unwrap().len()],
+        original.presets.as_array().unwrap()
+    );
+    for (index, name) in [
+        "t1-baseline",
+        "t2-row-heights",
+        "t3-small-row",
+        "t4-wrapping",
+        "t5-padding",
+        "t6-strokes",
+        "t7-fills",
+        "t8-empty",
+        "t9-text-sizes",
+        "t10-geometry-size",
+        "t11-absent-outer-strokes",
+        "t11-empty-outer-strokes",
+        "t12-vertical-alignment",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let slide = &package.main["slides"][90 + index];
+        assert_eq!(
+            package.main["theme"]["slide_layouts"][90 + index]["name"],
+            name
+        );
+        assert_eq!(slide["contents"].as_array().unwrap().len(), 2);
+        let table = &slide["contents"][1]["object"]["table"];
+        assert_eq!(table["geometry"]["position"], json!({"x":54.0,"y":100.0}));
+        assert_eq!(
+            table["column_headers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| c["column_width"].as_f64().unwrap())
+                .collect::<Vec<_>>(),
+            [120.0, 200.0, 80.0]
+        );
+        assert_eq!(table["number_of_rows"], 3);
+    }
+    let table =
+        |index: usize| &package.main["slides"][90 + index]["contents"][1]["object"]["table"];
+    assert_eq!(
+        table(0)["geometry"]["size"],
+        json!({"width":400.0,"height":120.0})
+    );
+    assert_eq!(
+        table(1)["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["row_height"].as_f64().unwrap())
+            .collect::<Vec<_>>(),
+        [30.0, 60.0, 90.0]
+    );
+    assert_eq!(table(2)["content"][1]["row_height"], 10.0);
+    assert_eq!(
+        table(4)["content"][1]["cells"][1]["cell_properties"]["padding"],
+        json!({"left":20.0,"top":10.0,"right":5.0,"bottom":0.0})
+    );
+    assert!(table(6)["content"][1]["cells"][1]["cell_properties"]
+        .get("fill")
+        .is_none());
+    assert_eq!(table(7)["content"][1]["cells"][0]["value"], "");
+    assert_eq!(
+        table(9)["geometry"]["size"],
+        json!({"width":500.0,"height":200.0})
+    );
+    assert!(table(10)["content"][0]["cells"][0]["strokes"]
+        .get("top")
+        .is_none());
+    assert_eq!(
+        table(11)["content"][0]["cells"][0]["strokes"]["top"],
+        "empty"
+    );
+    assert_eq!(table(12)["content"][0]["row_height"], 90.0);
+    let baseline = &table(0)["content"][0]["cells"][0];
+    assert_eq!(baseline["value"], "r1c1");
+    assert_eq!(
+        baseline["cell_properties"]["padding"],
+        json!({"left":0.0,"top":0.0,"right":0.0,"bottom":0.0})
+    );
+    for (edge, width, color) in [
+        ("top", 1.0, [1.0, 0.0, 0.0]),
+        ("right", 3.0, [0.0, 1.0, 0.0]),
+        ("bottom", 6.0, [0.0, 0.0, 1.0]),
+        ("left", 3.0, [1.0, 0.5, 0.0]),
+    ] {
+        let line = &table(5)["content"][1]["cells"][1]["strokes"][edge]["line"];
+        assert_eq!(line["width"], width);
+        assert_eq!(
+            line["color"]["rgba"],
+            json!({"color_space":"srgb","red":color[0],"green":color[1],"blue":color[2],"alpha":1.0})
+        );
+        assert_eq!(baseline["strokes"][edge]["line"]["width"], 1.0);
+    }
+    for (c, size) in [(0, 12.0), (1, 48.0)] {
+        let id = table(8)["content"][0]["cells"][c]["text_properties"]["preset_identifier"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            package.preset_properties(id)?["character_properties"]["font_size"],
+            size
+        );
+        assert_eq!(
+            package.preset_properties(id)?["line_spacing"]["value"],
+            30.0
+        );
+    }
+    for (c, alignment) in ["top", "center", "bottom"].into_iter().enumerate() {
+        assert_eq!(
+            table(12)["content"][0]["cells"][c]["cell_properties"]["vertical_alignment"],
+            alignment
+        );
+    }
+    assert!(
+        package.assert_all_references_resolve().is_err(),
+        "production checker accepted measurement controls"
+    );
+    let controls = peitho_core::keyx::test_support::table_property_probe()?;
+    for index in 0..13 {
+        let mut control = KeyxPackage::read(&controls)?;
+        let slide = control.main["slides"][index].clone();
+        control.main["slides"] = json!([slide]);
+        assert!(
+            control.assert_all_references_resolve().is_err(),
+            "strict checker accepted raw Measurement 2 control {}",
+            index + 1
+        );
+    }
+    fixtures::retain("text-probe.keyx", &bytes)?;
+    Ok(())
+}
+
+#[test]
+fn keyx_task9_table_padding_probes() -> Result<(), Box<dyn Error>> {
+    let original_bytes = fixtures::task9_text_probe_package()?;
+    assert_eq!(
+        Sha256::digest(&original_bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>(),
+        "9acba51f7c86e5d0d2753445b715ad98f23104ea730b7dc3d58d57966971cefc"
+    );
+    let original = KeyxPackage::read(&original_bytes)?;
+    let bytes = fixtures::text_probe_package()?;
+    let package = KeyxPackage::read(&bytes)?;
+    package.validate_probe(&schema::load_pinned()?)?;
+    assert_eq!((package.slide_count(), package.layout_count()), (128, 128));
+    let mut prefix = package.main.clone();
+    prefix["slides"].as_array_mut().unwrap().truncate(103);
+    prefix["theme"]["slide_layouts"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(103);
+    assert_eq!(
+        serde_json::to_vec(&prefix)?,
+        serde_json::to_vec(&original.main)?
+    );
+    assert_eq!(package.manifest, original.manifest);
+    assert_eq!(
+        &package.presets.as_array().unwrap()[..original.presets.as_array().unwrap().len()],
+        original.presets.as_array().unwrap()
+    );
+    let baseline = &package.main["slides"][90]["contents"][1]["object"]["table"];
+    for (offset, name) in [
+        "t13-left-padding",
+        "t14-right-padding",
+        "t15-top-padding",
+        "t16-center-padding",
+        "t17-textbox-reference",
+        "t18-null-absent-fill",
+        "t19-fill-alpha",
+        "t20-paragraph-indents",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let slide = &package.main["slides"][103 + offset];
+        assert_eq!(slide["layout"], package.layout_named(name)?["identifier"]);
+        let contents = slide["contents"].as_array().unwrap();
+        let label = &contents[0]["object"]["textbox"];
+        assert_eq!(label["geometry"]["position"], json!({"x":54.0,"y":30.0}));
+        assert_eq!(
+            label["text"]["paragraphs"][0]["contents"][0]["run"]["string"],
+            name
+        );
+        if offset == 4 {
+            assert_eq!(contents.len(), 3);
+            for (object, (x, y, width, text)) in contents[1..]
+                .iter()
+                .zip([(54.0, 100.0, 120.0, "r1c1"), (174.0, 140.0, 200.0, "r2c2")])
+            {
+                let textbox = &object["object"]["textbox"];
+                assert_eq!(textbox["geometry"]["position"], json!({"x":x,"y":y}));
+                assert_eq!(
+                    textbox["geometry"]["size"],
+                    json!({"width":width,"height":40.0})
+                );
+                assert_eq!(
+                    textbox["text"]["paragraphs"][0]["contents"][0]["run"]["string"],
+                    text
+                );
+                let properties =
+                    package.preset_properties(textbox["preset_identifier"].as_str().unwrap())?;
+                assert_eq!(
+                    properties["layout_properties"],
+                    json!({
+                        "padding":{"left":0.0,"top":0.0,"right":0.0,"bottom":0.0},
+                        "vertical_alignment":"top","shrink_to_fit":false
+                    })
+                );
+                assert_eq!(
+                    properties["paragraph_properties"],
+                    baseline["content"][0]["cells"][0]["text_properties"]
+                );
+            }
+            continue;
+        }
+        let behind = offset == 5 || offset == 6;
+        assert_eq!(contents.len(), if behind { 3 } else { 2 });
+        if behind {
+            let shape = &contents[1]["object"]["shape"];
+            assert_eq!(
+                shape["geometry"],
+                json!({"position":{"x":40.0,"y":90.0},"size":{"width":430.0,"height":140.0}})
+            );
+            assert_eq!(
+                shape["fill"]["color"]["rgba"],
+                json!({"color_space":"srgb","red":1.0,"green":0.5,"blue":0.0,"alpha":1.0})
+            );
+            assert_eq!(shape["stroke"], "empty");
+        }
+        let table = &contents[if behind { 2 } else { 1 }]["object"]["table"];
+        for field in [
+            "geometry",
+            "column_headers",
+            "number_of_columns",
+            "number_of_rows",
+            "visual_properties",
+            "title",
+            "caption",
+        ] {
+            assert_eq!(table[field], baseline[field], "{name}: {field}");
+        }
+        for r in 0..3 {
+            assert_eq!(table["content"][r]["row_height"], 40.0);
+            for c in 0..3 {
+                let cell = &table["content"][r]["cells"][c];
+                let base = &baseline["content"][r]["cells"][c];
+                assert_eq!(cell["strokes"], base["strokes"]);
+                assert_eq!(cell["cell_format"], base["cell_format"]);
+                assert_eq!(cell["cell_properties"]["vertical_alignment"], "top");
+                assert_eq!(cell["cell_properties"]["text_wrap"], true);
+                let mut padding = json!({"left":0.0,"top":0.0,"right":0.0,"bottom":0.0});
+                if offset < 3 {
+                    padding[["left", "right", "top"][offset]] =
+                        json!([[0.0, 1.0, 2.0], [3.0, 4.0, 6.0], [10.0, 0.5, 0.25]][r][c]);
+                } else if offset == 3 && r < 2 {
+                    padding[["left", "right"][r]] = json!([0.0, 10.0, 20.0][c]);
+                }
+                assert_eq!(
+                    cell["cell_properties"]["padding"], padding,
+                    "{name}: r{r}c{c}"
+                );
+                let mut style = package
+                    .preset_properties(
+                        cell["text_properties"]["preset_identifier"]
+                            .as_str()
+                            .unwrap(),
+                    )?
+                    .clone();
+                assert_eq!(
+                    style["alignment"],
+                    match offset {
+                        1 => "right",
+                        3 => "center",
+                        _ => "left",
+                    }
+                );
+                style["alignment"] = json!("left");
+                assert_eq!(
+                    &style,
+                    package.preset_properties(
+                        base["text_properties"]["preset_identifier"]
+                            .as_str()
+                            .unwrap()
+                    )?
+                );
+                if offset == 5 && r == 1 {
+                    assert_eq!(
+                        cell["cell_properties"].get("fill"),
+                        Some(&serde_json::Value::Null)
+                    );
+                } else if offset == 5 && r == 2 {
+                    assert!(cell["cell_properties"].get("fill").is_none());
+                } else if offset == 6 && r == 0 {
+                    assert_eq!(
+                        cell["cell_properties"]["fill"]["color"]["rgba"],
+                        json!({
+                            "color_space":"srgb","red":0.0,"green":0.0,"blue":0.0,"alpha":([0.25,0.5,1.0][c])
+                        })
+                    );
+                } else {
+                    assert_eq!(
+                        cell["cell_properties"]["fill"],
+                        base["cell_properties"]["fill"]
+                    );
+                }
+                if offset == 7 && r == 1 && c == 1 {
+                    assert_eq!(cell["value"], "r2c2 alpha beta gamma");
+                    assert_eq!(
+                        cell["unformatted_value"]["rich_text"]["paragraphs"],
+                        json!([{
+                            "contents":[{"run":{"string":"r2c2 alpha beta gamma"}}],
+                            "style":{
+                                "preset_identifier":base["text_properties"]["preset_identifier"],
+                                "left_indent":10.0,"first_line_indent":30.0
+                            }
+                        }])
+                    );
+                } else {
+                    assert_eq!(cell["value"], base["value"]);
+                    assert_eq!(cell["unformatted_value"], base["unformatted_value"]);
+                }
+            }
+        }
+    }
+    fixtures::retain("text-probe.keyx", &bytes)?;
+    Ok(())
+}
+
+#[test]
+fn keyx_task9_table_content_probes() -> Result<(), Box<dyn Error>> {
+    let original_bytes = fixtures::table_padding_probe_package()?;
+    assert_eq!(
+        Sha256::digest(&original_bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>(),
+        "fdf17ca793f0356d8768cb88b01b5355b63098d38d8dce68396431af5380c819"
+    );
+    let original = KeyxPackage::read(&original_bytes)?;
+    let bytes = fixtures::text_probe_package()?;
+    let package = KeyxPackage::read(&bytes)?;
+    package.validate_probe(&schema::load_pinned()?)?;
+    assert_eq!((package.slide_count(), package.layout_count()), (128, 128));
+    let mut prefix = package.main.clone();
+    prefix["slides"].as_array_mut().unwrap().truncate(111);
+    prefix["theme"]["slide_layouts"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(111);
+    assert_eq!(
+        serde_json::to_vec(&prefix)?,
+        serde_json::to_vec(&original.main)?
+    );
+    assert_eq!(package.manifest, original.manifest);
+    assert_eq!(
+        &package.presets.as_array().unwrap()[..original.presets.as_array().unwrap().len()],
+        original.presets.as_array().unwrap()
+    );
+    for (offset, name) in [
+        "t21-stroke-content-inset",
+        "t22-inline-paragraph-indents",
+        "t23-paragraph-spacing-lists",
+        "t24-cell-paragraph-indents",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let slide = &package.main["slides"][111 + offset];
+        assert_eq!(slide["layout"], package.layout_named(name)?["identifier"]);
+        let label = &slide["contents"][0]["object"]["textbox"];
+        assert_eq!(label["geometry"]["position"], json!({"x":54.0,"y":30.0}));
+        assert_eq!(
+            label["text"]["paragraphs"][0]["contents"][0]["run"]["string"],
+            name
+        );
+    }
+    let table = |slide: usize| &package.main["slides"][slide - 1]["contents"][1]["object"]["table"];
+    let baseline = &table(91)["content"][0]["cells"][0];
+    let stroke_table = table(112);
+    assert_eq!(
+        stroke_table["geometry"],
+        json!({
+            "position":{"x":54.0,"y":100.0},"size":{"width":448.0,"height":420.0}
+        })
+    );
+    assert_eq!(
+        (
+            stroke_table["number_of_rows"].as_u64(),
+            stroke_table["number_of_columns"].as_u64()
+        ),
+        (Some(7), Some(7))
+    );
+    assert_eq!(
+        stroke_table["column_headers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["column_width"].as_f64().unwrap())
+            .collect::<Vec<_>>(),
+        [12.0, 120.0, 12.0, 200.0, 12.0, 80.0, 12.0]
+    );
+    for r in 0..7 {
+        assert_eq!(stroke_table["content"][r]["row_height"], 60.0);
+        for c in 0..7 {
+            let cell = &stroke_table["content"][r]["cells"][c];
+            let mut properties = baseline["cell_properties"].clone();
+            properties["padding"]["left"] = json!(10.0);
+            properties["padding"]["top"] = json!(10.0);
+            assert_eq!(cell["cell_properties"], properties);
+            assert_eq!(cell["text_properties"], baseline["text_properties"]);
+            if r > 0 {
+                assert_eq!(
+                    cell["strokes"]["top"],
+                    stroke_table["content"][r - 1]["cells"][c]["strokes"]["bottom"]
+                );
+            }
+            if c > 0 {
+                assert_eq!(
+                    cell["strokes"]["left"],
+                    stroke_table["content"][r]["cells"][c - 1]["strokes"]["right"]
+                );
+            }
+            if r % 2 == 0 || c % 2 == 0 {
+                assert_eq!(cell["value"], "");
+                continue;
+            }
+            let widths = match (r, c) {
+                (1, 1) => [None; 4],
+                (1, 5) => [Some(4.0); 4],
+                (3, 1) => [Some(8.0); 4],
+                (3, 3) => [Some(8.0), Some(8.0), Some(1.0), Some(1.0)],
+                (3, 5) => [None, None, Some(8.0), Some(8.0)],
+                _ => [Some(1.0); 4],
+            };
+            assert_eq!(
+                cell["value"],
+                format!("r{}c{}", r.div_ceil(2), c.div_ceil(2))
+            );
+            for (edge, width) in ["left", "top", "right", "bottom"].into_iter().zip(widths) {
+                let mut expected = baseline["strokes"][edge].clone();
+                if let Some(width) = width {
+                    expected["line"]["width"] = json!(width);
+                } else {
+                    expected = json!("empty");
+                }
+                assert_eq!(cell["strokes"][edge], expected);
+            }
+        }
+    }
+    for slide in 113..=115 {
+        let current = table(slide);
+        assert_eq!(current["geometry"]["position"], json!({"x":54.0,"y":100.0}));
+        assert_eq!(current["column_headers"], table(91)["column_headers"]);
+        let heights = if slide == 114 {
+            [120.0, 120.0, 40.0]
+        } else {
+            [80.0; 3]
+        };
+        assert_eq!(
+            current["geometry"]["size"],
+            json!({"width":400.0,"height":heights.iter().sum::<f64>()})
+        );
+        for (r, height) in heights.into_iter().enumerate() {
+            assert_eq!(current["content"][r]["row_height"], height);
+            for cell in current["content"][r]["cells"].as_array().unwrap() {
+                assert_eq!(cell["cell_properties"], baseline["cell_properties"]);
+                assert_eq!(cell["strokes"], baseline["strokes"]);
+                assert_eq!(cell["cell_format"], baseline["cell_format"]);
+            }
+        }
+    }
+    let base_id = baseline["text_properties"]["preset_identifier"]
+        .as_str()
+        .unwrap();
+    for (r, expected) in [
+        json!({"preset_identifier":base_id,"left_indent":20.0,"first_line_indent":20.0}),
+        json!({"preset_identifier":base_id,"first_line_indent":20.0}),
+        json!({"preset_identifier":base_id,"left_indent":20.0}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let inline = &table(113)["content"][r]["cells"][1];
+        let cell_style = &table(115)["content"][r]["cells"][1];
+        let paragraphs = &inline["unformatted_value"]["rich_text"]["paragraphs"];
+        assert_eq!(inline["value"], "r2c2 alpha beta gamma delta");
+        assert_eq!(paragraphs.as_array().unwrap().len(), 1);
+        assert_eq!(paragraphs[0]["style"], expected);
+        assert_eq!(inline["text_properties"], baseline["text_properties"]);
+        assert_eq!(cell_style["text_properties"], expected);
+        let mut content = paragraphs[0].clone();
+        content.as_object_mut().unwrap().remove("style");
+        assert_eq!(
+            cell_style["unformatted_value"]["rich_text"]["paragraphs"],
+            json!([content])
+        );
+    }
+    for (r, expected) in [
+        json!({"preset_identifier":base_id,"left_indent":20.0,"first_line_indent":20.0}),
+        json!({"preset_identifier":base_id,"alignment":"right","right_indent":20.0}),
+        json!({"preset_identifier":base_id,"alignment":"center","left_indent":20.0,"first_line_indent":20.0}),
+    ].into_iter().enumerate() {
+        let cell = &table(113)["content"][r]["cells"][0];
+        assert_eq!(cell["value"], format!("r{}c1", r + 1));
+        assert_eq!(cell["unformatted_value"]["rich_text"]["paragraphs"][0]["style"], expected);
+    }
+    let content = &table(114)["content"];
+    assert_eq!(content[0]["cells"][0]["value"], "a\u{2028}b");
+    assert_eq!(
+        content[0]["cells"][0]["unformatted_value"]["rich_text"]["paragraphs"],
+        json!([{
+            "contents":[{"run":{"string":"a\u{2028}b"}}],
+            "style":{"preset_identifier":base_id,"line_spacing":{"kind":"exact","value":48.0}}
+        }])
+    );
+    assert_eq!(content[0]["cells"][1]["value"], "one\ntwo");
+    assert_eq!(
+        content[0]["cells"][1]["unformatted_value"]["rich_text"]["paragraphs"],
+        json!([
+            {"contents":[{"run":{"string":"one"}}]},
+            {"contents":[{"run":{"string":"two"}}],"style":{"preset_identifier":base_id,"space_before":12.0}}
+        ])
+    );
+    let list = &content[1]["cells"][1];
+    assert_eq!(list["value"], "one\ntwo");
+    let paragraphs = list["unformatted_value"]["rich_text"]["paragraphs"]
+        .as_array()
+        .unwrap();
+    assert_eq!(paragraphs.len(), 2, "no trailing list terminator");
+    for (paragraph, text) in paragraphs.iter().zip(["one", "two"]) {
+        assert_eq!(paragraph["contents"], json!([{"run":{"string":text}}]));
+        assert_eq!(paragraph["style"], json!({"preset_identifier":base_id}));
+        assert_eq!(paragraph["list_level"], 0);
+        assert!(paragraph.get("list_start").is_none());
+        assert_eq!(
+            package.preset_properties(
+                paragraph["list_style"]["preset_identifier"]
+                    .as_str()
+                    .unwrap()
+            )?,
+            &json!({
+                "levels":[{"label":{"string":{"string":"•"}},"label_indent":0.0,"text_indent":1.0}],
+                "font_color":{"rgba":{"color_space":"srgb","red":0.0,"green":0.0,"blue":0.0,"alpha":1.0}}
+            })
+        );
+    }
+    fixtures::retain("text-probe.keyx", &bytes)?;
+    Ok(())
+}
+
+#[test]
+fn keyx_task9_table_import_probes() -> Result<(), Box<dyn Error>> {
+    let original_bytes = fixtures::table_content_probe_package()?;
+    assert_eq!(
+        Sha256::digest(&original_bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>(),
+        "344b6cc051d12e466ce7c49c8c23c7ae78fc22235dc4ee4fdbe45932fb0de4db"
+    );
+    let original = KeyxPackage::read(&original_bytes)?;
+    let bytes = fixtures::text_probe_package()?;
+    let package = KeyxPackage::read(&bytes)?;
+    package.validate_probe(&schema::load_pinned()?)?;
+    assert_eq!((package.slide_count(), package.layout_count()), (128, 128));
+    let mut prefix = package.main.clone();
+    prefix["slides"].as_array_mut().unwrap().truncate(115);
+    prefix["theme"]["slide_layouts"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(115);
+    assert_eq!(
+        serde_json::to_vec(&prefix)?,
+        serde_json::to_vec(&original.main)?
+    );
+    assert_eq!(package.manifest, original.manifest);
+    assert_eq!(
+        serde_json::to_vec(
+            &package.presets.as_array().unwrap()[..original.presets.as_array().unwrap().len()]
+        )?,
+        serde_json::to_vec(&original.presets)?
+    );
+    let table = |slide: usize| &package.main["slides"][slide - 1]["contents"][1]["object"]["table"];
+    let cell = |slide, r, c| &table(slide)["content"][r]["cells"][c];
+    let paragraphs =
+        |slide, r, c| &cell(slide, r, c)["unformatted_value"]["rich_text"]["paragraphs"];
+    let baseline = cell(91, 0, 0);
+    let base_id = baseline["text_properties"]["preset_identifier"]
+        .as_str()
+        .unwrap();
+    let plain = json!({"preset_identifier":base_id});
+    let right = json!({"preset_identifier":base_id,"alignment":"right"});
+    let indented = json!({"preset_identifier":base_id,"left_indent":20.0,"first_line_indent":20.0});
+    for (offset, name) in [
+        "t25-plain-rich-inline-alignment",
+        "t26-cell-inline-indent-precedence",
+        "t27-right-stroke-content-inset",
+        "t28-text-wrap-overflow",
+        "t29-wrap-width-padding-0-2-4",
+        "t29-wrap-width-padding-6-8-10",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let slide = &package.main["slides"][115 + offset];
+        assert_eq!(slide["layout"], package.layout_named(name)?["identifier"]);
+        let label = &slide["contents"][0]["object"]["textbox"];
+        assert_eq!(label["geometry"]["position"], json!({"x":54.0,"y":30.0}));
+        assert_eq!(
+            label["text"]["paragraphs"][0]["contents"][0]["run"]["string"],
+            name
+        );
+        let current = table(116 + offset);
+        assert_eq!(current["geometry"]["position"], json!({"x":54.0,"y":100.0}));
+        let height = match offset {
+            3 => 40.0,
+            4 | 5 => 70.0,
+            _ => 60.0,
+        };
+        assert_eq!(current["default_row_height"], height);
+        assert_eq!(current["geometry"]["size"]["height"], 3.0 * height);
+        if offset != 2 {
+            assert_eq!(current["column_headers"], table(91)["column_headers"]);
+            for row in current["content"].as_array().unwrap() {
+                assert_eq!(row["row_height"], height);
+                for cell in row["cells"].as_array().unwrap() {
+                    assert_eq!(cell["strokes"], baseline["strokes"]);
+                }
+            }
+        }
+    }
+    let red_id = paragraphs(116, 1, 1)[0]["contents"][0]["run"]["style"]["preset_identifier"]
+        .as_str()
+        .unwrap();
+    let mut red = package.preset_properties(base_id)?["character_properties"].clone();
+    red["character_fill"]["color"]["rgba"]["red"] = json!(1.0);
+    assert_eq!(package.preset_properties(red_id)?, &red);
+    for (r, c, value, contents) in [
+        (0, 1, "r1c2", json!([{"run":{"string":"r1c2"}}])),
+        (
+            1,
+            1,
+            "r2c2",
+            json!([{"run":{"string":"r2c2","style":{"preset_identifier":red_id}}}]),
+        ),
+        (
+            2,
+            1,
+            "r3c2",
+            json!([{"run":{"string":"r3"}},{"run":{"string":"c2"}}]),
+        ),
+        (0, 0, "r1c1", json!([{"run":{"string":"r1c1"}}])),
+        (
+            1,
+            0,
+            "r2c1",
+            json!([{"hyperlink":{"target":{"url":"https://example.com/t25"},"run":{"string":"r2c1"}}}]),
+        ),
+        (2, 0, "a\u{2028}b", json!([{"run":{"string":"a\u{2028}b"}}])),
+    ] {
+        assert_eq!(cell(116, r, c)["value"], value);
+        assert_eq!(
+            paragraphs(116, r, c),
+            &json!([{"contents":contents,"style":right}])
+        );
+        assert_eq!(
+            &cell(116, r, c)["text_properties"],
+            if (r, c) == (0, 0) { &right } else { &plain }
+        );
+        assert_eq!(
+            cell(116, r, c)["cell_properties"],
+            baseline["cell_properties"]
+        );
+    }
+    for r in 0..3 {
+        assert_eq!(cell(117, r, 1)["text_properties"], indented);
+        assert_eq!(
+            &paragraphs(117, r, 1)[0]["style"],
+            if r == 2 { &plain } else { &indented }
+        );
+        let expected = if r == 0 {
+            json!({"string":"r1c2"})
+        } else {
+            json!({"string":format!("r{}c2",r + 1),"style":{"preset_identifier":red_id}})
+        };
+        assert_eq!(
+            paragraphs(117, r, 1)[0]["contents"],
+            json!([{"run":expected}])
+        );
+    }
+    assert_eq!(cell(117, 0, 0)["text_properties"], plain);
+    assert_eq!(
+        paragraphs(117, 0, 0),
+        &json!([{
+            "contents":[{"run":{"string":"r1c1","style":{"preset_identifier":red_id}}}],"style":indented
+        }])
+    );
+    assert_eq!(cell(117, 1, 0)["value"], "r2c1\nr2c1");
+    assert_eq!(cell(117, 1, 0)["text_properties"], plain);
+    assert_eq!(
+        paragraphs(117, 1, 0),
+        &json!([
+            {"contents":[{"run":{"string":"r2c1"}}],"style":plain},
+            {"contents":[{"run":{"string":"r2c1"}}],"style":right}
+        ])
+    );
+    assert_eq!(cell(117, 2, 0)["text_properties"], right);
+    assert_eq!(
+        paragraphs(117, 2, 0),
+        &json!([{"contents":[{"run":{"string":"r3c1"}}]}])
+    );
+    let strokes = table(118);
+    assert_eq!(strokes["geometry"]["size"]["width"], 448.0);
+    assert_eq!(strokes["number_of_columns"], 7);
+    assert_eq!(
+        strokes["column_headers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["column_width"].as_f64().unwrap())
+            .collect::<Vec<_>>(),
+        [12.0, 120.0, 12.0, 200.0, 12.0, 80.0, 12.0]
+    );
+    for r in 0..3 {
+        assert_eq!(strokes["content"][r]["row_height"], 60.0);
+        for c in 0..7 {
+            let current = cell(118, r, c);
+            if c > 0 {
+                assert_eq!(
+                    current["strokes"]["left"],
+                    cell(118, r, c - 1)["strokes"]["right"]
+                );
+            }
+            if r > 0 {
+                assert_eq!(
+                    current["strokes"]["top"],
+                    cell(118, r - 1, c)["strokes"]["bottom"]
+                );
+            }
+            if c % 2 == 0 {
+                assert_eq!(current["value"], "");
+            } else {
+                assert_eq!(current["value"], format!("r{}c{}", r + 1, c.div_ceil(2)));
+                assert_eq!(current["text_properties"], right);
+                let mut properties = baseline["cell_properties"].clone();
+                properties["padding"]["right"] = json!(10.0);
+                assert_eq!(current["cell_properties"], properties);
+                for edge in ["left", "top", "bottom"] {
+                    assert_eq!(current["strokes"][edge], baseline["strokes"][edge]);
+                }
+                let mut stroke = baseline["strokes"]["right"].clone();
+                if (r, c) == (0, 1) {
+                    stroke = json!("empty");
+                }
+                if (r, c) == (0, 5) {
+                    stroke["line"]["width"] = json!(8.0);
+                }
+                assert_eq!(current["strokes"]["right"], stroke);
+            }
+        }
+    }
+    for r in 0..3 {
+        let value = "r1c2 alpha beta gamma delta epsilon";
+        assert_eq!(cell(119, r, 1)["value"], value);
+        assert_eq!(
+            paragraphs(119, r, 1),
+            &json!([{"contents":[{"run":{"string":value}}]}])
+        );
+        let mut properties = baseline["cell_properties"].clone();
+        properties["text_wrap"] = json!(r == 2);
+        assert_eq!(cell(119, r, 1)["cell_properties"], properties);
+        assert_eq!(cell(119, r, 1)["text_properties"], plain);
+    }
+    assert_eq!(cell(119, 0, 2)["value"], "");
+    assert_eq!(paragraphs(119, 0, 2), &json!([{"contents":[]}]));
+    assert_eq!(cell(119, 1, 2)["value"], "r2c3");
+    let sentence = "alpha beta gamma delta";
+    for (slide, paddings) in [(120, [0.0, 2.0, 4.0]), (121, [6.0, 8.0, 10.0])] {
+        for (r, padding) in paddings.into_iter().enumerate() {
+            assert_eq!(cell(slide, r, 1)["value"], sentence);
+            assert_eq!(
+                paragraphs(slide, r, 1),
+                &json!([{"contents":[{"run":{"string":sentence}}]}])
+            );
+            let mut properties = baseline["cell_properties"].clone();
+            properties["padding"]["left"] = json!(padding);
+            assert_eq!(cell(slide, r, 1)["cell_properties"], properties);
+            assert_eq!(cell(slide, r, 1)["text_properties"], plain);
+        }
+        let objects = package.main["slides"][slide - 1]["contents"]
+            .as_array()
+            .unwrap();
+        assert_eq!(objects.len(), 6);
+        for (i, width) in [200.0, 198.0, 196.0, 194.0].into_iter().enumerate() {
+            let textbox = &objects[2 + i]["object"]["textbox"];
+            assert_eq!(
+                textbox["geometry"]["position"],
+                json!({"x":54.0 + 216.0 * i as f64,"y":330.0})
+            );
+            assert_eq!(
+                textbox["geometry"]["size"],
+                json!({"width":width,"height":90.0})
+            );
+            assert_eq!(textbox["geometry"]["width_valid"], true);
+            assert_eq!(
+                textbox["text"]["paragraphs"],
+                json!([{"contents":[{"run":{"string":sentence}}]}])
+            );
+            let properties =
+                package.preset_properties(textbox["preset_identifier"].as_str().unwrap())?;
+            assert_eq!(properties["paragraph_properties"], plain);
+            assert_eq!(
+                properties["layout_properties"]["padding"],
+                baseline["cell_properties"]["padding"]
+            );
+            assert_eq!(properties["layout_properties"]["shrink_to_fit"], false);
+        }
+    }
+    fixtures::retain("text-probe.keyx", &bytes)?;
+    Ok(())
+}
+
+#[test]
+fn keyx_task9_table_rich_and_resize_probes() -> Result<(), Box<dyn Error>> {
+    let original_bytes = fixtures::table_import_probe_package()?;
+    assert_eq!(
+        Sha256::digest(&original_bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>(),
+        "7d0baf2408349905887b4885c8a92db5cf81e8ab13c127afb453e96b153ea818"
+    );
+    let original = KeyxPackage::read(&original_bytes)?;
+    let baseline_bytes = fixtures::table_rich_and_resize_probe_package()?;
+    assert_eq!(
+        Sha256::digest(&baseline_bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>(),
+        "b2532f9c379b7b1f83eae29e72274bb22dd59042f07a2b7ac49975d2b1ecf76b",
+        "Measurement 2 slides 1–127 must stay byte-stable"
+    );
+    let bytes = fixtures::text_probe_package()?;
+    let package = KeyxPackage::read(&bytes)?;
+    package.validate_probe(&schema::load_pinned()?)?;
+    assert_eq!((package.slide_count(), package.layout_count()), (128, 128));
+    let mut prefix = package.main.clone();
+    prefix["slides"].as_array_mut().unwrap().truncate(121);
+    prefix["theme"]["slide_layouts"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(121);
+    assert_eq!(
+        serde_json::to_vec(&prefix)?,
+        serde_json::to_vec(&original.main)?
+    );
+    assert_eq!(package.manifest, original.manifest);
+    assert_eq!(
+        serde_json::to_vec(
+            &package.presets.as_array().unwrap()[..original.presets.as_array().unwrap().len()]
+        )?,
+        serde_json::to_vec(&original.presets)?
+    );
+    let table = |slide: usize| &package.main["slides"][slide - 1]["contents"][1]["object"]["table"];
+    let cell = |slide, r, c| &table(slide)["content"][r]["cells"][c];
+    let paragraphs =
+        |slide, r, c| &cell(slide, r, c)["unformatted_value"]["rich_text"]["paragraphs"];
+    let plain = cell(91, 0, 0)["text_properties"].clone();
+    let base_id = plain["preset_identifier"].as_str().unwrap();
+    for (offset, name) in [
+        "t30-single-list-item",
+        "t31-no-op-character-styles",
+        "t32-auto-resize-row-heights",
+        "t33-auto-resize-small-row",
+        "t34-auto-resize-wrapping",
+        "t35-auto-resize-large-multiparagraph",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let slide = &package.main["slides"][121 + offset];
+        assert_eq!(slide["layout"], package.layout_named(name)?["identifier"]);
+        assert_eq!(slide["contents"].as_array().unwrap().len(), 2);
+        let label = &slide["contents"][0]["object"]["textbox"];
+        assert_eq!(
+            label["geometry"],
+            package.main["slides"][90]["contents"][0]["object"]["textbox"]["geometry"]
+        );
+        assert_eq!(
+            label["text"]["paragraphs"][0]["contents"][0]["run"]["string"],
+            name
+        );
+        let current = table(122 + offset);
+        assert_eq!(
+            current["geometry"]["position"],
+            table(91)["geometry"]["position"]
+        );
+        assert_eq!(current["column_headers"], table(91)["column_headers"]);
+        assert_eq!(
+            current["visual_properties"]["overall_properties"]["auto_resize"],
+            offset >= 2
+        );
+        for row in current["content"].as_array().unwrap() {
+            for cell in row["cells"].as_array().unwrap() {
+                assert_eq!(
+                    cell["cell_properties"],
+                    table(91)["content"][0]["cells"][0]["cell_properties"]
+                );
+                assert_eq!(
+                    cell["strokes"],
+                    table(91)["content"][0]["cells"][0]["strokes"]
+                );
+            }
+        }
+        if offset < 2 {
+            assert_eq!(current["default_row_height"], 60.0);
+            assert_eq!(
+                current["geometry"]["size"],
+                json!({"width":400.0,"height":180.0})
+            );
+            for row in current["content"].as_array().unwrap() {
+                assert_eq!(row["row_height"], 60.0);
+            }
+        }
+    }
+    // The single unstyled bullet is byte-for-byte the production-shaped t23
+    // item. Only the red run or the cell-level list reference differ below.
+    for r in 0..3 {
+        let mut item = paragraphs(114, 1, 1)[0].clone();
+        if r == 1 {
+            item["contents"][0]["run"]["style"] =
+                json!({"preset_identifier":"text-probe-tables-t25-red"});
+        }
+        assert_eq!(paragraphs(122, r, 1), &json!([item]));
+        assert_eq!(cell(122, r, 1)["value"], "one");
+        let mut properties = plain.clone();
+        if r == 2 {
+            properties["list_style"] = json!("text-probe-tables-t23-bullet");
+        }
+        assert_eq!(cell(122, r, 1)["text_properties"], properties);
+    }
+    let character = &package.preset_properties(base_id)?["character_properties"];
+    for r in 0..3 {
+        let current = paragraphs(123, r, 1);
+        assert_eq!(current.as_array().unwrap().len(), 1);
+        assert_eq!(
+            current[0]["style"],
+            json!({"preset_identifier":base_id,"alignment":"right"})
+        );
+        assert_eq!(cell(123, r, 1)["text_properties"], plain);
+        let contents = current[0]["contents"].as_array().unwrap();
+        assert_eq!(contents.len(), 1);
+        assert_eq!(contents[0]["run"]["string"], format!("r{}c2", r + 1));
+        let style = &contents[0]["run"]["style"];
+        if r == 2 {
+            assert_eq!(style, character);
+            assert!(style.get("preset_identifier").is_none());
+        } else {
+            let properties =
+                package.preset_properties(style["preset_identifier"].as_str().unwrap())?;
+            if r == 0 {
+                assert_eq!(properties, character);
+            } else {
+                assert_eq!(properties, &json!({}));
+            }
+        }
+    }
+    // t32-t34 must change exactly one table property from t2-t4.
+    for (current, source) in [(124, 92), (125, 93), (126, 94)] {
+        let mut expected = table(source).clone();
+        expected["visual_properties"]["overall_properties"]["auto_resize"] = json!(true);
+        assert_eq!(table(current), &expected);
+    }
+    let mut expected = table(91).clone();
+    expected["visual_properties"]["overall_properties"]["auto_resize"] = json!(true);
+    expected["content"][0]["cells"][1] = cell(99, 0, 1).clone();
+    expected["content"][1]["cells"][1]["value"] = json!("one\ntwo\nthree");
+    expected["content"][1]["cells"][1]["unformatted_value"]["rich_text"]["paragraphs"] = json!([
+        {"contents":[{"run":{"string":"one"}}],"style":plain},
+        {"contents":[{"run":{"string":"two"}}],"style":plain},
+        {"contents":[{"run":{"string":"three"}}],"style":plain}
+    ]);
+    assert_eq!(table(127), &expected);
+    fixtures::retain("text-probe.keyx", &bytes)?;
+    Ok(())
+}
+
+#[test]
+fn keyx_task9_table_right_indent_probe() -> Result<(), Box<dyn Error>> {
+    let original = KeyxPackage::read(&fixtures::table_rich_and_resize_probe_package()?)?;
+    let bytes = fixtures::text_probe_package()?;
+    let package = KeyxPackage::read(&bytes)?;
+    package.validate_probe(&schema::load_pinned()?)?;
+    assert_eq!((package.slide_count(), package.layout_count()), (128, 128));
+    let mut prefix = package.main.clone();
+    prefix["slides"].as_array_mut().unwrap().truncate(127);
+    prefix["theme"]["slide_layouts"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(127);
+    assert_eq!(
+        serde_json::to_vec(&prefix)?,
+        serde_json::to_vec(&original.main)?
+    );
+    assert_eq!(
+        serde_json::to_vec(&package.presets)?,
+        serde_json::to_vec(&original.presets)?
+    );
+    assert_eq!(package.manifest, original.manifest);
+
+    let slide = &package.main["slides"][127];
+    assert_eq!(
+        slide["layout"],
+        package.layout_named("t36-right-indent")?["identifier"]
+    );
+    let baseline = &package.main["slides"][90]["contents"][1]["object"]["table"];
+    let table = &slide["contents"][1]["object"]["table"];
+    assert_eq!(table["column_headers"], baseline["column_headers"]);
+    assert_eq!(table["column_headers"][1]["column_width"], 200.0);
+    assert_eq!(
+        table["geometry"]["size"],
+        json!({"width":400.0,"height":180.0})
+    );
+    assert_eq!(table["default_row_height"], 60.0);
+    assert_eq!(table["number_of_rows"], 3);
+    assert_eq!(table["visual_properties"], baseline["visual_properties"]);
+    let base_id = &baseline["content"][0]["cells"][0]["text_properties"]["preset_identifier"];
+    for (r, text) in ["r1c2 PLAIN", "r2c2 STYLED", "r3c2 reference"]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(table["content"][r]["row_height"], 60.0);
+        for c in [0, 2] {
+            assert_eq!(
+                table["content"][r]["cells"][c],
+                baseline["content"][r]["cells"][c]
+            );
+        }
+        let cell = &table["content"][r]["cells"][1];
+        let paragraphs = cell["unformatted_value"]["rich_text"]["paragraphs"]
+            .as_array()
+            .unwrap();
+        assert_eq!(paragraphs.len(), 1);
+        let expected_style = if r == 2 {
+            json!({"preset_identifier":base_id,"alignment":"right"})
+        } else {
+            json!({"preset_identifier":base_id,"alignment":"right","right_indent":20.0})
+        };
+        assert_eq!(cell["text_properties"], expected_style);
+        assert_eq!(paragraphs[0]["style"], expected_style);
+        assert_eq!(cell["value"], text);
+        let contents = paragraphs[0]["contents"].as_array().unwrap();
+        assert_eq!(contents.len(), 1);
+        assert_eq!(contents[0]["run"]["string"], text);
+        let run_style = &contents[0]["run"]["style"];
+        if r == 1 {
+            let red =
+                package.preset_properties(run_style["preset_identifier"].as_str().unwrap())?;
+            assert_eq!(red["character_fill"]["color"]["rgba"]["red"], 1.0);
+            assert_eq!(red["character_fill"]["color"]["rgba"]["green"], 0.0);
+            assert_eq!(red["character_fill"]["color"]["rgba"]["blue"], 0.0);
+        } else {
+            assert!(contents[0]["run"].get("style").is_none());
+        }
+        assert_eq!(
+            cell["cell_properties"],
+            baseline["content"][r]["cells"][1]["cell_properties"]
+        );
+        assert_eq!(
+            cell["strokes"],
+            baseline["content"][r]["cells"][1]["strokes"]
+        );
+    }
+    fixtures::retain("text-probe.keyx", &bytes)?;
+    Ok(())
+}
+
+#[test]
+fn keyx_table_padding_emits_keynote_only_facts() -> Result<(), Box<dyn Error>> {
+    use peitho_core::{
+        keyx::test_support::{CellSide, KeynoteDiagnosticKind},
+        pptx::{capture::DiagnosticSeverity, measure::MeasurementLocation},
+    };
+    let output = fixtures::tables_package()?;
+    assert_eq!(output.keynote_diagnostics.len(), 8);
+    for row in 1..=4 {
+        for column in 1..=2 {
+            let fact = &output.keynote_diagnostics[(row - 1) * 2 + column - 1];
+            assert_eq!(
+                fact.location(),
+                &MeasurementLocation::Fragment {
+                    key: "tables".into(),
+                    step: 0,
+                    slot: "body".into(),
+                    fragment: "body:0".into(),
+                    line: Some(2),
+                }
+            );
+            let KeynoteDiagnosticKind::CellPaddingRaisedToMinimum(raised) = fact.kind();
+            assert_eq!((raised.row(), raised.column()), (row, column));
+            assert_eq!(
+                raised
+                    .sides()
+                    .iter()
+                    .map(|side| (side.side(), side.amount_emu()))
+                    .collect::<Vec<_>>(),
+                [(CellSide::Left, 26_194.0), (CellSide::Right, 2_381.0)]
+            );
+            assert_eq!(fact.severity(), DiagnosticSeverity::Note);
+        }
+    }
+    assert_eq!(
+        Sha256::digest(&output.bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>(),
+        "4222e253d66d03de6e2d9011544db40621e43c4df4c75ca473d34b55b9a41e7f"
+    );
+    let comfortable = fixtures::table_comfortable_padding_package()?;
+    KeyxPackage::read(&comfortable.bytes)?.validate_emitted(&schema::load_pinned()?)?;
+    assert!(
+        comfortable.keynote_diagnostics.is_empty(),
+        "{:?}",
+        comfortable.keynote_diagnostics
+    );
+    Ok(())
+}
+
+#[test]
+fn keyx_tables() -> Result<(), Box<dyn Error>> {
+    let output = fixtures::tables_package()?;
+    let package = KeyxPackage::read(&output.bytes)?;
+    package.validate_emitted(&schema::load_pinned()?)?;
+    let table = &package.main["slides"][0]["contents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|object| object["object"].get("table"))
+        .ok_or("native table was not emitted")?;
+    assert_eq!(table["number_of_columns"], 2);
+    assert_eq!(table["number_of_rows"], 4);
+    assert_eq!(table["title"], json!({"is_visible":false}));
+    assert_eq!(table["caption"], json!({"is_visible":false}));
+    assert_eq!(
+        table["column_headers"][0]["column_width"],
+        2859881.0 / 12700.0
+    );
+    assert_eq!(
+        table["column_headers"][1]["column_width"],
+        2855119.0 / 12700.0
+    );
+    assert_eq!(
+        table["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["row_height"].as_f64().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            347662.0 / 12700.0,
+            388144.0 / 12700.0,
+            326231.0 / 12700.0,
+            342900.0 / 12700.0
+        ]
+    );
+    let derived = fixtures::tables_derived()?;
+    let mut padding_report = Vec::new();
+    for (r, row) in derived.rows().iter().enumerate() {
+        for (c, cell) in row.cells().iter().enumerate() {
+            let emitted = &table["content"][r]["cells"][c];
+            let mut derived_pt = Vec::new();
+            let mut strokes_pt = Vec::new();
+            let mut written_pt = Vec::new();
+            for (i, edge) in ["left", "top", "right", "bottom"].into_iter().enumerate() {
+                // Independent Measurement 2 oracle over the fixture's retained
+                // derivation values; never call the emitter's compensation.
+                let padding_emu = f64::from(cell.padding()[i].get());
+                let stroke_emu = cell.borders()[i]
+                    .as_ref()
+                    .map_or(0.0, |b| f64::from(b.width().get()));
+                let minimum_pt = if matches!(edge, "left" | "right") {
+                    2.0
+                } else {
+                    0.0
+                };
+                let expected =
+                    ((padding_emu - (stroke_emu / 2.0).max(12_700.0)) / 12_700.0).max(minimum_pt);
+                let written = emitted["cell_properties"]["padding"][edge]
+                    .as_f64()
+                    .unwrap();
+                assert!(
+                    (written - expected).abs() < 1e-10,
+                    "r{}c{} {edge}: {written} != {expected}",
+                    r + 1,
+                    c + 1
+                );
+                derived_pt.push(padding_emu / 12_700.0);
+                strokes_pt.push(stroke_emu / 12_700.0);
+                written_pt.push(written);
+            }
+            padding_report.push(json!({"row":r+1,"column":c+1,"derived_pt":derived_pt,"strokes_pt":strokes_pt,"keynote_pt":written_pt}));
+        }
+    }
+    for (r, c, value) in [
+        (1, 0, "1"),
+        (1, 1, ""),
+        (2, 0, ""),
+        (2, 1, ""),
+        (3, 0, "2026-01-01"),
+        (3, 1, "=x"),
+    ] {
+        let cell = &table["content"][r]["cells"][c];
+        assert_eq!(cell["value"], value);
+        assert_eq!(cell["cell_format"], json!({"format_type":"text"}));
+        if value.is_empty() {
+            assert_eq!(
+                cell["unformatted_value"],
+                json!({"rich_text":{"paragraphs":[{"contents":[]}]}})
+            );
+        }
+    }
+    let cell = &table["content"][1]["cells"][0];
+    assert_eq!(
+        cell["unformatted_value"]["rich_text"]["paragraphs"][0]["contents"][0],
+        json!({"hyperlink":{"target":{"url":"https://example.com/cell"},"run":{"string":"1","style":{"preset_identifier":"preset-3"}}}})
+    );
+    assert_eq!(
+        cell["unformatted_value"]["rich_text"]["paragraphs"][0]["contents"][0]["hyperlink"]
+            ["target"],
+        json!({"url":"https://example.com/cell"})
+    );
+    assert_eq!(
+        cell["strokes"]["bottom"]["line"]["width"],
+        0.9374803149606299
+    );
+    assert_eq!(
+        cell["strokes"]["bottom"],
+        table["content"][2]["cells"][0]["strokes"]["top"]
+    );
+    assert_eq!(
+        table["content"][3]["cells"][1]["cell_properties"]["fill"],
+        serde_json::Value::Null
+    );
+    let empty = &table["content"][2]["cells"][1];
+    assert_eq!(
+        empty["cell_properties"]["padding"],
+        json!({"left":2.0,"top":11113.0/12700.0,"right":2.0,"bottom":26591.0/12700.0})
+    );
+    let rgba = |r: u8, g: u8, b: u8, alpha: f64| json!({"rgba":{"color_space":"srgb","red":f64::from(r)/255.0,"green":f64::from(g)/255.0,"blue":f64::from(b)/255.0,"alpha":alpha}});
+    let line = |width: f64, r, g, b, alpha| json!({"line":{"width":width,"pattern":"solid","color":rgba(r,g,b,alpha)}});
+    assert_eq!(
+        empty,
+        &json!({
+            "value":"","unformatted_value":{"rich_text":{"paragraphs":[{"contents":[]}]}},
+            "cell_format":{"format_type":"text"},
+            "cell_properties":{"fill":{"color":rgba(250,240,230,0.33333)},"padding":{"left":2.0,"top":11113.0/12700.0,"right":2.0,"bottom":26591.0/12700.0},"vertical_alignment":"top","text_wrap":true},
+            "strokes":{"left":"empty","top":line(11906.0/12700.0,4,5,6,0.5),"right":line(7144.0/12700.0,7,8,9,1.0),"bottom":line(11906.0/12700.0,4,5,6,0.5)},
+            "text_properties":{"preset_identifier":"preset-1"}
+        })
+    );
+    let linked_run =
+        &cell["unformatted_value"]["rich_text"]["paragraphs"][0]["contents"][0]["hyperlink"]["run"];
+    let delta = package.character_delta(linked_run)?;
+    assert_eq!(delta["character_fill"]["color"], rgba(90, 80, 70, 0.12346));
+    assert_eq!(delta["background_color"], rgba(200, 100, 50, 0.33333));
+    fixtures::retain("tables.keyx", &output.bytes)?;
+    fixtures::retain(
+        "tables-padding.json",
+        &serde_json::to_vec_pretty(&padding_report)?,
+    )?;
+    fixtures::retain("tables.md", fixtures::TABLES_SOURCE.as_bytes())?;
+    let linked = KeyxPackage::read(&fixtures::links_table_package()?.bytes)?;
+    linked.validate_emitted(&schema::load_pinned()?)?;
+    assert!(linked.main.to_string().contains("https://example.com/cell"));
+    let contents = linked.main["slides"][0]["contents"].as_array().unwrap();
+    // The first body group claims its text placeholder; the following table
+    // remains a free object in the same derivation order.
+    assert_eq!(contents[1]["source_kind"], "placeholder");
+    assert_eq!(
+        contents[1]["placeholder_info"],
+        json!({"defined":{"kind":"body"}})
+    );
+    assert!(contents[1]["object"]["textbox"].is_object());
+    assert!(contents[1]["object"]["textbox"]["text"]
+        .to_string()
+        .contains("Probe 0"));
+    assert_eq!(contents[2]["source_kind"], "user");
+    assert!(contents[2].get("placeholder_info").is_none());
+    let frame = fixtures::links_table_frame()?;
+    assert_eq!(
+        contents[2]["object"]["table"]["geometry"],
+        json!({
+            "position":{"x":f64::from(frame.x)/12700.0,"y":f64::from(frame.y)/12700.0},
+            "size":{"width":f64::from(frame.width)/12700.0,"height":f64::from(frame.height)/12700.0}
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn keyx_schema_checks_table_cell_fields() -> Result<(), Box<dyn Error>> {
+    let mut package = KeyxPackage::read(&fixtures::tables_package()?.bytes)?;
+    let schemas = schema::load_pinned()?;
+    schemas.validate_presentation(&package.main)?;
+    let cell = "/slides/0/contents/0/object/table/content/0/cells/0";
+    let original = package.main.clone();
+
+    // Apple's cell schema permits unknown keys and makes cell_properties
+    // optional, so this misspelling passes the schema alone.
+    let fields = package
+        .main
+        .pointer_mut(cell)
+        .unwrap()
+        .as_object_mut()
+        .unwrap();
+    let properties = fields.remove("cell_properties").unwrap();
+    fields.insert("cell_properites".into(), properties);
+    schemas
+        .validate_presentation(&package.main)
+        .expect("the pinned Apple cell schema permits unknown properties");
+
+    for (path, value, schema) in [
+        ("/value", json!(42), "Table.Cell.schema.json#"),
+        ("/strokes", json!([]), "Table.Cell.Strokes.schema.json#"),
+        ("/strokes/left", json!([]), "Stroke.schema.json#"),
+    ] {
+        package.main = original.clone();
+        *package.main.pointer_mut(&format!("{cell}{path}")).unwrap() = value;
+        let error = schemas
+            .validate_presentation(&package.main)
+            .expect_err("Apple schema accepted a malformed table cell field")
+            .to_string();
+        assert!(
+            error.contains(&format!("main.json#{cell}{path}")),
+            "{error}"
+        );
+        assert!(error.contains(schema), "{error}");
+    }
+    Ok(())
+}
+
+#[test]
+fn keyx_table_plain_cell_shares_complete_first_paragraph_style() -> Result<(), Box<dyn Error>> {
+    let bytes = fixtures::table_paragraph_styles_package()?.bytes;
+    let package = KeyxPackage::read(&bytes)?;
+    package.validate_emitted(&schema::load_pinned()?)?;
+    let table = &package.main["slides"][0]["contents"][0]["object"]["table"];
+    let plain = &table["content"][0]["cells"][0];
+    let paragraphs = plain["unformatted_value"]["rich_text"]["paragraphs"]
+        .as_array()
+        .unwrap();
+    assert_eq!(paragraphs.len(), 1);
+    assert!(paragraphs[0]["contents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|c| c["run"].is_object() && c["run"].get("style").is_none()));
+    assert_eq!(plain["text_properties"]["alignment"], "right");
+    assert_eq!(plain["text_properties"], paragraphs[0]["style"]);
+    assert!(plain["text_properties"].get("line_spacing").is_some());
+
+    // The Markdown measurement contract currently permits only one paragraph
+    // per cell. Exercise the strict rich-cell rule with a package mutation;
+    // model unit tests exercise the two-paragraph constructor itself.
+    let mut missing_second_style = KeyxPackage::read(&bytes)?;
+    let rich = &mut missing_second_style.main["slides"][0]["contents"][0]["object"]["table"]
+        ["content"][0]["cells"][1];
+    let second = rich["unformatted_value"]["rich_text"]["paragraphs"][0].clone();
+    rich["unformatted_value"]["rich_text"]["paragraphs"]
+        .as_array_mut()
+        .unwrap()
+        .push(second);
+    rich["value"] = json!("Other\nOther");
+    missing_second_style.assert_all_references_resolve()?;
+    missing_second_style.main["slides"][0]["contents"][0]["object"]["table"]["content"][0]["cells"]
+        [1]["unformatted_value"]["rich_text"]["paragraphs"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("style");
+    let error = missing_second_style
+        .assert_all_references_resolve()
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("cell paragraph requires an explicit inline style"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn keyx_tables_reject_inexpressible_cell_text_and_preserve_raster_classification(
+) -> Result<(), Box<dyn Error>> {
+    for separator in [
+        "\n",
+        "\r",
+        "\u{000B}",
+        "\u{000C}",
+        "\u{0085}",
+        "\u{2028}",
+        "\u{2029}",
+        "font-pair",
+        "font-override",
+        "stroke",
+    ] {
+        let error = fixtures::table_rejection_package(separator)
+            .expect_err("cell bypassed text/paint audit")
+            .to_string();
+        assert!(
+            error.contains("body:0")
+                && error.contains("task 9")
+                && error.contains(if separator == "font-pair" {
+                    "row 1 column 1"
+                } else {
+                    "row 2 column 1"
+                }),
+            "{error}"
+        );
+        assert!(
+            error.contains(if separator.starts_with("font-") {
+                "Issue #867"
+            } else if separator == "stroke" {
+                "stroke width"
+            } else {
+                "separator"
+            }),
+            "{error}"
+        );
+    }
+    for reason in [
+        "nonTilingCells",
+        "clippedOrTransformed",
+        "conflictingCellBorders",
+        "separateCellBorders",
+        "unsupportedCellBorders",
+    ] {
+        let error = fixtures::raster_table_package(reason)
+            .expect_err("reclassified raster table")
+            .to_string();
+        assert!(
+            error.contains("body:0") && error.contains("rasters (task 10)"),
+            "{reason}: {error}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn keyx_table_checker_rejects_mutations() -> Result<(), Box<dyn Error>> {
+    let bytes = fixtures::tables_package()?.bytes;
+    let root = "/slides/0/contents/0/object/table";
+    for (path, value, rule) in [
+        ("/number_of_columns", json!(3), "column count"),
+        ("/number_of_rows", json!(5), "row count"),
+        ("/column_headers/0/column_width", json!(0), "positive"),
+        ("/content/0/row_height", json!(0), "positive"),
+        ("/content/0/cells", json!([]), "cell count"),
+        ("/geometry/size/width", json!(999), "grid size"),
+        (
+            "/content/0/cells/0/cell_format/format_type",
+            json!("automatic"),
+            "text format",
+        ),
+        ("/content/0/cells/0/value", json!("wrong"), "rich text"),
+        (
+            "/content/0/cells/0/unformatted_value",
+            json!({"number":1}),
+            "rich text",
+        ),
+        (
+            "/content/0/cells/0/cell_properties/vertical_alignment",
+            json!("center"),
+            "top alignment",
+        ),
+        (
+            "/content/0/cells/0/cell_properties/text_wrap",
+            json!(false),
+            "wrapping",
+        ),
+        (
+            "/content/0/cells/0/cell_properties/padding/left",
+            json!(-1),
+            "padding",
+        ),
+        (
+            "/content/0/cells/0/cell_properties/padding/left",
+            json!(1.999),
+            "Measurement 2 requires horizontal padding",
+        ),
+        (
+            "/content/0/cells/0/cell_properties/padding/right",
+            json!(0.25),
+            "Measurement 2 requires horizontal padding",
+        ),
+        (
+            "/content/0/cells/0/text_properties/alignment",
+            json!("right"),
+            "text_properties must match the first inline paragraph style",
+        ),
+        (
+            "/content/0/cells/0/unformatted_value/rich_text/paragraphs/0/style/right_indent",
+            json!(1.0),
+            "text_properties must match the first inline paragraph style",
+        ),
+        (
+            "/content/0/cells/0/cell_properties/fill",
+            json!({}),
+            "explicit color",
+        ),
+        (
+            "/content/0/cells/0/cell_properties/fill/color/rgba/alpha",
+            json!(2),
+            "explicit color",
+        ),
+        (
+            "/content/0/cells/0/column_index",
+            json!(1),
+            "dense authored text",
+        ),
+        (
+            "/content/0/cells/0/formula",
+            json!({}),
+            "dense authored text",
+        ),
+        ("/content/0/row_index", json!(1), "dense visible"),
+        (
+            "/content/0/cells/0/strokes/bottom",
+            json!("empty"),
+            "shared edge",
+        ),
+        (
+            "/content/0/cells/0/unformatted_value/rich_text/paragraphs",
+            json!([]),
+            "rich text paragraphs",
+        ),
+        (
+            "/content/0/cells/0/unformatted_value/rich_text/paragraphs/0/contents/0/run/string",
+            json!(1),
+            "run string",
+        ),
+        (
+            "/content/0/visibility_state",
+            json!("hidden"),
+            "dense visible",
+        ),
+        (
+            "/column_headers/0/visibility_state",
+            json!("hidden"),
+            "visible body columns",
+        ),
+        (
+            "/content/0/cells/0/strokes/left/line/width",
+            json!(0.1),
+            "stroke width",
+        ),
+        (
+            "/content/0/cells/0/strokes/left/line/pattern",
+            json!("dashed"),
+            "solid color",
+        ),
+        (
+            "/content/0/cells/0/strokes/right",
+            json!({"line":{"width":1,"pattern":"solid","color":{"rgba":{"red":1,"green":0,"blue":0,"alpha":1,"color_space":"srgb"}}}}),
+            "shared edge",
+        ),
+        (
+            "/content/0/cells/0/text_properties/preset_identifier",
+            json!("missing"),
+            "missing preset",
+        ),
+        (
+            "/visual_properties/overall_properties/auto_resize",
+            json!(true),
+            "explicit table policy",
+        ),
+    ] {
+        let mut package = KeyxPackage::read(&bytes)?;
+        let (parent, field) = path.rsplit_once('/').unwrap();
+        package
+            .main
+            .pointer_mut(&format!("{root}{parent}"))
+            .ok_or_else(|| format!("missing mutation parent {parent}"))?[field] = value;
+        let error = package
+            .assert_all_references_resolve()
+            .err()
+            .ok_or_else(|| format!("accepted invalid native table at {path}"))?
+            .to_string();
+        assert!(error.contains(rule), "{path}: {error}");
+    }
+    for (path, rule) in [
+        (
+            "/content/0/cells/0/cell_properties/fill",
+            "cell fill must be explicit color or null",
+        ),
+        (
+            "/content/0/cells/0/text_properties",
+            "cell requires explicit text_properties",
+        ),
+        (
+            "/content/0/cells/0/strokes/top",
+            "cell stroke must be explicit on all four edges",
+        ),
+        (
+            "/content/0/cells/0/unformatted_value/rich_text/paragraphs/0/style",
+            "text_properties must match the first inline paragraph style",
+        ),
+    ] {
+        let mut package = KeyxPackage::read(&bytes)?;
+        let (parent, field) = path.rsplit_once('/').unwrap();
+        package
+            .main
+            .pointer_mut(&format!("{root}{parent}"))
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove(field);
+        let error = package
+            .assert_all_references_resolve()
+            .expect_err("accepted missing measured cell property")
+            .to_string();
+        assert!(error.contains(rule), "{path}: {error}");
+    }
+    for (path, rule) in [
+        ("/column_headers", "explicit column headers required"),
+        ("/content", "explicit rows required"),
+        ("/content/0/cells", "explicit cell count required"),
+        (
+            "/column_headers/0/column_width",
+            "column width must be explicit and positive",
+        ),
+        (
+            "/content/0/row_height",
+            "row height must be explicit and positive",
+        ),
+        (
+            "/content/0/cells/0/cell_properties/fill/color/rgba/alpha",
+            "cell fill must be explicit color or null",
+        ),
+        (
+            "/content/0/cells/0/strokes/left/line/color/rgba/red",
+            "cell stroke must have explicit solid color",
+        ),
+        (
+            "/content/0/cells/0/cell_properties/padding/bottom",
+            "cell padding must be explicit on all four edges",
+        ),
+        (
+            "/content/0/cells/0/value",
+            "cell value differs from rich text",
+        ),
+        (
+            "/content/0/cells/0/unformatted_value",
+            "cell requires explicit rich text paragraphs",
+        ),
+        (
+            "/content/0/cells/0/unformatted_value/rich_text/paragraphs/0/contents",
+            "rich text contents required",
+        ),
+        ("/number_of_header_rows", "explicit table policy differs"),
+        ("/number_of_header_columns", "explicit table policy differs"),
+        ("/number_of_footer_rows", "explicit table policy differs"),
+        ("/aspect_ratio_locked", "explicit table policy differs"),
+        (
+            "/table_name_border_enabled",
+            "explicit table policy differs",
+        ),
+        ("/default_column_width", "explicit table policy differs"),
+        ("/default_row_height", "explicit table policy differs"),
+        ("/title", "explicit table policy differs"),
+        ("/caption", "explicit table policy differs"),
+        (
+            "/visual_properties/overall_properties/auto_resize",
+            "explicit table policy differs",
+        ),
+        (
+            "/visual_properties/overall_properties/has_alternating_rows",
+            "explicit table policy differs",
+        ),
+        (
+            "/visual_properties/overall_properties/alternating_rows_fill",
+            "explicit table policy differs",
+        ),
+        (
+            "/visual_properties/overall_properties/behaves_like_spreadsheet",
+            "explicit table policy differs",
+        ),
+        (
+            "/visual_properties/overall_properties/rounded_corners",
+            "explicit table policy differs",
+        ),
+        (
+            "/visual_properties/overall_properties/writing_direction",
+            "explicit table policy differs",
+        ),
+        (
+            "/visual_properties/body_stroke_properties/horizontal_border_stroke",
+            "explicit table policy requires empty region strokes",
+        ),
+        (
+            "/visual_properties/body_stroke_properties/vertical_border_stroke",
+            "explicit table policy requires empty region strokes",
+        ),
+        (
+            "/visual_properties/body_stroke_properties/horizontal_stroke",
+            "explicit table policy requires empty region strokes",
+        ),
+        (
+            "/visual_properties/body_stroke_properties/vertical_stroke",
+            "explicit table policy requires empty region strokes",
+        ),
+        (
+            "/visual_properties/body_stroke_properties/border_strokes_visible",
+            "explicit table policy requires enabled cell strokes",
+        ),
+        (
+            "/visual_properties/body_stroke_properties/horizontal_strokes_visible",
+            "explicit table policy requires enabled cell strokes",
+        ),
+        (
+            "/visual_properties/body_stroke_properties/vertical_strokes_visible",
+            "explicit table policy requires enabled cell strokes",
+        ),
+    ] {
+        let mut package = KeyxPackage::read(&bytes)?;
+        let (parent, field) = path.rsplit_once('/').unwrap();
+        package
+            .main
+            .pointer_mut(&format!("{root}{parent}"))
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove(field);
+        let error = package
+            .assert_all_references_resolve()
+            .expect_err("accepted missing native table field")
+            .to_string();
+        assert!(error.contains(rule), "{path}: {error}");
+    }
+    for field in [
+        "font_name",
+        "font_size",
+        "character_fill",
+        "bold",
+        "italic",
+        "tracking",
+    ] {
+        let mut package = KeyxPackage::read(&bytes)?;
+        package.presets[0]["properties"]["character_properties"]
+            .as_object_mut()
+            .unwrap()
+            .remove(field);
+        let error = package
+            .assert_all_references_resolve()
+            .expect_err("accepted missing root character property")
+            .to_string();
+        assert!(
+            error.contains(
+                "cell text preset must supply explicit root font and character properties"
+            ),
+            "{field}: {error}"
+        );
+    }
+    for (field, rule) in [
+        (
+            "text_properties",
+            "cell text preset must supply explicit root font and character properties",
+        ),
+        (
+            "unformatted_value/rich_text/paragraphs/0/style",
+            "cell text_properties must match the first inline paragraph style",
+        ),
+    ] {
+        let mut package = KeyxPackage::read(&bytes)?;
+        let cell = &mut package.main["slides"][0]["contents"][0]["object"]["table"]["content"][0]
+            ["cells"][0];
+        let id = cell["unformatted_value"]["rich_text"]["paragraphs"][0]["contents"][0]["run"]
+            ["style"]["preset_identifier"]
+            .clone();
+        cell.pointer_mut(&format!("/{field}")).unwrap()["preset_identifier"] = id;
+        let error = package
+            .assert_all_references_resolve()
+            .expect_err("accepted character preset as a paragraph preset")
+            .to_string();
+        assert!(error.contains(rule), "{field}: {error}");
+    }
+    Ok(())
+}
+
+#[test]
 fn keyx_links() -> Result<(), Box<dyn Error>> {
     use peitho_core::pptx::{
         capture::{DiagnosticKind, DiagnosticSeverity},
@@ -145,11 +1961,7 @@ fn keyx_empty_linked_runs_preserve_style_and_counted_breaks() -> Result<(), Box<
 }
 
 #[test]
-fn keyx_links_reject_tables_and_malformed_absolute_urls() -> Result<(), Box<dyn Error>> {
-    let error = fixtures::links_table_package().expect_err("emitted a table with cell links");
-    let error = error.to_string();
-    assert!(error.contains("tables (task 9)"), "{error}");
-    assert!(error.contains("body:1"), "{error}");
+fn keyx_links_reject_malformed_absolute_urls() -> Result<(), Box<dyn Error>> {
     for cell in [false, true] {
         for href in ["http://[", "https://[", "https://example.com:invalid"] {
             let error = fixtures::invalid_link_package(href, cell)
@@ -224,7 +2036,7 @@ fn keyx_task8_link_probes() -> Result<(), Box<dyn Error>> {
         "25a20e407af1e59faa6c321654f577e70e5b2a21fb8f6fbe89195b55b4534625"
     );
     let original = KeyxPackage::read(&original_bytes)?;
-    let bytes = fixtures::text_probe_package()?;
+    let bytes = fixtures::task8_text_probe_package()?;
     let package = KeyxPackage::read(&bytes)?;
     package.validate_probe(&schema::load_pinned()?)?;
     assert_eq!(package.slide_count(), 90);
@@ -293,7 +2105,7 @@ fn keyx_task8_link_probes() -> Result<(), Box<dyn Error>> {
             _ => {}
         }
     }
-    fixtures::retain("text-probe.keyx", &bytes)?;
+    fixtures::retain("text-probe-task8.keyx", &bytes)?;
     Ok(())
 }
 
@@ -1001,7 +2813,7 @@ fn keyx_task7_list_probes() -> Result<(), Box<dyn Error>> {
         );
     }
     package.validate_probe(&schema::load_pinned()?)?;
-    fixtures::retain("text-probe.keyx", &bytes)?;
+    fixtures::retain("text-probe-task7.keyx", &bytes)?;
     Ok(())
 }
 
@@ -1380,12 +3192,18 @@ fn keyx_accounts_for_empty_text_and_rejects_pictures() -> Result<(), Box<dyn Err
 
 #[test]
 fn keyx_mixed_slots_reject_later_task_content() -> Result<(), Box<dyn Error>> {
-    for (kind, task) in [("table", "task 9"), ("raster", "task 10")] {
-        let error =
-            fixtures::later_text_content_package(kind).expect_err("emitted later-task content");
-        assert!(error.to_string().contains(task), "{kind}: {error}");
-        assert!(error.to_string().contains("body:"), "{kind}: {error}");
-    }
+    let table = fixtures::later_text_content_package("table")?;
+    let table = KeyxPackage::read(&table.bytes)?;
+    table.validate_emitted(&schema::load_pinned()?)?;
+    assert!(table.main["slides"][0]["contents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|o| o["object"].get("table").is_some()));
+    let error =
+        fixtures::later_text_content_package("raster").expect_err("emitted later-task content");
+    assert!(error.to_string().contains("task 10"), "{error}");
+    assert!(error.to_string().contains("body:"), "{error}");
     Ok(())
 }
 
@@ -1888,7 +3706,7 @@ fn keyx_text_property_probe() -> Result<(), Box<dyn Error>> {
             .collect::<String>(),
         "852f8b7cd4d4e42e7e27a6aa3366339e86f5bc453dea02387d2efd87b1bcc20f"
     );
-    assert_eq!((package.layout_count(), package.slide_count()), (90, 90));
+    assert_eq!((package.layout_count(), package.slide_count()), (128, 128));
     let mut texts = std::collections::BTreeSet::new();
     for (index, name) in [
         "baseline",
@@ -2478,7 +4296,7 @@ fn keyx_task6_text_property_probes() -> Result<(), Box<dyn Error>> {
     assert!(package.main["slides"][62]["contents"][0]["object"]
         .get("shape")
         .is_some());
-    fixtures::retain("text-probe.keyx", &bytes)?;
+    fixtures::retain("text-probe-task6.keyx", &bytes)?;
     Ok(())
 }
 

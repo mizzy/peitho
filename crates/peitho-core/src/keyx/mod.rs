@@ -3,6 +3,8 @@
 //! Feature-gated probes assemble the completed emitters. The production entry point will
 //! consume sealed capture output when the content emitters are complete.
 
+mod diagnostic;
+
 // Remove these dead-code allowances when the export command uses these modules.
 #[cfg_attr(not(feature = "keyx-test-support"), allow(dead_code))]
 mod layout;

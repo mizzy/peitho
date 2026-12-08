@@ -401,7 +401,7 @@ impl<'package> Package<'package> {
             CanvasObject::Textbox(Textbox {
                 geometry: TextFramePt::new(frame),
                 preset_identifier: preset,
-                text: Text::single(preset, prompt),
+                text: super::text::layout_prompt(preset, prompt.to_owned())?,
             }),
         )
     }
@@ -608,6 +608,7 @@ impl<'package> SlideWriter<'_, 'package> {
         );
     }
 
+    #[cfg(any(test, feature = "keyx-test-support"))]
     pub fn fill_text(
         &mut self,
         placeholder: PlaceholderRef<'package>,
@@ -620,7 +621,7 @@ impl<'package> SlideWriter<'_, 'package> {
         self.fill_text_at(
             placeholder,
             None,
-            Text::single(textbox.preset_identifier, text),
+            Text::single(textbox.preset_identifier, text)?,
         )
     }
 
@@ -689,6 +690,14 @@ impl<'package> SlideWriter<'_, 'package> {
                 preset_identifier: text.preset(),
                 text,
             }),
+            placeholder_info: None,
+        });
+    }
+
+    pub(super) fn add_table(&mut self, table: super::model::Table<'package>) {
+        self.slide.contents.push(SlideObject {
+            source_kind: SourceKind::User,
+            object: CanvasObject::Table(table),
             placeholder_info: None,
         });
     }
@@ -834,7 +843,7 @@ mod tests {
                 let textbox = p.add_textbox_preset(paragraph, TextLayout::measured());
                 slide.add_textbox(
                     FramePt::new(54.0, 96.0, 852.0, 240.0).unwrap(),
-                    Text::single(textbox, "content"),
+                    Text::single(textbox, "content").unwrap(),
                 );
                 let shape = |x| PaintShape {
                     geometry: FramePt::new(x, 96.0, 30.0, 40.0).unwrap(),
@@ -1060,6 +1069,36 @@ mod tests {
             assert_eq!(p.main.slides[0].contents.len(), 2);
             assert_eq!(p.main.slides[1].contents.len(), 1);
         });
+    }
+
+    #[test]
+    fn keyx_layout_prompt_rejects_literal_separators() {
+        for separator in [
+            '\n', '\r', '\u{000B}', '\u{000C}', '\u{0085}', '\u{2028}', '\u{2029}',
+        ] {
+            Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
+                let paragraph = p.add_paragraph_preset(title_style());
+                let textbox = p.add_textbox_preset(paragraph, TextLayout::measured());
+                let layout = p.add_layout("prompt audit").unwrap();
+                let error = p
+                    .add_text_placeholder(
+                        layout,
+                        textbox,
+                        FramePt::new(54.0, 48.0, 852.0, 44.0).unwrap(),
+                        PlaceholderInfo::Defined(PlaceholderDefinition {
+                            kind: PlaceholderKind::Title,
+                        }),
+                        &format!("before{separator}after"),
+                    )
+                    .unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("literal line separators in prompt text"),
+                    "{separator:?}: {error}"
+                );
+            });
+        }
     }
 
     #[test]

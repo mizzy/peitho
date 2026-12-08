@@ -39,6 +39,10 @@
 //! });
 //! ```
 
+pub use super::diagnostic::{
+    CellPaddingRaise, CellPaddingRaisedToMinimum, CellSide, KeynoteDiagnostic,
+    KeynoteDiagnosticKind,
+};
 pub use super::layout::LayoutError;
 pub use super::model::{FramePt, InvalidValue, ParagraphStyle, RgbColor, SizePt, TextLayout};
 pub use super::package::{
@@ -147,6 +151,7 @@ pub fn with_slide<'package, E: From<PackageError>>(
 pub struct ProbeOutput {
     pub bytes: Vec<u8>,
     pub diagnostics: Vec<CaptureDiagnostic>,
+    pub keynote_diagnostics: Vec<KeynoteDiagnostic>,
 }
 
 /// Task 4 attachment probe over one sealed derivation. It is deliberately not
@@ -166,12 +171,292 @@ pub fn text_probe(
     probe(images, placeholder_png, slide::PageScope::Text)
 }
 
+/// Measurement 2 only. Start with the typed production table, then omit or
+/// alter fields that the production emitter and strict checker forbid.
+pub fn table_property_probe() -> Result<Vec<u8>, ProbeError> {
+    use super::diagnostic::CellPaddingCollector;
+    use super::model::{
+        CellText, CharacterFill, Color, Finite, Paragraph, ParagraphFormatting,
+        ParagraphLineSpacing, Stroke, Table, TableCell,
+    };
+    use crate::pptx::measure::MeasurementLocation;
+    use serde_json::{json, Value};
+    use std::io::{Cursor, Write};
+    use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
+
+    fn style(size: f64, color: RgbColor) -> Result<ParagraphStyle, InvalidValue> {
+        let mut style = ParagraphStyle::new("Helvetica", size, false, color)?;
+        let characters = style.character_properties.as_mut().expect("explicit font");
+        characters.italic = false.into();
+        characters.tracking = Finite::hundredths(0).into();
+        style.line_spacing = ParagraphLineSpacing::exact(
+            crate::pptx::design::LineSpacing::new(3000).expect("30 pt"),
+        )
+        .into();
+        style.space_before = Finite::hundredths(0).into();
+        style.left_indent = Finite::hundredths(0).into();
+        style.first_line_indent = Finite::hundredths(0).into();
+        style.right_indent = Finite::hundredths(0).into();
+        Ok(style)
+    }
+    const NAMES: [&str; 13] = [
+        "t1-baseline",
+        "t2-row-heights",
+        "t3-small-row",
+        "t4-wrapping",
+        "t5-padding",
+        "t6-strokes",
+        "t7-fills",
+        "t8-empty",
+        "t9-text-sizes",
+        "t10-geometry-size",
+        "t11-absent-outer-strokes",
+        "t11-empty-outer-strokes",
+        "t12-vertical-alignment",
+    ];
+    let bytes = Package::build(
+        SizePt::new(960.0, 540.0)?,
+        |mut package| -> Result<_, ProbeError> {
+            let black = RgbColor::new(0.0, 0.0, 0.0)?;
+            let white = RgbColor::new(1.0, 1.0, 1.0)?;
+            let base = package.add_paragraph_preset(style(24.0, black)?);
+            let small = package.add_paragraph_preset(style(12.0, black)?);
+            let large = package.add_paragraph_preset(style(48.0, black)?);
+            let light = package.add_paragraph_preset(style(24.0, white)?);
+            let label = package.add_textbox_preset(small, TextLayout::measured());
+            for (probe, name) in NAMES.into_iter().enumerate() {
+                let location = MeasurementLocation::Fragment {
+                    key: name.into(),
+                    step: 0,
+                    slot: "body".into(),
+                    fragment: "body:0".into(),
+                    line: None,
+                };
+                // Raw controls overwrite compensated padding below, so this
+                // probe explicitly discards the cell-construction facts.
+                let mut discarded_padding_facts = Vec::new();
+                let mut discard_padding =
+                    CellPaddingCollector::new(&location, &mut discarded_padding_facts);
+                let heights = match probe {
+                    1 => [30.0, 60.0, 90.0],
+                    2 => [40.0, 10.0, 40.0],
+                    12 => [90.0, 40.0, 40.0],
+                    _ => [40.0; 3],
+                };
+                let mut rows = Vec::new();
+                for (r, height) in heights.into_iter().enumerate() {
+                    let mut cells = Vec::new();
+                    for c in 0..3 {
+                        let center = r == 1 && c == 1;
+                        let value = if probe == 7 && (r == 1 || (r == 0 && c == 1)) {
+                            String::new()
+                        } else if probe == 3 && center {
+                            "Wrapping text alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu.".into()
+                        } else {
+                            format!("r{}c{}", r + 1, c + 1)
+                        };
+                        let paragraphs = if value.is_empty() {
+                            vec![Paragraph::empty()]
+                        } else {
+                            Text::single(label, value)?.paragraphs
+                        };
+                        let paragraph = if probe == 6 && r == 0 {
+                            light
+                        } else if probe == 8 && r == 0 && c == 0 {
+                            small
+                        } else if probe == 8 && r == 0 && c == 1 {
+                            large
+                        } else {
+                            base
+                        };
+                        let fill = if probe == 6 {
+                            if r == 0 {
+                                RgbColor::new(0.0, 0.0, 1.0)?
+                            } else if (r + c) % 2 == 0 {
+                                RgbColor::new(0.85, 1.0, 1.0)?
+                            } else {
+                                RgbColor::new(1.0, 1.0, 0.75)?
+                            }
+                        } else {
+                            white
+                        };
+                        let mut strokes = [
+                            Stroke::probe_line(1.0, black)?,
+                            Stroke::probe_line(1.0, black)?,
+                            Stroke::probe_line(1.0, black)?,
+                            Stroke::probe_line(1.0, black)?,
+                        ];
+                        if probe == 5 && center {
+                            strokes = [
+                                Stroke::probe_line(3.0, RgbColor::new(1.0, 0.5, 0.0)?)?,
+                                Stroke::probe_line(1.0, RgbColor::new(1.0, 0.0, 0.0)?)?,
+                                Stroke::probe_line(3.0, RgbColor::new(0.0, 1.0, 0.0)?)?,
+                                Stroke::probe_line(6.0, RgbColor::new(0.0, 0.0, 1.0)?)?,
+                            ];
+                        }
+                        cells.push(TableCell::new(
+                            CellText::from_paragraphs(
+                                paragraphs,
+                                ParagraphFormatting::probe_base(paragraph),
+                            ),
+                            [crate::pptx::design::CellMargin::new(0).expect("zero margin"); 4],
+                            Some(CharacterFill {
+                                color: Color::Rgba(fill),
+                            }),
+                            strokes,
+                            r + 1,
+                            c + 1,
+                            &mut discard_padding,
+                        ));
+                    }
+                    rows.push((height, cells));
+                }
+                let (width, height) = if probe == 9 {
+                    (500.0, 200.0)
+                } else {
+                    (400.0, heights.into_iter().sum())
+                };
+                let table = Table::new(
+                    FramePt::new(54.0, 100.0, width, height)?,
+                    vec![120.0, 200.0, 80.0],
+                    rows,
+                )?;
+                let layout = package.add_layout(name)?;
+                let mut slide = package.add_slide(layout)?;
+                slide.add_textbox(
+                    FramePt::new(54.0, 30.0, 852.0, 30.0)?,
+                    Text::single(label, name)?,
+                );
+                slide.add_table(table);
+            }
+            Ok(package.finish()?)
+        },
+    )?;
+    let mut archive = ZipArchive::new(Cursor::new(&bytes)).map_err(PackageError::from)?;
+    let mut main: Value =
+        serde_json::from_reader(archive.by_name("main.json").map_err(PackageError::from)?)
+            .map_err(PackageError::from)?;
+    // Preserve the original Measurement 2 controls byte-for-byte as production
+    // gains compensated padding and mandatory inline paragraph styles.
+    for (probe, slide) in main["slides"]
+        .as_array_mut()
+        .expect("probe slides")
+        .iter_mut()
+        .enumerate()
+    {
+        for (r, row) in slide["contents"][1]["object"]["table"]["content"]
+            .as_array_mut()
+            .expect("probe rows")
+            .iter_mut()
+            .enumerate()
+        {
+            for (c, cell) in row["cells"]
+                .as_array_mut()
+                .expect("probe cells")
+                .iter_mut()
+                .enumerate()
+            {
+                let [left, top, right, bottom] = if probe == 4 && r == 1 && c == 1 {
+                    [20.0, 10.0, 5.0, 0.0]
+                } else {
+                    [0.0; 4]
+                };
+                cell["cell_properties"]["padding"] =
+                    json!({"left":left,"top":top,"right":right,"bottom":bottom});
+                for paragraph in cell["unformatted_value"]["rich_text"]["paragraphs"]
+                    .as_array_mut()
+                    .expect("probe paragraphs")
+                {
+                    paragraph
+                        .as_object_mut()
+                        .expect("probe paragraph")
+                        .remove("style");
+                }
+            }
+        }
+    }
+    for layout in main["theme"]["slide_layouts"]
+        .as_array_mut()
+        .expect("probe layouts")
+    {
+        layout["background"] = json!({"standard":{"color":{"rgba":{"color_space":"srgb","red":1.0,"green":1.0,"blue":1.0,"alpha":1.0}}}});
+    }
+    main["slides"][6]["contents"][1]["object"]["table"]["content"][1]["cells"][1]
+        ["cell_properties"]
+        .as_object_mut()
+        .expect("cell properties")
+        .remove("fill");
+    for probe in [10, 11] {
+        let table = &mut main["slides"][probe]["contents"][1]["object"]["table"];
+        for r in 0..3 {
+            for c in 0..3 {
+                for (edge, outer) in [
+                    ("top", r == 0),
+                    ("bottom", r == 2),
+                    ("left", c == 0),
+                    ("right", c == 2),
+                ] {
+                    if outer {
+                        let strokes = &mut table["content"][r]["cells"][c]["strokes"];
+                        if probe == 10 {
+                            strokes.as_object_mut().expect("cell strokes").remove(edge);
+                        } else {
+                            strokes[edge] = json!("empty");
+                        }
+                    }
+                }
+            }
+        }
+        if probe == 10 {
+            let strokes = table["visual_properties"]["body_stroke_properties"]
+                .as_object_mut()
+                .expect("body strokes");
+            for field in [
+                "horizontal_border_stroke",
+                "vertical_border_stroke",
+                "border_strokes_visible",
+            ] {
+                strokes.remove(field);
+            }
+        }
+    }
+    for (c, alignment) in ["top", "center", "bottom"].into_iter().enumerate() {
+        main["slides"][12]["contents"][1]["object"]["table"]["content"][0]["cells"][c]
+            ["cell_properties"]["vertical_alignment"] = json!(alignment);
+    }
+    let mut output = ZipWriter::new(Cursor::new(Vec::new()));
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(PackageError::from)?;
+        output
+            .start_file(
+                entry.name(),
+                SimpleFileOptions::default()
+                    .compression_method(entry.compression())
+                    .last_modified_time(entry.last_modified().unwrap_or_default())
+                    .unix_permissions(0o644),
+            )
+            .map_err(PackageError::from)?;
+        if entry.name() == "main.json" {
+            serde_json::to_writer(&mut output, &main).map_err(PackageError::from)?;
+        } else {
+            std::io::copy(&mut entry, &mut output)
+                .map_err(zip::result::ZipError::Io)
+                .map_err(PackageError::from)?;
+        }
+    }
+    output
+        .flush()
+        .map_err(zip::result::ZipError::Io)
+        .map_err(PackageError::from)?;
+    Ok(output.finish().map_err(PackageError::from)?.into_inner())
+}
+
 fn probe(
     images: &ImageBytes,
     placeholder_png: &PngBytes,
     scope: slide::PageScope,
 ) -> Result<ProbeOutput, ProbeError> {
-    let (bytes, diagnostics) = layout::emit(
+    let (bytes, diagnostics, keynote_diagnostics) = layout::emit(
         images,
         placeholder_png,
         scope,
@@ -182,7 +467,11 @@ fn probe(
             Ok(emitter.finish()?)
         },
     )?;
-    Ok(ProbeOutput { bytes, diagnostics })
+    Ok(ProbeOutput {
+        bytes,
+        diagnostics,
+        keynote_diagnostics,
+    })
 }
 
 /// Isolated Measurement 1 inputs. This raw construction seam is feature-gated,

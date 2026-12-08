@@ -39,6 +39,7 @@ pub fn completed_packages() -> Result<Vec<Vec<u8>>> {
         text_differences_package()?.bytes,
         lists_package()?.bytes,
         links_package()?.bytes,
+        tables_package()?.bytes,
     ])
 }
 
@@ -213,6 +214,184 @@ pub fn empty_link_package(break_before: usize) -> Result<ProbeOutput> {
 pub fn links_table_package() -> Result<ProbeOutput> {
     let (source, pages) = links_input(true)?;
     links_package_from(source, pages)
+}
+
+pub fn links_table_frame() -> Result<peitho_core::pptx::design::Rect> {
+    let (source, pages) = links_input(true)?;
+    derived_table(&source, &[("measurement", LINKS_LAYOUT)], pages).map(|(frame, _)| frame)
+}
+
+pub const TABLES_SOURCE: &str = "<!-- {\"key\":\"tables\"} -->\n| Head | Other |\n| ---- | ----- |\n| [1](https://example.com/cell) | |\n| | |\n| 2026-01-01 | =x |\n";
+
+/// Reuse PPTX's rich grid (unequal columns/heights) and mixed cell styling.
+/// Only this test input is extended with an empty row and authored strings.
+fn tables_input() -> Result<Vec<Value>> {
+    use crate::source_support as m;
+    let mut fragment = serde_json::to_value(&m::rich().pages[0].slots[1].fragments[2])?;
+    let template = serde_json::to_value(&m::mixed().pages[0].slots[1].fragments[1])?;
+    fragment["id"] = json!("body:0");
+    let mut rows = Vec::new();
+    let mut y = 120.375;
+    for (r, (height, values)) in [
+        (36.5, ["Head", "Other"]),
+        (40.75, ["1", ""]),
+        (34.25, ["", ""]),
+        (36.0, ["2026-01-01", "=x"]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut cells = Vec::new();
+        let mut x = 20.125;
+        for (c, (width, value)) in [300.25, 299.75].into_iter().zip(values).enumerate() {
+            let mut cell = template["content"]["rows"][r.min(1)]["cells"][c].clone();
+            cell["rect"] = json!({"x":x,"y":y,"w":width,"h":height});
+            if value.is_empty() {
+                cell["paragraphs"] = json!([]);
+            } else {
+                if cell["paragraphs"].as_array().unwrap().is_empty() {
+                    cell["paragraphs"] =
+                        template["content"]["rows"][0]["cells"][0]["paragraphs"].clone();
+                }
+                let p = &mut cell["paragraphs"][0];
+                p["runs"][0]["text"] = json!(value);
+                if r == 0 {
+                    cell["fill"] = m::color(20, 60, 180, 1.0);
+                    cell["paragraphs"][0]["runs"][0]["style"]["color"] =
+                        m::color(255, 255, 255, 1.0);
+                }
+                if r == 1 {
+                    cell["paragraphs"][0]["runs"][0]["href"] = json!("https://example.com/cell");
+                }
+            }
+            if r == 3 && c == 1 {
+                cell["fill"] = Value::Null;
+            }
+            cells.push(cell);
+            x += width;
+        }
+        rows.push(json!({"heightPx":height,"cells":cells}));
+        y += height;
+    }
+    fragment["content"]["rows"] = json!(rows);
+    fragment["rect"] = json!({"x":20.125,"y":120.375,"w":600,"h":147.5});
+    Ok(vec![
+        json!({"key":"tables","step":0,"rootStyle":m::root_style(),"pageNumber":null,
+        "slots":[m::slot("body", vec![fragment])]}),
+    ])
+}
+
+pub fn tables_package() -> Result<ProbeOutput> {
+    text_package_from_measurement(
+        TABLES_SOURCE,
+        &[("tables", LINK_PROBE_LAYOUT)],
+        tables_input()?,
+    )
+}
+
+pub fn table_comfortable_padding_package() -> Result<ProbeOutput> {
+    let mut pages = tables_input()?;
+    for row in pages[0]["slots"][0]["fragments"][0]["content"]["rows"]
+        .as_array_mut()
+        .unwrap()
+    {
+        for cell in row["cells"].as_array_mut().unwrap() {
+            cell["padding"] = json!({"l":12.0,"t":12.0,"r":12.0,"b":12.0});
+        }
+    }
+    text_package_from_measurement(TABLES_SOURCE, &[("tables", LINK_PROBE_LAYOUT)], pages)
+}
+
+/// Independently inspect the fixture's positioned padding and resolved strokes.
+pub fn tables_derived() -> Result<peitho_core::pptx::layout::TableOverrides> {
+    derived_table(
+        TABLES_SOURCE,
+        &[("tables", LINK_PROBE_LAYOUT)],
+        tables_input()?,
+    )
+    .map(|(_, table)| table)
+}
+
+fn derived_table(
+    source: &str,
+    layouts: &[(&str, &str)],
+    pages: Vec<Value>,
+) -> Result<(
+    peitho_core::pptx::design::Rect,
+    peitho_core::pptx::layout::TableOverrides,
+)> {
+    use crate::source_support as m;
+    use peitho_core::pptx::{
+        capture::CapturePlan,
+        layout::ContentOverrides,
+        measure::validate_measurement,
+        test_support::{derive, CapturePlanTestExt},
+    };
+    let deck = m::render_with_layout_sources(source, "", layouts);
+    let measured = m::measurement(pages);
+    let plan = CapturePlan::new(validate_measurement(&deck, &measured)?, 1.0)?;
+    let results = m::capture_results(&plan);
+    let captured = plan.complete(results)?;
+    let (derived, _) = derive(&captured)?;
+    derived.pages()[0]
+        .slots()
+        .iter()
+        .flat_map(|slot| slot.groups())
+        .filter_map(|group| group.content_fragment())
+        .find_map(|fragment| match fragment.content() {
+            ContentOverrides::Table { frame, table } => Some((*frame, table.clone())),
+            _ => None,
+        })
+        .ok_or_else(|| "fixture has no derived table".into())
+}
+
+pub fn table_paragraph_styles_package() -> Result<ProbeOutput> {
+    use crate::source_support as m;
+    let mut pages = tables_input()?;
+    let cells = &mut pages[0]["slots"][0]["fragments"][0]["content"]["rows"][0]["cells"];
+    let mut right = m::paragraph("Head");
+    right["align"] = json!("right");
+    right["linePitchPx"] = json!(24.0);
+    cells[0]["paragraphs"] = json!([right]);
+    text_package_from_measurement(TABLES_SOURCE, &[("tables", LINK_PROBE_LAYOUT)], pages)
+}
+
+pub fn table_rejection_package(kind: &str) -> Result<ProbeOutput> {
+    let mut pages = tables_input()?;
+    let cell = &mut pages[0]["slots"][0]["fragments"][0]["content"]["rows"][1]["cells"][0];
+    match kind {
+        "font-pair" | "font-override" => {
+            cell["paragraphs"][0]["runs"][0]["text"] = json!("Latin \u{65e5}\u{672c}\u{8a9e}");
+            if kind == "font-override" {
+                cell["paragraphs"][0]["runs"][0]["style"]["fontFamily"] = json!("Cell Run");
+            }
+        }
+        "stroke" => cell["borders"][0]["widthPx"] = json!(0.1),
+        _ => cell["paragraphs"][0]["runs"][0]["text"] = json!(format!("a{kind}b")),
+    }
+    text_package_with_font_pairs(
+        TABLES_SOURCE,
+        &[("tables", LINK_PROBE_LAYOUT)],
+        pages,
+        Some(kind),
+    )
+}
+
+/// The same unsupported-table classifications used by the PPTX build matrix.
+pub fn raster_table_package(reason: &str) -> Result<ProbeOutput> {
+    use crate::source_support as m;
+    let mut fragment = serde_json::to_value(&m::rich().pages[0].slots[1].fragments[2])?;
+    fragment["id"] = json!("body:0");
+    fragment["content"] = json!({"kind":"raster","reason":{"kind":"table","reason":reason}});
+    let pages = vec![
+        json!({"key":"tables","step":0,"rootStyle":m::root_style(),"pageNumber":null,
+        "slots":[m::slot("body",vec![fragment])]}),
+    ];
+    text_package_from_measurement(
+        "<!-- {\"key\":\"tables\"} -->\n| Head | Other |\n| ---- | ----- |\n| Cell | |\n",
+        &[("tables", LINK_PROBE_LAYOUT)],
+        pages,
+    )
 }
 
 pub fn list_link_package(href: &str) -> Result<ProbeOutput> {
@@ -587,6 +766,15 @@ fn text_package_from_measurement(
     layouts: &[(&str, &str)],
     pages: Vec<Value>,
 ) -> Result<ProbeOutput> {
+    text_package_with_font_pairs(source, layouts, pages, None)
+}
+
+fn text_package_with_font_pairs(
+    source: &str,
+    layouts: &[(&str, &str)],
+    pages: Vec<Value>,
+    font_case: Option<&str>,
+) -> Result<ProbeOutput> {
     use crate::source_support as m;
     use peitho_core::pptx::{
         capture::CapturePlan, design::Typeface, measure::validate_measurement,
@@ -598,11 +786,18 @@ fn text_package_from_measurement(
     let mut results = m::capture_results(&plan);
     for (id, report) in &mut results.fonts {
         for font in &mut report.fonts {
-            font.font.family = Typeface::new(if id.css_family == "Courier" {
-                "Courier"
-            } else {
-                "Helvetica"
-            })?;
+            font.font.family = Typeface::new(
+                if (font_case == Some("font-pair")
+                    || (font_case == Some("font-override") && id.css_family == "Cell Run"))
+                    && id.script == peitho_core::pptx::capture::FontScript::EastAsian
+                {
+                    "Hiragino Sans"
+                } else if id.css_family == "Courier" {
+                    "Courier"
+                } else {
+                    "Helvetica"
+                },
+            )?;
             font.font.custom = false;
         }
     }
@@ -992,6 +1187,30 @@ pub fn text_geometry_package() -> Result<ProbeOutput> {
 }
 
 pub fn text_probe_package() -> Result<Vec<u8>> {
+    append_table_probes(&task8_text_probe_package()?, TableProbeBatch::Sixth)
+}
+
+pub fn table_rich_and_resize_probe_package() -> Result<Vec<u8>> {
+    append_table_probes(&task8_text_probe_package()?, TableProbeBatch::Fifth)
+}
+
+pub fn table_import_probe_package() -> Result<Vec<u8>> {
+    append_table_probes(&task8_text_probe_package()?, TableProbeBatch::Fourth)
+}
+
+pub fn table_content_probe_package() -> Result<Vec<u8>> {
+    append_table_probes(&task8_text_probe_package()?, TableProbeBatch::Third)
+}
+
+pub fn table_padding_probe_package() -> Result<Vec<u8>> {
+    append_table_probes(&task8_text_probe_package()?, TableProbeBatch::Second)
+}
+
+pub fn task9_text_probe_package() -> Result<Vec<u8>> {
+    append_table_probes(&task8_text_probe_package()?, TableProbeBatch::First)
+}
+
+pub fn task8_text_probe_package() -> Result<Vec<u8>> {
     append_link_probes(&task7_text_probe_package()?)
 }
 
@@ -1005,42 +1224,48 @@ pub fn task6_text_probe_package() -> Result<Vec<u8>> {
 
 /// Copy the seven completed production text boxes, rebasing only registered
 /// preset identities. The first 83 slides, layouts and presets stay untouched.
-fn append_link_probes(bytes: &[u8]) -> Result<Vec<u8>> {
-    fn import_presets(value: &mut Value, source: &KeyxPackage, presets: &mut Value) -> Result<()> {
-        match value {
-            Value::Object(object) => {
-                for (key, child) in object {
-                    if matches!(key.as_str(), "preset_identifier" | "parent_identifier") {
-                        let id = child
-                            .as_str()
-                            .ok_or("missing production preset identifier")?;
-                        let imported_id = format!("text-probe-links-{id}");
-                        if !presets
-                            .as_array()
-                            .unwrap()
-                            .iter()
-                            .any(|p| p["identifier"] == imported_id)
-                        {
-                            let mut preset = source.preset(id)?.clone();
-                            preset["identifier"] = json!(imported_id);
-                            import_presets(&mut preset, source, presets)?;
-                            presets.as_array_mut().unwrap().push(preset);
-                        }
-                        *child = json!(imported_id);
-                    } else {
-                        import_presets(child, source, presets)?;
+fn import_presets(
+    value: &mut Value,
+    source: &KeyxPackage,
+    presets: &mut Value,
+    prefix: &str,
+) -> Result<()> {
+    match value {
+        Value::Object(object) => {
+            for (key, child) in object {
+                if matches!(key.as_str(), "preset_identifier" | "parent_identifier") {
+                    let id = child
+                        .as_str()
+                        .ok_or("missing production preset identifier")?;
+                    let imported_id = format!("{prefix}{id}");
+                    if !presets
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|p| p["identifier"] == imported_id)
+                    {
+                        let mut preset = source.preset(id)?.clone();
+                        preset["identifier"] = json!(imported_id);
+                        import_presets(&mut preset, source, presets, prefix)?;
+                        presets.as_array_mut().unwrap().push(preset);
                     }
+                    *child = json!(imported_id);
+                } else {
+                    import_presets(child, source, presets, prefix)?;
                 }
             }
-            Value::Array(items) => {
-                for child in items {
-                    import_presets(child, source, presets)?;
-                }
-            }
-            _ => {}
         }
-        Ok(())
+        Value::Array(items) => {
+            for child in items {
+                import_presets(child, source, presets, prefix)?;
+            }
+        }
+        _ => {}
     }
+    Ok(())
+}
+
+fn append_link_probes(bytes: &[u8]) -> Result<Vec<u8>> {
     let production = KeyxPackage::read(&links_package()?.bytes)?;
     let mut archive = ZipArchive::new(Cursor::new(bytes))?;
     let mut main: Value = serde_json::from_reader(archive.by_name("main.json")?)?;
@@ -1055,7 +1280,7 @@ fn append_link_probes(bytes: &[u8]) -> Result<Vec<u8>> {
             .find(|s| &s["layout"] == production_layout)
             .ok_or("missing production link probe")?;
         let mut textbox = slide["contents"][0]["object"]["textbox"].clone();
-        import_presets(&mut textbox, &production, &mut presets)?;
+        import_presets(&mut textbox, &production, &mut presets, "text-probe-links-")?;
         let layout = format!("text-probe-layout-{number}");
         main["theme"]["slide_layouts"]
             .as_array_mut()
@@ -1083,6 +1308,787 @@ fn append_link_probes(bytes: &[u8]) -> Result<Vec<u8>> {
         }
     }
     Ok(output.finish()?.into_inner())
+}
+
+enum TableProbeBatch {
+    First,
+    Second,
+    Third,
+    Fourth,
+    Fifth,
+    Sixth,
+}
+
+/// Append Measurement 2 without rewriting any existing slide/layout/preset value.
+fn append_table_probes(bytes: &[u8], batch: TableProbeBatch) -> Result<Vec<u8>> {
+    let production = KeyxPackage::read(&peitho_core::keyx::test_support::table_property_probe()?)?;
+    let mut archive = ZipArchive::new(Cursor::new(bytes))?;
+    let mut main: Value = serde_json::from_reader(archive.by_name("main.json")?)?;
+    let mut presets: Value = serde_json::from_reader(archive.by_name("presets.json")?)?;
+    for (index, source_slide) in production.main["slides"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+    {
+        let number = 91 + index;
+        let mut source_layout = production.main["theme"]["slide_layouts"][index].clone();
+        let layout = format!("text-probe-layout-{number}");
+        source_layout["identifier"] = json!(layout);
+        let mut slide = source_slide.clone();
+        import_presets(&mut slide, &production, &mut presets, "text-probe-tables-")?;
+        slide["identifier"] = json!(format!("text-probe-slide-{number}"));
+        slide["layout"] = json!(layout);
+        main["theme"]["slide_layouts"]
+            .as_array_mut()
+            .unwrap()
+            .push(source_layout);
+        main["slides"].as_array_mut().unwrap().push(slide);
+    }
+    if !matches!(batch, TableProbeBatch::First) {
+        append_table_padding_probes(&mut main, &mut presets)?;
+    }
+    if matches!(
+        batch,
+        TableProbeBatch::Third
+            | TableProbeBatch::Fourth
+            | TableProbeBatch::Fifth
+            | TableProbeBatch::Sixth
+    ) {
+        append_table_content_probes(&mut main, &mut presets)?;
+    }
+    if matches!(
+        batch,
+        TableProbeBatch::Fourth | TableProbeBatch::Fifth | TableProbeBatch::Sixth
+    ) {
+        append_table_import_probes(&mut main, &mut presets)?;
+    }
+    if matches!(batch, TableProbeBatch::Fifth | TableProbeBatch::Sixth) {
+        append_table_rich_and_resize_probes(&mut main, &mut presets)?;
+    }
+    if matches!(batch, TableProbeBatch::Sixth) {
+        append_table_right_indent_probe(&mut main);
+    }
+    let mut output = ZipWriter::new(Cursor::new(Vec::new()));
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index)?;
+        let options = SimpleFileOptions::default()
+            .compression_method(entry.compression())
+            .last_modified_time(entry.last_modified().unwrap_or_default())
+            .unix_permissions(entry.unix_mode().unwrap_or(0o644));
+        output.start_file(entry.name(), options)?;
+        match entry.name() {
+            "main.json" => serde_json::to_writer(&mut output, &main)?,
+            "presets.json" => serde_json::to_writer(&mut output, &presets)?,
+            _ => {
+                std::io::copy(&mut entry, &mut output)?;
+            }
+        }
+    }
+    Ok(output.finish()?.into_inner())
+}
+
+/// Clone t1's written defaults; only the requested measurement fields differ.
+fn append_table_padding_probes(main: &mut Value, presets: &mut Value) -> Result<()> {
+    let baseline = main["slides"][90].clone();
+    let base_id = baseline["contents"][1]["object"]["table"]["content"][0]["cells"][0]
+        ["text_properties"]["preset_identifier"]
+        .as_str()
+        .ok_or("t1 paragraph preset missing")?;
+    let paragraph = presets
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|preset| preset["identifier"] == base_id)
+        .ok_or("t1 paragraph preset not registered")?
+        .clone();
+    for alignment in ["right", "center"] {
+        let mut preset = paragraph.clone();
+        preset["identifier"] = json!(format!("text-probe-tables-{alignment}"));
+        preset["properties"]["alignment"] = json!(alignment);
+        presets.as_array_mut().unwrap().push(preset);
+    }
+    let label_id = baseline["contents"][0]["object"]["textbox"]["preset_identifier"]
+        .as_str()
+        .ok_or("t1 label preset missing")?;
+    let mut reference_box = presets
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|preset| preset["identifier"] == label_id)
+        .ok_or("t1 label preset not registered")?
+        .clone();
+    reference_box["identifier"] = json!("text-probe-tables-reference-box");
+    reference_box["properties"]["paragraph_properties"]["preset_identifier"] = json!(base_id);
+    presets.as_array_mut().unwrap().push(reference_box);
+
+    for (index, name) in [
+        "t13-left-padding",
+        "t14-right-padding",
+        "t15-top-padding",
+        "t16-center-padding",
+        "t17-textbox-reference",
+        "t18-null-absent-fill",
+        "t19-fill-alpha",
+        "t20-paragraph-indents",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let number = 104 + index;
+        let layout_id = format!("text-probe-layout-{number}");
+        let mut layout = main["theme"]["slide_layouts"][90].clone();
+        layout["identifier"] = json!(layout_id);
+        layout["name"] = json!(name);
+        let mut slide = baseline.clone();
+        slide["identifier"] = json!(format!("text-probe-slide-{number}"));
+        slide["layout"] = json!(layout_id);
+        slide["contents"][0]["object"]["textbox"]["text"]["paragraphs"][0]["contents"][0]["run"]
+            ["string"] = json!(name);
+        if index == 4 {
+            slide["contents"].as_array_mut().unwrap().truncate(1);
+            for (x, y, width, text) in [(54.0, 100.0, 120.0, "r1c1"), (174.0, 140.0, 200.0, "r2c2")]
+            {
+                let mut object = baseline["contents"][0].clone();
+                let textbox = &mut object["object"]["textbox"];
+                textbox["geometry"]["position"] = json!({"x":x,"y":y});
+                textbox["geometry"]["size"] = json!({"width":width,"height":40.0});
+                textbox["preset_identifier"] = json!("text-probe-tables-reference-box");
+                textbox["text"]["paragraphs"][0]["contents"][0]["run"]["string"] = json!(text);
+                slide["contents"].as_array_mut().unwrap().push(object);
+            }
+        } else {
+            let table = &mut slide["contents"][1]["object"]["table"];
+            for r in 0..3 {
+                for c in 0..3 {
+                    let cell = &mut table["content"][r]["cells"][c];
+                    if index < 3 {
+                        let edge = ["left", "right", "top"][index];
+                        cell["cell_properties"]["padding"][edge] =
+                            json!([[0.0, 1.0, 2.0], [3.0, 4.0, 6.0], [10.0, 0.5, 0.25]][r][c]);
+                    }
+                    if index == 1 || index == 3 {
+                        let alignment = if index == 1 { "right" } else { "center" };
+                        cell["text_properties"]["preset_identifier"] =
+                            json!(format!("text-probe-tables-{alignment}"));
+                    }
+                    if index == 3 && r < 2 {
+                        let edge = ["left", "right"][r];
+                        cell["cell_properties"]["padding"][edge] = json!([0.0, 10.0, 20.0][c]);
+                    }
+                    if index == 5 {
+                        if r == 1 {
+                            cell["cell_properties"]["fill"] = Value::Null;
+                        } else if r == 2 {
+                            cell["cell_properties"]
+                                .as_object_mut()
+                                .unwrap()
+                                .remove("fill");
+                        }
+                    }
+                    if index == 6 && r == 0 {
+                        cell["cell_properties"]["fill"] = json!({"color":{"rgba":{
+                            "color_space":"srgb","red":0.0,"green":0.0,"blue":0.0,
+                            "alpha":([0.25,0.5,1.0][c])
+                        }}});
+                    }
+                    if index == 7 && r == 1 && c == 1 {
+                        let text = "r2c2 alpha beta gamma";
+                        cell["value"] = json!(text);
+                        let paragraph =
+                            &mut cell["unformatted_value"]["rich_text"]["paragraphs"][0];
+                        paragraph["contents"][0]["run"]["string"] = json!(text);
+                        paragraph["style"] = json!({
+                            "preset_identifier":base_id,"left_indent":10.0,"first_line_indent":30.0
+                        });
+                    }
+                }
+            }
+            if index == 5 || index == 6 {
+                slide["contents"].as_array_mut().unwrap().insert(1, json!({
+                    "source_kind":"user","object":{"shape":{
+                        "geometry":{"position":{"x":40.0,"y":90.0},"size":{"width":430.0,"height":140.0}},
+                        "fill":{"color":{"rgba":{"color_space":"srgb","red":1.0,"green":0.5,"blue":0.0,"alpha":1.0}}},
+                        "stroke":"empty"
+                    }}
+                }));
+            }
+        }
+        main["theme"]["slide_layouts"]
+            .as_array_mut()
+            .unwrap()
+            .push(layout);
+        main["slides"].as_array_mut().unwrap().push(slide);
+    }
+    Ok(())
+}
+
+/// Compare inline paragraph overrides with the cell's paragraph defaults.
+fn append_table_content_probes(main: &mut Value, presets: &mut Value) -> Result<()> {
+    let baseline = main["slides"][90].clone();
+    let base_id = baseline["contents"][1]["object"]["table"]["content"][0]["cells"][0]
+        ["text_properties"]["preset_identifier"]
+        .as_str()
+        .ok_or("t1 paragraph preset missing")?;
+    let list_id = "text-probe-tables-t23-bullet";
+    // The production list plan uses points for label_indent and a font-size
+    // multiple for text_indent: 24 pt / 24 pt = 1. Native lists have no
+    // paragraph-indent overrides and need no terminator at the end of a cell.
+    presets.as_array_mut().unwrap().push(json!({
+        "identifier":list_id,
+        "properties":{
+            "levels":[{"label":{"string":{"string":"•"}},"label_indent":0.0,"text_indent":1.0}],
+            "font_color":{"rgba":{"color_space":"srgb","red":0.0,"green":0.0,"blue":0.0,"alpha":1.0}}
+        }
+    }));
+    for (index, name) in [
+        "t21-stroke-content-inset",
+        "t22-inline-paragraph-indents",
+        "t23-paragraph-spacing-lists",
+        "t24-cell-paragraph-indents",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let number = 112 + index;
+        let layout_id = format!("text-probe-layout-{number}");
+        let mut layout = main["theme"]["slide_layouts"][90].clone();
+        layout["identifier"] = json!(layout_id);
+        layout["name"] = json!(name);
+        let mut slide = baseline.clone();
+        slide["identifier"] = json!(format!("text-probe-slide-{number}"));
+        slide["layout"] = json!(layout_id);
+        slide["contents"][0]["object"]["textbox"]["text"]["paragraphs"][0]["contents"][0]["run"]
+            ["string"] = json!(name);
+        let table = &mut slide["contents"][1]["object"]["table"];
+        let heights = match index {
+            0 => [60.0; 3],
+            2 => [120.0, 120.0, 40.0],
+            _ => [80.0; 3],
+        };
+        table["geometry"]["size"]["height"] = json!(heights.into_iter().sum::<f64>());
+        table["default_row_height"] = json!(heights[0]);
+        for (r, height) in heights.into_iter().enumerate() {
+            table["content"][r]["row_height"] = json!(height);
+            for c in 0..3 {
+                let cell = &mut table["content"][r]["cells"][c];
+                if index == 0 {
+                    cell["cell_properties"]["padding"]["left"] = json!(10.0);
+                    cell["cell_properties"]["padding"]["top"] = json!(10.0);
+                }
+                if (index == 1 && c < 2) || (index == 3 && c == 1) {
+                    let mut style = json!({"preset_identifier":base_id});
+                    if c == 1 {
+                        set_probe_cell_paragraphs(
+                            cell,
+                            json!([{
+                                "contents":[{"run":{"string":"r2c2 alpha beta gamma delta"}}]
+                            }]),
+                        );
+                        // Production emits sparse indents relative to the adopted
+                        // preset's zeros. first_line_indent is absolute in keyx.
+                        if r != 1 {
+                            style["left_indent"] = json!(20.0);
+                        }
+                        if r != 2 {
+                            style["first_line_indent"] = json!(20.0);
+                        }
+                    } else {
+                        match r {
+                            1 => {
+                                style["alignment"] = json!("right");
+                                style["right_indent"] = json!(20.0);
+                            }
+                            _ => {
+                                style["left_indent"] = json!(20.0);
+                                style["first_line_indent"] = json!(20.0);
+                                if r == 2 {
+                                    style["alignment"] = json!("center");
+                                }
+                            }
+                        }
+                    }
+                    if index == 3 {
+                        cell["text_properties"] = style;
+                    } else {
+                        cell["unformatted_value"]["rich_text"]["paragraphs"][0]["style"] = style;
+                    }
+                }
+                if index == 2 {
+                    match (r, c) {
+                        (0, 0) => set_probe_cell_paragraphs(
+                            cell,
+                            json!([{
+                                "contents":[{"run":{"string":"a\u{2028}b"}}],
+                                "style":{"preset_identifier":base_id,"line_spacing":{"kind":"exact","value":48.0}}
+                            }]),
+                        ),
+                        (0, 1) => set_probe_cell_paragraphs(
+                            cell,
+                            json!([
+                                {"contents":[{"run":{"string":"one"}}]},
+                                {"contents":[{"run":{"string":"two"}}],"style":{"preset_identifier":base_id,"space_before":12.0}}
+                            ]),
+                        ),
+                        (1, 1) => set_probe_cell_paragraphs(
+                            cell,
+                            json!([
+                                {"contents":[{"run":{"string":"one"}}],"style":{"preset_identifier":base_id},"list_style":{"preset_identifier":list_id},"list_level":0},
+                                {"contents":[{"run":{"string":"two"}}],"style":{"preset_identifier":base_id},"list_style":{"preset_identifier":list_id},"list_level":0}
+                            ]),
+                        ),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if index == 0 {
+            isolate_table_stroke_probes(table);
+        }
+        main["theme"]["slide_layouts"]
+            .as_array_mut()
+            .unwrap()
+            .push(layout);
+        main["slides"].as_array_mut().unwrap().push(slide);
+    }
+    Ok(())
+}
+
+fn isolate_table_stroke_probes(table: &mut Value) {
+    let targets = table["content"].clone();
+    let line = targets[0]["cells"][0]["strokes"]["left"].clone();
+    let mut blank = targets[0]["cells"][0].clone();
+    blank["value"] = json!("");
+    blank["unformatted_value"]["rich_text"]["paragraphs"] = json!([{"contents":[]}]);
+    blank["strokes"] = json!({"left":"empty","top":"empty","right":"empty","bottom":"empty"});
+    let mut row = targets[0].clone();
+    row["cells"] = json!(vec![blank; 7]);
+    table["content"] = json!(vec![row; 7]);
+    // Adjacent targets cannot each own a different width on the same edge.
+    // Blank helper rows/columns separate the logical 3x3 test grid so every
+    // target keeps all four requested strokes and both facing sides agree.
+    let widths = [12.0, 120.0, 12.0, 200.0, 12.0, 80.0, 12.0];
+    let header = table["column_headers"][0].clone();
+    table["column_headers"] = json!(widths.map(|width| {
+        let mut column = header.clone();
+        column["column_width"] = json!(width);
+        column
+    }));
+    table["number_of_columns"] = json!(7);
+    table["number_of_rows"] = json!(7);
+    table["default_column_width"] = json!(12.0);
+    table["geometry"]["size"] = json!({"width":448.0,"height":420.0});
+    for r in 0..3 {
+        for c in 0..3 {
+            let edge_widths = match (r, c) {
+                (0, 0) => [None; 4],
+                (0, 2) => [Some(4.0); 4],
+                (1, 0) => [Some(8.0); 4],
+                (1, 1) => [Some(8.0), Some(8.0), Some(1.0), Some(1.0)],
+                (1, 2) => [None, None, Some(8.0), Some(8.0)],
+                _ => [Some(1.0); 4],
+            };
+            let mut target = targets[r]["cells"][c].clone();
+            for (edge, width) in ["left", "top", "right", "bottom"]
+                .into_iter()
+                .zip(edge_widths)
+            {
+                target["strokes"][edge] = if let Some(width) = width {
+                    let mut stroke = line.clone();
+                    stroke["line"]["width"] = json!(width);
+                    stroke
+                } else {
+                    json!("empty")
+                };
+            }
+            let (row, col) = (2 * r + 1, 2 * c + 1);
+            for (nr, nc, facing, edge) in [
+                (row, col - 1, "right", "left"),
+                (row - 1, col, "bottom", "top"),
+                (row, col + 1, "left", "right"),
+                (row + 1, col, "top", "bottom"),
+            ] {
+                table["content"][nr]["cells"][nc]["strokes"][facing] =
+                    target["strokes"][edge].clone();
+            }
+            table["content"][row]["cells"][col] = target;
+        }
+    }
+}
+
+fn set_probe_cell_paragraphs(cell: &mut Value, paragraphs: Value) {
+    cell["value"] = json!(paragraphs
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["contents"][0]["run"]["string"].as_str().unwrap())
+        .collect::<Vec<_>>()
+        .join("\n"));
+    cell["unformatted_value"]["rich_text"]["paragraphs"] = paragraphs;
+}
+
+/// Distinguish Keynote's plain-cell import from its rich-text import.
+fn append_table_import_probes(main: &mut Value, presets: &mut Value) -> Result<()> {
+    let baseline = main["slides"][90].clone();
+    let base_id = baseline["contents"][1]["object"]["table"]["content"][0]["cells"][0]
+        ["text_properties"]["preset_identifier"]
+        .as_str()
+        .ok_or("t1 paragraph preset missing")?;
+    let mut character = presets
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|preset| preset["identifier"] == base_id)
+        .ok_or("t1 paragraph preset not registered")?["properties"]["character_properties"]
+        .clone();
+    character["character_fill"]["color"]["rgba"]["red"] = json!(1.0);
+    let red_id = "text-probe-tables-t25-red";
+    presets.as_array_mut().unwrap().push(json!({
+        "identifier":red_id,"properties":character
+    }));
+    let plain = json!({"preset_identifier":base_id});
+    let right = json!({"preset_identifier":base_id,"alignment":"right"});
+    let indented = json!({"preset_identifier":base_id,"left_indent":20.0,"first_line_indent":20.0});
+    for (index, name) in [
+        "t25-plain-rich-inline-alignment",
+        "t26-cell-inline-indent-precedence",
+        "t27-right-stroke-content-inset",
+        "t28-text-wrap-overflow",
+        "t29-wrap-width-padding-0-2-4",
+        "t29-wrap-width-padding-6-8-10",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let number = 116 + index;
+        let layout_id = format!("text-probe-layout-{number}");
+        let mut layout = main["theme"]["slide_layouts"][90].clone();
+        layout["identifier"] = json!(layout_id);
+        layout["name"] = json!(name);
+        let mut slide = baseline.clone();
+        slide["identifier"] = json!(format!("text-probe-slide-{number}"));
+        slide["layout"] = json!(layout_id);
+        slide["contents"][0]["object"]["textbox"]["text"]["paragraphs"][0]["contents"][0]["run"]
+            ["string"] = json!(name);
+        let table = &mut slide["contents"][1]["object"]["table"];
+        let height = match index {
+            3 => 40.0,
+            4 | 5 => 70.0,
+            _ => 60.0,
+        };
+        table["geometry"]["size"]["height"] = json!(3.0 * height);
+        table["default_row_height"] = json!(height);
+        for r in 0..3 {
+            table["content"][r]["row_height"] = json!(height);
+            for c in 0..3 {
+                let cell = &mut table["content"][r]["cells"][c];
+                let text = format!("r{}c{}", r + 1, c + 1);
+                match index {
+                    0 if c < 2 => {
+                        let contents = match (r, c) {
+                            (1, 1) => json!([{"run":{
+                                "string":text,"style":{"preset_identifier":red_id}
+                            }}]),
+                            (2, 1) => json!([{"run":{"string":"r3"}},{"run":{"string":"c2"}}]),
+                            (1, 0) => json!([{"hyperlink":{
+                                "target":{"url":"https://example.com/t25"},"run":{"string":text}
+                            }}]),
+                            (2, 0) => json!([{"run":{"string":"a\u{2028}b"}}]),
+                            _ => json!([{"run":{"string":text}}]),
+                        };
+                        let value = if (r, c) == (2, 0) {
+                            "a\u{2028}b"
+                        } else {
+                            &text
+                        };
+                        set_probe_cell_content(
+                            cell,
+                            value,
+                            json!([{"contents":contents,"style":right}]),
+                        );
+                        if (r, c) == (0, 0) {
+                            cell["text_properties"] = right.clone();
+                        }
+                    }
+                    1 if c < 2 => {
+                        let rich = (c == 1 && r > 0) || (r, c) == (0, 0);
+                        let run = if rich {
+                            json!({"string":text,"style":{"preset_identifier":red_id}})
+                        } else {
+                            json!({"string":text})
+                        };
+                        let inline = match (r, c) {
+                            (0 | 1, 1) | (0, 0) => &indented,
+                            _ => &plain,
+                        };
+                        let mut paragraphs = json!([{"contents":[{"run":run}],"style":inline}]);
+                        if (r, c) == (1, 0) {
+                            paragraphs = json!([
+                                {"contents":[{"run":{"string":text}}],"style":plain},
+                                {"contents":[{"run":{"string":text}}],"style":right}
+                            ]);
+                        } else if (r, c) == (2, 0) {
+                            paragraphs[0].as_object_mut().unwrap().remove("style");
+                        }
+                        let value = if (r, c) == (1, 0) {
+                            "r2c1\nr2c1"
+                        } else {
+                            &text
+                        };
+                        set_probe_cell_content(cell, value, paragraphs);
+                        cell["text_properties"] = if c == 1 {
+                            indented.clone()
+                        } else if r == 2 {
+                            right.clone()
+                        } else {
+                            plain.clone()
+                        };
+                    }
+                    2 => {
+                        cell["text_properties"] = right.clone();
+                        cell["cell_properties"]["padding"]["right"] = json!(10.0);
+                        if r == 0 {
+                            match c {
+                                0 => cell["strokes"]["right"] = json!("empty"),
+                                2 => cell["strokes"]["right"]["line"]["width"] = json!(8.0),
+                                _ => {}
+                            }
+                        }
+                    }
+                    3 if c == 1 => {
+                        let value = "r1c2 alpha beta gamma delta epsilon";
+                        set_probe_cell_content(
+                            cell,
+                            value,
+                            json!([{"contents":[{"run":{"string":value}}]}]),
+                        );
+                        cell["cell_properties"]["text_wrap"] = json!(r == 2);
+                    }
+                    3 if (r, c) == (0, 2) => {
+                        set_probe_cell_content(cell, "", json!([{"contents":[]}]));
+                    }
+                    4 | 5 if c == 1 => {
+                        let value = "alpha beta gamma delta";
+                        set_probe_cell_content(
+                            cell,
+                            value,
+                            json!([{"contents":[{"run":{"string":value}}]}]),
+                        );
+                        cell["cell_properties"]["padding"]["left"] =
+                            json!((6 * (index - 4) + 2 * r) as f64);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if index == 2 {
+            isolate_table_right_stroke_probes(table);
+        }
+        if index >= 4 {
+            // Use the requested width-reference fallback rather than assuming
+            // Keynote's exact Helvetica advances and wrapping threshold.
+            for (i, width) in [200.0, 198.0, 196.0, 194.0].into_iter().enumerate() {
+                let mut object = baseline["contents"][0].clone();
+                let textbox = &mut object["object"]["textbox"];
+                textbox["geometry"]["position"] = json!({"x":54.0 + 216.0 * i as f64,"y":330.0});
+                textbox["geometry"]["size"] = json!({"width":width,"height":90.0});
+                textbox["preset_identifier"] = json!("text-probe-tables-reference-box");
+                textbox["text"]["paragraphs"][0]["contents"][0]["run"]["string"] =
+                    json!("alpha beta gamma delta");
+                slide["contents"].as_array_mut().unwrap().push(object);
+            }
+        }
+        main["theme"]["slide_layouts"]
+            .as_array_mut()
+            .unwrap()
+            .push(layout);
+        main["slides"].as_array_mut().unwrap().push(slide);
+    }
+    Ok(())
+}
+
+/// Single list items, visually neutral run styles, and automatic row resizing.
+fn append_table_rich_and_resize_probes(main: &mut Value, presets: &mut Value) -> Result<()> {
+    let baseline = main["slides"][90].clone();
+    let base_id = baseline["contents"][1]["object"]["table"]["content"][0]["cells"][0]
+        ["text_properties"]["preset_identifier"]
+        .as_str()
+        .ok_or("t1 paragraph preset missing")?;
+    let character = presets
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|preset| preset["identifier"] == base_id)
+        .ok_or("t1 paragraph preset not registered")?["properties"]["character_properties"]
+        .clone();
+    let character_id = "text-probe-tables-t31-identical";
+    let empty_id = "text-probe-tables-t31-empty";
+    // CharacterProperties has no required fields in the pinned schema.
+    presets.as_array_mut().unwrap().extend([
+        json!({"identifier":character_id,"properties":character}),
+        json!({"identifier":empty_id,"properties":{}}),
+    ]);
+    let plain = json!({"preset_identifier":base_id});
+    let right = json!({"preset_identifier":base_id,"alignment":"right"});
+    let list_item = main["slides"][113]["contents"][1]["object"]["table"]["content"][1]["cells"][1]
+        ["unformatted_value"]["rich_text"]["paragraphs"][0]
+        .clone();
+    let large = main["slides"][98]["contents"][1]["object"]["table"]["content"][0]["cells"][1]
+        ["text_properties"]
+        .clone();
+    for (index, (name, source_index)) in [
+        ("t30-single-list-item", 90),
+        ("t31-no-op-character-styles", 90),
+        ("t32-auto-resize-row-heights", 91),
+        ("t33-auto-resize-small-row", 92),
+        ("t34-auto-resize-wrapping", 93),
+        ("t35-auto-resize-large-multiparagraph", 90),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let number = 122 + index;
+        let layout_id = format!("text-probe-layout-{number}");
+        let mut layout = main["theme"]["slide_layouts"][90].clone();
+        layout["identifier"] = json!(layout_id);
+        layout["name"] = json!(name);
+        let mut slide = main["slides"][source_index].clone();
+        slide["identifier"] = json!(format!("text-probe-slide-{number}"));
+        slide["layout"] = json!(layout_id);
+        slide["contents"][0]["object"]["textbox"]["text"]["paragraphs"][0]["contents"][0]["run"]
+            ["string"] = json!(name);
+        let table = &mut slide["contents"][1]["object"]["table"];
+        if index < 2 {
+            table["geometry"]["size"]["height"] = json!(180.0);
+            table["default_row_height"] = json!(60.0);
+            for r in 0..3 {
+                table["content"][r]["row_height"] = json!(60.0);
+                let cell = &mut table["content"][r]["cells"][1];
+                if index == 0 {
+                    let mut item = list_item.clone();
+                    if r == 1 {
+                        item["contents"][0]["run"]["style"] =
+                            json!({"preset_identifier":"text-probe-tables-t25-red"});
+                    }
+                    set_probe_cell_content(cell, "one", json!([item]));
+                    if r == 2 {
+                        // ParagraphProperties.list_style is a string reference,
+                        // unlike Paragraph.list_style's ListProperties object.
+                        cell["text_properties"]["list_style"] =
+                            list_item["list_style"]["preset_identifier"].clone();
+                    }
+                } else {
+                    let style = match r {
+                        0 => json!({"preset_identifier":character_id}),
+                        1 => json!({"preset_identifier":empty_id}),
+                        _ => character.clone(),
+                    };
+                    let text = format!("r{}c2", r + 1);
+                    set_probe_cell_content(
+                        cell,
+                        &text,
+                        json!([{"contents":[{"run":{"string":text,"style":style}}],"style":right}]),
+                    );
+                }
+            }
+        } else {
+            table["visual_properties"]["overall_properties"]["auto_resize"] = json!(true);
+            if index == 5 {
+                table["content"][0]["cells"][1]["text_properties"] = large.clone();
+                set_probe_cell_content(
+                    &mut table["content"][1]["cells"][1],
+                    "one\ntwo\nthree",
+                    json!([
+                        {"contents":[{"run":{"string":"one"}}],"style":plain},
+                        {"contents":[{"run":{"string":"two"}}],"style":plain},
+                        {"contents":[{"run":{"string":"three"}}],"style":plain}
+                    ]),
+                );
+            }
+        }
+        main["theme"]["slide_layouts"]
+            .as_array_mut()
+            .unwrap()
+            .push(layout);
+        main["slides"].as_array_mut().unwrap().push(slide);
+    }
+    Ok(())
+}
+
+/// Plain and styled right-aligned text share cell-level and inline right indents.
+fn append_table_right_indent_probe(main: &mut Value) {
+    let name = "t36-right-indent";
+    let number = 128;
+    let layout_id = format!("text-probe-layout-{number}");
+    let mut layout = main["theme"]["slide_layouts"][90].clone();
+    layout["identifier"] = json!(layout_id);
+    layout["name"] = json!(name);
+    let mut slide = main["slides"][90].clone();
+    slide["identifier"] = json!(format!("text-probe-slide-{number}"));
+    slide["layout"] = json!(layout_id);
+    slide["contents"][0]["object"]["textbox"]["text"]["paragraphs"][0]["contents"][0]["run"]
+        ["string"] = json!(name);
+    let table = &mut slide["contents"][1]["object"]["table"];
+    table["geometry"]["size"]["height"] = json!(180.0);
+    table["default_row_height"] = json!(60.0);
+    for (r, text) in ["r1c2 PLAIN", "r2c2 STYLED", "r3c2 reference"]
+        .into_iter()
+        .enumerate()
+    {
+        table["content"][r]["row_height"] = json!(60.0);
+        let cell = &mut table["content"][r]["cells"][1];
+        let mut style = cell["text_properties"].clone();
+        style["alignment"] = json!("right");
+        if r < 2 {
+            style["right_indent"] = json!(20.0);
+        }
+        let mut run = json!({"string":text});
+        if r == 1 {
+            run["style"] = json!({"preset_identifier":"text-probe-tables-t25-red"});
+        }
+        cell["text_properties"] = style.clone();
+        set_probe_cell_content(
+            cell,
+            text,
+            json!([{"contents":[{"run":run}],"style":style}]),
+        );
+    }
+    main["theme"]["slide_layouts"]
+        .as_array_mut()
+        .unwrap()
+        .push(layout);
+    main["slides"].as_array_mut().unwrap().push(slide);
+}
+
+fn isolate_table_right_stroke_probes(table: &mut Value) {
+    let header = table["column_headers"][0].clone();
+    table["column_headers"] = json!([12.0, 120.0, 12.0, 200.0, 12.0, 80.0, 12.0].map(|width| {
+        let mut column = header.clone();
+        column["column_width"] = json!(width);
+        column
+    }));
+    table["number_of_columns"] = json!(7);
+    table["default_column_width"] = json!(12.0);
+    table["geometry"]["size"]["width"] = json!(448.0);
+    for row in table["content"].as_array_mut().unwrap() {
+        let targets = row["cells"].clone();
+        let mut blank = targets[0].clone();
+        set_probe_cell_content(&mut blank, "", json!([{"contents":[]}]));
+        blank["strokes"] = json!({"left":"empty","top":"empty","right":"empty","bottom":"empty"});
+        row["cells"] = json!(vec![blank; 7]);
+        for c in 0..3 {
+            let column = 2 * c + 1;
+            let target = &targets[c];
+            row["cells"][column - 1]["strokes"]["right"] = target["strokes"]["left"].clone();
+            row["cells"][column + 1]["strokes"]["left"] = target["strokes"]["right"].clone();
+            row["cells"][column] = target.clone();
+        }
+    }
+}
+
+fn set_probe_cell_content(cell: &mut Value, text: &str, paragraphs: Value) {
+    cell["value"] = json!(text);
+    cell["unformatted_value"]["rich_text"]["paragraphs"] = paragraphs;
 }
 
 fn text_probe_package_with_lists(lists: bool) -> Result<Vec<u8>> {

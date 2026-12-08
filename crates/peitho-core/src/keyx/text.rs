@@ -1,5 +1,6 @@
 //! Project checked text styles and sparse derivation overrides into Keynote presets.
 
+use serde::Serialize;
 use std::{cell::RefCell, collections::BTreeMap, fmt, num::NonZeroU32};
 
 use crate::pptx::{
@@ -16,10 +17,9 @@ use crate::pptx::{
 use super::{
     model::{
         Alignment, CharacterDelta, CharacterFill, CharacterFormatting, CharacterProperties, Color,
-        Constituent, Finite, HyperlinkField, InvalidValue, ListLabel, ListLevelProperties,
-        ListNumberLabel, ListStringLabel, ListStyle, NumberDecoration, NumberFormat, NumberKind,
-        Paragraph, ParagraphLineSpacing, ParagraphStyle, Property, RgbColor, Text, TextLayout,
-        TextLine, TextRun,
+        Finite, InvalidValue, ListLabel, ListLevelProperties, ListNumberLabel, ListStringLabel,
+        ListStyle, NumberDecoration, NumberFormat, NumberKind, Paragraph, ParagraphLineSpacing,
+        ParagraphStyle, Property, RgbColor, Text, TextLayout, TextLine,
     },
     package::{ParagraphPreset, PresetRef, Registrations, TextboxPreset},
 };
@@ -130,7 +130,7 @@ fn level_difference(style: &TextStyle, base: &TextStyle) -> ParagraphStyle {
 }
 
 pub(super) struct TextPresets<'package> {
-    pub textbox: PresetRef<'package, TextboxPreset>,
+    textbox: RefCell<Option<PresetRef<'package, TextboxPreset>>>,
     paragraph: PresetRef<'package, ParagraphPreset>,
     defaults: TextDefaults,
     // Register levels on first use: contiguous derivation defaults can include
@@ -189,7 +189,7 @@ impl<'package> TextPresets<'package> {
         let paragraph = package.add_paragraph_preset(paragraph_style(defaults.first()));
         let textbox = package.add_textbox_preset(paragraph, measured_text_layout());
         Self {
-            textbox,
+            textbox: RefCell::new(Some(textbox)),
             paragraph,
             defaults,
             levels: RefCell::default(),
@@ -198,6 +198,24 @@ impl<'package> TextPresets<'package> {
 
     pub(super) fn root(package: &mut Registrations<'package>, style: &TextStyle) -> Self {
         Self::new(package, TextDefaults::Root(style.clone()))
+    }
+
+    pub(super) fn cells(package: &mut Registrations<'package>, style: &TextStyle) -> Self {
+        Self {
+            paragraph: package.add_paragraph_preset(paragraph_style(style)),
+            textbox: RefCell::new(None),
+            defaults: TextDefaults::Root(style.clone()),
+            levels: RefCell::default(),
+        }
+    }
+
+    pub(super) fn textbox(
+        &self,
+        package: &mut Registrations<'package>,
+    ) -> PresetRef<'package, TextboxPreset> {
+        *self.textbox.borrow_mut().get_or_insert_with(|| {
+            package.add_textbox_preset(self.paragraph, measured_text_layout())
+        })
     }
 
     fn level(
@@ -756,11 +774,113 @@ impl<I> AuditedGroup<'_, I> {
     }
 }
 
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Constituent<'package> {
+    Run(TextRun<'package>),
+    Hyperlink(HyperlinkField<'package>),
+}
+
+/// Apple's field contains exactly one run. Its destination can only come from
+/// the shared link decision and checked relationship-target encoding; its run
+/// can only be a styled text piece, never a counted break constituent.
+#[derive(Clone, Serialize)]
+struct HyperlinkField<'package> {
+    target: HyperlinkTarget,
+    run: TextPiece<'package>,
+}
+
+impl<'package> HyperlinkField<'package> {
+    fn new(url: &crate::pptx::links::ExternalUrl, run: TextPiece<'package>) -> Self {
+        Self {
+            target: HyperlinkTarget {
+                url: url.relationship_target(),
+            },
+            run,
+        }
+    }
+}
+
+#[derive(Clone, Serialize)]
+struct HyperlinkTarget {
+    #[serde(serialize_with = "serialize_relationship_target")]
+    url: crate::pptx::links::RelationshipTarget,
+}
+
+fn serialize_relationship_target<S: serde::Serializer>(
+    target: &crate::pptx::links::RelationshipTarget,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(target.as_str())
+}
+
+#[derive(Clone, Serialize)]
+struct TextRun<'package> {
+    string: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    style: Option<CharacterFormatting<'package>>,
+}
+
+/// Opaque outside text: production runs come from audited emission or layout prompts.
+#[derive(Clone, Serialize)]
+#[cfg_attr(any(test, feature = "keyx-test-support"), derive(Default))]
+#[serde(transparent)]
+pub(super) struct RunContents<'package>(Vec<Constituent<'package>>);
+
+impl RunContents<'_> {
+    pub(super) fn plain_value(&self) -> String {
+        self.0
+            .iter()
+            .map(|c| match c {
+                Constituent::Run(run) => run.string.as_str(),
+                Constituent::Hyperlink(field) => field.run.0.string.as_str(),
+            })
+            .collect()
+    }
+}
+
+/// The only production literal-text path constructs a complete layout prompt.
+pub(super) fn layout_prompt<'package>(
+    preset: super::package::PresetRef<'package, TextboxPreset>,
+    prompt: String,
+) -> Result<Text<'package>, InvalidValue> {
+    Ok(Text::from_layout_prompt(preset, prompt_contents(prompt)?))
+}
+
+/// Placeholder prompts have no style overrides; audit their literal text too.
+fn prompt_contents<'package>(text: String) -> Result<RunContents<'package>, InvalidValue> {
+    if text.contains(UNSUPPORTED_RUN_SEPARATORS) {
+        return Err(InvalidValue::new(
+            "paragraph breaks or literal line separators in prompt text",
+        ));
+    }
+    Ok(RunContents(vec![Constituent::Run(TextRun {
+        string: text,
+        style: None,
+    })]))
+}
+
+#[cfg(any(test, feature = "keyx-test-support"))]
+pub(super) fn literal_contents<'package>(
+    text: String,
+) -> Result<RunContents<'package>, InvalidValue> {
+    prompt_contents(text)
+}
+
+/// Measurement controls intentionally exercise unmeasured text strings.
+#[cfg(feature = "keyx-test-support")]
+pub(super) fn probe_contents<'package>(text: String) -> RunContents<'package> {
+    RunContents(vec![Constituent::Run(TextRun {
+        string: text,
+        style: None,
+    })])
+}
+
 /// Only run emission can construct this styled, separator-free text piece.
 /// Hyperlink fields accept this type; counted break runs cannot be wrapped.
 #[derive(Clone, serde::Serialize)]
 #[serde(transparent)]
-pub(super) struct TextPiece<'package>(TextRun<'package>);
+struct TextPiece<'package>(TextRun<'package>);
 
 impl<'package> TextPiece<'package> {
     fn into_constituent(self, link: Option<&LinkTarget>) -> Constituent<'package> {
@@ -780,26 +900,28 @@ impl<'package> TextPiece<'package> {
 fn emit_runs<'package>(
     package: &mut Registrations<'package>,
     audited: AuditedRuns<'_>,
-) -> Vec<Constituent<'package>> {
-    audited
-        .runs
-        .iter()
-        .flat_map(|run| {
-            let breaks = (run.break_before() > 0).then(|| {
-                Constituent::Run(TextRun {
-                    string: KEYNOTE_LINE_BREAK.repeat(run.break_before()),
-                    style: None,
-                })
-            });
-            let text = TextPiece(TextRun {
-                string: run.text().to_owned(),
-                style: run_overrides(run.style(), audited.base)
-                    .map(|delta| CharacterFormatting::new(package.add_character_preset(delta))),
-            });
-            let text = text.into_constituent(run.link());
-            breaks.into_iter().chain(std::iter::once(text))
-        })
-        .collect()
+) -> RunContents<'package> {
+    RunContents(
+        audited
+            .runs
+            .iter()
+            .flat_map(|run| {
+                let breaks = (run.break_before() > 0).then(|| {
+                    Constituent::Run(TextRun {
+                        string: KEYNOTE_LINE_BREAK.repeat(run.break_before()),
+                        style: None,
+                    })
+                });
+                let text = TextPiece(TextRun {
+                    string: run.text().to_owned(),
+                    style: run_overrides(run.style(), audited.base)
+                        .map(|delta| CharacterFormatting::new(package.add_character_preset(delta))),
+                });
+                let text = text.into_constituent(run.link());
+                breaks.into_iter().chain(std::iter::once(text))
+            })
+            .collect(),
+    )
 }
 
 pub(super) fn emit<'package, I>(
@@ -808,50 +930,89 @@ pub(super) fn emit<'package, I>(
     group: &AuditedGroup<'_, I>,
     diagnostics: &mut Vec<CaptureDiagnostic>,
 ) -> Result<Text<'package>, UnsupportedContent> {
-    let fragments = group.group.text_fragments();
+    let paragraphs = emit_paragraphs(
+        package,
+        presets,
+        group
+            .group
+            .text_fragments()
+            .iter()
+            .flat_map(|f| f.content().paragraphs().iter().map(|p| (p, f.location()))),
+        diagnostics,
+    )?;
+    Ok(Text::new(presets.textbox(package), paragraphs))
+}
+
+/// Cells use the very same audit, paragraph/list plan and run emitter as slots.
+/// Root defaults apply independently in every cell; list counters cannot leak
+/// between cells. Measurement 2 requires the first paragraph's style at cell
+/// level for plain text and explicit inline styles on every rich paragraph.
+pub(super) fn emit_cell<'package>(
+    package: &mut Registrations<'package>,
+    presets: &TextPresets<'package>,
+    cell: &crate::pptx::layout::CellOverrides,
+    location: &MeasurementLocation,
+    diagnostics: &mut Vec<CaptureDiagnostic>,
+) -> Result<super::model::CellText<'package>, UnsupportedContent> {
+    ensure_supported(&[], presets.defaults.first(), location)?;
+    let paragraphs = emit_paragraphs(
+        package,
+        presets,
+        cell.paragraphs().iter().map(|p| (p, location)),
+        diagnostics,
+    )?;
+    let level = presets.level(package, ListLevel::One);
+    let properties =
+        super::model::ParagraphFormatting::with_level(&level, ParagraphStyle::default());
+    Ok(super::model::CellText::from_paragraphs(
+        paragraphs, properties,
+    ))
+}
+
+fn emit_paragraphs<'text, 'package>(
+    package: &mut Registrations<'package>,
+    presets: &TextPresets<'package>,
+    source: impl IntoIterator<Item = (&'text ParagraphOverrides, &'text MeasurementLocation)>,
+    diagnostics: &mut Vec<CaptureDiagnostic>,
+) -> Result<Vec<Paragraph<'package>>, UnsupportedContent> {
     let mut numbering = Numbering::default();
     let mut in_list = false;
     let mut paragraphs = Vec::new();
-    for fragment in fragments {
-        for paragraph in fragment.content().paragraphs() {
-            let audited = ensure_supported(
-                paragraph.runs(),
-                presets.defaults.style(paragraph.level()),
-                fragment.location(),
-            )?;
-            let reject = |content: &str| UnsupportedContent {
-                location: fragment.location().clone(),
-                content: content.to_owned(),
-            };
-            if let Some(list) = paragraph.list().filter(|list| list.clamped()) {
-                diagnostics.push(CaptureDiagnostic {
-                    location: fragment.location().clone(),
-                    kind: DiagnosticKind::ListLevelClamped { list: list.id() },
-                });
-            }
-            // AdjacentOrderedLists describes PowerPoint's merging of equal
-            // seeds. Explicit Keynote ordinals do not justify that warning.
-            let level = presets.level(package, paragraph.level());
-            let effective =
-                ResolvedList::new(paragraph, level.style, fragment.location(), &mut numbering)
-                    .map_err(reject)?;
-            let is_list = paragraph.list().is_some() || effective.has_label();
-            let plan = presets.list_style(paragraph, effective, in_list);
-            in_list = is_list;
-            let contents = emit_runs(package, audited);
-            paragraphs.push(
-                Paragraph::resolved(
-                    package,
-                    &level,
-                    &plan,
-                    paragraph_overrides(paragraph.style()),
-                    contents,
-                )
-                .map_err(|error| reject(&error.to_string()))?,
-            );
+    for (paragraph, location) in source {
+        let audited = ensure_supported(
+            paragraph.runs(),
+            presets.defaults.style(paragraph.level()),
+            location,
+        )?;
+        let reject = |content: &str| UnsupportedContent {
+            location: location.clone(),
+            content: content.to_owned(),
+        };
+        if let Some(list) = paragraph.list().filter(|list| list.clamped()) {
+            diagnostics.push(CaptureDiagnostic {
+                location: location.clone(),
+                kind: DiagnosticKind::ListLevelClamped { list: list.id() },
+            });
         }
+        let level = presets.level(package, paragraph.level());
+        let effective =
+            ResolvedList::new(paragraph, level.style, location, &mut numbering).map_err(reject)?;
+        let is_list = paragraph.list().is_some() || effective.has_label();
+        let plan = presets.list_style(paragraph, effective, in_list);
+        in_list = is_list;
+        let contents = emit_runs(package, audited);
+        paragraphs.push(
+            Paragraph::resolved(
+                package,
+                &level,
+                &plan,
+                paragraph_overrides(paragraph.style()),
+                contents,
+            )
+            .map_err(|e| reject(&e.to_string()))?,
+        );
     }
-    Ok(Text::new(presets.textbox, paragraphs))
+    Ok(paragraphs)
 }
 
 #[cfg(test)]
@@ -919,16 +1080,18 @@ mod tests {
         Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut package| {
             let first = TextPresets::root(package.registrations(), &base_style());
             let second = TextPresets::root(package.registrations(), &base_style());
+            let first_box = first.textbox(package.registrations());
+            let second_box = second.textbox(package.registrations());
             let layout = package.add_layout("binding").unwrap();
             let placeholder = package
                 .add_title_placeholder(
                     layout,
-                    second.textbox,
+                    second_box,
                     FramePt::new(54.0, 48.0, 852.0, 44.0).unwrap(),
                 )
                 .unwrap();
-            let wrong = Text::new(first.textbox, Vec::new());
-            let right = Text::new(second.textbox, Vec::new());
+            let wrong = Text::new(first_box, Vec::new());
+            let right = Text::new(second_box, Vec::new());
             let mut slide = package.add_slide(layout).unwrap();
             let error = slide
                 .fill_text_at(placeholder, None, wrong)
@@ -1034,7 +1197,7 @@ mod tests {
                     &level,
                     &plan,
                     properties,
-                    Vec::new(),
+                    RunContents::default(),
                 )
                 .unwrap();
                 let wire = serde_json::to_value(paragraph).unwrap();

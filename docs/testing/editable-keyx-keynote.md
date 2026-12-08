@@ -315,6 +315,29 @@ On copies of `links.keyx` and `text-probe.keyx`:
 3. Click an HTTP(S), a `mailto:` and a `tel:` link in Keynote and check what
    opens. If this cannot be done, record it as not done.
 
+## Task 9: tables (Measurement 2)
+
+```sh
+KEYX_ARTIFACT_DIR=.screenshots/keyx \
+  cargo test -p peitho --test export_keyx keyx_tables -- --exact --nocapture
+KEYX_ARTIFACT_DIR=.screenshots/keyx \
+  cargo test -p peitho --test export_keyx keyx_task9_table_rich_and_resize_probes -- --exact --nocapture
+scripts/keyx-keynote-check.sh open .screenshots/keyx/tables.keyx .screenshots/keyx/tables-open
+```
+
+On copies of `tables.keyx` and `text-probe.keyx`:
+
+1. Read each probe table's size, row heights and column widths through the
+   scripting interface (slides 91–128). With `auto_resize` false they must
+   equal the written values.
+2. Export the slide images and read edges, ink boxes and colours from the
+   pixels. Compare with the plan's Task 9 **Measured** table: stroke
+   centring and precedence, fills, the padding series, the stroke inset, the
+   plain and styled cell rule, wrapping.
+3. In `tables.keyx`, read every cell's value class (text for "1",
+   "2026-01-01" and "=x") and export a PDF to check the cell link's target.
+4. Edit a cell, add a row, save, reopen. If not done, record that.
+
 ## Run record
 
 ### Task 1: minimal package
@@ -562,3 +585,22 @@ SHA-256 `87d093df43c33c18c61bf282a23f5ecda8e888efb1633f23275386f95ebc8ec0`,
   accessibility permission. The targets were inspected through step 1 only.
 - The first slide of `links.keyx` overlaps some lines; its geometry is the
   synthetic pptx links fixture and was not compared with Chrome.
+
+### Task 9: tables (Measurement 2)
+
+2026-12-09, macOS 27.2.1, Keynote 16.0, Japanese UI. `tables.keyx` SHA-256
+`4222e253d66d03de6e2d9011544db40621e43c4df4c75ca473d34b55b9a41e7f`,
+`text-probe.keyx`
+`a600730d8e643759aa83b69e322c6105387f8543df6227c027222e818a8ad64b`.
+
+- `open` on `tables.keyx` returned 0: one slide, the no-warnings line.
+- Steps 1–3 passed; every observation is in the plan's Task 9 **Measured**
+  table. The probes were built in five batches because each answer raised
+  the next question (the 2 pt minimum padding, then the stroke inset, then
+  the cells that ignore inline paragraph styles, then automatic resizing).
+- The first emitter wrote the derived padding as is and paragraph styles
+  inline only. Measured against it: text 1–4 pt too far in, and alignment
+  lost in cells with one unstyled paragraph. Both were changed and
+  `tables.keyx` was opened again.
+- Step 4 was not done.
+- Not done: comparison with Chrome's PDF (synthetic fixture geometry).

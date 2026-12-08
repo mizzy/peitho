@@ -583,6 +583,57 @@ table.content = table_input.rows().iter().map(emit_row).collect::<Result<_>>()?;
 assert_eq!(table.number_of_columns, table.column_headers.len());
 ```
 
+**As built** (2026-12-09):
+
+- A native Markdown table becomes a Keynote `table` built only from derivation's checked columns, rows and cells: explicit column widths and row heights, and on every cell an explicit fill (`null` for none), four explicit strokes, padding, top alignment, `text_wrap` true, a string `value`, a rich-text `unformatted_value` and the text cell format. Column and row counts come from the checked vectors; a ragged row cannot be built. Title and caption are hidden, alternating fills are off, `auto_resize` is false, and there are no structural header or footer rows: header appearance is each cell's own fill and text.
+- Cell text goes through the same audit, paragraph and list plan, sparse character presets, counted breaks and hyperlink fields as slot text, against the root style. Run and constituent construction is now private to the text module and the literal-text helpers exist only under test support, which closes the gap Task 8 recorded: in the production feature set the only text that does not come from audited runs is the layout prompt, which keeps its separator check; a cell run with a paragraph separator or an East Asian font-pair mismatch fails with the fragment, row and column.
+- One constructor builds a cell's text and yields both the cell-level text properties (the first paragraph's complete paragraph style) and the inline paragraphs, every one with an inline style, because Keynote reads one or the other depending on the cell (see **Measured**). An empty cell is the exception: one paragraph with no contents and no inline style, with the root preset at cell level; what Keynote applies when the user types into it was not measured. The measurement validator admits one paragraph per Markdown cell today; the multi-paragraph path is covered by unit tests.
+- One function turns the derived padding (grid edge to text column) and the cell's four resolved strokes into Keynote's padding: derived − max(1 pt, stroke / 2) per side, in retained units before the one conversion to points, with Keynote's minimum of 2 pt left and right and 0 pt top and bottom. The derived padding is the distance from the grid edge to the positioned text frame; anything beyond it is a paragraph margin and becomes an indent, so nothing is counted twice. The compensation runs inside the cell constructor, which takes the derived padding and strokes and a required collector, so a cell cannot be built without reporting that a side was raised to the minimum and by how much. The emitter collects these Keynote-only facts with the fragment, row and column; Task 15 words them as notes and merges them into the one diagnostics stream. Apple's schema accepts a misspelt cell key (it rejects wrong value and stroke shapes), so the hand-written package checker, not the schema, is what pins the cell fields.
+- A table the page classified as a raster still stops at the raster rejection (Task 10), for each of the five reasons. A cell stroke outside Keynote's 0.25–100 pt range is an emission error, like a shape stroke. These errors and the ragged-table error still name the plan task; Task 15 rewords them and has to account for the stroke case in its totality claim.
+
+**Measured** — Measurement 2, 2026-12-09, Keynote 16.0 (macOS 27.2.1, Japanese UI). `tables.keyx` SHA-256 `4222e253d66d03de6e2d9011544db40621e43c4df4c75ca473d34b55b9a41e7f`; probes are slides 91–128 of `text-probe.keyx` `a600730d8e643759aa83b69e322c6105387f8543df6227c027222e818a8ad64b` (one table per slide at (54, 100), columns 120/200/80, Helvetica 24 pt, exact 30 pt pitch, white fill, 1 pt black strokes, zero padding unless stated). Method: scratch copies; table, row and column sizes and cell values read through the scripting interface; slide images exported at 1 px per point and edges, ink boxes and colours read from the pixels; link targets read from Keynote's PDF export. The earlier probe files (`9acba51f…`, `fdf17ca7…`, `344b6cc0…`, `7d0baf24…`, `b2532f9c…`) are prefixes of the final one.
+
+| Written | Observed |
+|---|---|
+| column widths 120/200/80, row heights 40/40/40 and 30/60/90 (slides 91, 92) | exactly those sizes; edges at x 54, 174, 374, 454 |
+| a 10 pt row under 24 pt text; text that needs two lines in a 40 pt row; 48 pt text (slides 93, 94, 99) | rows keep their height; the overflow is clipped |
+| `geometry.size` 500 × 200 with a 400 × 120 grid (slide 100) | the grid wins: 400 × 120 |
+| an empty row between filled ones and an empty cell (slide 98) | the row keeps its 40 pt; the cells draw their fill and strokes and nothing else |
+| header row blue with white text, body cells pale yellow and pale cyan (slide 97) | each cell's own fill and text colour, with no theme colour added |
+| 1, 3 and 6 pt strokes (slide 96) | centred on the cell edge |
+| a cell whose four strokes differ from its neighbours' (slide 96) | its left and top strokes are drawn, its right and bottom ones are not: on a shared edge the right or lower cell's stroke wins |
+| outer strokes absent, or explicitly `empty` (slides 101, 102) | no outline in either case |
+| fill `null`, and fill omitted, over an orange shape (slide 109) | `null` is transparent; an omitted fill is white |
+| black fill with alpha 0.25 / 0.5 / 1 over orange (slide 110) | blended as written |
+| left padding 0, 0.25, 0.5, 1, 2, 3, 4, 6, 10 (slide 104); right padding with right-aligned text (105) | ink at 4, 4, 4, 4, 4, 5, 6, 8, 12 px from the edge, where a text box at the same x gives 1 (slide 108): 1 pt inset plus the padding, and a 2 pt minimum padding |
+| one cell with padding left 20, top 10, right 5, bottom 0 (slide 95) | its text 18 px right of and 10 px below an unpadded cell's (20 against the 2 pt minimum) |
+| top padding with the same values (slide 106) | 1 px lower than a text box, plus exactly the padding; no minimum |
+| left and top padding 10 with strokes empty, 1, 4, 8 pt (slide 112); right padding 10 with the right stroke empty, 1, 8 pt (slide 118) | ink at padding + 1, 1, 2, 4 px beyond the text-box position: the content starts after max(1 pt, stroke / 2); a neighbour's stroke on the far side does not count |
+| top / center / bottom `vertical_alignment` in a 90 pt row (slide 103) | first baseline 25, 55 and 84 px below the row top |
+| one paragraph, unstyled run(s), inline paragraph alignment right or indents or 48 pt pitch, cell-level style left (slides 113, 114, 116) | the inline paragraph style is ignored, also with two unstyled runs or a U+2028 break |
+| the same with a run that has a character preset, even one equal to the default or empty, or an inline character style (slides 116, 123); with a hyperlink field (116); with two paragraphs (117); with a list item (122) | the inline paragraph styles are used |
+| a paragraph with no inline style in a two-paragraph cell (slide 114) | drawn in a small default font |
+| indents on the cell-level text properties (slide 115) | `left_indent` and `first_line_indent` applied, measured from the padded edge |
+| the same indents in both places, plain and styled cell (slide 117) | applied once |
+| right-aligned text with `right_indent` 20 in both places, plain and styled cell (slide 128) | ink 21 px further from the right edge than without it, in both cells: applied once |
+| a styled cell with indents only at cell level and a bare inline preset (slide 117) | no indent: for such a cell the inline style is the whole truth |
+| a bulleted item, alone or two of them, in a cell (slides 114, 122) | label and text as in a text box |
+| `text_wrap` false with a long line (slide 119) | one line, running into an empty right neighbour and cut by a filled one |
+| a 200 pt cell with zero padding against text boxes 200, 198, 196, 194 pt wide (slides 120, 121) | wraps like the narrower boxes, as the 3 pt inset on each side predicts |
+| `auto_resize` true (slides 124–127) | rows grow to fit (10 → 30.52, a three-paragraph 40 → 90.52), but rows that already fit change too (40 → 41, 30 → 30.52); 60 and 90 stay |
+| `tables.keyx`: cells "1", "2026-01-01", "=x" | value class text, shown as written (Keynote reports the format as automatic) |
+| `tables.keyx`: a link in a cell | the PDF export carries `https://example.com/cell` |
+
+`open` on `tables.keyx` returned 0 with the no-warnings line.
+
+Decisions from the measurement:
+
+- `auto_resize` stays false: exact rows were chosen over rows that grow, because growing also moves rows that fit. The cost: if Keynote wraps a cell one line more than the browser did, that line is clipped.
+- Padding is compensated for the stroke inset. Where the derived padding is smaller than 2 pt plus the inset (left or right) or smaller than the inset (top), Keynote's minimum applies and the text sits up to about 3 pt further in than in the browser, and the cell records the fact for a note. `tables.keyx` is such a case on its left and right sides (eight cells): its fixture padding is under 3 pt.
+- `text_wrap` stays true for every cell. Turning it off for lines the browser did not wrap would need the measurement's soft-wrap fact, which derivation does not hand to this exporter.
+
+Not measured: the bottom inset (cells are top aligned; it is written like the top); positions against Chrome for a real deck (the fixture geometry is synthetic); editing a cell and saving; a table inside a keyed or reveal page.
+
 **Verification:**
 
 ```sh
