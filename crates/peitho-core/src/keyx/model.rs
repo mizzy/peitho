@@ -875,6 +875,43 @@ impl<'package> ParagraphFormatting<'package> {
 #[serde(rename_all = "snake_case")]
 pub(super) enum Constituent<'package> {
     Run(TextRun<'package>),
+    Hyperlink(HyperlinkField<'package>),
+}
+
+/// Apple's field contains exactly one run. Its destination can only come from
+/// the shared link decision and checked relationship-target encoding; its run
+/// can only be a styled text piece, never a counted break constituent.
+#[derive(Clone, Serialize)]
+pub(super) struct HyperlinkField<'package> {
+    target: HyperlinkTarget,
+    run: super::text::TextPiece<'package>,
+}
+
+impl<'package> HyperlinkField<'package> {
+    pub(super) fn new(
+        url: &crate::pptx::links::ExternalUrl,
+        run: super::text::TextPiece<'package>,
+    ) -> Self {
+        Self {
+            target: HyperlinkTarget {
+                url: url.relationship_target(),
+            },
+            run,
+        }
+    }
+}
+
+#[derive(Clone, Serialize)]
+struct HyperlinkTarget {
+    #[serde(serialize_with = "serialize_relationship_target")]
+    url: crate::pptx::links::RelationshipTarget,
+}
+
+fn serialize_relationship_target<S: serde::Serializer>(
+    target: &crate::pptx::links::RelationshipTarget,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(target.as_str())
 }
 
 #[derive(Clone, Serialize)]

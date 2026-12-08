@@ -71,6 +71,12 @@ fn pointer(parent: &str, key: &str) -> String {
     format!("{parent}/{}", key.replace('~', "~0").replace('/', "~1"))
 }
 
+fn constituent_run(constituent: &Value) -> &Value {
+    constituent
+        .get("run")
+        .unwrap_or(&constituent["hyperlink"]["run"])
+}
+
 fn filename_is_flat(name: &str) -> bool {
     !name.is_empty()
         && name != "."
@@ -260,7 +266,7 @@ impl KeyxPackage {
         Ok(&self.preset(identifier)?["properties"])
     }
 
-    pub fn run_named(&self, name: &str) -> Result<&Value> {
+    fn slide_constituents(&self) -> impl Iterator<Item = &Value> {
         self.main["slides"]
             .as_array()
             .into_iter()
@@ -273,7 +279,27 @@ impl KeyxPackage {
                     .flatten()
             })
             .flat_map(|p| p["contents"].as_array().into_iter().flatten())
-            .map(|c| &c["run"])
+    }
+
+    pub fn hyperlink_targets(&self) -> Result<Vec<&str>> {
+        self.slide_constituents()
+            .filter_map(|c| c.get("hyperlink"))
+            .map(|h| string(&h["target"]["url"], "main.json#/hyperlink/target/url"))
+            .collect()
+    }
+
+    pub fn hyperlink_text(&self, name: &str) -> Result<Option<&str>> {
+        self.run_named(name)?;
+        self.slide_constituents()
+            .filter_map(|c| c.get("hyperlink"))
+            .find(|h| h["run"]["string"] == name)
+            .map(|h| string(&h["run"]["string"], "main.json#/hyperlink/run/string"))
+            .transpose()
+    }
+
+    pub fn run_named(&self, name: &str) -> Result<&Value> {
+        self.slide_constituents()
+            .map(constituent_run)
             .find(|r| r["string"] == name)
             .ok_or_else(|| error("main.json#", format!("missing run {name:?}")))
     }
@@ -311,7 +337,7 @@ impl KeyxPackage {
                             .ok_or("missing contents")?
                             .iter()
                             .map(|c| {
-                                c["run"]["string"]
+                                constituent_run(c)["string"]
                                     .as_str()
                                     .map(str::to_owned)
                                     .ok_or("missing string")
@@ -373,7 +399,7 @@ impl KeyxPackage {
                     .ok_or("missing paragraphs")?
                 {
                     for constituent in paragraph["contents"].as_array().ok_or("missing runs")? {
-                        let run = &constituent["run"];
+                        let run = constituent_run(constituent);
                         if run["string"] != name {
                             continue;
                         }
@@ -876,6 +902,9 @@ impl KeyxPackage {
                     if key == "textbox" {
                         self.assert_textbox_policy(child, &location)?;
                     }
+                    if key == "hyperlink" {
+                        Self::assert_hyperlink(child, &location)?;
+                    }
                     if key == "run"
                         && child["string"]
                             .as_str()
@@ -906,6 +935,54 @@ impl KeyxPackage {
                 }
             }
             _ => {}
+        }
+        Ok(())
+    }
+
+    fn assert_hyperlink(field: &Value, location: &str) -> Result<()> {
+        let field_object = field
+            .as_object()
+            .ok_or_else(|| error(location, "hyperlink must be an object"))?;
+        if field_object
+            .keys()
+            .any(|key| key != "target" && key != "run")
+        {
+            return Err(error(
+                location,
+                "hyperlink must contain only target and run",
+            ));
+        }
+        let target = field["target"].as_object().ok_or_else(|| {
+            error(
+                &pointer(location, "target"),
+                "hyperlink must have a URL target",
+            )
+        })?;
+        if target.keys().any(|key| key != "url") {
+            return Err(error(location, "hyperlink target must contain only url"));
+        }
+        let at = pointer(&pointer(location, "target"), "url");
+        let url = field["target"]["url"]
+            .as_str()
+            .ok_or_else(|| error(&at, "hyperlink must have a url string"))?;
+        let url = url::Url::parse(url)
+            .map_err(|_| error(&at, "hyperlink url must be absolute and valid"))?;
+        if !matches!(url.scheme(), "http" | "https" | "mailto" | "tel") {
+            return Err(error(&at, "hyperlink url has an unsupported scheme"));
+        }
+        let at = pointer(location, "run");
+        let run = field["run"]
+            .as_object()
+            .ok_or_else(|| error(&at, "hyperlink must contain one run"))?;
+        let text = run
+            .get("string")
+            .and_then(Value::as_str)
+            .ok_or_else(|| error(&at, "hyperlink run must have a string"))?;
+        if text.is_empty() {
+            return Err(error(&at, "hyperlink run string must not be empty"));
+        }
+        if text.contains('\u{2028}') {
+            return Err(error(&at, "hyperlink run must not contain U+2028"));
         }
         Ok(())
     }

@@ -526,6 +526,31 @@ match run.link() {
 }
 ```
 
+**As built** (2026-12-09):
+
+- Run emission is one private function for every paragraph (slot text, list items, code). It accepts only runs the text audit has returned, so the separator and font-pair rejections cannot be skipped on this path. The model still lets another module build a run directly; Task 9 closes that when it adds cell text, by keeping run construction inside the text module. It matches the classified `LinkTarget` exhaustively: an external target becomes a `hyperlink` constituent, anything else stays a run.
+- Apple's hyperlink field holds exactly one run, so each linked run is its own field with its own sparse character preset. Adjacent runs with the same target and different styles are separate fields with the same URL. A link that spans a counted hard break is two fields; the U+2028 break stays a style-less run between them. A field is built from a text piece, a type the break run is not, so a break cannot be wrapped in a link. A linked run with empty text is written as an ordinary run, without a note: it has nothing to click in the browser either, and a zero-length field was not measured.
+- The field can only be built from the admitted `ExternalUrl`, and its URL is the same checked relationship-target encoding the pptx package writes, so both exporters write the same string. No new accessor in the attested sources was needed.
+- The look of a link is the measured run style (colour, underline) in the run's character preset. No Keynote hyperlink style is referenced.
+- Relative, fragment-only and unsupported-scheme links stay styled text and keep the shared `note:`. A malformed absolute URL still fails at the existing boundary. Tables are still rejected until Task 9, so links in cells are not emitted yet.
+- The link rejection from Tasks 5–7 is gone. The test-side checker requires an absolute URL with an allowed scheme, one run, and resolving presets on every field.
+
+**Measured** — 2026-12-09, Keynote 16.0 (macOS 27.2.1, Japanese UI). `links.keyx` SHA-256 `bd641b8de8a90655d81e7fbcd5e794d8ae6d5f3f4754afea8595a6e7efef2e50`; probes are slides 84–90 of `text-probe.keyx` `fe72a1f28be07534ce6277fd2a3a8904dc0ac88aecd0bbfe7bc90cabd87ddb5e`. Method: scratch copies; slide images exported and read by eye; the link targets Keynote kept were read from the link annotations of Keynote's own PDF export of each document.
+
+| Written | Observed |
+|---|---|
+| all 26 hyperlink fields of `links.keyx` (HTTP(S) with encoded brackets, `%25`, an encoded `#`, an IPv6 host with a port, userinfo, `mailto:`, `tel:`, a link in a list item, a link on a code run (the fixture's measurement gives a code run a link; Markdown cannot author one), a link on both sides of a hard break) | the PDF export carries 26 link annotations with exactly the written strings, on the same slides |
+| the seven probe links (slides 84–90), including `%2f`, encoded Unicode in path and query | the same seven strings |
+| a field whose run has a blue, underlined character preset (slide 84) | blue underlined text |
+| a field whose run has no style (slide 85) | drawn like the surrounding text: Keynote adds no link colour or underline of its own on import |
+| two adjacent fields, same URL, blue underlined then red bold (slide 89) | each keeps its own style; both carry the URL |
+| a field inside a numbered item (slide 90) | number and text as without the link |
+| relative, fragment-only and unsupported-scheme links (`Relative`, `Fragment`, `Unsupported` on `links.keyx` slide 1) | plain styled text; slide 1 carries annotations for its 16 external targets only |
+
+`open` on `links.keyx` returned 0 with the no-warnings line.
+
+Not done: clicking a link in Keynote's window. That needs UI scripting (an accessibility permission), so the targets were inspected through the PDF export instead; opening the browser, mail and phone apps from Keynote remains unchecked. Whether Keynote's link editor shows two adjacent fields as one link was not looked at.
+
 **Verification:**
 
 ```sh

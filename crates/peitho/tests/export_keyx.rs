@@ -17,6 +17,391 @@ mod source_support;
 use keyx_package::KeyxPackage;
 
 #[test]
+fn keyx_links() -> Result<(), Box<dyn Error>> {
+    use peitho_core::pptx::{
+        capture::{DiagnosticKind, DiagnosticSeverity},
+        links::PlainTextReason,
+        measure::MeasurementLocation,
+    };
+    let output = fixtures::links_package()?;
+    let package = KeyxPackage::read(&output.bytes)?;
+    package.validate_emitted(&schema::load_pinned()?)?;
+    assert_eq!(
+        package.hyperlink_targets()?,
+        fixtures::expected_external_urls()
+    );
+    for name in ["Relative", "Fragment", "Unsupported"] {
+        assert_eq!(package.hyperlink_text(name)?, None);
+        let style = package.effective_characters(name)?;
+        assert_eq!(
+            style["character_fill"]["color"]["rgba"]["red"],
+            170.0 / 255.0
+        );
+        assert!(style.get("background_color").is_some());
+    }
+    let notes: Vec<_> = output
+        .diagnostics
+        .iter()
+        .filter(|d| matches!(d.kind, DiagnosticKind::PlainTextLink { .. }))
+        .collect();
+    assert_eq!(notes.len(), 3);
+    for (note, (href, reason)) in notes.into_iter().zip([
+        ("../deck", PlainTextReason::Relative),
+        ("#local", PlainTextReason::Relative),
+        ("custom:target", PlainTextReason::UnsupportedScheme),
+    ]) {
+        assert_eq!(note.severity(), DiagnosticSeverity::Note);
+        assert_eq!(
+            note.kind,
+            DiagnosticKind::PlainTextLink {
+                href: href.into(),
+                reason
+            }
+        );
+        assert!(
+            matches!(&note.location, MeasurementLocation::Fragment { key, slot, fragment, .. }
+            if key == "links" && slot == "body" && fragment == "body:0")
+        );
+    }
+    let external = package.effective_characters("Probe 0")?;
+    assert_eq!(
+        external["character_fill"]["color"]["rgba"]["red"],
+        170.0 / 255.0
+    );
+    assert!(external.get("background_color").is_some());
+    for name in ["Probe 0", "Mail", "List", "Later", "Code"] {
+        assert_eq!(package.hyperlink_text(name)?, Some(name));
+    }
+    let breaks = package.paragraphs_named("link-break")?;
+    assert_eq!(breaks.len(), 1);
+    let contents = breaks[0]["contents"].as_array().unwrap();
+    assert_eq!(contents.len(), 3);
+    assert_eq!(contents[0]["hyperlink"]["run"]["string"], "before");
+    assert_eq!(contents[1], json!({"run":{"string":"\u{2028}\u{2028}"}}));
+    assert_eq!(contents[2]["hyperlink"]["run"]["string"], "after");
+    assert_eq!(
+        contents[0]["hyperlink"]["target"],
+        contents[2]["hyperlink"]["target"]
+    );
+    assert_eq!(package.character_delta("after")?["underline"], "single");
+    assert!(package
+        .plain_text()?
+        .contains(&"before\u{2028}\u{2028}after".to_owned()));
+    let adjacent = package.paragraphs_named("link-adjacent-styles")?;
+    let contents = adjacent[0]["contents"].as_array().unwrap();
+    assert_eq!(contents.len(), 3);
+    let (first, second) = (&contents[1]["hyperlink"], &contents[2]["hyperlink"]);
+    assert_eq!(first["target"], second["target"]);
+    assert_eq!(first["run"]["string"], "click here");
+    assert_eq!(second["run"]["string"], " then here");
+    let first_style = package.character_delta(&first["run"])?;
+    assert_eq!(first_style["underline"], "single");
+    assert_eq!(first_style["character_fill"]["color"]["rgba"]["blue"], 1.0);
+    let second_style = package.character_delta(&second["run"])?;
+    assert_eq!(second_style["bold"], true);
+    assert_eq!(second_style["character_fill"]["color"]["rgba"]["red"], 1.0);
+    let inherited = package.paragraphs_named("link-inherited")?;
+    assert!(inherited[0]["contents"][1]["hyperlink"]["run"]
+        .get("style")
+        .is_none());
+    assert_eq!(package.numbered_ordinals("link-numbered-item")?, [1]);
+    fixtures::retain("links.keyx", &output.bytes)?;
+    fixtures::retain("links.md", fixtures::links_source()?.as_bytes())?;
+    Ok(())
+}
+
+#[test]
+fn keyx_empty_linked_runs_preserve_style_and_counted_breaks() -> Result<(), Box<dyn Error>> {
+    let schemas = schema::load_pinned()?;
+    for breaks in [0, 2] {
+        let output = fixtures::empty_link_package(breaks)?;
+        let package = KeyxPackage::read(&output.bytes)?;
+        package.validate_emitted(&schemas)?;
+        let contents = package
+            .main
+            .pointer("/slides/0/contents/1/object/textbox/text/paragraphs/0/contents")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        let empty = contents.last().unwrap();
+        assert!(empty.get("hyperlink").is_none());
+        assert_eq!(empty["run"]["string"], "");
+        assert_eq!(
+            package.character_delta(&empty["run"])?["underline"],
+            "single"
+        );
+        if breaks > 0 {
+            assert_eq!(
+                contents[contents.len() - 2],
+                json!({"run":{"string":"\u{2028}".repeat(breaks)}})
+            );
+        }
+        assert_eq!(
+            package.hyperlink_targets()?,
+            fixtures::expected_external_urls()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn keyx_links_reject_tables_and_malformed_absolute_urls() -> Result<(), Box<dyn Error>> {
+    let error = fixtures::links_table_package().expect_err("emitted a table with cell links");
+    let error = error.to_string();
+    assert!(error.contains("tables (task 9)"), "{error}");
+    assert!(error.contains("body:1"), "{error}");
+    for cell in [false, true] {
+        for href in ["http://[", "https://[", "https://example.com:invalid"] {
+            let error = fixtures::invalid_link_package(href, cell)
+                .expect_err("malformed URL passed the checked measurement boundary");
+            assert!(
+                error
+                    .downcast_ref::<peitho_core::pptx::measure::InvalidMeasurement>()
+                    .is_some(),
+                "{error}"
+            );
+            let error = error.to_string();
+            assert!(
+                error.contains(if cell { "body:1" } else { "body:0" }),
+                "{error}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn keyx_list_plain_text_links_keep_shared_notes() -> Result<(), Box<dyn Error>> {
+    use peitho_core::pptx::{
+        capture::{DiagnosticKind, DiagnosticSeverity},
+        links::PlainTextReason,
+        measure::MeasurementLocation,
+    };
+    for (href, reason) in [
+        ("../deck", PlainTextReason::Relative),
+        ("#local", PlainTextReason::Relative),
+        ("custom:target", PlainTextReason::UnsupportedScheme),
+    ] {
+        let output = fixtures::list_link_package(href)?;
+        let package = KeyxPackage::read(&output.bytes)?;
+        package.validate_emitted(&schema::load_pinned()?)?;
+        assert_eq!(package.hyperlink_text("List")?, None);
+        let style = package.effective_characters("List")?;
+        assert_eq!(
+            style["character_fill"]["color"]["rgba"]["red"],
+            170.0 / 255.0
+        );
+        assert!(style.get("background_color").is_some());
+        let notes: Vec<_> = output
+            .diagnostics
+            .iter()
+            .filter(|d| {
+                matches!(&d.location, MeasurementLocation::Fragment { key, slot, fragment, .. }
+                if key == "links" && slot == "body" && fragment == "body:1")
+            })
+            .collect();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].severity(), DiagnosticSeverity::Note);
+        assert_eq!(
+            notes[0].kind,
+            DiagnosticKind::PlainTextLink {
+                href: href.into(),
+                reason
+            }
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn keyx_task8_link_probes() -> Result<(), Box<dyn Error>> {
+    let original_bytes = fixtures::task7_text_probe_package()?;
+    assert_eq!(
+        Sha256::digest(&original_bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>(),
+        "25a20e407af1e59faa6c321654f577e70e5b2a21fb8f6fbe89195b55b4534625"
+    );
+    let original = KeyxPackage::read(&original_bytes)?;
+    let bytes = fixtures::text_probe_package()?;
+    let package = KeyxPackage::read(&bytes)?;
+    package.validate_probe(&schema::load_pinned()?)?;
+    assert_eq!(package.slide_count(), 90);
+    assert_eq!(
+        &package.main["slides"].as_array().unwrap()[..83],
+        original.main["slides"].as_array().unwrap()
+    );
+    assert_eq!(
+        &package.main["theme"]["slide_layouts"].as_array().unwrap()[..83],
+        original.main["theme"]["slide_layouts"].as_array().unwrap()
+    );
+    assert_eq!(
+        &package.presets.as_array().unwrap()[..original.presets.as_array().unwrap().len()],
+        original.presets.as_array().unwrap()
+    );
+    assert_eq!(package.manifest, original.manifest);
+    for (index, (name, href)) in fixtures::LINK_PROBES.into_iter().enumerate() {
+        let slide = &package.main["slides"][83 + index];
+        assert_eq!(slide["layout"], package.layout_named(name)?["identifier"]);
+        let objects = slide["contents"].as_array().unwrap();
+        assert_eq!(objects.len(), 1);
+        let textbox = &objects[0]["object"]["textbox"];
+        assert_eq!(textbox["geometry"]["position"]["x"], 54.0);
+        let box_style =
+            package.preset_properties(textbox["preset_identifier"].as_str().unwrap())?;
+        let paragraph_style = package.preset_properties(
+            box_style["paragraph_properties"]["preset_identifier"]
+                .as_str()
+                .unwrap(),
+        )?;
+        assert_eq!(
+            paragraph_style["character_properties"]["font_name"],
+            "Helvetica"
+        );
+        assert_eq!(paragraph_style["character_properties"]["font_size"], 24.0);
+        let paragraphs = textbox["text"]["paragraphs"].as_array().unwrap();
+        assert_eq!(paragraphs.len(), 1);
+        let paragraph = &paragraphs[0];
+        assert!(paragraph.to_string().contains(name));
+        let contents = paragraph["contents"].as_array().unwrap();
+        assert_eq!(contents.len(), if index == 5 { 3 } else { 2 });
+        for field in &contents[1..] {
+            assert_eq!(
+                field["hyperlink"]["target"]["url"],
+                if index == 4 {
+                    fixtures::ENCODED_UNICODE_URL
+                } else {
+                    href
+                }
+            );
+        }
+        match index {
+            0 | 5 => {
+                let delta = package.character_delta(&contents[1]["hyperlink"]["run"])?;
+                assert_eq!(delta["underline"], "single");
+                assert_eq!(delta["character_fill"]["color"]["rgba"]["blue"], 1.0);
+            }
+            1 => assert!(contents[1]["hyperlink"]["run"].get("style").is_none()),
+            6 => {
+                assert_eq!(
+                    package.list_label(paragraph)?,
+                    keyx_package::ListLabel::Number
+                );
+                assert_eq!(paragraph["list_start"], 1);
+            }
+            _ => {}
+        }
+    }
+    fixtures::retain("text-probe.keyx", &bytes)?;
+    Ok(())
+}
+
+#[test]
+fn keyx_checker_enforces_hyperlink_invariants() -> Result<(), Box<dyn Error>> {
+    let mut package = KeyxPackage::read(&fixtures::links_package()?.bytes)?;
+    package.assert_all_references_resolve()?;
+    let original = package.main.clone();
+    let field = "/slides/0/contents/1/object/textbox/text/paragraphs/0/contents/0/hyperlink";
+    for (property, value, message) in [
+        ("target", json!({}), "url"),
+        ("target", json!({"url":null}), "url"),
+        ("target", json!({"url":"../deck"}), "absolute"),
+        ("target", json!({"url":"#local"}), "absolute"),
+        ("target", json!({"url":"https://["}), "absolute"),
+        ("target", json!({"url":"javascript:alert(1)"}), "scheme"),
+        ("target", json!({"url":"file:///deck"}), "scheme"),
+        ("target", json!({"url":"ftp://example.com/"}), "scheme"),
+        (
+            "target",
+            json!({"url":"https://example.com/","file":"deck"}),
+            "target",
+        ),
+        ("run", json!(null), "run"),
+        ("run", json!([]), "run"),
+        ("run", json!({}), "string"),
+        ("run", json!({"string":42}), "string"),
+        ("run", json!({"string":""}), "empty"),
+        ("run", json!({"string":"before\u{2028}after"}), "U+2028"),
+        ("extra", json!(true), "only target and run"),
+        (
+            "run",
+            json!({"string":"Text.","style":{"preset_identifier":"missing-link-style"}}),
+            "preset",
+        ),
+    ] {
+        package.main = original.clone();
+        package.main.pointer_mut(field).unwrap()[property] = value;
+        let error = package
+            .assert_all_references_resolve()
+            .expect_err("checker accepted an invalid hyperlink")
+            .to_string();
+        assert!(error.contains(message), "{property}: {error}");
+    }
+    for property in ["target", "run"] {
+        package.main = original.clone();
+        package
+            .main
+            .pointer_mut(field)
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove(property);
+        let error = package
+            .assert_all_references_resolve()
+            .expect_err("checker accepted an incomplete hyperlink")
+            .to_string();
+        assert!(error.contains(property), "{error}");
+    }
+    Ok(())
+}
+
+#[test]
+fn keyx_schema_checks_hyperlink_fields() -> Result<(), Box<dyn Error>> {
+    let mut package = KeyxPackage::read(&fixtures::links_package()?.bytes)?;
+    let schemas = schema::load_pinned()?;
+    schemas.validate(&package)?;
+    let field = "/slides/0/contents/1/object/textbox/text/paragraphs/0/contents/0/hyperlink";
+    let original = package.main.clone();
+    for (property, value) in [
+        ("target", json!({})),
+        ("target", json!({"url":42})),
+        ("run", json!({})),
+        ("run", json!({"string":42})),
+    ] {
+        package.main = original.clone();
+        package.main.pointer_mut(field).unwrap()[property] = value;
+        let error = schemas
+            .validate(&package)
+            .expect_err("schema accepted a malformed hyperlink field")
+            .to_string();
+        assert!(error.contains("main.json#"), "{error}");
+        assert!(error.contains(".schema.json#"), "{error}");
+    }
+    package.main = original;
+    let run = &package.paragraphs_named("link-http-styled")?[0]["contents"][1]["hyperlink"]["run"];
+    let id = run["style"]["preset_identifier"].as_str().unwrap();
+    let index = package
+        .presets
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|p| p["identifier"] == id)
+        .unwrap();
+    package.presets[index]["properties"]["underline"] = json!("invalid");
+    let error = schemas
+        .validate(&package)
+        .expect_err("schema skipped the hyperlink run's character preset")
+        .to_string();
+    assert!(
+        error.contains(&format!("presets.json#/{index}/properties")),
+        "{error}"
+    );
+    assert!(error.contains("CharacterProperties"), "{error}");
+    Ok(())
+}
+
+#[test]
 fn keyx_lists() -> Result<(), Box<dyn Error>> {
     use keyx_package::ListLabel::{Bullet, NoLabel, Number};
     use peitho_core::pptx::capture::DiagnosticKind;
@@ -391,7 +776,7 @@ fn keyx_schema_checks_list_preset_properties() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn keyx_task7_list_probes() -> Result<(), Box<dyn Error>> {
-    let bytes = fixtures::text_probe_package()?;
+    let bytes = fixtures::task7_text_probe_package()?;
     let package = KeyxPackage::read(&bytes)?;
     let original = KeyxPackage::read(&fixtures::task6_text_probe_package()?)?;
     assert_eq!(
@@ -967,21 +1352,16 @@ fn keyx_schema_checks_character_preset_properties() -> Result<(), Box<dyn Error>
 #[test]
 fn keyx_rejects_text_owned_by_later_tasks() -> Result<(), Box<dyn Error>> {
     use peitho_core::keyx::test_support::ProbeError;
-    for (kind, task) in [("link", "task 8"), ("font-pair", "Issue #867")] {
-        let result = fixtures::unsupported_text_package(kind);
-        let error = match result {
-            Ok(_) => panic!("silently emitted unsupported {kind}"),
-            Err(error) => error,
-        };
-        let probe = error
-            .downcast_ref::<ProbeError>()
-            .ok_or_else(|| format!("{kind}: {error}"))?;
-        assert!(
-            matches!(probe, ProbeError::UnsupportedContent { .. }),
-            "{kind}: {error}"
-        );
-        assert!(error.to_string().contains(task), "{kind}: {error}");
-    }
+    let error = fixtures::unsupported_text_package("font-pair")
+        .expect_err("silently emitted distinct Latin/East Asian font families");
+    let probe = error
+        .downcast_ref::<ProbeError>()
+        .ok_or_else(|| error.to_string())?;
+    assert!(
+        matches!(probe, ProbeError::UnsupportedContent { .. }),
+        "{error}"
+    );
+    assert!(error.to_string().contains("Issue #867"), "{error}");
     Ok(())
 }
 
@@ -1508,7 +1888,7 @@ fn keyx_text_property_probe() -> Result<(), Box<dyn Error>> {
             .collect::<String>(),
         "852f8b7cd4d4e42e7e27a6aa3366339e86f5bc453dea02387d2efd87b1bcc20f"
     );
-    assert_eq!((package.layout_count(), package.slide_count()), (83, 83));
+    assert_eq!((package.layout_count(), package.slide_count()), (90, 90));
     let mut texts = std::collections::BTreeSet::new();
     for (index, name) in [
         "baseline",
