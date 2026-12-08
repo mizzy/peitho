@@ -73,6 +73,7 @@ var PeithoPptxMeasure = (() => {
   }
 
   // src/pptxLineBoxes.ts
+  var NON_TEXT = "svg,canvas,video,audio,iframe,object,embed,input,select,textarea,button,progress,meter,img,picture";
   function hasDisplacedInlineAncestor(element, source, context) {
     for (let parent = element; parent && parent !== source.element; parent = parent.parentElement) {
       const style = context.style(parent);
@@ -144,9 +145,37 @@ var PeithoPptxMeasure = (() => {
     range.setEndAfter(nodes.at(-1));
     return { kind: "native", segment: { start: nodes[0], end: nodes.at(-1).nextSibling, range } };
   }
+  function isInlineContainer(element) {
+    const view = element.ownerDocument.defaultView;
+    return element instanceof view.HTMLElement && !element.matches(NON_TEXT) && element.hasChildNodes() && view.getComputedStyle(element).display === "inline";
+  }
+  function rangeContentRects(range, isInlineContainer2) {
+    const root = range.commonAncestorContainer;
+    const doc = root.ownerDocument ?? root;
+    const walker = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
+    const selected = doc.createRange();
+    const rects = [];
+    let boxedElement = null;
+    for (let node = root; node; node = walker.nextNode()) {
+      if (!range.intersectsNode(node)) continue;
+      if (node.nodeType === Node.TEXT_NODE) {
+        selected.selectNodeContents(node);
+        if (node === range.startContainer) selected.setStart(node, range.startOffset);
+        if (node === range.endContainer) selected.setEnd(node, range.endOffset);
+        rects.push(...Array.from(selected.getClientRects()));
+      } else if (node instanceof Element && node.parentNode && !boxedElement?.contains(node)) {
+        selected.selectNode(node);
+        if (range.compareBoundaryPoints(Range.START_TO_START, selected) <= 0 && range.compareBoundaryPoints(Range.END_TO_END, selected) >= 0) {
+          if (!isInlineContainer2(node)) rects.push(...Array.from(node.getClientRects()));
+          boxedElement = node;
+        }
+      }
+    }
+    return rects;
+  }
   function guardMeasurementProbes(ranges, guards, context, read) {
     const vertical = (rect) => [rect.top, rect.height];
-    const contentRects = (range) => Array.from(range.getClientRects()).filter((rect) => rect.width !== 0 || rect.height !== 0).map(vertical);
+    const contentRects = (range) => rangeContentRects(range, isInlineContainer).filter((rect) => rect.width !== 0 || rect.height !== 0).map(vertical);
     const changed = (current, before) => current.length !== before.length || current.some((rect, index) => rect.some((value, side) => !Number.isFinite(value) || value !== before[index][side]));
     const rangeRects = ranges.map(contentRects);
     const rootRects = guards.map((element) => vertical(element.getBoundingClientRect()));
@@ -342,7 +371,8 @@ var PeithoPptxMeasure = (() => {
       data: node.nodeType === Node.TEXT_NODE || node.nodeType === Node.COMMENT_NODE ? node.nodeValue : null,
       annotations: node instanceof Element ? new Map(Array.from(node.attributes, ({ name, value }) => [name, value])) : null
     }));
-    const read = () => {
+    const inlineContainers = /* @__PURE__ */ new Set();
+    const read = (isInline) => {
       let frame;
       try {
         frame = nativeFrame?.();
@@ -355,10 +385,15 @@ var PeithoPptxMeasure = (() => {
         ...frame ? [[frame.x, frame.y, frame.w, frame.h]] : [],
         ...element ? [rectValues(element.getBoundingClientRect())] : [],
         ...element === page.slide ? [[page.slide.scrollWidth, page.slide.scrollHeight]] : [],
-        ...shallow ? [] : Array.from(range.getClientRects(), rectValues)
+        ...shallow ? [] : Array.from(rangeContentRects(range, isInline), rectValues)
       ];
     };
-    page.guards.push({ label, read, before: read(), checkNodes() {
+    const before = read((element2) => {
+      const inline = isInlineContainer(element2);
+      if (inline) inlineContainers.add(element2);
+      return inline;
+    });
+    page.guards.push({ label, read: () => read((element2) => inlineContainers.has(element2)), before, checkNodes() {
       for (const { node, parent: expectedParent, data, annotations } of expected) {
         if (!node.isConnected || node.parentNode !== expectedParent || !shallow && !page.slide.contains(node) || data !== null && node.nodeValue !== data) {
           fail("PptxCaptureDomError", `${label}: measured node is missing, replaced, or changed`);
@@ -785,7 +820,6 @@ ${rules.join("\n")}
 
   // src/pptxMeasure.ts
   var MEASURED = "data-peitho-pptx-measured";
-  var NON_TEXT = "svg,canvas,video,audio,iframe,object,embed,input,select,textarea,button,progress,meter,img,picture";
   var PARAGRAPH = "p,h1,h2,h3,h4,h5,h6,pre,figcaption,td,th";
   var BLOCK = `${PARAGRAPH},ul,ol,li,blockquote,table,thead,tbody,tfoot,tr,div,figure`;
   function cellFirstLineGap(top, bodyTop) {

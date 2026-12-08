@@ -1,4 +1,7 @@
 import type { FragmentRasterReason } from "../../../bindings/FragmentRasterReason";
+
+export const NON_TEXT = "svg,canvas,video,audio,iframe,object,embed,input,select,textarea,button,progress,meter,img,picture";
+
 /** Out-of-flow probes read line-box static positions at direct-child segment edges. */
 export type ParagraphSource = { element: Element; nodes: Node[]; range?: Range; code: boolean };
 export type LineBox = { top: number; bottom: number; linePitchPx: number };
@@ -102,6 +105,46 @@ function segment({ source }: LineBoxInput, context: Context): InspectedSegment {
   return { kind: "native", segment: { start: nodes[0], end: nodes.at(-1)!.nextSibling, range } };
 }
 
+export function isInlineContainer(element: Element): boolean {
+  const view = element.ownerDocument.defaultView!;
+  return element instanceof view.HTMLElement && !element.matches(NON_TEXT) && element.hasChildNodes()
+    && view.getComputedStyle(element).display === "inline";
+}
+
+/**
+ * Return range.getClientRects() minus selected inline containers' own boxes;
+ * nothing is added. Chrome reports such a container as line boxes or as
+ * per-descendant rects depending on its internal representation, and a relayout
+ * can switch that without moving content. Descendant element boxes stay
+ * suppressed; text rects under a skipped container still guard its content.
+ */
+export function rangeContentRects(range: Range, isInlineContainer: (element: Element) => boolean): DOMRect[] {
+  const root = range.commonAncestorContainer;
+  const doc = root.ownerDocument ?? (root as Document);
+  const walker = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
+  const selected = doc.createRange();
+  const rects: DOMRect[] = [];
+  let boxedElement: Element | null = null;
+  for (let node: Node | null = root; node; node = walker.nextNode()) {
+    if (!range.intersectsNode(node)) continue;
+    if (node.nodeType === Node.TEXT_NODE) {
+      selected.selectNodeContents(node);
+      if (node === range.startContainer) selected.setStart(node, range.startOffset);
+      if (node === range.endContainer) selected.setEnd(node, range.endOffset);
+      rects.push(...Array.from(selected.getClientRects()));
+    } else if (node instanceof Element && node.parentNode && !boxedElement?.contains(node)) {
+      selected.selectNode(node);
+      if (range.compareBoundaryPoints(Range.START_TO_START, selected) <= 0
+        && range.compareBoundaryPoints(Range.END_TO_END, selected) >= 0) {
+        if (!isInlineContainer(node)) rects.push(...Array.from(node.getClientRects()));
+        // Suppress descendant element boxes, but keep walking their text nodes.
+        boxedElement = node;
+      }
+    }
+  }
+  return rects;
+}
+
 /**
  * Check vertical layout at read() return. Line-box probes are still present then;
  * slot width probes have been removed, so only their persistent effects are seen.
@@ -109,7 +152,7 @@ function segment({ source }: LineBoxInput, context: Context): InspectedSegment {
 export function guardMeasurementProbes<T>(ranges: Range[], guards: Element[],
   context: { slide: Element; inlineSlot: boolean }, read: () => T): T {
   const vertical = (rect: DOMRect): number[] => [rect.top, rect.height];
-  const contentRects = (range: Range): number[][] => Array.from(range.getClientRects())
+  const contentRects = (range: Range): number[][] => rangeContentRects(range, isInlineContainer)
     .filter((rect) => rect.width !== 0 || rect.height !== 0) // Ignore the probes' zero-size rects.
     .map(vertical);
   const changed = (current: number[][], before: number[][]): boolean => current.length !== before.length

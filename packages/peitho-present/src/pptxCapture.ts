@@ -8,6 +8,7 @@ import type { PptxDecorationDiagnostic } from "../../../bindings/PptxDecorationD
 import type { PptxBackgroundPreparation } from "../../../bindings/PptxBackgroundPreparation";
 import type { PptxRasterPreparation } from "../../../bindings/PptxRasterPreparation";
 import type { Rect } from "../../../bindings/Rect";
+import { isInlineContainer, rangeContentRects } from "./pptxLineBoxes";
 
 export type { PptxPageIdentity, PptxRasterIdentity, PptxCaptureClip,
   PptxDecorationDiagnostic, PptxBackgroundPreparation, PptxRasterPreparation };
@@ -142,7 +143,8 @@ export function recordCaptureGuard(page: RecordedPage, label: string, source: El
   const expected = nodes.map((node) => ({ node, parent: node.parentNode,
     data: node.nodeType === Node.TEXT_NODE || node.nodeType === Node.COMMENT_NODE ? node.nodeValue : null,
     annotations: node instanceof Element ? new Map(Array.from(node.attributes, ({ name, value }) => [name, value])) : null }));
-  const read = (): number[][] => {
+  const inlineContainers = new Set<Element>();
+  const read = (isInline: (element: Element) => boolean): number[][] => {
     let frame: Rect | null | undefined;
     try { frame = nativeFrame?.(); }
     catch (error) {
@@ -154,10 +156,17 @@ export function recordCaptureGuard(page: RecordedPage, label: string, source: El
       ...(frame ? [[frame.x, frame.y, frame.w, frame.h]] : []),
       ...(element ? [rectValues(element.getBoundingClientRect())] : []),
       ...(element === page.slide ? [[page.slide.scrollWidth, page.slide.scrollHeight]] : []),
-      ...(shallow ? [] : Array.from(range.getClientRects(), rectValues))
+      ...(shallow ? [] : Array.from(rangeContentRects(range, isInline), rectValues))
     ];
   };
-  page.guards.push({ label, read, before: read(), checkNodes() {
+  const before = read((element) => {
+    const inline = isInlineContainer(element);
+    if (inline) inlineContainers.add(element);
+    return inline;
+  });
+  // Keep recorded containers skipped if display or children change; checkNodes
+  // and text rects guard their content. New elements still contribute boxes.
+  page.guards.push({ label, read: () => read(element => inlineContainers.has(element)), before, checkNodes() {
     for (const { node, parent: expectedParent, data, annotations } of expected) {
       if (!node.isConnected || node.parentNode !== expectedParent || (!shallow && !page.slide.contains(node))
         || (data !== null && node.nodeValue !== data)) {

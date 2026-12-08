@@ -6520,7 +6520,7 @@ it("captures Chrome's wrapping inline geometry in a canvas-sized slide section",
   // Chrome's inline span has three line boxes, not the h1's block frame.
   const lineBoxes = [rect(100, 109, 270, 21), rect(100, 149, 264, 21), rect(100, 189, 192, 21)];
   browser.lines.set(slot, lineBoxes);
-  vi.spyOn(slot, "getClientRects").mockReturnValue(lineBoxes as unknown as DOMRectList);
+  Object.defineProperty(slot, "getClientRects", { configurable: true, value: () => lineBoxes as unknown as DOMRectList });
   browser.styles.set(slot, { backgroundColor: "rgb(255, 255, 0)", borderBottomWidth: "2px", borderBottomStyle: "solid" });
   const first = slot.childNodes[1] as Text, second = slot.childNodes[3] as Text;
   browser.lines.set(first, [rect(100, 109, 60, 21)]);
@@ -6666,6 +6666,21 @@ it("isolates all list-item roots of one fallback without native sibling text or 
 
 it("uses one native rect collector for displaced brs and hidden whitespace in a Range", async () => {
   const browser = layout();
+  // Guard snapshots now read text nodes too. Count native collector reads separately.
+  const snapshots = new Set<Range>();
+  const snapshot = <T>(read: () => T): T => {
+    const start = browser.rangeRects.mock.contexts.length;
+    try { return read(); }
+    finally { browser.rangeRects.mock.contexts.slice(start).forEach(range => snapshots.add(range)); }
+  };
+  const lineBoxes = await import("../src/pptxLineBoxes");
+  const capture = await import("../src/pptxCapture");
+  const guardMeasurementProbes = lineBoxes.guardMeasurementProbes;
+  const inspectLineBoxes = lineBoxes.inspectLineBoxes;
+  const recordCaptureGuard = capture.recordCaptureGuard;
+  vi.spyOn(lineBoxes, "guardMeasurementProbes").mockImplementation((...args) => snapshot(() => guardMeasurementProbes(...args)));
+  vi.spyOn(lineBoxes, "inspectLineBoxes").mockImplementation((...args) => snapshot(() => inspectLineBoxes(...args)));
+  vi.spyOn(capture, "recordCaptureGuard").mockImplementation((...args) => snapshot(() => recordCaptureGuard(...args)));
   const slide = fixture('<h1><span data-peitho-slot="title" data-peitho-accepts="inline"><!--peitho-frag title:0-->Start<sup><br>up</sup><em> </em>end<!--peitho-frag--></span></h1>');
   const slot = slide.querySelector("span")!, sup = slide.querySelector("sup")!, br = slide.querySelector("br")!;
   const first = slot.childNodes[1], up = sup.childNodes[1], hidden = slide.querySelector("em")!.firstChild!;
@@ -6683,10 +6698,11 @@ it("uses one native rect collector for displaced brs and hidden whitespace in a 
   const fragment = (await measured()).pages[0].slots[0].fragments[0];
   expect(fragment.content).toMatchObject({ kind: "text", paragraphs: [{ linePitchPx: 30,
     runs: [{ text: "Start" }, { text: "up", breakBefore: 1 }, { text: "end" }] }] });
-  for (const node of [first, up, end]) expect(browser.rangeRects.mock.contexts.filter(range =>
+  const nativeRanges = browser.rangeRects.mock.contexts.filter(range => !snapshots.has(range));
+  for (const node of [first, up, end]) expect(nativeRanges.filter(range =>
     range.startContainer === node)).toHaveLength(1);
-  expect(browser.rangeRects.mock.contexts.filter(range => range.startContainer === hidden)).toHaveLength(0);
-  expect(browser.rangeRects.mock.contexts.filter(range => range.startContainer === sup
+  expect(nativeRanges.filter(range => range.startContainer === hidden)).toHaveLength(0);
+  expect(nativeRanges.filter(range => range.startContainer === sup
     && range.startOffset === 0 && range.endOffset === 1)).toHaveLength(1);
 });
 
