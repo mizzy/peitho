@@ -298,7 +298,25 @@ async function captureApi() {
 }
 
 function captureRules(): string {
-  return Array.from(document.head.querySelectorAll("style[data-peitho-pptx-capture]"), (node) => node.textContent).join("\n");
+  return Array.from(document.head.querySelectorAll<HTMLStyleElement>("style[data-peitho-pptx-capture]"),
+    (node) => Array.from(node.sheet?.cssRules ?? [], rule => rule.cssText).join("\n")).join("\n");
+}
+
+function captureStyle(): HTMLStyleElement {
+  const nodes = document.head.querySelectorAll<HTMLStyleElement>("style[data-peitho-pptx-capture]");
+  expect(nodes).toHaveLength(1);
+  return nodes[0];
+}
+
+function captureLayer(): CSSGroupingRule {
+  const rules = captureStyle().sheet!.cssRules;
+  expect(rules).toHaveLength(1);
+  return rules[0] as CSSGroupingRule;
+}
+
+function expectEmptyCaptureSheet(): void {
+  expect(captureStyle().textContent).toBe("@layer peitho-pptx-capture {\n}");
+  expect(captureLayer().cssRules).toHaveLength(0);
 }
 
 function pseudoRule(element: Element, selector: string): CSSStyleDeclaration | undefined {
@@ -469,6 +487,7 @@ it.each(["retained marker", "paragraph"].flatMap((kind) => ["::first-letter", ":
     const api = await captureApi();
     await api.measurePptx(document);
     vi.mocked(window.getComputedStyle).mockClear();
+    const insert = vi.spyOn(CSSGroupingRule.prototype, "insertRule");
     api.preparePptxBackground(document, { key: "intro", step: 3 });
     expect(vi.mocked(window.getComputedStyle).mock.calls).toEqual([[item, "::first-letter"], [item, "::first-line"]]);
     const rule = pseudoRule(item, selector);
@@ -480,7 +499,9 @@ it.each(["retained marker", "paragraph"].flatMap((kind) => ["::first-letter", ":
       expect(rule!.getPropertyPriority(property)).toBe("important");
     }
     // jsdom drops the WebKit emphasis alias from parsed CSSStyleDeclaration.
-    expect(captureRules()).toContain("-webkit-text-emphasis-color: transparent !important;");
+    const target = `[data-peitho-pptx-keep="${item.getAttribute("data-peitho-pptx-keep")}"]${selector}`;
+    const inserted = insert.mock.calls.find(([text]) => text.startsWith(`${target} {`))?.[0];
+    expect(inserted).toContain("-webkit-text-emphasis-color: transparent !important;");
     expect(pseudoRule(item, selector === "::first-letter" ? "::first-line" : "::first-letter")).toBeUndefined();
     if (retained) expect(pseudoRule(item, "::marker")!.getPropertyValue("color")).toBe("rgb(17, 34, 51)");
     else expect(item.style.color).toBe("");
@@ -1000,10 +1021,249 @@ it("a dropped inner capture rule is a located error", async () => {
     prepend(...nodes);
     const style = nodes[0] as HTMLStyleElement;
     const layer = style.sheet!.cssRules[0] as CSSGroupingRule;
-    layer.deleteRule(0);
+    const insert = layer.insertRule.bind(layer);
+    vi.spyOn(layer, "insertRule").mockImplementation((rule, index = 0) => {
+      const inserted = insert(rule, index);
+      layer.deleteRule(inserted);
+      return inserted;
+    });
   });
   expect(() => api.preparePptxBackground(document, { key: "intro", step: 3 }))
-    .toThrow(/PptxCaptureDomError.*page intro step 3.*stylesheet.*rule/i);
+    .toThrow("PptxCaptureDomError: page intro step 3: capture stylesheet rule count differs; a rule did not parse or was blocked");
+  expectEmptyCaptureSheet();
+});
+
+it("persistent capture sheet adds one head node and removes none across probes, raster and background", async () => {
+  const browser = layout();
+  const slide = fixture(`<div data-peitho-slot="body" data-peitho-accepts="blocks">
+    <div data-peitho-frag="body:0" data-peitho-pptx-raster>Card</div><p data-peitho-frag="body:1">Text</p></div>`);
+  slide.setAttribute("data-peitho-page-number", "3");
+  browser.pseudos.set(slide, { "::after": numberStyle });
+  browser.pseudos.set(slide.querySelector("[data-peitho-pptx-raster]")!, { "::before": { content: '"card"' } });
+  browser.pseudos.set(slide.querySelector("p")!, { "::after": { content: '"decoration"' } });
+  const api = await captureApi();
+  const mutations: MutationRecord[] = [];
+  const observer = new MutationObserver(records => mutations.push(...records));
+  observer.observe(document.head, { childList: true });
+  try {
+    await api.measurePptx(document);
+    const node = document.head.querySelector("style[data-peitho-pptx-capture]");
+    api.isolatePptxRaster(document, { key: "intro", step: 3, fragment: "body:0" });
+    api.restorePptxRaster(document);
+    api.preparePptxBackground(document, { key: "intro", step: 3 });
+    mutations.push(...observer.takeRecords());
+    const captureNodes = (nodes: NodeList): Node[] => Array.from(nodes)
+      .filter(candidate => candidate instanceof HTMLStyleElement && candidate.matches("[data-peitho-pptx-capture]"));
+    expect(mutations.flatMap(record => captureNodes(record.addedNodes))).toEqual([node]);
+    expect(mutations.flatMap(record => captureNodes(record.removedNodes))).toEqual([]);
+    expect(captureStyle()).toBe(node);
+    expect(Array.from(node!.attributes, attr => [attr.name, attr.value])).toEqual([["data-peitho-pptx-capture", ""]]);
+    expect(node!.textContent).toBe("@layer peitho-pptx-capture {\n}");
+    expect(captureLayer().cssRules.length).toBeGreaterThan(0);
+  } finally {
+    observer.disconnect();
+  }
+});
+
+it("persistent capture sheet is reused by a second successful measurement on the same document", async () => {
+  const browser = layout();
+  const slide = fixture("");
+  slide.setAttribute("data-peitho-page-number", "3");
+  browser.pseudos.set(slide, { "::after": numberStyle });
+  const api = await captureApi();
+  const first = await api.measurePptx(document);
+  const node = captureStyle();
+  const layer = captureLayer();
+  expect(await api.measurePptx(document)).toBe(first);
+  expect(captureStyle()).toBe(node);
+  expect(captureLayer()).toBe(layer);
+  expectEmptyCaptureSheet();
+  expect(() => api.preparePptxBackground(document, { key: "intro", step: 3 })).not.toThrow();
+});
+
+it("persistent capture sheet stays lazy when no operation needs rules", async () => {
+  layout();
+  fixture("");
+  const api = await captureApi();
+  await api.measurePptx(document);
+  api.preparePptxBackground(document, { key: "intro", step: 3 });
+  expect(document.head.querySelector("style[data-peitho-pptx-capture]")).toBeNull();
+});
+
+it("persistent capture sheet prepends ordered groups and removes their own rules across intervening inserts", async () => {
+  const browser = layout();
+  const first = fixture(`<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">Text</p>`,
+    [{ key: "intro", step: 3 }, { key: "intro", step: 4 }]);
+  const second = first.cloneNode(true) as HTMLElement;
+  second.setAttribute("data-peitho-step", "4");
+  first.after(second);
+  for (const slide of [first, second]) browser.pseudos.set(slide.querySelector("p")!, {
+    "::before": { content: '"before"' }, "::after": { content: '"after"' }
+  });
+  const api = await captureApi();
+  const capture = await import("../src/pptxCapture");
+  const guards = vi.spyOn(capture, "recordCaptureGuard");
+  await api.measurePptx(document);
+  const page = guards.mock.calls.find(([record]) => record.step === 4)![0];
+  api.preparePptxBackground(document, { key: "intro", step: 3 });
+  const layer = captureLayer();
+  const older = Array.from(layer.cssRules);
+  expect(older).toHaveLength(2);
+  expect(older.map(rule => (rule as CSSStyleRule).selectorText.split("::")[1])).toEqual(["before", "after"]);
+  let newer: CSSRule[] = [];
+  capture.withoutPptxTransitions(page, () => {
+    const outer = Array.from(layer.cssRules);
+    expect(outer.slice(0, 3).map(rule => (rule as CSSStyleRule).selectorText))
+      .toEqual([".outer-first", ".outer-second", "*, ::before, ::after, ::marker"]);
+    expect(outer.slice(3)).toEqual(older);
+    capture.withoutPptxTransitions(page, () => {
+      const inner = Array.from(layer.cssRules);
+      expect(inner.slice(0, 3).map(rule => (rule as CSSStyleRule).selectorText))
+        .toEqual([".inner-first", ".inner-second", "*, ::before, ::after, ::marker"]);
+      expect(inner.slice(3)).toEqual(outer);
+      api.preparePptxBackground(document, { key: "intro", step: 4 });
+      newer = Array.from(layer.cssRules).slice(0, 2);
+      expect(newer.map(rule => (rule as CSSStyleRule).selectorText.split("::")[1])).toEqual(["before", "after"]);
+      expect(Array.from(layer.cssRules).slice(2)).toEqual(inner);
+    }, [".inner-first { color: red !important; }", ".inner-second { color: blue !important; }"]);
+    expect(Array.from(layer.cssRules)).toEqual([...newer, ...outer]);
+  }, [".outer-first { color: red !important; }", ".outer-second { color: blue !important; }"]);
+  const remaining = Array.from(layer.cssRules);
+  expect(remaining).toHaveLength(4);
+  [...newer, ...older].forEach((rule, index) => expect(remaining[index]).toBe(rule));
+  capture.checkCaptureGeometry(page);
+});
+
+it.each(["missing sheet", "missing layer", "extra top-level rule", "wrong grouping rule"])(
+  "persistent capture sheet reports the existing rule-count error for %s at creation", async target => {
+    const browser = layout();
+    const slide = fixture(`<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">Text</p>`);
+    browser.pseudos.set(slide.querySelector("p")!, { "::after": { content: '"keep"' } });
+    const api = await captureApi();
+    await api.measurePptx(document);
+    const prepend = document.head.prepend.bind(document.head);
+    let node: HTMLStyleElement | undefined;
+    vi.spyOn(document.head, "prepend").mockImplementation((...nodes) => {
+      prepend(...nodes);
+      node = nodes[0] as HTMLStyleElement;
+      const sheet = node.sheet!;
+      if (target === "missing sheet") vi.spyOn(node, "sheet", "get").mockReturnValue(null);
+      if (target === "missing layer") sheet.deleteRule(0);
+      if (target === "extra top-level rule") sheet.insertRule("p { color: red; }", 1);
+      if (target === "wrong grouping rule") {
+        sheet.deleteRule(0);
+        sheet.insertRule("@media all {}", 0);
+      }
+    });
+    try {
+      expect(() => api.preparePptxBackground(document, { key: "intro", step: 3 }))
+        .toThrow("PptxCaptureDomError: page intro step 3: capture stylesheet rule count differs; a rule did not parse or was blocked");
+      expect(Array.from(node!.sheet?.cssRules ?? []).filter(rule => "cssRules" in rule)
+        .flatMap(rule => Array.from((rule as CSSGroupingRule).cssRules))).toEqual([]);
+    } finally {
+      node?.remove();
+    }
+  });
+
+it.each(["unparsable rule", "dropped rule", "extra rule", "throw after insert"])(
+  "persistent capture sheet rolls back every new rule and preserves older identities: %s", async target => {
+    const browser = layout();
+    const slide = fixture(`<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">Text</p>`);
+    browser.pseudos.set(slide.querySelector("p")!, { "::before": { content: '"before"' }, "::after": { content: '"after"' } });
+    const api = await captureApi();
+    const capture = await import("../src/pptxCapture");
+    const guards = vi.spyOn(capture, "recordCaptureGuard");
+    await api.measurePptx(document);
+    const page = guards.mock.calls[0][0];
+    api.preparePptxBackground(document, { key: "intro", step: 3 });
+    const layer = captureLayer();
+    const older = Array.from(layer.cssRules);
+    const text = older.map(rule => rule.cssText);
+    const insert = layer.insertRule.bind(layer);
+    vi.spyOn(layer, "insertRule").mockImplementation((rule, index = 0) => {
+      if (target === "dropped rule" && rule.startsWith(".second")) return index;
+      const inserted = insert(rule, index);
+      if (rule.startsWith(".second")) {
+        if (target === "extra rule") insert(".extra { color: green; }", index + 1);
+        if (target === "throw after insert") throw new DOMException("insertion failed", "SyntaxError");
+      }
+      return inserted;
+    });
+    const run = vi.fn();
+    const rules = [".first { color: red; }", target === "unparsable rule" ? "invalid" : ".second { color: blue; }"];
+    expect(() => capture.withoutPptxTransitions(page, run, rules))
+      .toThrow(expect.objectContaining({ name: "PptxCaptureDomError",
+        message: "PptxCaptureDomError: page intro step 3: capture stylesheet rule count differs; a rule did not parse or was blocked" }));
+    expect(run).not.toHaveBeenCalled();
+    expect(Array.from(layer.cssRules, rule => rule.cssText)).toEqual(text);
+    older.forEach((rule, index) => expect(layer.cssRules[index]).toBe(rule));
+    capture.checkCaptureGeometry(page);
+  });
+
+it.each(["disconnected", "different parent", "different sibling", "text", "extra attribute", "missing attribute",
+  "attribute value", "disabled sheet", "missing sheet", "missing layer", "replaced layer", "extra top-level rule",
+  "foreign layer rule", "deleted layer rule", "identical rule replacement", "reordered rules", "edited declaration", "blocked removal"])(
+  "persistent capture sheet rejects %s with the existing stylesheet-changed error", async target => {
+    const browser = layout();
+    const slide = fixture(`<div data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0" data-peitho-pptx-raster>Card</div>`);
+    browser.pseudos.set(slide.querySelector("div")!, { "::before": { content: '"before"' }, "::after": { content: '"after"' } });
+    const api = await captureApi();
+    await api.measurePptx(document);
+    api.isolatePptxRaster(document, { key: "intro", step: 3, fragment: "body:0" });
+    const node = captureStyle();
+    const sheet = node.sheet!;
+    const layer = captureLayer();
+    expect(layer.cssRules.length).toBeGreaterThan(1);
+    const sibling = document.createComment("changed capture sibling");
+    try {
+      if (target === "disconnected") node.remove();
+      if (target === "different parent") document.body.append(node);
+      if (target === "different sibling") node.after(sibling);
+      if (target === "text") node.textContent += "p { color: red; }";
+      if (target === "extra attribute") node.setAttribute("media", "all");
+      if (target === "missing attribute") node.removeAttribute("data-peitho-pptx-capture");
+      if (target === "attribute value") node.setAttribute("data-peitho-pptx-capture", "changed");
+      if (target === "disabled sheet") sheet.disabled = true;
+      if (target === "missing sheet") vi.spyOn(node, "sheet", "get").mockReturnValue(null);
+      if (target === "missing layer") sheet.deleteRule(0);
+      if (target === "replaced layer") {
+        const text = layer.cssText;
+        sheet.deleteRule(0);
+        sheet.insertRule(text, 0);
+      }
+      if (target === "extra top-level rule") sheet.insertRule("p { color: red; }", 1);
+      if (target === "foreign layer rule") layer.insertRule("p { color: red; }", 0);
+      if (target === "deleted layer rule") layer.deleteRule(0);
+      if (target === "identical rule replacement" || target === "reordered rules") {
+        const text = layer.cssRules[0].cssText;
+        layer.deleteRule(0);
+        layer.insertRule(text, target === "reordered rules" ? 1 : 0);
+      }
+      if (target === "edited declaration") (layer.cssRules[0] as CSSStyleRule).style.setProperty("color", "red", "important");
+      if (target === "blocked removal") vi.spyOn(layer, "deleteRule").mockImplementation(() => {});
+      expect(() => api.restorePptxRaster(document))
+        .toThrow(expect.objectContaining({ name: "PptxCaptureDomError",
+          message: "PptxCaptureDomError: page intro step 3: injected capture stylesheet changed" }));
+    } finally {
+      node.remove();
+      sibling.remove();
+    }
+  });
+
+it("persistent capture sheet detects rules reinserted after raster restore", async () => {
+  const browser = layout();
+  const slide = fixture(`<div data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0" data-peitho-pptx-raster>Card</div>`);
+  browser.pseudos.set(slide.querySelector("div")!, { "::after": { content: '"card"' } });
+  const api = await captureApi();
+  await api.measurePptx(document);
+  api.isolatePptxRaster(document, { key: "intro", step: 3, fragment: "body:0" });
+  const layer = captureLayer();
+  const text = layer.cssRules[0].cssText;
+  api.restorePptxRaster(document);
+  expectEmptyCaptureSheet();
+  layer.insertRule(text, 0);
+  expect(() => api.preparePptxBackground(document, { key: "intro", step: 3 }))
+    .toThrow("PptxCaptureDomError: page intro step 3: injected capture stylesheet changed");
 });
 
 it("raster bounds exclude hidden descendants, their text and reveal-hidden subtrees", async () => {
@@ -1132,7 +1392,7 @@ it("raster root generated paint stays in the background; descendant generated pa
   expect(pseudoRule(child, "::before")!.getPropertyValue("visibility")).toBe("visible");
   api.restorePptxRaster(document);
   expect(root.hasAttribute("data-peitho-pptx-keep")).toBe(false);
-  expect(captureRules()).toBe("");
+  expectEmptyCaptureSheet();
   const background = JSON.parse(api.preparePptxBackground(document, { key: "intro", step: 3 }));
   expect(pseudoRule(root, "::after")!.getPropertyValue("visibility")).toBe("visible");
   expect(pseudoRule(child, "::before")!.getPropertyValue("visibility")).toBe("hidden");
@@ -3877,20 +4137,14 @@ function pageNumberWidthProbe(slide: Element, pseudo: string, width: string | Er
     reads();
     expect(document.head.firstChild).toBe(injected);
     expect(injected!.textContent).toMatch(/^@layer peitho-pptx-capture/);
-    expect(Array.from(document.head.querySelectorAll("style[data-peitho-pptx-capture]"))
-      .some(node => node.textContent?.includes("transition: none !important"))).toBe(true);
+    expect(captureRules()).toContain("transition: none !important");
     expect(rule.selectorText.endsWith(pseudo)).toBe(true);
     const target = rule.selectorText.slice(0, -pseudo.length);
     expect(Array.from(document.querySelectorAll(target))).toEqual([slide]);
     expect(rule.style.getPropertyValue("white-space")).toBe("");
     for (const [property, value] of Object.entries({ "text-wrap-mode": "nowrap", width: "max-content", "min-width": "0px", "max-width": "none" })) {
-      if (property === "text-wrap-mode" && !rule.style.getPropertyValue(property)) {
-        // jsdom can drop an unknown longhand from CSSOM; check the actual injected rule.
-        expect(injected!.textContent).toContain("text-wrap-mode: nowrap !important;");
-      } else {
-        expect(rule.style.getPropertyValue(property)).toBe(value);
-        expect(rule.style.getPropertyPriority(property)).toBe("important");
-      }
+      expect(rule.style.getPropertyValue(property)).toBe(value);
+      expect(rule.style.getPropertyPriority(property)).toBe("important");
     }
     if (width instanceof Error) throw width;
     return new Proxy(base, { get(target, property) {
@@ -3923,7 +4177,7 @@ it.each([
   expect((await measured()).pages[0].pageNumber).toMatchObject({ softWrapped });
   if (softWrapped) expect(reads).toHaveBeenCalledTimes(1);
   else expect(reads).not.toHaveBeenCalled();
-  expect(document.head.querySelector("style[data-peitho-pptx-capture]")).toBeNull();
+  expectEmptyCaptureSheet();
 });
 
 it.each(["content-box", "border-box"].flatMap(boxSizing => ["::before", "::after"].flatMap(pseudo => [
@@ -3949,7 +4203,7 @@ it.each(["content-box", "border-box"].flatMap(boxSizing => ["::before", "::after
     expect(result).toMatchObject({ softWrapped, text: { prefix: "", number: "3", suffix: " / 12" },
       rect: { x: 1163.25, y: 680.5, w: boxSizing === "border-box" ? 46 : 80, h: 22.5 } });
     expect(reads).toHaveBeenCalledTimes(1);
-    expect(document.head.querySelector("style[data-peitho-pptx-capture]")).toBeNull();
+    expectEmptyCaptureSheet();
     expect(slide.getAttribute("data-peitho-page-number")).toBe("3");
     expect(slide.getAttribute("style")).toBe(originalStyle);
     expect(window.getComputedStyle(slide, pseudo).width).toBe("80px");
@@ -3963,18 +4217,18 @@ it.each(["auto", "max-content", "50%"])("omits a page number with a non-pixel pr
   const reads = pageNumberWidthProbe(slide, "::after", width);
   expect((await measured()).pages[0].pageNumber).toBeNull();
   expect(reads).toHaveBeenCalledTimes(1);
-  expect(document.head.querySelector("style[data-peitho-pptx-capture]")).toBeNull();
+  expectEmptyCaptureSheet();
   expect(slide.getAttribute("data-peitho-page-number")).toBe("3");
 });
 
-it("restores the page-number probe stylesheet when a computed-style read throws", async () => {
+it("removes the page-number probe rules when a computed-style read throws", async () => {
   const browser = layout();
   const slide = fixture("");
   slide.setAttribute("data-peitho-page-number", "3");
   browser.pseudos.set(slide, { "::after": numberStyle });
   pageNumberWidthProbe(slide, "::after", new Error("probe read failed"));
   await expect(measured()).rejects.toThrow("probe read failed");
-  expect(document.head.querySelector("style[data-peitho-pptx-capture]")).toBeNull();
+  expectEmptyCaptureSheet();
   expect(slide.getAttribute("data-peitho-page-number")).toBe("3");
 });
 
@@ -4014,8 +4268,7 @@ it.each([false, true])("sentinel suppresses transitions across value-specific ru
   let transitioning = false;
   let restoredFlushes = 0;
   const transitionDisabled = (): boolean => (!inlineImportant || slide.style.transition === "none")
-    && Array.from(document.querySelectorAll<HTMLStyleElement>("style[data-peitho-pptx-capture]"))
-      .some(node => node.textContent?.includes("transition: none !important"));
+    && captureRules().includes("transition: none !important");
   const flush = (): void => {
     const attribute = slide.getAttribute("data-peitho-page-number")!;
     if (attribute !== lastAttribute) {
@@ -4057,8 +4310,8 @@ it.each([false, true])("sentinel suppresses transitions across value-specific ru
     expect(slide.getAttribute("style")).toBe(originalStyle);
     mutations.push(...observer.takeRecords());
     expect(mutations.map(record => record.oldValue)).toEqual(["1", expect.stringContaining("peitho-page-number")]);
-    expect(document.head.querySelector("style[data-peitho-pptx-capture]")).toBeNull();
-    // Guard rects must still match after the suppression stylesheet is gone.
+    expectEmptyCaptureSheet();
+    // Guard rects must still match after the suppression rules are gone.
     api.preparePptxBackground(document, { key: "intro", step: 3 });
   } finally {
     observer.disconnect();
@@ -4128,7 +4381,7 @@ it("sentinel restores the attribute when the fresh computed-content read throws"
   });
   await expect(measurePptx(document)).rejects.toThrow("sentinel read failed");
   expect(slide.getAttribute("data-peitho-page-number")).toBe("3");
-  expect(document.head.querySelector("style[data-peitho-pptx-capture]")).toBeNull();
+  expectEmptyCaptureSheet();
 });
 
 it.each([

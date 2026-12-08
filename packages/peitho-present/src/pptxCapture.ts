@@ -54,7 +54,6 @@ export type RecordedPage = PptxPageIdentity & {
   pageNumber: RecordedPseudo | null; diagnostics: PptxDecorationDiagnostic[];
   isolation: IsolationElement[]; ancestors: Element[]; outside: IsolationElement[];
   mutations: Map<Element, Map<string, string | null>>;
-  styleNodes: Map<HTMLStyleElement, { parent: Node; next: Node | null; text: string; rules: string; present: boolean }>;
   keeps: Map<Element, string>; tag: string;
 };
 type CaptureState = {
@@ -63,6 +62,8 @@ type CaptureState = {
 };
 // Attributes are observability signals, never authorization to classify/capture.
 const states = new WeakMap<Document, CaptureState>();
+// Separate from measurement state so a second measurement keeps the same sheet.
+const captureSheets = new WeakMap<Document, CaptureSheet>();
 
 function fail(name: string, detail: string): never {
   const error = new Error(`${name}: ${detail}`);
@@ -189,12 +190,8 @@ export function checkCaptureGeometry(page: RecordedPage): void {
   const root = page.slide.ownerDocument.documentElement;
   const error = root.getAttribute(ERROR) ?? root.getAttribute("data-peitho-pptx-error");
   if (error !== null) stateError(`document failed: ${error}`);
-  for (const [node, expected] of page.styleNodes) {
-    if (node.isConnected !== expected.present || (expected.present && (node.parentNode !== expected.parent || node.nextSibling !== expected.next
-      || node.textContent !== expected.text || node.attributes.length !== 1 || !node.hasAttribute("data-peitho-pptx-capture")
-      || node.sheet?.disabled || styleRules(node) !== expected.rules))) {
-      fail("PptxCaptureDomError", `${pageLabel(page)}: injected capture stylesheet changed`);
-    }
+  if (captureSheets.get(page.slide.ownerDocument)?.check() === false) {
+    fail("PptxCaptureDomError", `${pageLabel(page)}: injected capture stylesheet changed`);
   }
   for (const guard of page.guards) {
     guard.checkNodes();
@@ -362,26 +359,95 @@ function pseudoRule(page: RecordedPage, element: Element, pseudo: RecordedPseudo
     + Object.entries(values).map(([property, value]) => `${property}: ${value} !important;`).join(" ") + " }";
 }
 
-function stylesheet(page: RecordedPage, rules: string[]): HTMLStyleElement {
-  const node = page.slide.ownerDocument.createElement("style");
-  node.setAttribute("data-peitho-pptx-capture", "");
-  // Important declarations in the first layer outrank layout-author important
-  // rules too. Transitions are separately disabled; animations are not changed.
-  node.textContent = `@layer peitho-pptx-capture {\n${rules.join("\n")}\n}`;
-  const parent = page.slide.ownerDocument.head;
-  parent.prepend(node);
-  const parsed = node.sheet?.cssRules;
-  if (parsed?.length !== 1 || !("cssRules" in parsed[0])
-    || (parsed[0] as CSSGroupingRule).cssRules.length !== rules.length) {
-    node.remove();
-    fail("PptxCaptureDomError", `${pageLabel(page)}: capture stylesheet rule count differs; a rule did not parse or was blocked`);
+const CAPTURE_SHEET_TEXT = "@layer peitho-pptx-capture {\n}";
+const CAPTURE_RULE_COUNT_ERROR = "capture stylesheet rule count differs; a rule did not parse or was blocked";
+type CaptureRule = { rule: CSSRule; text: string };
+type RuleGroup = { sheet: CaptureSheet; rules: CaptureRule[] };
+
+class CaptureSheet {
+  private readonly node: HTMLStyleElement;
+  private readonly parent: HTMLHeadElement;
+  private readonly next: Node | null;
+  private layer?: CSSGroupingRule;
+  private expected: CaptureRule[] = [];
+
+  constructor(doc: Document) {
+    this.node = doc.createElement("style");
+    this.node.setAttribute("data-peitho-pptx-capture", "");
+    // Important declarations in the first layer outrank layout-author important
+    // rules too. Transitions are separately disabled; animations are not changed.
+    this.node.textContent = CAPTURE_SHEET_TEXT;
+    this.parent = doc.head;
+    this.parent.prepend(this.node);
+    this.next = this.node.nextSibling;
   }
-  page.styleNodes.set(node, { parent, next: node.nextSibling, text: node.textContent, rules: styleRules(node), present: true });
-  return node;
+
+  insert(rules: string[]): RuleGroup {
+    const group: RuleGroup = { sheet: this, rules: [] };
+    let before: Set<CSSRule> | undefined;
+    try {
+      const parsed = this.node.sheet?.cssRules;
+      const layer = parsed?.[0] as CSSLayerBlockRule | undefined;
+      if (parsed?.length !== 1 || !layer || !("cssRules" in layer) || layer.name !== "peitho-pptx-capture") {
+        throw new Error(CAPTURE_RULE_COUNT_ERROR);
+      }
+      this.layer ??= layer;
+      if (layer !== this.layer) throw new Error(CAPTURE_RULE_COUNT_ERROR);
+      before = new Set(Array.from(layer.cssRules));
+      // New style nodes used to be prepended, placing newer groups before older
+      // ones in document order. Insert at the start, keeping each group's order.
+      rules.forEach((text, index) => {
+        const rule = layer.cssRules[layer.insertRule(text, index)];
+        group.rules.push({ rule, text: rule.cssText });
+      });
+      if (layer.cssRules.length === before.size + rules.length) {
+        this.expected.unshift(...group.rules);
+        return group;
+      }
+    } catch {
+      // A rejected rule can follow successful inserts; roll back the whole call.
+    }
+    if (this.layer && before) {
+      for (let index = this.layer.cssRules.length - 1; index >= 0; index--) {
+        if (!before.has(this.layer.cssRules[index])) this.layer.deleteRule(index);
+      }
+    }
+    throw new Error(CAPTURE_RULE_COUNT_ERROR);
+  }
+
+  remove(group: RuleGroup): void {
+    const rules = new Set(group.rules.map(({ rule }) => rule));
+    const layer = this.layer!;
+    for (let index = layer.cssRules.length - 1; index >= 0; index--) {
+      if (rules.has(layer.cssRules[index])) layer.deleteRule(index);
+    }
+    this.expected = this.expected.filter(({ rule }) => !rules.has(rule));
+  }
+
+  check(): boolean {
+    try {
+      const sheet = this.node.sheet;
+      if (!this.node.isConnected || this.node.parentNode !== this.parent || this.node.nextSibling !== this.next
+        || this.node.textContent !== CAPTURE_SHEET_TEXT || this.node.attributes.length !== 1
+        || this.node.getAttribute("data-peitho-pptx-capture") !== "" || !sheet || sheet.disabled
+        || sheet.cssRules.length !== 1 || sheet.cssRules[0] !== this.layer) return false;
+      const rules = this.layer!.cssRules;
+      return rules.length === this.expected.length && this.expected.every(({ rule, text }, index) =>
+        rules[index] === rule && rules[index].cssText === text);
+    } catch {
+      return false;
+    }
+  }
 }
 
-function styleRules(node: HTMLStyleElement): string {
-  return Array.from(node.sheet?.cssRules ?? [], (rule) => rule.cssText).join("\n");
+function stylesheet(page: RecordedPage, rules: string[]): RuleGroup {
+  const doc = page.slide.ownerDocument;
+  let sheet = captureSheets.get(doc);
+  if (!sheet) captureSheets.set(doc, sheet = new CaptureSheet(doc));
+  try { return sheet.insert(rules); }
+  catch {
+    fail("PptxCaptureDomError", `${pageLabel(page)}: ${CAPTURE_RULE_COUNT_ERROR}`);
+  }
 }
 
 /** A synchronous probe uses capture's transition suppression and first CSS layer. */
@@ -407,8 +473,7 @@ export function withoutPptxTransitions<T>(page: RecordedPage, run: () => T, rule
     try { return run(); }
     finally {
       if (probe) {
-        probe.remove();
-        page.styleNodes.delete(probe);
+        probe.sheet.remove(probe);
       }
     }
   } finally {
@@ -418,8 +483,7 @@ export function withoutPptxTransitions<T>(page: RecordedPage, run: () => T, rule
       flush();
     } finally {
       for (const [element, original] of originals) element.setAttribute("style", original);
-      injected.remove();
-      page.styleNodes.delete(injected);
+      injected.sheet.remove(injected);
     }
     flush();
   }
@@ -558,7 +622,7 @@ export function isolatePptxRaster(doc: Document, identity: PptxRasterIdentity): 
       if (!originals.has(element)) originals.set(element, { style: element.getAttribute("style"), keep: element.getAttribute(CAPTURE_KEEP) });
     };
     const rules: string[] = [];
-    let injected: HTMLStyleElement | undefined;
+    let injected: RuleGroup | undefined;
     const rect = { x: page.clip.x + measured.x, y: page.clip.y + measured.y, width: measured.w, height: measured.h };
     const pitches = elements.flatMap(record => record.marker?.owner === "raster" && record.marker.capturePitch !== null
       ? [record.marker.capturePitch] : []);
@@ -571,8 +635,7 @@ export function isolatePptxRaster(doc: Document, identity: PptxRasterIdentity): 
     });
     state.raster = { fragment, restore() {
       if (injected) {
-        injected.remove();
-        page.styleNodes.get(injected)!.present = false;
+        injected.sheet.remove(injected);
       }
       for (const [element, original] of originals) {
         if (original.style === null) element.removeAttribute("style");

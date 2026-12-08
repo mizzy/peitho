@@ -724,7 +724,7 @@ class Measurement {
       this.origin = this.slide.getBoundingClientRect();
       this.capturePage = { key: record.key, step: record.step, slide: this.slide, fragments: [], guards: [], textDecorators: [],
         pageNumber: null, diagnostics: [], isolation: [], outside: [], ancestors: [],
-        mutations: this.capturePages[0]?.mutations ?? new Map(), styleNodes: new Map(), keeps: new Map(), tag: `p${this.capturePages.length}`,
+        mutations: this.capturePages[0]?.mutations ?? new Map(), keeps: new Map(), tag: `p${this.capturePages.length}`,
         backgroundPrepared: false, clip: {
           x: this.origin.left + this.win.scrollX, y: this.origin.top + this.win.scrollY,
           width: this.origin.width, height: this.origin.height
