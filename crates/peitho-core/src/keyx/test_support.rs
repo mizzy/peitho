@@ -51,10 +51,7 @@ use std::{fmt, sync::Arc};
 use crate::pptx::{
     capture::CaptureDiagnostic,
     design::{PngBytes, TextStyle},
-    layout::{
-        ContentOverrides, FragmentOverrides, PageOverrides, PicturePlacement, SlotGeometry,
-        SlotGroup, TextContent,
-    },
+    layout::{ContentOverrides, PageOverrides, PicturePlacement, SlotGeometry, SlotGroup},
     measure::MeasurementLocation,
     ImageBytes, NativeImage,
 };
@@ -62,6 +59,7 @@ use crate::pptx::{
 use super::{
     layout::{self, BoundLayout},
     model::Text,
+    text::{self, TextPresets},
 };
 
 #[derive(Debug)]
@@ -130,6 +128,15 @@ impl From<LayoutError> for ProbeError {
     }
 }
 
+impl From<text::UnsupportedContent> for ProbeError {
+    fn from(error: text::UnsupportedContent) -> Self {
+        Self::UnsupportedContent {
+            location: error.location,
+            content: error.content,
+        }
+    }
+}
+
 /// Task 4 attachment probe over one sealed derivation. It is deliberately not
 /// the production exporter; unsupported content fails with its source location.
 pub fn layout_probe(
@@ -139,7 +146,6 @@ pub fn layout_probe(
     let (bytes, diagnostics) = layout::emit(
         images,
         placeholder_png,
-        probe_textbox,
         |mut package, design, pages| -> Result<_, ProbeError> {
             let mut root_preset = None;
             for (layout, page) in pages {
@@ -157,50 +163,555 @@ pub fn layout_probe(
     Ok(ProbeOutput { bytes, diagnostics })
 }
 
-// The attachment probe uses Task 1's measured minimal text preset. Task 5
-// measures and implements the complete text geometry and style mapping.
-fn probe_textbox<'package>(
-    package: &mut Package<'package>,
-    style: &TextStyle,
-) -> Result<PresetRef<'package, TextboxPreset>, LayoutError> {
-    let paragraph = package.add_paragraph_preset(ParagraphStyle::new(
-        style.fonts.latin.as_str(),
-        f64::from(style.font_size.get()) / 100.0,
-        style.bold,
-        RgbColor::from_checked(style.color),
-    )?);
-    Ok(package.add_textbox_preset(paragraph, TextLayout::new(0.0, false)?))
+/// Isolated Measurement 1 inputs. This raw construction seam is feature-gated,
+/// and is never an alternate product export path or a source of derived values.
+pub fn text_property_probe() -> Result<Vec<u8>, ProbeError> {
+    use super::model::{
+        Finite, ParagraphLineSpacing, PlaceholderDefinition, PlaceholderInfo, PlaceholderKind,
+        VerticalAlignment,
+    };
+    use std::io::{Cursor, Write};
+
+    use serde_json::Value;
+    use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
+
+    // These alternatives describe wire mutations of measurement controls,
+    // never construction options for production text objects.
+    #[derive(Clone, Copy, serde::Serialize)]
+    #[serde(rename_all = "snake_case")]
+    enum ProbeVerticalAlignment {
+        Top,
+        Center,
+        Bottom,
+    }
+
+    #[derive(Clone, Copy)]
+    enum ProbeGeometry {
+        RepeatLayout,
+        Override(FramePt),
+        Omitted,
+    }
+    #[derive(Clone, Copy)]
+    enum ProbeText {
+        Common,
+        Newline,
+        Bold,
+        Size,
+        Font,
+        Mixed,
+        Hanging,
+    }
+    use crate::pptx::design::{
+        Bullet, FontPair, FontSize, LetterSpacing, LineSpacing, ParagraphIndent, TextAlignment,
+        TextSpacing, Typeface,
+    };
+
+    #[derive(Clone)]
+    struct Case {
+        name: &'static str,
+        padding: [f64; 4],
+        vertical: ProbeVerticalAlignment,
+        shrink: bool,
+        space_before: u32,
+        second_space_before: Option<u32>,
+        line_pitch: u32,
+        width: f64,
+        height: f64,
+        family: &'static str,
+        bold: bool,
+        italic: bool,
+        layout_frame: Option<FramePt>,
+        slide_geometry: ProbeGeometry,
+        user: bool,
+        relative_line_spacing: Option<f64>,
+        text: ProbeText,
+    }
+    let base = Case {
+        name: "baseline",
+        padding: [0.0; 4],
+        vertical: ProbeVerticalAlignment::Top,
+        shrink: false,
+        space_before: 0,
+        second_space_before: None,
+        line_pitch: 3000,
+        width: 852.0,
+        height: 240.0,
+        family: "Helvetica",
+        bold: false,
+        italic: false,
+        layout_frame: None,
+        slide_geometry: ProbeGeometry::RepeatLayout,
+        user: false,
+        relative_line_spacing: None,
+        text: ProbeText::Common,
+    };
+    let mut cases = vec![base.clone()];
+    for (edge, name) in [
+        "padding-left-12",
+        "padding-top-12",
+        "padding-right-12",
+        "padding-bottom-12",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut case = Case {
+            name,
+            ..base.clone()
+        };
+        case.padding[edge] = 12.0;
+        cases.push(case);
+    }
+    for (name, vertical) in [
+        ("vertical-center", ProbeVerticalAlignment::Center),
+        ("vertical-bottom", ProbeVerticalAlignment::Bottom),
+    ] {
+        cases.push(Case {
+            name,
+            vertical,
+            ..base.clone()
+        });
+    }
+    cases.extend([
+        Case {
+            name: "shrink-on",
+            shrink: true,
+            ..base.clone()
+        },
+        Case {
+            name: "space-before-18",
+            space_before: 1800,
+            ..base.clone()
+        },
+        Case {
+            name: "space-before-second-18",
+            second_space_before: Some(1800),
+            ..base.clone()
+        },
+        Case {
+            name: "line-pitch-48",
+            line_pitch: 4800,
+            ..base.clone()
+        },
+        Case {
+            name: "wrapped-width-240",
+            width: 240.0,
+            ..base.clone()
+        },
+        Case {
+            name: "too-small-shrink-off",
+            height: 24.0,
+            ..base.clone()
+        },
+        Case {
+            name: "too-small-shrink-on",
+            height: 24.0,
+            shrink: true,
+            ..base.clone()
+        },
+    ]);
+    for (family, names) in [
+        (
+            "Helvetica",
+            [
+                "helvetica-regular",
+                "helvetica-bold",
+                "helvetica-italic",
+                "helvetica-bold-italic",
+            ],
+        ),
+        (
+            "Hiragino Sans",
+            [
+                "hiragino-regular",
+                "hiragino-bold",
+                "hiragino-italic",
+                "hiragino-bold-italic",
+            ],
+        ),
+    ] {
+        for (name, (bold, italic)) in
+            names
+                .into_iter()
+                .zip([(false, false), (true, false), (false, true), (true, true)])
+        {
+            cases.push(Case {
+                name,
+                family,
+                bold,
+                italic,
+                ..base.clone()
+            });
+        }
+    }
+    // Keep the original 22 cases in their measured order. The new cases use
+    // 24 pt boxes unless the requested probe explicitly supplies another height.
+    let small = Case {
+        height: 24.0,
+        ..base.clone()
+    };
+    let small_valid = FramePt::new(54.0, 96.0, 852.0, 24.0)?
+        .with_width_valid(true)
+        .with_height_valid(true);
+    let small_invalid = small_valid.with_height_valid(false);
+    let full_valid = FramePt::new(54.0, 96.0, 852.0, 240.0)?
+        .with_width_valid(true)
+        .with_height_valid(true);
+    let width_invalid = FramePt::new(54.0, 96.0, 240.0, 240.0)?
+        .with_width_valid(false)
+        .with_height_valid(true);
+    cases.extend([
+        Case {
+            name: "small-height-invalid",
+            layout_frame: Some(full_valid),
+            slide_geometry: ProbeGeometry::Override(small_invalid),
+            ..small.clone()
+        },
+        Case {
+            name: "small-height-invalid-layout-too",
+            layout_frame: Some(small_invalid),
+            ..small.clone()
+        },
+        Case {
+            name: "small-height-invalid-center",
+            layout_frame: Some(small_invalid),
+            vertical: ProbeVerticalAlignment::Center,
+            ..small.clone()
+        },
+        Case {
+            name: "small-height-invalid-bottom",
+            layout_frame: Some(small_invalid),
+            vertical: ProbeVerticalAlignment::Bottom,
+            ..small.clone()
+        },
+        Case {
+            name: "small-user-height-invalid",
+            layout_frame: Some(small_invalid),
+            user: true,
+            ..small.clone()
+        },
+        Case {
+            name: "inherit-geometry",
+            layout_frame: Some(small_valid),
+            slide_geometry: ProbeGeometry::Omitted,
+            ..small.clone()
+        },
+        Case {
+            name: "inherit-geometry-layout-invalid",
+            layout_frame: Some(small_invalid),
+            slide_geometry: ProbeGeometry::Omitted,
+            ..small.clone()
+        },
+        Case {
+            name: "width-invalid",
+            layout_frame: Some(width_invalid),
+            width: 240.0,
+            height: 240.0,
+            ..small.clone()
+        },
+        Case {
+            name: "padding-right-12-wrapped",
+            width: 240.0,
+            layout_frame: Some(FramePt::new(54.0, 96.0, 240.0, 240.0)?.with_height_valid(true)),
+            padding: [0.0, 0.0, 12.0, 0.0],
+            ..small.clone()
+        },
+        Case {
+            name: "padding-bottom-12-bottom",
+            layout_frame: Some(FramePt::new(54.0, 96.0, 852.0, 240.0)?.with_height_valid(true)),
+            vertical: ProbeVerticalAlignment::Bottom,
+            padding: [0.0, 0.0, 0.0, 12.0],
+            ..small.clone()
+        },
+        Case {
+            name: "para-override-with-preset",
+            layout_frame: Some(FramePt::new(54.0, 96.0, 852.0, 240.0)?.with_height_valid(true)),
+            second_space_before: Some(1800),
+            ..small.clone()
+        },
+        Case {
+            name: "relative-line-spacing-1",
+            layout_frame: Some(FramePt::new(54.0, 96.0, 852.0, 240.0)?.with_height_valid(true)),
+            relative_line_spacing: Some(1.0),
+            ..small.clone()
+        },
+        Case {
+            name: "relative-line-spacing-1.25",
+            layout_frame: Some(FramePt::new(54.0, 96.0, 852.0, 240.0)?.with_height_valid(true)),
+            relative_line_spacing: Some(1.25),
+            ..small
+        },
+    ]);
+    cases.extend([
+        Case {
+            name: "family-times-new-roman",
+            family: "Times New Roman",
+            ..base.clone()
+        },
+        Case {
+            name: "family-times-new-roman-bold",
+            family: "Times New Roman",
+            bold: true,
+            ..base.clone()
+        },
+        Case {
+            name: "family-times-new-roman-italic",
+            family: "Times New Roman",
+            italic: true,
+            ..base.clone()
+        },
+        Case {
+            name: "family-courier-new-bold",
+            family: "Courier New",
+            bold: true,
+            ..base.clone()
+        },
+        Case {
+            name: "family-hiragino-mincho-bold",
+            family: "Hiragino Mincho ProN",
+            bold: true,
+            ..base.clone()
+        },
+        Case {
+            name: "family-missing",
+            family: "Peitho Missing Family",
+            ..base.clone()
+        },
+        Case {
+            name: "run-newline",
+            space_before: 1800,
+            text: ProbeText::Newline,
+            ..base.clone()
+        },
+        Case {
+            name: "run-sparse-bold",
+            text: ProbeText::Bold,
+            ..base.clone()
+        },
+        Case {
+            name: "run-sparse-size",
+            text: ProbeText::Size,
+            ..base.clone()
+        },
+        Case {
+            name: "run-sparse-font",
+            text: ProbeText::Font,
+            ..base.clone()
+        },
+        Case {
+            name: "mixed-script-helvetica",
+            text: ProbeText::Mixed,
+            ..base.clone()
+        },
+        Case {
+            name: "list-free-hanging",
+            width: 240.0,
+            text: ProbeText::Hanging,
+            ..base
+        },
+    ]);
+    let probe_cases = cases.clone();
+    let mut paragraph_properties = Vec::new();
+    let bytes = Package::build(
+        SizePt::new(960.0, 540.0)?,
+        |mut package| -> Result<_, ProbeError> {
+            for (index, case) in cases.into_iter().enumerate() {
+                let fonts = FontPair {
+                    latin: Typeface::new(case.family).expect("fixed probe family"),
+                    east_asian: Typeface::new(case.family).expect("fixed probe family"),
+                };
+                let style = TextStyle {
+                    fonts,
+                    font_size: FontSize::new(2400).expect("24 pt probe"),
+                    letter_spacing: LetterSpacing::new(0).expect("zero probe tracking"),
+                    color: crate::pptx::design::RgbColor::new(17, 34, 51),
+                    bold: case.bold,
+                    italic: case.italic,
+                    alignment: TextAlignment::Left,
+                    line_spacing: LineSpacing::new(case.line_pitch).expect("fixed probe pitch"),
+                    space_before: TextSpacing::new(case.space_before).expect("fixed probe spacing"),
+                    indent: ParagraphIndent::default(),
+                    bullet: Bullet::None,
+                    bullet_color: None,
+                };
+                let mut paragraph_style = text::paragraph_style(&style);
+                if let Some(multiplier) = case.relative_line_spacing {
+                    paragraph_style.line_spacing =
+                        ParagraphLineSpacing::relative(multiplier)?.into();
+                }
+                paragraph_properties.push(paragraph_style.clone());
+                let paragraph = package.add_paragraph_preset(paragraph_style);
+                let textbox = package.add_textbox_preset(
+                    paragraph,
+                    TextLayout::with_edges(case.padding, VerticalAlignment::Top, case.shrink)?,
+                );
+                let layout = package.add_layout(case.name)?;
+                let frame =
+                    case.layout_frame
+                        .unwrap_or(FramePt::new(54.0, 96.0, case.width, case.height)?);
+                let sample = "Agjp WXYZ 0123456789 / 日本語 あいうえお 漢字";
+                let contents = if index < 22 {
+                    Text::paragraphs([
+                        format!("{}\n{sample}", case.name),
+                        format!("Second paragraph: {sample}"),
+                    ])
+                } else {
+                    Text::paragraphs([
+                        case.name.to_owned(),
+                        sample.to_owned(),
+                        format!("Second paragraph: {sample}"),
+                    ])
+                };
+                if case.user {
+                    package
+                        .add_slide(layout)
+                        .add_textbox(frame, textbox, contents);
+                } else {
+                    let placeholder = package.add_text_placeholder(
+                        layout,
+                        textbox,
+                        frame,
+                        PlaceholderInfo::Defined(PlaceholderDefinition {
+                            kind: PlaceholderKind::Title,
+                        }),
+                        case.name,
+                    )?;
+                    package.add_slide(layout).fill_text_at(
+                        placeholder,
+                        match case.slide_geometry {
+                            ProbeGeometry::Override(frame) => Some(frame),
+                            ProbeGeometry::RepeatLayout | ProbeGeometry::Omitted => None,
+                        },
+                        contents,
+                    )?;
+                }
+            }
+            Ok(package.finish()?)
+        },
+    )?;
+
+    fn restore_probe_controls(
+        bytes: &[u8],
+        cases: &[Case],
+        paragraph_properties: &[ParagraphStyle],
+    ) -> Result<Vec<u8>, PackageError> {
+        let mut archive = ZipArchive::new(Cursor::new(bytes))?;
+        let mut main: Value = serde_json::from_reader(archive.by_name("main.json")?)?;
+        let mut presets: Value = serde_json::from_reader(archive.by_name("presets.json")?)?;
+        for (index, case) in cases.iter().enumerate() {
+            let frame =
+                case.layout_frame
+                    .unwrap_or(FramePt::new(54.0, 96.0, case.width, case.height)?);
+            let textbox = &mut main["slides"][index]["contents"][0]["object"]["textbox"];
+            let box_id = textbox["preset_identifier"].clone();
+            // Preserve fixed-height and width-invalid controls. Missing geometry
+            // is deliberately created only by this test-side wire mutation.
+            match case.slide_geometry {
+                ProbeGeometry::RepeatLayout => textbox["geometry"] = serde_json::to_value(frame)?,
+                ProbeGeometry::Override(frame) => {
+                    textbox["geometry"] = serde_json::to_value(frame)?
+                }
+                ProbeGeometry::Omitted => {
+                    textbox
+                        .as_object_mut()
+                        .expect("probe textbox")
+                        .remove("geometry");
+                }
+            }
+            if !case.user {
+                main["theme"]["slide_layouts"][index]["contents"][0]["object"]["textbox"]
+                    ["geometry"] = serde_json::to_value(frame)?;
+            }
+            let presets = presets.as_array_mut().expect("registered probe presets");
+            let box_preset = presets
+                .iter_mut()
+                .find(|p| p["identifier"] == box_id)
+                .expect("registered box preset");
+            let paragraph_id =
+                box_preset["properties"]["paragraph_properties"]["preset_identifier"].clone();
+            if let Some(space) = case.second_space_before {
+                main["slides"][index]["contents"][0]["object"]["textbox"]["text"]["paragraphs"]
+                    [1]["style"] = serde_json::json!({"preset_identifier":paragraph_id,"space_before":Finite::hundredths(space)});
+            }
+            let run = |string: &str| serde_json::json!({"run":{"string":string}});
+            let paragraphs = match case.text {
+                ProbeText::Common => None,
+                ProbeText::Newline => Some(serde_json::json!([
+                    {"contents":[run("first line\nsecond line")]},
+                    {"contents":[run("third paragraph")]}
+                ])),
+                ProbeText::Bold | ProbeText::Size => {
+                    let delta = match case.text {
+                        ProbeText::Bold => serde_json::json!({"bold":true}),
+                        _ => serde_json::json!({"font_size":36.0}),
+                    };
+                    Some(
+                        serde_json::json!([{"contents":[run("plain "),{"run":{"string":"bold","style":delta}},run(" plain")]}]),
+                    )
+                }
+                ProbeText::Font => Some(
+                    serde_json::json!([{"contents":[run("Latin "),{"run":{"string":"日本語","style":{"font_name":"Hiragino Mincho ProN"}}}]}]),
+                ),
+                ProbeText::Mixed => {
+                    Some(serde_json::json!([{"contents":[run("Latin 日本語 Latin")]}]))
+                }
+                ProbeText::Hanging => Some(serde_json::json!([{
+                    "contents":[run("A list-free hanging paragraph wraps across several lines so its first line starts at 6 pt and following lines start at 18 pt, without any list marker.")],
+                    "style":{"preset_identifier":paragraph_id,"left_indent":18.0,"first_line_indent":6.0}
+                }])),
+            };
+            if let Some(paragraphs) = paragraphs {
+                main["slides"][index]["contents"][0]["object"]["textbox"]["text"]["paragraphs"] =
+                    paragraphs;
+            }
+            box_preset["properties"]["layout_properties"]["vertical_alignment"] =
+                serde_json::to_value(case.vertical)?;
+            // Keep the typed values when editing preset JSON: parsing and
+            // reserializing a color must not round the measured control's RGB.
+            let paragraph = presets
+                .iter_mut()
+                .find(|p| p["identifier"] == paragraph_id)
+                .expect("registered paragraph preset");
+            paragraph["properties"] = serde_json::to_value(&paragraph_properties[index])?;
+        }
+        let mut output = ZipWriter::new(Cursor::new(Vec::new()));
+        for index in 0..archive.len() {
+            let mut entry = archive.by_index(index)?;
+            let options = SimpleFileOptions::default()
+                .compression_method(entry.compression())
+                .last_modified_time(entry.last_modified().unwrap_or_default())
+                .unix_permissions(entry.unix_mode().unwrap_or(0o644));
+            output.start_file(entry.name(), options)?;
+            match entry.name() {
+                "main.json" => serde_json::to_writer(&mut output, &main)?,
+                "presets.json" => serde_json::to_writer(&mut output, &presets)?,
+                _ => {
+                    std::io::copy(&mut entry, &mut output).map_err(zip::result::ZipError::Io)?;
+                }
+            }
+        }
+        output.flush().map_err(zip::result::ZipError::Io)?;
+        Ok(output.finish()?.into_inner())
+    }
+
+    Ok(restore_probe_controls(
+        &bytes,
+        &probe_cases,
+        &paragraph_properties,
+    )?)
 }
 
 enum ProbeObject<'package> {
     Text {
         placeholder: Option<PlaceholderRef<'package>>,
         frame: Option<FramePt>,
-        text: Text,
+        text: Text<'package>,
     },
     Image {
         placeholder: Option<PlaceholderRef<'package>>,
         frame: Option<FramePt>,
         data: DataRef<'package>,
     },
-}
-
-fn probe_text(fragments: &[FragmentOverrides<TextContent>]) -> Text {
-    Text::paragraphs(
-        fragments
-            .iter()
-            .flat_map(|fragment| fragment.content().paragraphs())
-            .map(|paragraph| {
-                let mut text = String::new();
-                for run in paragraph.runs() {
-                    for _ in 0..run.break_before() {
-                        text.push('\n');
-                    }
-                    text.push_str(run.text());
-                }
-                text
-            }),
-    )
 }
 
 fn text_frame(
@@ -223,7 +734,7 @@ fn emit_layout_probe<'package>(
     layout: &BoundLayout<'package>,
     page: &PageOverrides<Arc<NativeImage>>,
     root_style: &TextStyle,
-    root_preset: &mut Option<PresetRef<'package, TextboxPreset>>,
+    root_preset: &mut Option<TextPresets<'package>>,
 ) -> Result<(), ProbeError> {
     for (unsupported, content) in [
         (page.background().is_some(), "page background overrides"),
@@ -260,20 +771,30 @@ fn emit_layout_probe<'package>(
                         ProbeObject::Text {
                             placeholder: Some(layout.placeholder(slot.name(), &location)?),
                             frame,
-                            text: probe_text(fragments),
+                            text: text::emit(
+                                package,
+                                layout.text_presets(slot.name(), &location)?,
+                                fragments,
+                            )?,
                         },
                     ));
                 }
                 SlotGroup::TextBox { fragments, frame } => {
                     if root_preset.is_none() {
-                        *root_preset = Some(probe_textbox(package, root_style)?);
+                        *root_preset = Some(TextPresets::root(package, root_style)?);
                     }
                     objects.push((
                         location.clone(),
                         ProbeObject::Text {
                             placeholder: None,
                             frame: Some(layout::frame(*frame)?),
-                            text: probe_text(fragments),
+                            text: text::emit(
+                                package,
+                                root_preset
+                                    .as_ref()
+                                    .expect("free text registered its root style"),
+                                fragments,
+                            )?,
                         },
                     ));
                 }
@@ -327,7 +848,12 @@ fn emit_layout_probe<'package>(
     }
     let mut slide = package.add_slide(layout.reference());
     for (location, object) in objects {
-        fill_probe_object(&mut slide, &location, object, *root_preset)?;
+        fill_probe_object(
+            &mut slide,
+            &location,
+            object,
+            root_preset.as_ref().map(|presets| presets.textbox),
+        )?;
     }
     Ok(())
 }

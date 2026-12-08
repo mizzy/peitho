@@ -320,6 +320,41 @@ layout.bind_text_placeholder(slot, textbox)?;
 slide.use_text_placeholder(slot, textbox)?;
 ```
 
+**Measured** — Measurement 1, 2026-12-08, Keynote 16.0 (macOS 27.2.1, Japanese UI). Packages: `text-probe.keyx` SHA-256 `e39a2824fa97854d10b7bd1627b1d1c339ace25f3c15d412e49a5e427d3bc641` (35 one-object slides generated through `test_support`; each changes one property from a common Helvetica 24 pt, exact 30 pt pitch, zero padding, top-aligned 852 × 240 pt box at (54, 96)) and `text-geometry.keyx` `6cc61f5163afd66451dd91914480d1f4ed1e56063d8b3522b6b9c482effe4a8c`. Method: scratch copies opened in Keynote; item position, size and font read through the scripting interface; slides exported as 960 × 540 PNGs (1 px = 1 pt) and the ink rows and columns of every line measured. Two earlier probe revisions (`60b711ae…`, `6461ddbc…`) gave the same values for the objects they shared.
+
+| Requested | Observed |
+|---|---|
+| family `Helvetica` with bold / italic flags | `Helvetica`, `Helvetica-Bold`, `Helvetica-Oblique`, `Helvetica-BoldOblique` |
+| family `Hiragino Sans` with bold / italic flags | `HiraginoSans-W3` (regular, italic), `HiraginoSans-W6` (bold, bold italic); the family has no italic face |
+| padding 0 | ink starts at the frame's x; first line at the frame's top |
+| padding left / top 12 | text moved right / down by 12 |
+| padding right 12, 240 pt wide box | lines wrap 12 pt earlier |
+| padding bottom 12, bottom-aligned | block 12 pt higher than without it |
+| vertical alignment center / bottom, 90 pt of text in 240 pt | block 75 / 150 pt lower |
+| `shrink_to_fit` true, text fits | no change |
+| `shrink_to_fit` true, 24 pt box | text scaled down |
+| `shrink_to_fit` false, 24 pt box, valid height | only the first line is drawn; the others are not drawn at all |
+| `height_valid` false, 24 pt box (layout placeholder, slide placeholder, user text box) | Keynote reports 852 × 90 at the same position and draws every line |
+| `height_valid` false with center / bottom alignment | the box grows from its centre / bottom edge (reported y 63 / 30), so the first line moves |
+| slide placeholder without `geometry` | not inherited from the layout: placed at (0, 0), 100 × 100 |
+| `width_valid` false, 240 pt wide | no wrapping; width becomes the text's own (748 reported) |
+| paragraph preset `space_before` 18 | not applied to the first paragraph of the box; later paragraphs 18 pt lower each |
+| paragraph `style` with only `space_before` | the paragraph loses the box's paragraph preset and is drawn in Keynote's default 12 pt style |
+| paragraph `style` with `preset_identifier` and `space_before` | that paragraph 18 pt lower, style kept |
+| `line_spacing` exact 30 / 48 | pitch exactly 30 / 48; first baseline about 24.5 / 38.5 pt below the frame top (about 0.8 × pitch) |
+| `line_spacing` relative 1 / 1.25 | pitch depends on the line's glyphs: 26 then 41 pt, and 33 then 48 pt, for a Latin line followed by lines with Japanese |
+| layout text set to Courier 30 pt (`text-geometry.keyx`, scripted) | the title, body and tagged text of the three inheriting slides became Courier 30 pt; the keyed-override title on slide 4 kept its own font |
+
+Selected mapping:
+
+- The retained family name with the bold and italic flags is written as is; Keynote picked the right faces for the two families measured, so the plan's STOP condition did not apply. Other families, weights other than regular and bold, and a family Keynote does not have were not measured.
+- Every text box is top-aligned with zero padding and `shrink_to_fit` false, and its geometry is the derived frame with `width_valid` true and `height_valid` false (`TextFramePt::new` is the one constructor). The derived height is therefore a hint: Keynote never drops a line that Chrome fitted, and the first line stays at the frame's top.
+- A slide placeholder always carries its geometry, inherited frames included.
+- A paragraph override always names the paragraph preset it refines (`ParagraphFormatting` cannot be built without one). A run override may be sparse: Apple's schema says an omitted character property inherits through the paragraph style.
+- Line spacing is `exact` with the derived pitch, and the first paragraph's space-before stays the normalised zero. Keynote places the first baseline of an exact-pitch line where PowerPoint does for `a:spcPts`, so the frame derivation built for PowerPoint is used unchanged.
+
+Not measured, and why it matters: the vertical position against Chrome. Chrome centres a line's extra leading, while Keynote (like PowerPoint) puts the baseline about 0.8 × pitch down, so text sits lower than in the PDF by an amount that depends on the font and the pitch (Task 3's `compare` saw about 4 pt for a 42 pt title). `export pptx` has the same offset. Correcting it needs the font's ascent, which is not on the measurement wire; that would be a change to attested files and an author decision. It becomes measurable against the PDF once a real deck can be exported. Also not measured: `width_valid` false as a policy (not used), list levels in Keynote's layout editor, and edits made by hand instead of through scripting.
+
 **Verification:**
 
 ```sh

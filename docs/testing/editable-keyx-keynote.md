@@ -228,6 +228,28 @@ Editing a document Keynote imported makes Keynote autosave it as a `.key` in
 its own documents folder (iCloud when that is on). Close the copy without
 saving and remove that file afterwards.
 
+## Task 5: text presets and geometry
+
+```sh
+KEYX_ARTIFACT_DIR=.screenshots/keyx \
+  cargo test -p peitho --test export_keyx keyx_presets_and_text_geometry -- --exact --nocapture
+scripts/keyx-keynote-check.sh open .screenshots/keyx/text-geometry.keyx .screenshots/keyx/text-geometry-open
+```
+
+The same test writes `text-probe.keyx`: one object per slide, each changing
+one property, labelled with its own name. On a copy:
+
+1. Read every object's position, size and font, export the slides as images,
+   and compare each probe with `baseline` (first line top, line pitch, left
+   edge, wrap points). The plan's Task 5 **Measured** table lists the
+   expected values.
+2. Check the fonts Keynote chose for the family and bold/italic grid.
+3. Check that every line of `small-height-invalid*` is drawn and that
+   `too-small-shrink-off` loses lines: that difference is why text boxes are
+   written with `height_valid` false.
+4. In `text-geometry.keyx`, change the layout's text font and size and check
+   that inheriting slide text follows and a keyed override keeps its own.
+
 ## Run record
 
 ### Task 1: minimal package
@@ -383,3 +405,27 @@ SHA-256 `8ffffa726a9b899918e705a52d5f77024a088237a986c27aed1f63ecf04ada80`.
   file was moved out and the copy closed without saving.
 - Not done: the same edits by hand in the layout editor; slot names equal to
   Keynote's other predefined placeholder kinds.
+
+### Task 5: text presets and geometry (Measurement 1)
+
+2026-12-08, macOS 27.2.1, Keynote 16.0, Japanese UI. `text-probe.keyx`
+SHA-256 `e39a2824fa97854d10b7bd1627b1d1c339ace25f3c15d412e49a5e427d3bc641`,
+`text-geometry.keyx`
+`6cc61f5163afd66451dd91914480d1f4ed1e56063d8b3522b6b9c482effe4a8c`.
+
+- `open` on `text-geometry.keyx` returned 0: four slides, the no-warnings
+  line.
+- Steps 1–4 were done through Keynote's scripting interface and by measuring
+  the exported slide images; the values are in the plan's Task 5 **Measured**
+  table. Keynote chose the right Helvetica and Hiragino Sans faces from the
+  family name and the bold/italic flags.
+- Found on the way and fixed before this record: a paragraph override written
+  without its preset lost the whole paragraph style; a text box with a valid
+  height too small for its text lost every line after the first; a slide
+  placeholder without geometry was placed at (0, 0).
+- Step 4: after setting the layout's text to Courier 30 pt, the three
+  inheriting slides showed Courier 30 pt in the title, body and tagged text,
+  and the keyed-override title kept Hiragino Sans.
+- Not done: the vertical position against Chrome's PDF (no real deck can be
+  exported yet); the same edits by hand in the layout editor; other font
+  families and weights.

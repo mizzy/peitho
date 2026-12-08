@@ -129,6 +129,30 @@ fn check_directory(bytes: &[u8], start: u64, indexed_count: usize) -> Result<()>
 }
 
 impl KeyxPackage {
+    pub fn preset(&self, identifier: &str) -> Result<&Value> {
+        self.presets
+            .as_array()
+            .and_then(|presets| presets.iter().find(|p| p["identifier"] == identifier))
+            .ok_or_else(|| error("presets.json#", format!("missing preset {identifier:?}")))
+    }
+
+    pub fn preset_properties(&self, identifier: &str) -> Result<&Value> {
+        Ok(&self.preset(identifier)?["properties"])
+    }
+
+    pub fn text_placeholder<'a>(&self, owner: &'a Value, slot: &str) -> Result<&'a Value> {
+        owner["contents"]
+            .as_array()
+            .and_then(|objects| {
+                objects.iter().find(|object| {
+                    object["placeholder_info"]["defined"]["kind"] == slot
+                        || object["placeholder_info"]["tagged"] == slot
+                })
+            })
+            .and_then(|object| object["object"].get("textbox"))
+            .ok_or_else(|| error("main.json#", format!("missing text placeholder {slot:?}")))
+    }
+
     pub fn data_entries_with_bytes(&self, bytes: &[u8]) -> usize {
         self.entries
             .iter()
@@ -268,6 +292,23 @@ impl KeyxPackage {
     }
 
     pub fn assert_all_references_resolve(&self) -> Result<()> {
+        self.assert_probe_references_resolve()?;
+        self.assert_measured_text(&self.main, "main.json#")
+    }
+
+    /// Product entry: Apple schemas, structure and the measured text policy.
+    pub fn validate_emitted(&self, schemas: &crate::schema::Schemas) -> Result<()> {
+        schemas.validate(self)?;
+        self.assert_all_references_resolve()
+    }
+
+    /// Measurement controls deliberately violate the product text policy.
+    pub fn validate_probe(&self, schemas: &crate::schema::Schemas) -> Result<()> {
+        schemas.validate(self)?;
+        self.assert_probe_references_resolve()
+    }
+
+    pub fn assert_probe_references_resolve(&self) -> Result<()> {
         let presets = self
             .presets
             .as_array()
@@ -351,6 +392,136 @@ impl KeyxPackage {
                 current = parent;
             }
             completed.extend(path);
+        }
+        Ok(())
+    }
+
+    fn inherited_property<'a>(&'a self, identifier: &str, path: &str) -> Result<Option<&'a Value>> {
+        let mut current = identifier.to_owned();
+        loop {
+            let preset = self.preset(&current)?;
+            if let Some(value) = preset["properties"].pointer(path) {
+                return Ok(Some(value));
+            }
+            let Some(parent) = preset["parent_identifier"].as_str() else {
+                return Ok(None);
+            };
+            current = parent.to_owned();
+        }
+    }
+
+    fn assert_measured_text(&self, value: &Value, location: &str) -> Result<()> {
+        match value {
+            Value::Object(object) => {
+                // Images keep their own fixed-size policy; every placeholder
+                // still needs geometry, and every text box needs the text policy.
+                if object
+                    .get("source_kind")
+                    .is_some_and(|kind| kind == "placeholder")
+                {
+                    for payload in object
+                        .get("object")
+                        .and_then(Value::as_object)
+                        .into_iter()
+                        .flat_map(|o| o.values())
+                    {
+                        if !payload.get("geometry").is_some_and(Value::is_object) {
+                            return Err(error(location, "placeholder must carry geometry"));
+                        }
+                    }
+                }
+                for (key, child) in object {
+                    let location = pointer(location, key);
+                    if key == "textbox" {
+                        self.assert_textbox_policy(child, &location)?;
+                    }
+                    self.assert_measured_text(child, &location)?;
+                }
+            }
+            Value::Array(items) => {
+                for (index, child) in items.iter().enumerate() {
+                    self.assert_measured_text(child, &format!("{location}/{index}"))?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn assert_textbox_policy(&self, textbox: &Value, location: &str) -> Result<()> {
+        let geometry = textbox
+            .get("geometry")
+            .filter(|g| g.is_object())
+            .ok_or_else(|| error(location, "text box must carry geometry"))?;
+        for (field, required) in [("width_valid", true), ("height_valid", false)] {
+            if geometry[field].as_bool() != Some(required) {
+                return Err(error(
+                    &format!("{location}/geometry/{field}"),
+                    format!("measured text policy requires {required}"),
+                ));
+            }
+        }
+        let box_id = string(
+            &textbox["preset_identifier"],
+            &format!("{location}/preset_identifier"),
+        )?;
+        for (field, required) in [
+            ("vertical_alignment", serde_json::json!("top")),
+            ("shrink_to_fit", serde_json::json!(false)),
+        ] {
+            let path = format!("/layout_properties/{field}");
+            let actual = textbox
+                .pointer(&path)
+                .or(self.inherited_property(box_id, &path)?);
+            if actual != Some(&required) {
+                return Err(error(
+                    location,
+                    format!("measured text policy requires {field} = {required}"),
+                ));
+            }
+        }
+        for edge in ["left", "top", "right", "bottom"] {
+            let path = format!("/layout_properties/padding/{edge}");
+            let actual = textbox
+                .pointer(&path)
+                .or(self.inherited_property(box_id, &path)?);
+            if actual.and_then(Value::as_f64) != Some(0.0) {
+                return Err(error(
+                    location,
+                    format!("measured text policy requires zero {edge} padding"),
+                ));
+            }
+        }
+        let path = "/paragraph_properties/preset_identifier";
+        let base = textbox
+            .pointer(path)
+            .or(self.inherited_property(box_id, path)?)
+            .and_then(Value::as_str)
+            .ok_or_else(|| error(location, "text box must name its paragraph preset"))?;
+        for (index, paragraph) in textbox["text"]["paragraphs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            if let Some(style) = paragraph.get("style") {
+                let location =
+                    format!("{location}/text/paragraphs/{index}/style/preset_identifier");
+                let mut current = string(&style["preset_identifier"], &location)?.to_owned();
+                loop {
+                    if current == base {
+                        break;
+                    }
+                    let preset = self.preset(&current)?;
+                    let Some(parent) = preset["parent_identifier"].as_str() else {
+                        return Err(error(
+                            &location,
+                            "paragraph preset is not the box's base or a child of it",
+                        ));
+                    };
+                    current = parent.to_owned();
+                }
+            }
         }
         Ok(())
     }
@@ -588,7 +759,7 @@ mod tests {
 
     fn rejection(main: Value, presets: Value, pointer: &str, message: &str) {
         let error = KeyxPackage::read(&archive(main, presets, &[]))
-            .and_then(|p| p.assert_all_references_resolve())
+            .and_then(|p| p.assert_probe_references_resolve())
             .unwrap_err()
             .to_string();
         let (location, detail) = error.split_once(": ").expect("a located checker error");
@@ -601,7 +772,7 @@ mod tests {
         let (main, presets) = placeholder_documents();
         KeyxPackage::read(&archive(main.clone(), presets.clone(), &[]))
             .unwrap()
-            .assert_all_references_resolve()
+            .assert_probe_references_resolve()
             .unwrap();
 
         for (changed, message) in [
@@ -678,7 +849,7 @@ mod tests {
                 .remove("placeholder_info");
             KeyxPackage::read(&archive(user, presets.clone(), &[]))
                 .unwrap()
-                .assert_all_references_resolve()
+                .assert_probe_references_resolve()
                 .unwrap();
         }
     }
@@ -748,7 +919,7 @@ mod tests {
         valid["slides"].as_array_mut().unwrap().push(next_slide);
         KeyxPackage::read(&archive(valid, presets, &[]))
             .unwrap()
-            .assert_all_references_resolve()
+            .assert_probe_references_resolve()
             .unwrap();
     }
 
@@ -874,7 +1045,7 @@ mod tests {
         }}]);
         KeyxPackage::read(&archive(main, presets, &[]))
             .unwrap()
-            .assert_all_references_resolve()
+            .assert_probe_references_resolve()
             .unwrap();
     }
 
@@ -887,7 +1058,7 @@ mod tests {
         });
         KeyxPackage::read(&archive(main, presets, &[]))
             .unwrap()
-            .assert_all_references_resolve()
+            .assert_probe_references_resolve()
             .unwrap();
     }
 
@@ -925,7 +1096,7 @@ mod tests {
         ]);
         KeyxPackage::read(&archive(main, presets, &[]))
             .unwrap()
-            .assert_all_references_resolve()
+            .assert_probe_references_resolve()
             .unwrap();
     }
 
@@ -953,7 +1124,7 @@ mod tests {
             json!({"package_version": "2.0"}),
             &[],
         ))
-        .and_then(|p| p.assert_all_references_resolve())
+        .and_then(|p| p.assert_probe_references_resolve())
         .unwrap_err()
         .to_string();
         assert!(error.contains("manifest.json#"), "{error}");
@@ -968,7 +1139,7 @@ mod tests {
             json!({"package_version": "1.0", "extra": true}),
             &[],
         ))
-        .and_then(|p| p.assert_all_references_resolve())
+        .and_then(|p| p.assert_probe_references_resolve())
         .unwrap_err()
         .to_string();
         assert!(error.contains("manifest.json#"), "{error}");
@@ -979,7 +1150,7 @@ mod tests {
         let (main, presets) = documents();
         KeyxPackage::read(&archive(main, presets, &[("Data/", b"")]))
             .unwrap()
-            .assert_all_references_resolve()
+            .assert_probe_references_resolve()
             .unwrap();
     }
 
@@ -1063,7 +1234,7 @@ mod tests {
         let package =
             KeyxPackage::read(&archive(main, presets, &[("Data/present.png", b"png")])).unwrap();
         let error = package
-            .assert_all_references_resolve()
+            .assert_probe_references_resolve()
             .unwrap_err()
             .to_string();
         assert!(
@@ -1130,7 +1301,7 @@ mod tests {
         ]);
         KeyxPackage::read(&archive(main, presets, &[("Data/actual.png", b"png")]))
             .unwrap()
-            .assert_all_references_resolve()
+            .assert_probe_references_resolve()
             .unwrap();
     }
 }

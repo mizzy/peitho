@@ -14,7 +14,7 @@ use super::model::{
     CanvasObject, Fill, FramePt, Image, ImageFill, ImageTechnique, IndirectResource, InvalidValue,
     Manifest, ParagraphStyle, PlaceholderDefinition, PlaceholderInfo, PlaceholderKind,
     Presentation, Property, Resource, SizePt, Slide, SlideBackground, SlideLayout, SlideObject,
-    SourceKind, Text, TextLayout, Textbox, Theme,
+    SourceKind, Text, TextFramePt, TextLayout, Textbox, Theme,
 };
 
 // Invariance prevents a handle from being coerced to a nested package's brand.
@@ -286,7 +286,7 @@ impl<'package> Package<'package> {
             layout,
             info,
             CanvasObject::Textbox(Textbox {
-                geometry: frame,
+                geometry: TextFramePt::new(frame),
                 preset_identifier: preset,
                 text: Text::single(prompt),
             }),
@@ -465,7 +465,7 @@ impl<'package> SlideWriter<'_, 'package> {
         &mut self,
         placeholder: PlaceholderRef<'package>,
         frame: Option<FramePt>,
-        text: Text,
+        text: Text<'package>,
     ) -> Result<(), PackageError> {
         let mut object = self.placeholder(placeholder)?;
         let CanvasObject::Textbox(textbox) = &mut object.object else {
@@ -473,7 +473,7 @@ impl<'package> SlideWriter<'_, 'package> {
         };
         textbox.text = text;
         if let Some(frame) = frame {
-            textbox.geometry = frame;
+            textbox.geometry = TextFramePt::new(frame);
         }
         self.slide.contents.push(object);
         self.filled_placeholders.insert(placeholder.index);
@@ -503,12 +503,12 @@ impl<'package> SlideWriter<'_, 'package> {
         &mut self,
         frame: FramePt,
         preset: PresetRef<'package, TextboxPreset>,
-        text: Text,
+        text: Text<'package>,
     ) {
         self.slide.contents.push(SlideObject {
             source_kind: SourceKind::User,
             object: CanvasObject::Textbox(Textbox {
-                geometry: frame,
+                geometry: TextFramePt::new(frame),
                 preset_identifier: preset,
                 text,
             }),

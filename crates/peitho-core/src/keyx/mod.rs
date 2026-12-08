@@ -11,6 +11,8 @@ mod layout;
 mod model;
 #[cfg_attr(not(feature = "keyx-test-support"), allow(dead_code))]
 mod package;
+#[cfg_attr(not(feature = "keyx-test-support"), allow(dead_code))]
+mod text;
 
 #[cfg(feature = "keyx-test-support")]
 #[doc(hidden)]
