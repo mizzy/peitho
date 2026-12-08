@@ -1943,6 +1943,61 @@ observer.observe(document.body, {childList:true});"#;
     }
 }
 
+/// Issue #871: Chrome dithers a gradient in tile-local coordinates, so the same
+/// gradient drawn at another document offset has other pixels unless every
+/// slide is rastered from its own origin.
+#[test]
+#[ignore = "requires real Chrome"]
+fn export_pptx_shares_one_gradient_background_between_slides_of_one_layout() {
+    let chrome = util::test_chrome_path().expect("Chrome is required for PPTX background test");
+    let dir = tempdir().unwrap();
+    fs::create_dir(dir.path().join("layouts")).unwrap();
+    fs::create_dir(dir.path().join("css")).unwrap();
+    fs::write(
+        dir.path().join("layouts/main.html"),
+        r#"<section><h1 class="title"><slot name="title" accepts="inline" arity="1"></slot></h1></section>"#,
+    )
+    .unwrap();
+    fs::write(dir.path().join("css/theme.css"),
+        ".peitho-slide { position:relative; width:var(--peitho-canvas-width); height:var(--peitho-canvas-height); background:radial-gradient(circle at 85% 10%, rgba(8,142,175,0.1), rgba(0,0,0,0) 50%), linear-gradient(135deg, rgb(15,23,42), rgb(23,32,51)); color:white; font:24px/30px Arial; } .title { position:absolute; left:80px; top:100px; width:1000px; margin:0; font:inherit; }").unwrap();
+    let input = dir.path().join("deck.md");
+    let slides_source: Vec<_> = (1..=6).map(|n| format!("# Slide {n}\n")).collect();
+    fs::write(
+        &input,
+        format!(
+            "---\nlayouts: layouts\ncss: css\n---\n{}",
+            slides_source.join("\n---\n")
+        ),
+    )
+    .unwrap();
+    Command::cargo_bin("peitho")
+        .unwrap()
+        .env("PEITHO_CHROME_PATH", chrome)
+        .args(["export", "pptx"])
+        .arg(&input)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("exported 6 slide(s)"));
+    let pngs: Vec<_> = package_parts(&fs::read(input.with_extension("pptx")).unwrap())
+        .unwrap()
+        .into_iter()
+        .filter(|(name, _)| name.ends_with(".png"))
+        .collect();
+    let names: Vec<_> = pngs.iter().map(|(name, _)| name).collect();
+    assert_eq!(pngs.len(), 1, "background images: {names:?}");
+    // Equal blank captures would share one image too: the image is the gradient.
+    let background = decode_pixels(&pngs[0].1, 0.0, 0.0, 1280.0, 720.0);
+    let channels = background.info.color_type.samples();
+    let (first, last) = (
+        &background.pixels[..3],
+        &background.pixels[background.pixels.len() - channels..][..3],
+    );
+    assert!(
+        first[0] < 20 && last[0] > first[0] + 4,
+        "top-left {first:?}, bottom-right {last:?}"
+    );
+}
+
 fn write_settle_deck(dir: &Path, layout: &str, key: &str, title: &str) {
     fs::create_dir(dir.join("layouts")).unwrap();
     fs::create_dir(dir.join("css")).unwrap();
