@@ -801,7 +801,7 @@ background image.
 A page number that fits on one line in the browser is written so that
 PowerPoint never wraps it. If the recipient's font is wider, the number runs
 past its box instead: to the right when the theme's `text-align` is left, to
-the left when it is right.
+the left when it is right, and on both sides when it is centred.
 
 [`public_reveal`](@/guide/frontmatter.md) decides how reveal steps export, as
 in PDF. With `final` (the default) each slide is one PowerPoint slide, fully

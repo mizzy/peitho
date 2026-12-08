@@ -3724,6 +3724,18 @@ fn export_pptx_page_numbers_preserve_chrome_wrapping() {
     for (extra_css, expected, source, expected_slides) in [
         ("", "none", &source, 12),
         (
+            ".peitho-slide[data-peitho-page-number]::after { box-sizing: border-box; padding: 0 12px; }",
+            "none",
+            &source,
+            12,
+        ),
+        (
+            ".peitho-slide[data-peitho-page-number]::after { box-sizing: border-box; padding: 0 12px; width: 44px; }",
+            "square",
+            &source,
+            12,
+        ),
+        (
             ".peitho-slide[data-peitho-page-number]::after { width: 20px; }",
             "square",
             &source,

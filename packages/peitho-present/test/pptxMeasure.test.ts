@@ -3906,10 +3906,11 @@ it.each([
   { whiteSpace: "nowrap", textWrapMode: "", softWrapped: false },
   { whiteSpace: "pre", textWrapMode: "", softWrapped: false },
   { whiteSpace: "normal", textWrapMode: "nowrap", softWrapped: false },
+  // These combinations cannot come from a browser; they pin that the longhand decides when it is present.
+  { whiteSpace: "nowrap", textWrapMode: "wrap", softWrapped: true },
   { whiteSpace: "pre-wrap", textWrapMode: "nowrap", softWrapped: false },
   { whiteSpace: "normal", textWrapMode: undefined, softWrapped: true },
   { whiteSpace: "normal", textWrapMode: "", softWrapped: true },
-  { whiteSpace: "nowrap", textWrapMode: "wrap", softWrapped: true },
   { whiteSpace: "pre-wrap", textWrapMode: "wrap", softWrapped: true }
 ])("page-number soft wrapping respects the theme's computed wrap mode: %j", async ({ whiteSpace, textWrapMode, softWrapped }) => {
   const browser = layout();
