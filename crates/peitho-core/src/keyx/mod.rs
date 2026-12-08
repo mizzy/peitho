@@ -1,11 +1,15 @@
 //! Editable Keynote package construction.
 //!
-//! Task 1 exposes only a feature-gated probe. The production entry point will
+//! Feature-gated probes assemble the completed emitters. The production entry point will
 //! consume sealed capture output when the content emitters are complete.
 
-#[cfg(any(test, feature = "keyx-test-support"))]
+// Remove these dead-code allowances when the export command uses these modules.
+#[cfg_attr(not(feature = "keyx-test-support"), allow(dead_code))]
+mod layout;
+
+#[cfg_attr(not(feature = "keyx-test-support"), allow(dead_code))]
 mod model;
-#[cfg(any(test, feature = "keyx-test-support"))]
+#[cfg_attr(not(feature = "keyx-test-support"), allow(dead_code))]
 mod package;
 
 #[cfg(feature = "keyx-test-support")]

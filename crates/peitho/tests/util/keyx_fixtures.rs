@@ -5,7 +5,7 @@ use std::{
 };
 
 use peitho_core::keyx::test_support::{
-    FramePt, Package, ParagraphStyle, RgbColor, SizePt, TextLayout,
+    FramePt, Package, ParagraphStyle, ProbeOutput, RgbColor, SizePt, TextLayout,
 };
 use serde_json::{json, Value};
 use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
@@ -32,7 +32,167 @@ pub fn minimal_title_package() -> Result<Vec<u8>> {
 }
 
 pub fn completed_packages() -> Result<Vec<Vec<u8>>> {
-    Ok(vec![minimal_title_package()?])
+    Ok(vec![
+        minimal_title_package()?,
+        layout_binding_package()?.bytes,
+    ])
+}
+
+pub fn layout_binding_package() -> Result<ProbeOutput> {
+    let images = layout_binding_images()?;
+    layout_binding_package_from(&images)
+}
+
+pub fn layout_binding_package_from(images: &peitho_core::pptx::ImageBytes) -> Result<ProbeOutput> {
+    let placeholder = peitho_core::pptx::design::PngBytes::new(
+        crate::source_support::fixture_image_bytes("native.png"),
+    )?;
+    Ok(peitho_core::keyx::test_support::layout_probe(
+        images,
+        &placeholder,
+    )?)
+}
+
+pub fn layout_binding_images() -> Result<peitho_core::pptx::ImageBytes> {
+    use crate::source_support as m;
+    use peitho_core::pptx::{
+        capture::CapturePlan, design::Typeface, measure::validate_measurement,
+        test_support::CapturePlanTestExt, ImageBytes,
+    };
+
+    let ordered = r#"<section>
+<slot name="title" accepts="inline" arity="1"></slot>
+<slot name="zeta" accepts="blocks" arity="1..*"></slot>
+<slot name="image" accepts="image" arity="1..*"></slot>
+<slot name="alpha" accepts="blocks" arity="1..*"></slot>
+<slot name="unused" accepts="blocks" arity="0..*"></slot>
+</section>"#;
+    let untitled = r#"<section>
+<slot name="image" accepts="image" arity="1..*"></slot>
+<slot name="zeta" accepts="blocks" arity="1..*"></slot>
+<slot name="alpha" accepts="blocks" arity="1..*"></slot>
+<slot name="unused" accepts="blocks" arity="0..*"></slot>
+</section>"#;
+    let clash = r#"<section>
+<slot name="zeta" accepts="blocks" arity="1..*"></slot>
+<slot name="body" accepts="blocks" arity="1..*"></slot>
+</section>"#;
+    let mut source = String::new();
+    let mut pages = Vec::new();
+    for (index, (layout, key, title)) in [
+        ("ordered", "first", Some("First")),
+        ("untitled", "without-title", None),
+        ("ordered", "again", Some("Again")),
+        ("twin", "twin", Some("Twin")),
+        ("clash", "clash", None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if index > 0 {
+            source.push_str("\n---\n\n");
+        }
+        source.push_str(&format!(
+            "<!-- {{\"layout\":\"{layout}\",\"key\":\"{key}\"}} -->\n"
+        ));
+        if let Some(title) = title {
+            source.push_str(&format!("# {title}\n\n"));
+        }
+        source.push_str(if layout == "clash" {
+            "::: {slot=zeta}\n\nZeta.\n\n:::\n\n::: {slot=body}\n\nBody.\n\n:::\n"
+        } else {
+            "::: {slot=zeta}\n\nBefore.\n\nAfter.\n\n:::\n\n![First image](native.png)\n\n![Second image](same.png)\n\n::: {slot=alpha}\n\nAlpha.\n\n:::\n"
+        });
+        let picture = |id: &str, name: &str, x: f64, y: f64| {
+            let mut f = m::fragment(
+                id,
+                json!({"kind":"picture", "src":m::image_src(name),
+                "crop":null, "cornerRadius":{"px":0}, "opacity":1.0}),
+            );
+            f["rect"] = json!({"x":x,"y":y,"w":120,"h":60});
+            f
+        };
+        let text_slot = |name: &str, text: &str, x: f64, y: f64| {
+            let mut f = m::fragment(&format!("{name}:0"), m::text(text));
+            f["rect"] = json!({"x":x,"y":y,"w":600,"h":40});
+            let mut slot = m::slot(name, vec![f]);
+            slot["frame"] = json!({"x":x,"y":y,"w":600,"h":100});
+            slot
+        };
+        if layout == "clash" {
+            let slots = vec![
+                text_slot("zeta", "Zeta.", 40.0, 160.0),
+                text_slot("body", "Body.", 40.0, 460.0),
+            ];
+            pages.push(json!({"key":key,"step":0,"rootStyle":m::root_style(),"pageNumber":null,"slots":slots}));
+            continue;
+        }
+        let mut zeta = text_slot("zeta", "Before.", 40.0, 160.0);
+        zeta["fragments"][0]["rect"]["w"] = json!(250);
+        let mut after = m::fragment("zeta:1", m::text("After."));
+        after["rect"] = json!({"x":360,"y":160,"w":250,"h":40});
+        after["content"]["paragraphs"][0]["marginLeftPx"] = json!(320);
+        zeta["fragments"].as_array_mut().unwrap().push(after);
+        zeta["frame"]["h"] = json!(220);
+        let image = m::slot(
+            "image",
+            vec![
+                picture("image:0", "native.png", 700.0, 160.0),
+                picture("image:1", "same.png", 860.0, 160.0),
+            ],
+        );
+        let alpha = text_slot("alpha", "Alpha.", 40.0, 460.0);
+        let unused = m::slot("unused", vec![]);
+        let mut slots = if let Some(title) = title {
+            vec![
+                text_slot("title", title, 40.0, 40.0),
+                zeta,
+                image,
+                alpha,
+                unused,
+            ]
+        } else {
+            vec![image, zeta, alpha, unused]
+        };
+        if index == 2 {
+            // A keyed title and first-image placement differ from the modal
+            // layout; the handles must survive these per-page transforms.
+            for rect in ["frame", "fragments/0/rect"] {
+                let rect = slots[0].pointer_mut(&format!("/{rect}")).unwrap();
+                rect["x"] = json!(56);
+                rect["y"] = json!(80);
+            }
+            slots[2]["fragments"][0]["rect"]["x"] = json!(716);
+            slots[2]["fragments"][0]["rect"]["y"] = json!(200);
+        }
+        pages.push(
+            json!({"key":key,"step":0,"rootStyle":m::root_style(),"pageNumber":null,"slots":slots}),
+        );
+    }
+    let deck = m::render_with_layout_sources(
+        &source,
+        "",
+        &[
+            ("ordered", ordered),
+            ("untitled", untitled),
+            ("twin", ordered),
+            ("clash", clash),
+        ],
+    );
+    let measured = m::measurement(pages);
+    let plan = CapturePlan::new(validate_measurement(&deck, &measured)?, 1.0)?;
+    let mut results = m::capture_results(&plan);
+    for report in results.fonts.values_mut() {
+        for font in &mut report.fonts {
+            font.font.family = Typeface::new("Helvetica")?;
+            font.font.custom = false;
+        }
+    }
+    for background in results.backgrounds.values_mut() {
+        background.diagnostics.clear();
+    }
+    let captured = plan.complete(results)?;
+    Ok(ImageBytes::load(&captured, m::read_image_bytes)?)
 }
 
 // Deliberately bypass the emitter's typed handles. These are the four JSON

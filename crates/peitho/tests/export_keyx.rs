@@ -17,6 +17,160 @@ mod source_support;
 use keyx_package::KeyxPackage;
 
 #[test]
+fn keyx_layout_binding() -> Result<(), Box<dyn Error>> {
+    use keyx_package::PlaceholderKind::{DefinedBody, DefinedTitle, Tagged};
+    use peitho_core::pptx::capture::DiagnosticKind;
+
+    let images = fixtures::layout_binding_images()?;
+    let output = fixtures::layout_binding_package_from(&images)?;
+    let package = KeyxPackage::read(&output.bytes)?;
+    assert_eq!(
+        package.placeholder_kinds("ordered")?,
+        [DefinedTitle, DefinedBody, Tagged("image"), Tagged("alpha")]
+    );
+    // An image before the first text slot must not consume the body role.
+    assert_eq!(
+        package.placeholder_kinds("untitled")?,
+        [Tagged("image"), DefinedBody, Tagged("alpha")]
+    );
+    assert_eq!(
+        package.placeholder_kinds("clash")?,
+        [DefinedBody, Tagged("body")]
+    );
+    assert_eq!(
+        package.data_entries_with_bytes(&source_support::fixture_image_bytes("native.png")),
+        1
+    );
+    assert_eq!(
+        package.slide_layout_ids()?,
+        package.expected_layout_bindings(&["ordered", "untitled", "ordered", "twin", "clash"])?
+    );
+    package.assert_all_references_resolve()?;
+    assert_eq!((package.layout_count(), package.slide_count()), (4, 5));
+
+    let ordered = package.layout_named("ordered")?;
+    let twin = package.layout_named("twin")?;
+    assert_ne!(ordered["identifier"], twin["identifier"]);
+    assert_eq!(ordered["background"], twin["background"]);
+    assert!(ordered["background"].is_object());
+    assert!(package.main["theme"]["slide_layouts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|layout| layout["contents"].as_array().unwrap())
+        .all(|object| object["placeholder_info"]["tagged"] != "unused"));
+    let unfilled: Vec<_> = output
+        .diagnostics
+        .iter()
+        .filter_map(|diagnostic| match &diagnostic.kind {
+            DiagnosticKind::UnfilledSlot { layout, slot } => Some((layout.as_str(), slot.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        unfilled,
+        [
+            ("ordered", "unused"),
+            ("untitled", "unused"),
+            ("twin", "unused")
+        ]
+    );
+
+    let first = package.main["slides"][0]["contents"].as_array().unwrap();
+    // zeta has two columns: only its first text group inherits. The image
+    // slot contains two pictures: only its first picture inherits.
+    let sources: Vec<_> = first
+        .iter()
+        .map(|object| object["source_kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        sources,
+        [
+            "placeholder",
+            "placeholder",
+            "user",
+            "placeholder",
+            "user",
+            "placeholder"
+        ]
+    );
+    for (slide_index, expected_title) in [(0, "First"), (2, "Again"), (3, "Twin")] {
+        assert_eq!(
+            package.main["slides"][slide_index]["contents"][0]["object"]["textbox"]["text"]
+                ["paragraphs"][0]["contents"][0]["run"]["string"],
+            expected_title
+        );
+    }
+    assert_eq!(output.bytes, fixtures::layout_binding_package()?.bytes);
+    // Independently read PowerPoint's transforms from the very same sealed
+    // capture, checking layout order and both inherited and free geometry.
+    let pptx = peitho_core::pptx::build(&images)?;
+    assert_eq!(output.diagnostics, pptx.diagnostics);
+    let mut zip = ZipArchive::new(Cursor::new(pptx.bytes))?;
+    for (part, keyx) in (0..4)
+        .map(|index| {
+            (
+                format!("ppt/slideLayouts/slideLayout{}.xml", index + 1),
+                &package.main["theme"]["slide_layouts"][index],
+            )
+        })
+        .chain((0..5).map(|index| {
+            (
+                format!("ppt/slides/slide{}.xml", index + 1),
+                &package.main["slides"][index],
+            )
+        }))
+    {
+        let mut xml = String::new();
+        std::io::Read::read_to_string(&mut zip.by_name(&part)?, &mut xml)?;
+        let doc = roxmltree::Document::parse(&xml)?;
+        let pptx_shapes: Vec<_> = doc
+            .descendants()
+            .filter(|node| matches!(node.tag_name().name(), "sp" | "pic"))
+            .collect();
+        let objects = keyx["contents"].as_array().unwrap();
+        assert_eq!(
+            pptx_shapes.len(),
+            objects.len(),
+            "{part}: same group partition"
+        );
+        for (pptx_shape, object) in pptx_shapes.into_iter().zip(objects) {
+            if let Some(transform) = pptx_shape
+                .descendants()
+                .find(|node| node.has_tag_name("xfrm"))
+            {
+                let off = transform
+                    .children()
+                    .find(|node| node.has_tag_name("off"))
+                    .unwrap();
+                let ext = transform
+                    .children()
+                    .find(|node| node.has_tag_name("ext"))
+                    .unwrap();
+                let value = |node: roxmltree::Node<'_, '_>, field: &str| -> f64 {
+                    node.attribute(field).unwrap().parse::<f64>().unwrap() / 12700.0
+                };
+                let kind = if object["object"].get("image").is_some() {
+                    "image"
+                } else {
+                    "textbox"
+                };
+                assert_eq!(
+                    object["object"][kind]["geometry"],
+                    json!({
+                        "position": {"x":value(off, "x"), "y":value(off, "y")},
+                        "size": {"width":value(ext, "cx"), "height":value(ext, "cy")},
+                    }),
+                    "{part}: same checked EMU geometry"
+                );
+            }
+        }
+    }
+    fixtures::retain("layouts.keyx", &output.bytes)?;
+    Ok(())
+}
+
+#[test]
 fn keyx_schema_warm_cache() -> Result<(), Box<dyn Error>> {
     schema::load_pinned()?;
     Ok(())
