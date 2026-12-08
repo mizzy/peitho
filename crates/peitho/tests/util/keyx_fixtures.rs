@@ -26,7 +26,7 @@ pub fn minimal_title_package() -> Result<Vec<u8>> {
         let layout = p.add_layout("minimal")?;
         let title =
             p.add_title_placeholder(layout, textbox, FramePt::new(54.0, 48.0, 852.0, 44.0)?)?;
-        p.add_slide(layout).fill_text(title, "Title")?;
+        p.add_slide(layout)?.fill_text(title, "Title")?;
         p.finish()
     })?)
 }
@@ -36,7 +36,148 @@ pub fn completed_packages() -> Result<Vec<Vec<u8>>> {
         minimal_title_package()?,
         layout_binding_package()?.bytes,
         text_geometry_package()?.bytes,
+        text_differences_package()?.bytes,
     ])
+}
+
+pub fn expected_text() -> Vec<&'static str> {
+    vec![
+        "Inherited bold text. bold-off italic strike underline super sub inline-code bold-again large-super\nfirst\u{2028}\u{2028}last\u{0001}\u{007f}\t  end",
+        "Before code.",
+        "    let  x\t= 1;\u{2028}\u{2028}    x\u{2028}\u{2028}done",
+        "    second-code  \tend",
+    ]
+}
+
+pub fn text_differences_package() -> Result<ProbeOutput> {
+    use crate::source_support as m;
+    let layout = r#"<section><slot name="body" accepts="blocks" arity="0..*"></slot><slot name="code" accepts="code" arity="0..*"></slot></section>"#;
+    let source = "<!-- {\"key\":\"text\",\"layout\":\"text\"} -->\nInherited **bold** *italic* ~~strike~~ `inline-code` text.\n\nfirst  \nlast\n\n---\n\n<!-- {\"key\":\"mixed\",\"layout\":\"mixed\"} -->\nBefore code.\n\n```rust\n    let  x\t= 1;\n\n    x\n\n```\n\n```\n    second-code  \tend\n```\n";
+    let style_run = |text: &str, property: &str, value: Value| {
+        let mut run = m::run(text);
+        run["style"]["sizePx"] = json!(32);
+        run["style"]["bold"] = json!(true);
+        run["style"]["letterSpacingPx"] = json!(4.0 / 3.0);
+        if !property.is_empty() {
+            run["style"][property] = value;
+        }
+        run
+    };
+    let mut paragraph = m::paragraph("");
+    paragraph["linePitchPx"] = json!(40);
+    paragraph["runs"] = json!([
+        style_run("Inherited bold text. ", "", Value::Null),
+        style_run("bold-off", "bold", json!(false)),
+        style_run(" ", "", Value::Null),
+        style_run("italic", "italic", json!(true)),
+        style_run(" ", "", Value::Null),
+        style_run("strike", "strike", json!(true)),
+        style_run(" ", "", Value::Null),
+        style_run("underline", "underline", json!(true)),
+        style_run(" ", "", Value::Null),
+        style_run("super", "baselineShift", json!("super")),
+        style_run(" ", "", Value::Null),
+        style_run("sub", "baselineShift", json!("sub")),
+        style_run(" ", "", Value::Null),
+        style_run("inline-code", "highlight", m::color(255, 224, 128, 0.5)),
+        style_run(" ", "", Value::Null),
+        style_run("bold-again", "bold", json!(false)),
+    ]);
+    let mut large = style_run("large-super", "baselineShift", json!("super"));
+    large["style"]["sizePx"] = json!(48);
+    large["style"]["letterSpacingPx"] = json!(2);
+    paragraph["runs"]
+        .as_array_mut()
+        .unwrap()
+        .extend([style_run(" ", "", Value::Null), large]);
+    let mut breaks = m::paragraph("");
+    let mut last = m::run("last\u{0001}\u{007f}\t  end");
+    last["breakBefore"] = json!(2);
+    breaks["runs"] = json!([m::run("first"), last]);
+    let first_page = json!({"key":"text","step":0,"rootStyle":m::root_style(),"pageNumber":null,
+        "slots":[m::slot("body", vec![
+            m::fragment("body:0",json!({"kind":"text","paragraphs":[paragraph]})),
+            m::fragment("body:1",json!({"kind":"text","paragraphs":[breaks]}))]),
+            m::slot("code",vec![])]});
+    let mut first_code = m::paragraph("");
+    let mut keyword = m::run("    let");
+    keyword["style"]["color"] = m::color(190, 30, 70, 1.0);
+    first_code["runs"] = json!([keyword, m::run("  x\t= 1;")]);
+    let mut last_code = m::run("    x");
+    last_code["breakBefore"] = json!(2);
+    let mut done = m::run("done");
+    done["breakBefore"] = json!(2);
+    first_code["runs"]
+        .as_array_mut()
+        .unwrap()
+        .extend([last_code, done]);
+    let mut code = m::fragment("code:0", json!({"kind":"text","paragraphs":[first_code]}));
+    code["rect"] = json!({"x":40,"y":160,"w":600,"h":220});
+    code["box"] = json!({"fill":m::color(240,242,244,0.75),
+        "border":{"color":m::color(51,85,119,0.5),"widthPx":4.0},"radiusPx":12.0,"ownership":"shape"});
+    code["decorations"] = json!([{"rect":{"x":44,"y":164,"w":20,"h":80},
+        "fill":m::color(255,128,0,0.25),"border":null}]);
+    let mut second = m::fragment("code:1", m::text("    second-code  \tend"));
+    second["rect"] = json!({"x":40,"y":420,"w":600,"h":60});
+    for fragment in [&mut code, &mut second] {
+        for paragraph in fragment["content"]["paragraphs"].as_array_mut().unwrap() {
+            for run in paragraph["runs"].as_array_mut().unwrap() {
+                run["style"]["fontFamily"] = json!("Courier");
+                run["style"]["sizePx"] = json!(24);
+            }
+        }
+    }
+    let second_page = json!({"key":"mixed","step":0,"rootStyle":m::root_style(),"pageNumber":null,
+        "slots":[m::slot("body",vec![m::fragment("body:0",m::text("Before code."))]),m::slot("code",vec![code,second])]});
+    text_package_from_measurement(
+        source,
+        &[("text", layout), ("mixed", layout)],
+        vec![first_page, second_page],
+    )
+}
+
+fn text_package_from_measurement(
+    source: &str,
+    layouts: &[(&str, &str)],
+    pages: Vec<Value>,
+) -> Result<ProbeOutput> {
+    use crate::source_support as m;
+    use peitho_core::pptx::{
+        capture::CapturePlan, design::Typeface, measure::validate_measurement,
+        test_support::CapturePlanTestExt, ImageBytes,
+    };
+    let deck = m::render_with_layout_sources(source, "", layouts);
+    let measured = m::measurement(pages);
+    let plan = CapturePlan::new(validate_measurement(&deck, &measured)?, 1.0)?;
+    let mut results = m::capture_results(&plan);
+    for (id, report) in &mut results.fonts {
+        for font in &mut report.fonts {
+            font.font.family = Typeface::new(if id.css_family == "Courier" {
+                "Courier"
+            } else {
+                "Helvetica"
+            })?;
+            font.font.custom = false;
+        }
+    }
+    for background in results.backgrounds.values_mut() {
+        background.png = m::capture_png_color(1280, 720, false, [255, 255, 255, 255]);
+        background.diagnostics.clear();
+    }
+    let captured = plan.complete(results)?;
+    let images = ImageBytes::load(&captured, m::read_image_bytes)?;
+    text_package_from(&images)
+}
+
+pub fn root_preset_reuse_package() -> Result<ProbeOutput> {
+    use crate::source_support as m;
+    let source = "<!-- {\"key\":\"root-a\"} -->\n```\none\n```\n\n```\ntwo\n```\n\n---\n\n<!-- {\"key\":\"root-b\"} -->\n```\nthree\n```\n\n```\nfour\n```\n";
+    let layout = r#"<section><slot name="code" accepts="code" arity="1..*"></slot></section>"#;
+    let pages = [("root-a",["one","two"]),("root-b",["three","four"])].into_iter().map(|(key,lines)| {
+        json!({"key":key,"step":0,"rootStyle":m::root_style(),"pageNumber":null,"slots":[m::slot("code",
+            lines.into_iter().enumerate().map(|(i,text)|m::fragment(&format!("code:{i}"),m::text(text))).collect())]})
+    }).collect();
+    text_package_from_measurement(source, &[("root-reuse", layout)], pages)
 }
 
 pub fn unsupported_text_package(kind: &str) -> Result<ProbeOutput> {
@@ -48,8 +189,10 @@ pub fn unsupported_text_package(kind: &str) -> Result<ProbeOutput> {
     let source = match kind {
         "list" | "bullet-color" => "# Test\n\n- Text.\n",
         "link" => "# Test\n\n[Text.](https://example.com/)\n",
+        "break-highlight" | "break-underline" | "break-strike" => "# Test\n\nfirst  \nsecond\n",
         "code" => "# Test\n\n```rust\nlet x = 1;\n```\n",
         "empty-code" => "# Test\n\nBefore.\n\n```\n```\n",
+        "empty-box" | "empty-decoration" => "# Test\n\nBefore.\n\n```\n```\n",
         "picture-decoration" | "picture-box" => "# Test\n\n![Picture](native.png)\n",
         "font-pair" => "# Test\n\nLatin 日本語.\n",
         _ => "# Test\n\nText.\n",
@@ -67,15 +210,40 @@ pub fn unsupported_text_package(kind: &str) -> Result<ProbeOutput> {
         "underline" => run["style"]["underline"] = json!(true),
         "strike" => run["style"]["strike"] = json!(true),
         "baseline" => run["style"]["baselineShift"] = json!("super"),
+        "bold" => run["style"]["bold"] = json!(true),
         "highlight" => run["style"]["highlight"] = m::color(255, 255, 0, 0.5),
         "code" => run["text"] = json!("let x = 1;"),
         "run-newline" => run["text"] = json!("Text.\nnext"),
         "run-form-feed" => run["text"] = json!("Text.\u{000C}next"),
         "run-next-line" => run["text"] = json!("Text.\u{0085}next"),
+        "run-line-separator" => {
+            run["text"] = json!("Text.\u{2028}next");
+            run["style"]["highlight"] = m::color(255, 224, 128, 0.5);
+        }
+        "run-line-separator-plain" => run["text"] = json!("Text.\u{2028}next"),
         "bullet-color" => paragraph["list"]["marker"]["color"] = m::color(200, 20, 30, 1.0),
         "list" | "box" | "box-border" | "decoration" | "font-pair" | "empty-code"
-        | "picture-decoration" | "picture-box" | "unpainted-radius" | "background-paint" => {}
+        | "picture-decoration" | "picture-box" | "unpainted-radius" | "background-paint"
+        | "box-thin" | "box-wide" | "decoration-thin" | "empty-box" | "empty-decoration"
+        | "break-highlight" | "break-underline" | "break-strike" => {}
         _ => panic!("unknown unsupported-text fixture {kind}"),
+    }
+    if kind == "bold" {
+        paragraph["runs"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, m::run("plain "));
+    }
+    if matches!(kind, "break-highlight" | "break-underline" | "break-strike") {
+        let mut second = m::run("second");
+        second["breakBefore"] = json!(1);
+        match kind {
+            "break-highlight" => second["style"]["highlight"] = m::color(255, 224, 128, 0.5),
+            "break-underline" => second["style"]["underline"] = json!(true),
+            "break-strike" => second["style"]["strike"] = json!(true),
+            _ => unreachable!("styled hard-break fixture"),
+        }
+        paragraph["runs"] = json!([m::run("first"), second]);
     }
     let mut fragment = m::fragment(
         if kind == "code" { "code:0" } else { "body:0" },
@@ -86,6 +254,13 @@ pub fn unsupported_text_package(kind: &str) -> Result<ProbeOutput> {
     }
     if kind == "box-border" {
         fragment["box"]["border"] = json!({"color":m::color(0,0,0,1.0),"widthPx":1.0});
+    }
+    if matches!(kind, "box-thin" | "box-wide") {
+        fragment["box"]["border"] =
+            json!({"color":m::color(0,0,0,1.0),"widthPx":if kind=="box-thin" {0.2} else {134.0}});
+        if kind == "box-wide" {
+            fragment["rect"]["h"] = json!(300);
+        }
     }
     if kind == "unpainted-radius" {
         fragment["box"]["radiusPx"] = json!(4.0);
@@ -99,9 +274,20 @@ pub fn unsupported_text_package(kind: &str) -> Result<ProbeOutput> {
         fragment["decorations"] =
             json!([{"rect":m::rect(),"fill":m::color(51,85,119,1.0),"border":null}]);
     }
+    if kind == "decoration-thin" {
+        fragment["decorations"] = json!([{"rect":m::rect(),"fill":null,
+            "border":{"color":m::color(0,0,0,1.0),"widthPx":0.2}}]);
+    }
+    if kind == "empty-box" {
+        fragment["box"]["fill"] = m::color(0, 0, 0, 1.0);
+    }
+    if kind == "empty-decoration" {
+        fragment["decorations"] =
+            json!([{"rect":m::rect(),"fill":m::color(51,85,119,1.0),"border":null}]);
+    }
     let mut page = if kind == "code" {
         m::page("test", 0, vec![], vec![fragment])
-    } else if kind == "empty-code" {
+    } else if matches!(kind, "empty-code" | "empty-box" | "empty-decoration") {
         fragment["id"] = json!("code:0");
         fragment["rect"] = Value::Null;
         fragment["content"] = json!({"kind":"text","paragraphs":[],"textEndPx":0});
@@ -153,7 +339,66 @@ pub fn unsupported_text_package(kind: &str) -> Result<ProbeOutput> {
     }
     let captured = plan.complete(results)?;
     let images = ImageBytes::load(&captured, m::read_image_bytes)?;
-    layout_binding_package_from(&images)
+    text_package_from(&images)
+}
+
+pub fn later_text_content_package(kind: &str) -> Result<ProbeOutput> {
+    use crate::source_support as m;
+    let layout = r#"<section><slot name="title" accepts="inline" arity="1"></slot><slot name="body" accepts="blocks" arity="0..*"></slot><slot name="code" accepts="code" arity="0..*"></slot><slot name="image" accepts="image" arity="0..*"></slot></section>"#;
+    match kind {
+        "notes" => text_package_from_measurement(
+            "# Test\n\nText.\n\n<!-- Speaker note. -->\n",
+            &[("later", layout)],
+            vec![m::page(
+                "test",
+                0,
+                vec![m::fragment("body:0", m::text("Text."))],
+                vec![],
+            )],
+        ),
+        "numbers" => {
+            let mut page = m::page(
+                "test",
+                0,
+                vec![m::fragment("body:0", m::text("Text."))],
+                vec![],
+            );
+            page["pageNumber"] = json!({"rect":m::rect(),"text":{"prefix":"","number":"1","suffix":" / 1"},"style":m::style(),"align":"right","softWrapped":false,"linePitchPx":30.31});
+            text_package_from_measurement(
+                "---\npage_numbers: current_of_total\n---\n# Test\n\nText.\n",
+                &[("later", layout)],
+                vec![page],
+            )
+        }
+        "table" => {
+            let table = serde_json::to_value(&m::mixed().pages[0].slots[1].fragments[1])?;
+            let page = m::page(
+                "test",
+                0,
+                vec![
+                    m::fragment("body:0", m::text("Before.")),
+                    table,
+                    m::fragment("body:2", m::text("After.")),
+                ],
+                vec![],
+            );
+            text_package_from_measurement("# Test\n\nBefore.\n\n| Head | Other |\n| ---- | ----- |\n| Cell |       |\n\nAfter.\n",&[("later",layout)],vec![page])
+        }
+        "raster" => {
+            let page = m::page(
+                "test",
+                0,
+                vec![m::fragment("body:0", json!({"kind":"raster"}))],
+                vec![],
+            );
+            text_package_from_measurement(
+                "# Test\n\n```math\nx^2\n```\n",
+                &[("later", layout)],
+                vec![page],
+            )
+        }
+        _ => panic!("unknown later text content {kind}"),
+    }
 }
 
 pub fn text_geometry_package() -> Result<ProbeOutput> {
@@ -294,6 +539,7 @@ pub fn text_geometry_package() -> Result<ProbeOutput> {
         }
     }
     for background in results.backgrounds.values_mut() {
+        background.png = m::capture_png_color(1280, 720, false, [255, 255, 255, 255]);
         background.diagnostics.clear();
     }
     let captured = plan.complete(results)?;
@@ -306,7 +552,7 @@ pub fn text_probe_package() -> Result<Vec<u8>> {
     // Preserve the original Measurement 1 negative control byte-for-byte at
     // the JSON value level. Normal typed construction now requires adoption;
     // only this explicit test-side wire mutation can reproduce the old bug.
-    edit_main_json(&bytes, |main| {
+    let bytes = edit_main_json(&bytes, |main| {
         let style = main
             .pointer_mut("/slides/9/contents/0/object/textbox/text/paragraphs/1/style")
             .and_then(Value::as_object_mut)
@@ -315,7 +561,173 @@ pub fn text_probe_package() -> Result<Vec<u8>> {
             .remove("preset_identifier")
             .ok_or("legacy control unexpectedly lacks its typed preset")?;
         Ok(())
-    })
+    })?;
+    append_text_probes(&bytes)
+}
+
+/// Append isolated controls after the frozen Measurement 1 slides. Character
+/// deltas and code paint come from the completed emitter, except slide 55's
+/// deliberately minimal character preset and slide 56's inline comparison.
+fn append_text_probes(bytes: &[u8]) -> Result<Vec<u8>> {
+    let production = KeyxPackage::read(&text_differences_package()?.bytes)?;
+    let bold =
+        KeyxPackage::read(&unsupported_text_package("bold")?.bytes)?.character_delta("Text.")?;
+    let mut archive = ZipArchive::new(Cursor::new(bytes))?;
+    let mut main: Value = serde_json::from_reader(archive.by_name("main.json")?)?;
+    let mut presets: Value = serde_json::from_reader(archive.by_name("presets.json")?)?;
+    let template = main["slides"][0]["contents"][0]["object"]["textbox"].clone();
+    let names = [
+        "char-preset-bold",
+        "char-preset-parented",
+        "strike",
+        "underline",
+        "superscript",
+        "subscript",
+        "highlight",
+        "code-whitespace",
+        "code-box",
+        "control-chars",
+    ];
+    for (offset, name) in names.into_iter().enumerate() {
+        let number = 55 + offset;
+        let layout_id = format!("text-probe-layout-{number}");
+        let preset_id = format!("text-probe-character-{number}");
+        let label = if matches!(offset, 7 | 8) {
+            format!("{name}:\u{2028}")
+        } else {
+            format!("{name}: ")
+        };
+        let mut contents = vec![json!({"run":{"string":label}})];
+        let delta = match offset {
+            0 => Some(json!({"bold":true})),
+            1 => Some(bold.clone()),
+            2 => Some(production.character_delta("strike")?),
+            3 => Some(production.character_delta("underline")?),
+            4 => Some(production.character_delta("super")?),
+            5 => Some(production.character_delta("sub")?),
+            6 => Some(production.character_delta("inline-code")?),
+            7..=9 => None,
+            _ => unreachable!("ten append-only text probes"),
+        };
+        if let Some(delta) = delta {
+            presets
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"identifier":preset_id,"properties":delta}));
+            contents
+                .push(json!({"run":{"string":"sample","style":{"preset_identifier":preset_id}}}));
+            contents.push(json!({"run":{"string":" plain"}}));
+            if offset == 1 {
+                contents.push(json!({"run":{"string":" inline sample","style":bold}}));
+            }
+        } else {
+            let string = match offset {
+                7 => "    a  b\tc\u{2028}\u{2028}    a  b\tc",
+                8 => "    editable code",
+                9 => "a\u{0001}b\u{007f}c\td",
+                _ => unreachable!("unstyled text probe"),
+            };
+            contents.push(json!({"run":{"string":string}}));
+        }
+        let mut textbox = template.clone();
+        textbox["text"] = json!({"paragraphs":[{"contents":contents}]});
+        let mut objects = Vec::new();
+        if offset == 8 {
+            let code = &production.main["slides"][1]["contents"];
+            objects.push(code[0].clone());
+            textbox["geometry"] = code[3]["object"]["textbox"]["geometry"].clone();
+        }
+        objects.push(json!({"source_kind":"user","object":{"textbox":textbox}}));
+        main["theme"]["slide_layouts"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"identifier":layout_id,"name":name,"contents":[]}));
+        main["slides"].as_array_mut().unwrap().push(json!({"identifier":format!("text-probe-slide-{number}"),"layout":layout_id,"contents":objects}));
+    }
+    append_round1_probes(&mut main, &mut presets, &template)?;
+    let mut output = ZipWriter::new(Cursor::new(Vec::new()));
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index)?;
+        let options = SimpleFileOptions::default()
+            .compression_method(entry.compression())
+            .last_modified_time(entry.last_modified().unwrap_or_default())
+            .unix_permissions(entry.unix_mode().unwrap_or(0o644));
+        output.start_file(entry.name(), options)?;
+        match entry.name() {
+            "main.json" => serde_json::to_writer(&mut output, &main)?,
+            "presets.json" => serde_json::to_writer(&mut output, &presets)?,
+            _ => {
+                std::io::copy(&mut entry, &mut output)?;
+            }
+        }
+    }
+    Ok(output.finish()?.into_inner())
+}
+
+fn append_round1_probes(main: &mut Value, presets: &mut Value, template: &Value) -> Result<()> {
+    let border = KeyxPackage::read(&unsupported_text_package("box-border")?.bytes)?;
+    let filled = KeyxPackage::read(&unsupported_text_package("decoration")?.bytes)?;
+    let geometry = json!({"position":{"x":54.0,"y":96.0},"size":{"width":300.0,"height":180.0}});
+    let names = [
+        "shape-border-only",
+        "shape-border-alpha0",
+        "shape-fill-no-stroke",
+        "break-before-highlight",
+        "break-before-underline",
+    ];
+    for (offset, name) in names.into_iter().enumerate() {
+        let number = 65 + offset;
+        let layout = format!("text-probe-layout-{number}");
+        let mut textbox = template.clone();
+        let mut objects = Vec::new();
+        if offset < 3 {
+            let source = if offset == 2 { &filled } else { &border };
+            let mut shape = source.main["slides"][0]["contents"][0].clone();
+            shape["object"]["shape"]["geometry"] = geometry.clone();
+            if offset == 1 {
+                // This is an isolated measurement control; production's absent
+                // border-only fill stays untouched until Keynote is measured.
+                shape["object"]["shape"]["fill"] = json!({"color":{"rgba":{
+                    "color_space":"srgb","red":0.0,"green":0.0,"blue":0.0,"alpha":0.0}}});
+            }
+            objects.push(shape);
+            textbox["geometry"]["position"]["x"] = json!(390.0);
+            textbox["geometry"]["size"]["width"] = json!(516.0);
+            textbox["text"] = json!({"paragraphs":[{"contents":[{"run":{"string":name}}]}]});
+        } else {
+            let kind = if offset == 3 {
+                "break-highlight"
+            } else {
+                "break-underline"
+            };
+            let production = KeyxPackage::read(&unsupported_text_package(kind)?.bytes)?;
+            let delta = production.character_delta("second")?;
+            let preset_id = format!("text-probe-character-{number}");
+            presets
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"identifier":preset_id,"properties":delta}));
+            let body = production.text_placeholder(&production.main["slides"][0], "body")?;
+            let mut current = body["text"]["paragraphs"][0]["contents"].clone();
+            for constituent in current.as_array_mut().unwrap() {
+                if constituent["run"].get("style").is_some() {
+                    constituent["run"]["style"] = json!({"preset_identifier":preset_id});
+                }
+            }
+            textbox["text"] = json!({"paragraphs":[
+                {"contents":[{"run":{"string":name}}]},
+                {"contents":current},
+                {"contents":[{"run":{"string":"first"}},
+                    {"run":{"string":"\u{2028}second","style":{"preset_identifier":preset_id}}}]}]});
+        }
+        objects.push(json!({"source_kind":"user","object":{"textbox":textbox}}));
+        main["theme"]["slide_layouts"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"identifier":layout,"name":name,"contents":[]}));
+        main["slides"].as_array_mut().unwrap().push(json!({"identifier":format!("text-probe-slide-{number}"),"layout":layout,"contents":objects}));
+    }
+    Ok(())
 }
 
 pub fn layout_binding_package() -> Result<ProbeOutput> {
@@ -328,6 +740,16 @@ pub fn layout_binding_package_from(images: &peitho_core::pptx::ImageBytes) -> Re
         crate::source_support::fixture_image_bytes("native.png"),
     )?;
     Ok(peitho_core::keyx::test_support::layout_probe(
+        images,
+        &placeholder,
+    )?)
+}
+
+fn text_package_from(images: &peitho_core::pptx::ImageBytes) -> Result<ProbeOutput> {
+    let placeholder = peitho_core::pptx::design::PngBytes::new(
+        crate::source_support::fixture_image_bytes("native.png"),
+    )?;
+    Ok(peitho_core::keyx::test_support::text_probe(
         images,
         &placeholder,
     )?)

@@ -7,6 +7,8 @@
 //!   paragraph_properties in shape properties or Paragraph.style. Task 5 uses the latter for
 //!   sparse level presets; the schema traversal already follows Paragraph.style's Apple $ref.
 //!   Parent presets retain their descendants' kind.
+//! - CharacterProperties.preset_identifier -> CharacterProperties.schema.json.
+//!   A run's sparse style adopts exactly the registered character delta.
 //!
 //! Other preset_identifier sites and string following_style/list_style in preset bodies are
 //! unsupported until their emitter task adds them. Mixed-kind use and unused presets also fail.
@@ -57,11 +59,13 @@ static ACQUISITION: Mutex<()> = Mutex::new(());
 
 const SHAPE_PROPERTIES: &str = "Stylesheet.ShapeStyle.ShapeProperties.schema.json";
 const PARAGRAPH_PROPERTIES: &str = "ParagraphProperties.schema.json";
+const CHARACTER_PROPERTIES: &str = "CharacterProperties.schema.json";
 
 fn property_schema(site: &str, field: &str) -> Option<&'static str> {
     match (site, field) {
         ("Textbox.schema.json", "preset_identifier") => Some(SHAPE_PROPERTIES),
         (PARAGRAPH_PROPERTIES, "preset_identifier") => Some(PARAGRAPH_PROPERTIES),
+        (CHARACTER_PROPERTIES, "preset_identifier") => Some(CHARACTER_PROPERTIES),
         _ => None,
     }
 }
@@ -272,7 +276,7 @@ impl Schemas {
         let presentation = compile("Presentation.schema.json")?;
         let manifest = compile("Manifest.schema.json")?;
         let preset = compile("Preset.schema.json")?;
-        let properties = [SHAPE_PROPERTIES, PARAGRAPH_PROPERTIES]
+        let properties = [SHAPE_PROPERTIES, PARAGRAPH_PROPERTIES, CHARACTER_PROPERTIES]
             .into_iter()
             .map(|name| Ok((name, compile(name)?)))
             .collect::<Result<_>>()?;
@@ -659,6 +663,7 @@ mod tests {
             ("Preset.schema.json", json!({"type": "object"})),
             (SHAPE_PROPERTIES, json!({"type": "object"})),
             (PARAGRAPH_PROPERTIES, json!({"type": "object"})),
+            (CHARACTER_PROPERTIES, json!({"type": "object"})),
         ] {
             if Some(name) != omit {
                 archive.start_file(
@@ -781,6 +786,7 @@ mod tests {
             "Preset.schema.json",
             SHAPE_PROPERTIES,
             PARAGRAPH_PROPERTIES,
+            CHARACTER_PROPERTIES,
         ] {
             let directory = tempfile::tempdir()?;
             let bytes = synthetic_archive(json!({}), Some(name))?;
