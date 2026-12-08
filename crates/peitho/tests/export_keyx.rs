@@ -36,18 +36,34 @@ fn keyx_lists() -> Result<(), Box<dyn Error>> {
         [0, 1, 2, 3, 4, 5, 6, 7, 8, 8, 8]
     );
     assert_eq!(package.numbered_ordinals("clamped")?, [1; 11]);
+    assert_eq!(
+        package.list_levels("clamped-return")?,
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 8, 8, 8, 8]
+    );
+    assert_eq!(
+        package.numbered_ordinals("clamped-return")?,
+        [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2]
+    );
     assert_eq!(package.numbered_ordinals("containers")?, [1, 2, 1, 2]);
     assert_eq!(package.text_group_count("containers")?, 2);
+    assert_eq!(
+        package.numbered_ordinals("sibling-nested")?,
+        [1, 1, 2, 2, 1]
+    );
+    assert_eq!(package.list_levels("sibling-nested")?, [0, 1, 1, 0, 1]);
+    assert_eq!(package.text_group_count("sibling-nested")?, 1);
     let begins_plain = package.paragraphs_named("begins-plain")?;
     assert_eq!(package.list_label(begins_plain[0])?, NoLabel);
-    assert_eq!(package.last_paragraph_list_label()?, NoLabel);
+    let ended = package.paragraphs_named("ended")?;
+    assert_eq!(package.list_label(ended.last().unwrap())?, NoLabel);
+    assert_eq!(package.last_paragraph_list_label()?, Bullet);
     assert_eq!(
         output
             .diagnostics
             .iter()
             .filter(|d| matches!(d.kind, DiagnosticKind::ListLevelClamped { .. }))
             .count(),
-        2
+        4
     );
     assert!(!output
         .diagnostics
@@ -85,10 +101,18 @@ fn keyx_lists() -> Result<(), Box<dyn Error>> {
         package.list_level_properties(bullets[5])?["label"]["string"]["string"],
         "▪"
     );
-    assert_eq!(
-        package.list_level_properties(bullets[4])?["text_indent"],
-        24.0 / 18.0
-    );
+    for index in [0, 1, 2, 4, 5] {
+        assert_eq!(
+            package.list_level_properties(bullets[index])?["text_indent"],
+            1.0
+        );
+    }
+    let paragraph_style = package.preset_properties(
+        bullets[4]["style"]["preset_identifier"]
+            .as_str()
+            .ok_or("missing small-run paragraph preset")?,
+    )?;
+    assert_eq!(paragraph_style["character_properties"]["font_size"], 24.0);
     let small = package.effective_characters("Small first run")?;
     assert_eq!(small["font_size"], 18.0);
     assert_eq!(small["character_fill"]["color"]["rgba"]["blue"], 1.0);
@@ -113,6 +137,36 @@ fn keyx_lists() -> Result<(), Box<dyn Error>> {
     let interrupted = package.paragraphs_named("interrupted")?;
     assert_eq!(package.list_label(interrupted[2])?, NoLabel);
     assert_eq!(package.list_label(interrupted[5])?, NoLabel);
+    let root = package.paragraphs_named("root-ended")?;
+    assert_eq!(package.text_group_count("root-ended")?, 2);
+    assert_eq!(package.numbered_ordinals("root-ended")?, [1, 1, 2]);
+    let root_layout = &package.layout_named("root-ended")?["identifier"];
+    let root_slide = package.main["slides"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|slide| &slide["layout"] == root_layout)
+        .unwrap();
+    let root_object = &root_slide["contents"][1];
+    assert_eq!(root_object["source_kind"], "user");
+    assert!(root_object.get("placeholder_info").is_none());
+    let root_plain = root.last().unwrap();
+    assert_eq!(
+        root_plain["contents"][0]["run"]["string"],
+        "After root list."
+    );
+    assert!(root_plain["list_style"]["preset_identifier"].is_string());
+    assert_eq!(package.list_label(root_plain)?, NoLabel);
+    assert!(root_plain.get("list_start").is_none());
+    for (paragraph, count) in root[1..].iter().zip([1, 2, 1, 1]) {
+        assert_eq!(
+            package.list_properties(paragraph)?["levels"]
+                .as_array()
+                .unwrap()
+                .len(),
+            count
+        );
+    }
     fixtures::retain("lists.keyx", &output.bytes)?;
     fixtures::retain("lists.md", fixtures::lists_source().as_bytes())?;
     Ok(())
@@ -219,6 +273,73 @@ fn keyx_checker_enforces_list_invariants() -> Result<(), Box<dyn Error>> {
         .expect_err("checker accepted duplicate list and paragraph indents")
         .to_string();
     assert!(error.contains("paragraph indents"), "{error}");
+    package.main = original;
+    let layout_id = package.layout_named("root-ended")?["identifier"].clone();
+    let slide = package.main["slides"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|slide| slide["layout"] == layout_id)
+        .unwrap();
+    let plain = slide["contents"][1]["object"]["textbox"]["text"]["paragraphs"]
+        .as_array_mut()
+        .unwrap()
+        .last_mut()
+        .unwrap()
+        .as_object_mut()
+        .unwrap();
+    for field in ["list_style", "list_level", "list_start"] {
+        plain.remove(field);
+    }
+    let error = package
+        .assert_all_references_resolve()
+        .expect_err("checker accepted an implicit list terminator")
+        .to_string();
+    assert!(
+        error.contains("paragraph after a list must explicitly select a list-style preset"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn keyx_list_placement_preserves_paragraphs_with_an_unrepresentable_unused_default(
+) -> Result<(), Box<dyn Error>> {
+    let output = fixtures::lists_package()?;
+    let package = KeyxPackage::read(&output.bytes)?;
+    package.validate_emitted(&schema::load_pinned()?)?;
+    let paragraphs = package.paragraphs_named("list-placement")?;
+    assert_eq!(paragraphs.len(), 5);
+    for (paragraph, (text, level, label_indent, text_indent)) in paragraphs.iter().zip([
+        ("Parent", 0, 0.0, 1.0),
+        ("Child", 1, 0.0, 1.0),
+        ("Child", 1, 12.0, 0.5),
+        ("Child", 1, 0.0, 2.0),
+        ("Child", 1, 48.0, 2.0),
+    ]) {
+        assert_eq!(paragraph["contents"][0]["run"]["string"], text);
+        assert_eq!(paragraph["list_level"], level);
+        assert_eq!(
+            package.list_level_properties(paragraph)?,
+            &json!({"label":{"string":{"string":"•"}},"label_indent":label_indent,"text_indent":text_indent})
+        );
+        assert!(paragraph.get("list_start").is_none());
+    }
+    assert_eq!(
+        package.list_properties(paragraphs[0])?["levels"][1],
+        json!({"label":"none","label_indent":0.0,"text_indent":0.0})
+    );
+    for paragraph in &paragraphs[1..] {
+        assert_eq!(
+            package.list_properties(paragraph)?["levels"][0],
+            json!({"label":{"string":{"string":"•"}},"label_indent":0.0,"text_indent":1.0})
+        );
+    }
+    let layout_id = &package.layout_named("list-placement")?["identifier"];
+    assert_eq!(
+        &package.main["slides"].as_array().unwrap().last().unwrap()["layout"],
+        layout_id
+    );
     Ok(())
 }
 
@@ -298,7 +419,7 @@ fn keyx_task7_list_probes() -> Result<(), Box<dyn Error>> {
         "list-none-marker",
         "list-first-line-space",
     ];
-    assert_eq!(package.slide_count(), 79);
+    assert_eq!(package.slide_count(), 83);
     for (index, name) in names.into_iter().enumerate() {
         let slide = &package.main["slides"][69 + index];
         assert_eq!(slide["layout"], package.layout_named(name)?["identifier"]);
@@ -409,6 +530,91 @@ fn keyx_task7_list_probes() -> Result<(), Box<dyn Error>> {
     assert!(spacing[1..]
         .iter()
         .all(|p| p["style"]["space_before"] == 18.0));
+    for (index, (name, paragraph_size, runs)) in [
+        ("list-paragraph-size-48", 48.0, vec![("Probe A", None)]),
+        ("list-run-size-48", 24.0, vec![("Probe B", Some(48.0))]),
+        (
+            "list-mixed-run-sizes",
+            24.0,
+            vec![("Pro", Some(12.0)), ("be C", Some(48.0))],
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let slide = &package.main["slides"][79 + index];
+        assert_eq!(slide["layout"], package.layout_named(name)?["identifier"]);
+        let objects = slide["contents"].as_array().unwrap();
+        assert_eq!(objects.len(), 1);
+        let textbox = &objects[0]["object"]["textbox"];
+        assert_eq!(textbox["geometry"]["position"]["x"], 54.0);
+        assert_eq!(
+            textbox["geometry"]["position"],
+            package.main["slides"][69]["contents"][0]["object"]["textbox"]["geometry"]["position"]
+        );
+        let paragraphs = package.paragraphs_named(name)?;
+        assert_eq!(paragraphs.len(), 1);
+        let paragraph = paragraphs[0];
+        let properties =
+            package.preset_properties(paragraph["style"]["preset_identifier"].as_str().unwrap())?;
+        assert_eq!(properties["character_properties"]["font_name"], "Helvetica");
+        assert_eq!(
+            properties["character_properties"]["font_size"],
+            paragraph_size
+        );
+        assert_eq!(
+            package.list_label(paragraph)?,
+            keyx_package::ListLabel::Bullet
+        );
+        assert_eq!(paragraph["list_level"], 0);
+        let level = package.list_level_properties(paragraph)?;
+        assert_eq!(level["label_indent"], 0.0);
+        assert_eq!(level["text_indent"], 1.0);
+        let contents = paragraph["contents"].as_array().unwrap();
+        assert_eq!(contents.len(), runs.len());
+        for (content, (text, size)) in contents.iter().zip(runs) {
+            let run = &content["run"];
+            assert_eq!(run["string"], text);
+            if let Some(size) = size {
+                let delta = package
+                    .preset_properties(run["style"]["preset_identifier"].as_str().unwrap())?;
+                assert_eq!(delta, &json!({"font_size":size}));
+            } else {
+                assert!(run.get("style").is_none());
+            }
+            assert_eq!(
+                package.effective_characters(text)?["font_size"],
+                size.unwrap_or(paragraph_size)
+            );
+        }
+    }
+    let slide = &package.main["slides"][82];
+    assert_eq!(
+        slide["layout"],
+        package.layout_named("list-decimal-paren-right")?["identifier"]
+    );
+    assert_eq!(slide["contents"].as_array().unwrap().len(), 1);
+    let textbox = &slide["contents"][0]["object"]["textbox"];
+    assert_eq!(
+        textbox["geometry"],
+        package.main["slides"][69]["contents"][0]["object"]["textbox"]["geometry"]
+    );
+    let paragraphs = package.paragraphs_named("list-decimal-paren-right")?;
+    assert_eq!(paragraphs.len(), 3);
+    assert_eq!(
+        package.numbered_ordinals("list-decimal-paren-right")?,
+        [1, 2, 3]
+    );
+    for paragraph in paragraphs {
+        let properties =
+            package.preset_properties(paragraph["style"]["preset_identifier"].as_str().unwrap())?;
+        assert_eq!(properties["character_properties"]["font_name"], "Helvetica");
+        assert_eq!(properties["character_properties"]["font_size"], 24.0);
+        assert_eq!(
+            package.list_level_properties(paragraph)?["label"]["number"]["number_format"],
+            json!({"kind":"numeric","format":"paren","upper":false})
+        );
+    }
     package.validate_probe(&schema::load_pinned()?)?;
     fixtures::retain("text-probe.keyx", &bytes)?;
     Ok(())
@@ -1302,7 +1508,7 @@ fn keyx_text_property_probe() -> Result<(), Box<dyn Error>> {
             .collect::<String>(),
         "852f8b7cd4d4e42e7e27a6aa3366339e86f5bc453dea02387d2efd87b1bcc20f"
     );
-    assert_eq!((package.layout_count(), package.slide_count()), (79, 79));
+    assert_eq!((package.layout_count(), package.slide_count()), (83, 83));
     let mut texts = std::collections::BTreeSet::new();
     for (index, name) in [
         "baseline",

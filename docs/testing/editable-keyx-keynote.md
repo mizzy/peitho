@@ -273,6 +273,27 @@ check by eye:
    and 66 (border only, with and without an explicit transparent fill) must
    look the same.
 
+## Task 7: lists
+
+```sh
+KEYX_ARTIFACT_DIR=.screenshots/keyx \
+  cargo test -p peitho --test export_keyx keyx_lists -- --exact --nocapture
+KEYX_ARTIFACT_DIR=.screenshots/keyx \
+  cargo test -p peitho --test export_keyx keyx_presets_and_text_geometry -- --exact --nocapture
+scripts/keyx-keynote-check.sh open .screenshots/keyx/lists.keyx .screenshots/keyx/lists-open
+```
+
+On copies of `lists.keyx` and `text-probe.keyx`, export the slide images:
+
+1. `lists.keyx`: read every slide. Numbers must be the ones the slide's text
+   names (`sequence` shows 3, 4, 5, 7, 8; `adjacent` shows 1, 2 twice), nested
+   items step right, the red label sits beside black text, and the item with a
+   small first run starts at the same x as its siblings. The `containers`
+   and free-text slides overlap two boxes on purpose; the slide that returns
+   from clamped levels must end with two items numbered 2.
+2. Probe slides 70–83: read the label and text columns from the pixels and
+   compare them with the plan's Task 7 **Measured** table.
+
 ## Run record
 
 ### Task 1: minimal package
@@ -481,3 +502,25 @@ SHA-256 `87d093df43c33c18c61bf282a23f5ecda8e888efb1633f23275386f95ebc8ec0`,
   could be read; the fixtures now use a white slide.
 - Not done: comparison with Chrome's PDF (synthetic fixture geometry);
   editing a character preset in Keynote's UI.
+
+### Task 7: lists
+
+2026-12-08, macOS 27.2.1, Keynote 16.0, Japanese UI. `lists.keyx` SHA-256
+`fbb5adef4d5efb88b5c058d1bfe15279d1d76d2e5bf097e53015f16cc483ebf7`,
+`text-probe.keyx`
+`25a20e407af1e59faa6c321654f577e70e5b2a21fb8f6fbe89195b55b4534625`.
+
+- `open` on `lists.keyx` returned 0: sixteen slides, the no-warnings line.
+- Steps 1 and 2 passed; the columns are in the plan's Task 7 **Measured**
+  table.
+- The first run found a defect: the item whose first run is smaller than its
+  paragraph started 8 pt right of its siblings, because the indent ratio was
+  divided by the run's size. Slides 80–82 were added to settle which size
+  Keynote uses (the paragraph style's), the exporter was changed, and the
+  rerun put the item on its siblings' column.
+- Review added slide 83 (`1)` labels) and four fixture slides (a return from
+  clamped levels, a list in a free text box, sibling nested lists, a slot
+  with an unrepresentable unused level default); the hashes above are of the
+  final files, measured again in full.
+- Not done: comparison with Chrome's PDF (synthetic fixture geometry);
+  editing a list in Keynote's UI.

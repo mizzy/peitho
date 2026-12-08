@@ -729,11 +729,55 @@ impl<'package> Text<'package> {
 
 #[derive(Clone, Serialize)]
 pub(super) struct Paragraph<'package> {
-    pub contents: Vec<Constituent<'package>>,
+    contents: Vec<Constituent<'package>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub style: Option<ParagraphFormatting<'package>>,
+    style: Option<ParagraphFormatting<'package>>,
     #[serde(flatten)]
-    pub list: Option<ListFormatting<'package>>,
+    list: Option<ListFormatting<'package>>,
+}
+
+impl<'package> Paragraph<'package> {
+    /// Project the same sealed list plan into the selected preset, explicit
+    /// ordinal and paragraph indents. Callers cannot supply those separately.
+    pub(super) fn resolved(
+        package: &mut super::package::Registrations<'package>,
+        level: &super::text::LevelPresets<'_, 'package>,
+        plan: &super::text::ListPlan,
+        mut properties: ParagraphStyle,
+        contents: Vec<Constituent<'package>>,
+    ) -> Result<Self, super::text::ListStyleError> {
+        let (left, first) = plan.paragraph_indents();
+        let (base_left, base_first) = level.paragraph_indents();
+        for (property, value, inherited) in [
+            (&mut properties.left_indent, left, base_left),
+            (&mut properties.first_line_indent, first, base_first),
+        ] {
+            *property = if value == inherited {
+                Property::Omitted
+            } else {
+                value.into()
+            };
+        }
+        let list = plan
+            .selects_list()
+            .then(|| {
+                Ok(ListFormatting {
+                    list_style: ListAdoption {
+                        preset_identifier: package.add_list_preset(plan.properties()?),
+                    },
+                    list_level: plan.level(),
+                    list_start: plan.ordinal(),
+                })
+            })
+            .transpose()?;
+        let style = (list.is_some() || level.is_level || !properties.is_empty())
+            .then(|| ParagraphFormatting::with_level(level, properties));
+        Ok(Self {
+            contents,
+            style,
+            list,
+        })
+    }
 }
 
 #[derive(Clone, PartialEq, Serialize)]
@@ -798,27 +842,11 @@ struct ListAdoption<'package> {
 
 /// List properties belong to the paragraph, independently of its text style.
 #[derive(Clone, Serialize)]
-pub(super) struct ListFormatting<'package> {
+struct ListFormatting<'package> {
     list_style: ListAdoption<'package>,
     list_level: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
     list_start: Option<u32>,
-}
-
-impl<'package> ListFormatting<'package> {
-    pub(super) fn new(
-        preset: PresetRef<'package, ListPreset>,
-        level: crate::pptx::design::ListLevel,
-        ordinal: Option<u32>,
-    ) -> Self {
-        Self {
-            list_style: ListAdoption {
-                preset_identifier: preset,
-            },
-            list_level: level.number() - 1,
-            list_start: ordinal,
-        }
-    }
 }
 
 #[derive(Clone, Serialize)]

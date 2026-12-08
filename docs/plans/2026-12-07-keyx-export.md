@@ -462,6 +462,40 @@ out.list_level = Some(paragraph.level().number() - 1);
 out.list_start = ordinal;
 ```
 
+**As built** (2026-12-08):
+
+- Every list paragraph names a list-style preset and a zero-based `list_level`; presets are deduplicated package-wide like the other presets. In a placeholder a list style carries the derived defaults of every level plus the paragraph's own effective level; in a free text box, which has one root style, it carries the levels up to the paragraph's own. Derivation votes a level's bullet, margin and hanging indent separately, so a level default can be a combination no paragraph has, with a negative label column or gap. Such an entry at a level the paragraph does not use is written as a no-label entry with zero indents instead of failing the export; it changes nothing Keynote draws, only what an item looks like after the user moves it to that level in Keynote. The paragraph's own level is still validated.
+- One resolved value per paragraph (no label, bullet, or number with its ordinal) is the only source of the level properties, the paragraph's list reference with `list_start`, and the paragraph's indent pair, so a numbered label without an ordinal and a native label with a paragraph indent cannot be built. The indent mapping is one function. For a native label, `label_indent` is the label position (`margin_left + first_line`) and `text_indent` is the gap to the text (`-first_line`) divided by the font size of the paragraph's preset; the paragraph then contributes no indent of its own, because Keynote adds paragraph indents to the list's (see **Measured**). Where a level preset carries a non-zero indent, the list paragraph overrides both to zero. A paragraph without a label keeps the ordinary paragraph indents from Task 5 and a `none` label.
+- The ratio divides by the paragraph preset's font size, never by a run's size. The first version used the first run's size and Keynote put that item 8 pt too far right; the label glyph alone follows the first run.
+- The label colour is the derived bullet colour, else the first run's colour, written as the list style's `font_color`, so it is independent of the text colour.
+- Every native number is written as an explicit `list_start`. The counter is rebuilt per text container from the derived list identity, fragment location, level, scheme and seed: a same-level paragraph that is not the next item of that list resets it, a deeper paragraph does not. Counters are keyed by the list identity (every Markdown list has its own), not by the clamped level, so a list clamped onto level nine does not reset its parent: the parent's next item counts on. Derivation produces five schemes (decimal, lower/upper alpha, lower/upper roman, each with a period); they map to Keynote's numeric/alpha/roman kinds with the `decimal` format. The right-parenthesis scheme of the shared enum maps to `paren`, measured below, though no deck derives it today.
+- A paragraph after a list in the same container names an explicit `none` label style.
+- The nine-level clamp note is kept. Emission diagnostics already pass through the one existing deduplication (`keyx/layout.rs` calls the pptx function), so a clamped list is reported once. The adjacent-ordered-lists warning describes PowerPoint merging equal starts and is not emitted: with explicit ordinals Keynote shows each list's own numbers.
+
+**Measured** — 2026-12-08, Keynote 16.0 (macOS 27.2.1, Japanese UI). `lists.keyx` SHA-256 `fbb5adef4d5efb88b5c058d1bfe15279d1d76d2e5bf097e53015f16cc483ebf7`; probes are slides 70–83 of `text-probe.keyx` `25a20e407af1e59faa6c321654f577e70e5b2a21fb8f6fbe89195b55b4534625` (frame x 54, Helvetica 24 pt unless stated). Method: scratch copies, slide images exported at 1 px per point, ink columns read from the PNGs; the first glyph's side bearing adds about 1 px at 24 pt and 4 px at 48 pt.
+
+| Written | Observed |
+|---|---|
+| `label_indent` 0, `text_indent` 1.0 (slide 70) | label ink from x 55, text from x 78–79: text starts at frame + `label_indent` + `text_indent` × font size |
+| `label_indent` 18 (slide 71) | label 73, text 96–97 |
+| the same list style plus paragraph `left_indent` 42 and `first_line_indent` 18 (slide 72) | label 91, first-line text 114, continuation lines 138: paragraph indents are added to the list's |
+| paragraph preset 48 pt, no run override (slide 80) | text from x 106: the gap is 48 pt |
+| paragraph preset 24 pt, whole text in a 48 pt run (slide 81) | text from x 82: the gap stays 24 pt; the label is drawn at 48 pt |
+| paragraph preset 24 pt, first run 12 pt, second run 48 pt (slide 82) | text from x 79: the gap stays 24 pt; the label is drawn at 12 pt |
+| numbered items with `list_start` 3, 4, 5, a child with 1, then 7, 8 (slide 73) | exactly those numbers |
+| numbered items without `list_start` (slide 74) | Keynote counts 1, 2, 3, … on its own |
+| numbered items, a `none` paragraph, numbered items without `list_start` (slide 75) | the count continues across the interruption (3, 4), so a restart needs an explicit number |
+| three nested levels (slide 76) | each level at its own `label_indent` |
+| `font_color` red on the list style, black text (slide 77) | red label, black text |
+| `none` label with paragraph indents (slide 78) | no label; the text at the paragraph indent (x 103 for 48 pt) |
+| `space_before` on list items (slide 79) | applied between items |
+| numeric `paren` format with `list_start` 1, 2, 3 (slide 83) | `1)`, `2)`, `3)` |
+| `lists.keyx` (16 slides): bullets, non-one starts, a nested child, an interruption, continuation and nested plain paragraphs, two adjacent lists both starting at 1, the five derived schemes, items nested deeper than nine levels with a return to the clamped parents, a list in a free text box, a list after and before plain text, two sibling nested lists both starting at 1, and a slot whose voted level-two default has a negative label column | every number and level as written; the clamped parents continue at 2; the sibling lists show 1, 2 and 1; every item of the last slide sits at its own measured column; adjacent lists show 1, 2 and 1, 2; an alpha or roman label wider than its gap pushes its own text right |
+
+`open` on `lists.keyx` returned 0 with the no-warnings line.
+
+Not measured: positions against Chrome (the fixture geometry is synthetic). Keynote left-aligns a number at `label_indent`, while a browser right-aligns the marker against the text, so numbers of different widths do not end at the same x as in Chrome. Editing a list in Keynote's UI (adding an item to an explicitly numbered list) was not tried.
+
 **Verification:**
 
 ```sh

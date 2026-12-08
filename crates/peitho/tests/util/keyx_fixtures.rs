@@ -82,7 +82,7 @@ pub fn lists_package() -> Result<ProbeOutput> {
                         &format!("body:{i}"),
                         json!({"kind":"text","paragraphs":paragraphs}),
                     );
-                    if *name == "containers" && i == 1 {
+                    if matches!(*name, "containers" | "root-ended") && i == 1 {
                         // The overlap makes sealed derivation create a second
                         // text container, whose defaults are the root style.
                         fragment["rect"]["y"] = json!(60);
@@ -186,6 +186,21 @@ fn list_cases() -> Vec<ListCase> {
             .map(|level| item("Deep", level, true, Some(1)))
             .collect()],
     ));
+    let mut clamped_return_source: String = (0..11)
+        .map(|level| format!("{}1. Deep\n", "    ".repeat(level)))
+        .collect();
+    let mut clamped_return_items: Vec<_> = (0..11)
+        .map(|level| item("Deep", level, true, Some(1)))
+        .collect();
+    for (level, text) in [(9, "Clamped parent again"), (8, "Parent again")] {
+        clamped_return_source.push_str(&format!("{}2. {text}\n", "    ".repeat(level)));
+        clamped_return_items.push(item(text, level, true, None));
+    }
+    cases.push((
+        "clamped-return",
+        clamped_return_source,
+        vec![clamped_return_items],
+    ));
     cases.push((
         "containers",
         "1. Before\n2. Before again\n\n1) After\n2) After again\n".into(),
@@ -205,7 +220,16 @@ fn list_cases() -> Vec<ListCase> {
         "Before.\n\n- Native list text is long enough to establish a native-marker layout default\n- Another native item\n".into(),
         vec![vec![m::paragraph("Before.")],vec![item("Native list text is long enough to establish a native-marker layout default",0,false,None),item("Another native item",0,false,None)]],
     ));
-    // Keep the final plain paragraph last to pin the explicit list terminator.
+    cases.push((
+        "root-ended",
+        "Placeholder anchor.\n\n1. Root parent\n   1. Root child\n2. Root parent again\n\nAfter root list.\n".into(),
+        vec![
+            vec![m::paragraph("Placeholder anchor.")],
+            vec![item("Root parent",0,true,Some(1)),item("Root child",1,true,Some(1)),item("Root parent again",0,true,None)],
+            vec![m::paragraph("After root list.")],
+        ],
+    ));
+    // The trailing plain paragraph pins the explicit list terminator.
     cases.push((
         "ended",
         "- Last list item\n\nAfter the list.\n".into(),
@@ -213,6 +237,31 @@ fn list_cases() -> Vec<ListCase> {
             vec![item("Last list item", 0, false, None)],
             vec![m::paragraph("After the list.")],
         ],
+    ));
+    cases.push((
+        "sibling-nested",
+        "1. a\n   1. x\n   2. y\n2. b\n   1. z\n".into(),
+        vec![vec![
+            item("a", 0, true, Some(1)),
+            item("x", 1, true, Some(1)),
+            item("y", 1, true, None),
+            item("b", 0, true, None),
+            item("z", 1, true, Some(1)),
+        ]],
+    ));
+    let mut placement = vec![item("Parent", 0, false, None)];
+    // Every paragraph is representable, but independent votes yield a level-2
+    // default with left=32 and hanging=64. It must fall back only when unused.
+    for (left, hanging) in [(32, 32), (32, 16), (64, 64), (128, 64)] {
+        let mut child = item("Child", 1, false, None);
+        child["marginLeftPx"] = json!(left);
+        child["list"]["hangingPx"] = json!(hanging);
+        placement.push(child);
+    }
+    cases.push((
+        "list-placement",
+        "- Parent\n  - Child\n  - Child\n  - Child\n  - Child\n".into(),
+        vec![placement],
     ));
     cases
 }
@@ -852,7 +901,7 @@ fn append_text_probes(bytes: &[u8], lists: bool) -> Result<Vec<u8>> {
     Ok(output.finish()?.into_inner())
 }
 
-/// Append-only, unmeasured controls. Production supplies labels and list-style
+/// Append-only controls. Production supplies labels and list-style
 /// shape; only the explicitly requested probe coordinates and variants differ.
 fn append_list_probes(main: &mut Value, presets: &mut Value, template: &Value) -> Result<()> {
     let production = KeyxPackage::read(&lists_package()?.bytes)?;
@@ -1094,6 +1143,110 @@ fn append_list_probes(main: &mut Value, presets: &mut Value, template: &Value) -
             .push(json!({"identifier":layout_id,"name":name,"contents":[]}));
         main["slides"].as_array_mut().unwrap().push(json!({"identifier":format!("text-probe-slide-{slide_number}"),"layout":layout_id,"contents":objects}));
     }
+    // Isolate the paragraph size used by text_indent from the runs' glyph sizes.
+    for (index, (name, paragraph_size, runs)) in [
+        ("list-paragraph-size-48", 48.0, vec![("Probe A", None)]),
+        ("list-run-size-48", 24.0, vec![("Probe B", Some(48.0))]),
+        (
+            "list-mixed-run-sizes",
+            24.0,
+            vec![("Pro", Some(12.0)), ("be C", Some(48.0))],
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let slide_number = 80 + index;
+        let layout_id = format!("text-probe-layout-{slide_number}");
+        let paragraph_id = format!("text-probe-list-paragraph-{slide_number}");
+        let box_id = format!("text-probe-list-box-{slide_number}");
+        let list_id = format!("text-probe-list-{slide_number}-native");
+        let mut paragraph_properties = base_paragraph.clone();
+        paragraph_properties["character_properties"]["font_size"] = json!(paragraph_size);
+        let mut box_properties = base_box.clone();
+        box_properties["paragraph_properties"]["preset_identifier"] = json!(paragraph_id);
+        let mut level = bullet.clone();
+        level["label_indent"] = json!(0.0);
+        level["text_indent"] = json!(1.0);
+        presets.as_array_mut().unwrap().extend([
+            json!({"identifier":paragraph_id,"properties":paragraph_properties}),
+            json!({"identifier":box_id,"properties":box_properties}),
+            json!({"identifier":list_id,"properties":{"levels":[level],"font_color":black}}),
+        ]);
+        let mut contents = Vec::new();
+        for (run_index, (text, size)) in runs.into_iter().enumerate() {
+            let mut run = json!({"string":text});
+            if let Some(size) = size {
+                let character_id = format!("text-probe-character-{slide_number}-{run_index}");
+                presets
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"identifier":character_id,"properties":{"font_size":size}}));
+                run["style"] = json!({"preset_identifier":character_id});
+            }
+            contents.push(json!({"run":run}));
+        }
+        let mut style = native_paragraph_style.clone();
+        style["preset_identifier"] = json!(paragraph_id);
+        let mut textbox = template.clone();
+        textbox["preset_identifier"] = json!(box_id);
+        textbox["text"] = json!({"paragraphs":[{"contents":contents,"style":style,
+            "list_style":{"preset_identifier":list_id},"list_level":0}]});
+        textbox["geometry"]["width_valid"] = json!(true);
+        textbox["geometry"]["height_valid"] = json!(false);
+        main["theme"]["slide_layouts"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"identifier":layout_id,"name":name,"contents":[]}));
+        main["slides"].as_array_mut().unwrap().push(
+            json!({"identifier":format!("text-probe-slide-{slide_number}"),
+            "layout":layout_id,"contents":[{"source_kind":"user","object":{"textbox":textbox}}]}),
+        );
+    }
+    // Slide 83 isolates DecimalParenRight's exact production number format.
+    // It remains unmeasured until opened and measured in Keynote.
+    let slide_number = 83;
+    let name = "list-decimal-paren-right";
+    let layout_id = format!("text-probe-layout-{slide_number}");
+    let paragraph_id = format!("text-probe-list-paragraph-{slide_number}");
+    let box_id = format!("text-probe-list-box-{slide_number}");
+    let list_id = format!("text-probe-list-{slide_number}-native");
+    let mut box_properties = base_box;
+    box_properties["paragraph_properties"]["preset_identifier"] = json!(paragraph_id);
+    let mut level = number;
+    level["label"]["number"]["number_format"] =
+        peitho_core::keyx::test_support::decimal_paren_right_number_format();
+    level["label_indent"] = json!(0.0);
+    level["text_indent"] = json!(1.0);
+    presets.as_array_mut().unwrap().extend([
+        json!({"identifier":paragraph_id,"properties":base_paragraph}),
+        json!({"identifier":box_id,"properties":box_properties}),
+        json!({"identifier":list_id,"properties":{"levels":[level],"font_color":black}}),
+    ]);
+    let mut style = native_paragraph_style;
+    style["preset_identifier"] = json!(paragraph_id);
+    let paragraphs: Vec<_> = (1..=3)
+        .map(|ordinal| {
+            json!({
+                "contents":[{"run":{"string":format!("{name}: item {ordinal}")}}],
+                "style":style,"list_style":{"preset_identifier":list_id},
+                "list_level":0,"list_start":ordinal,
+            })
+        })
+        .collect();
+    let mut textbox = template.clone();
+    textbox["preset_identifier"] = json!(box_id);
+    textbox["text"] = json!({"paragraphs":paragraphs});
+    textbox["geometry"]["width_valid"] = json!(true);
+    textbox["geometry"]["height_valid"] = json!(false);
+    main["theme"]["slide_layouts"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"identifier":layout_id,"name":name,"contents":[]}));
+    main["slides"].as_array_mut().unwrap().push(
+        json!({"identifier":format!("text-probe-slide-{slide_number}"),
+        "layout":layout_id,"contents":[{"source_kind":"user","object":{"textbox":textbox}}]}),
+    );
     Ok(())
 }
 
