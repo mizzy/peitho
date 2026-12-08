@@ -763,14 +763,15 @@ final class Check {
     // Called on success, failure and handled HUP/INT/TERM. The only document
     // specifiers here are our UUID names: never enumerate/close other documents.
     func cleanup() -> Int32 {
+        let restoreFocus = application.map {
+            NSWorkspace.shared.frontmostApplication?.processIdentifier == $0.processIdentifier
+        } ?? false
         defer {
             if launchedKeynote, application?.isTerminated == false {
                 diagnostic("note: Keynote was left running")
             }
-            if let previousApplication, !previousApplication.isTerminated,
-               previousApplication.bundleIdentifier != keynoteBundleID,
-               let keynote = application,
-               NSWorkspace.shared.frontmostApplication?.processIdentifier == keynote.processIdentifier {
+            if restoreFocus, let previousApplication, !previousApplication.isTerminated,
+               previousApplication.bundleIdentifier != keynoteBundleID {
                 previousApplication.activate(options: [])
             }
         }
@@ -803,7 +804,7 @@ final class Check {
                 let ax = Accessibility(pid: app.processIdentifier,
                                        deadline: Deadline("Restore previous Keynote window", seconds: 5, ignoringSignals: true))
                 if let window = originalMainWindow {
-                    app.activate(options: [])
+                    if restoreFocus { app.activate(options: []) }
                     try ax.raiseWindow(window)
                 }
             } catch {
@@ -839,7 +840,7 @@ final class Check {
                 }
             } catch {
                 if initialPanelVisible != nil || restoreFailures.isEmpty {
-                    try? manual("Cannot restore Warnings visibility: \(error)", capture: false)
+                    try? manual("Cannot restore Warnings visibility: \(error)" + inactiveKeynoteSuffix(app), capture: false)
                 }
                 if status != 1 { status = 4 }
             }

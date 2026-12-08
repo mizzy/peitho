@@ -69,8 +69,10 @@ temporary directory and is removed on every trapped exit.
 
 The script brings Keynote to the front. At the end it reactivates the
 application that was frontmost before the run, but only if Keynote is still
-frontmost then; if Keynote was not running it is left running, with a note.
-If Keynote quits during a run the script fails and does not relaunch it.
+frontmost when cleanup starts (otherwise it does not activate anything); if Keynote was not running it is left running, with a note.
+If Keynote is no longer running when an operation starts, the script fails
+without launching it again (checked just before each operation, so not a
+guarantee; unmeasured).
 `compare` uses `PEITHO_BIN` (default `target/debug/peitho`; empty means
 unset), which must be a regular executable file.
 
@@ -296,20 +298,24 @@ list of open documents, and the frontmost application afterwards:
 
 | State before the run | Runs | Result |
 |---|---|---|
-| No other document | `broken-style`, `minimal` | 3, 0; no document left open |
-| Another clean document open, panel hidden | `minimal`, `broken-layout`, `broken-style` | 0, 3, 3; item still `警告を表示`; other document still open |
-| `compare` on `minimal` | one run | 0 |
+| No other document | `broken-style` | 3; no document left open |
+| Another clean document open, panel hidden | `minimal`, `broken-layout` | 0, 3; item still `警告を表示`; other document still open |
+| Same, with Finder activated 2 s and 5 s into the run | `minimal` ×2 | 0, 0; state restored as above |
 
-After every run the application that had been frontmost was frontmost again.
+After every run the application that had been frontmost before it was
+frontmost again. In the two Finder runs the script had activated Keynote again
+before cleanup, so they did not exercise the path where Keynote is not
+frontmost at cleanup.
 
-Two earlier revisions differ from the committed one only outside the panel
+Three earlier revisions differ from the committed one only outside the panel
 state machine (messages, restoring the frontmost application, input checks,
-not relaunching Keynote, removed duplication). On them, twenty runs returned
+not relaunching Keynote, removed duplication). On them, twenty-five runs returned
 the expected status and restored the state every time: panel showing with
 another clean document (`minimal` ×4, `broken-style` ×3, `broken-layout` ×2),
-panel hidden with another document (`minimal` ×3, `broken-style` ×2), and no
-other document (`broken-style` ×2, `minimal` ×2, `broken-preset`,
-`broken-resource`); `PEITHO_BIN` naming a directory returned 2 before Keynote
+panel hidden with another document (`minimal` ×4, `broken-style` ×3,
+`broken-layout`), and no other document (`broken-style` ×3, `minimal` ×3,
+`broken-preset`, `broken-resource`), plus `compare` on `minimal` twice
+(0 both times); `PEITHO_BIN` naming a directory returned 2 before Keynote
 was touched. With the panel showing another clean document, a broken probe
 never returned 0, so the panel did not show the other document's stale
 no-warnings line under the scratch title (five runs; not a proof). The
@@ -320,8 +326,11 @@ run; whether it is needed was not isolated.
 
 Not done:
 
-- A run in which another application is brought to the front on purpose
-  (the reason text added for it has not been seen on screen).
+- A run in which Keynote is not frontmost when the panel is read or at
+  cleanup (the reason text and the no-activation path have not been seen).
+- A start with Keynote not running, and Keynote quitting during a run. Both
+  need the person's Keynote to be quit, which this script and these runs
+  never do.
 - The manual-inspection path's window PNGs (`document-window.png` was written
   in one status-4 run; `warnings-window.png` has not been seen).
 - An operation timeout or export failure, and cleanup after it.
