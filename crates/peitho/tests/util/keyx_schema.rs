@@ -1,26 +1,17 @@
-//! Authenticate Apple's unvendored schemas and validate declared types, enums and required fields.
-//! No schema closes objects with additionalProperties/unevaluatedProperties: unknown or misspelled
-//! keys pass. Reference checks and opening the package in Keynote remain separate acceptance gates.
+//! Check declared types, enums and required fields in Peitho output. Unknown keys pass Apple's open-world
+//! schemas; reference checks and opening in Keynote remain separate acceptance gates.
+//! Apple's Preset.schema.json only constrains properties to an object. Peitho deliberately applies
+//! stricter body checks at exactly the reference sites its emitter writes:
+//! - Textbox.preset_identifier -> Stylesheet.ShapeStyle.ShapeProperties.schema.json.
+//! - ParagraphProperties.preset_identifier -> ParagraphProperties.schema.json, reached through
+//!   paragraph_properties in shape properties. Parent presets retain their descendants' kind.
 //!
-//! Preset property mappings (schema filenames below are inside SCHEMA_DIRECTORY):
-//! - Textbox/Shape/ConnectionLine and ShapeStyle -> Stylesheet.ShapeStyle.ShapeProperties.schema.json
-//!   (Stylesheet.ShapeStyle.schema.json description and properties; Stylesheet.schema.json styles).
-//! - Paragraph and ParagraphProperties/paragraph_properties -> ParagraphProperties.schema.json;
-//!   TextRun and CharacterProperties -> CharacterProperties.schema.json (Paragraph.schema.json and
-//!   TextRun.schema.json style descriptions; ParagraphProperties.schema.json/CharacterProperties.schema.json).
-//! - ListProperties -> ListProperties.schema.json (its stylesheet lookup description).
-//! - Image/Movie and MediaStyle -> Stylesheet.MediaStyle.MediaProperties.schema.json
-//!   (Stylesheet.MediaStyle.schema.json description and properties).
-//! - Stylesheet ParagraphStyle/CharacterStyle/ListStyle -> their properties $ref, as defined in
-//!   Stylesheet.ParagraphStyle.schema.json/Stylesheet.CharacterStyle.schema.json/Stylesheet.ListStyle.schema.json.
-//! - Table stylesheet CellStyle/OverallStyle/BodyStrokeStyle/HeaderFooterStrokeStyle -> their properties
-//!   $ref: Table.CellProperties.schema.json and Table.VisualProperties.{Overall,BodyStroke,HeaderFooterStroke}Properties.schema.json
-//!   (the corresponding Stylesheet.TableStyleCollection.*.schema.json files).
+//! Other preset_identifier sites and string following_style/list_style in preset bodies are
+//! unsupported until their emitter task adds them. Mixed-kind use and unused presets also fail.
 //!
-//! These property objects can themselves adopt presets of the same kind. ParagraphProperties.schema.json
-//! also defines following_style/list_style string references. Preset.schema.json defines parent
-//! inheritance; parent presets are checked against every use kind of their descendants.
-//! Other reference sites and presets without a known use fail; no mapping is guessed from field names.
+//! This is not a validator for arbitrary Keynote output. Measured 2026-12-08: Keynote 16's own
+//! k16 mini.keyx and tour.keyx fail this stricter check because tableName-N-shapeStyle presets
+//! contain paragraph_properties: null, but ShapeProperties declares a non-null $ref there.
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -34,7 +25,9 @@ use std::{
     sync::Mutex,
 };
 
-use jsonschema::{Draft, Registry, Retrieve, Uri, Validator};
+use jsonschema::{
+    error::ValidationErrorKind, Draft, Registry, Retrieve, Uri, ValidationError, Validator,
+};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use zip::ZipArchive;
@@ -59,65 +52,11 @@ static ACQUISITION: Mutex<()> = Mutex::new(());
 
 const SHAPE_PROPERTIES: &str = "Stylesheet.ShapeStyle.ShapeProperties.schema.json";
 const PARAGRAPH_PROPERTIES: &str = "ParagraphProperties.schema.json";
-const CHARACTER_PROPERTIES: &str = "CharacterProperties.schema.json";
-const LIST_PROPERTIES: &str = "ListProperties.schema.json";
-const MEDIA_PROPERTIES: &str = "Stylesheet.MediaStyle.MediaProperties.schema.json";
-const CELL_PROPERTIES: &str = "Table.CellProperties.schema.json";
-const OVERALL_PROPERTIES: &str = "Table.VisualProperties.OverallProperties.schema.json";
-const BODY_STROKE_PROPERTIES: &str = "Table.VisualProperties.BodyStrokeProperties.schema.json";
-const HEADER_STROKE_PROPERTIES: &str =
-    "Table.VisualProperties.HeaderFooterStrokeProperties.schema.json";
-const PROPERTY_SCHEMAS: &[&str] = &[
-    SHAPE_PROPERTIES,
-    PARAGRAPH_PROPERTIES,
-    CHARACTER_PROPERTIES,
-    LIST_PROPERTIES,
-    MEDIA_PROPERTIES,
-    CELL_PROPERTIES,
-    OVERALL_PROPERTIES,
-    BODY_STROKE_PROPERTIES,
-    HEADER_STROKE_PROPERTIES,
-];
 
 fn property_schema(site: &str, field: &str) -> Option<&'static str> {
-    if site == PARAGRAPH_PROPERTIES {
-        match field {
-            "following_style" => return Some(PARAGRAPH_PROPERTIES),
-            "list_style" => return Some(LIST_PROPERTIES),
-            _ => {}
-        }
-    }
-    if field != "preset_identifier" {
-        return None;
-    }
-    match site {
-        "Textbox.schema.json"
-        | "Shape.schema.json"
-        | "ConnectionLine.schema.json"
-        | "Stylesheet.ShapeStyle.schema.json"
-        | SHAPE_PROPERTIES => Some(SHAPE_PROPERTIES),
-        "Paragraph.schema.json"
-        | "Stylesheet.ParagraphStyle.schema.json"
-        | PARAGRAPH_PROPERTIES => Some(PARAGRAPH_PROPERTIES),
-        "TextRun.schema.json" | "Stylesheet.CharacterStyle.schema.json" | CHARACTER_PROPERTIES => {
-            Some(CHARACTER_PROPERTIES)
-        }
-        "Stylesheet.ListStyle.schema.json" | LIST_PROPERTIES => Some(LIST_PROPERTIES),
-        "Image.schema.json"
-        | "Movie.schema.json"
-        | "Stylesheet.MediaStyle.schema.json"
-        | MEDIA_PROPERTIES => Some(MEDIA_PROPERTIES),
-        "Stylesheet.TableStyleCollection.CellStyle.schema.json" | CELL_PROPERTIES => {
-            Some(CELL_PROPERTIES)
-        }
-        "Stylesheet.TableStyleCollection.OverallStyle.schema.json" | OVERALL_PROPERTIES => {
-            Some(OVERALL_PROPERTIES)
-        }
-        "Stylesheet.TableStyleCollection.BodyStrokeStyle.schema.json" | BODY_STROKE_PROPERTIES => {
-            Some(BODY_STROKE_PROPERTIES)
-        }
-        "Stylesheet.TableStyleCollection.HeaderFooterStrokeStyle.schema.json"
-        | HEADER_STROKE_PROPERTIES => Some(HEADER_STROKE_PROPERTIES),
+    match (site, field) {
+        ("Textbox.schema.json", "preset_identifier") => Some(SHAPE_PROPERTIES),
+        (PARAGRAPH_PROPERTIES, "preset_identifier") => Some(PARAGRAPH_PROPERTIES),
         _ => None,
     }
 }
@@ -133,14 +72,6 @@ struct PresetUse {
     identifier: String,
     schema: &'static str,
     location: String,
-    named_style: bool,
-}
-
-#[derive(Default)]
-struct References {
-    pending: VecDeque<PresetUse>,
-    mapped: BTreeSet<String>,
-    unmapped: BTreeSet<String>,
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -336,12 +267,8 @@ impl Schemas {
         let presentation = compile("Presentation.schema.json")?;
         let manifest = compile("Manifest.schema.json")?;
         let preset = compile("Preset.schema.json")?;
-        // Tiny injected archives need only their own schemas. A missing body
-        // schema is an error when a package actually needs that mapping.
-        let properties = PROPERTY_SCHEMAS
-            .iter()
-            .copied()
-            .filter(|name| documents.contains_key(*name))
+        let properties = [SHAPE_PROPERTIES, PARAGRAPH_PROPERTIES]
+            .into_iter()
             .map(|name| Ok((name, compile(name)?)))
             .collect::<Result<_>>()?;
         drop(registry);
@@ -364,7 +291,7 @@ impl Schemas {
         resource: &str,
         location: &str,
         visited: &mut BTreeSet<(String, String)>,
-        sites: &mut BTreeMap<String, BTreeSet<&'static str>>,
+        sites: &mut BTreeMap<String, &'static str>,
     ) {
         if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
             if visited.insert((reference.to_owned(), location.to_owned())) {
@@ -381,10 +308,7 @@ impl Schemas {
                 if let Some(child) = object.get(field) {
                     let child_location = pointer(location, field);
                     if let Some(kind) = property_schema(resource, field) {
-                        sites
-                            .entry(child_location.clone())
-                            .or_default()
-                            .insert(kind);
+                        sites.insert(child_location.clone(), kind);
                     }
                     self.schema_sites(
                         child,
@@ -418,7 +342,12 @@ impl Schemas {
         }
     }
 
-    fn references(&self, value: &Value, schema: &str, location: &str, references: &mut References) {
+    fn references(
+        &self,
+        value: &Value,
+        schema: &str,
+        location: &str,
+    ) -> Result<VecDeque<PresetUse>> {
         let mut sites = BTreeMap::new();
         self.schema_sites(
             value,
@@ -431,42 +360,46 @@ impl Schemas {
         fn walk(
             value: &Value,
             location: &str,
-            sites: &BTreeMap<String, BTreeSet<&'static str>>,
-            references: &mut References,
-        ) {
+            sites: &BTreeMap<String, &'static str>,
+            references: &mut VecDeque<PresetUse>,
+        ) -> Result<()> {
             match value {
                 Value::Object(object) => {
                     for (field, child) in object {
                         let location = pointer(location, field);
-                        if let Some(identifier) = child.as_str() {
-                            if let Some(kinds) = sites.get(&location) {
-                                references.mapped.insert(location.clone());
-                                for schema in kinds {
-                                    references.pending.push_back(PresetUse {
-                                        identifier: identifier.to_owned(),
-                                        schema,
-                                        location: location.clone(),
-                                        named_style: field != "preset_identifier",
-                                    });
-                                }
-                            } else if field == "preset_identifier" {
-                                references.unmapped.insert(location.clone());
-                            }
-                        } else if field == "preset_identifier" {
-                            references.unmapped.insert(location.clone());
+                        if field == "preset_identifier" {
+                            let schema = sites
+                                .get(&location)
+                                .ok_or_else(|| format!("{location}: unsupported reference site"))?;
+                            let identifier = child.as_str().ok_or_else(|| {
+                                format!("{location}: expected a preset identifier string")
+                            })?;
+                            references.push_back(PresetUse {
+                                identifier: identifier.to_owned(),
+                                schema,
+                                location: location.clone(),
+                            });
+                        } else if location.starts_with("presets.json#")
+                            && child.is_string()
+                            && matches!(field.as_str(), "following_style" | "list_style")
+                        {
+                            return Err(format!("{location}: unsupported reference site").into());
                         }
-                        walk(child, &location, sites, references);
+                        walk(child, &location, sites, references)?;
                     }
                 }
                 Value::Array(items) => {
                     for (index, child) in items.iter().enumerate() {
-                        walk(child, &pointer(location, index), sites, references);
+                        walk(child, &pointer(location, index), sites, references)?;
                     }
                 }
                 _ => {}
             }
+            Ok(())
         }
-        walk(value, location, &sites, references);
+        let mut references = VecDeque::new();
+        walk(value, location, &sites, &mut references)?;
+        Ok(references)
     }
 
     fn validate_preset_bodies(&self, package: &KeyxPackage) -> Result<()> {
@@ -485,50 +418,23 @@ impl Schemas {
                 );
             }
         }
-        let mut references = References::default();
-        self.references(
-            &package.main,
-            "Presentation.schema.json",
-            "main.json#",
-            &mut references,
-        );
-        let mut checked = BTreeSet::new();
-        while let Some(mut reference) = references.pending.pop_front() {
-            if reference.named_style && !targets.contains_key(reference.identifier.as_str()) {
-                let collection = if reference.schema == LIST_PROPERTIES {
-                    "list_styles"
-                } else {
-                    "paragraph_styles"
-                };
-                if let Some(styles) = package
-                    .main
-                    .pointer(&format!("/stylesheet/{collection}"))
-                    .and_then(Value::as_array)
-                {
-                    // Apple's ParagraphProperties description specifies identifiers before names.
-                    if let Some(style) = styles
-                        .iter()
-                        .find(|s| s["preset_identifier"] == reference.identifier)
-                        .or_else(|| styles.iter().find(|s| s["name"] == reference.identifier))
-                    {
-                        if let Some(id) = style["preset_identifier"].as_str() {
-                            reference.identifier = id.to_owned();
-                        } else {
-                            // Inline style properties were validated by Presentation.schema.json.
-                            continue;
-                        }
-                    }
-                }
-            }
+        let mut pending =
+            self.references(&package.main, "Presentation.schema.json", "main.json#")?;
+        let mut checked = BTreeMap::new();
+        while let Some(reference) = pending.pop_front() {
             let index = *targets.get(reference.identifier.as_str()).ok_or_else(|| {
                 format!(
                     "{}: missing preset {:?}",
                     reference.location, reference.identifier
                 )
             })?;
-            if !checked.insert((index, reference.schema)) {
+            if let Some((kind, first_use)) = checked.get(&index) {
+                if *kind != reference.schema {
+                    return Err(format!("presets.json#/{index}: preset {:?} is used as more than one kind: {kind} at {first_use}; {} at {}", reference.identifier, reference.schema, reference.location).into());
+                }
                 continue;
             }
+            checked.insert(index, (reference.schema, reference.location));
             let location = format!("presets.json#/{index}/properties");
             let validator = self
                 .properties
@@ -538,30 +444,21 @@ impl Schemas {
             if !errors.is_empty() {
                 return Err(errors.join("\n").into());
             }
-            self.references(
+            pending.extend(self.references(
                 &presets[index]["properties"],
                 reference.schema,
                 &location,
-                &mut references,
-            );
+            )?);
             if let Some(parent) = presets[index]["parent_identifier"].as_str() {
-                references.pending.push_back(PresetUse {
+                pending.push_back(PresetUse {
                     identifier: parent.to_owned(),
                     schema: reference.schema,
                     location: format!("presets.json#/{index}/parent_identifier"),
-                    named_style: false,
                 });
             }
         }
-        // A body can have several kinds. A reference discovered by any of
-        // them is known, even if another kind leaves that key open-world.
-        if let Some(location) = references.unmapped.difference(&references.mapped).next() {
-            return Err(
-                format!("{location}: no known preset mapping for this reference site").into(),
-            );
-        }
         for (index, preset) in presets.iter().enumerate() {
-            if !checked.iter().any(|(target, _)| *target == index) {
+            if !checked.contains_key(&index) {
                 return Err(format!(
                     "presets.json#/{index}: preset {} is never referenced from a known use",
                     preset["identifier"]
@@ -601,18 +498,34 @@ impl Schemas {
 }
 
 fn validation_errors(validator: &Validator, location: &str, value: &Value) -> Vec<String> {
-    validator
-        .iter_errors(value)
-        .map(|error| {
-            format!(
-                "{location}{}: {error} (schema: {})",
-                error.instance_path(),
-                error
-                    .absolute_keyword_location()
-                    .expect("schemas have an absolute base URI")
-            )
-        })
-        .collect()
+    fn append(error: &ValidationError<'_>, location: &str, errors: &mut Vec<String>) {
+        let instance = error.instance().to_string();
+        let mut characters = instance.chars();
+        let mut excerpt: String = characters.by_ref().take(120).collect();
+        if characters.next().is_some() {
+            excerpt.push('…');
+        }
+        errors.push(format!(
+            "{location}{}: {} (schema: {})",
+            error.instance_path(),
+            error.masked_with(excerpt),
+            error
+                .absolute_keyword_location()
+                .expect("schemas have an absolute base URI")
+        ));
+        if let ValidationErrorKind::OneOfNotValid { context }
+        | ValidationErrorKind::AnyOf { context } = error.kind()
+        {
+            for child in context.iter().flatten() {
+                append(child, location, errors);
+            }
+        }
+    }
+    let mut errors = Vec::new();
+    for error in validator.iter_errors(value) {
+        append(&error, location, &mut errors);
+    }
+    errors
 }
 
 #[cfg(test)]
@@ -620,6 +533,31 @@ mod tests {
     use super::*;
     use serde_json::json;
     use zip::{write::SimpleFileOptions, ZipWriter};
+
+    #[test]
+    fn keyx_schema_anyof_reports_leaf_and_truncates_instance() -> Result<()> {
+        let validator = jsonschema::options()
+            .with_draft(Draft::Draft202012)
+            .with_base_uri(format!("{BASE_URI}example.json"))
+            .build(&json!({"anyOf": [
+                {"properties": {"value": {"enum": ["allowed"]}}},
+                {"type": "null"}
+            ]}))?;
+        let value = "not-allowed-🦀".repeat(200);
+        let errors = validation_errors(&validator, "main.json#", &json!({"value": value}));
+        assert!(
+            errors
+                .iter()
+                .any(|line| line.starts_with("main.json#/value: ")
+                    && line.contains("example.json#/anyOf/0/properties/value/enum")),
+            "missing nested anyOf leaf"
+        );
+        assert!(
+            !errors.iter().any(|line| line.contains(&value)),
+            "instance dump was not truncated"
+        );
+        Ok(())
+    }
 
     #[test]
     fn keyx_schema_cache_path_resolution() -> Result<()> {
@@ -689,6 +627,8 @@ mod tests {
             ("Presentation.schema.json", presentation),
             ("Manifest.schema.json", json!({"type": "object"})),
             ("Preset.schema.json", json!({"type": "object"})),
+            (SHAPE_PROPERTIES, json!({"type": "object"})),
+            (PARAGRAPH_PROPERTIES, json!({"type": "object"})),
         ] {
             if Some(name) != omit {
                 archive.start_file(
@@ -809,6 +749,8 @@ mod tests {
             "Presentation.schema.json",
             "Manifest.schema.json",
             "Preset.schema.json",
+            SHAPE_PROPERTIES,
+            PARAGRAPH_PROPERTIES,
         ] {
             let directory = tempfile::tempdir()?;
             let bytes = synthetic_archive(json!({}), Some(name))?;
