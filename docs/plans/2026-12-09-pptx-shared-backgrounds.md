@@ -42,8 +42,9 @@ layer's origin. Measured with twelve boxes where every other one has a child at
 `top: -37px; left: -13px` (transparent text) and every third one a
 `visibility: hidden` child at the same place: with the rule on the wrap all
 twelve are pixel-identical; with the rule on the slide the boxes with the
-transparent-text child differ from the others. The slide already has `transform: scale(1)`, so the wrap's new
-stacking context and containing block change nothing for slide content.
+transparent-text child differ from the others. The slide already has
+`transform: scale(1)`, so the wrap's new stacking context and containing block
+change nothing for slide content.
 
 It is in the document's CSS rather than a per-capture style change because it
 is a property of how the document is rastered: raster captures and background
@@ -61,10 +62,14 @@ remember it.
   override: layout and slide XML change, not only media.
 - Theme colours are derived from the modal background's most frequent pixel,
   which can move by a level with the dither phase or with the modal page.
-
 - Pinned renderer: three goldens changed (`cards-final-2` 28 pixels by at most
   12 levels, `mixed-final-2` 14 by 2, `two-column-final-2` 7 by 1); every other
   golden is byte-identical, including pages with layout text in the background.
+  The changed pixels are not gradient dither: they sit on the rounded corners
+  and edges of boxes (the two left corners of the embed card, a shape outline,
+  two short vertical edges), so edge antialiasing of a few shapes also changes
+  with the per-slide layer. Cause not isolated; `outside_ink_delta` is
+  unchanged for all three pages.
 - Not measured: Chrome may refuse LCD text antialiasing in a layer with
   `will-change: transform`. Where the opaque page draws LCD text (GitHub's
   Linux runner, see the fragment-fallback record), text that stays in a
@@ -91,7 +96,7 @@ regenerated.
 | | before | after |
 |---|---|---|
 | `.pptx` size | 92.6 MB | 30.1 MB |
-| distinct background images | 126 (94.1 MB) | 34 (27.9 MB) |
+| distinct background images (PNG bytes before zip compression) | 126 (94.1 MB) | 34 (27.9 MB) |
 | PNG/JPEG media parts | 156 | 64 |
 | export time | 45.1 s | 40.7 s |
 
