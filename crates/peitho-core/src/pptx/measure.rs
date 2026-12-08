@@ -971,7 +971,8 @@ pub struct MeasuredPageNumber {
     pub style: MeasuredRunStyle,
     pub align: TextAlign,
     pub line_pitch_px: f64,
-    /// Whether Chrome soft-wrapped the page-number text.
+    /// True when the text, laid out without soft wraps, is wider than the content box
+    /// (so Chrome wrapped it, or one unbreakable line overflows); false when the theme forbids wrapping.
     pub soft_wrapped: bool,
 }
 

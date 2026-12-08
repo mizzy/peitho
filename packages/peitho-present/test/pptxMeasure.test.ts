@@ -200,6 +200,7 @@ function layout() {
     return new Proxy(values, { get(_target, key: string) {
       if (key === "getPropertyValue") return (property: string) => read(property in values ? property : property.replace(
         /-([a-z])/g, (_, c: string) => c.toUpperCase()).replace(/^Webkit/, "webkit"));
+      if (key === "textWrapMode") return values[key]; // Undefined in engines without this longhand.
       return read(key);
     } }) as unknown as CSSStyleDeclaration;
   });
@@ -3881,9 +3882,15 @@ function pageNumberWidthProbe(slide: Element, pseudo: string, width: string | Er
     expect(rule.selectorText.endsWith(pseudo)).toBe(true);
     const target = rule.selectorText.slice(0, -pseudo.length);
     expect(Array.from(document.querySelectorAll(target))).toEqual([slide]);
-    for (const [property, value] of Object.entries({ "white-space": "nowrap", width: "max-content", "min-width": "0px", "max-width": "none" })) {
-      expect(rule.style.getPropertyValue(property)).toBe(value);
-      expect(rule.style.getPropertyPriority(property)).toBe("important");
+    expect(rule.style.getPropertyValue("white-space")).toBe("");
+    for (const [property, value] of Object.entries({ "text-wrap-mode": "nowrap", width: "max-content", "min-width": "0px", "max-width": "none" })) {
+      if (property === "text-wrap-mode" && !rule.style.getPropertyValue(property)) {
+        // jsdom can drop an unknown longhand from CSSOM; check the actual injected rule.
+        expect(injected!.textContent).toContain("text-wrap-mode: nowrap !important;");
+      } else {
+        expect(rule.style.getPropertyValue(property)).toBe(value);
+        expect(rule.style.getPropertyPriority(property)).toBe("important");
+      }
     }
     if (width instanceof Error) throw width;
     return new Proxy(base, { get(target, property) {
@@ -3892,6 +3899,31 @@ function pageNumberWidthProbe(slide: Element, pseudo: string, width: string | Er
   });
   return reads;
 }
+
+it.each([
+  { whiteSpace: "nowrap", textWrapMode: undefined, softWrapped: false },
+  { whiteSpace: "pre", textWrapMode: undefined, softWrapped: false },
+  { whiteSpace: "nowrap", textWrapMode: "", softWrapped: false },
+  { whiteSpace: "pre", textWrapMode: "", softWrapped: false },
+  { whiteSpace: "normal", textWrapMode: "nowrap", softWrapped: false },
+  { whiteSpace: "pre-wrap", textWrapMode: "nowrap", softWrapped: false },
+  { whiteSpace: "normal", textWrapMode: undefined, softWrapped: true },
+  { whiteSpace: "normal", textWrapMode: "", softWrapped: true },
+  { whiteSpace: "nowrap", textWrapMode: "wrap", softWrapped: true },
+  { whiteSpace: "pre-wrap", textWrapMode: "wrap", softWrapped: true }
+])("page-number soft wrapping respects the theme's computed wrap mode: %j", async ({ whiteSpace, textWrapMode, softWrapped }) => {
+  const browser = layout();
+  const slide = fixture("");
+  slide.setAttribute("data-peitho-page-number", "3");
+  browser.pseudos.set(slide, { "::after": { ...numberStyle, whiteSpace,
+    ...(textWrapMode === undefined ? {} : { textWrapMode }) } });
+  expect(window.getComputedStyle(slide, "::after").textWrapMode).toBe(textWrapMode);
+  const reads = pageNumberWidthProbe(slide, "::after", "160px");
+  expect((await measured()).pages[0].pageNumber).toMatchObject({ softWrapped });
+  if (softWrapped) expect(reads).toHaveBeenCalledTimes(1);
+  else expect(reads).not.toHaveBeenCalled();
+  expect(document.head.querySelector("style[data-peitho-pptx-capture]")).toBeNull();
+});
 
 it.each(["content-box", "border-box"].flatMap(boxSizing => ["::before", "::after"].flatMap(pseudo => [
   { difference: 0, softWrapped: false },

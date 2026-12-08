@@ -2637,7 +2637,7 @@ fn convert_page<'a>(
                 wrap: if measured.soft_wrapped {
                     BodyWrap::Square
                 } else {
-                    BodyWrap::None
+                    BodyWrap::NoWrap
                 },
                 content: PageNumberContent::Field(PageNumberText {
                     prefix: number.text().prefix().into(),

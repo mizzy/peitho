@@ -3711,12 +3711,50 @@ fn export_pptx_page_numbers_preserve_chrome_wrapping() {
         .collect::<Vec<_>>()
         .join("\n---\n\n");
     let source = with_frontmatter_setting(&source, "page_numbers", "current_of_total");
-    for (extra_css, expected) in [
-        ("", "none"),
+    // Two list reveals add two pages to the 12-slide deck.
+    let steps_source = with_frontmatter_setting(
+        &source.replacen(
+            "Body.",
+            "Body.\n\n::: {reveal}\n\n- First item\n- Second item\n\n:::\n",
+            1,
+        ),
+        "public_reveal",
+        "steps",
+    );
+    for (extra_css, expected, source, expected_slides) in [
+        ("", "none", &source, 12),
         (
             ".peitho-slide[data-peitho-page-number]::after { width: 20px; }",
             "square",
+            &source,
+            12,
         ),
+        (
+            ".peitho-slide[data-peitho-page-number]::after { width: 20px !important; }",
+            "square",
+            &source,
+            12,
+        ),
+        (
+            ".peitho-slide[data-peitho-page-number]::after { width: 96px; text-align: right; white-space: nowrap; }",
+            "none",
+            &source,
+            12,
+        ),
+        (
+            ".peitho-slide[data-peitho-page-number]::after { width: 20px; white-space: nowrap; }",
+            "none",
+            &source,
+            12,
+        ),
+        (
+            r#".peitho-slide[data-peitho-page-number]::after { width: 60px; white-space: pre-wrap; content: attr(data-peitho-page-number) "     /     " attr(data-peitho-page-total); }
+.peitho-slide[data-peitho-page-total]::after { content: attr(data-peitho-page-number) "     /     " attr(data-peitho-page-total); }"#,
+            "square",
+            &source,
+            12,
+        ),
+        ("", "none", &steps_source, 14),
     ] {
         let dir = tempdir().unwrap();
         let source = if extra_css.is_empty() {
@@ -3727,7 +3765,7 @@ fn export_pptx_page_numbers_preserve_chrome_wrapping() {
                 format!("{}\n{extra_css}", include_str!("../../../themes/base.css")),
             )
             .unwrap();
-            with_frontmatter_setting(&source, "css", "theme.css")
+            with_frontmatter_setting(source, "css", "theme.css")
         };
         fs::write(dir.path().join("deck.md"), source).unwrap();
         let result = Command::cargo_bin("peitho")
@@ -3741,7 +3779,7 @@ fn export_pptx_page_numbers_preserve_chrome_wrapping() {
         util::remove_retained_workspace_if_failed(&result);
         result.assert().success();
         let parts = package_xml(&fs::read(dir.path().join("deck.pptx")).unwrap());
-        assert_eq!(slides(&parts).count(), 12);
+        assert_eq!(slides(&parts).count(), expected_slides);
         let layouts: Vec<_> = parts
             .iter()
             .filter(|(path, _)| path.starts_with("ppt/slideLayouts/") && path.ends_with(".xml"))

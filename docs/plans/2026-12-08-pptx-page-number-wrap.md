@@ -52,18 +52,22 @@ The reporter's four proposals, against this cause:
 Measure whether the page number is soft-wrapped and write what was measured.
 
 - **Page** (`pptxMeasure.ts`, `pageNumber()`): `softWrapped` is true when the
-  text's unwrapped width exceeds the content width by more than the shared
-  1/64 px tolerance. The unwrapped width is read from the same
+  text, laid out without soft wraps, is wider than the content box by more
+  than the shared 1/64 px tolerance. That width is read from the same
   pseudo-element under a temporary rule in capture's first cascade layer
-  (`white-space: nowrap`, `width: max-content`, no min/max width), inside the
-  existing transition-suppressed synchronous probe, and compared after the
-  same border-box correction the content width uses. A shrink-to-fit box
-  that did not wrap has exactly its max-content width; a box that wrapped is
-  narrower than it. Forced line breaks are not soft wraps.
+  (`text-wrap-mode: nowrap`, `width: max-content`, no min/max width), inside
+  the existing transition-suppressed synchronous probe, and compared after
+  the same border-box correction the content width uses. `text-wrap-mode`
+  changes wrapping only; `white-space: nowrap` would also collapse spaces and
+  under-measure a `pre-wrap` number. A shrink-to-fit box that did not wrap
+  has exactly its max-content width; a box that wrapped is narrower than it.
+  When the theme's own computed wrap mode forbids soft wraps
+  (`white-space: nowrap` or `pre`), the number cannot be soft-wrapped: the
+  value is false and no probe runs.
 - **Wire**: `MeasuredPageNumber.softWrapped: bool` (required; bindings
   regenerated).
-- **Derivation**: each page's number carries a `BodyWrap::{Square, None}`
-  (`None` when not soft-wrapped). The layout's `sldNum` placeholder takes the
+- **Derivation**: each page's number carries a `BodyWrap::{Square, NoWrap}`
+  (`NoWrap` when not soft-wrapped). The layout's `sldNum` placeholder takes the
   mode over its voting pages through the existing generic mode function, so
   a slide added in PowerPoint from that layout behaves like the deck's.
 - **Emission**: `page_number_xml` (slide) and the `sldNum` placeholder
@@ -83,10 +87,10 @@ A number that Chrome wrapped keeps `wrap="square"` and today's behaviour.
   already does. Following the CSS anchor edge is not part of this change.
 - Body text can also overflow when PowerPoint breaks lines elsewhere than
   Chrome. That is a different input (wrapped paragraphs), not covered here.
-- `softWrapped` is "the unwrapped text is wider than the box". That is also
-  true for one line that overflows a box under the theme's own
-  `white-space: nowrap`, and for content with a preserved line break (the
-  probe collapses it). Both keep `wrap="square"`, which is today's output.
+- One unbreakable line that overflows its box in a theme that allows
+  wrapping (`12/15` without spaces in a 20 px box) is also reported as
+  soft-wrapped and keeps `wrap="square"`, which is today's output. Not
+  measured in PowerPoint.
 - Inference, not measured: an author `!important` rule in an earlier cascade
   layer than capture's cannot exist (capture's layer is prepended), so the
   probe rule is expected to win; no theme with layered `!important` width on
@@ -101,11 +105,16 @@ A number that Chrome wrapped keeps `wrap="square"` and today's behaviour.
 - Rust unit tests: wire deserialisation requires the field; derivation maps
   it to `BodyWrap` and votes the layout value; slide and layout XML carry the
   attribute; XSD package tests still pass.
-- `export_pptx.rs` (real Chrome): the built-in theme with
+- `export_pptx.rs` (real Chrome, `export_pptx_page_numbers_preserve_chrome_wrapping`;
+  all rows pass on macOS Chrome, 2026-12-08): the built-in theme with
   `current_of_total` exports `wrap="none"` on every slide's `sldNum` shape
-  and on the layout placeholder; a theme that forces the number onto two
-  lines (`width` narrower than the text) exports `wrap="square"`.
+  and on the layout placeholder, in final mode and with `public_reveal:
+  steps`; `width: 20px` (also with `!important`) exports `wrap="square"`;
+  `width: 96px; text-align: right; white-space: nowrap` and
+  `width: 20px; white-space: nowrap` export `wrap="none"`; a `pre-wrap`
+  number with runs of spaces that wraps in 60 px exports `wrap="square"`.
 - Gates for exporter sources: host Chrome matrix, pinned-renderer visual
-  test (goldens updated if LibreOffice draws the number differently),
+  test (passes with the existing goldens: LibreOffice draws the unwrapped
+  number on the same pixels),
   `scripts/pptx-powerpoint-check.sh`, and the manual PowerPoint checklist
   with a new attestation hash.

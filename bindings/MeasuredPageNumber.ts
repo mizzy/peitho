@@ -14,6 +14,7 @@ rect: Rect,
  */
 text: MeasuredPageNumberText, style: MeasuredRunStyle, align: TextAlign, linePitchPx: number, 
 /**
- * Whether Chrome soft-wrapped the page-number text.
+ * True when the text, laid out without soft wraps, is wider than the content box
+ * (so Chrome wrapped it, or one unbreakable line overflows); false when the theme forbids wrapping.
  */
 softWrapped: boolean, };

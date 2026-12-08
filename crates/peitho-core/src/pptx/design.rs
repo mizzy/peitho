@@ -729,14 +729,14 @@ pub struct PageNumberInput {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum BodyWrap {
     Square,
-    None,
+    NoWrap,
 }
 
 impl BodyWrap {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Square => "square",
-            Self::None => "none",
+            Self::NoWrap => "none",
         }
     }
 }

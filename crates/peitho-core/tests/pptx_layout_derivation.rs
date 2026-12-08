@@ -854,11 +854,11 @@ fn pptx_image_only_deck_uses_the_resolved_root_style() {
 fn pptx_page_number_wrap_votes_by_page_with_first_occurrence_breaking_ties() {
     use design::BodyWrap;
     for (wrapped, expected) in [
-        (vec![false], BodyWrap::None),
+        (vec![false], BodyWrap::NoWrap),
         (vec![true], BodyWrap::Square),
-        (vec![false, true], BodyWrap::None),
+        (vec![false, true], BodyWrap::NoWrap),
         (vec![true, false], BodyWrap::Square),
-        (vec![true, false, false], BodyWrap::None),
+        (vec![true, false, false], BodyWrap::NoWrap),
         (vec![false, true, true], BodyWrap::Square),
     ] {
         let names = ["One", "Two", "Three"];
@@ -892,7 +892,7 @@ fn pptx_page_number_wrap_votes_by_page_with_first_occurrence_breaking_ties() {
                 if soft_wrapped {
                     BodyWrap::Square
                 } else {
-                    BodyWrap::None
+                    BodyWrap::NoWrap
                 }
             );
             assert!(number.transform().is_none());
@@ -925,7 +925,7 @@ fn pptx_page_number_wrap_votes_only_fully_revealed_pages() {
     let derived = test_support::derive(&captured).unwrap().0;
     assert_eq!(
         derived.design().first_layout().page_number().unwrap().wrap,
-        BodyWrap::None
+        BodyWrap::NoWrap
     );
     assert_eq!(
         derived.pages()[0].page_number().unwrap().wrap(),
@@ -933,7 +933,7 @@ fn pptx_page_number_wrap_votes_only_fully_revealed_pages() {
     );
     assert_eq!(
         derived.pages()[1].page_number().unwrap().wrap(),
-        BodyWrap::None
+        BodyWrap::NoWrap
     );
 }
 
