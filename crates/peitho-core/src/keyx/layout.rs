@@ -4,7 +4,7 @@ use std::{fmt, sync::Arc};
 
 use crate::pptx::{
     capture::CaptureDiagnostic,
-    design::{DesignInput, LayoutId, Name, PlaceholderContent, PngBytes, Rect, TextStyle},
+    design::{DesignInput, LayoutId, Name, PlaceholderContent, PngBytes, Rect},
     layout::PageOverrides,
     measure::MeasurementLocation,
     ImageBytes, NativeImage,
@@ -14,10 +14,8 @@ use super::{
     model::{
         FramePt, InvalidValue, PlaceholderDefinition, PlaceholderInfo, PlaceholderKind, SizePt,
     },
-    package::{
-        DataRef, LayoutRef, MediaKind, Package, PackageError, PlaceholderRef, PresetRef,
-        TextboxPreset,
-    },
+    package::{DataRef, LayoutRef, MediaKind, Package, PackageError, PlaceholderRef},
+    text::{points_from_emu, TextPresets},
 };
 
 type EmissionPage<'layout, 'input, 'package> = (
@@ -30,11 +28,6 @@ type Emission = (Vec<u8>, Vec<CaptureDiagnostic>);
 pub(super) fn emit<'input, E>(
     images: &'input ImageBytes,
     image: &PngBytes,
-    mut textbox: impl for<'package> FnMut(
-        &mut Package<'package>,
-        &TextStyle,
-    )
-        -> Result<PresetRef<'package, TextboxPreset>, LayoutError>,
     emit: impl for<'package, 'layout> FnOnce(
         Package<'package>,
         &'input DesignInput,
@@ -53,8 +46,7 @@ where
         )?,
         |mut package| {
             let image = package.add_data_resource(MediaKind::Png, image.as_slice().to_vec());
-            let layouts =
-                LayoutBindings::register(&mut package, input.design(), image, &mut textbox)?;
+            let layouts = LayoutBindings::register(&mut package, input.design(), image)?;
             let mut pages = input.pages().map(|(source, page)| {
                 // Both IDs and registrations originate in this sealed input;
                 // callers can only observe the already-bound pair.
@@ -117,6 +109,7 @@ struct LayoutBindings<'package> {
 pub(super) struct BoundLayout<'package> {
     reference: LayoutRef<'package>,
     placeholders: Vec<(Name, PlaceholderRef<'package>)>,
+    text_presets: Vec<(Name, PlaceholderRef<'package>, TextPresets<'package>)>,
 }
 
 impl<'package> LayoutBindings<'package> {
@@ -125,10 +118,6 @@ impl<'package> LayoutBindings<'package> {
         package: &mut Package<'package>,
         design: &DesignInput,
         image: DataRef<'package>,
-        mut textbox: impl FnMut(
-            &mut Package<'package>,
-            &TextStyle,
-        ) -> Result<PresetRef<'package, TextboxPreset>, LayoutError>,
     ) -> Result<Self, LayoutError> {
         let mut layouts = Vec::new();
         for (source_id, layout) in design.identified_layouts() {
@@ -140,6 +129,7 @@ impl<'package> LayoutBindings<'package> {
                 package.set_layout_background(reference, data);
             }
             let mut placeholders = Vec::new();
+            let mut text_presets = Vec::new();
             let mut has_body = false;
             for placeholder in layout.placeholders() {
                 let frame = frame(placeholder.frame)?;
@@ -167,8 +157,16 @@ impl<'package> LayoutBindings<'package> {
                 };
                 let handle = match styles {
                     Some(styles) => {
-                        let preset = textbox(package, styles.first())?;
-                        package.add_text_placeholder(reference, preset, frame, info, tag)?
+                        let presets = TextPresets::register(package, styles);
+                        let handle = package.add_text_placeholder(
+                            reference,
+                            presets.textbox,
+                            frame,
+                            info,
+                            tag,
+                        )?;
+                        text_presets.push((placeholder.name.clone(), handle, presets));
+                        handle
                     }
                     None => package.add_image_placeholder(reference, frame, image, info)?,
                 };
@@ -179,6 +177,7 @@ impl<'package> LayoutBindings<'package> {
                 BoundLayout {
                     reference,
                     placeholders,
+                    text_presets,
                 },
             ));
         }
@@ -187,6 +186,19 @@ impl<'package> LayoutBindings<'package> {
 }
 
 impl<'package> BoundLayout<'package> {
+    pub(super) fn text_placeholder(
+        &self,
+        name: &Name,
+        location: &MeasurementLocation,
+    ) -> Result<(PlaceholderRef<'package>, &TextPresets<'package>), LayoutError> {
+        self.text_presets
+            .iter()
+            .find(|(candidate, _, _)| candidate == name)
+            .map(|(_, handle, presets)| (*handle, presets))
+            .ok_or_else(|| LayoutError::MissingPlaceholder {
+                location: location.clone(),
+            })
+    }
     pub(super) fn reference(&self) -> LayoutRef<'package> {
         self.reference
     }
@@ -208,10 +220,10 @@ impl<'package> BoundLayout<'package> {
 
 pub(super) fn frame(rect: Rect) -> Result<FramePt, super::model::InvalidValue> {
     FramePt::new(
-        f64::from(rect.x) / 12700.0,
-        f64::from(rect.y) / 12700.0,
-        f64::from(rect.width) / 12700.0,
-        f64::from(rect.height) / 12700.0,
+        points_from_emu(rect.x),
+        points_from_emu(rect.y),
+        points_from_emu(rect.width),
+        points_from_emu(rect.height),
     )
 }
 
@@ -277,10 +289,7 @@ mod tests {
         };
         Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut package| {
             let data = package.add_data_resource(MediaKind::Png, Vec::new());
-            let bindings = LayoutBindings::register(&mut package, &design, data, |_, _| {
-                unreachable!("the empty layout has no text placeholders")
-            })
-            .unwrap();
+            let bindings = LayoutBindings::register(&mut package, &design, data).unwrap();
             let layout = &bindings.layouts[0].1;
             let error = layout
                 .placeholder(&Name::new("absent").unwrap(), &location)

@@ -4,7 +4,9 @@
 //! stricter body checks at exactly the reference sites its emitter writes:
 //! - Textbox.preset_identifier -> Stylesheet.ShapeStyle.ShapeProperties.schema.json.
 //! - ParagraphProperties.preset_identifier -> ParagraphProperties.schema.json, reached through
-//!   paragraph_properties in shape properties. Parent presets retain their descendants' kind.
+//!   paragraph_properties in shape properties or Paragraph.style. Task 5 uses the latter for
+//!   sparse level presets; the schema traversal already follows Paragraph.style's Apple $ref.
+//!   Parent presets retain their descendants' kind.
 //!
 //! Other preset_identifier sites and string following_style/list_style in preset bodies are
 //! unsupported until their emitter task adds them. Mixed-kind use and unused presets also fail.
