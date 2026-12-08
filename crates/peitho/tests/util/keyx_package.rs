@@ -1,0 +1,815 @@
+//! Independent ZIP/JSON checks. This module must not import the emitter model.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    error::Error,
+    io::{Cursor, Read},
+};
+
+use serde_json::Value;
+use zip::ZipArchive;
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+type Targets = BTreeMap<String, String>;
+type StyleNames = BTreeMap<String, Vec<String>>;
+
+struct References {
+    presets: Targets,
+    layout_ids: Targets,
+    layout_names: Targets,
+    paragraph_style_names: StyleNames,
+    list_style_names: StyleNames,
+}
+
+pub struct KeyxPackage {
+    pub main: Value,
+    pub presets: Value,
+    pub manifest: Value,
+    entries: BTreeMap<String, Vec<u8>>,
+}
+
+fn error(location: &str, message: impl std::fmt::Display) -> Box<dyn Error> {
+    format!("{location}: {message}").into()
+}
+
+fn pointer(parent: &str, key: &str) -> String {
+    format!("{parent}/{}", key.replace('~', "~0").replace('/', "~1"))
+}
+
+fn filename_is_flat(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains(['/', '\\', ':'])
+        && !name.chars().any(char::is_control)
+}
+
+fn string<'a>(value: &'a Value, location: &str) -> Result<&'a str> {
+    value
+        .as_str()
+        .ok_or_else(|| error(location, "expected a reference string"))
+}
+
+fn target(targets: &mut Targets, name: &str, location: String) -> Result<()> {
+    if let Some(previous) = targets.insert(name.to_owned(), location.clone()) {
+        return Err(error(
+            &location,
+            format!("duplicate target {name:?}, first declared at {previous}"),
+        ));
+    }
+    Ok(())
+}
+
+fn style_names(main: &Value, collection: &str) -> Result<StyleNames> {
+    let mut names = StyleNames::new();
+    let location = format!("main.json#/stylesheet/{collection}");
+    if let Some(styles) = main.pointer(&format!("/stylesheet/{collection}")) {
+        let styles = styles
+            .as_array()
+            .ok_or_else(|| error(&location, "expected an array"))?;
+        for (index, style) in styles.iter().enumerate() {
+            if let Some(name) = style.get("name") {
+                let location = format!("{location}/{index}/name");
+                names
+                    .entry(string(name, &location)?.to_owned())
+                    .or_default()
+                    .push(location);
+            }
+        }
+    }
+    Ok(names)
+}
+
+fn check_directory(bytes: &[u8], start: u64, indexed_count: usize) -> Result<()> {
+    // zip 2.x indexes entries by name, concealing duplicates. Inspect the raw
+    // directory first, starting at the ZIP/ZIP64 offset computed by the reader.
+    let mut offset = usize::try_from(start)?;
+    let mut names = BTreeMap::new();
+    let mut count = 0;
+    while bytes
+        .get(offset..)
+        .is_some_and(|tail| tail.starts_with(b"PK\x01\x02"))
+    {
+        let location = format!("archive#/entries/{count}");
+        let header = bytes
+            .get(offset..offset + 46)
+            .ok_or_else(|| error(&location, "truncated ZIP directory"))?;
+        let length = |field| usize::from(u16::from_le_bytes([header[field], header[field + 1]]));
+        let filename_end = offset + 46 + length(28);
+        let next = filename_end + length(30) + length(32);
+        let name = bytes
+            .get(offset + 46..filename_end)
+            .ok_or_else(|| error(&location, "truncated ZIP entry name"))?;
+        if let Some(previous) = names.insert(name, count) {
+            return Err(error(
+                &location,
+                format!("duplicate ZIP entry, first declared at archive#/entries/{previous}"),
+            ));
+        }
+        if next > bytes.len() {
+            return Err(error(&location, "truncated ZIP directory entry"));
+        }
+        count += 1;
+        offset = next;
+    }
+    if count != indexed_count {
+        return Err(error(
+            "archive#/entries",
+            "duplicate decoded ZIP entry names",
+        ));
+    }
+    Ok(())
+}
+
+impl KeyxPackage {
+    pub fn read(bytes: &[u8]) -> Result<Self> {
+        let mut zip = ZipArchive::new(Cursor::new(bytes))?;
+        check_directory(bytes, zip.central_directory_start(), zip.len())?;
+        let mut entries = BTreeMap::new();
+        let mut resource_names = Targets::new();
+        for index in 0..zip.len() {
+            let mut file = zip.by_index(index)?;
+            let name = file.name().to_owned();
+            let location = format!("archive#/entries/{index}");
+            if entries.contains_key(&name) {
+                return Err(error(&location, format!("duplicate ZIP entry {name:?}")));
+            }
+            let valid = matches!(
+                name.as_str(),
+                "main.json" | "presets.json" | "manifest.json" | "Data/"
+            ) || name.strip_prefix("Data/").is_some_and(filename_is_flat);
+            if !valid {
+                return Err(error(
+                    &location,
+                    format!("invalid package path {name:?}; resources must be flat"),
+                ));
+            }
+            if name.starts_with("Data/") && name != "Data/" {
+                target(
+                    &mut resource_names,
+                    &name.to_ascii_lowercase(),
+                    location.clone(),
+                )?;
+            }
+            let mut content = Vec::new();
+            file.read_to_end(&mut content)?;
+            entries.insert(name, content);
+        }
+        let document = |name: &str| -> Result<Value> {
+            let bytes = entries
+                .get(name)
+                .ok_or_else(|| error("archive#", format!("missing {name}")))?;
+            serde_json::from_slice(bytes).map_err(|e| error(&format!("{name}#"), e))
+        };
+        let manifest = document("manifest.json")?;
+        if manifest != serde_json::json!({"package_version": "1.0"}) {
+            return Err(error(
+                "manifest.json#",
+                "expected only package_version = \"1.0\"",
+            ));
+        }
+        Ok(Self {
+            main: document("main.json")?,
+            presets: document("presets.json")?,
+            manifest,
+            entries,
+        })
+    }
+
+    pub fn layout_count(&self) -> usize {
+        self.main
+            .pointer("/theme/slide_layouts")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len)
+    }
+
+    pub fn slide_count(&self) -> usize {
+        self.main
+            .get("slides")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len)
+    }
+
+    pub fn assert_all_references_resolve(&self) -> Result<()> {
+        let presets = self
+            .presets
+            .as_array()
+            .ok_or_else(|| error("presets.json#", "expected an array"))?;
+        let mut preset_targets = Targets::new();
+        let mut parents = BTreeMap::new();
+        for (index, preset) in presets.iter().enumerate() {
+            let location = format!("presets.json#/{index}/identifier");
+            let identifier = string(&preset["identifier"], &location)?;
+            target(&mut preset_targets, identifier, location)?;
+            if let Some(parent) = preset.get("parent_identifier") {
+                let location = format!("presets.json#/{index}/parent_identifier");
+                parents.insert(
+                    identifier.to_owned(),
+                    (string(parent, &location)?.to_owned(), location),
+                );
+            }
+        }
+        let mut layout_ids = Targets::new();
+        let mut layout_names = Targets::new();
+        if let Some(layouts) = self.main.pointer("/theme/slide_layouts") {
+            let layouts = layouts
+                .as_array()
+                .ok_or_else(|| error("main.json#/theme/slide_layouts", "expected an array"))?;
+            for (index, layout) in layouts.iter().enumerate() {
+                for (field, targets) in
+                    [("identifier", &mut layout_ids), ("name", &mut layout_names)]
+                {
+                    if let Some(value) = layout.get(field) {
+                        let location = format!("main.json#/theme/slide_layouts/{index}/{field}");
+                        target(targets, string(value, &location)?, location)?;
+                    }
+                }
+            }
+        }
+        let slides = self
+            .main
+            .get("slides")
+            .and_then(Value::as_array)
+            .ok_or_else(|| error("main.json#/slides", "expected an array"))?;
+        let mut slide_ids = Targets::new();
+        for (index, slide) in slides.iter().enumerate() {
+            if let Some(identifier) = slide.get("identifier") {
+                let location = format!("main.json#/slides/{index}/identifier");
+                target(&mut slide_ids, string(identifier, &location)?, location)?;
+            }
+            if slide.get("layout").is_none() {
+                return Err(error(
+                    &format!("main.json#/slides/{index}/layout"),
+                    "missing explicit layout reference",
+                ));
+            }
+        }
+        let references = References {
+            presets: preset_targets,
+            layout_ids,
+            layout_names,
+            paragraph_style_names: style_names(&self.main, "paragraph_styles")?,
+            list_style_names: style_names(&self.main, "list_styles")?,
+        };
+        for (document, root) in [("main.json", &self.main), ("presets.json", &self.presets)] {
+            self.walk(root, &format!("{document}#"), &references)?;
+        }
+        // Parents can point forward in a hand-written package, so cycle
+        // detection is independent of the emitter's registration order.
+        let mut completed = BTreeSet::new();
+        for start in parents.keys() {
+            let mut path = BTreeSet::new();
+            let mut current = start.as_str();
+            while let Some((parent, location)) = parents.get(current) {
+                if completed.contains(current) {
+                    break;
+                }
+                if !path.insert(current) {
+                    return Err(error(
+                        location,
+                        format!("preset parent cycle through {current:?}"),
+                    ));
+                }
+                current = parent;
+            }
+            completed.extend(path);
+        }
+        Ok(())
+    }
+
+    fn walk(&self, value: &Value, location: &str, references: &References) -> Result<()> {
+        match value {
+            Value::Object(object) => {
+                for (key, child) in object {
+                    let location = pointer(location, key);
+                    match key.as_str() {
+                        "preset_identifier" | "parent_identifier" => {
+                            let reference = string(child, &location)?;
+                            if !references.presets.contains_key(reference) {
+                                return Err(error(
+                                    &location,
+                                    format!("missing preset target {reference:?}"),
+                                ));
+                            }
+                        }
+                        // ParagraphProperties also contains bare style
+                        // references, resolved by preset ID or stylesheet name.
+                        "following_style" | "list_style" if child.is_string() => {
+                            let reference = string(child, &location)?;
+                            let names = if key == "following_style" {
+                                &references.paragraph_style_names
+                            } else {
+                                &references.list_style_names
+                            };
+                            if !references.presets.contains_key(reference) {
+                                match names.get(reference) {
+                                    None => {
+                                        return Err(error(
+                                            &location,
+                                            format!("missing style target {reference:?}"),
+                                        ))
+                                    }
+                                    Some(matches) if matches.len() > 1 => {
+                                        return Err(error(
+                                            &location,
+                                            format!(
+                                            "ambiguous style name {reference:?}, declared at {}",
+                                            matches.join(", "),
+                                        ),
+                                        ));
+                                    }
+                                    Some(_) => {}
+                                }
+                            }
+                        }
+                        "layout" => {
+                            let reference = string(child, &location)?;
+                            if !references.layout_ids.contains_key(reference)
+                                && !references.layout_names.contains_key(reference)
+                            {
+                                return Err(error(
+                                    &location,
+                                    format!("missing layout target {reference:?}"),
+                                ));
+                            }
+                        }
+                        "indirect" => {
+                            // identifier selects Data/<identifier>; filename is
+                            // the fallback only when identifier is absent.
+                            let field = if child.get("identifier").is_some() {
+                                "identifier"
+                            } else {
+                                "filename"
+                            };
+                            let location = pointer(&location, field);
+                            let reference = string(&child[field], &location)?;
+                            if !filename_is_flat(reference) {
+                                return Err(error(
+                                    &location,
+                                    format!("escaping or non-flat resource path {reference:?}"),
+                                ));
+                            }
+                            if !self.entries.contains_key(&format!("Data/{reference}")) {
+                                return Err(error(
+                                    &location,
+                                    format!("missing resource target {reference:?}"),
+                                ));
+                            }
+                        }
+                        _ => {}
+                    }
+                    self.walk(child, &location, references)?;
+                }
+            }
+            Value::Array(array) => {
+                for (index, child) in array.iter().enumerate() {
+                    self.walk(child, &pointer(location, &index.to_string()), references)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Cursor, Write};
+
+    use serde_json::{json, Value};
+    use zip::{write::SimpleFileOptions, ZipWriter};
+
+    use super::KeyxPackage;
+
+    fn documents() -> (Value, Value) {
+        (
+            json!({
+                "theme": {"slide_layouts": [{"identifier": "layout", "name": "minimal"}]},
+                "slides": [{"layout": "layout"}]
+            }),
+            json!([]),
+        )
+    }
+
+    fn archive(main: Value, presets: Value, extras: &[(&str, &[u8])]) -> Vec<u8> {
+        archive_with_manifest(main, presets, json!({"package_version": "1.0"}), extras)
+    }
+
+    fn archive_with_manifest(
+        main: Value,
+        presets: Value,
+        manifest: Value,
+        extras: &[(&str, &[u8])],
+    ) -> Vec<u8> {
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, bytes) in [
+            ("main.json", serde_json::to_vec(&main).unwrap()),
+            ("presets.json", serde_json::to_vec(&presets).unwrap()),
+            ("manifest.json", serde_json::to_vec(&manifest).unwrap()),
+        ] {
+            zip.start_file(name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(&bytes).unwrap();
+        }
+        for (name, bytes) in extras {
+            if name.ends_with('/') {
+                zip.add_directory(*name, SimpleFileOptions::default())
+                    .unwrap();
+            } else {
+                zip.start_file(*name, SimpleFileOptions::default()).unwrap();
+                zip.write_all(bytes).unwrap();
+            }
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
+    fn rejection(main: Value, presets: Value, pointer: &str, message: &str) {
+        let error = KeyxPackage::read(&archive(main, presets, &[]))
+            .and_then(|p| p.assert_all_references_resolve())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(pointer), "{error}");
+        assert!(error.contains(message), "{error}");
+    }
+
+    #[test]
+    fn keyx_checker_rejects_duplicate_zip_entries() {
+        let (main, presets) = documents();
+        let mut bytes = archive(main, presets, &[("dupe.json", b"{}")]);
+        // ZIP writers reject duplicate names. Rewrite both filename headers in
+        // this hand-built archive; filenames do not participate in data CRCs.
+        for i in 0..bytes.len() - 8 {
+            if &bytes[i..i + 9] == b"dupe.json" {
+                bytes[i..i + 9].copy_from_slice(b"main.json");
+            }
+        }
+        let error = KeyxPackage::read(&bytes).err().unwrap().to_string();
+        assert!(error.contains("/entries/3"), "{error}");
+        assert!(error.contains("duplicate"), "{error}");
+    }
+
+    #[test]
+    fn keyx_checker_rejects_duplicate_preset_targets() {
+        let (main, _) = documents();
+        rejection(
+            main,
+            json!([
+                {"identifier": "p", "properties": {}},
+                {"identifier": "p", "properties": {}}
+            ]),
+            "presets.json#/1/identifier",
+            "duplicate",
+        );
+    }
+
+    #[test]
+    fn keyx_checker_rejects_duplicate_layout_targets() {
+        let (mut main, presets) = documents();
+        main["theme"]["slide_layouts"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"identifier": "layout", "name": "other"}));
+        rejection(
+            main,
+            presets,
+            "main.json#/theme/slide_layouts/1/identifier",
+            "duplicate",
+        );
+    }
+
+    #[test]
+    fn keyx_checker_rejects_duplicate_layout_names() {
+        let (mut main, presets) = documents();
+        main["theme"]["slide_layouts"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"identifier": "other", "name": "minimal"}));
+        rejection(
+            main,
+            presets,
+            "main.json#/theme/slide_layouts/1/name",
+            "duplicate",
+        );
+    }
+
+    #[test]
+    fn keyx_checker_rejects_duplicate_slide_targets() {
+        let (mut main, presets) = documents();
+        main["slides"] = json!([
+            {"identifier": "slide", "layout": "layout"},
+            {"identifier": "slide", "layout": "layout"}
+        ]);
+        rejection(main, presets, "main.json#/slides/1/identifier", "duplicate");
+    }
+
+    #[test]
+    fn keyx_checker_rejects_slides_without_an_explicit_layout() {
+        let (mut main, presets) = documents();
+        main["slides"][0].as_object_mut().unwrap().remove("layout");
+        rejection(main, presets, "main.json#/slides/0/layout", "missing");
+    }
+
+    #[test]
+    fn keyx_checker_rejects_missing_layout() {
+        let (mut main, presets) = documents();
+        main["slides"][0]["layout"] = json!("missing");
+        rejection(main, presets, "main.json#/slides/0/layout", "missing");
+    }
+
+    #[test]
+    fn keyx_checker_walks_nested_preset_payloads() {
+        let (main, _) = documents();
+        rejection(
+            main,
+            json!([{"identifier": "box", "properties": {
+                "paragraph_properties": {"preset_identifier": "missing"}
+            }}]),
+            "presets.json#/0/properties/paragraph_properties/preset_identifier",
+            "missing",
+        );
+    }
+
+    #[test]
+    fn keyx_checker_rejects_missing_string_style_references_in_presets() {
+        for field in ["following_style", "list_style"] {
+            let properties = serde_json::Map::from_iter([(field.to_owned(), json!("missing"))]);
+            rejection(
+                documents().0,
+                json!([{"identifier": "p", "properties": properties}]),
+                &format!("presets.json#/0/properties/{field}"),
+                "missing",
+            );
+        }
+    }
+
+    #[test]
+    fn keyx_checker_resolves_stylesheet_style_names() {
+        let (mut main, _) = documents();
+        main["stylesheet"] = json!({
+            "paragraph_styles": [{"name": "Next", "properties": {}}],
+            "list_styles": [{"name": "Plain", "properties": {"levels": [{"label": "none"}]}}]
+        });
+        let presets = json!([{"identifier": "p", "properties": {
+            "following_style": "Next", "list_style": "Plain"
+        }}]);
+        KeyxPackage::read(&archive(main, presets, &[]))
+            .unwrap()
+            .assert_all_references_resolve()
+            .unwrap();
+    }
+
+    #[test]
+    fn keyx_checker_accepts_duplicate_style_names_without_by_name_references() {
+        let (mut main, presets) = documents();
+        main["stylesheet"] = json!({
+            "paragraph_styles": [{"name": "Shared", "properties": {}}, {"name": "Shared", "properties": {}}],
+            "list_styles": [{"name": "Shared", "properties": {}}, {"name": "Shared", "properties": {}}]
+        });
+        KeyxPackage::read(&archive(main, presets, &[]))
+            .unwrap()
+            .assert_all_references_resolve()
+            .unwrap();
+    }
+
+    #[test]
+    fn keyx_checker_rejects_ambiguous_by_name_style_references() {
+        for (field, collection) in [
+            ("following_style", "paragraph_styles"),
+            ("list_style", "list_styles"),
+        ] {
+            let (mut main, _) = documents();
+            main["stylesheet"] = json!({collection: [
+                {"name": "Shared", "properties": {}},
+                {"name": "Shared", "properties": {}}
+            ]});
+            let properties = serde_json::Map::from_iter([(field.to_owned(), json!("Shared"))]);
+            rejection(
+                main,
+                json!([{"identifier": "p", "properties": properties}]),
+                &format!("presets.json#/0/properties/{field}"),
+                "ambiguous",
+            );
+        }
+    }
+
+    #[test]
+    fn keyx_checker_resolves_style_preset_identifiers_before_names() {
+        let (mut main, _) = documents();
+        main["stylesheet"] = json!({
+            "paragraph_styles": [{"name": "style-id", "properties": {}}, {"name": "style-id", "properties": {}}],
+            "list_styles": [{"name": "style-id", "properties": {}}, {"name": "style-id", "properties": {}}]
+        });
+        let presets = json!([
+            {"identifier": "style-id", "properties": {}},
+            {"identifier": "p", "properties": {"following_style": "style-id", "list_style": "style-id"}}
+        ]);
+        KeyxPackage::read(&archive(main, presets, &[]))
+            .unwrap()
+            .assert_all_references_resolve()
+            .unwrap();
+    }
+
+    #[test]
+    fn keyx_checker_rejects_case_colliding_resource_entries() {
+        let (main, presets) = documents();
+        let error = KeyxPackage::read(&archive(
+            main,
+            presets,
+            &[("Data/image.png", b"first"), ("Data/IMAGE.PNG", b"second")],
+        ))
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(error.contains("archive#/entries/4"), "{error}");
+        assert!(error.contains("duplicate"), "{error}");
+    }
+
+    #[test]
+    fn keyx_checker_rejects_unsupported_manifest_version() {
+        let (main, presets) = documents();
+        let error = KeyxPackage::read(&archive_with_manifest(
+            main,
+            presets,
+            json!({"package_version": "2.0"}),
+            &[],
+        ))
+        .and_then(|p| p.assert_all_references_resolve())
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("manifest.json#"), "{error}");
+    }
+
+    #[test]
+    fn keyx_checker_rejects_extra_manifest_keys() {
+        let (main, presets) = documents();
+        let error = KeyxPackage::read(&archive_with_manifest(
+            main,
+            presets,
+            json!({"package_version": "1.0", "extra": true}),
+            &[],
+        ))
+        .and_then(|p| p.assert_all_references_resolve())
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("manifest.json#"), "{error}");
+    }
+
+    #[test]
+    fn keyx_checker_accepts_an_explicit_data_directory_entry() {
+        let (main, presets) = documents();
+        KeyxPackage::read(&archive(main, presets, &[("Data/", b"")]))
+            .unwrap()
+            .assert_all_references_resolve()
+            .unwrap();
+    }
+
+    #[test]
+    fn keyx_checker_rejects_control_characters_in_resource_names() {
+        let (mut main, presets) = documents();
+        let error = KeyxPackage::read(&archive(
+            main.clone(),
+            presets.clone(),
+            &[("Data/line\nbreak.png", b"x")],
+        ))
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(error.contains("archive#/entries/3"), "{error}");
+        assert!(error.contains("path"), "{error}");
+        main["slides"][0]["resource"] = json!({"indirect": {"filename": "line\nbreak.png"}});
+        rejection(
+            main,
+            presets,
+            "main.json#/slides/0/resource/indirect/filename",
+            "resource path",
+        );
+    }
+
+    #[test]
+    fn keyx_checker_walks_nested_main_references_with_escaped_pointers() {
+        let (mut main, presets) = documents();
+        main["slides"][0]["a/b~c"] = json!({"preset_identifier": "missing"});
+        rejection(
+            main,
+            presets,
+            "main.json#/slides/0/a~1b~0c/preset_identifier",
+            "missing",
+        );
+    }
+
+    #[test]
+    fn keyx_checker_rejects_missing_parent() {
+        let (main, _) = documents();
+        rejection(
+            main,
+            json!([{"identifier": "p", "parent_identifier": "missing", "properties": {}}]),
+            "presets.json#/0/parent_identifier",
+            "missing",
+        );
+    }
+
+    #[test]
+    fn keyx_checker_rejects_parent_cycles() {
+        for presets in [
+            json!([
+                {"identifier": "a", "parent_identifier": "b", "properties": {}},
+                {"identifier": "b", "parent_identifier": "a", "properties": {}}
+            ]),
+            json!([{"identifier": "a", "parent_identifier": "a", "properties": {}}]),
+        ] {
+            rejection(documents().0, presets, "/parent_identifier", "cycle");
+        }
+    }
+
+    #[test]
+    fn keyx_checker_rejects_missing_resources_in_presets() {
+        let (main, _) = documents();
+        rejection(
+            main,
+            json!([{"identifier": "p", "properties": {"image": {
+                "resource": {"indirect": {"filename": "missing.png"}}
+            }}}]),
+            "presets.json#/0/properties/image/resource/indirect/filename",
+            "missing",
+        );
+    }
+
+    #[test]
+    fn keyx_checker_rejects_missing_resource_identifier_even_if_filename_exists() {
+        let (mut main, presets) = documents();
+        main["slides"][0]["resource"] = json!({"indirect": {
+            "identifier": "missing.png", "filename": "present.png"
+        }});
+        let package =
+            KeyxPackage::read(&archive(main, presets, &[("Data/present.png", b"png")])).unwrap();
+        let error = package
+            .assert_all_references_resolve()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("main.json#/slides/0/resource/indirect/identifier"),
+            "{error}"
+        );
+        assert!(error.contains("missing"), "{error}");
+    }
+
+    #[test]
+    fn keyx_checker_rejects_escaping_resource_paths() {
+        for name in [
+            "../outside.png",
+            "/outside.png",
+            "..\\outside.png",
+            "sub/file.png",
+            "C:outside.png",
+            "..",
+            "",
+        ] {
+            let (mut main, presets) = documents();
+            main["slides"][0]["resource"] = json!({"indirect": {"filename": name}});
+            rejection(
+                main,
+                presets,
+                "main.json#/slides/0/resource/indirect/filename",
+                "resource path",
+            );
+        }
+        let (mut main, presets) = documents();
+        main["slides"][0]["resource"] =
+            json!({"indirect": {"filename": "safe.png", "identifier": "../escape"}});
+        rejection(
+            main,
+            presets,
+            "main.json#/slides/0/resource/indirect/identifier",
+            "resource path",
+        );
+    }
+
+    #[test]
+    fn keyx_checker_rejects_escaping_zip_paths() {
+        for name in ["Data/../outside.png", "Data/sub/file.png", "../main.json"] {
+            let (main, presets) = documents();
+            let error = KeyxPackage::read(&archive(main, presets, &[(name, b"x")]))
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(error.contains("/entries/3"), "{error}");
+            assert!(error.contains("path"), "{error}");
+        }
+    }
+
+    #[test]
+    fn keyx_checker_accepts_parent_chains_layout_names_and_both_resource_forms() {
+        let (mut main, _) = documents();
+        main["slides"][0] = json!({"layout": "minimal", "object": {
+            "preset_identifier": "child",
+            "image": {"resource": {"indirect": {"filename": "display.png", "identifier": "actual.png"}}}
+        }});
+        let presets = json!([
+            {"identifier": "parent", "properties": {"resource": {"indirect": {"filename": "actual.png"}}}},
+            {"identifier": "child", "parent_identifier": "parent", "properties": {}}
+        ]);
+        KeyxPackage::read(&archive(main, presets, &[("Data/actual.png", b"png")]))
+            .unwrap()
+            .assert_all_references_resolve()
+            .unwrap();
+    }
+}

@@ -1,0 +1,749 @@
+//! Registration is the only source of identities and their wire spelling.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    io::{Cursor, Write},
+    marker::PhantomData,
+};
+
+use serde::{Serialize, Serializer};
+use zip::{write::SimpleFileOptions, CompressionMethod, DateTime, ZipWriter};
+
+use super::model::{
+    CanvasObject, Fill, FramePt, ImageFill, ImageTechnique, IndirectResource, InvalidValue,
+    Manifest, ParagraphStyle, PlaceholderDefinition, PlaceholderInfo, PlaceholderKind,
+    Presentation, Property, Resource, SizePt, Slide, SlideBackground, SlideLayout, SlideObject,
+    SourceKind, Text, TextLayout, Textbox, Theme,
+};
+
+// Invariance prevents a handle from being coerced to a nested package's brand.
+type Brand<'package> = PhantomData<fn(&'package ()) -> &'package ()>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LayoutRef<'package> {
+    index: usize,
+    brand: Brand<'package>,
+}
+
+/// A registered placeholder and the layout that owns it. Never a string key.
+#[derive(Clone, Copy, Debug)]
+pub struct PlaceholderRef<'package> {
+    layout: LayoutRef<'package>,
+    index: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum ParagraphPreset {}
+#[derive(Clone, Copy, Debug)]
+pub enum TextboxPreset {}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PresetRef<'package, K> {
+    id: PresetId,
+    brand: Brand<'package>,
+    kind: PhantomData<K>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum MediaKind {
+    Png,
+}
+
+impl MediaKind {
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DataRef<'package> {
+    index: usize,
+    kind: MediaKind,
+    brand: Brand<'package>,
+}
+
+struct RegisteredData<'package> {
+    reference: DataRef<'package>,
+    bytes: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(into = "String")]
+struct PresetId(usize);
+
+impl From<PresetId> for String {
+    fn from(id: PresetId) -> Self {
+        format!("preset-{}", id.0 + 1)
+    }
+}
+
+// Handles deliberately do not implement Serialize, Display, FromStr or
+// Deserialize. Only these private field adapters can write reference strings.
+pub(super) fn serialize_layout_ref<S: Serializer>(
+    reference: &LayoutRef<'_>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&format!("layout-{}", reference.index + 1))
+}
+
+pub(super) fn serialize_preset_ref<S: Serializer, K>(
+    reference: &PresetRef<'_, K>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    reference.id.serialize(serializer)
+}
+
+fn data_filename(reference: DataRef<'_>) -> String {
+    format!(
+        "resource-{}.{}",
+        reference.index + 1,
+        reference.kind.extension()
+    )
+}
+
+pub(super) fn serialize_data_ref<S: Serializer>(
+    reference: &DataRef<'_>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&data_filename(*reference))
+}
+
+#[derive(Serialize)]
+struct RegisteredPreset<T> {
+    identifier: PresetId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_identifier: Option<PresetId>,
+    properties: T,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Preset<'package> {
+    Paragraph(RegisteredPreset<ParagraphStyle>),
+    Textbox(RegisteredPreset<TextboxProperties<'package>>),
+}
+
+#[derive(Serialize)]
+struct ParagraphAdoption<'package> {
+    #[serde(serialize_with = "serialize_preset_ref")]
+    preset_identifier: PresetRef<'package, ParagraphPreset>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Stroke {
+    Empty,
+}
+
+#[derive(Serialize)]
+struct TextboxProperties<'package> {
+    paragraph_properties: ParagraphAdoption<'package>,
+    stroke: Stroke,
+    #[serde(skip_serializing_if = "Property::is_omitted")]
+    fill: Property<Fill<'package>>,
+    layout_properties: TextLayout,
+}
+
+/// A generative scope: neither this package nor any handle can escape it.
+///
+/// A valid probe uses only handles minted inside the same build:
+///
+/// ```
+/// use peitho_core::keyx::test_support::{Package, SizePt};
+/// let bytes = Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
+///     let layout = p.add_layout("minimal").unwrap();
+///     p.add_slide(layout);
+///     p.finish()
+/// }).unwrap();
+/// assert!(bytes.starts_with(b"PK"));
+/// ```
+///
+/// A foreign-package layout is a compile error even if its ordinal matches:
+///
+/// ```compile_fail
+/// use peitho_core::keyx::test_support::{Package, SizePt};
+/// let size = SizePt::new(960.0, 540.0).unwrap();
+/// Package::build(size, |mut first| {
+///     let foreign = first.add_layout("first").unwrap();
+///     Package::build(size, |mut second| {
+///         second.add_slide(foreign);
+///     });
+/// });
+/// ```
+///
+/// A text-box preset cannot stand in for a paragraph preset:
+///
+/// ```compile_fail
+/// use peitho_core::keyx::test_support::{Package, ParagraphStyle, RgbColor, SizePt, TextLayout};
+/// Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
+///     let ink = RgbColor::new(0.09, 0.09, 0.09).unwrap();
+///     let paragraph = p.add_paragraph_preset(ParagraphStyle::new("Helvetica-Bold", 42.0, true, ink).unwrap());
+///     let textbox = p.add_textbox_preset(paragraph, TextLayout::new(0.0, false).unwrap());
+///     p.add_textbox_preset(textbox, TextLayout::new(0.0, false).unwrap());
+/// });
+/// ```
+pub struct Package<'package> {
+    main: Presentation<'package>,
+    presets: Vec<Preset<'package>>,
+    data: Vec<RegisteredData<'package>>,
+}
+
+impl Package<'_> {
+    pub fn build<T>(size: SizePt, build: impl for<'package> FnOnce(Package<'package>) -> T) -> T {
+        build(Package {
+            main: Presentation {
+                type_identifier: "com.apple.apps.content-language.presentation",
+                theme: Theme {
+                    locale: "en_US",
+                    slide_layouts: Vec::new(),
+                },
+                slide_size: size,
+                slides: Vec::new(),
+            },
+            presets: Vec::new(),
+            data: Vec::new(),
+        })
+    }
+}
+
+impl<'package> Package<'package> {
+    pub fn add_paragraph_preset(
+        &mut self,
+        style: ParagraphStyle,
+    ) -> PresetRef<'package, ParagraphPreset> {
+        self.register_paragraph(None, style)
+    }
+
+    /// A parent can only be an already-registered preset of the same kind.
+    pub fn add_paragraph_preset_with_parent(
+        &mut self,
+        parent: PresetRef<'package, ParagraphPreset>,
+        style: ParagraphStyle,
+    ) -> PresetRef<'package, ParagraphPreset> {
+        self.register_paragraph(Some(parent), style)
+    }
+
+    fn register_paragraph(
+        &mut self,
+        parent: Option<PresetRef<'package, ParagraphPreset>>,
+        properties: ParagraphStyle,
+    ) -> PresetRef<'package, ParagraphPreset> {
+        let id = PresetId(self.presets.len());
+        self.presets.push(Preset::Paragraph(RegisteredPreset {
+            identifier: id,
+            parent_identifier: parent.map(|p| p.id),
+            properties,
+        }));
+        PresetRef {
+            id,
+            brand: PhantomData,
+            kind: PhantomData,
+        }
+    }
+
+    pub fn add_textbox_preset(
+        &mut self,
+        paragraph: PresetRef<'package, ParagraphPreset>,
+        layout: TextLayout,
+    ) -> PresetRef<'package, TextboxPreset> {
+        let id = PresetId(self.presets.len());
+        self.presets.push(Preset::Textbox(RegisteredPreset {
+            identifier: id,
+            parent_identifier: None,
+            properties: TextboxProperties {
+                paragraph_properties: ParagraphAdoption {
+                    preset_identifier: paragraph,
+                },
+                stroke: Stroke::Empty,
+                fill: Property::Null,
+                layout_properties: layout,
+            },
+        }));
+        PresetRef {
+            id,
+            brand: PhantomData,
+            kind: PhantomData,
+        }
+    }
+
+    pub fn add_layout(
+        &mut self,
+        name: impl Into<String>,
+    ) -> Result<LayoutRef<'package>, PackageError> {
+        let name = name.into();
+        if self.main.theme.slide_layouts.iter().any(|l| l.name == name) {
+            return Err(PackageError::DuplicateLayoutName);
+        }
+        let reference = LayoutRef {
+            index: self.main.theme.slide_layouts.len(),
+            brand: PhantomData,
+        };
+        self.main.theme.slide_layouts.push(SlideLayout {
+            identifier: reference,
+            name,
+            background: None,
+            contents: Vec::new(),
+        });
+        Ok(reference)
+    }
+
+    pub fn add_title_placeholder(
+        &mut self,
+        layout: LayoutRef<'package>,
+        preset: PresetRef<'package, TextboxPreset>,
+        frame: FramePt,
+    ) -> Result<PlaceholderRef<'package>, PackageError> {
+        let contents = &mut self.main.theme.slide_layouts[layout.index].contents;
+        if contents.iter().any(|object| {
+            matches!(
+                &object.placeholder_info,
+                PlaceholderInfo::Defined(PlaceholderDefinition {
+                    kind: PlaceholderKind::Title
+                })
+            )
+        }) {
+            return Err(PackageError::DuplicateTitlePlaceholder);
+        }
+        let reference = PlaceholderRef {
+            layout,
+            index: contents.len(),
+        };
+        contents.push(SlideObject {
+            source_kind: SourceKind::Placeholder,
+            object: CanvasObject::Textbox(Textbox {
+                geometry: frame,
+                preset_identifier: preset,
+                text: Text::single("Title"),
+            }),
+            placeholder_info: PlaceholderInfo::Defined(PlaceholderDefinition {
+                kind: PlaceholderKind::Title,
+            }),
+        });
+        Ok(reference)
+    }
+
+    pub fn add_slide(&mut self, layout: LayoutRef<'package>) -> SlideWriter<'_, 'package> {
+        let index = self.main.slides.len();
+        self.main.slides.push(Slide {
+            identifier: format!("slide-{}", index + 1),
+            layout,
+            contents: Vec::new(),
+        });
+        SlideWriter {
+            slide: &mut self.main.slides[index],
+            layouts: &self.main.theme.slide_layouts,
+            filled_placeholders: BTreeSet::new(),
+        }
+    }
+
+    /// Container probe seam; image validation belongs to the later picture emitter.
+    pub fn add_data_resource(&mut self, kind: MediaKind, bytes: Vec<u8>) -> DataRef<'package> {
+        let reference = DataRef {
+            index: self.data.len(),
+            kind,
+            brand: PhantomData,
+        };
+        self.data.push(RegisteredData { reference, bytes });
+        reference
+    }
+
+    pub fn set_layout_background(&mut self, layout: LayoutRef<'package>, data: DataRef<'package>) {
+        self.main.theme.slide_layouts[layout.index].background = Some(SlideBackground {
+            standard: Fill::Image(ImageFill {
+                resource: Resource::Indirect(IndirectResource { filename: data }),
+                technique: ImageTechnique::Stretch,
+            }),
+        });
+    }
+
+    /// Same metadata and deflate level as the PPTX writer. JSON-first order
+    /// matches Keynote; sorting resources by filename is Peitho's determinism choice.
+    pub fn finish(self) -> Result<Vec<u8>, PackageError> {
+        if self.main.slides.is_empty() {
+            return Err(PackageError::NoSlides);
+        }
+        let entries = [
+            ("main.json".to_owned(), serde_json::to_vec(&self.main)?),
+            (
+                "manifest.json".to_owned(),
+                serde_json::to_vec(&Manifest {
+                    package_version: "1.0",
+                })?,
+            ),
+            (
+                "presets.json".to_owned(),
+                serde_json::to_vec(&self.presets)?,
+            ),
+        ];
+        let data: BTreeMap<_, _> = self
+            .data
+            .into_iter()
+            .map(|resource| {
+                (
+                    format!("Data/{}", data_filename(resource.reference)),
+                    resource.bytes,
+                )
+            })
+            .collect();
+        let options = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .compression_level(Some(6))
+            .last_modified_time(DateTime::default())
+            .unix_permissions(0o644);
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, bytes) in entries.into_iter().chain(data) {
+            zip.start_file(name, options)?;
+            zip.write_all(&bytes).map_err(zip::result::ZipError::Io)?;
+        }
+        Ok(zip.finish()?.into_inner())
+    }
+}
+
+pub struct SlideWriter<'writer, 'package> {
+    slide: &'writer mut Slide<'package>,
+    layouts: &'writer [SlideLayout<'package>],
+    filled_placeholders: BTreeSet<usize>,
+}
+
+impl<'package> SlideWriter<'_, 'package> {
+    pub fn fill_text(
+        &mut self,
+        placeholder: PlaceholderRef<'package>,
+        text: impl Into<String>,
+    ) -> Result<(), PackageError> {
+        if placeholder.layout != self.slide.layout {
+            return Err(PackageError::ForeignLayoutPlaceholder);
+        }
+        if self.filled_placeholders.contains(&placeholder.index) {
+            return Err(PackageError::PlaceholderAlreadyFilled);
+        }
+        let mut object = self.layouts[placeholder.layout.index].contents[placeholder.index].clone();
+        let CanvasObject::Textbox(textbox) = &mut object.object;
+        textbox.text = Text::single(text);
+        self.slide.contents.push(object);
+        self.filled_placeholders.insert(placeholder.index);
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+pub enum PackageError {
+    InvalidValue(InvalidValue),
+    DuplicateLayoutName,
+    DuplicateTitlePlaceholder,
+    ForeignLayoutPlaceholder,
+    PlaceholderAlreadyFilled,
+    NoSlides,
+    Json(serde_json::Error),
+    Zip(zip::result::ZipError),
+}
+
+impl fmt::Display for PackageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidValue(e) => e.fmt(f),
+            Self::DuplicateLayoutName => f.write_str("layout names must be unique"),
+            Self::DuplicateTitlePlaceholder => {
+                f.write_str("the layout already has a title placeholder")
+            }
+            Self::ForeignLayoutPlaceholder => {
+                f.write_str("the placeholder belongs to another layout")
+            }
+            Self::PlaceholderAlreadyFilled => {
+                f.write_str("the slide's title placeholder is already filled")
+            }
+            Self::NoSlides => f.write_str("a Keynote package must contain at least one slide"),
+            Self::Json(e) => e.fmt(f),
+            Self::Zip(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for PackageError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidValue(e) => Some(e),
+            Self::Json(e) => Some(e),
+            Self::Zip(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<InvalidValue> for PackageError {
+    fn from(error: InvalidValue) -> Self {
+        Self::InvalidValue(error)
+    }
+}
+impl From<serde_json::Error> for PackageError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Json(error)
+    }
+}
+impl From<zip::result::ZipError> for PackageError {
+    fn from(error: zip::result::ZipError) -> Self {
+        Self::Zip(error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keyx::model::{FramePt, ParagraphStyle, RgbColor, TextLayout};
+
+    fn title_style() -> ParagraphStyle {
+        ParagraphStyle::new(
+            "Helvetica-Bold",
+            42.0,
+            true,
+            RgbColor::new(0.09, 0.09, 0.09).unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn keyx_foreign_layout_placeholder_is_rejected_without_mutating_the_slide() {
+        Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
+            let paragraph = p.add_paragraph_preset(title_style());
+            let textbox = p.add_textbox_preset(paragraph, TextLayout::new(0.0, false).unwrap());
+            let first = p.add_layout("first").unwrap();
+            let second = p.add_layout("second").unwrap();
+            let title = p
+                .add_title_placeholder(
+                    first,
+                    textbox,
+                    FramePt::new(54.0, 48.0, 852.0, 44.0).unwrap(),
+                )
+                .unwrap();
+            let mut slide = p.add_slide(second);
+            assert!(matches!(
+                slide.fill_text(title, "Wrong layout"),
+                Err(PackageError::ForeignLayoutPlaceholder)
+            ));
+            assert!(p.main.slides[0].contents.is_empty());
+            assert!(p.finish().is_ok());
+        });
+    }
+
+    #[test]
+    fn keyx_registration_and_fill_reject_duplicates_atomically() {
+        Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
+            let paragraph = p.add_paragraph_preset(title_style());
+            let textbox = p.add_textbox_preset(paragraph, TextLayout::new(0.0, false).unwrap());
+            let layout = p.add_layout("minimal").unwrap();
+            assert!(p.add_layout("minimal").is_err());
+            let frame = FramePt::new(54.0, 48.0, 852.0, 44.0).unwrap();
+            let title = p.add_title_placeholder(layout, textbox, frame).unwrap();
+            assert!(p.add_title_placeholder(layout, textbox, frame).is_err());
+            let mut slide = p.add_slide(layout);
+            slide.fill_text(title, "Title").unwrap();
+            assert!(matches!(
+                slide.fill_text(title, "Again"),
+                Err(PackageError::PlaceholderAlreadyFilled)
+            ));
+            assert_eq!(p.main.theme.slide_layouts.len(), 1);
+            assert_eq!(p.main.theme.slide_layouts[0].contents.len(), 1);
+            assert_eq!(p.main.slides[0].contents.len(), 1);
+        });
+    }
+
+    #[test]
+    fn keyx_title_registration_checks_the_placeholder_kind() {
+        Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
+            let paragraph = p.add_paragraph_preset(title_style());
+            let textbox = p.add_textbox_preset(paragraph, TextLayout::new(0.0, false).unwrap());
+            let layout = p.add_layout("minimal").unwrap();
+            let frame = FramePt::new(54.0, 48.0, 852.0, 44.0).unwrap();
+            let body = p.add_title_placeholder(layout, textbox, frame).unwrap();
+            let PlaceholderInfo::Defined(info) =
+                &mut p.main.theme.slide_layouts[layout.index].contents[body.index].placeholder_info;
+            info.kind = PlaceholderKind::Body;
+            let title = p
+                .add_title_placeholder(layout, textbox, frame)
+                .expect("a body placeholder must not prevent registering a title");
+            assert_ne!(body.index, title.index);
+            assert!(matches!(
+                p.add_title_placeholder(layout, textbox, frame),
+                Err(PackageError::DuplicateTitlePlaceholder)
+            ));
+            assert_eq!(p.main.theme.slide_layouts[layout.index].contents.len(), 2);
+        });
+    }
+
+    #[test]
+    fn keyx_slide_fills_each_placeholder_once_independently() {
+        Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
+            let paragraph = p.add_paragraph_preset(title_style());
+            let textbox = p.add_textbox_preset(paragraph, TextLayout::new(0.0, false).unwrap());
+            let layout = p.add_layout("minimal").unwrap();
+            let frame = FramePt::new(54.0, 48.0, 852.0, 44.0).unwrap();
+            let body = p.add_title_placeholder(layout, textbox, frame).unwrap();
+            let PlaceholderInfo::Defined(info) =
+                &mut p.main.theme.slide_layouts[layout.index].contents[body.index].placeholder_info;
+            info.kind = PlaceholderKind::Body;
+            let title = p.add_title_placeholder(layout, textbox, frame).unwrap();
+            let mut slide = p.add_slide(layout);
+            slide.fill_text(body, "Body").unwrap();
+            slide
+                .fill_text(title, "A different title")
+                .expect("filling another placeholder must not block the title");
+            for placeholder in [body, title] {
+                assert!(matches!(
+                    slide.fill_text(placeholder, "Again"),
+                    Err(PackageError::PlaceholderAlreadyFilled)
+                ));
+            }
+            p.add_slide(layout).fill_text(title, "Next slide").unwrap();
+            assert_eq!(p.main.slides[0].contents.len(), 2);
+            assert_eq!(p.main.slides[1].contents.len(), 1);
+        });
+    }
+
+    #[test]
+    fn keyx_fill_text_changes_the_slide_but_keeps_the_layout_prompt() {
+        let bytes = Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
+            let paragraph = p.add_paragraph_preset(title_style());
+            let textbox = p.add_textbox_preset(paragraph, TextLayout::new(0.0, false).unwrap());
+            let layout = p.add_layout("minimal").unwrap();
+            let title = p
+                .add_title_placeholder(
+                    layout,
+                    textbox,
+                    FramePt::new(54.0, 48.0, 852.0, 44.0).unwrap(),
+                )
+                .unwrap();
+            p.add_slide(layout)
+                .fill_text(title, "A different title")
+                .unwrap();
+            p.finish().unwrap()
+        });
+        let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let main: serde_json::Value =
+            serde_json::from_reader(zip.by_name("main.json").unwrap()).unwrap();
+        assert_eq!(
+            main["theme"]["slide_layouts"][0]["contents"][0]["object"]["textbox"]["text"]
+                ["paragraphs"][0]["contents"][0]["run"]["string"],
+            "Title"
+        );
+        assert_eq!(
+            main["slides"][0]["contents"][0]["object"]["textbox"]["text"]["paragraphs"][0]
+                ["contents"][0]["run"]["string"],
+            "A different title"
+        );
+    }
+
+    #[test]
+    fn keyx_cannot_finish_without_a_slide() {
+        let result = Package::build(SizePt::new(960.0, 540.0).unwrap(), |p| p.finish());
+        assert!(matches!(result, Err(PackageError::NoSlides)));
+    }
+
+    #[test]
+    fn keyx_package_omits_every_optional_field_when_unset() {
+        let bytes = Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
+            let paragraph = p.add_paragraph_preset(title_style());
+            let textbox = p.add_textbox_preset(paragraph, TextLayout::new(0.0, false).unwrap());
+            let layout = p.add_layout("minimal").unwrap();
+            let title = p
+                .add_title_placeholder(
+                    layout,
+                    textbox,
+                    FramePt::new(54.0, 48.0, 852.0, 44.0).unwrap(),
+                )
+                .unwrap();
+            p.add_slide(layout).fill_text(title, "Title").unwrap();
+            let Preset::Textbox(preset) = &mut p.presets[1] else {
+                unreachable!()
+            };
+            preset.properties.fill = Property::Omitted;
+            p.finish().unwrap()
+        });
+        let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let main: serde_json::Value =
+            serde_json::from_reader(zip.by_name("main.json").unwrap()).unwrap();
+        let presets: serde_json::Value =
+            serde_json::from_reader(zip.by_name("presets.json").unwrap()).unwrap();
+        assert!(main["theme"]["slide_layouts"][0]
+            .get("background")
+            .is_none());
+        for preset in presets.as_array().unwrap() {
+            assert!(preset.get("parent_identifier").is_none());
+            assert!(preset["properties"].get("fill").is_none());
+        }
+    }
+
+    #[test]
+    fn keyx_resources_and_preset_parents_are_registered_with_their_handles() {
+        use std::io::{Cursor, Read};
+        let bytes = Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
+            let parent = p.add_paragraph_preset(title_style());
+            let child = p.add_paragraph_preset_with_parent(parent, title_style());
+            let textbox = p.add_textbox_preset(child, TextLayout::new(0.0, false).unwrap());
+            let layout = p.add_layout("resource probe").unwrap();
+            let data = p.add_data_resource(MediaKind::Png, b"probe bytes".to_vec());
+            assert!(matches!(p.data[data.index].reference.kind, MediaKind::Png));
+            for _ in 1..10 {
+                p.add_data_resource(MediaKind::Png, Vec::new());
+            }
+            p.set_layout_background(layout, data);
+            let title = p
+                .add_title_placeholder(
+                    layout,
+                    textbox,
+                    FramePt::new(54.0, 48.0, 852.0, 44.0).unwrap(),
+                )
+                .unwrap();
+            p.add_slide(layout).fill_text(title, "Title").unwrap();
+            p.finish().unwrap()
+        });
+        let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let names: Vec<_> = (0..zip.len())
+            .map(|index| zip.by_index(index).unwrap().name().to_owned())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "main.json",
+                "manifest.json",
+                "presets.json",
+                "Data/resource-1.png",
+                "Data/resource-10.png",
+                "Data/resource-2.png",
+                "Data/resource-3.png",
+                "Data/resource-4.png",
+                "Data/resource-5.png",
+                "Data/resource-6.png",
+                "Data/resource-7.png",
+                "Data/resource-8.png",
+                "Data/resource-9.png",
+            ]
+        );
+        let mut main = String::new();
+        zip.by_name("main.json")
+            .unwrap()
+            .read_to_string(&mut main)
+            .unwrap();
+        let main: serde_json::Value = serde_json::from_str(&main).unwrap();
+        assert_eq!(
+            main["theme"]["slide_layouts"][0]["background"]["standard"]["image"]["resource"]
+                ["indirect"]["filename"],
+            "resource-1.png"
+        );
+        let mut presets = String::new();
+        zip.by_name("presets.json")
+            .unwrap()
+            .read_to_string(&mut presets)
+            .unwrap();
+        let presets: serde_json::Value = serde_json::from_str(&presets).unwrap();
+        assert_eq!(presets[1]["parent_identifier"], presets[0]["identifier"]);
+        let mut data = Vec::new();
+        zip.by_name("Data/resource-1.png")
+            .unwrap()
+            .read_to_end(&mut data)
+            .unwrap();
+        assert_eq!(data, b"probe bytes");
+    }
+}

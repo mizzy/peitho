@@ -8,6 +8,8 @@ license.workspace = true
 ts-bindings = ["dep:ts-rs"]
 # Raw capture mutations and independent package halves are only for tests.
 pptx-test-support = []
+# Raw Keynote package construction is only for probes and tests.
+keyx-test-support = []
 
 [dependencies]
 html-escape.workspace = true
