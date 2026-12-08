@@ -164,6 +164,22 @@ fn keyx_schema_emitted_packages() -> Result<(), Box<dyn Error>> {
                 }
             }
         };
+    let mut preset_sibling = KeyxPackage::read(&bytes)?;
+    preset_sibling.presets[0]["extra"] =
+        json!({"preset_identifier": preset_sibling.presets[0]["identifier"]});
+    reject(
+        &preset_sibling,
+        "presets.json#/0/extra/preset_identifier",
+        "unsupported reference site",
+    );
+    let mut manifest_reference = KeyxPackage::read(&bytes)?;
+    manifest_reference.manifest["extra"] =
+        json!({"preset_identifier": manifest_reference.presets[0]["identifier"]});
+    reject(
+        &manifest_reference,
+        "manifest.json#/extra/preset_identifier",
+        "unsupported reference site",
+    );
     for site in [
         "/slides/0/contents/0/object/textbox/text/paragraphs/0",
         "/slides/0/contents/0/object/textbox/text/paragraphs/0/contents/0/run",

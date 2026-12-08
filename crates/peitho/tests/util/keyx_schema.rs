@@ -9,9 +9,12 @@
 //! Other preset_identifier sites and string following_style/list_style in preset bodies are
 //! unsupported until their emitter task adds them. Mixed-kind use and unused presets also fail.
 //!
-//! This is not a validator for arbitrary Keynote output. Measured 2026-12-08: Keynote 16's own
-//! k16 mini.keyx and tour.keyx fail this stricter check because tableName-N-shapeStyle presets
-//! contain paragraph_properties: null, but ShapeProperties declares a non-null $ref there.
+//! This gate is for Peitho's emitted packages, not arbitrary Keynote output. Measured 2026-12-08:
+//! k16 hand2.keyx, mini.keyx and tour.keyx all fail at their first unsupported reference site:
+//! `main.json#/slides/0/contents/0/object/textbox/text/paragraphs/0/list_style/preset_identifier: unsupported reference site`.
+//! mini.keyx and tour.keyx also each contain 6 tableName-N-shapeStyle presets with
+//! paragraph_properties: null. ShapeProperties' non-null $ref would reject those values once the
+//! unsupported sites are mapped; that later task must decide how to handle this case.
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -347,16 +350,30 @@ impl Schemas {
         value: &Value,
         schema: &str,
         location: &str,
+        preset_kind: Option<&str>,
     ) -> Result<VecDeque<PresetUse>> {
         let mut sites = BTreeMap::new();
+        let mut visited = BTreeSet::new();
         self.schema_sites(
             value,
             &self.documents[schema],
             schema,
             location,
-            &mut BTreeSet::new(),
+            &mut visited,
             &mut sites,
         );
+        if let Some(kind) = preset_kind {
+            // Preset.schema.json leaves the body untyped. Annotate its known
+            // sites separately, then scan the whole entry, including siblings.
+            self.schema_sites(
+                &value["properties"],
+                &self.documents[kind],
+                kind,
+                &pointer(location, "properties"),
+                &mut visited,
+                &mut sites,
+            );
+        }
         fn walk(
             value: &Value,
             location: &str,
@@ -418,8 +435,18 @@ impl Schemas {
                 );
             }
         }
-        let mut pending =
-            self.references(&package.main, "Presentation.schema.json", "main.json#")?;
+        let mut pending = self.references(
+            &package.main,
+            "Presentation.schema.json",
+            "main.json#",
+            None,
+        )?;
+        pending.extend(self.references(
+            &package.manifest,
+            "Manifest.schema.json",
+            "manifest.json#",
+            None,
+        )?);
         let mut checked = BTreeMap::new();
         while let Some(reference) = pending.pop_front() {
             let index = *targets.get(reference.identifier.as_str()).ok_or_else(|| {
@@ -445,9 +472,10 @@ impl Schemas {
                 return Err(errors.join("\n").into());
             }
             pending.extend(self.references(
-                &presets[index]["properties"],
-                reference.schema,
-                &location,
+                &presets[index],
+                "Preset.schema.json",
+                &format!("presets.json#/{index}"),
+                Some(reference.schema),
             )?);
             if let Some(parent) = presets[index]["parent_identifier"].as_str() {
                 pending.push_back(PresetUse {
