@@ -830,110 +830,98 @@ fn emit_layout_probe<'package>(
             });
         }
     }
-    // Match the PPTX decoration walk before any group can be skipped or emitted.
-    for slot in page.slots() {
-        for group in slot.groups() {
-            for fragment in group.text_fragments() {
-                text::ensure_fragment_supported(fragment)?;
-            }
-            if let Some(fragment) = group.content_fragment() {
-                text::ensure_fragment_supported(fragment)?;
-            }
-        }
-    }
+    let audited = text::audit_page(page)?;
     let mut objects = Vec::new();
-    for slot in page.slots() {
+    for (slot, group) in audited.groups() {
         let location = MeasurementLocation::Slot {
             key: page.page().key.clone(),
             step: page.page().step,
             slot: slot.name().as_str().into(),
         };
-        for group in slot.groups() {
-            match group {
-                SlotGroup::Placeholder { fragments } => {
-                    if fragments
-                        .iter()
-                        .all(|fragment| fragment.content().paragraphs().is_empty())
-                        && slot.geometry() == SlotGeometry::NoPlaceholder
-                    {
-                        continue;
-                    }
-                    let frame = text_frame(slot.geometry(), &location)?;
-                    let (placeholder, presets) = layout.text_placeholder(slot.name(), &location)?;
-                    objects.push((
-                        location.clone(),
-                        ProbeObject::Text {
-                            placeholder: Some(placeholder),
-                            frame,
-                            text: text::emit(package, presets, fragments)?,
-                        },
-                    ));
+        match group.group() {
+            SlotGroup::Placeholder { fragments } => {
+                if fragments
+                    .iter()
+                    .all(|fragment| fragment.content().paragraphs().is_empty())
+                    && slot.geometry() == SlotGeometry::NoPlaceholder
+                {
+                    continue;
                 }
-                SlotGroup::TextBox { fragments, frame } => {
-                    if root_preset.is_none() {
-                        *root_preset = Some(TextPresets::root(package, root_style));
-                    }
-                    objects.push((
-                        location.clone(),
-                        ProbeObject::Text {
-                            placeholder: None,
-                            frame: Some(layout::frame(*frame)?),
-                            text: text::emit(
-                                package,
-                                root_preset
-                                    .as_ref()
-                                    .expect("free text registered its root style"),
-                                fragments,
-                            )?,
-                        },
-                    ));
+                let frame = text_frame(slot.geometry(), &location)?;
+                let (placeholder, presets) = layout.text_placeholder(slot.name(), &location)?;
+                objects.push((
+                    location.clone(),
+                    ProbeObject::Text {
+                        placeholder: Some(placeholder),
+                        frame,
+                        text: text::emit(package, presets, &group)?,
+                    },
+                ));
+            }
+            SlotGroup::TextBox { frame, .. } => {
+                if root_preset.is_none() {
+                    *root_preset = Some(TextPresets::root(package, root_style));
                 }
-                SlotGroup::EmptyText { .. } => (), // Explicit, positionless IR accounting.
-                SlotGroup::Content { fragment } => match fragment.content() {
-                    ContentOverrides::Picture {
-                        src,
-                        opacity,
-                        crop,
-                        corner,
-                        picture,
-                        ..
-                    } => {
-                        if opacity.get() != 100000 || crop.is_some() || corner.get() != 0 {
-                            return Err(ProbeError::UnsupportedContent {
-                                location: fragment.location().clone(),
-                                content: "picture painting",
-                            });
-                        }
-                        let (placeholder, rect) = match picture {
-                            PicturePlacement::Placeholder { transform, .. } => (
-                                Some(layout.placeholder(slot.name(), &location)?),
-                                *transform,
-                            ),
-                            PicturePlacement::Free { frame, .. } => (None, Some(*frame)),
-                        };
-                        let kind = match src.kind() {
-                            crate::pptx::package::MediaKind::Png => MediaKind::Png,
-                            crate::pptx::package::MediaKind::Jpeg => MediaKind::Jpeg,
-                            crate::pptx::package::MediaKind::Gif => MediaKind::Gif,
-                        };
-                        let data = package.add_data_resource(kind, src.bytes().to_vec());
-                        objects.push((
-                            fragment.location().clone(),
-                            ProbeObject::Image {
-                                placeholder,
-                                frame: rect.map(layout::frame).transpose()?,
-                                data,
-                            },
-                        ));
-                    }
-                    ContentOverrides::Table { .. } | ContentOverrides::Raster { .. } => {
+                objects.push((
+                    location.clone(),
+                    ProbeObject::Text {
+                        placeholder: None,
+                        frame: Some(layout::frame(*frame)?),
+                        text: text::emit(
+                            package,
+                            root_preset
+                                .as_ref()
+                                .expect("free text registered its root style"),
+                            &group,
+                        )?,
+                    },
+                ));
+            }
+            SlotGroup::EmptyText { .. } => (), // Explicit, positionless IR accounting.
+            SlotGroup::Content { fragment } => match fragment.content() {
+                ContentOverrides::Picture {
+                    src,
+                    opacity,
+                    crop,
+                    corner,
+                    picture,
+                    ..
+                } => {
+                    if opacity.get() != 100000 || crop.is_some() || corner.get() != 0 {
                         return Err(ProbeError::UnsupportedContent {
                             location: fragment.location().clone(),
-                            content: "table/raster content",
+                            content: "picture painting",
                         });
                     }
-                },
-            }
+                    let (placeholder, rect) = match picture {
+                        PicturePlacement::Placeholder { transform, .. } => (
+                            Some(layout.placeholder(slot.name(), &location)?),
+                            *transform,
+                        ),
+                        PicturePlacement::Free { frame, .. } => (None, Some(*frame)),
+                    };
+                    let kind = match src.kind() {
+                        crate::pptx::package::MediaKind::Png => MediaKind::Png,
+                        crate::pptx::package::MediaKind::Jpeg => MediaKind::Jpeg,
+                        crate::pptx::package::MediaKind::Gif => MediaKind::Gif,
+                    };
+                    let data = package.add_data_resource(kind, src.bytes().to_vec());
+                    objects.push((
+                        fragment.location().clone(),
+                        ProbeObject::Image {
+                            placeholder,
+                            frame: rect.map(layout::frame).transpose()?,
+                            data,
+                        },
+                    ));
+                }
+                ContentOverrides::Table { .. } | ContentOverrides::Raster { .. } => {
+                    return Err(ProbeError::UnsupportedContent {
+                        location: fragment.location().clone(),
+                        content: "table/raster content",
+                    });
+                }
+            },
         }
     }
     let mut slide = package.add_slide(layout.reference());

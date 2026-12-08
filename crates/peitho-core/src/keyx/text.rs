@@ -4,7 +4,10 @@ use std::{cell::RefCell, collections::BTreeMap};
 
 use crate::pptx::{
     design::{Bullet, ListLevel, TextAlignment, TextStyle, TextStyles},
-    layout::{FragmentOverrides, ParagraphStyleOverrides, RunStyleOverrides, TextContent},
+    layout::{
+        FragmentOverrides, PageOverrides, ParagraphOverrides, ParagraphStyleOverrides,
+        RunStyleOverrides, SlotGroup, SlotOverrides, TextContent,
+    },
 };
 
 use super::{
@@ -19,6 +22,10 @@ use super::{
 // Measurement 1, Keynote 16, probes 42/48/49: U+2028 breaks only the line;
 // LF and vertical tab start paragraphs and reapply space-before.
 const KEYNOTE_LINE_BREAK: &str = "\u{2028}";
+
+// FF and NEL are unmeasured; reject them alongside paragraph separators.
+const UNSUPPORTED_RUN_SEPARATORS: [char; 6] =
+    ['\n', '\r', '\u{000B}', '\u{000C}', '\u{0085}', '\u{2029}'];
 
 pub(super) fn points_from_emu(value: impl Into<i64>) -> f64 {
     value.into() as f64 / 12700.0
@@ -285,15 +292,15 @@ pub(super) struct UnsupportedContent {
     pub content: &'static str,
 }
 
-/// The sealed PPTX types have private fields. This is the single accessor audit
-/// for every text fragment, paragraph and run; add every new accessor here.
+/// Check paragraph and run properties for the text group being emitted.
+/// The sealed types have private fields: list every new text accessor here.
+/// Page-wide fragment paint and code checks belong to audit_page.
 fn ensure_supported(
     presets: &TextPresets<'_>,
     fragments: &[FragmentOverrides<TextContent>],
 ) -> Result<(), UnsupportedContent> {
     use crate::pptx::design::FontPair;
     for fragment in fragments {
-        ensure_fragment_supported(fragment)?;
         let reject = |content| UnsupportedContent {
             location: fragment.location().clone(),
             content,
@@ -362,8 +369,8 @@ fn ensure_supported(
                 );
                 for (present, content) in [
                     (
-                        run.text().contains(['\n', '\r', '\u{000B}', '\u{2029}']),
-                        "paragraph breaks in run text",
+                        run.text().contains(UNSUPPORTED_RUN_SEPARATORS),
+                        "paragraph breaks or unmeasured separators in run text",
                     ),
                     (run.link().is_some(), "links (task 8)"),
                     (style.underline(), "underline (task 6)"),
@@ -389,9 +396,7 @@ fn ensure_supported(
 /// The private derivation fields require this complete accessor list: identity
 /// and frame locate the fragment; radius/corner adjustment matter only with
 /// Shape-owned fill or border, matching pptx::slide::fragment_decoration.
-pub(super) fn ensure_fragment_supported<C>(
-    fragment: &FragmentOverrides<C>,
-) -> Result<(), UnsupportedContent> {
+fn ensure_fragment_supported<C>(fragment: &FragmentOverrides<C>) -> Result<(), UnsupportedContent> {
     use crate::pptx::measure::DecorationOwnership;
     let box_style = fragment.box_style();
     let _retained = (
@@ -419,11 +424,58 @@ pub(super) fn ensure_fragment_supported<C>(
     Ok(())
 }
 
-pub(super) fn emit<'package>(
+/// A page whose every fragment passed the paint/code audit, including groups
+/// that a content emitter can skip. Only audit_page can construct this wrapper.
+pub(super) struct AuditedPage<'page, I> {
+    page: &'page PageOverrides<I>,
+}
+
+/// Minted only by an audited page's group iterator; callers cannot substitute
+/// a fragment slice from a different, unaudited group at text emission.
+pub(super) struct AuditedGroup<'page, I> {
+    group: &'page SlotGroup<ParagraphOverrides, I>,
+}
+
+pub(super) fn audit_page<I>(
+    page: &PageOverrides<I>,
+) -> Result<AuditedPage<'_, I>, UnsupportedContent> {
+    for slot in page.slots() {
+        for group in slot.groups() {
+            for fragment in group.text_fragments() {
+                ensure_fragment_supported(fragment)?;
+            }
+            if let Some(fragment) = group.content_fragment() {
+                ensure_fragment_supported(fragment)?;
+            }
+        }
+    }
+    Ok(AuditedPage { page })
+}
+
+impl<'page, I> AuditedPage<'page, I> {
+    pub(super) fn groups(
+        &self,
+    ) -> impl Iterator<Item = (&'page SlotOverrides<I>, AuditedGroup<'page, I>)> {
+        self.page.slots().iter().flat_map(|slot| {
+            slot.groups()
+                .iter()
+                .map(move |group| (slot, AuditedGroup { group }))
+        })
+    }
+}
+
+impl<I> AuditedGroup<'_, I> {
+    pub(super) fn group(&self) -> &SlotGroup<ParagraphOverrides, I> {
+        self.group
+    }
+}
+
+pub(super) fn emit<'package, I>(
     package: &mut Package<'package>,
     presets: &TextPresets<'package>,
-    fragments: &[FragmentOverrides<TextContent>],
+    group: &AuditedGroup<'_, I>,
 ) -> Result<Text<'package>, UnsupportedContent> {
+    let fragments = group.group.text_fragments();
     ensure_supported(presets, fragments)?;
     Ok(Text::new(
         presets.textbox,
@@ -495,8 +547,8 @@ mod tests {
                     FramePt::new(54.0, 48.0, 852.0, 44.0).unwrap(),
                 )
                 .unwrap();
-            let wrong = emit(&mut package, &first, &[]).unwrap();
-            let right = emit(&mut package, &second, &[]).unwrap();
+            let wrong = Text::new(first.textbox, Vec::new());
+            let right = Text::new(second.textbox, Vec::new());
             let mut slide = package.add_slide(layout);
             let error = slide
                 .fill_text_at(placeholder, None, wrong)

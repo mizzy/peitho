@@ -70,6 +70,8 @@ pub fn unsupported_text_package(kind: &str) -> Result<ProbeOutput> {
         "highlight" => run["style"]["highlight"] = m::color(255, 255, 0, 0.5),
         "code" => run["text"] = json!("let x = 1;"),
         "run-newline" => run["text"] = json!("Text.\nnext"),
+        "run-form-feed" => run["text"] = json!("Text.\u{000C}next"),
+        "run-next-line" => run["text"] = json!("Text.\u{0085}next"),
         "bullet-color" => paragraph["list"]["marker"]["color"] = m::color(200, 20, 30, 1.0),
         "list" | "box" | "box-border" | "decoration" | "font-pair" | "empty-code"
         | "picture-decoration" | "picture-box" | "unpainted-radius" | "background-paint" => {}

@@ -83,11 +83,13 @@ fn keyx_box_audit_matches_shape_paint_ownership() -> Result<(), Box<dyn Error>> 
 }
 
 #[test]
-fn keyx_rejects_paragraph_breaks_at_emission() -> Result<(), Box<dyn Error>> {
-    let error = fixtures::unsupported_text_package("run-newline")
-        .map(|_| ())
-        .expect_err("emitted a paragraph break in run text");
-    assert!(error.to_string().contains("paragraph break"), "{error}");
+fn keyx_rejects_run_separators_at_emission() -> Result<(), Box<dyn Error>> {
+    for kind in ["run-newline", "run-form-feed", "run-next-line"] {
+        let error = fixtures::unsupported_text_package(kind)
+            .map(|_| ())
+            .expect_err("emitted an unsupported separator in run text");
+        assert!(error.to_string().contains("run text"), "{kind}: {error}");
+    }
     Ok(())
 }
 
@@ -153,12 +155,12 @@ fn keyx_checker_enforces_measured_text_invariants() -> Result<(), Box<dyn Error>
 }
 
 #[test]
-fn keyx_checker_rejects_paragraph_breaks_in_runs() -> Result<(), Box<dyn Error>> {
+fn keyx_checker_rejects_run_separators() -> Result<(), Box<dyn Error>> {
     let bytes = fixtures::minimal_title_package()?;
     for owner in ["/theme/slide_layouts/0", "/slides/0"] {
         let path =
             format!("{owner}/contents/0/object/textbox/text/paragraphs/0/contents/0/run/string");
-        for separator in ['\n', '\r', '\u{000B}', '\u{2029}'] {
+        for separator in ['\n', '\r', '\u{000B}', '\u{000C}', '\u{0085}', '\u{2029}'] {
             let mut package = KeyxPackage::read(&bytes)?;
             *package.main.pointer_mut(&path).unwrap() = json!(format!("first{separator}second"));
             package.assert_probe_references_resolve()?;

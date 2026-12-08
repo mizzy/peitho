@@ -13,6 +13,10 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 type Targets = BTreeMap<String, String>;
 type StyleNames = BTreeMap<String, Vec<String>>;
 
+// Independent of the emitter: FF and NEL remain unmeasured separators.
+const UNSUPPORTED_RUN_SEPARATORS: [char; 6] =
+    ['\n', '\r', '\u{000B}', '\u{000C}', '\u{0085}', '\u{2029}'];
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum PlaceholderKind<'a> {
     DefinedTitle,
@@ -438,11 +442,11 @@ impl KeyxPackage {
                     if key == "run"
                         && child["string"]
                             .as_str()
-                            .is_some_and(|text| text.contains(['\n', '\r', '\u{000B}', '\u{2029}']))
+                            .is_some_and(|text| text.contains(UNSUPPORTED_RUN_SEPARATORS))
                     {
                         return Err(error(
                             &pointer(&location, "string"),
-                            "run string contains a paragraph break; use separate paragraphs or U+2028 line breaks",
+                            "run string contains a paragraph break or unmeasured separator; use separate paragraphs or U+2028 line breaks",
                         ));
                     }
                     self.assert_measured_text(child, &location)?;
