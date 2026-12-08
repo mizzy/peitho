@@ -159,6 +159,8 @@ cargo test -p peitho --test export_keyx keyx_schema_warm_cache -- --exact --noca
 cargo test -p peitho --test export_keyx keyx_schema_
 ```
 
+**As built (2026-12-08):** Uses jsonschema 0.65.0 because 0.64.1 did not finish compiling Apple's reference graph during diagnostic runs; 0.65.0 fixes slow reference compilation. An HTTPS-only curl request with a 30-second limit replaces ureq to avoid its aws-lc C/assembly build dependencies. Apple's schemas are open-world: unknown or misspelled keys pass, so structural validation does not replace reference checks or opening in Keynote. Preset bodies are additionally checked against the property schemas Apple specifies for shape, paragraph, character, list, media and table-region styles. Reference context comes from Apple's schema edges, including nested preset payloads; parents inherit every use kind. Unsupported reference sites and presets without a known use fail explicitly.
+
 ### 3. Add the Keynote check script and measure warnings
 
 **Dependencies:** 2. **Goal:** Inspect real Keynote 16 imports and produce slide comparisons for human acceptance.

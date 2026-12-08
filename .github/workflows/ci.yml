@@ -25,6 +25,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: tests
+      - uses: actions/cache@v4
+        with:
+          path: .screenshots/keyx/schema-cache
+          key: keyx-schema-${{ hashFiles('crates/peitho/tests/fixtures/keyx/schema.sha256') }}
       - run: cargo test --workspace
       - run: git diff --exit-code bindings/
 
@@ -67,6 +71,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: tests
+      - uses: actions/cache@v4
+        with:
+          path: .screenshots/keyx/schema-cache
+          key: keyx-schema-${{ hashFiles('crates/peitho/tests/fixtures/keyx/schema.sha256') }}
       - run: google-chrome --version
       - run: ${{ matrix.shard.run }}
 

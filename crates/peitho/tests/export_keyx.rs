@@ -8,11 +8,192 @@ use zip::{CompressionMethod, DateTime, ZipArchive};
 mod fixtures;
 #[path = "util/keyx_package.rs"]
 mod keyx_package;
+#[path = "util/keyx_schema.rs"]
+mod schema;
 #[allow(clippy::result_large_err)]
 #[path = "../../peitho-core/tests/support/pptx_measure.rs"]
 mod source_support;
 
 use keyx_package::KeyxPackage;
+
+#[test]
+fn keyx_schema_warm_cache() -> Result<(), Box<dyn Error>> {
+    schema::load_pinned()?;
+    Ok(())
+}
+
+#[test]
+fn keyx_schema_emitted_packages() -> Result<(), Box<dyn Error>> {
+    let schemas = schema::load_pinned()?;
+    for bytes in fixtures::completed_packages()? {
+        schemas.validate(&KeyxPackage::read(&bytes)?)?;
+    }
+    let bytes = fixtures::minimal_title_package()?;
+    let mut invalid_manifest = KeyxPackage::read(&bytes)?;
+    invalid_manifest.manifest["package_version"] = json!("invalid");
+    let mut invalid_preset = KeyxPackage::read(&bytes)?;
+    invalid_preset.presets[1]
+        .as_object_mut()
+        .unwrap()
+        .remove("identifier");
+    for (package, instance_pointer, schema_pointer) in [
+        (
+            fixtures::missing_required_field_package()?,
+            "main.json#/slide_size",
+            "Size.schema.json#/required",
+        ),
+        (
+            fixtures::invalid_enum_package()?,
+            "main.json#/slides/0/contents/0/source_kind",
+            "SlideObject.SourceKind.schema.json#/oneOf",
+        ),
+        (
+            invalid_manifest,
+            "manifest.json#/package_version",
+            "Manifest.schema.json#/properties/package_version/pattern",
+        ),
+        (
+            invalid_preset,
+            "presets.json#/1",
+            "Preset.schema.json#/required",
+        ),
+    ] {
+        let error = schemas.validate(&package).unwrap_err().to_string();
+        assert!(error.contains(&format!("{instance_pointer}: ")), "{error}");
+        assert!(error.contains(schema_pointer), "{error}");
+    }
+
+    for (index, preset) in KeyxPackage::read(&bytes)?
+        .presets
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+    {
+        let mut package = KeyxPackage::read(&bytes)?;
+        let (field, schema_pointer) = if preset["properties"].get("stroke").is_some() {
+            (
+                "stroke",
+                "Stylesheet.ShapeStyle.ShapeProperties.schema.json#/properties/stroke/oneOf",
+            )
+        } else {
+            (
+                "alignment",
+                "ParagraphProperties.schema.json#/properties/alignment/oneOf",
+            )
+        };
+        package.presets[index]["properties"][field] = json!(42);
+        let error = schemas.validate(&package).unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("presets.json#/{index}/properties/{field}: ")),
+            "{error}"
+        );
+        assert!(error.contains(schema_pointer), "{error}");
+    }
+
+    let mut orphan = KeyxPackage::read(&bytes)?;
+    orphan
+        .presets
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"identifier": "unused", "properties": {}}));
+    let error = schemas.validate(&orphan).unwrap_err().to_string();
+    assert!(error.contains("presets.json#/2"), "{error}");
+    assert!(error.contains("never referenced"), "{error}");
+
+    let mut unknown_site = KeyxPackage::read(&bytes)?;
+    unknown_site.main["preset_identifier"] = unknown_site.presets[0]["identifier"].clone();
+    let error = schemas.validate(&unknown_site).unwrap_err().to_string();
+    assert!(error.contains("main.json#/preset_identifier"), "{error}");
+    assert!(error.contains("no known preset mapping"), "{error}");
+
+    let mut nested_unknown_site = KeyxPackage::read(&bytes)?;
+    nested_unknown_site.presets[0]["properties"]["unknown/site"] =
+        json!({"preset_identifier": nested_unknown_site.presets[1]["identifier"]});
+    let error = schemas
+        .validate(&nested_unknown_site)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("presets.json#/0/properties/unknown~1site/preset_identifier"),
+        "{error}"
+    );
+    assert!(error.contains("no known preset mapping"), "{error}");
+
+    let mut parent_chain = KeyxPackage::read(&bytes)?;
+    let paragraph_index = parent_chain
+        .presets
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|p| p["properties"].get("character_properties").is_some())
+        .unwrap();
+    parent_chain.presets[paragraph_index]["parent_identifier"] = json!("parent");
+    parent_chain
+        .presets
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"identifier": "parent", "properties": {}}));
+    schemas.validate(&parent_chain)?;
+    parent_chain.presets[2]["properties"]["alignment"] = json!(42);
+    let error = schemas.validate(&parent_chain).unwrap_err().to_string();
+    assert!(
+        error.contains("presets.json#/2/properties/alignment"),
+        "{error}"
+    );
+    assert!(
+        error.contains("ParagraphProperties.schema.json#/properties/alignment/oneOf"),
+        "{error}"
+    );
+
+    let mut multiple_kinds = KeyxPackage::read(&bytes)?;
+    let textbox_index = multiple_kinds
+        .presets
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|p| p["properties"].get("stroke").is_some())
+        .unwrap();
+    multiple_kinds.main["slides"][0]["contents"][0]["object"]["textbox"]["text"]["paragraphs"][0]
+        ["style"] =
+        json!({"preset_identifier": multiple_kinds.presets[textbox_index]["identifier"]});
+    schemas.validate(&multiple_kinds)?;
+    multiple_kinds.presets[textbox_index]["properties"]["alignment"] = json!(42);
+    let error = schemas.validate(&multiple_kinds).unwrap_err().to_string();
+    assert!(
+        error.contains(&format!(
+            "presets.json#/{textbox_index}/properties/alignment"
+        )),
+        "{error}"
+    );
+    assert!(
+        error.contains("ParagraphProperties.schema.json#/properties/alignment/oneOf"),
+        "{error}"
+    );
+
+    let mut identifier_before_name = KeyxPackage::read(&bytes)?;
+    let id = identifier_before_name.presets[textbox_index]["identifier"].clone();
+    identifier_before_name.main["stylesheet"] = json!({
+        "paragraph_styles": [{"name": id, "properties": {}}]
+    });
+    identifier_before_name.presets[paragraph_index]["properties"]["following_style"] = id;
+    identifier_before_name.presets[textbox_index]["properties"]["alignment"] = json!(42);
+    let error = schemas
+        .validate(&identifier_before_name)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(&format!(
+            "presets.json#/{textbox_index}/properties/alignment"
+        )),
+        "{error}"
+    );
+    assert!(
+        error.contains("ParagraphProperties.schema.json#/properties/alignment/oneOf"),
+        "{error}"
+    );
+    Ok(())
+}
 
 #[test]
 fn keyx_minimal_package() -> Result<(), Box<dyn Error>> {

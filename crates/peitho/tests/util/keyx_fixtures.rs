@@ -6,6 +6,9 @@ use std::{
 use peitho_core::keyx::test_support::{
     FramePt, Package, ParagraphStyle, RgbColor, SizePt, TextLayout,
 };
+use serde_json::json;
+
+use crate::keyx_package::KeyxPackage;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -24,6 +27,25 @@ pub fn minimal_title_package() -> Result<Vec<u8>> {
         p.add_slide(layout).fill_text(title, "Title")?;
         p.finish()
     })?)
+}
+
+pub fn completed_packages() -> Result<Vec<Vec<u8>>> {
+    Ok(vec![minimal_title_package()?])
+}
+
+pub fn invalid_enum_package() -> Result<KeyxPackage> {
+    let mut package = KeyxPackage::read(&minimal_title_package()?)?;
+    package.main["slides"][0]["contents"][0]["source_kind"] = json!("invalid");
+    Ok(package)
+}
+
+pub fn missing_required_field_package() -> Result<KeyxPackage> {
+    let mut package = KeyxPackage::read(&minimal_title_package()?)?;
+    package.main["slide_size"]
+        .as_object_mut()
+        .unwrap()
+        .remove("width");
+    Ok(package)
 }
 
 fn artifact_dir() -> Option<PathBuf> {
