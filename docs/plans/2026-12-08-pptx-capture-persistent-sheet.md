@@ -113,10 +113,10 @@ real deck has 126 pages.
 | Stage | Before | After |
 |---|---|---|
 | Measurement call | 48.4 s | 2.7 s |
-| `prepareBackground` (126) | 18.4 s | 0.45 s |
-| Capture in total (probes, 26 rasters, 126 backgrounds) | 64.7 s | 38.3 s |
-| Background screenshots (126) | 31.9 s | 30.7 s |
-| Whole export | 117 s | 46 s |
+| `prepareBackground` (126) | 18.4 s | 0.46 s |
+| Capture in total (probes, 26 rasters, 126 backgrounds) | 64.7 s | 37.0 s |
+| Background screenshots (126) | 31.9 s | 30.6 s |
+| Whole export | 117 s | 44 s |
 
 What remains is mostly the screenshots (0.25 s per page), which this change
 does not touch.
