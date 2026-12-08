@@ -170,7 +170,7 @@ fn probe(
             for (layout, page) in pages {
                 emitter.emit(layout, page)?;
             }
-            Ok((emitter.finish()?, Vec::new()))
+            Ok(emitter.finish()?)
         },
     )?;
     Ok(ProbeOutput { bytes, diagnostics })

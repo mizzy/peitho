@@ -17,6 +17,404 @@ mod source_support;
 use keyx_package::KeyxPackage;
 
 #[test]
+fn keyx_lists() -> Result<(), Box<dyn Error>> {
+    use keyx_package::ListLabel::{Bullet, NoLabel, Number};
+    use peitho_core::pptx::capture::DiagnosticKind;
+    let output = fixtures::lists_package()?;
+    let package = KeyxPackage::read(&output.bytes)?;
+    package.validate_emitted(&schema::load_pinned()?)?;
+    assert_eq!(package.numbered_ordinals("sequence")?, [3, 4, 5, 7, 8]);
+    assert_eq!(package.numbered_ordinals("nested")?, [3, 7, 4]);
+    assert_eq!(package.list_levels("nested")?, [0, 1, 0]);
+    assert_eq!(package.numbered_ordinals("interrupted")?, [1, 2, 1, 2]);
+    assert_eq!(package.numbered_ordinals("continuation")?, [3, 4]);
+    assert_eq!(package.numbered_ordinals("nested-plain")?, [3, 7, 4]);
+    assert_eq!(package.numbered_ordinals("adjacent")?, [1, 2, 1, 2]);
+    assert_eq!(package.numbered_ordinals("schemes")?, [1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(
+        package.list_levels("clamped")?,
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 8, 8]
+    );
+    assert_eq!(package.numbered_ordinals("clamped")?, [1; 11]);
+    assert_eq!(package.numbered_ordinals("containers")?, [1, 2, 1, 2]);
+    assert_eq!(package.text_group_count("containers")?, 2);
+    let begins_plain = package.paragraphs_named("begins-plain")?;
+    assert_eq!(package.list_label(begins_plain[0])?, NoLabel);
+    assert_eq!(package.last_paragraph_list_label()?, NoLabel);
+    assert_eq!(
+        output
+            .diagnostics
+            .iter()
+            .filter(|d| matches!(d.kind, DiagnosticKind::ListLevelClamped { .. }))
+            .count(),
+        2
+    );
+    assert!(!output
+        .diagnostics
+        .iter()
+        .any(|d| matches!(d.kind, DiagnosticKind::AdjacentOrderedLists)));
+
+    let bullets = package.paragraphs_named("bullets")?;
+    assert_eq!(package.list_label(bullets[0])?, Bullet);
+    assert_eq!(package.list_label(bullets[3])?, NoLabel);
+    let red = &package.list_properties(bullets[0])?["font_color"]["rgba"];
+    assert_eq!(red["red"], 1.0);
+    assert_eq!(red["green"], 0.0);
+    assert_eq!(red["blue"], 0.0);
+    let black = package.effective_characters(
+        "Red label with black text and enough words to dominate the inherited paragraph style",
+    )?;
+    assert_eq!(black["character_fill"]["color"]["rgba"]["red"], 0.0);
+    assert_eq!(
+        package.list_properties(bullets[1])?["font_color"]["rgba"]["red"],
+        0.0
+    );
+    assert_eq!(
+        package.list_properties(bullets[1])?["font_color"]["rgba"]["blue"],
+        0.0
+    );
+    assert_eq!(
+        package.list_level_properties(bullets[0])?["label"]["string"]["string"],
+        "•"
+    );
+    assert_eq!(
+        package.list_level_properties(bullets[1])?["label"]["string"]["string"],
+        "◦"
+    );
+    assert_eq!(
+        package.list_level_properties(bullets[5])?["label"]["string"]["string"],
+        "▪"
+    );
+    assert_eq!(
+        package.list_level_properties(bullets[4])?["text_indent"],
+        24.0 / 18.0
+    );
+    let small = package.effective_characters("Small first run")?;
+    assert_eq!(small["font_size"], 18.0);
+    assert_eq!(small["character_fill"]["color"]["rgba"]["blue"], 1.0);
+    assert_eq!(
+        package.list_properties(bullets[4])?["font_color"]["rgba"]["blue"],
+        1.0
+    );
+    assert!(package
+        .list_properties(bullets[3])?
+        .get("font_color")
+        .is_none());
+    let indents = package.list_level_properties(bullets[2])?;
+    assert_eq!(indents["label_indent"], 18.0);
+    assert_eq!(indents["text_indent"], 1.0);
+    let markerless = package.list_level_properties(bullets[3])?;
+    assert_eq!(markerless["label_indent"], 0.0);
+    assert_eq!(markerless["text_indent"], 0.0);
+    let continuation = package.paragraphs_named("continuation")?;
+    assert_eq!(package.list_label(continuation[1])?, NoLabel);
+    assert!(continuation[1].get("list_start").is_none());
+    assert_eq!(package.list_label(continuation[2])?, Number);
+    let interrupted = package.paragraphs_named("interrupted")?;
+    assert_eq!(package.list_label(interrupted[2])?, NoLabel);
+    assert_eq!(package.list_label(interrupted[5])?, NoLabel);
+    fixtures::retain("lists.keyx", &output.bytes)?;
+    fixtures::retain("lists.md", fixtures::lists_source().as_bytes())?;
+    Ok(())
+}
+
+#[test]
+fn keyx_checker_enforces_list_invariants() -> Result<(), Box<dyn Error>> {
+    let mut package = KeyxPackage::read(&fixtures::lists_package()?.bytes)?;
+    package.assert_all_references_resolve()?;
+    let original = package.main.clone();
+    let paragraph = "/slides/0/contents/0/object/textbox/text/paragraphs/0";
+    let textbox_id =
+        package.main["slides"][0]["contents"][0]["object"]["textbox"]["preset_identifier"].clone();
+    for (field, value, message) in [
+        (
+            "list_style",
+            json!({"preset_identifier":"missing-list"}),
+            "preset",
+        ),
+        (
+            "list_style",
+            json!({"preset_identifier":textbox_id}),
+            "list-style preset",
+        ),
+        (
+            "list_style",
+            json!({"levels":[{"label":"none","label_indent":0.0,"text_indent":0.0}]}),
+            "list-style preset",
+        ),
+        ("list_level", json!(9), "list_level"),
+        ("list_level", json!(-1), "list_level"),
+        ("list_level", json!(1.5), "list_level"),
+        ("list_start", json!(1), "numbered label"),
+    ] {
+        package.main = original.clone();
+        package.main.pointer_mut(paragraph).unwrap()[field] = value;
+        let error = package
+            .assert_all_references_resolve()
+            .expect_err("checker accepted an invalid list")
+            .to_string();
+        assert!(error.contains(message), "{field}: {error}");
+    }
+    for field in ["list_style", "list_level"] {
+        package.main = original.clone();
+        package
+            .main
+            .pointer_mut(paragraph)
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove(field);
+        let error = package
+            .assert_all_references_resolve()
+            .expect_err("checker accepted incomplete list formatting")
+            .to_string();
+        assert!(error.contains(field), "{field}: {error}");
+    }
+    package.main = original.clone();
+    let list_id = original.pointer(paragraph).unwrap()["list_style"]["preset_identifier"]
+        .as_str()
+        .unwrap();
+    let index = package
+        .presets
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|p| p["identifier"] == list_id)
+        .unwrap();
+    let presets = package.presets.clone();
+    package.presets[index]["properties"]["levels"] = json!([]);
+    let error = package
+        .assert_all_references_resolve()
+        .expect_err("checker accepted a list level outside its style")
+        .to_string();
+    assert!(error.contains("levels"), "{error}");
+    package.presets = presets;
+    let numbered = "/slides/1/contents/0/object/textbox/text/paragraphs/0";
+    for value in [json!(0), json!(-1), json!(4294967296_u64), json!(1.5)] {
+        package.main = original.clone();
+        package.main.pointer_mut(numbered).unwrap()["list_start"] = value;
+        let error = package
+            .assert_all_references_resolve()
+            .expect_err("checker accepted an invalid ordinal")
+            .to_string();
+        assert!(error.contains("list_start"), "{error}");
+    }
+    package.main = original.clone();
+    package
+        .main
+        .pointer_mut(numbered)
+        .unwrap()
+        .as_object_mut()
+        .unwrap()
+        .remove("list_start");
+    let error = package
+        .assert_all_references_resolve()
+        .expect_err("checker accepted an implicit ordinal")
+        .to_string();
+    assert!(error.contains("list_start"), "{error}");
+    package.main = original.clone();
+    package.main.pointer_mut(paragraph).unwrap()["style"]["left_indent"] = json!(24.0);
+    let error = package
+        .assert_all_references_resolve()
+        .expect_err("checker accepted duplicate list and paragraph indents")
+        .to_string();
+    assert!(error.contains("paragraph indents"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn keyx_schema_checks_list_preset_properties() -> Result<(), Box<dyn Error>> {
+    let mut package = KeyxPackage::read(&fixtures::lists_package()?.bytes)?;
+    let schemas = schema::load_pinned()?;
+    schemas.validate(&package)?;
+    let paragraph = "/slides/0/contents/0/object/textbox/text/paragraphs/0";
+    let id = package.main.pointer(paragraph).unwrap()["list_style"]["preset_identifier"].clone();
+    let list_index = package
+        .presets
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|p| p["identifier"] == id)
+        .unwrap();
+    let original = package.presets.clone();
+    for (path, value) in [
+        ("/properties/levels/0/label", json!("unknown")),
+        ("/properties/levels/0/label/string/string", json!(42)),
+        ("/properties/levels/0/label_indent", json!(-1)),
+        ("/properties/levels/0/text_indent", json!("points")),
+        ("/properties/font_color", json!("red")),
+    ] {
+        package.presets = original.clone();
+        *package.presets[list_index].pointer_mut(path).unwrap() = value;
+        let error = schemas
+            .validate(&package)
+            .expect_err("schema accepted a malformed list preset")
+            .to_string();
+        assert!(
+            error.contains(&format!("presets.json#/{list_index}/properties")),
+            "{error}"
+        );
+        assert!(error.contains(".schema.json#"), "{error}");
+    }
+    package.presets = original;
+    let box_id =
+        package.main["slides"][0]["contents"][0]["object"]["textbox"]["preset_identifier"].clone();
+    package.main.pointer_mut(paragraph).unwrap()["list_style"]["preset_identifier"] = box_id;
+    let error = schemas
+        .validate(&package)
+        .expect_err("schema accepted mixed list and textbox preset use")
+        .to_string();
+    assert!(error.contains("more than one kind"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn keyx_task7_list_probes() -> Result<(), Box<dyn Error>> {
+    let bytes = fixtures::text_probe_package()?;
+    let package = KeyxPackage::read(&bytes)?;
+    let original = KeyxPackage::read(&fixtures::task6_text_probe_package()?)?;
+    assert_eq!(
+        &package.main["slides"].as_array().unwrap()[..69],
+        original.main["slides"].as_array().unwrap()
+    );
+    assert_eq!(
+        &package.main["theme"]["slide_layouts"].as_array().unwrap()[..69],
+        original.main["theme"]["slide_layouts"].as_array().unwrap()
+    );
+    assert_eq!(
+        &package.presets.as_array().unwrap()[..original.presets.as_array().unwrap().len()],
+        original.presets.as_array().unwrap()
+    );
+    assert_eq!(package.manifest, original.manifest);
+    let names = [
+        "list-bullet-basic",
+        "list-bullet-indents",
+        "list-with-left-indent",
+        "list-number-starts",
+        "list-number-no-start",
+        "list-interrupted",
+        "list-nested",
+        "list-label-colour",
+        "list-none-marker",
+        "list-first-line-space",
+    ];
+    assert_eq!(package.slide_count(), 79);
+    for (index, name) in names.into_iter().enumerate() {
+        let slide = &package.main["slides"][69 + index];
+        assert_eq!(slide["layout"], package.layout_named(name)?["identifier"]);
+        let objects = slide["contents"].as_array().unwrap();
+        assert_eq!(objects.len(), if index == 5 { 2 } else { 1 });
+        for object in objects {
+            let textbox = &object["object"]["textbox"];
+            assert!(textbox.is_object());
+            assert!(textbox["text"].to_string().contains(name));
+            let preset =
+                package.preset_properties(textbox["preset_identifier"].as_str().unwrap())?;
+            let properties = package.preset_properties(
+                preset["paragraph_properties"]["preset_identifier"]
+                    .as_str()
+                    .unwrap(),
+            )?;
+            assert_eq!(properties["character_properties"]["font_name"], "Helvetica");
+            assert_eq!(properties["character_properties"]["font_size"], 24.0);
+            assert_eq!(
+                properties["line_spacing"],
+                json!({"kind":"exact","value":30.0})
+            );
+            assert_eq!(textbox["geometry"]["position"]["y"], 96.0);
+            assert_eq!(
+                textbox["geometry"]["size"]["width"],
+                if index == 5 { 426.0 } else { 852.0 }
+            );
+        }
+    }
+    let starts = package.paragraphs_named("list-number-starts")?;
+    assert_eq!(
+        starts
+            .iter()
+            .map(|p| p["list_start"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [3, 4, 5, 1, 7, 8]
+    );
+    assert_eq!(
+        package.list_levels("list-number-starts")?,
+        [0, 0, 0, 1, 0, 0]
+    );
+    assert!(package
+        .paragraphs_named("list-number-no-start")?
+        .iter()
+        .all(|p| p.get("list_start").is_none()));
+    assert_eq!(package.list_levels("list-nested")?, [0, 1, 2, 1, 0]);
+    for (name, label_indent) in [
+        ("list-bullet-basic", 0.0),
+        ("list-bullet-indents", 18.0),
+        ("list-with-left-indent", 18.0),
+    ] {
+        let items = package.paragraphs_named(name)?;
+        assert_eq!(items.len(), 3);
+        for paragraph in items {
+            let properties = package.list_level_properties(paragraph)?;
+            assert_eq!(properties["label_indent"], label_indent);
+            assert_eq!(properties["text_indent"], 1.0);
+        }
+    }
+    let added_indents = &package.main["slides"][71]["contents"][0]["object"]["textbox"];
+    let box_properties =
+        package.preset_properties(added_indents["preset_identifier"].as_str().unwrap())?;
+    let paragraph_properties = package.preset_properties(
+        box_properties["paragraph_properties"]["preset_identifier"]
+            .as_str()
+            .unwrap(),
+    )?;
+    assert_eq!(paragraph_properties["left_indent"], 42.0);
+    assert_eq!(paragraph_properties["first_line_indent"], 18.0);
+    for paragraph in package.paragraphs_named("list-with-left-indent")? {
+        assert!(paragraph["style"].get("left_indent").is_none());
+        assert!(paragraph["style"].get("first_line_indent").is_none());
+    }
+    let interrupted = package.paragraphs_named("list-interrupted")?;
+    assert_eq!(interrupted.len(), 10);
+    assert_eq!(
+        interrupted[..5]
+            .iter()
+            .filter_map(|p| p["list_start"].as_u64())
+            .collect::<Vec<_>>(),
+        [1, 2, 1, 2]
+    );
+    assert!(interrupted[5..]
+        .iter()
+        .all(|p| p.get("list_start").is_none()));
+    for index in [2, 7] {
+        assert_eq!(
+            package.list_label(interrupted[index])?,
+            keyx_package::ListLabel::NoLabel
+        );
+    }
+    for paragraph in package.paragraphs_named("list-label-colour")? {
+        assert_eq!(
+            package.list_properties(paragraph)?["font_color"],
+            json!({"rgba":{"color_space":"srgb","red":1.0,"green":0.0,"blue":0.0,"alpha":1.0}})
+        );
+    }
+    let markerless = package.paragraphs_named("list-none-marker")?;
+    assert_eq!(markerless[0]["list_level"], 1);
+    assert_eq!(
+        package.list_label(markerless[0])?,
+        keyx_package::ListLabel::NoLabel
+    );
+    assert_eq!(markerless[0]["style"]["left_indent"], 48.0);
+    assert_eq!(markerless[0]["style"]["first_line_indent"], 48.0);
+    let spacing = package.paragraphs_named("list-first-line-space")?;
+    assert!(spacing[0].get("list_style").is_none());
+    assert!(spacing[1..]
+        .iter()
+        .all(|p| p["style"]["space_before"] == 18.0));
+    package.validate_probe(&schema::load_pinned()?)?;
+    fixtures::retain("text-probe.keyx", &bytes)?;
+    Ok(())
+}
+
+#[test]
 fn keyx_breaks_before_styled_text_are_unstyled() -> Result<(), Box<dyn Error>> {
     for kind in ["break-highlight", "break-underline", "break-strike"] {
         let bytes = fixtures::unsupported_text_package(kind)?.bytes;
@@ -363,12 +761,7 @@ fn keyx_schema_checks_character_preset_properties() -> Result<(), Box<dyn Error>
 #[test]
 fn keyx_rejects_text_owned_by_later_tasks() -> Result<(), Box<dyn Error>> {
     use peitho_core::keyx::test_support::ProbeError;
-    for (kind, task) in [
-        ("list", "task 7"),
-        ("link", "task 8"),
-        ("bullet-color", "task 7"),
-        ("font-pair", "Issue #867"),
-    ] {
+    for (kind, task) in [("link", "task 8"), ("font-pair", "Issue #867")] {
         let result = fixtures::unsupported_text_package(kind);
         let error = match result {
             Ok(_) => panic!("silently emitted unsupported {kind}"),
@@ -382,9 +775,6 @@ fn keyx_rejects_text_owned_by_later_tasks() -> Result<(), Box<dyn Error>> {
             "{kind}: {error}"
         );
         assert!(error.to_string().contains(task), "{kind}: {error}");
-        if kind == "bullet-color" {
-            assert!(error.to_string().contains("bullet colors"), "{error}");
-        }
     }
     Ok(())
 }
@@ -552,7 +942,7 @@ fn keyx_task6_package_hashes_are_stable() -> Result<(), Box<dyn Error>> {
             "8ab2880a00a96b8e2706cea94c63013e1212fc3ef5f360434486aea413a7c386",
         ),
         (
-            fixtures::text_probe_package()?,
+            fixtures::task6_text_probe_package()?,
             "f89af46d5d5dc12309df2883293c5325018c4ff16d87319df3ce435d55cd8669",
         ),
     ] {
@@ -912,7 +1302,7 @@ fn keyx_text_property_probe() -> Result<(), Box<dyn Error>> {
             .collect::<String>(),
         "852f8b7cd4d4e42e7e27a6aa3366339e86f5bc453dea02387d2efd87b1bcc20f"
     );
-    assert_eq!((package.layout_count(), package.slide_count()), (69, 69));
+    assert_eq!((package.layout_count(), package.slide_count()), (79, 79));
     let mut texts = std::collections::BTreeSet::new();
     for (index, name) in [
         "baseline",

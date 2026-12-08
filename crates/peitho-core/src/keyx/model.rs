@@ -4,7 +4,7 @@ use serde::{Serialize, Serializer};
 use std::{fmt, num::NonZeroU32};
 
 use super::package::{
-    CharacterPreset, DataRef, LayoutRef, ParagraphPreset, PresetRef, TextboxPreset,
+    CharacterPreset, DataRef, LayoutRef, ListPreset, ParagraphPreset, PresetRef, TextboxPreset,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +73,14 @@ impl Finite {
 
     fn positive(value: f64) -> Result<Self, InvalidValue> {
         Self::checked(value, |v| v > 0.0, "point size must be finite and positive")
+    }
+
+    pub(super) fn list_indent(value: f64) -> Result<Self, InvalidValue> {
+        Self::checked(
+            value,
+            |v| v >= 0.0,
+            "list indent must be finite and nonnegative",
+        )
     }
 }
 
@@ -695,6 +703,7 @@ impl<'package> Text<'package> {
                         style: None,
                     })],
                     style: None,
+                    list: None,
                 })
                 .collect(),
         }
@@ -712,6 +721,7 @@ impl<'package> Text<'package> {
                     style: None,
                 })],
                 style: None,
+                list: None,
             }],
         }
     }
@@ -722,6 +732,93 @@ pub(super) struct Paragraph<'package> {
     pub contents: Vec<Constituent<'package>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub style: Option<ParagraphFormatting<'package>>,
+    #[serde(flatten)]
+    pub list: Option<ListFormatting<'package>>,
+}
+
+#[derive(Clone, PartialEq, Serialize)]
+pub(super) struct ListStyle {
+    pub levels: Vec<ListLevelProperties>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub font_color: Option<Color>,
+}
+
+#[derive(Clone, PartialEq, Serialize)]
+pub(super) struct ListLevelProperties {
+    pub label: ListLabel,
+    pub label_indent: Finite,
+    pub text_indent: Finite,
+}
+
+#[derive(Clone, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ListLabel {
+    None,
+    String(ListStringLabel),
+    Number(ListNumberLabel),
+}
+
+#[derive(Clone, PartialEq, Serialize)]
+pub(super) struct ListStringLabel {
+    pub string: String,
+}
+
+#[derive(Clone, PartialEq, Serialize)]
+pub(super) struct ListNumberLabel {
+    pub number_format: NumberFormat,
+}
+
+#[derive(Clone, PartialEq, Serialize)]
+pub(super) struct NumberFormat {
+    pub kind: NumberKind,
+    pub format: NumberDecoration,
+    pub upper: bool,
+}
+
+#[derive(Clone, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum NumberKind {
+    Numeric,
+    Alpha,
+    Roman,
+}
+
+#[derive(Clone, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum NumberDecoration {
+    Decimal,
+    Paren,
+}
+
+#[derive(Clone, Serialize)]
+struct ListAdoption<'package> {
+    #[serde(serialize_with = "super::package::serialize_preset_ref")]
+    preset_identifier: PresetRef<'package, ListPreset>,
+}
+
+/// List properties belong to the paragraph, independently of its text style.
+#[derive(Clone, Serialize)]
+pub(super) struct ListFormatting<'package> {
+    list_style: ListAdoption<'package>,
+    list_level: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    list_start: Option<u32>,
+}
+
+impl<'package> ListFormatting<'package> {
+    pub(super) fn new(
+        preset: PresetRef<'package, ListPreset>,
+        level: crate::pptx::design::ListLevel,
+        ordinal: Option<u32>,
+    ) -> Self {
+        Self {
+            list_style: ListAdoption {
+                preset_identifier: preset,
+            },
+            list_level: level.number() - 1,
+            list_start: ordinal,
+        }
+    }
 }
 
 #[derive(Clone, Serialize)]

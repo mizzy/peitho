@@ -37,7 +37,184 @@ pub fn completed_packages() -> Result<Vec<Vec<u8>>> {
         layout_binding_package()?.bytes,
         text_geometry_package()?.bytes,
         text_differences_package()?.bytes,
+        lists_package()?.bytes,
     ])
+}
+
+pub fn lists_source() -> String {
+    list_cases()
+        .into_iter()
+        .map(|(name, source, _)| {
+            format!("<!-- {{\"key\":\"{name}\",\"layout\":\"{name}\"}} -->\n{source}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n---\n\n")
+}
+
+/// Measured-wire fixtures go through validation, capture completion, font
+/// resolution and sealed derivation, exactly like the completed text fixtures.
+pub fn lists_package() -> Result<ProbeOutput> {
+    use crate::source_support as m;
+    let layout = r#"<section><slot name="body" accepts="blocks" arity="0..*"></slot></section>"#;
+    let cases = list_cases();
+    let layouts: Vec<_> = cases.iter().map(|(name, _, _)| (*name, layout)).collect();
+    let pages = cases
+        .iter()
+        .map(|(name, _, groups)| {
+            let fragments = groups
+                .iter()
+                .enumerate()
+                .map(|(i, paragraphs)| {
+                    let mut paragraphs = paragraphs.clone();
+                    for paragraph in &mut paragraphs {
+                        paragraph["linePitchPx"] = json!(40);
+                        for run in paragraph["runs"].as_array_mut().unwrap() {
+                            run["style"]["fontFamily"] = json!("Helvetica");
+                            run["style"]["sizePx"] = json!(32);
+                            run["style"]["color"] = m::color(0, 0, 0, 1.0);
+                            if run["text"] == "Small first run" {
+                                run["style"]["sizePx"] = json!(24);
+                                run["style"]["color"] = m::color(0, 0, 255, 1.0);
+                            }
+                        }
+                    }
+                    let mut fragment = m::fragment(
+                        &format!("body:{i}"),
+                        json!({"kind":"text","paragraphs":paragraphs}),
+                    );
+                    if *name == "containers" && i == 1 {
+                        // The overlap makes sealed derivation create a second
+                        // text container, whose defaults are the root style.
+                        fragment["rect"]["y"] = json!(60);
+                    }
+                    fragment
+                })
+                .collect();
+            json!({"key":name,"step":0,"rootStyle":m::root_style(),"pageNumber":null,
+                "slots":[m::slot("body",fragments)]})
+        })
+        .collect();
+    text_package_from_measurement(&lists_source(), &layouts, pages)
+}
+
+type ListCase = (&'static str, String, Vec<Vec<Value>>);
+
+fn list_cases() -> Vec<ListCase> {
+    use crate::source_support as m;
+    let item = |text, level, ordered, start| {
+        let mut p = m::item(text, level, ordered, start);
+        p["marginLeftPx"] = json!(32 * (level + 1));
+        p["list"]["hangingPx"] = json!(32);
+        p["list"]["marker"]["color"] = m::color(0, 0, 0, 1.0);
+        p
+    };
+    let continued = |text, level| {
+        let mut p = item(text, level, true, None);
+        p["list"]["continuation"] = json!(true);
+        p
+    };
+    let mut retained = item("Retained marker", 0, true, None);
+    retained["list"]["marker"] = json!({"style":"none"});
+    let mut red = item(
+        "Red label with black text and enough words to dominate the inherited paragraph style",
+        0,
+        false,
+        None,
+    );
+    red["list"]["marker"]["color"] = m::color(255, 0, 0, 1.0);
+    let mut indented = item("Indented bullet", 1, false, None);
+    indented["marginLeftPx"] = json!(56);
+    indented["list"]["hangingPx"] = json!(32);
+    let mut no_marker = item("Marker-less child", 1, false, None);
+    no_marker["list"]["marker"] = json!({"style":"none"});
+    let mut inherited = item("Inherited colour", 0, false, None);
+    inherited["list"]["marker"]["style"] = json!("circle");
+    let mut small = item("Small first run", 0, false, None);
+    small["list"]["marker"]["color"] = m::color(0, 0, 255, 1.0);
+    let mut square = item("Square bullet", 0, false, None);
+    square["list"]["marker"]["style"] = json!("square");
+    let mut cases = vec![
+        ("bullets", "- Red label with black text and enough words to dominate the inherited paragraph style\n- Inherited colour\n  - Indented bullet\n  - Marker-less child\n- Small first run\n- Square bullet\n".into(), vec![vec![red, inherited, indented, no_marker, small, square]]),
+        ("sequence", "3. Three\n4. Four\n5. Five\n   - Child\n6. Retained marker\n7. Seven\n8. Eight\n".into(), vec![vec![
+            item("Three",0,true,Some(3)), item("Four",0,true,None), item("Five",0,true,None),
+            item("Child",1,false,None), retained, item("Seven",0,true,Some(7)), item("Eight",0,true,None)]]),
+        ("nested", "3. Parent\n\n   7. Child\n\n4. Parent again\n".into(), vec![vec![
+            item("Parent",0,true,Some(3)),item("Child",1,true,Some(7)),item("Parent again",0,true,None)]]),
+        ("interrupted", "1. One\n2. Two\n\nBreak.\n\n1. Restart\n2. Again\n\nAfter.\n".into(), vec![
+            vec![item("One",0,true,Some(1)),item("Two",0,true,None)],vec![m::paragraph("Break.")],
+            vec![item("Restart",0,true,Some(1)),item("Again",0,true,None)],vec![m::paragraph("After.")]]),
+        ("continuation", "3. First\n\n   Continued\n\n4. Second\n".into(), vec![vec![
+            item("First",0,true,Some(3)),continued("Continued",0),item("Second",0,true,None)]]),
+        ("nested-plain", "3. Parent\n\n   7. Child\n\n      Child continuation\n\n4. Parent again\n".into(), vec![vec![
+            item("Parent",0,true,Some(3)),item("Child",1,true,Some(7)),continued("Child continuation",1),item("Parent again",0,true,None)]]),
+        ("adjacent", "1. A\n2. B\n\n1) C\n2) D\n".into(), vec![vec![item("A",0,true,Some(1)),item("B",0,true,None)],vec![item("C",0,true,Some(1)),item("D",0,true,None)]]),
+    ];
+    let schemes = [
+        "decimal",
+        "lower-alpha",
+        "lower-alpha",
+        "upper-alpha",
+        "lower-roman",
+        "upper-roman",
+        "decimal",
+    ];
+    let paragraphs = schemes
+        .into_iter()
+        .enumerate()
+        .map(|(i, scheme)| {
+            let mut p = item(
+                "Scheme",
+                0,
+                true,
+                if i == 2 { None } else { Some(i as u64 + 1) },
+            );
+            p["list"]["marker"]["style"] = json!(scheme);
+            p
+        })
+        .collect();
+    cases.push((
+        "schemes",
+        (1..=7).map(|i| format!("{i}. Scheme\n")).collect(),
+        vec![paragraphs],
+    ));
+    cases.push((
+        "clamped",
+        (0..11)
+            .map(|level| format!("{}1. Deep\n", "    ".repeat(level)))
+            .collect(),
+        vec![(0..11)
+            .map(|level| item("Deep", level, true, Some(1)))
+            .collect()],
+    ));
+    cases.push((
+        "containers",
+        "1. Before\n2. Before again\n\n1) After\n2) After again\n".into(),
+        vec![
+            vec![
+                item("Before", 0, true, Some(1)),
+                item("Before again", 0, true, None),
+            ],
+            vec![
+                item("After", 0, true, Some(1)),
+                item("After again", 0, true, None),
+            ],
+        ],
+    ));
+    cases.push((
+        "begins-plain",
+        "Before.\n\n- Native list text is long enough to establish a native-marker layout default\n- Another native item\n".into(),
+        vec![vec![m::paragraph("Before.")],vec![item("Native list text is long enough to establish a native-marker layout default",0,false,None),item("Another native item",0,false,None)]],
+    ));
+    // Keep the final plain paragraph last to pin the explicit list terminator.
+    cases.push((
+        "ended",
+        "- Last list item\n\nAfter the list.\n".into(),
+        vec![
+            vec![item("Last list item", 0, false, None)],
+            vec![m::paragraph("After the list.")],
+        ],
+    ));
+    cases
 }
 
 pub fn expected_text() -> Vec<&'static str> {
@@ -548,6 +725,14 @@ pub fn text_geometry_package() -> Result<ProbeOutput> {
 }
 
 pub fn text_probe_package() -> Result<Vec<u8>> {
+    text_probe_package_with_lists(true)
+}
+
+pub fn task6_text_probe_package() -> Result<Vec<u8>> {
+    text_probe_package_with_lists(false)
+}
+
+fn text_probe_package_with_lists(lists: bool) -> Result<Vec<u8>> {
     let bytes = peitho_core::keyx::test_support::text_property_probe()?;
     // Preserve the original Measurement 1 negative control byte-for-byte at
     // the JSON value level. Normal typed construction now requires adoption;
@@ -562,13 +747,13 @@ pub fn text_probe_package() -> Result<Vec<u8>> {
             .ok_or("legacy control unexpectedly lacks its typed preset")?;
         Ok(())
     })?;
-    append_text_probes(&bytes)
+    append_text_probes(&bytes, lists)
 }
 
 /// Append isolated controls after the frozen Measurement 1 slides. Character
 /// deltas and code paint come from the completed emitter, except slide 55's
 /// deliberately minimal character preset and slide 56's inline comparison.
-fn append_text_probes(bytes: &[u8]) -> Result<Vec<u8>> {
+fn append_text_probes(bytes: &[u8], lists: bool) -> Result<Vec<u8>> {
     let production = KeyxPackage::read(&text_differences_package()?.bytes)?;
     let bold =
         KeyxPackage::read(&unsupported_text_package("bold")?.bytes)?.character_delta("Text.")?;
@@ -645,6 +830,9 @@ fn append_text_probes(bytes: &[u8]) -> Result<Vec<u8>> {
         main["slides"].as_array_mut().unwrap().push(json!({"identifier":format!("text-probe-slide-{number}"),"layout":layout_id,"contents":objects}));
     }
     append_round1_probes(&mut main, &mut presets, &template)?;
+    if lists {
+        append_list_probes(&mut main, &mut presets, &template)?;
+    }
     let mut output = ZipWriter::new(Cursor::new(Vec::new()));
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index)?;
@@ -662,6 +850,251 @@ fn append_text_probes(bytes: &[u8]) -> Result<Vec<u8>> {
         }
     }
     Ok(output.finish()?.into_inner())
+}
+
+/// Append-only, unmeasured controls. Production supplies labels and list-style
+/// shape; only the explicitly requested probe coordinates and variants differ.
+fn append_list_probes(main: &mut Value, presets: &mut Value, template: &Value) -> Result<()> {
+    let production = KeyxPackage::read(&lists_package()?.bytes)?;
+    let bullets = production.paragraphs_named("bullets")?;
+    let bullet = production.list_level_properties(bullets[0])?.clone();
+    let native_paragraph_style = bullets[0]["style"].clone();
+    let numbered = production.paragraphs_named("nested")?;
+    let number = production.list_level_properties(numbered[0])?.clone();
+    let no_label = production.list_level_properties(bullets[3])?.clone();
+    let red = production.list_properties(bullets[0])?["font_color"].clone();
+    let black = production.list_properties(bullets[1])?["font_color"].clone();
+    let base_box = presets
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["identifier"] == template["preset_identifier"])
+        .ok_or("missing probe box preset")?["properties"]
+        .clone();
+    let mut base_paragraph = presets
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["identifier"] == base_box["paragraph_properties"]["preset_identifier"])
+        .ok_or("missing probe paragraph preset")?["properties"]
+        .clone();
+    base_paragraph["character_properties"]["character_fill"]["color"]["rgba"] =
+        json!({"color_space":"srgb","red":0.0,"green":0.0,"blue":0.0,"alpha":1.0});
+    let font_size = base_paragraph["character_properties"]["font_size"]
+        .as_f64()
+        .ok_or("missing probe font size")?;
+    let names = [
+        "list-bullet-basic",
+        "list-bullet-indents",
+        "list-with-left-indent",
+        "list-number-starts",
+        "list-number-no-start",
+        "list-interrupted",
+        "list-nested",
+        "list-label-colour",
+        "list-none-marker",
+        "list-first-line-space",
+    ];
+    const WRAP: &str = "This item contains enough words to wrap in the 852 point text box, so its first and subsequent lines expose both the label column and the text column. The second sentence continues across the slide and makes the wrapping position visible.";
+    for (index, name) in names.into_iter().enumerate() {
+        let slide_number = 70 + index;
+        let layout_id = format!("text-probe-layout-{slide_number}");
+        let paragraph_id = format!("text-probe-list-paragraph-{slide_number}");
+        let box_id = format!("text-probe-list-box-{slide_number}");
+        let mut paragraph_properties = base_paragraph.clone();
+        if index == 2 {
+            paragraph_properties["left_indent"] = json!(42.0);
+            paragraph_properties["first_line_indent"] = json!(18.0);
+        }
+        let mut box_properties = base_box.clone();
+        box_properties["paragraph_properties"]["preset_identifier"] = json!(paragraph_id);
+        presets.as_array_mut().unwrap().extend([
+            json!({"identifier":paragraph_id,"properties":paragraph_properties}),
+            json!({"identifier":box_id,"properties":box_properties}),
+        ]);
+        let level = |prototype: &Value, label_indent: f64| {
+            let mut level = prototype.clone();
+            level["label_indent"] = json!(label_indent);
+            level["text_indent"] = json!(24.0 / font_size);
+            level
+        };
+        let mut add_style = |suffix: &str, levels: Vec<Value>, color: Option<Value>| {
+            let id = format!("text-probe-list-{slide_number}-{suffix}");
+            let mut properties = json!({"levels":levels});
+            if let Some(color) = color {
+                properties["font_color"] = color;
+            }
+            presets
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"identifier":id,"properties":properties}));
+            json!({"preset_identifier":id})
+        };
+        let indent = if matches!(index, 1 | 2) { 18.0 } else { 0.0 };
+        let list = add_style(
+            "native",
+            if matches!(index, 3..=5) {
+                vec![level(&number, 0.0), level(&number, 24.0)]
+            } else if index == 6 {
+                vec![
+                    level(&bullet, 0.0),
+                    level(&bullet, 24.0),
+                    level(&bullet, 48.0),
+                ]
+            } else if index == 8 {
+                vec![no_label.clone(), no_label.clone()]
+            } else {
+                vec![level(&bullet, indent)]
+            },
+            if index == 7 {
+                Some(red.clone())
+            } else if index == 8 {
+                None
+            } else {
+                Some(black.clone())
+            },
+        );
+        let none = if index == 5 {
+            Some(add_style("none", vec![no_label.clone()], None))
+        } else {
+            None
+        };
+        let red_number = if index == 7 {
+            Some(add_style(
+                "number",
+                vec![level(&number, 0.0)],
+                Some(red.clone()),
+            ))
+        } else {
+            None
+        };
+        let p = |text: String, style: &Value, level: u8, start: Option<u32>| {
+            let mut p = json!({"contents":[{"run":{"string":text}}],
+                "style":native_paragraph_style,"list_style":style,"list_level":level});
+            p["style"]["preset_identifier"] = json!(paragraph_id);
+            if index == 2 {
+                p["style"].as_object_mut().unwrap().remove("left_indent");
+                p["style"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("first_line_indent");
+            }
+            if let Some(start) = start {
+                p["list_start"] = json!(start);
+            }
+            p
+        };
+        let paragraphs = match index {
+            0..=2 => vec![
+                p(format!("{name}: first item"), &list, 0, None),
+                p(WRAP.into(), &list, 0, None),
+                p("Third item".into(), &list, 0, None),
+            ],
+            3 | 4 => [3, 4, 5, 1, 7, 8]
+                .into_iter()
+                .enumerate()
+                .map(|(i, start)| {
+                    p(
+                        if i == 0 {
+                            format!("{name}: first item")
+                        } else if i == 3 {
+                            "Level 2 item".into()
+                        } else {
+                            format!("Item {start}")
+                        },
+                        &list,
+                        u8::from(i == 3),
+                        (index == 3).then_some(start),
+                    )
+                })
+                .collect(),
+            5 => vec![
+                p(format!("{name}: explicit starts"), &list, 0, Some(1)),
+                p("Second item".into(), &list, 0, Some(2)),
+                p("Non-list paragraph".into(), none.as_ref().unwrap(), 0, None),
+                p("Restarted item".into(), &list, 0, Some(1)),
+                p("Second restarted item".into(), &list, 0, Some(2)),
+            ],
+            6 => [0, 1, 2, 1, 0]
+                .into_iter()
+                .enumerate()
+                .map(|(i, level)| {
+                    p(
+                        if i == 0 {
+                            format!("{name}: level 0")
+                        } else {
+                            format!("Level {level}")
+                        },
+                        &list,
+                        level,
+                        None,
+                    )
+                })
+                .collect(),
+            7 => vec![
+                p(format!("{name}: red bullet, black text"), &list, 0, None),
+                p("Second red bullet".into(), &list, 0, None),
+                p(
+                    "Red number, black text".into(),
+                    red_number.as_ref().unwrap(),
+                    0,
+                    Some(1),
+                ),
+                p(
+                    "Second red number".into(),
+                    red_number.as_ref().unwrap(),
+                    0,
+                    Some(2),
+                ),
+            ],
+            8 => {
+                let mut retained = p(format!("{name}: marker-less child"), &list, 1, None);
+                // Production no-label styles preserve ordinary paragraph indents.
+                retained["style"]["left_indent"] = json!(48.0);
+                retained["style"]["first_line_indent"] = json!(48.0);
+                vec![retained]
+            }
+            9 => {
+                let mut paragraphs = vec![
+                    json!({"contents":[{"run":{"string":format!("{name}: preceding paragraph")}}]}),
+                ];
+                for text in ["First list item", "Second list item", "Third list item"] {
+                    let mut item = p(text.into(), &list, 0, None);
+                    item["style"]["space_before"] = json!(18.0);
+                    paragraphs.push(item);
+                }
+                paragraphs
+            }
+            _ => unreachable!("ten append-only list probes"),
+        };
+        let mut textbox = template.clone();
+        textbox["preset_identifier"] = json!(box_id);
+        textbox["text"] = json!({"paragraphs":paragraphs});
+        textbox["geometry"]["width_valid"] = json!(true);
+        textbox["geometry"]["height_valid"] = json!(false);
+        if index == 5 {
+            textbox["geometry"]["size"]["width"] = json!(852.0 / 2.0);
+        }
+        let mut objects = vec![json!({"source_kind":"user","object":{"textbox":textbox}})];
+        if index == 5 {
+            let mut automatic = objects[0].clone();
+            let textbox = &mut automatic["object"]["textbox"];
+            textbox["geometry"]["position"]["x"] = json!(54.0 + 852.0 / 2.0);
+            let paragraphs = textbox["text"]["paragraphs"].as_array_mut().unwrap();
+            paragraphs[0]["contents"][0]["run"]["string"] =
+                json!(format!("{name}: automatic starts"));
+            for paragraph in paragraphs {
+                paragraph.as_object_mut().unwrap().remove("list_start");
+            }
+            objects.push(automatic);
+        }
+        main["theme"]["slide_layouts"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"identifier":layout_id,"name":name,"contents":[]}));
+        main["slides"].as_array_mut().unwrap().push(json!({"identifier":format!("text-probe-slide-{slide_number}"),"layout":layout_id,"contents":objects}));
+    }
+    Ok(())
 }
 
 fn append_round1_probes(main: &mut Value, presets: &mut Value, template: &Value) -> Result<()> {

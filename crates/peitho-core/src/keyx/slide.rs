@@ -3,6 +3,7 @@
 use std::{fmt, sync::Arc};
 
 use crate::pptx::{
+    capture::CaptureDiagnostic,
     design::DesignInput,
     layout::{
         ContentOverrides, FragmentOverrides, PageOverrides, PicturePlacement, SlotGeometry,
@@ -177,6 +178,7 @@ pub(super) struct DeckEmitter<'design, 'package> {
     design: &'design DesignInput,
     root_preset: Option<TextPresets<'package>>,
     scope: PageScope,
+    diagnostics: Vec<CaptureDiagnostic>,
 }
 
 impl<'design, 'package> DeckEmitter<'design, 'package> {
@@ -190,11 +192,12 @@ impl<'design, 'package> DeckEmitter<'design, 'package> {
             design,
             root_preset: None,
             scope,
+            diagnostics: Vec::new(),
         }
     }
 
-    pub(super) fn finish(self) -> Result<Vec<u8>, PackageError> {
-        self.package.finish()
+    pub(super) fn finish(self) -> Result<(Vec<u8>, Vec<CaptureDiagnostic>), PackageError> {
+        Ok((self.package.finish()?, self.diagnostics))
     }
 
     pub(super) fn emit(
@@ -244,7 +247,12 @@ impl<'design, 'package> DeckEmitter<'design, 'package> {
                                 PageObject::Text {
                                     placeholder: Some(placeholder),
                                     frame,
-                                    text: text::emit(registrations, presets, &group)?,
+                                    text: text::emit(
+                                        registrations,
+                                        presets,
+                                        &group,
+                                        &mut self.diagnostics,
+                                    )?,
                                 },
                             ));
                         }
@@ -266,6 +274,7 @@ impl<'design, 'package> DeckEmitter<'design, 'package> {
                                             .as_ref()
                                             .expect("free text registered its root style"),
                                         &group,
+                                        &mut self.diagnostics,
                                     )?,
                                 },
                             ));

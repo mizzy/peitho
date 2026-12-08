@@ -3,18 +3,25 @@
 use std::{cell::RefCell, collections::BTreeMap};
 
 use crate::pptx::{
-    design::{Bullet, ListLevel, TextAlignment, TextStyle, TextStyles},
+    capture::{CaptureDiagnostic, DiagnosticKind},
+    design::{
+        Bullet, BulletStart, FontSize, ListLevel, NumberingScheme, TextAlignment, TextStyle,
+        TextStyles,
+    },
     layout::{
         FragmentOverrides, PageOverrides, ParagraphOverrides, ParagraphStyleOverrides,
         RunStyleOverrides, SlotGroup, SlotOverrides, TextContent,
     },
+    measure::MeasurementLocation,
 };
 
 use super::{
     model::{
         Alignment, CharacterDelta, CharacterFill, CharacterFormatting, CharacterProperties, Color,
-        Constituent, Finite, Paragraph, ParagraphFormatting, ParagraphLineSpacing, ParagraphStyle,
-        Property, RgbColor, Text, TextLayout, TextLine, TextRun,
+        Constituent, Finite, InvalidValue, ListFormatting, ListLabel, ListLevelProperties,
+        ListNumberLabel, ListStringLabel, ListStyle, NumberDecoration, NumberFormat, NumberKind,
+        Paragraph, ParagraphFormatting, ParagraphLineSpacing, ParagraphStyle, Property, RgbColor,
+        Text, TextLayout, TextLine, TextRun,
     },
     package::{ParagraphPreset, PresetRef, Registrations, TextboxPreset},
 };
@@ -59,6 +66,10 @@ fn measured_text_layout() -> TextLayout {
 }
 
 pub(super) fn paragraph_style(style: &TextStyle) -> ParagraphStyle {
+    let (left_indent, first_line_indent) = paragraph_preset_indents(style)
+        .map_or((Property::Omitted, Property::Omitted), |(left, first)| {
+            (left.into(), first.into())
+        });
     ParagraphStyle {
         alignment: alignment(style.alignment).into(),
         character_properties: Some(CharacterProperties {
@@ -73,12 +84,8 @@ pub(super) fn paragraph_style(style: &TextStyle) -> ParagraphStyle {
         }),
         line_spacing: ParagraphLineSpacing::exact(style.line_spacing).into(),
         space_before: Finite::hundredths(style.space_before.get()).into(),
-        left_indent: Finite::emu(style.indent.margin_left()).into(),
-        first_line_indent: if style.bullet == Bullet::None {
-            first_line(style.indent.margin_left(), style.indent.first_line()).into()
-        } else {
-            Property::Omitted
-        },
+        left_indent,
+        first_line_indent,
         ..ParagraphStyle::default()
     }
 }
@@ -107,11 +114,19 @@ fn character_difference(style: &TextStyle, base: &TextStyle) -> Option<Character
 
 /// Keynote's first-line indent is absolute, whereas derivation retains an offset.
 /// Add checked integers before converting, including when only the margin differs.
-fn first_line(left: u32, offset: i32) -> Finite {
-    Finite::emu(i64::from(left) + i64::from(offset))
+fn first_line(left: impl Into<i64>, offset: i32) -> Finite {
+    Finite::emu(left.into() + i64::from(offset))
 }
 
 fn level_difference(style: &TextStyle, base: &TextStyle) -> ParagraphStyle {
+    let (left_indent, first_line_indent) = paragraph_preset_indents(style).map_or(
+        (Property::Omitted, Property::Omitted),
+        |(left, first)| {
+            let (base_left, base_first) =
+                paragraph_preset_indents(base).unwrap_or((Finite::emu(0), Finite::emu(0)));
+            (difference(left, base_left), difference(first, base_first))
+        },
+    );
     ParagraphStyle {
         alignment: difference(style.alignment, base.alignment).map(alignment),
         character_properties: character_difference(style, base),
@@ -119,16 +134,8 @@ fn level_difference(style: &TextStyle, base: &TextStyle) -> ParagraphStyle {
             .map(ParagraphLineSpacing::exact),
         space_before: difference(style.space_before, base.space_before)
             .map(|n| Finite::hundredths(n.get())),
-        left_indent: difference(style.indent.margin_left(), base.indent.margin_left())
-            .map(Finite::emu),
-        first_line_indent: if style.bullet == Bullet::None {
-            difference(
-                first_line(style.indent.margin_left(), style.indent.first_line()),
-                first_line(base.indent.margin_left(), base.indent.first_line()),
-            )
-        } else {
-            Property::Omitted
-        },
+        left_indent,
+        first_line_indent,
         ..ParagraphStyle::default()
     }
 }
@@ -172,6 +179,9 @@ pub(super) struct LevelPresets<'style, 'package> {
     style: &'style TextStyle,
     paragraph: PresetRef<'package, ParagraphPreset>,
     is_level: bool,
+    // Native-marker children omit indents and can inherit a plain parent's
+    // nonzero values. Compare paragraph deltas against that emitted chain.
+    indents: (Finite, Finite),
 }
 
 impl<'package> LevelPresets<'_, 'package> {
@@ -213,6 +223,8 @@ impl<'package> TextPresets<'package> {
                 style,
                 paragraph: self.paragraph,
                 is_level: false,
+                indents: paragraph_preset_indents(style)
+                    .unwrap_or((Finite::emu(0), Finite::emu(0))),
             };
         };
         if level == ListLevel::One {
@@ -220,6 +232,8 @@ impl<'package> TextPresets<'package> {
                 style,
                 paragraph: self.paragraph,
                 is_level: false,
+                indents: paragraph_preset_indents(style)
+                    .unwrap_or((Finite::emu(0), Finite::emu(0))),
             };
         }
         let mut levels = self.levels.borrow_mut();
@@ -233,7 +247,258 @@ impl<'package> TextPresets<'package> {
             style,
             paragraph: preset,
             is_level: true,
+            indents: paragraph_preset_indents(style)
+                .or_else(|| paragraph_preset_indents(styles.first()))
+                .unwrap_or((Finite::emu(0), Finite::emu(0))),
         }
+    }
+
+    fn list_style(
+        &self,
+        paragraph: &ParagraphOverrides,
+        effective: &EffectiveList,
+    ) -> Result<ListStyle, InvalidValue> {
+        // Use only the derived defaults. Root-based free text has one default
+        // at every level; a placeholder retains its complete derived level set.
+        let mut levels = match &self.defaults {
+            TextDefaults::Slot(styles) => styles
+                .levels()
+                .map(|(_, style)| {
+                    list_level_properties(
+                        style.bullet,
+                        i64::from(style.indent.margin_left()),
+                        style.indent.first_line(),
+                        style.font_size,
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            TextDefaults::Root(style) => vec![
+                list_level_properties(
+                    style.bullet,
+                    i64::from(style.indent.margin_left()),
+                    style.indent.first_line(),
+                    style.font_size
+                )?;
+                usize::from(paragraph.level().number())
+            ],
+        };
+        levels[usize::from(paragraph.level().number() - 1)] = list_level_properties(
+            effective.bullet,
+            effective.left,
+            effective.first_line,
+            effective.font_size,
+        )?;
+        Ok(ListStyle {
+            levels,
+            font_color: list_label_color(
+                paragraph,
+                self.defaults.style(paragraph.level()),
+                effective.bullet,
+            ),
+        })
+    }
+}
+
+struct ListIndentMapping {
+    label_start: i64,
+    text_gap: i64,
+    paragraph: Option<(i64, i64)>,
+}
+
+/// The single unmeasured placement policy, all in retained EMU. Native labels
+/// own horizontal placement; no-label styles keep ordinary paragraph indents.
+/// None means the paragraph contributes no indent, including through a preset.
+fn list_indent_mapping(bullet: Bullet, left: i64, first_line: i32) -> ListIndentMapping {
+    if bullet == Bullet::None {
+        ListIndentMapping {
+            label_start: 0,
+            text_gap: 0,
+            paragraph: Some((left, left + i64::from(first_line))),
+        }
+    } else {
+        ListIndentMapping {
+            label_start: left + i64::from(first_line),
+            text_gap: -i64::from(first_line),
+            paragraph: None,
+        }
+    }
+}
+
+fn list_text_indent_ratio(gap_pt: f64, effective_font_size_pt: f64) -> f64 {
+    gap_pt / effective_font_size_pt
+}
+
+fn paragraph_preset_indents(style: &TextStyle) -> Option<(Finite, Finite)> {
+    let left = i64::from(style.indent.margin_left());
+    let first_line = style.indent.first_line();
+    // A marker-less default also serves ordinary, non-list paragraphs, whose
+    // indent interpretation is already measured (Measurement 1).
+    let indents = if style.bullet == Bullet::None {
+        Some((left, left + i64::from(first_line)))
+    } else {
+        list_indent_mapping(style.bullet, left, first_line).paragraph
+    };
+    indents.map(|(left, first)| (Finite::emu(left), Finite::emu(first)))
+}
+
+fn list_number_format(scheme: NumberingScheme) -> NumberFormat {
+    use NumberingScheme::*;
+    let (kind, format, upper) = match scheme {
+        DecimalPeriod => (NumberKind::Numeric, NumberDecoration::Decimal, false),
+        DecimalParenRight => (NumberKind::Numeric, NumberDecoration::Paren, false),
+        LowerAlphaPeriod => (NumberKind::Alpha, NumberDecoration::Decimal, false),
+        UpperAlphaPeriod => (NumberKind::Alpha, NumberDecoration::Decimal, true),
+        LowerRomanPeriod => (NumberKind::Roman, NumberDecoration::Decimal, false),
+        UpperRomanPeriod => (NumberKind::Roman, NumberDecoration::Decimal, true),
+    };
+    NumberFormat {
+        kind,
+        format,
+        upper,
+    }
+}
+
+fn list_level_properties(
+    bullet: Bullet,
+    left: i64,
+    first_line: i32,
+    font_size: FontSize,
+) -> Result<ListLevelProperties, InvalidValue> {
+    let label = match bullet {
+        Bullet::None => ListLabel::None,
+        // No guessed label scale, font or vertical offset: keep schema defaults.
+        Bullet::Character(character) => ListLabel::String(ListStringLabel {
+            string: character.get().to_string(),
+        }),
+        Bullet::AutoNumber { scheme, .. } => ListLabel::Number(ListNumberLabel {
+            number_format: list_number_format(scheme),
+        }),
+    };
+    let indents = list_indent_mapping(bullet, left, first_line);
+    Ok(ListLevelProperties {
+        label,
+        label_indent: Finite::list_indent(points_from_emu(indents.label_start))?,
+        text_indent: Finite::list_indent(list_text_indent_ratio(
+            points_from_emu(indents.text_gap),
+            f64::from(font_size.get()) / 100.0,
+        ))?,
+    })
+}
+
+struct EffectiveList {
+    bullet: Bullet,
+    left: i64,
+    first_line: i32,
+    font_size: FontSize,
+}
+
+impl EffectiveList {
+    fn new(paragraph: &ParagraphOverrides, base: &TextStyle) -> Self {
+        let style = paragraph.style();
+        Self {
+            bullet: style.bullet().unwrap_or(base.bullet),
+            left: style
+                .margin_left()
+                .map_or(i64::from(base.indent.margin_left()), |n| i64::from(n.get())),
+            first_line: style
+                .first_line()
+                .map_or(base.indent.first_line(), |n| n.get()),
+            font_size: effective_list_font_size(paragraph, base),
+        }
+    }
+}
+
+/// Resolve derivation's run-colour inheritance before writing the independent
+/// label colour. Keynote labels did not follow a run's colour in the design
+/// probe; omission would lose a first-run colour override. No label needs none.
+fn list_label_color(
+    paragraph: &ParagraphOverrides,
+    base: &TextStyle,
+    bullet: Bullet,
+) -> Option<Color> {
+    if bullet == Bullet::None {
+        return None;
+    }
+    let color = paragraph
+        .style()
+        .bullet_color()
+        .unwrap_or(base.bullet_color)
+        .unwrap_or_else(|| {
+            paragraph
+                .runs()
+                .first()
+                .and_then(|run| run.style().color())
+                .unwrap_or(base.color)
+        });
+    Some(Color::Rgba(RgbColor::from_checked(color)))
+}
+
+/// The first run supplies the marker's effective size when it overrides the
+/// level default. This is the single size policy for the unmeasured list ratio.
+fn effective_list_font_size(paragraph: &ParagraphOverrides, base: &TextStyle) -> FontSize {
+    paragraph
+        .runs()
+        .first()
+        .and_then(|r| r.style().font_size())
+        .unwrap_or(base.font_size)
+}
+
+#[derive(Default)]
+struct Numbering<'fragment> {
+    levels: BTreeMap<u8, NumberingRun<'fragment>>,
+}
+
+struct NumberingRun<'fragment> {
+    location: &'fragment MeasurementLocation,
+    list: usize,
+    scheme: NumberingScheme,
+    seed: BulletStart,
+    ordinal: u32,
+}
+
+impl<'fragment> Numbering<'fragment> {
+    /// Decode the derived run seed, not the original Markdown or measured list.
+    /// Any same-level interruption resets; a deeper paragraph leaves its parent.
+    fn ordinal(
+        &mut self,
+        location: &'fragment MeasurementLocation,
+        paragraph: &ParagraphOverrides,
+        bullet: Bullet,
+    ) -> Result<Option<u32>, &'static str> {
+        let level = paragraph.level().number();
+        self.levels.retain(|&depth, _| depth <= level);
+        let previous = self.levels.remove(&level);
+        let Bullet::AutoNumber {
+            scheme,
+            start_at: seed,
+        } = bullet
+        else {
+            return Ok(None);
+        };
+        let list = paragraph
+            .list()
+            .ok_or("native numbering without a derived list decision")?
+            .id();
+        let ordinal = match previous.filter(|run| {
+            run.location == location && run.list == list && run.scheme == scheme && run.seed == seed
+        }) {
+            Some(run) => run
+                .ordinal
+                .checked_add(1)
+                .ok_or("list ordinal exceeds Keynote's u32 range")?,
+            None => u32::from(seed.get()),
+        };
+        self.levels.insert(
+            level,
+            NumberingRun {
+                location,
+                list,
+                scheme,
+                seed,
+                ordinal,
+            },
+        );
+        Ok(Some(ordinal))
     }
 }
 
@@ -329,31 +594,15 @@ fn ensure_supported(
                 line_spacing: _,
                 space_before: _,
                 indent: _,
-                bullet,
-                bullet_color,
+                bullet: _,
+                bullet_color: _,
             } = defaults;
             let FontPair { latin, east_asian } = fonts;
-            let style = paragraph.style();
             // Paragraph geometry accessors need no audit here: paragraph_overrides emits them.
-            for (present, content) in [
-                (
-                    style.bullet_color().is_some() || bullet_color.is_some(),
-                    "bullet colors (task 7)",
-                ),
-                (
-                    paragraph.list().is_some()
-                        || style.bullet().is_some()
-                        || *bullet != Bullet::None,
-                    "lists and native bullets (task 7)",
-                ),
-                (
-                    latin != east_asian,
+            if latin != east_asian {
+                return Err(reject(
                     "distinct Latin/East Asian font families (Issue #867)",
-                ),
-            ] {
-                if present {
-                    return Err(reject(content));
-                }
+                ));
             }
             for run in paragraph.runs() {
                 let style = run.style();
@@ -435,42 +684,87 @@ pub(super) fn emit<'package, I>(
     package: &mut Registrations<'package>,
     presets: &TextPresets<'package>,
     group: &AuditedGroup<'_, I>,
+    diagnostics: &mut Vec<CaptureDiagnostic>,
 ) -> Result<Text<'package>, UnsupportedContent> {
     let fragments = group.group.text_fragments();
     ensure_supported(presets, fragments)?;
-    Ok(Text::new(
-        presets.textbox,
-        fragments
-            .iter()
-            .flat_map(|f| f.content().paragraphs())
-            .map(|paragraph| {
-                let level = presets.level(package, paragraph.level());
-                let properties = paragraph_overrides(paragraph.style(), level.style);
-                let style = (level.is_level || !properties.is_empty())
-                    .then(|| ParagraphFormatting::with_level(&level, properties));
-                let contents = paragraph
-                    .runs()
-                    .iter()
-                    .flat_map(|run| {
-                        let breaks = (run.break_before() > 0).then(|| {
-                            Constituent::Run(TextRun {
-                                string: KEYNOTE_LINE_BREAK.repeat(run.break_before()),
-                                style: None,
-                            })
-                        });
-                        let text = Constituent::Run(TextRun {
-                            string: run.text().to_owned(),
-                            style: run_overrides(run.style(), level.style).map(|delta| {
-                                CharacterFormatting::new(package.add_character_preset(delta))
-                            }),
-                        });
-                        breaks.into_iter().chain(std::iter::once(text))
-                    })
-                    .collect();
-                Paragraph { contents, style }
-            })
-            .collect(),
-    ))
+    let mut numbering = Numbering::default();
+    let mut in_list = false;
+    let mut paragraphs = Vec::new();
+    for fragment in fragments {
+        for paragraph in fragment.content().paragraphs() {
+            let reject = |content| UnsupportedContent {
+                location: fragment.location().clone(),
+                content,
+            };
+            if let Some(list) = paragraph.list().filter(|list| list.clamped()) {
+                diagnostics.push(CaptureDiagnostic {
+                    location: fragment.location().clone(),
+                    kind: DiagnosticKind::ListLevelClamped { list: list.id() },
+                });
+            }
+            // AdjacentOrderedLists describes PowerPoint's merging of equal
+            // seeds. Explicit Keynote ordinals do not justify that warning.
+            let level = presets.level(package, paragraph.level());
+            let effective = EffectiveList::new(paragraph, level.style);
+            let ordinal = numbering
+                .ordinal(fragment.location(), paragraph, effective.bullet)
+                .map_err(reject)?;
+            let is_list = paragraph.list().is_some() || effective.bullet != Bullet::None;
+            let list = if is_list || in_list || paragraph.style().bullet() == Some(Bullet::None) {
+                let list_style = presets
+                    .list_style(paragraph, &effective)
+                    .map_err(|_| reject("list indent outside Keynote's nonnegative range"))?;
+                Some(ListFormatting::new(
+                    package.add_list_preset(list_style),
+                    paragraph.level(),
+                    ordinal,
+                ))
+            } else {
+                None
+            };
+            in_list = is_list;
+            let mut properties = paragraph_overrides(paragraph.style(), level.style);
+            if list.is_some() || level.style.bullet != Bullet::None {
+                let (left, first) =
+                    list_indent_mapping(effective.bullet, effective.left, effective.first_line)
+                        .paragraph
+                        .unwrap_or((0, 0));
+                let (base_left, base_first) = level.indents;
+                // Compare with emitted preset indents, rather than raw marker
+                // columns. Explicit zeros clear an inherited plain indent.
+                properties.left_indent = difference(Finite::emu(left), base_left);
+                properties.first_line_indent = difference(Finite::emu(first), base_first);
+            }
+            let style = (list.is_some() || level.is_level || !properties.is_empty())
+                .then(|| ParagraphFormatting::with_level(&level, properties));
+            let contents = paragraph
+                .runs()
+                .iter()
+                .flat_map(|run| {
+                    let breaks = (run.break_before() > 0).then(|| {
+                        Constituent::Run(TextRun {
+                            string: KEYNOTE_LINE_BREAK.repeat(run.break_before()),
+                            style: None,
+                        })
+                    });
+                    let text = Constituent::Run(TextRun {
+                        string: run.text().to_owned(),
+                        style: run_overrides(run.style(), level.style).map(|delta| {
+                            CharacterFormatting::new(package.add_character_preset(delta))
+                        }),
+                    });
+                    breaks.into_iter().chain(std::iter::once(text))
+                })
+                .collect();
+            paragraphs.push(Paragraph {
+                contents,
+                style,
+                list,
+            });
+        }
+    }
+    Ok(Text::new(presets.textbox, paragraphs))
 }
 
 #[cfg(test)]
@@ -532,7 +826,7 @@ mod tests {
     }
 
     #[test]
-    fn keyx_native_marker_levels_leave_first_line_indent_to_task_7() {
+    fn keyx_native_marker_levels_leave_indents_to_the_list_style() {
         let base = base_style();
         let mut deeper = base.clone();
         deeper.font_size = FontSize::new(1800).unwrap();
@@ -544,11 +838,73 @@ mod tests {
         let delta = serde_json::to_value(level_difference(&deeper, &base)).unwrap();
         assert_eq!(
             delta,
-            serde_json::json!({"character_properties":{"font_size":18.0},"left_indent":18.0})
+            serde_json::json!({"character_properties":{"font_size":18.0}})
         );
         let preset = serde_json::to_value(paragraph_style(&deeper)).unwrap();
-        assert_eq!(preset["left_indent"], 18.0);
+        assert!(preset.get("left_indent").is_none());
         assert!(preset.get("first_line_indent").is_none());
+    }
+
+    #[test]
+    fn keyx_markerless_level_compares_against_the_emitted_parent_indents() {
+        let mut native = base_style();
+        native.bullet = Bullet::Character(BulletCharacter::new('•').unwrap());
+        native.indent = ParagraphIndent::new(18 * 12700, -12 * 12700).unwrap();
+        let mut plain = native.clone();
+        plain.bullet = Bullet::None;
+        plain.indent = ParagraphIndent::new(18 * 12700, 0).unwrap();
+        let delta = serde_json::to_value(level_difference(&plain, &native)).unwrap();
+        assert_eq!(delta["left_indent"], 18.0);
+        assert_eq!(delta["first_line_indent"], 18.0);
+    }
+
+    #[test]
+    fn keyx_list_indents_use_points_and_font_ratios() {
+        assert_eq!(list_text_indent_ratio(25.5, 22.0), 25.5 / 22.0);
+        let bullet = Bullet::Character(BulletCharacter::new('•').unwrap());
+        let level = list_level_properties(
+            bullet,
+            42 * 12700,
+            -24 * 12700,
+            FontSize::new(2400).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(level).unwrap(),
+            serde_json::json!({
+                "label":{"string":{"string":"•"}},"label_indent":18.0,"text_indent":1.0
+            })
+        );
+        assert!(list_level_properties(bullet, 0, -12700, FontSize::new(2400).unwrap()).is_err());
+        assert!(list_level_properties(bullet, 0, 12700, FontSize::new(2400).unwrap()).is_err());
+        assert_eq!(
+            serde_json::to_value(
+                list_level_properties(Bullet::None, 42 * 12700, 0, FontSize::new(2400).unwrap())
+                    .unwrap()
+            )
+            .unwrap(),
+            serde_json::json!({
+                "label":"none","label_indent":0.0,"text_indent":0.0
+            })
+        );
+    }
+
+    #[test]
+    fn keyx_number_formats_exhaust_the_derived_schemes() {
+        use NumberingScheme::*;
+        for (scheme, kind, format, upper) in [
+            (DecimalPeriod, "numeric", "decimal", false),
+            (DecimalParenRight, "numeric", "paren", false),
+            (LowerAlphaPeriod, "alpha", "decimal", false),
+            (UpperAlphaPeriod, "alpha", "decimal", true),
+            (LowerRomanPeriod, "roman", "decimal", false),
+            (UpperRomanPeriod, "roman", "decimal", true),
+        ] {
+            assert_eq!(
+                serde_json::to_value(list_number_format(scheme)).unwrap(),
+                serde_json::json!({"kind":kind,"format":format,"upper":upper})
+            );
+        }
     }
 
     #[test]
