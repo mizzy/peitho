@@ -1033,6 +1033,33 @@ it("a dropped inner capture rule is a located error", async () => {
   expect(document.head.querySelector("style[data-peitho-pptx-capture]")).toBeNull();
 });
 
+it("persistent capture sheet removes its first node even if rollback throws", async () => {
+  const browser = layout();
+  const slide = fixture(`<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">Text</p>`);
+  browser.pseudos.set(slide.querySelector("p")!, {
+    "::before": { content: '"before"' }, "::after": { content: '"after"' }
+  });
+  const api = await captureApi();
+  await api.measurePptx(document);
+  expect(document.head.querySelector("style[data-peitho-pptx-capture]")).toBeNull();
+  const rollback = vi.fn(() => { throw new Error("rollback failed"); });
+  const prepend = document.head.prepend.bind(document.head);
+  vi.spyOn(document.head, "prepend").mockImplementation((...nodes) => {
+    prepend(...nodes);
+    const node = nodes[0] as HTMLStyleElement;
+    const layer = node.sheet!.cssRules[0] as CSSGroupingRule;
+    const insert = layer.insertRule.bind(layer);
+    vi.spyOn(layer, "insertRule").mockImplementation((rule, index = 0) =>
+      insert(index === 1 ? "invalid" : rule, index));
+    vi.spyOn(layer, "deleteRule").mockImplementation(rollback);
+  });
+  expect(() => api.preparePptxBackground(document, { key: "intro", step: 3 }))
+    .toThrow(expect.objectContaining({ name: "PptxCaptureDomError",
+      message: "PptxCaptureDomError: page intro step 3: capture stylesheet rule count differs; a rule did not parse or was blocked" }));
+  expect(rollback).toHaveBeenCalledExactlyOnceWith(0);
+  expect(document.head.querySelector("style[data-peitho-pptx-capture]")).toBeNull();
+});
+
 it("persistent capture sheet adds one head node and removes none across probes, raster and background", async () => {
   const browser = layout();
   const slide = fixture(`<div data-peitho-slot="body" data-peitho-accepts="blocks">

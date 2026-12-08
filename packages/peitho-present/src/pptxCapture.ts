@@ -392,7 +392,6 @@ class CaptureSheet {
         throw new Error(CAPTURE_RULE_COUNT_ERROR);
       }
       this.layer ??= layer;
-      if (layer !== this.layer) throw new Error(CAPTURE_RULE_COUNT_ERROR);
       before = new Set(Array.from(layer.cssRules));
       // With no active rules, the old capture nodes were absent from head.
       if (!this.expected.length) this.next = this.node.nextSibling;
@@ -409,12 +408,15 @@ class CaptureSheet {
     } catch {
       // A rejected rule can follow successful inserts; roll back the whole call.
     }
-    if (this.layer && before) {
-      for (let index = this.layer.cssRules.length - 1; index >= 0; index--) {
-        if (!before.has(this.layer.cssRules[index])) this.layer.deleteRule(index);
+    try {
+      if (this.layer && before) {
+        for (let index = this.layer.cssRules.length - 1; index >= 0; index--) {
+          if (!before.has(this.layer.cssRules[index])) this.layer.deleteRule(index);
+        }
       }
+    } finally {
+      if (firstInsert) this.node.remove();
     }
-    if (firstInsert) this.node.remove();
     throw new Error(CAPTURE_RULE_COUNT_ERROR);
   }
 

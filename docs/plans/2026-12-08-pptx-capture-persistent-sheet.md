@@ -19,7 +19,8 @@ Follow the private measurement and PPTX invariants in [CLAUDE.md](../../CLAUDE.m
 
 1. Lazily create one document-owned capture sheet at the existing first-use seam.
    Prepend a style element with exactly `data-peitho-pptx-capture=""` and constant
-   text `@layer peitho-pptx-capture {\n}`. Never remove or recreate that element;
+   text `@layer peitho-pptx-capture {\n}`. Never remove or recreate that element after its first successful
+   insert (a failed first insert removes it and registers nothing);
    retain its ownership across subsequent successful measurements.
 2. One small class exclusively owns the node and layer. Its insert operation
    returns a group of inserted rule objects; remove finds those objects by
@@ -30,11 +31,14 @@ Follow the private measurement and PPTX invariants in [CLAUDE.md](../../CLAUDE.m
 4. Missing sheets/layers, insertion exceptions, and incorrect rule-count growth
    retain the existing located `PptxCaptureDomError` rule-count message. Roll
    back every rule inserted by the failing call without removing older rules.
-5. Every geometry check validates connectedness, original parent/next sibling,
-   constant text, exact attributes, enabled sheet, and exactly the original
-   top-level layer object. Compare the layer's ordered rules by both identity
-   and recorded cssText. Retain the existing stylesheet-changed error. Before
-   first use, there is no sheet to validate.
+5. Every geometry check, and every insert into an existing sheet before it
+   adds rules, validates connectedness, the original parent, constant text,
+   exact attributes, enabled sheet, and exactly the original top-level layer
+   object, and compares the layer's ordered rules by both identity and recorded
+   cssText. The next sibling is recorded when a group enters an empty layer and
+   compared while the layer holds rules (see "Known difference"). Retain the
+   existing stylesheet-changed error. Before first use, there is no sheet to
+   validate.
 6. Remove page-level styleNodes bookkeeping from capture and measurement.
    Probe groups leave in their existing finally blocks, raster groups leave in
    restore, and background groups remain for the document's terminal phase.
@@ -82,6 +86,24 @@ compared while the layer holds rules. While the layer is empty the sibling is
 not compared, because no capture element existed in that state before. The
 element itself (connected, parent, text, attribute, enabled sheet, one layer
 block) is checked on every geometry check and before every insert.
+
+Three differences remain for a page whose script edits head or style sheets
+while the export runs. None was seen in a deck; all were found by review.
+
+- Layer order is set once. Before, every group arrived in a freshly prepended
+  element. A script that prepends its own layered `!important` rules to head
+  after the capture element exists now declares its layer first, and those rules
+  outrank capture rules added later. The check does not look at what precedes
+  the element.
+- After the first background preparation the layer is never empty again, so the
+  recorded sibling stays fixed for all later pages. Before, each page checked
+  only its own elements. A script that replaces the node after the capture element between two
+  background preparations now fails the export with the stylesheet-changed
+  error.
+- The empty element is in head between the first probe and the first capture,
+  where no capture element existed before. A script that writes to
+  `document.styleSheets[0]` or to the first `style` element in that window now
+  hits it, and the export fails with the stylesheet-changed error.
 
 ## As built (measured 2026-12-08)
 
