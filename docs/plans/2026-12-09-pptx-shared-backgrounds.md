@@ -103,6 +103,22 @@ regenerated.
 The backgrounds that still differ show real per-slide decoration (code boxes,
 figures) that stays in the background image.
 
+## Other captures and memory (126-page deck, before versus after)
+
+- Chrome's peak resident memory (sum over its processes, sampled every 0.5 s):
+  1578 MiB before, 1579 MiB after.
+- Slide, layout, master, notes and theme XML are identical apart from the
+  background references, so no measured text or geometry value changed. One
+  slide's raster extent differs, and it also differs between two runs of the
+  same build (see below).
+- Raster pictures: 23 of 31 differ in pixels, each in at most 0.1% of its
+  pixels, at antialiased edges; 6 are identical. Two runs of one build give
+  identical pixels for these 29, so the difference is the per-slide layer, not
+  noise. This matches the pinned renderer's three changed goldens.
+- Two rasters (on two slides) differ between two runs of the same build, before
+  and after alike, one of them by a pixel of trimmed extent. Not caused by
+  this change; cause not looked at.
+
 ## Not done
 
 Skipping the screenshot of a background that will turn out identical: equality
