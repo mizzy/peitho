@@ -349,7 +349,12 @@ fn pptx_paragraph_columns_preserve_chrome_anchors() {
                 1.0,
             )
             .map_err(cdp::measurement_error)?;
-            let captured = cdp::execute_pptx_capture(client, plan, CHROME_ONE_SHOT_TIMEOUT)?;
+            let captured = cdp::execute_pptx_capture(
+                client,
+                plan,
+                CHROME_ONE_SHOT_TIMEOUT,
+                cdp::BackgroundCaptureMode::ProbeThenCapture,
+            )?;
             let output = build_pptx_output(workspace.path(), &artifacts, &captured)?;
             pptx_package_support::assert_package_structure(&output.bytes)
                 .map_err(|error| miette::miette!("{error}"))?;
@@ -699,7 +704,7 @@ fn pptx_mixed_slots_preserve_chrome_frames_anchors_and_source_order() {
                 1.0,
             )
             .map_err(cdp::measurement_error)?;
-            let captured = cdp::execute_pptx_capture(client, plan, CHROME_ONE_SHOT_TIMEOUT)?;
+            let captured = cdp::execute_pptx_capture(client, plan, CHROME_ONE_SHOT_TIMEOUT, cdp::BackgroundCaptureMode::ProbeThenCapture)?;
             let output = build_pptx_output(workspace.path(), &artifacts, &captured)?;
             for (id, cause) in [
                 ("spaced:0", "its cells do not tile the table box"),
@@ -1049,7 +1054,12 @@ fn pptx_tour_collapsed_header_rule_stays_native_on_both_facing_sides() {
                 1.0,
             )
             .map_err(cdp::measurement_error)?;
-            let captured = cdp::execute_pptx_capture(client, plan, CHROME_ONE_SHOT_TIMEOUT)?;
+            let captured = cdp::execute_pptx_capture(
+                client,
+                plan,
+                CHROME_ONE_SHOT_TIMEOUT,
+                cdp::BackgroundCaptureMode::ProbeThenCapture,
+            )?;
             let output = build_pptx_output(workspace.path(), &artifacts, &captured)?;
             let mut zip = zip::ZipArchive::new(io::Cursor::new(output.bytes)).into_diagnostic()?;
             let mut xml = String::new();
@@ -1139,8 +1149,11 @@ fn pptx_plan_dump() {
                 client,
                 &url,
                 &artifacts,
-                deadline,
-                CHROME_ONE_SHOT_TIMEOUT,
+                PptxCaptureOptions {
+                    readiness_deadline: deadline,
+                    operation_timeout: CHROME_ONE_SHOT_TIMEOUT,
+                    background_mode: pptx_background_capture_mode_from_env(),
+                },
                 |json| fs::write(out.join("measurement.json"), json).into_diagnostic(),
                 |_, captured| {
                     let font_json = |font: &ResolvedFont| {
@@ -1890,7 +1903,7 @@ pub(super) fn run_capture_plan() {
             assert!((actual-expected).abs()<0.02,"page-number content geometry: {actual} vs {expected}");
         }
         let plan = CapturePlan::new(validate_measurement(&artifacts.rendered, &measured).map_err(cdp::measurement_error)?, device_scale).map_err(cdp::measurement_error)?;
-        let captured = cdp::execute_pptx_capture(client, plan, CHROME_ONE_SHOT_TIMEOUT)?;
+        let captured = cdp::execute_pptx_capture(client, plan, CHROME_ONE_SHOT_TIMEOUT, cdp::BackgroundCaptureMode::ProbeThenCapture)?;
         assert_eq!(captured.images().backgrounds().len(), measured.pages.len());
         assert_eq!(captured.images().rasters().len(), 1);
         for raster in captured.images().rasters().values() {
@@ -2000,7 +2013,7 @@ pub(super) fn run_unloadable_font_probe() {
             let japanese = client.dom_query_selector(root, r#"[data-peitho-frag="body:6"]"#, deadline)?;
             let deck_fonts = client.platform_fonts_for_node(japanese, deadline)?;
             client.ensure_status_succeeded("document.documentElement.getAttribute('data-peitho-pptx-error')", "PPTX unloadable font probe", deadline)?;
-            let captured = cdp::execute_pptx_capture(client, plan, CHROME_ONE_SHOT_TIMEOUT)?;
+            let captured = cdp::execute_pptx_capture(client, plan, CHROME_ONE_SHOT_TIMEOUT, cdp::BackgroundCaptureMode::ProbeThenCapture)?;
             let mut variants = Vec::new();
             for (probe, report) in captured.probe_reports() {
                     assert!(!report.fonts.is_empty());
@@ -2200,7 +2213,7 @@ fn pptx_links_numbers_notes_preserve_chrome_facts_in_both_modes() {
                 }
             }
             let plan = CapturePlan::new(validate_measurement(&artifacts.rendered,&measured).map_err(cdp::measurement_error)?,1.0).map_err(cdp::measurement_error)?;
-            let captured = cdp::execute_pptx_capture(client, plan, CHROME_ONE_SHOT_TIMEOUT)?;
+            let captured = cdp::execute_pptx_capture(client, plan, CHROME_ONE_SHOT_TIMEOUT, cdp::BackgroundCaptureMode::ProbeThenCapture)?;
             for fact in &table_facts {
                 let (_,background) = captured.images().backgrounds().iter().find(|(id,_)| id.key==fact.key && id.step==fact.step).unwrap();
                 let pixels = PptxTestPixels::decode(background.png.bytes())?;

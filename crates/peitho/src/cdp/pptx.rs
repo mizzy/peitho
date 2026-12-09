@@ -1,11 +1,14 @@
 //! Execute the pure plan against an already measured private document.
 
-use std::time::{Duration, Instant};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 use peitho_core::pptx::{
     capture::{
         BackgroundCapture, BackgroundPng, CaptureExecutionError, CaptureExecutor, CaptureOperation,
-        CapturePlan, FontProbe, FontProbeReport, FontUsage, PlannedCapture, PngImage,
+        CapturePlan, FontProbe, FontProbeReport, FontUsage, PixelHash, PlannedCapture, PngImage,
         PptxBackgroundPreparation, PptxCaptureClip, PptxRasterPreparation, RasterCapture,
         RasterPng,
     },
@@ -21,6 +24,13 @@ pub const PPTX_MEASUREMENT_PAGE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Shared by the network wait and the page's required measurement option.
 pub const PPTX_QUIET_PERIOD: Duration = Duration::from_millis(500);
+
+/// Compare lossless probes, or reproduce default captures for verification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackgroundCaptureMode {
+    ProbeThenCapture,
+    CaptureEvery,
+}
 
 /// Measurement requires the token returned by the network idle wait.
 ///
@@ -263,6 +273,7 @@ pub fn execute_pptx_capture<'a>(
     client: &mut CdpClient,
     plan: CapturePlan<'a>,
     operation_timeout: Duration,
+    background_mode: BackgroundCaptureMode,
 ) -> miette::Result<PlannedCapture<'a>> {
     let mut deadline = pptx_operation_deadline(operation_timeout);
     let result = (|| {
@@ -275,6 +286,8 @@ pub fn execute_pptx_capture<'a>(
             canvas: plan.canvas(),
             deadline,
             operation_timeout,
+            background_mode,
+            backgrounds: BTreeMap::new(),
         };
         let result = plan.execute(&mut executor).map_err(execution_error);
         deadline = executor.deadline;
@@ -344,6 +357,8 @@ struct CdpCapture<'a> {
     canvas: PptxCanvas,
     deadline: Instant,
     operation_timeout: Duration,
+    background_mode: BackgroundCaptureMode,
+    backgrounds: BTreeMap<PixelHash, PngImage>,
 }
 
 impl CaptureExecutor for CdpCapture<'_> {
@@ -351,13 +366,14 @@ impl CaptureExecutor for CdpCapture<'_> {
 
     fn probe(&mut self, probe: &FontProbe) -> Result<FontProbeReport, Self::Error> {
         let root = self.root;
-        self.capture_operation(CaptureOperation::Probe(probe), |client, deadline| {
-            probe_font(client, root, probe, deadline)
+        self.capture_operation(CaptureOperation::Probe(probe), |executor, deadline| {
+            probe_font(executor.client, root, probe, deadline)
         })
     }
 
     fn raster(&mut self, raster: &RasterCapture) -> Result<RasterPng, Self::Error> {
-        self.capture_operation(CaptureOperation::Raster(raster), |client, deadline| {
+        self.capture_operation(CaptureOperation::Raster(raster), |executor, deadline| {
+            let client = &mut *executor.client;
             let identity = serde_json::to_string(&raster.id).map_err(capture_error)?;
             let preparation: PptxRasterPreparation = page_json(
                 client,
@@ -403,10 +419,10 @@ impl CaptureExecutor for CdpCapture<'_> {
         let canvas = self.canvas;
         self.capture_operation(
             CaptureOperation::Background(background),
-            |client, deadline| {
+            |executor, deadline| {
                 let identity = serde_json::to_string(&background.id).map_err(capture_error)?;
                 let preparation: PptxBackgroundPreparation = page_json(
-                    client,
+                    executor.client,
                     &format!(
                         "document[Symbol.for('peitho.pptx.measure')].prepareBackground({identity})"
                     ),
@@ -421,7 +437,7 @@ impl CaptureExecutor for CdpCapture<'_> {
                     .clip
                     .validate_background(canvas, &background.id.location())
                     .map_err(measurement_error)?;
-                let png = capture_png(client, preparation.clip, deadline)?;
+                let png = executor.background_png(preparation.clip, deadline)?;
                 Ok(BackgroundPng {
                     clip: preparation.clip,
                     png,
@@ -433,10 +449,35 @@ impl CaptureExecutor for CdpCapture<'_> {
 }
 
 impl CdpCapture<'_> {
+    fn background_png(
+        &mut self,
+        clip: PptxCaptureClip,
+        deadline: Instant,
+    ) -> miette::Result<PngImage> {
+        let clip = ScreenshotClip::new(clip.x, clip.y, clip.width, clip.height)?;
+        if self.background_mode == BackgroundCaptureMode::ProbeThenCapture {
+            let probe = capture_png(self.client, PngCaptureRequest::fast(clip), deadline)?;
+            if let Some(png) = self.backgrounds.get(&probe.pixel_hash()) {
+                // Reuse returns the first default capture with exactly these pixels.
+                return Ok(png.clone());
+            }
+        }
+        let png = capture_png(self.client, PngCaptureRequest::new(clip), deadline)?;
+        if self.background_mode == BackgroundCaptureMode::ProbeThenCapture {
+            // Pixels may change between captures; key only by the returned image.
+            return Ok(self
+                .backgrounds
+                .entry(png.pixel_hash())
+                .or_insert(png)
+                .clone());
+        }
+        Ok(png)
+    }
+
     fn capture_operation<T>(
         &mut self,
         operation: CaptureOperation<'_>,
-        run: impl FnOnce(&mut CdpClient, Instant) -> miette::Result<T>,
+        run: impl FnOnce(&mut Self, Instant) -> miette::Result<T>,
     ) -> Result<T, OperationError> {
         // Each operation starts a fresh budget. Status checks, capture
         // commands and restore/cleanup all share this operation's deadline.
@@ -445,8 +486,7 @@ impl CdpCapture<'_> {
         self.client
             .ensure_status_succeeded(ERROR_EXPRESSION, "PPTX capture document", deadline)
             .map_err(|error| operation_error(operation, error))?;
-        let result =
-            run(self.client, deadline).map_err(|error| operation_error(operation, error))?;
+        let result = run(self, deadline).map_err(|error| operation_error(operation, error))?;
         self.client
             .ensure_status_succeeded(ERROR_EXPRESSION, "PPTX capture document", deadline)
             .map_err(|error| operation_error(operation, error))?;
@@ -504,11 +544,10 @@ fn page_json<T: DeserializeOwned>(
 
 fn capture_png(
     client: &mut CdpClient,
-    clip: PptxCaptureClip,
+    request: PngCaptureRequest,
     deadline: Instant,
 ) -> miette::Result<PngImage> {
-    let clip = ScreenshotClip::new(clip.x, clip.y, clip.width, clip.height)?;
-    let png = client.page_capture_screenshot(PngCaptureRequest::new(clip), deadline)?;
+    let png = client.page_capture_screenshot(request, deadline)?;
     PngImage::decode(png.as_ref().to_vec()).map_err(capture_error)
 }
 
@@ -547,7 +586,273 @@ fn finish_with_cleanup<T>(
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::{with_cdp_peer, CdpStep};
     use super::*;
+    use base64::Engine as _;
+    use peitho_core::pptx::capture::{
+        PptxDecorationDiagnostic, PptxDecorationKind, PptxPageIdentity,
+    };
+    use serde_json::json;
+
+    fn background_test_png(value: u8, compression: png::Compression) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, 8, 4);
+            encoder.set_compression(compression);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&[value; 32])
+                .unwrap();
+        }
+        bytes
+    }
+
+    fn background_test_encodings(value: u8) -> (Vec<u8>, Vec<u8>) {
+        let fast = background_test_png(value, png::Compression::NoCompression);
+        let default = background_test_png(value, png::Compression::High);
+        assert_ne!(fast, default, "the probe encoding must be distinguishable");
+        assert_eq!(
+            PngImage::decode(fast.clone()).unwrap().pixel_hash(),
+            PngImage::decode(default.clone()).unwrap().pixel_hash(),
+        );
+        (fast, default)
+    }
+
+    fn background_test_preparation(index: usize) -> PptxBackgroundPreparation {
+        let key = format!("page-{index}");
+        PptxBackgroundPreparation {
+            key: key.clone(),
+            step: index,
+            clip: PptxCaptureClip {
+                x: 0.25,
+                y: index as f64 * 8.5,
+                width: 8.0,
+                height: 4.0,
+            },
+            diagnostics: vec![PptxDecorationDiagnostic {
+                key,
+                step: index,
+                slot: None,
+                fragment: None,
+                kind: PptxDecorationKind::Gradient,
+                detail: None,
+            }],
+        }
+    }
+
+    fn background_test_steps(
+        preparation: &PptxBackgroundPreparation,
+        probe: Option<&[u8]>,
+        default_capture: Option<&[u8]>,
+    ) -> Vec<CdpStep> {
+        let status = || {
+            CdpStep::result(
+                "Runtime.evaluate",
+                json!({"expression": ERROR_EXPRESSION, "returnByValue": true}),
+                json!({"result": {"type": "object", "subtype": "null", "value": null}}),
+            )
+        };
+        let identity = serde_json::to_string(&PptxPageIdentity {
+            key: preparation.key.clone(),
+            step: preparation.step,
+        })
+        .unwrap();
+        let mut steps = vec![
+            status(),
+            CdpStep::evaluation(
+                &format!(
+                    "document[Symbol.for('peitho.pptx.measure')].prepareBackground({identity})"
+                ),
+                json!({"result": {"result": {"type": "string", "value": serde_json::to_string(preparation).unwrap()}}}),
+            ),
+        ];
+        let clip = preparation.clip;
+        let parameters = PngCaptureRequest::new(
+            ScreenshotClip::new(clip.x, clip.y, clip.width, clip.height).unwrap(),
+        )
+        .parameters();
+        if let Some(bytes) = probe {
+            let mut fast_parameters = parameters.clone();
+            fast_parameters["optimizeForSpeed"] = json!(true);
+            steps.push(CdpStep::result(
+                "Page.captureScreenshot",
+                fast_parameters,
+                json!({"data": base64::engine::general_purpose::STANDARD.encode(bytes)}),
+            ));
+        }
+        if let Some(bytes) = default_capture {
+            steps.push(CdpStep::result(
+                "Page.captureScreenshot",
+                parameters,
+                json!({"data": base64::engine::general_purpose::STANDARD.encode(bytes)}),
+            ));
+        }
+        steps.push(status());
+        steps
+    }
+
+    fn run_background_test(
+        mode: BackgroundCaptureMode,
+        preparations: &[PptxBackgroundPreparation],
+        steps: Vec<CdpStep>,
+    ) -> Vec<BackgroundPng> {
+        let mut returned = Vec::new();
+        with_cdp_peer(steps, |client, deadline| {
+            let mut executor = CdpCapture {
+                client,
+                root: NodeId(std::num::NonZeroU32::new(1).unwrap()),
+                canvas: PptxCanvas { w: 8.0, h: 4.0 },
+                deadline,
+                operation_timeout: Duration::from_secs(5),
+                background_mode: mode,
+                backgrounds: std::collections::BTreeMap::new(),
+            };
+            for preparation in preparations {
+                returned.push(
+                    executor
+                        .background(&BackgroundCapture {
+                            id: PptxPageIdentity {
+                                key: preparation.key.clone(),
+                                step: preparation.step,
+                            },
+                        })
+                        .unwrap(),
+                );
+            }
+        });
+        for (returned, preparation) in returned.iter().zip(preparations) {
+            assert_eq!(returned.clip, preparation.clip);
+            assert_eq!(returned.diagnostics, preparation.diagnostics);
+        }
+        returned
+    }
+
+    #[test]
+    fn background_probe_reuses_default_bytes_with_each_pages_metadata() {
+        let (fast, default) = background_test_encodings(10);
+        let preparations = [
+            background_test_preparation(0),
+            background_test_preparation(1),
+        ];
+        let mut steps = background_test_steps(&preparations[0], Some(&fast), Some(&default));
+        steps.extend(background_test_steps(&preparations[1], Some(&fast), None));
+        let returned = run_background_test(
+            BackgroundCaptureMode::ProbeThenCapture,
+            &preparations,
+            steps,
+        );
+        for background in returned {
+            assert_eq!(background.png.bytes(), default);
+            assert_ne!(background.png.bytes(), fast);
+        }
+    }
+
+    #[test]
+    fn background_probe_captures_new_pixels_with_default_encoding() {
+        let (fast_a, default_a) = background_test_encodings(10);
+        let (fast_b, default_b) = background_test_encodings(20);
+        assert_ne!(
+            PngImage::decode(fast_a.clone()).unwrap().pixel_hash(),
+            PngImage::decode(fast_b.clone()).unwrap().pixel_hash(),
+        );
+        let preparations = [
+            background_test_preparation(0),
+            background_test_preparation(1),
+        ];
+        let mut steps = background_test_steps(&preparations[0], Some(&fast_a), Some(&default_a));
+        steps.extend(background_test_steps(
+            &preparations[1],
+            Some(&fast_b),
+            Some(&default_b),
+        ));
+        let returned = run_background_test(
+            BackgroundCaptureMode::ProbeThenCapture,
+            &preparations,
+            steps,
+        );
+        assert_eq!(returned[0].png.bytes(), default_a);
+        assert_eq!(returned[1].png.bytes(), default_b);
+        assert_ne!(returned[1].png.bytes(), fast_b);
+    }
+
+    #[test]
+    fn background_probe_keys_stored_image_by_its_own_pixels() {
+        let (fast_a, _) = background_test_encodings(10);
+        let (fast_b, default_b) = background_test_encodings(20);
+        let (_, default_c) = background_test_encodings(30);
+        let preparations = [
+            background_test_preparation(0),
+            background_test_preparation(1),
+            background_test_preparation(2),
+        ];
+        let mut steps = background_test_steps(&preparations[0], Some(&fast_a), Some(&default_b));
+        steps.extend(background_test_steps(
+            &preparations[1],
+            Some(&fast_a),
+            Some(&default_c),
+        ));
+        steps.extend(background_test_steps(&preparations[2], Some(&fast_b), None));
+        let returned = run_background_test(
+            BackgroundCaptureMode::ProbeThenCapture,
+            &preparations,
+            steps,
+        );
+        assert_eq!(returned[0].png.bytes(), default_b);
+        assert_eq!(returned[1].png.bytes(), default_c);
+        assert_eq!(returned[2].png.bytes(), default_b);
+    }
+
+    #[test]
+    fn background_probe_keeps_first_default_bytes_when_page_changes_to_known_pixels() {
+        let (fast_a, default_a1) = background_test_encodings(10);
+        let (fast_b, _) = background_test_encodings(20);
+        // A later default capture can encode A's pixels differently from A1.
+        let default_a2 = fast_a.clone();
+        assert_ne!(default_a1, default_a2);
+        let preparations = [
+            background_test_preparation(0),
+            background_test_preparation(1),
+            background_test_preparation(2),
+        ];
+        let mut steps = background_test_steps(&preparations[0], Some(&fast_a), Some(&default_a1));
+        steps.extend(background_test_steps(
+            &preparations[1],
+            Some(&fast_b),
+            Some(&default_a2),
+        ));
+        steps.extend(background_test_steps(&preparations[2], Some(&fast_a), None));
+        let returned = run_background_test(
+            BackgroundCaptureMode::ProbeThenCapture,
+            &preparations,
+            steps,
+        );
+        // Page 2 returns the stored A1 image immediately; page 3 also reuses A1.
+        for background in returned {
+            assert_eq!(background.png.bytes(), default_a1);
+            assert_ne!(background.png.bytes(), default_a2);
+        }
+    }
+
+    #[test]
+    fn background_capture_every_uses_one_default_screenshot_per_page() {
+        let (_, default) = background_test_encodings(10);
+        let preparations = [
+            background_test_preparation(0),
+            background_test_preparation(1),
+        ];
+        let mut steps = background_test_steps(&preparations[0], None, Some(&default));
+        steps.extend(background_test_steps(
+            &preparations[1],
+            None,
+            Some(&default),
+        ));
+        let returned =
+            run_background_test(BackgroundCaptureMode::CaptureEvery, &preparations, steps);
+        for background in returned {
+            assert_eq!(background.png.bytes(), default);
+        }
+    }
 
     #[test]
     fn measurement_help_uses_the_exception_class_only() {
