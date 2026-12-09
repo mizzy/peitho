@@ -389,6 +389,25 @@ On copies of `backgrounds.keyx` and `text-probe.keyx`:
 4. Edit a layout's background in Keynote and check that inheriting slides
    follow. If not done, record that.
 
+## Task 12: speaker notes
+
+```sh
+KEYX_ARTIFACT_DIR=.screenshots/keyx \
+  cargo test -p peitho --test export_keyx keyx_notes -- --exact --nocapture
+scripts/keyx-keynote-check.sh open .screenshots/keyx/notes.keyx .screenshots/keyx/notes-open
+```
+
+On copies of `notes.keyx` and `text-probe.keyx`:
+
+1. Read every slide's presenter notes, their font and their size through
+   the scripting interface. The text must equal the authored note line for
+   line; slides without notes are empty.
+2. The font and size must be the ones a slide without notes reports
+   (Keynote's own note style), not Helvetica 12 pt. Probe slides 174–181
+   show what each style form does.
+3. Look at the notes pane and the presenter display, and edit a note. If
+   not done, record that.
+
 ## Run record
 
 ### Task 1: minimal package
@@ -693,3 +712,19 @@ SHA-256 `bf38674c458bbc62b5e9c00ef6aefb7b81e810827319fbd0abe9f42cc53ddba6`,
 - Slides 1–159 of `text-probe.keyx` are byte-identical to the previous
   package after main's #869 and #871 changes to the pptx capture.
 - Step 4 was not done (it needs Keynote's UI).
+
+### Task 12: speaker notes
+
+2026-12-09, macOS 27.2.1, Keynote 16.0, Japanese UI. `notes.keyx` SHA-256
+`727c69b46ad8acb617479e64d146c8b88f08c5425d34b857ac3a2dd1d1c66de4`,
+`text-probe.keyx`
+`12ce437ace0595dff8d7d9d850b263b40d10fca1602d38675efa2630dbf6c7d8`.
+
+- `open` on `notes.keyx` returned 0: nine slides, the no-warnings line.
+- Steps 1 and 2 passed; the observations are in the plan's Task 12
+  **Measured** table.
+- The first emitter gave note paragraphs a style preset with empty
+  properties. Measured: Helvetica 12 pt, unlike a note typed in Keynote.
+  Probes showed that a paragraph without a style takes Keynote's own note
+  style; the emitter was changed and `notes.keyx` measured again.
+- Step 3 was not done (it needs Keynote's UI).

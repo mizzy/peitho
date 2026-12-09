@@ -63,6 +63,39 @@ impl<'a> From<&'a Value> for RunLookup<'a> {
     }
 }
 
+impl KeyxPackage {
+    pub fn note_text(&self, slide: usize) -> Result<Option<String>> {
+        let at = format!("main.json#/slides/{slide}/note");
+        let slide = self.main["slides"]
+            .get(slide)
+            .ok_or("missing slide for notes")?;
+        let Some(note) = slide.get("note") else {
+            return Ok(None);
+        };
+        self.assert_note(note, &at)?;
+        let paragraphs = note["paragraphs"]
+            .as_array()
+            .ok_or("missing note paragraphs")?;
+        let texts: Result<Vec<String>> = paragraphs
+            .iter()
+            .map(|paragraph| {
+                paragraph["contents"]
+                    .as_array()
+                    .ok_or("missing note contents")?
+                    .iter()
+                    .map(|part| {
+                        part["run"]["string"]
+                            .as_str()
+                            .map(str::to_owned)
+                            .ok_or_else(|| "missing note run string".into())
+                    })
+                    .collect::<Result<String>>()
+            })
+            .collect();
+        Ok(Some(texts?.join("\n")))
+    }
+}
+
 fn error(location: &str, message: impl std::fmt::Display) -> Box<dyn Error> {
     format!("{location}: {message}").into()
 }
@@ -860,6 +893,16 @@ impl KeyxPackage {
     }
 
     pub fn assert_all_references_resolve(&self) -> Result<()> {
+        for (index, slide) in self.main["slides"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            if let Some(note) = slide.get("note") {
+                self.assert_note(note, &format!("main.json#/slides/{index}/note"))?;
+            }
+        }
         self.assert_backgrounds(false)?;
         self.assert_character_presets()?;
         // Completed fixtures use an image slot named "image". Derived-page
@@ -874,6 +917,81 @@ impl KeyxPackage {
         self.assert_paint_shapes()?;
         self.assert_tables(&self.main, "main.json#")?;
         self.assert_measured_text(&self.main, "main.json#")
+    }
+
+    /// The supported note form is deliberately narrower than Apple's open schema.
+    fn assert_note(&self, note: &Value, at: &str) -> Result<()> {
+        fn fields(value: &Value, at: &str, expected: &[&str]) -> Result<()> {
+            let object = value
+                .as_object()
+                .ok_or_else(|| error(at, "expected a note object"))?;
+            for key in object.keys() {
+                if !expected.contains(&key.as_str()) {
+                    return Err(error(&pointer(at, key), "unexpected note field"));
+                }
+            }
+            for key in expected {
+                if !object.contains_key(*key) {
+                    return Err(error(&pointer(at, key), "missing note field"));
+                }
+            }
+            Ok(())
+        }
+        let preset = |reference: &Value, at: &str| -> Result<&Value> {
+            fields(reference, at, &["preset_identifier"])?;
+            let id = string(&reference["preset_identifier"], at)?;
+            let preset = self.preset(id).map_err(|e| error(at, e))?;
+            fields(preset, at, &["identifier", "properties"])?;
+            Ok(&preset["properties"])
+        };
+        fields(note, at, &["paragraphs"])?;
+        let paragraphs = note["paragraphs"]
+            .as_array()
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| error(at, "note requires a nonempty paragraphs array"))?;
+        for (index, paragraph) in paragraphs.iter().enumerate() {
+            let at = format!("{at}/paragraphs/{index}");
+            fields(paragraph, &at, &["contents", "list_style", "list_level"])?;
+            if paragraph["list_level"].as_u64() != Some(0) {
+                return Err(error(&at, "note list_level must be zero"));
+            }
+            let list_at = pointer(&at, "list_style");
+            let properties = preset(&paragraph["list_style"], &list_at)?;
+            fields(properties, &list_at, &["levels"])?;
+            let levels = properties["levels"]
+                .as_array()
+                .filter(|v| v.len() == 1)
+                .ok_or_else(|| error(&list_at, "note requires one no-label list level"))?;
+            fields(
+                &levels[0],
+                &list_at,
+                &["label", "label_indent", "text_indent"],
+            )?;
+            if levels[0]["label"] != "none"
+                || levels[0]["label_indent"].as_f64() != Some(0.0)
+                || levels[0]["text_indent"].as_f64() != Some(0.0)
+            {
+                return Err(error(&list_at, "note list must have no label or indent"));
+            }
+            let contents_at = pointer(&at, "contents");
+            let contents = paragraph["contents"]
+                .as_array()
+                .filter(|v| v.len() == 1)
+                .ok_or_else(|| error(&contents_at, "note paragraph requires one unstyled run"))?;
+            fields(&contents[0], &contents_at, &["run"])?;
+            let run = &contents[0]["run"];
+            fields(run, &contents_at, &["string"])?;
+            let text = run["string"]
+                .as_str()
+                .ok_or_else(|| error(&contents_at, "note run string required"))?;
+            if text.contains(UNSUPPORTED_RUN_SEPARATORS) || text.contains('\u{2028}') {
+                return Err(error(
+                    &contents_at,
+                    "note run contains a paragraph or line separator",
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn assert_backgrounds(&self, probe: bool) -> Result<()> {

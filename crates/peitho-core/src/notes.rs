@@ -55,6 +55,25 @@ pub fn notes_json(notes: &Notes) -> Result<String> {
     pretty_json(notes, "notes", "keep notes fields serializable")
 }
 
+/// Return every note paragraph, including empty and trailing paragraphs.
+/// CRLF and lone CR are normalized to LF before splitting.
+///
+/// `pptx/slide.rs` still carries its own inline copy because that file is under
+/// the PowerPoint attestation. Replace that copy with this function the next
+/// time the attested files change. The parity test drives the real PPTX emitter
+/// to keep the two implementations from drifting silently.
+pub(crate) fn paragraphs(note: &str) -> Vec<String> {
+    note.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .split('\n')
+        .map(str::to_owned)
+        .collect()
+}
+
+#[cfg(test)]
+#[path = "notes_splitter_tests.rs"]
+mod splitter_tests;
+
 #[cfg(test)]
 mod tests {
     use std::{collections::BTreeMap, fs, path::Path};

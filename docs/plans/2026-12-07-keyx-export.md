@@ -781,6 +781,27 @@ KEYX_ARTIFACT_DIR=.screenshots/keyx cargo test -p peitho --test export_keyx keyx
 scripts/keyx-keynote-check.sh open .screenshots/keyx/notes.keyx .screenshots/keyx/notes-open
 ```
 
+**As built** (2026-12-09):
+
+- A slide's `note` comes from `PageOverrides::notes` only. A page without notes writes no `note`; reveal step copies repeat their slide's notes; notes of slides the public build discarded never reach the emitter. Nothing re-parses Markdown or reassigns notes by position.
+- The sketched `Some(String::new())` case does not exist: an empty comment is not a note upstream, so an empty note is unreachable and `keyx_notes` expects absence there. Outer whitespace is trimmed and CRLF is normalised before the notes reach any exporter, so those corpus strings cannot reach the emitter unchanged either; inner whitespace, tabs and blank lines do.
+- Every line ending is a paragraph boundary. The rule (CRLF and lone CR become LF, then split on LF, blank and trailing paragraphs kept) now lives once in `notes.rs`, and the keyx emitter uses only that. The pptx emitter still carries its own inline copy inside an attested file; a test builds the pptx notes part through the real emitter for a corpus and requires its paragraphs to equal the shared function's, so the two cannot drift silently. Replacing the inline copy with the shared function is to ride the next change to the attested files.
+- A note paragraph writes its text, the registered no-label list preset and level 0, and **no paragraph style** (the type has no style field), because that is the form that takes Keynote's own note style (see **Measured**). A deck without notes registers nothing for notes. Note text goes through the same audit as slot text; an emission error is located at the notes body of its slide.
+- The independent checker reads notes strictly (paragraphs of runs only, no `style`, the no-label list preset, level 0), with a mutation test per rule.
+
+**Measured** — 2026-12-09, Keynote 16.0 (macOS 27.2.1, Japanese UI). `notes.keyx` SHA-256 `727c69b46ad8acb617479e64d146c8b88f08c5425d34b857ac3a2dd1d1c66de4`; probes are slides 170–181 of `text-probe.keyx` `12ce437ace0595dff8d7d9d850b263b40d10fca1602d38675efa2630dbf6c7d8`. Method: scratch copies; each slide's presenter notes text, font and size read through the scripting interface; closed without saving.
+
+| Written | Observed |
+|---|---|
+| one paragraph; three paragraphs with an empty middle one; leading and trailing spaces and a tab; CJK, an emoji and a combining mark (slides 170–173) | the text is returned exactly, one line per paragraph, blank line and whitespace kept |
+| a paragraph whose style preset has empty properties, or an inline empty style (slides 175, 177, 179, 181) | Helvetica 12 pt |
+| a paragraph style preset with Helvetica 24 pt (slide 174) | Helvetica 24 pt: a note can carry styles |
+| a paragraph with no `style` key, with or without the list keys (slides 178, 180) | Keynote's own note style, the same a slide without notes reports and a note typed in Keynote gets (here HiraKakuProN-W3 22 pt; it depends on Keynote, not on the deck) |
+| a note with zero paragraphs (slide 176) | reads as no note |
+| `notes.keyx` (nine slides) | opens with the no-warnings line; every note is returned exactly, in Keynote's own note style; slides without notes are empty; both step copies carry the same note |
+
+Not measured: the presenter-notes pane and the presenter display on screen (the scripting interface returns text, font and size only), and editing a note in Keynote.
+
 ### 13. Measure page-number placeholders and choose the supported mapping
 
 **Dependencies:** 12. **Goal:** Preserve the measured number, position, style, visibility, and logical numbering of step copies.
