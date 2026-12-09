@@ -13,6 +13,9 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 type Targets = BTreeMap<String, String>;
 type StyleNames = BTreeMap<String, Vec<String>>;
 
+#[path = "keyx_number_checks.rs"]
+mod numbers;
+
 // Independent of the emitter: FF and NEL remain unmeasured separators.
 const UNSUPPORTED_RUN_SEPARATORS: [char; 6] =
     ['\n', '\r', '\u{000B}', '\u{000C}', '\u{0085}', '\u{2029}'];
@@ -21,6 +24,7 @@ const UNSUPPORTED_RUN_SEPARATORS: [char; 6] =
 pub enum PlaceholderKind<'a> {
     DefinedTitle,
     DefinedBody,
+    DefinedSlideNumber,
     Tagged(&'a str),
 }
 
@@ -786,6 +790,7 @@ impl KeyxPackage {
                 match info["defined"]["kind"].as_str() {
                     Some("title") => Ok(PlaceholderKind::DefinedTitle),
                     Some("body") => Ok(PlaceholderKind::DefinedBody),
+                    Some("slide_number") => Ok(PlaceholderKind::DefinedSlideNumber),
                     _ => info["tagged"]
                         .as_str()
                         .map(PlaceholderKind::Tagged)
@@ -913,10 +918,11 @@ impl KeyxPackage {
                 assert_media_magic(filename, bytes, &format!("archive#/{filename}"))?;
             }
         }
-        self.assert_probe_references_resolve()?;
+        self.assert_references_resolve(false)?;
         self.assert_paint_shapes()?;
         self.assert_tables(&self.main, "main.json#")?;
-        self.assert_measured_text(&self.main, "main.json#")
+        let numbers = self.assert_page_numbers()?;
+        self.assert_measured_text(&self.main, "main.json#", &numbers, false)
     }
 
     /// The supported note form is deliberately narrower than Apple's open schema.
@@ -1961,6 +1967,10 @@ impl KeyxPackage {
     }
 
     pub fn assert_probe_references_resolve(&self) -> Result<()> {
+        self.assert_references_resolve(true)
+    }
+
+    fn assert_references_resolve(&self, probe: bool) -> Result<()> {
         let presets = self
             .presets
             .as_array()
@@ -2024,7 +2034,7 @@ impl KeyxPackage {
         for (document, root) in [("main.json", &self.main), ("presets.json", &self.presets)] {
             self.walk(root, &format!("{document}#"), &references)?;
         }
-        self.assert_slide_placeholders(slides)?;
+        self.assert_slide_placeholders(slides, probe)?;
         // Parents can point forward in a hand-written package, so cycle
         // detection is independent of the emitter's registration order.
         let mut completed = BTreeSet::new();
@@ -2062,7 +2072,14 @@ impl KeyxPackage {
         }
     }
 
-    fn assert_measured_text(&self, value: &Value, location: &str) -> Result<()> {
+    fn assert_measured_text(
+        &self,
+        value: &Value,
+        location: &str,
+        number_paths: &BTreeSet<String>,
+        number: bool,
+    ) -> Result<()> {
+        let number = number || number_paths.contains(location);
         match value {
             Value::Object(object) => {
                 // Images keep their own fixed-size policy; every placeholder
@@ -2085,7 +2102,11 @@ impl KeyxPackage {
                 for (key, child) in object {
                     let location = pointer(location, key);
                     if key == "textbox" {
-                        self.assert_textbox_policy(child, &location)?;
+                        self.assert_textbox_policy(
+                            child,
+                            &location,
+                            number_paths.contains(&location),
+                        )?;
                     }
                     if key == "hyperlink" {
                         Self::assert_hyperlink(child, &location)?;
@@ -2101,22 +2122,27 @@ impl KeyxPackage {
                         ));
                     }
                     if key == "run"
-                        && child.get("style").is_some()
+                        && (number || child.get("style").is_some())
                         && child["string"]
                             .as_str()
                             .is_some_and(|text| text.contains('\u{2028}'))
                     {
                         return Err(error(
                             &pointer(&location, "string"),
-                            "styled run must not contain U+2028",
+                            "number or styled run must not contain U+2028",
                         ));
                     }
-                    self.assert_measured_text(child, &location)?;
+                    self.assert_measured_text(child, &location, number_paths, number)?;
                 }
             }
             Value::Array(items) => {
                 for (index, child) in items.iter().enumerate() {
-                    self.assert_measured_text(child, &format!("{location}/{index}"))?;
+                    self.assert_measured_text(
+                        child,
+                        &format!("{location}/{index}"),
+                        number_paths,
+                        number,
+                    )?;
                 }
             }
             _ => {}
@@ -2172,12 +2198,15 @@ impl KeyxPackage {
         Ok(())
     }
 
-    fn assert_textbox_policy(&self, textbox: &Value, location: &str) -> Result<()> {
+    fn assert_textbox_policy(&self, textbox: &Value, location: &str, number: bool) -> Result<()> {
         let geometry = textbox
             .get("geometry")
             .filter(|g| g.is_object())
             .ok_or_else(|| error(location, "text box must carry geometry"))?;
         for (field, required) in [("width_valid", true), ("height_valid", false)] {
+            if number && field == "width_valid" {
+                continue;
+            }
             if geometry[field].as_bool() != Some(required) {
                 return Err(error(
                     &format!("{location}/geometry/{field}"),
@@ -2358,7 +2387,7 @@ impl KeyxPackage {
         Ok(Some(label != "none"))
     }
 
-    fn assert_slide_placeholders(&self, slides: &[Value]) -> Result<()> {
+    fn assert_slide_placeholders(&self, slides: &[Value], probe: bool) -> Result<()> {
         for (slide_index, slide) in slides.iter().enumerate() {
             let Some(contents) = slide.get("contents") else {
                 continue;
@@ -2403,10 +2432,17 @@ impl KeyxPackage {
                             .into_iter()
                             .flatten()
                             .enumerate()
-                            .filter(|(_, object)| object.get("placeholder_info") == Some(info))
+                            .filter(|(_, object)| {
+                                object.get("placeholder_info").is_some_and(|candidate| {
+                                    numbers::same_placeholder(candidate, info)
+                                })
+                            })
                             .map(|(index, _)| index)
                             .collect();
                         let [matched] = matches.as_slice() else {
+                            if probe && matches.is_empty() && numbers::is_number(object) {
+                                continue;
+                            }
                             return Err(error(&location, format!("placeholder_info must match exactly one object in the attached layout; found {}", matches.len())));
                         };
                         if !claimed.insert(*matched) {

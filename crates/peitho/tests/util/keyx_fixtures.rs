@@ -14,6 +14,13 @@ use crate::keyx_package::KeyxPackage;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+#[path = "keyx_number_fixtures.rs"]
+mod numbers;
+pub use numbers::{
+    number_emission_report, number_probe_report, numbers_fixture, NumberForm,
+    NUMBER_OVERRIDE_PROBE_PREFIX,
+};
+
 #[path = "keyx_note_fixtures.rs"]
 mod notes;
 pub use notes::{
@@ -65,6 +72,10 @@ pub fn completed_packages() -> Result<Vec<Vec<u8>>> {
         pictures_painting_package()?.bytes,
         backgrounds_fixture()?.output.bytes,
         notes_package()?.bytes,
+        numbers_fixture(false, NumberForm::Decorated)?.output.bytes,
+        numbers_fixture(true, NumberForm::Decorated)?.output.bytes,
+        numbers_fixture(false, NumberForm::Missing)?.output.bytes,
+        numbers_fixture(false, NumberForm::AllMissing)?.output.bytes,
     ];
     packages.extend(
         picture_fallback_fixtures()?
@@ -949,7 +960,25 @@ fn text_package_with_derivation_assets(
     let deck = m::render_with_image_bytes(source, "", layouts, assets);
     let measured = m::measurement(pages);
     let plan = CapturePlan::new(validate_measurement(&deck, &measured)?, 1.0)?;
-    let mut results = m::capture_results(&plan);
+    // Many-page number probes reuse identical checked white pixels. Encode and
+    // decode them once, retaining exactly the same bytes as the small fixtures.
+    let mut white = None;
+    let mut results = m::capture_results_with(
+        &plan,
+        |raster| m::raster_png(&raster.id, m::raster_clip(), m::capture_png(620, 120, true)),
+        |_| peitho_core::pptx::capture::BackgroundPng {
+            clip: peitho_core::pptx::capture::PptxCaptureClip {
+                x: 0.0,
+                y: 0.0,
+                width: 1280.0,
+                height: 720.0,
+            },
+            png: white
+                .get_or_insert_with(|| m::capture_png_color(1280, 720, false, [255, 255, 255, 255]))
+                .clone(),
+            diagnostics: Vec::new(),
+        },
+    );
     for (id, report) in &mut results.fonts {
         for font in &mut report.fonts {
             font.font.family = Typeface::new(
@@ -966,10 +995,6 @@ fn text_package_with_derivation_assets(
             )?;
             font.font.custom = false;
         }
-    }
-    for background in results.backgrounds.values_mut() {
-        background.png = m::capture_png_color(1280, 720, false, [255, 255, 255, 255]);
-        background.diagnostics.clear();
     }
     let captured = plan.complete(results)?;
     let (derived, _) = test_support::derive(&captured)?;
@@ -1362,6 +1387,24 @@ pub fn text_probe_package() -> Result<Vec<u8>> {
         std::sync::OnceLock::new();
     BYTES
         .get_or_init(|| {
+            task13_number_baseline_package()
+                .and_then(|bytes| numbers::append_number_override_probes(&bytes))
+                .and_then(|bytes| numbers::append_number_alignment_probes(&bytes))
+                .map_err(|e| e.to_string())
+        })
+        .clone()
+        .map_err(Into::into)
+}
+
+pub fn task13_number_baseline_package() -> Result<Vec<u8>> {
+    numbers::append_number_probes(&task12_text_probe_package()?)
+}
+
+pub fn task12_text_probe_package() -> Result<Vec<u8>> {
+    static BYTES: std::sync::OnceLock<std::result::Result<Vec<u8>, String>> =
+        std::sync::OnceLock::new();
+    BYTES
+        .get_or_init(|| {
             default_note_style_probe_package()
                 .and_then(|bytes| notes::append_note_separator_probes(&bytes))
                 .map_err(|e| e.to_string())
@@ -1402,9 +1445,13 @@ pub fn task11_complete_text_probe_package() -> Result<Vec<u8>> {
 
 /// Keep the repeatability assertion independent of the shared per-test cache.
 pub fn text_probe_package_uncached() -> Result<Vec<u8>> {
-    notes::append_note_separator_probes(&notes::append_default_note_style_probes(
-        &notes::append_note_probes(&backgrounds::append_background_probes(
-            &task10_complete_text_probe_package_uncached()?,
+    numbers::append_number_alignment_probes(&numbers::append_number_override_probes(
+        &numbers::append_number_probes(&notes::append_note_separator_probes(
+            &notes::append_default_note_style_probes(&notes::append_note_probes(
+                &backgrounds::append_background_probes(
+                    &task10_complete_text_probe_package_uncached()?,
+                )?,
+            )?)?,
         )?)?,
     )?)
 }

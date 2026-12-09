@@ -65,15 +65,62 @@ impl CellPaddingRaisedToMinimum {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutomaticNumberingLostReason {
+    Prefix,
+    LineBreakInNumberText,
+    /// Deck-wide guard for any Field whose current text is not its physical
+    /// position. Unreachable in today's sealed pipeline: validate_measurement
+    /// requires the logical slide's index + 1, and decks with step copies reach
+    /// emission with Literal numbers instead of Fields.
+    NotPhysicalNumber,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeynoteDiagnosticKind {
     CellPaddingRaisedToMinimum(CellPaddingRaisedToMinimum),
+    /// One deck-level fact per reason for Fields emitted as measured literals.
+    AutomaticNumberingLost {
+        reason: AutomaticNumberingLostReason,
+        pages: usize,
+        first: MeasurementLocation,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeynoteDiagnostic {
     location: MeasurementLocation,
     kind: KeynoteDiagnosticKind,
+}
+
+impl KeynoteDiagnostic {
+    pub(super) fn record_automatic_numbering_lost(
+        diagnostics: &mut Vec<Self>,
+        location: MeasurementLocation,
+        reason: AutomaticNumberingLostReason,
+    ) {
+        for diagnostic in diagnostics.iter_mut() {
+            if let KeynoteDiagnosticKind::AutomaticNumberingLost {
+                reason: existing,
+                pages,
+                ..
+            } = &mut diagnostic.kind
+            {
+                if *existing == reason {
+                    *pages += 1;
+                    return;
+                }
+            }
+        }
+        diagnostics.push(Self {
+            location: MeasurementLocation::Deck,
+            kind: KeynoteDiagnosticKind::AutomaticNumberingLost {
+                reason,
+                pages: 1,
+                first: location,
+            },
+        });
+    }
 }
 
 #[cfg(feature = "keyx-test-support")]
@@ -88,7 +135,8 @@ impl KeynoteDiagnostic {
 
     pub fn severity(&self) -> DiagnosticSeverity {
         match self.kind {
-            KeynoteDiagnosticKind::CellPaddingRaisedToMinimum(_) => DiagnosticSeverity::Note,
+            KeynoteDiagnosticKind::CellPaddingRaisedToMinimum(_)
+            | KeynoteDiagnosticKind::AutomaticNumberingLost { .. } => DiagnosticSeverity::Note,
         }
     }
 }
@@ -118,6 +166,49 @@ impl<'a> CellPaddingCollector<'a> {
                     CellPaddingRaisedToMinimum { row, column, sides },
                 ),
             });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keyx_automatic_numbering_losses_aggregate_per_deck_and_reason() {
+        let mut diagnostics = Vec::new();
+        let reasons = [
+            AutomaticNumberingLostReason::Prefix,
+            AutomaticNumberingLostReason::LineBreakInNumberText,
+            AutomaticNumberingLostReason::NotPhysicalNumber,
+        ];
+        let first = MeasurementLocation::PageNumber {
+            key: "first".into(),
+            step: 0,
+        };
+        for key in ["first", "last"] {
+            for reason in reasons {
+                KeynoteDiagnostic::record_automatic_numbering_lost(
+                    &mut diagnostics,
+                    MeasurementLocation::PageNumber {
+                        key: key.into(),
+                        step: 0,
+                    },
+                    reason,
+                );
+            }
+        }
+        assert_eq!(diagnostics.len(), reasons.len());
+        for (diagnostic, reason) in diagnostics.iter().zip(reasons) {
+            assert_eq!(diagnostic.location, MeasurementLocation::Deck);
+            assert_eq!(
+                diagnostic.kind,
+                KeynoteDiagnosticKind::AutomaticNumberingLost {
+                    reason,
+                    pages: 2,
+                    first: first.clone(),
+                }
+            );
         }
     }
 }

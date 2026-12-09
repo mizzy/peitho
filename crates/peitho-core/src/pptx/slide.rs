@@ -804,11 +804,8 @@ fn notes_xml(
     diagnostics: &mut Vec<CaptureDiagnostic>,
 ) -> String {
     let mut paragraphs = String::new();
-    // CRLF, LF and lone CR are line boundaries. split retains the empty body
-    // and every blank/trailing paragraph.
-    let normalized = notes.replace("\r\n", "\n").replace('\r', "\n");
-    for line in normalized.split('\n') {
-        let text = xml_text_lossy(line, |characters| {
+    for line in crate::notes::paragraphs(notes) {
+        let text = xml_text_lossy(&line, |characters| {
             if !characters.is_empty() {
                 diagnostics.push(CaptureDiagnostic {
                     location: location.clone(),

@@ -10,16 +10,16 @@ use crate::pptx::{
         SlotGeometry, SlotGroup,
     },
     measure::{DecorationOwnership, MeasurementLocation},
-    NativeImage,
+    ImageBytes, NativeImage,
 };
 
 use super::{
     diagnostic::{CellPaddingCollector, KeynoteDiagnostic},
-    layout::{self, BoundLayout, LayoutError},
+    layout::{self, BoundLayout, LayoutBindings, LayoutError},
     media::ImageMediaError,
     model::{
         CharacterFill, Color, FramePt, InvalidValue, PaintShape, Picture, PictureEffects, RgbColor,
-        ShapePath, Stroke, Table, TableCell, Text,
+        ShapePath, SizePt, Stroke, Table, TableCell, Text,
     },
     package::{MediaKind, Package, PackageError, PlaceholderRef, SlideWriter},
     text::{self, NotePresets, TextPresets, UnsupportedContent},
@@ -181,8 +181,7 @@ fn text_frame(
     }
 }
 
-/// One package owns one design and one lazily registered root preset. Page
-/// callers receive no package accessor or root-style/cache arguments.
+/// One package owns the complete page loop and one lazily registered root preset.
 pub(super) struct DeckEmitter<'design, 'package> {
     package: Package<'package>,
     design: &'design DesignInput,
@@ -190,46 +189,62 @@ pub(super) struct DeckEmitter<'design, 'package> {
     note_presets: Option<NotePresets<'package>>,
     diagnostics: Vec<CaptureDiagnostic>,
     keynote_diagnostics: Vec<KeynoteDiagnostic>,
+    nonphysical_fields: bool,
 }
 
 impl<'design, 'package> DeckEmitter<'design, 'package> {
-    pub(super) fn new(package: Package<'package>, design: &'design DesignInput) -> Self {
-        Self {
-            package,
-            design,
-            root_preset: None,
-            note_presets: None,
-            diagnostics: Vec::new(),
-            keynote_diagnostics: Vec::new(),
-        }
-    }
-
-    pub(super) fn take_keynote_diagnostics(&mut self) -> Vec<KeynoteDiagnostic> {
-        // Task 15 wraps shared facts in KeyxDiagnostic::Shared, renders these
-        // Keynote-only facts, and merges/deduplicates by logical location and kind.
-        std::mem::take(&mut self.keynote_diagnostics)
-    }
-
-    pub(super) fn finish(mut self) -> Result<Emission, PackageError> {
-        let keynote_diagnostics = self.take_keynote_diagnostics();
+    pub(super) fn emit_all(images: &ImageBytes) -> Result<Emission, PageEmissionError> {
+        let input = images.emission_input();
+        let size = input.design().slide_size();
+        let nonphysical_fields =
+            text::has_nonphysical_fields(input.pages().map(|(_, page)| page.page_number()));
+        let (bytes, diagnostics, keynote_diagnostics) = Package::build(
+            SizePt::new(
+                f64::from(size.width()) / 12700.0,
+                f64::from(size.height()) / 12700.0,
+            )?,
+            |mut package| -> Result<Emission, PageEmissionError> {
+                let layouts = LayoutBindings::register(
+                    &mut package,
+                    input.design(),
+                    &input.pages().collect::<Vec<_>>(),
+                )?;
+                let mut emitter = DeckEmitter {
+                    package,
+                    design: input.design(),
+                    root_preset: None,
+                    note_presets: None,
+                    diagnostics: Vec::new(),
+                    keynote_diagnostics: Vec::new(),
+                    nonphysical_fields,
+                };
+                for (index, (source, page)) in input.pages().enumerate() {
+                    emitter.emit(layouts.get(source), page, index + 1)?;
+                }
+                Ok(emitter.finish()?)
+            },
+        )?;
         Ok((
-            self.package.finish()?,
-            self.diagnostics,
+            bytes,
+            input.diagnostics_with(diagnostics),
             keynote_diagnostics,
         ))
     }
 
-    pub(super) fn emit(
+    fn finish(self) -> Result<Emission, PackageError> {
+        Ok((
+            self.package.finish()?,
+            self.diagnostics,
+            self.keynote_diagnostics,
+        ))
+    }
+
+    fn emit(
         &mut self,
         layout: &BoundLayout<'package>,
         page: &PageOverrides<Arc<NativeImage>>,
+        physical_position: usize,
     ) -> Result<(), PageEmissionError> {
-        if page.page_number().is_some() {
-            return Err(PageEmissionError::UnsupportedContent {
-                location: page.page().location(),
-                content: "page numbers (task 13)".into(),
-            });
-        }
         let audited = text::audit_page(page)?;
         self.package
             .with_slide(layout.reference(), |registrations, slide| {
@@ -445,6 +460,48 @@ impl<'design, 'package> DeckEmitter<'design, 'package> {
                 }
                 for (location, object) in objects {
                     fill_object(slide, &location, object)?;
+                }
+                let location = MeasurementLocation::PageNumber {
+                    key: page.page().key.clone(),
+                    step: page.page().step,
+                };
+                if let Some(number) = page.page_number() {
+                    let bound = layout
+                        .number()
+                        .ok_or_else(|| LayoutError::MissingPlaceholder {
+                            location: location.clone(),
+                        })?;
+                    let frame = number
+                        .transform()
+                        .map(layout::frame)
+                        .transpose()?
+                        .unwrap_or(bound.frame);
+                    match text::emit_number(
+                        registrations,
+                        &bound.presets,
+                        number,
+                        frame,
+                        self.nonphysical_fields,
+                        physical_position,
+                        &location,
+                    )? {
+                        text::EmittedNumber::Automatic(number) => {
+                            slide.fill_slide_number(bound.reference, number)?;
+                        }
+                        text::EmittedNumber::Literal {
+                            number: literal,
+                            reason,
+                        } => {
+                            slide.add_literal_number(frame, number.wrap(), literal);
+                            if let Some(reason) = reason {
+                                KeynoteDiagnostic::record_automatic_numbering_lost(
+                                    &mut self.keynote_diagnostics,
+                                    location,
+                                    reason,
+                                );
+                            }
+                        }
+                    }
                 }
                 Ok(())
             })
