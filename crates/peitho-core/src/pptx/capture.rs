@@ -1307,38 +1307,41 @@ fn resolve_fonts(
         .collect()
 }
 
+/// The single definition of "the same logical place across step copies",
+/// shared with the Keynote exporter.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum LogicalLocation<'a> {
+    Deck,
+    Page(&'a str),
+    PageNumber(&'a str),
+    NotesBody(&'a str),
+    Slot(&'a str, &'a str),
+    Fragment(&'a str, &'a str, &'a str),
+}
+impl<'a> From<&'a MeasurementLocation> for LogicalLocation<'a> {
+    fn from(location: &'a MeasurementLocation) -> Self {
+        match location {
+            MeasurementLocation::Deck => Self::Deck,
+            MeasurementLocation::Page { key, .. } => Self::Page(key),
+            MeasurementLocation::PageNumber { key, .. } => Self::PageNumber(key),
+            MeasurementLocation::NotesBody { key, .. } => Self::NotesBody(key),
+            MeasurementLocation::Slot { key, slot, .. } => Self::Slot(key, slot),
+            MeasurementLocation::Fragment {
+                key,
+                slot,
+                fragment,
+                ..
+            } => Self::Fragment(key, slot, fragment),
+        }
+    }
+}
+
 /// The only diagnostic identity rule. Preserve first occurrence/context, merge
 /// character removals, and ignore reveal steps for logical slide identities.
 /// Font warnings belong to actual families even when used by several CSS stacks.
 pub(super) fn deduplicate_diagnostics(diagnostics: &mut Vec<CaptureDiagnostic>) {
     // Keys borrow the input stream. Reveal steps and source lines are not part
     // of a logical location; the retained diagnostic keeps its original context.
-    #[derive(PartialEq, Eq, PartialOrd, Ord)]
-    enum LogicalLocation<'a> {
-        Deck,
-        Page(&'a str),
-        PageNumber(&'a str),
-        NotesBody(&'a str),
-        Slot(&'a str, &'a str),
-        Fragment(&'a str, &'a str, &'a str),
-    }
-    impl<'a> From<&'a MeasurementLocation> for LogicalLocation<'a> {
-        fn from(location: &'a MeasurementLocation) -> Self {
-            match location {
-                MeasurementLocation::Deck => Self::Deck,
-                MeasurementLocation::Page { key, .. } => Self::Page(key),
-                MeasurementLocation::PageNumber { key, .. } => Self::PageNumber(key),
-                MeasurementLocation::NotesBody { key, .. } => Self::NotesBody(key),
-                MeasurementLocation::Slot { key, slot, .. } => Self::Slot(key, slot),
-                MeasurementLocation::Fragment {
-                    key,
-                    slot,
-                    fragment,
-                    ..
-                } => Self::Fragment(key, slot, fragment),
-            }
-        }
-    }
     #[derive(PartialEq, Eq, PartialOrd, Ord)]
     enum Key<'a> {
         CustomFont(&'a str),

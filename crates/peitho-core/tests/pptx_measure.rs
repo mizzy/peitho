@@ -24,6 +24,58 @@ use peitho_core::pptx::capture::{
 use peitho_core::pptx::links::{LinkTarget, PlainTextReason};
 
 #[test]
+fn pptx_decoration_radius_is_required_and_round_trips() {
+    use peitho_core::pptx::measure::MeasuredDecoration;
+    let value = json!({"rect":rect(),"fill":color(17,34,51,1.0),"border":null,"radiusPx":12.5});
+    let measured: MeasuredDecoration = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(serde_json::to_value(measured).unwrap(), value);
+
+    let mut missing = value.clone();
+    missing.as_object_mut().unwrap().remove("radiusPx");
+    let error = serde_json::from_value::<MeasuredDecoration>(missing).unwrap_err();
+    assert!(
+        error.to_string().contains("missing field `radiusPx`"),
+        "{error}"
+    );
+
+    let mut unknown = value;
+    unknown["radius"] = json!(12.5);
+    assert!(serde_json::from_value::<MeasuredDecoration>(unknown).is_err());
+}
+
+#[test]
+fn pptx_decoration_radius_rejects_negative_and_nonfinite_values_at_the_fragment() {
+    use peitho_core::pptx::measure::MeasuredDecoration;
+    let deck = render(BASELINE);
+    for radius in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut measured = baseline();
+        let mut decoration: MeasuredDecoration = serde_json::from_value(json!({
+            "rect":rect(),"fill":color(17,34,51,1.0),"border":null,"radiusPx":0
+        }))
+        .unwrap();
+        decoration.radius_px = radius;
+        measured.pages[0].slots[0].fragments[0]
+            .decorations
+            .push(decoration);
+        let error = validate_measurement(&deck, &measured).unwrap_err();
+        assert_eq!(
+            error.message,
+            "decoration radius must be finite and nonnegative"
+        );
+        assert_eq!(
+            error.location,
+            MeasurementLocation::Fragment {
+                key: "intro".into(),
+                step: 0,
+                slot: "title".into(),
+                fragment: "title:0".into(),
+                line: Some(1)
+            }
+        );
+    }
+}
+
+#[test]
 fn pptx_page_number_requires_soft_wrapped() {
     use peitho_core::pptx::measure::MeasuredPageNumber;
     let value = json!({"rect":rect(),"text":{"prefix":"","number":"1","suffix":""},
@@ -949,7 +1001,7 @@ fn pptx_null_rect_fragment_rejects_box_and_decoration_paint() {
         ("ownership", json!("background")),
         (
             "decorations",
-            json!([{"rect":rect(),"fill":color(1, 2, 3, 1.0),"border":null}]),
+            json!([{"rect":rect(),"fill":color(1, 2, 3, 1.0),"border":null,"radiusPx":0}]),
         ),
     ] {
         let mut value = serde_json::to_value(&measured).unwrap();

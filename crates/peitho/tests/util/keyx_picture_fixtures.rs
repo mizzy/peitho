@@ -467,8 +467,7 @@ fn production_probes() -> Result<Vec<u8>> {
         );
         image["rect"] = rect_pt(x, y, w, h);
         if matches!(index, 9 | 10) {
-            image["decorations"] =
-                json!([{"rect":image["rect"],"fill":m::color(255,128,0,1.0),"border":null}]);
+            image["decorations"] = json!([{"radiusPx":0,"rect":image["rect"],"fill":m::color(255,128,0,1.0),"border":null}]);
         }
         let mut images = vec![image];
         if index == 13 {

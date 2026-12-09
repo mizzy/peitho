@@ -276,7 +276,7 @@ fn assert_text_styles_and_geometry() {
     quote["content"]["paragraphs"][0]["marginLeftPx"] = json!(26.25);
     quote["content"]["paragraphs"][0]["spaceBeforePx"] = json!(8.25);
     quote["content"]["paragraphs"][0]["linePitchPx"] = json!(30.3);
-    quote["decorations"] = json!([{"rect":{"x":20.125,"y":70.375,"w":2.25,"h":30.5},"fill":m::color(5,6,7,0.25),"border":null}]);
+    quote["decorations"] = json!([{"radiusPx":0,"rect":{"x":20.125,"y":70.375,"w":2.25,"h":30.5},"fill":m::color(5,6,7,0.25),"border":null}]);
     let mut note = m::item("Footnote.", 0, true, Some(1));
     note["marginLeftPx"] = json!(32.5);
     let mut marker = m::run("1");
@@ -1850,9 +1850,40 @@ fn pptx_first_paragraph_does_not_vote_for_space_before_and_cancels_inheritance()
 }
 
 #[test]
+fn pptx_rounded_decorations_match_root_box_shape_bytes() {
+    let (source, measured) = m::code_box_pairs();
+    let (bytes, _) = package(&derive(&source, &measured));
+    for (index, &(radius, border)) in m::CODE_BOX_CASES.iter().enumerate() {
+        let slide = xml(&bytes, &format!("ppt/slides/slide{}.xml", index + 1));
+        let doc = Document::parse(&slide).unwrap();
+        let shapes: Vec<_> = doc
+            .descendants()
+            .filter(|node| {
+                node.has_tag_name("sp")
+                    && node.descendants().any(|n| {
+                        n.has_tag_name("cNvPr")
+                            && n.attribute("name")
+                                .is_some_and(|name| name.starts_with("Decoration "))
+                    })
+            })
+            .collect();
+        assert_eq!(shapes.len(), 2);
+        let properties = |shape: Node<'_, '_>| {
+            let node = shape.children().find(|n| n.has_tag_name("spPr")).unwrap();
+            &slide[node.range()]
+        };
+        assert_eq!(
+            properties(shapes[0]),
+            properties(shapes[1]),
+            "radius={radius}, border={border:?}"
+        );
+    }
+}
+
+#[test]
 fn pptx_decoration_stroke_is_inset_and_empty_properties_are_omitted() {
     let mut fragment = m::fragment("body:0", paragraphs(vec![m::item("Item", 0, false, None)]));
-    fragment["decorations"] = json!([{"rect":{"x":10,"y":20,"w":100,"h":40},"fill":null,"border":{"color":m::color(1,2,3,1.0),"widthPx":2.0}}]);
+    fragment["decorations"] = json!([{"radiusPx":0,"rect":{"x":10,"y":20,"w":100,"h":40},"fill":null,"border":{"color":m::color(1,2,3,1.0),"widthPx":2.0}}]);
     let derived = derive(
         "# Decoration\n\n- Item\n",
         &m::measurement(vec![m::page("decoration", 0, vec![fragment], vec![])]),

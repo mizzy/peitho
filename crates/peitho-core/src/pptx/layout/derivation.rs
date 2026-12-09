@@ -341,9 +341,15 @@ pub struct BoxInput {
     frame: Option<Rect>,
     fill: Option<RgbColor>,
     border: Option<BorderInput>,
-    radius: EmuExtent,
     ownership: DecorationOwnership,
-    corner_adjustment: CornerAdjustment,
+    geometry: ShapeGeometry,
+}
+
+/// Native box paint, including the decision to retain square corners.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShapeGeometry {
+    Rect,
+    RoundRect(CornerAdjustment),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -351,6 +357,7 @@ pub struct DecorationInput {
     frame: Rect,
     fill: Option<RgbColor>,
     border: Option<BorderInput>,
+    geometry: ShapeGeometry,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -796,8 +803,8 @@ impl BoxInput {
     pub fn frame(&self) -> Option<Rect> {
         self.frame
     }
-    pub fn corner_adjustment(&self) -> CornerAdjustment {
-        self.corner_adjustment
+    pub fn geometry(&self) -> ShapeGeometry {
+        self.geometry
     }
     pub fn fill(&self) -> Option<RgbColor> {
         self.fill
@@ -805,15 +812,15 @@ impl BoxInput {
     pub fn border(&self) -> Option<&BorderInput> {
         self.border.as_ref()
     }
-    pub fn radius(&self) -> EmuExtent {
-        self.radius
-    }
     pub fn ownership(&self) -> DecorationOwnership {
         self.ownership
     }
 }
 
 impl DecorationInput {
+    pub fn geometry(&self) -> ShapeGeometry {
+        self.geometry
+    }
     pub fn frame(&self) -> Rect {
         self.frame
     }
@@ -1653,17 +1660,24 @@ fn position_box<C>(
         .iter()
         .map(|decoration| {
             let border = convert_border(decoration.border.as_ref(), context)?;
+            let frame = context.check(
+                Rect::from_px(inset_stroke(decoration.rect, decoration.border.as_ref()))
+                    .and_then(Rect::require_positive_size),
+            )?;
             Ok(DecorationInput {
-                frame: context.check(
-                    Rect::from_px(inset_stroke(decoration.rect, decoration.border.as_ref()))
-                        .and_then(Rect::require_positive_size),
-                )?,
+                frame,
                 fill: context.check(decoration.fill.map(RgbColor::from_measurement).transpose())?,
                 border,
+                geometry: shape_geometry(
+                    decoration.radius_px,
+                    decoration.border.as_ref(),
+                    Some(decoration.rect),
+                    Some(frame),
+                    context,
+                )?,
             })
         })
         .collect::<Result<_>>()?;
-    let radius = context.check(EmuExtent::from_px(box_style.radius_px))?;
     let border = convert_border(box_style.border.as_ref(), context)?;
     let owns_stroke =
         box_style.ownership == DecorationOwnership::Shape && box_style.border.is_some();
@@ -1682,27 +1696,18 @@ fn position_box<C>(
             .transpose(),
         )?
     };
-    let centreline_radius = if owns_stroke {
-        context.check(EmuExtent::from_px(
-            (box_style.radius_px - box_style.border.as_ref().map_or(0.0, |b| b.width_px / 2.0))
-                .max(0.0),
-        ))?
-    } else {
-        radius
-    };
     let box_style = BoxInput {
         frame: paint_frame,
         fill: context.check(box_style.fill.map(RgbColor::from_measurement).transpose())?,
         border,
-        radius,
         ownership: box_style.ownership,
-        corner_adjustment: context
-            .check(
-                paint_frame
-                    .map(|frame| CornerAdjustment::for_frame(centreline_radius, frame))
-                    .transpose(),
-            )?
-            .unwrap_or(CornerAdjustment::ZERO),
+        geometry: shape_geometry(
+            box_style.radius_px,
+            box_style.border.as_ref().filter(|_| owns_stroke),
+            rect,
+            paint_frame,
+            context,
+        )?,
     };
     let metadata = FragmentOverrides {
         id: id.into(),
@@ -2587,6 +2592,41 @@ fn inset_stroke(rect: measure::Rect, border: Option<&MeasuredBorder>) -> measure
     }
 }
 
+fn shape_geometry(
+    radius_px: f64,
+    border: Option<&MeasuredBorder>,
+    measured_rect: Option<measure::Rect>,
+    frame: Option<Rect>,
+    context: &Context,
+) -> Result<ShapeGeometry> {
+    // w + h still reaches for_frame's half-short-side cap after the stroke
+    // inset (border <= short side). This preserves existing corners and the
+    // Rect/RoundRect decision while avoiding radius conversion overflow.
+    let radius_px = measured_rect.map_or(radius_px, |rect| radius_px.min(rect.w + rect.h));
+    let radius = context.check(EmuExtent::from_px(radius_px))?;
+    let centreline_radius = if let Some(border) = border {
+        context.check(EmuExtent::from_px(
+            (radius_px - border.width_px / 2.0).max(0.0),
+        ))?
+    } else {
+        radius
+    };
+    let corner = context
+        .check(
+            frame
+                .map(|frame| CornerAdjustment::for_frame(centreline_radius, frame))
+                .transpose(),
+        )?
+        .unwrap_or(CornerAdjustment::ZERO);
+    // Keep the root box's choice after unit conversion, independently of the
+    // stroke inset: a positive radius can still have a zero corner adjustment.
+    Ok(if radius.get() == 0 {
+        ShapeGeometry::Rect
+    } else {
+        ShapeGeometry::RoundRect(corner)
+    })
+}
+
 fn text_properties(
     align: TextAlign,
     line_pitch_px: f64,
@@ -3187,14 +3227,14 @@ pub(in crate::pptx) fn decorated_fragment_fixture() -> FragmentOverrides<()> {
             frame: Some(frame),
             fill,
             border: None,
-            radius: EmuExtent::new(0).unwrap(),
             ownership: DecorationOwnership::Shape,
-            corner_adjustment: CornerAdjustment::ZERO,
+            geometry: ShapeGeometry::Rect,
         },
         decorations: vec![DecorationInput {
             frame,
             fill,
             border: None,
+            geometry: ShapeGeometry::Rect,
         }],
         content: (),
         code: false,
@@ -3204,6 +3244,19 @@ pub(in crate::pptx) fn decorated_fragment_fixture() -> FragmentOverrides<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn geometry_without_a_measured_rect_keeps_radius_validation() {
+        let context = Context {
+            layout: "radius".into(),
+            location: MeasurementLocation::page("frameless", 0),
+        };
+        assert_eq!(
+            shape_geometry(12.0, None, None, None, &context).unwrap(),
+            ShapeGeometry::RoundRect(CornerAdjustment::ZERO)
+        );
+        assert!(shape_geometry(999999.0, None, None, None, &context).is_err());
+    }
 
     #[test]
     fn missing_placeholder_level_is_a_located_error() {

@@ -2545,7 +2545,8 @@ var PeithoPptxMeasure = (() => {
       return {
         rect: { ...rect, x: rect.x + (width < 0 ? rect.w + width : 0), w: Math.min(Math.abs(width), rect.w) },
         fill: this.color(match[1], this.opacity(element)),
-        border: null
+        border: null,
+        radiusPx: 0
       };
     }
     decorations(source) {
@@ -2565,9 +2566,10 @@ var PeithoPptxMeasure = (() => {
         const marker = this.codeMarker(element);
         const rect = this.rect(element);
         const inline = style.display === "inline" || style.display === "inline-block" && !element.matches(".code-line");
-        if (!this.affected(element) && !inline && !element.matches("td,th") && (box.ownership === "shape" && box.radiusPx === 0 || marker !== null)) {
+        const allowedRadius = box.radiusPx === 0 || ["block", "flow-root", "list-item", "flex", "grid"].includes(style.display);
+        if (!this.affected(element) && !inline && !element.matches("td,th") && allowedRadius && (box.ownership === "shape" || marker !== null)) {
           if (element !== ownRoot && (box.fill || box.border)) push(
-            { rect, fill: box.fill, border: box.border },
+            { rect, fill: box.fill, border: box.border, radiusPx: box.radiusPx },
             element,
             ...box.fill ? ["background-color"] : [],
             ...box.border ? SIDES.map((side) => `border-${side.toLowerCase()}-color`) : []
@@ -2585,7 +2587,8 @@ var PeithoPptxMeasure = (() => {
                 h: vertical ? rect.h : border.widthPx
               },
               fill: border.color,
-              border: null
+              border: null,
+              radiusPx: 0
             }, element, `border-${SIDES[index].toLowerCase()}-color`);
           });
         }

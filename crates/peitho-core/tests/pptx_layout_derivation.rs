@@ -83,6 +83,104 @@ fn pptx_slot_geometry_distinguishes_inheritance_override_no_frame_and_no_placeho
 }
 
 #[test]
+fn pptx_decoration_geometry_matches_the_root_box_on_the_stroke_inset_frame() {
+    use layout::ShapeGeometry;
+    let deck = m::render(m::CODE_BOX_SOURCE);
+    for (radius, border, expected) in [
+        (0.0, Some(4.0), ShapeGeometry::Rect),
+        (
+            12.0,
+            Some(4.0),
+            ShapeGeometry::RoundRect(design::CornerAdjustment::new(10417).unwrap()),
+        ),
+        (
+            1.0,
+            Some(4.0),
+            ShapeGeometry::RoundRect(design::CornerAdjustment::ZERO),
+        ),
+        (
+            12.0,
+            None,
+            ShapeGeometry::RoundRect(design::CornerAdjustment::new(12000).unwrap()),
+        ),
+        (
+            1000.0,
+            Some(4.0),
+            ShapeGeometry::RoundRect(design::CornerAdjustment::new(50000).unwrap()),
+        ),
+        // Preserve the root box's existing once-converted zero-radius rule.
+        (0.00001, Some(4.0), ShapeGeometry::Rect),
+    ] {
+        let mut measured = m::code_box_measurement(radius, border, false);
+        let root = measured.pages[0].slots[2].fragments[0].clone();
+        measured.pages[0].slots[2].fragments[0].decorations.push(
+            serde_json::from_value(json!({
+                "rect":root.rect,"fill":root.r#box.fill,"border":root.r#box.border,"radiusPx":radius
+            }))
+            .unwrap(),
+        );
+        let captured = capture(&deck, &measured);
+        let derived = test_support::derive(&captured).unwrap().0;
+        let fragment = derived.pages()[0].slots()[2]
+            .text_fragments()
+            .next()
+            .unwrap();
+        let root = fragment.box_style();
+        let decoration = &fragment.decorations()[0];
+        assert_eq!(decoration.geometry(), expected);
+        assert_eq!(decoration.geometry(), root.geometry());
+        assert_eq!(Some(decoration.frame()), root.frame());
+        assert_eq!(decoration.fill(), root.fill());
+        assert_eq!(decoration.border(), root.border());
+        if border == Some(4.0) {
+            assert_eq!(
+                decoration.frame(),
+                Rect {
+                    x: 209550,
+                    y: 971550,
+                    width: 5676900,
+                    height: 914400
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn pptx_huge_root_radius_derives_as_a_pill() {
+    assert_huge_radius_derives_as_a_pill(false);
+}
+
+#[test]
+fn pptx_huge_decoration_radius_derives_as_a_pill() {
+    assert_huge_radius_derives_as_a_pill(true);
+}
+
+fn assert_huge_radius_derives_as_a_pill(descendant: bool) {
+    use layout::ShapeGeometry;
+    let deck = m::render(m::CODE_BOX_SOURCE);
+    for border in [None, Some(4.0), Some(1.25)] {
+        let measured = m::code_box_measurement(999999.0, border, descendant);
+        let captured = capture(&deck, &measured);
+        let derived = test_support::derive(&captured).unwrap().0;
+        let fragment = derived.pages()[0].slots()[2]
+            .text_fragments()
+            .next()
+            .unwrap();
+        let geometry = if descendant {
+            fragment.decorations()[0].geometry()
+        } else {
+            fragment.box_style().geometry()
+        };
+        assert_eq!(
+            geometry,
+            ShapeGeometry::RoundRect(design::CornerAdjustment::new(50000).unwrap()),
+            "descendant={descendant}, border={border:?}"
+        );
+    }
+}
+
+#[test]
 fn pptx_boxless_fragment_frame_remains_absent_through_derivation() {
     let deck = m::render("# \n");
     let mut page = m::page("slide-1", 0, vec![], vec![]);

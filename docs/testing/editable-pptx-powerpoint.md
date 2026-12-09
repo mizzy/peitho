@@ -14,7 +14,7 @@ Run the whole checklist before merging any change to the exporter sources:
 
 `cargo test -p peitho --test pptx_powerpoint_attestation` hashes those files and compares the result with the line below. A change to any of them fails the test until someone reruns this checklist on a Mac with PowerPoint, replaces the record, and only then replaces the hash. Never update the hash without rerunning. Shared files that also affect the export (`render.rs`, `imagesReady.ts`, `labels.rs`) and the checker itself (`scripts/pptx-powerpoint-check.*`) are deliberately outside the hash, because hashing them would demand a PowerPoint session for unrelated changes; use judgement there.
 
-Exporter source hash: `sha256:91386cd39f1996c1e72ce73249401d444ec4be38d474332df8e7dd4c6fff0ced`
+Exporter source hash: `sha256:0fef4c908c66c9aa5332b790b1105a25d5bca9c0b176cc58fefe3389c1077e9e`
 
 (When pasting command output into this file, indent it or leave that line out: the test requires exactly one such line.)
 
@@ -58,44 +58,47 @@ This list is the checklist itself. It stays when the record below is rewritten; 
 13. Edit, save, close, reopen: the edits are there and the script still reports `opened`.
 14. An image with an EXIF orientation (JPEG and PNG) is upright.
 15. A page number the browser drew on one line is on one line, on existing slides and when it is added to a new slide; text typed into it runs past its box instead of wrapping.
+16. A code block's bordered or filled box is a shape of its own, with and without a `title`: it can be selected, it moves without the code text, the two look the same, and a rounded CSS box has rounded corners. Use a hand-written two-slide deck whose theme gives `pre` a border and a `border-radius` (exported as `code-box.pptx`).
 
 ## Record of the last run
 
 - Date: 2026-12-09
 - macOS 27.2.1, PowerPoint for Mac 16.115.3 (Japanese UI)
-- Exporter sources: branch `issue-879-background-probe` at `3bf4510` (the hash above). One change since the previous record: a background is first captured with Chrome's fast PNG encoder, and the default capture is skipped when a background with the same decoded pixels was already captured in this export (Issue #879). It is not meant to change the output.
+- Exporter sources: branch `issue-886-rounded-descendant-box` at merge commit `21ca8a9` (the hash above). Two changes since the previous record. Issue #886: a descendant box with a uniform radius (the `pre` inside a titled code block) is measured with its radius and written as a rounded native shape instead of staying in the background picture; root boxes and descendant boxes now share one geometry. PR #893 (merged into this branch): visibility of two helpers the Keynote exporter shares; it is not meant to change the output.
 - Run by: Claude (Fable 5.2) driving PowerPoint through screen control on the author's Mac; outcomes read from screenshots
 - The machine has neither Inter nor JetBrains Mono installed, so every check below was made with PowerPoint substituting the deck's fonts.
 - PowerPoint was not running before the run, and every document opened in it was a copy of a package of this run.
+- Another application took the keyboard focus three times during the run (a system agent once, the terminal twice). The interrupted steps were repeated; no result below comes from an interrupted step.
 
 ### No-repair script
 
-All 24 packages reported `opened` (exit status 0). The output:
+All 25 packages reported `opened` (exit status 0). The output:
 
-    /private/tmp/peitho-pptx-review-879/cards-final.pptx: opened
-    /private/tmp/peitho-pptx-review-879/cards-steps.pptx: opened
-    /private/tmp/peitho-pptx-review-879/code-emphasis-final.pptx: opened
-    /private/tmp/peitho-pptx-review-879/code-emphasis-steps.pptx: opened
-    /private/tmp/peitho-pptx-review-879/exif-jpeg.pptx: opened
-    /private/tmp/peitho-pptx-review-879/exif-png.pptx: opened
-    /private/tmp/peitho-pptx-review-879/footnotes-final.pptx: opened
-    /private/tmp/peitho-pptx-review-879/footnotes-steps.pptx: opened
-    /private/tmp/peitho-pptx-review-879/image-showcase-final.pptx: opened
-    /private/tmp/peitho-pptx-review-879/image-showcase-steps.pptx: opened
-    /private/tmp/peitho-pptx-review-879/incremental-reveal-final.pptx: opened
-    /private/tmp/peitho-pptx-review-879/incremental-reveal-steps.pptx: opened
-    /private/tmp/peitho-pptx-review-879/links-numbers-notes-final.pptx: opened
-    /private/tmp/peitho-pptx-review-879/links-numbers-notes-steps.pptx: opened
-    /private/tmp/peitho-pptx-review-879/math-final.pptx: opened
-    /private/tmp/peitho-pptx-review-879/math-steps.pptx: opened
-    /private/tmp/peitho-pptx-review-879/minimal-final.pptx: opened
-    /private/tmp/peitho-pptx-review-879/minimal-steps.pptx: opened
-    /private/tmp/peitho-pptx-review-879/mixed-final.pptx: opened
-    /private/tmp/peitho-pptx-review-879/mixed-steps.pptx: opened
-    /private/tmp/peitho-pptx-review-879/notes-final.pptx: opened
-    /private/tmp/peitho-pptx-review-879/notes-steps.pptx: opened
-    /private/tmp/peitho-pptx-review-879/two-column-final.pptx: opened
-    /private/tmp/peitho-pptx-review-879/two-column-steps.pptx: opened
+    /private/tmp/peitho-pptx-review-886/cards-final.pptx: opened
+    /private/tmp/peitho-pptx-review-886/cards-steps.pptx: opened
+    /private/tmp/peitho-pptx-review-886/code-box.pptx: opened
+    /private/tmp/peitho-pptx-review-886/code-emphasis-final.pptx: opened
+    /private/tmp/peitho-pptx-review-886/code-emphasis-steps.pptx: opened
+    /private/tmp/peitho-pptx-review-886/exif-jpeg.pptx: opened
+    /private/tmp/peitho-pptx-review-886/exif-png.pptx: opened
+    /private/tmp/peitho-pptx-review-886/footnotes-final.pptx: opened
+    /private/tmp/peitho-pptx-review-886/footnotes-steps.pptx: opened
+    /private/tmp/peitho-pptx-review-886/image-showcase-final.pptx: opened
+    /private/tmp/peitho-pptx-review-886/image-showcase-steps.pptx: opened
+    /private/tmp/peitho-pptx-review-886/incremental-reveal-final.pptx: opened
+    /private/tmp/peitho-pptx-review-886/incremental-reveal-steps.pptx: opened
+    /private/tmp/peitho-pptx-review-886/links-numbers-notes-final.pptx: opened
+    /private/tmp/peitho-pptx-review-886/links-numbers-notes-steps.pptx: opened
+    /private/tmp/peitho-pptx-review-886/math-final.pptx: opened
+    /private/tmp/peitho-pptx-review-886/math-steps.pptx: opened
+    /private/tmp/peitho-pptx-review-886/minimal-final.pptx: opened
+    /private/tmp/peitho-pptx-review-886/minimal-steps.pptx: opened
+    /private/tmp/peitho-pptx-review-886/mixed-final.pptx: opened
+    /private/tmp/peitho-pptx-review-886/mixed-steps.pptx: opened
+    /private/tmp/peitho-pptx-review-886/notes-final.pptx: opened
+    /private/tmp/peitho-pptx-review-886/notes-steps.pptx: opened
+    /private/tmp/peitho-pptx-review-886/two-column-final.pptx: opened
+    /private/tmp/peitho-pptx-review-886/two-column-steps.pptx: opened
 
 The edited and saved copy of `mixed-final.pptx` also reported `opened`.
 
@@ -103,34 +106,36 @@ The edited and saved copy of `mixed-final.pptx` also reported `opened`.
 
 | Row | Required check | Check | Package | What happened |
 |---|---|---|---|---|
-| R1 | 3 | Title placeholder is editable | `mixed-final` | Typed " edited" at the end of the title and applied italic to the title: text and formatting changed. |
-| R2 | 3 | Table cell is editable | `mixed-final` | Typed " edit" into a body cell of the native table; the text changed and the table kept its borders. |
+| R1 | 3 | Title placeholder is editable | `mixed-final` | Typed " edited" at the end of the title and applied italic to the title: it read "Mixed slot edited" in italic. |
+| R2 | 3 | Table cell is editable | `mixed-final` | Typed " edit" into a body cell of the native table: "Matrix cell edit"; the table kept its borders. |
 | R3 | 3 | New list paragraph takes the layout style | `mixed-final` | Return at the end of the nested list item and "Added item" gave an item with the same hollow bullet. The list box grew downward and the links line below it then overlapped the top edge of the code box. |
-| R4 | 3 | Body paragraph is editable | `mixed-final` | Typed " More" at the end of the paragraph above the table: the text was added in the paragraph's plain style (font box "Inter", 13.5 pt, although the font is not installed). |
-| R5 | 4 | Picture can be replaced | `mixed-final` | Change Picture → From File, chose a JPEG of another aspect ratio: the new picture appeared in the old picture's place, squeezed into the old small square box. |
+| R4 | 3 | Body paragraph is editable | `mixed-final` | Typed " More" at the end of the paragraph above the table; it was added in the paragraph's plain style. |
+| R5 | 4 | Picture can be replaced | `mixed-final` | Change Picture → From File, chose a JPEG of another aspect ratio (a test fixture): the new picture appeared in the old picture's place, in the old small square box. |
 | R6 | 5 | External link is a hyperlink with the measured colour | `mixed-final` | The Edit Hyperlink dialog shows `https://example.com/matrix`. The link keeps its colour and underline. **The link was not clicked in this run** (see "Not done"). |
-| R7 | 6 | Reset Slide on a slide that matches its layout | `mixed-final`, slide 1 | The title kept its text and position and lost the italic of R1. Inside the body paragraph the bold highlighted word, the underlined italic word and the struck word became plain text. The table, the math picture, the list, the links and the code box were unchanged. The page number "1" stayed where it was. |
-| R8 | 7 | Reset Slide on a keyed-override slide | `mixed-final`, "Modal override" | The title and the body moved to the layout's position and took the layout's style; the slide's own light-blue background stayed; the layout's code and picture placeholders appeared empty. The page number stayed in place. |
+| R7 | 6 | Reset Slide on a slide that matches its layout | `mixed-final`, slide 1 | The title kept its text and position and lost the italic of R1. Inside the body paragraph the bold highlighted word, the underlined italic word and the struck word became plain text. The table, the math picture, the list with its added item, the links, the code box and the replaced picture were unchanged. The page number "1" stayed where it was. |
+| R8 | 7 | Reset Slide on a keyed-override slide | `mixed-final`, "Modal override" | The title and the body moved to the layout's position and took the layout's size and colour; the slide's own light-blue background stayed; the layout's code and picture placeholders appeared empty. The page number stayed in place. |
 | R9 | 8 | New Slide from a layout | `mixed-final` (1 layout), `footnotes-final` (2 layouts) | `mixed`: title, body and code text placeholders and a small picture placeholder; no slide number. `footnotes`: the gallery lists `title-body-code` and `literal-flow`; the first gave a title, a bulleted body prompt and a numbered footnotes prompt, the second a title, three text placeholders and a numbered footnotes prompt. |
-| R10 | 9 | Slide-number field follows position (final mode) | `mixed-final` | After a slide was inserted at position 2, the two slides after it showed "3" and "4". |
+| R10 | 9 | Slide-number field follows position (final mode) | `mixed-final`, `notes-final` | `mixed`: after a slide was inserted at position 2, the two slides after it showed "3" and "4". `notes`: the third slide moved up one position (⌘↑) showed "2". |
 | R11 | 9, 15 | Slide number added to a new slide; text typed into it | `mixed-final` | On the inserted slide: Insert → Slide Number, ticked "Slide number", Apply. "2" appeared at the layout's number position, on one line. Typing "000 wide" into it gave "2000 wide" on one line; the text grew to the left. |
-| R12 | 13 | Edit, save, reopen | `mixed-final` copy | Saved with ⌘S, quit PowerPoint; the script reported `opened`. Reopened: the edits of R1 to R4 (the title plain again after R7), the inserted slide with "2000 wide" and the numbers 3 and 4 after it were there. Slide 1 was looked at at full size, the "PNG conversions" slide at full size, the other two as thumbnails; the replaced picture of R5 was seen only as a thumbnail after reopening. |
-| R13 | 10 | Literal numbers do not renumber (steps mode) | `notes-steps` | The slide carrying logical number 3 was dragged from position 4 to position 2 and still showed "3". Both step copies of slide 1 show "1". |
-| R14 | 12 | Notes | `notes-final`, `notes-steps` | `-final` (3 slides): the notes pane of slide 1 reads "Matrix speaker paragraph one.". `-steps`: the same text on both step copies, "Matrix skipped speaker notes." on the skipped slide (number 2), an empty notes pane on the slide without notes (number 3). The `present_only` slide is absent (4 slides). |
-| R15 | 2, 8 | New Slide from the layout of each remaining matrix package | `code-emphasis`, `two-column`, `math`, `cards`, `incremental-reveal`, `minimal`, `image-showcase`, `notes` (one layout each, `-final`) | Each package was opened, its first slide looked at at full size and the rest in the slide list (8, 3, 3, 2, 3, 3, 1 and 3 slides), then a slide was inserted from its only layout. `code-emphasis`, `incremental-reveal`: title, body, and a code placeholder with a blue prompt. `two-column`: title with the two-colour rule under it and a text placeholder with a coloured bullet inside each card; the `slot=left` / `slot=right` badges are in the background. `math`, `notes`: title and body. `cards`: a title placeholder only; both existing slides show their card as a picture. `minimal`: title, body, and a code placeholder directly under the body. `image-showcase`: a title (serif prompt) and a very small picture placeholder inside the layout's frame; the existing slide shows the frame empty, and its export printed no diagnostics. |
-| R16 | 5 | Encoded, plain and mail link addresses | `links-numbers-notes-final` | Edit Hyperlink showed `https://example.com/a%5B1%5D?q=%5Bx%5D` (Brackets), `https://example.com/%25zz` (Percent), `https://example.com/#a%23b` (Hashes), `https://example.com/body` (External), and `speaker@example.com` under the e-mail tab (Mail). The links are red and underlined. The export printed plain-text notes for `../deck`, `#local`, `custom:target`, `../table`, `#table`, `../list` and `#list`. |
-| R17 | 10, 11, 15 | Decorated and hidden page numbers | `links-numbers-notes-final`, `-steps` | Slide 1 shows "Day 1 · 1" on one line, right-aligned in its bordered box, and its notes pane starts with "Speaker line one.". "Hidden" shows no number; its notes pane reads "Hidden notes.". "Closing" shows "Day 3 · 3" on one line, centred in a narrower box. In the steps package (4 slides) both step copies of slide 1 show "Day 1 · 1" and the second adds "Later."; "Closing", physically slide 4, shows "Day 3 · 3". |
+| R12 | 13 | Edit, save, reopen | `mixed-final` copy | Saved with ⌘S, quit PowerPoint; the script reported `opened`. Reopened (4 slides): slide 1, looked at at full size, had the edits of R2 to R5 and the title of R1 in the plain style R7 left; the inserted slide and the two after it were seen as thumbnails only. |
+| R13 | 10 | Literal numbers do not renumber (steps mode) | `notes-steps` | The slide carrying logical number 3 was moved from position 4 to position 2 (⌘↑ twice) and still showed "3". Both step copies of slide 1 show "1". |
+| R14 | 12 | Notes | `notes-final`, `notes-steps` | `-final` (3 slides): the notes pane of slide 1 starts "Matrix speaker paragraph one.", the skipped slide's reads "Matrix skipped speaker notes.", the slide without notes has an empty pane. `-steps` (4 slides): both step copies of slide 1 start with the same text; the slide without notes has an empty pane. Neither package has any other slide, so the `present_only` slide is absent. |
+| R15 | 2, 8 | New Slide from the layout of each remaining matrix package | `code-emphasis`, `two-column`, `math`, `cards`, `incremental-reveal`, `minimal`, `image-showcase` (`-final`), `notes-steps` (one layout each) | Each package was opened, its first slide looked at at full size, a slide inserted from its only layout, and the rest looked at in the slide sorter (8, 3, 3, 2, 3, 3, 1 and 4 slides; both `cards` slides at full size). `code-emphasis`, `incremental-reveal`: title, body, and a code placeholder with a blue prompt. `two-column`: title with the two-colour rule under it and a text placeholder with a coloured bullet inside each card; the `slot=left` / `slot=right` badges are in the background. `math`, `notes`: title and body. `cards`: a title placeholder only; both existing slides show their card as a picture. `minimal`: title, body, and a code placeholder directly under the body. `image-showcase`: a title (serif prompt) and a very small picture placeholder inside the layout's frame; the existing slide shows the frame empty, and its export printed no diagnostics. |
+| R16 | 5 | Encoded, plain and mail link addresses | `links-numbers-notes-final` | Edit Hyperlink showed `https://example.com/body` (External), `speaker@example.com` under the e-mail tab (Mail), `https://example.com/a%5B1%5D?q=%5Bx%5D` (Brackets), `https://example.com/%25zz` (Percent), `https://example.com/#a%23b` (Hashes) and `https://example.com/cell` (the table's Cell link). The links are red and underlined. The export printed plain-text notes for `../deck`, `#local`, `custom:target`, `../table`, `#table`, `../list` and `#list`. |
+| R17 | 9, 10, 11, 15 | Decorated and hidden page numbers | `links-numbers-notes-final`, `-steps` | Slide 1 shows "Day 1 · 1" on one line, right-aligned in its bordered box, and its notes pane starts with "Speaker line one.". "Hidden" shows no number; its notes pane reads "Hidden notes.". "Closing" shows "Day 3 · 3" on one line, centred in a narrower box. After a slide was inserted at position 2 of the final package, "Closing" showed "Day 3 · 4": the number is a field, the prefix is the slide's own text. In the steps package (4 slides, slide sorter) both step copies of slide 1 show "Day 1 · 1" and the second adds "Later."; "Closing", physically slide 4, shows "Day 3 · 3". |
 | R18 | 8 | New Slide from the layout of the links and orientation decks | `links-numbers-notes-final`, `exif-jpeg`, `exif-png` | Links deck: title and body placeholders in the deck's dark blue, and the page-number box from the background, empty. Orientation decks: a title placeholder (serif prompt) and a picture placeholder with an "insert picture" button inside the layout's frame. |
 | R19 | 14 | EXIF-oriented JPEG and PNG | `exif-jpeg`, `exif-png` | Both show the same picture inside the layout's frame: a red square and a short black bar to its upper right. Both exports printed the note that the content was exported as an image because of its EXIF orientation. |
-| R20 | 2, 10 | Step copies of the decks with reveal steps | `incremental-reveal-steps` (11 slides), `code-emphasis-steps` (18 slides) | Looked at in the slide list only. Reveal: each copy adds the next list item. Emphasis: the highlighted band is at a different line or range from copy to copy. |
-| R21 | 2 | Export diagnostics against the window | the ten `-final` matrix packages | Read from the logs `export_pptx_fixture_matrix` writes next to each package. Font warnings ("Inter", and "JetBrains Mono" where there is code): the text is drawn in substitutes. "content is rasterized as a picture" (`math` 3, `mixed` 3, `cards` 2): the formulas, the pictures of the `mixed` "PNG conversions" slide and the cards are visibly pictures. "generated content remains in the background" (`two-column`, 4): the badges are in the background. "no slide fills this slot": the new slides of R9 and R15 lack those placeholders. Plain-text link notes of `mixed`: `../matrix`, `#matrix`, `custom:matrix`. |
+| R20 | 2, 10 | Step copies of the decks with reveal steps | `incremental-reveal-steps` (11 slides), `code-emphasis-steps` (18 slides) | Looked at in the slide sorter only. Reveal: each copy adds the next list item. Emphasis: the highlighted band is at a different line or range from copy to copy. |
+| R21 | 2 | Export diagnostics against the window | the ten `-final` matrix packages, `links-numbers-notes-final` | Read from the logs written next to each package. Font warnings ("Inter", and "JetBrains Mono" where there is code): the text is drawn in substitutes. "content is rasterized as a picture" (`math` 3, `mixed` 3, `cards` 2): the formulas, the pictures of the `mixed` "PNG conversions" slide and the cards are visibly pictures. "generated content remains in the background" (`two-column`, 4): the badges are in the background. "page-number decoration remains in the background" (links deck): the number boxes are in the background (R18). "no slide fills this slot": the new slides of R9 and R15 lack those placeholders. Plain-text link notes of `mixed`: `../matrix`, `#matrix`, `custom:matrix`. |
+| R22 | 16 | Code box with and without a title | `code-box` (hand-written: slide 1 an untitled Rust block, slide 2 the same with `title="titled.rs"`; the default theme plus `.slot-code { border: 2px solid #7a8aa0; border-radius: 14px; }`) | Opened without repair. Both slides show the same rounded, bordered box around the code; on slide 2 the caption "titled.rs" sits above the box. On slide 2 the box was selected with Tab: PowerPoint showed the Shape Format tab and the yellow corner-radius handle of a rounded rectangle. Six presses of ↓ moved the box and left the code text where it was; undone. Reset Slide on slide 2: the box stayed; the caption and the code lost their per-run colours and took the placeholder's blue, and the text moved by about 2 px. New Slide from the layout: title, body and code placeholders and no box (the box is a shape of the slide, not of the layout). The export printed the two font warnings and one "no slide fills this slot" note, nothing about the box. |
 
 ### Not done in this run
 
 - **Clicking a hyperlink** (required check 5; R6, R16). The screen-control automation is not allowed to follow web links. The author clicked a link by hand on 2026-12-07 in `links-numbers-notes-final.pptx` of an earlier run and reported that it opened; the package of this run has the same hash as that one.
 - The `-steps` packages of the decks without reveal steps are byte-identical to their `-final` packages (see the hashes) and were not looked at separately.
-- **Required check 2 is only partly done.** Slides after the first of `code-emphasis`, `two-column`, `math`, `cards`, `incremental-reveal`, `minimal`, `notes` and `footnotes`, and all step copies of R20, were looked at in the slide list, not at full size.
-- New Slide from the layout of `links-numbers-notes-steps` (same layout as `links-numbers-notes-final`, R18).
+- **Required check 2 is only partly done.** Slides after the first of `code-emphasis`, `two-column`, `math`, `incremental-reveal`, `minimal` and `footnotes` (thumbnails only for `footnotes`), and all step copies of R20, were looked at in the slide sorter or the slide list, not at full size.
+- New Slide from the layout of `notes-final` and of `links-numbers-notes-steps` (the same layouts as `notes-steps`, R15, and `links-numbers-notes-final`, R18).
+- Required check 16 with a filled box that has inner background paint of its own (Issue #890), and with a box inside a clipping or translucent ancestor; the hand-written deck has neither.
 - A page number that the browser wrapped, and the reproduction deck of Issue #862; no deck in this run has either.
 - Keynote, PowerPoint for Windows, PowerPoint for the web.
 
@@ -138,10 +143,10 @@ The edited and saved copy of `mixed-final.pptx` also reported `opened`.
 
 Nothing new. The findings of the previous runs were seen again:
 
-1. **Reset Slide drops inline formatting** (R7). Accepted by the author on 2026-12-07 as PowerPoint's behaviour; the guide says so.
+1. **Reset Slide drops inline formatting** (R7, and the syntax colours and caption colour of R22). Accepted by the author on 2026-12-07 as PowerPoint's behaviour; the guide says so.
 2. **Editing can make boxes overlap** (R3). Each slot's text is an independent box at its measured position; adding lines does not move what is below.
-3. **A new slide has no page number** (R9, R15, R18) until Insert → Slide Number adds it (R11).
-4. **A replaced picture keeps the old box** (R5), so an image of another aspect ratio is squeezed.
+3. **A new slide has no page number** (R9, R15, R18) until Insert → Slide Number adds it (R11). It has no code box either (R22): the box belongs to the slide that has the code.
+4. **A replaced picture keeps the old box** (R5).
 5. **A page number longer than its box runs past the box instead of wrapping** (R11); a right-aligned number grows to the left.
 
 ### Package hashes
@@ -150,10 +155,11 @@ Nothing new. The findings of the previous runs were seen again:
 |---|---|
 | `cards-final.pptx` | `baaf9a3e23b9a8e83fe8588ec6acc47bb343801136ba60eb1bf72be2bd1081a6` |
 | `cards-steps.pptx` | `baaf9a3e23b9a8e83fe8588ec6acc47bb343801136ba60eb1bf72be2bd1081a6` |
+| `code-box.pptx` | `d20320f3e5a92554cba8ab6eded26df9a66ea94bb66a611c014a3986bee49705` |
 | `code-emphasis-final.pptx` | `4cb61cef36221a614a5833b60424ca579535ef109dc719f1fe64a8860a61ef45` |
 | `code-emphasis-steps.pptx` | `8765a310b8b5d14d077a72ce7ce003812c6057a22f1658d7f6a1d8a45db12b58` |
-| `exif-jpeg.pptx` | `dd0329004b495ca7ae1a91370414c5c0643d460e97225da5f22e0a0555f0cdba` |
-| `exif-png.pptx` | `e896a80c012efd5c5e8d6d71c2a08bc7f3367878e0b513ae8ace57e1014e6c3a` |
+| `exif-jpeg.pptx` | `0f3a35ac459e80c566a084f40df459fdfae6db597be3fa1eec4a99c73bc9c218` |
+| `exif-png.pptx` | `f44e166ad6fe0328a2f2118ef14e0692523c3875d86d2d42abb44bb6ebdbc946` |
 | `footnotes-final.pptx` | `3b0a106ef9e2e5e2788de80633f32b963a60f3de62554ab9de5b4a4cc50639eb` |
 | `footnotes-steps.pptx` | `3b0a106ef9e2e5e2788de80633f32b963a60f3de62554ab9de5b4a4cc50639eb` |
 | `image-showcase-final.pptx` | `6656798e29f27d8332090e22eb2165ef555fae08e12a081a49f33cd7705f2a50` |
@@ -173,4 +179,4 @@ Nothing new. The findings of the previous runs were seen again:
 | `two-column-final.pptx` | `ccd1dd0bbb389065e798d1b6876a948846f508d187d358d4a7c6232434356355` |
 | `two-column-steps.pptx` | `ccd1dd0bbb389065e798d1b6876a948846f508d187d358d4a7c6232434356355` |
 
-The twenty matrix packages and the two links decks were exported from this branch at `3bf4510`. Sixteen of those 22 hashes are the same as in the previous record. The six that differ are `cards`, `mixed` and `two-column` (both modes): their background pictures changed with Issue #871 (each slide wrap became its own composited layer), which merged after the previous record and is outside the attested sources. The change of this run is not the cause: the same matrix exported from this branch with `PEITHO_PPTX_CAPTURE_EVERY_BACKGROUND=1` (every background captured with the default encoder, as before) gives the same twenty hashes. The two orientation decks are written by hand for each run and differ.
+The twenty matrix packages and the two links decks were exported from this branch, once before PR #893 was merged into it and once after, with the same 22 hashes both times, and all 22 are the same as in the previous record: no deck of the matrix has a rounded descendant box, so the change of this run does not reach them. `code-box.pptx` and the two orientation decks are written by hand for each run and differ.
