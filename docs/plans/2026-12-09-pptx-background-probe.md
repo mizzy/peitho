@@ -5,7 +5,9 @@
 After [shared background raster origins](./2026-12-09-pptx-shared-backgrounds.md),
 only 34 of a real 126-page deck's backgrounds have distinct decoded pixels,
 but every page still pays for a default-encoder PNG capture. Measured on
-2026-12-09 with Chrome on macOS:
+2026-12-09 with Chrome on macOS, from a script driving CDP against that deck's
+measurement document (12 prepared pages, while other work loaded the machine;
+the export's own per-capture times are under "Measured" below):
 
 | Capture | Time per capture |
 |---|---:|
@@ -14,7 +16,9 @@ but every page still pays for a default-encoder PNG capture. Measured on
 | JPEG, quality 1 | 70 ms |
 | 4×4 clip | 42 ms |
 
-About 80% of the default capture time is PNG compression rather than painting.
+The JPEG row bounds painting, readback and transfer at 70 ms, so about 80% of
+a default capture is PNG compression; the fast encoder removes about half of
+a capture, not all of that.
 A second default capture of the same prepared page returned byte-identical
 PNGs on all three pages tested.
 
@@ -45,8 +49,10 @@ planning, wire types and bindings stay unchanged.
    validation, then capture and decode the fast PNG with `PngImage::decode`.
 3. Each executor owns a map from `PixelHash` to default-encoded `PngImage`.
    A matching probe returns a clone of the stored image with this page's clip
-   and diagnostics. Otherwise capture and decode the default PNG, store it
-   under its own pixel hash, and return it. Keying by the stored image's hash
+   and diagnostics. Otherwise capture and decode the default PNG and store it
+   under its own pixel hash unless that hash is already stored; the page gets
+   the stored image, so every page with those pixels carries the first
+   capture's bytes. Keying by the stored image's hash
    prevents an animation between probe and capture from misidentifying later
    pages. Fast PNG bytes never enter the returned value.
 4. Raster captures and font probes keep their existing requests and behavior.
@@ -74,13 +80,20 @@ verification aid, with no CLI flag or site documentation.
 
 ## Tests
 
-- Scripted CDP: identical pixels reuse the first page's default bytes with
-  each page's own clip and diagnostics; new pixels are captured with the
-  default encoder; a page whose probe and default capture differ is stored
-  under the default capture's pixels only; `CaptureEvery` issues one default
-  screenshot per page and no fast request.
+- Scripted CDP, executor level: identical pixels reuse the first page's
+  default bytes with each page's own clip and diagnostics; new pixels are
+  captured with the default encoder; a page whose probe and default capture
+  differ is stored under the default capture's pixels only; a default capture
+  that lands on stored pixels keeps the first capture's bytes; `CaptureEvery`
+  issues one default screenshot per page and no fast request.
+- Scripted CDP, `execute_pptx_capture`: the existing tests run in the
+  production mode, and the timeout matrix has a case for each of the two
+  screenshots.
 - Real Chrome: `export_pptx_background_probe_is_byte_identical_to_capture_every`
-  exports a six-slide gradient deck in both modes and compares the files.
+  exports seven slides over two gradient layouts plus a keyed override in both
+  modes, compares the files, and expects three background images.
+  `export_pptx_fast_and_default_captures_have_equal_pixels_and_different_bytes`
+  pins the assumption about Chrome's two encoders.
 
 ## Measured (2026-12-09, release build, Chrome on macOS)
 

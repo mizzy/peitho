@@ -1365,7 +1365,6 @@ mod tests {
                         CdpStep::evaluation(&format!("document[Symbol.for('peitho.pptx.measure')].prepareBackground({identity})"), json!({"result":{"result":{"type":"string","value":json!({"key":background.id.key,"step":0,"clip":{"x":0,"y":0,"width":1280,"height":720},"diagnostics":[]}).to_string()}}})),
                     ]);
                     steps.extend(pptx_background_screenshot_steps(
-                        BackgroundCaptureMode::ProbeThenCapture,
                         ScreenshotClip::new(0.0, 0.0, 1280.0, 720.0).unwrap(),
                         &png,
                         Some(&png),
@@ -1761,12 +1760,7 @@ mod tests {
                         json!({"data":base64::engine::general_purpose::STANDARD.encode(png)}),
                     ));
                 } else {
-                    steps.extend(pptx_background_screenshot_steps(
-                        BackgroundCaptureMode::ProbeThenCapture,
-                        clip,
-                        &png,
-                        Some(&png),
-                    ));
+                    steps.extend(pptx_background_screenshot_steps(clip, &png, Some(&png)));
                 }
                 if raster {
                     steps.extend([
@@ -1788,19 +1782,15 @@ mod tests {
     }
 
     fn pptx_background_screenshot_steps(
-        mode: BackgroundCaptureMode,
         clip: ScreenshotClip,
         probe: &[u8],
         default_capture: Option<&[u8]>,
     ) -> Vec<CdpStep> {
-        let mut steps = Vec::new();
-        if mode == BackgroundCaptureMode::ProbeThenCapture {
-            steps.push(CdpStep::result(
-                "Page.captureScreenshot",
-                PngCaptureRequest::fast(clip).parameters(),
-                json!({"data":base64::engine::general_purpose::STANDARD.encode(probe)}),
-            ));
-        }
+        let mut steps = vec![CdpStep::result(
+            "Page.captureScreenshot",
+            PngCaptureRequest::fast(clip).parameters(),
+            json!({"data":base64::engine::general_purpose::STANDARD.encode(probe)}),
+        )];
         if let Some(png) = default_capture {
             steps.push(CdpStep::result(
                 "Page.captureScreenshot",
@@ -2133,7 +2123,6 @@ mod tests {
                             test_png()
                         };
                         steps.extend(pptx_background_screenshot_steps(
-                            BackgroundCaptureMode::ProbeThenCapture,
                             ScreenshotClip::new(0.0, 0.0, 1280.0, 720.0).unwrap(),
                             &probe,
                             (failure != "background probe PNG").then_some(png.as_slice()),

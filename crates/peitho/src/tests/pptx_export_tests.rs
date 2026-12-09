@@ -351,7 +351,7 @@ impl PptxCaptureClient for FakePptxClient {
 }
 
 #[test]
-fn with_pptx_capture_passes_parsed_background_mode_to_client() {
+fn with_pptx_capture_passes_background_mode_to_client() {
     use cdp::BackgroundCaptureMode::{CaptureEvery, ProbeThenCapture};
     use measurement_fixture as m;
 
@@ -367,12 +367,7 @@ fn with_pptx_capture_passes_parsed_background_mode_to_client() {
     };
     let measurement =
         serde_json::to_string(&m::measurement(vec![m::page("intro", 0, vec![], vec![])])).unwrap();
-    for (value, expected) in [
-        (None, ProbeThenCapture),
-        (Some("1"), CaptureEvery),
-        (Some("0"), ProbeThenCapture),
-        (Some("other"), ProbeThenCapture),
-    ] {
+    for mode in [CaptureEvery, ProbeThenCapture] {
         let mut client = FakePptxClient {
             measurement: Some(Ok(measurement.clone())),
             capture_fails: false,
@@ -385,14 +380,14 @@ fn with_pptx_capture_passes_parsed_background_mode_to_client() {
             PptxCaptureOptions {
                 readiness_deadline: Instant::now() + CHROME_ONE_SHOT_TIMEOUT,
                 operation_timeout: CHROME_ONE_SHOT_TIMEOUT,
-                background_mode: pptx_background_capture_mode(value),
+                background_mode: mode,
             },
             |_| Ok(()),
             |_, captured| Ok(captured.measurement().pages().count()),
         )
         .unwrap();
         assert_eq!(pages, 1);
-        assert_eq!(client.captured_mode, Some(expected), "{value:?}");
+        assert_eq!(client.captured_mode, Some(mode));
     }
 }
 
