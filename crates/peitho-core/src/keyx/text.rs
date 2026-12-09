@@ -15,13 +15,16 @@ use crate::pptx::{
 };
 
 use super::{
+    diagnostic::AutomaticNumberingLostReason,
     model::{
         Alignment, CharacterDelta, CharacterFill, CharacterFormatting, CharacterProperties, Color,
-        Finite, InvalidValue, ListLabel, ListLevelProperties, ListNumberLabel, ListStringLabel,
-        ListStyle, NoteParagraph, NumberDecoration, NumberFormat, NumberKind, Paragraph,
-        ParagraphLineSpacing, ParagraphStyle, Property, RgbColor, Text, TextLayout, TextLine,
+        Finite, FramePt, InvalidValue, ListLabel, ListLevelProperties, ListNumberLabel,
+        ListStringLabel, ListStyle, NoteParagraph, NumberDecoration, NumberFormat, NumberKind,
+        Paragraph, ParagraphLineSpacing, ParagraphStyle, Property, RgbColor, SlideNumber, Text,
+        TextLayout, TextLine,
     },
     package::{ListPreset, ParagraphPreset, PresetRef, Registrations, TextboxPreset},
+    slide::NumberEmission,
 };
 
 // Measurement 1, Keynote 16, probes 42/48/49: U+2028 breaks only the line;
@@ -877,7 +880,8 @@ struct TextRun<'package> {
     style: Option<CharacterFormatting<'package>>,
 }
 
-/// Opaque outside text: production runs come from audited content, notes or prompts.
+/// Opaque outside text: production runs come from audited content or prompts,
+/// separator-split notes and literal numbers, or an audited automatic suffix.
 #[derive(Clone, Serialize)]
 #[cfg_attr(any(test, feature = "keyx-test-support"), derive(Default))]
 #[serde(transparent)]
@@ -916,20 +920,55 @@ pub(super) fn layout_prompt<'package>(
 /// A number placeholder has no authored prompt. Its kind supplies the number.
 pub(super) fn number_prompt<'package>(
     preset: PresetRef<'package, TextboxPreset>,
-) -> Text<'package> {
-    Text::from_layout_prompt(preset, RunContents::unstyled(String::new()))
+) -> NumberSuffix<'package> {
+    NumberSuffix(Text::from_layout_prompt(
+        preset,
+        RunContents::unstyled(String::new()),
+    ))
 }
 
-/// Number text is already measured and paired with its logical page upstream.
-/// Retain it verbatim, including whitespace and separator characters; it is not
-/// an ordinary content run and must never be parsed to recover a number.
+/// Only this emitter can construct suffix text for an automatic placeholder.
+pub(super) struct NumberSuffix<'package>(Text<'package>);
+
+impl<'package> NumberSuffix<'package> {
+    pub(super) fn into_text(self) -> Text<'package> {
+        self.0
+    }
+}
+
+/// Full literal paragraphs cannot be passed to the automatic-number writer.
+pub(super) struct LiteralNumber<'package>(Text<'package>);
+
+impl<'package> LiteralNumber<'package> {
+    pub(super) fn into_text(self) -> Text<'package> {
+        self.0
+    }
+}
+
+#[cfg(feature = "keyx-test-support")]
+pub(super) fn literal_number_for_probe(text: Text<'_>) -> LiteralNumber<'_> {
+    LiteralNumber(text)
+}
+
+pub(super) enum EmittedNumber<'package> {
+    Automatic(SlideNumber<'package>),
+    Literal {
+        number: LiteralNumber<'package>,
+        reason: Option<AutomaticNumberingLostReason>,
+    },
+}
+
+/// Consume the decision once: placeholders carry only an audited suffix;
+/// literals split the exact measured text at every audited separator, keeping
+/// empty paragraphs and applying the same number style to each paragraph.
 pub(super) fn emit_number<'package>(
     package: &mut Registrations<'package>,
     presets: &TextPresets<'package>,
     number: &PageNumberOverrides,
-    automatic_suffix: Option<&str>,
+    frame: FramePt,
+    emission: NumberEmission<'_>,
     location: &MeasurementLocation,
-) -> Result<Text<'package>, UnsupportedContent> {
+) -> Result<EmittedNumber<'package>, UnsupportedContent> {
     let base = presets.defaults.first();
     let reject = |content: &str| UnsupportedContent {
         location: location.clone(),
@@ -946,73 +985,91 @@ pub(super) fn emit_number<'package>(
             "distinct Latin/East Asian font families (Issue #867)",
         ));
     }
-    if let Some(suffix) = automatic_suffix {
-        // P1/P2 measured that the slide-local textbox preset styles both the
-        // automatic field and its suffix.
-        let style = TextStyle {
-            font_size: number.run_style().font_size().unwrap_or(base.font_size),
-            letter_spacing: number
-                .run_style()
-                .letter_spacing()
-                .unwrap_or(base.letter_spacing),
-            color: number.run_style().color().unwrap_or(base.color),
-            bold: number.run_style().bold().unwrap_or(base.bold),
-            italic: number.run_style().italic().unwrap_or(base.italic),
-            fonts: crate::pptx::design::FontPair {
-                latin: number
+    let reason = match emission {
+        NumberEmission::Placeholder { suffix } => {
+            // P1/P2 measured that the slide-local textbox preset styles both the
+            // automatic field and its suffix.
+            let style = TextStyle {
+                font_size: number.run_style().font_size().unwrap_or(base.font_size),
+                letter_spacing: number
                     .run_style()
-                    .latin()
-                    .unwrap_or(&base.fonts.latin)
-                    .clone(),
-                east_asian: number
-                    .run_style()
-                    .east_asian()
-                    .unwrap_or(&base.fonts.east_asian)
-                    .clone(),
-            },
-            alignment: number.style().alignment().unwrap_or(base.alignment),
-            line_spacing: number.style().line_spacing().unwrap_or(base.line_spacing),
-            space_before: number.style().space_before().unwrap_or(base.space_before),
-            ..base.clone()
-        };
-        let mut properties = paragraph_style(&style);
-        let paragraph = number_paragraph_overrides(number, base);
-        if !paragraph.left_indent.is_omitted() {
-            properties.left_indent = paragraph.left_indent;
+                    .letter_spacing()
+                    .unwrap_or(base.letter_spacing),
+                color: number.run_style().color().unwrap_or(base.color),
+                bold: number.run_style().bold().unwrap_or(base.bold),
+                italic: number.run_style().italic().unwrap_or(base.italic),
+                fonts: crate::pptx::design::FontPair {
+                    latin: number
+                        .run_style()
+                        .latin()
+                        .unwrap_or(&base.fonts.latin)
+                        .clone(),
+                    east_asian: number
+                        .run_style()
+                        .east_asian()
+                        .unwrap_or(&base.fonts.east_asian)
+                        .clone(),
+                },
+                alignment: number.style().alignment().unwrap_or(base.alignment),
+                line_spacing: number.style().line_spacing().unwrap_or(base.line_spacing),
+                space_before: number.style().space_before().unwrap_or(base.space_before),
+                ..base.clone()
+            };
+            let mut properties = paragraph_style(&style);
+            let paragraph = number_paragraph_overrides(number, base);
+            if !paragraph.left_indent.is_omitted() {
+                properties.left_indent = paragraph.left_indent;
+            }
+            if !paragraph.first_line_indent.is_omitted() {
+                properties.first_line_indent = paragraph.first_line_indent;
+            }
+            properties.right_indent = paragraph.right_indent;
+            let decorations = run_properties(number.run_style(), base);
+            let characters = properties
+                .character_properties
+                .as_mut()
+                .expect("number character properties");
+            characters.strikethrough = decorations.strikethrough;
+            characters.underline = decorations.underline;
+            characters.baseline_shift = decorations.baseline_shift;
+            characters.background_color = decorations.background_color;
+            let textbox = package.add_number_textbox_preset(properties);
+            return Ok(EmittedNumber::Automatic(SlideNumber::new(
+                frame,
+                number.wrap(),
+                NumberSuffix(Text::from_layout_prompt(
+                    textbox,
+                    RunContents::unstyled(suffix.to_owned()),
+                )),
+            )));
         }
-        if !paragraph.first_line_indent.is_omitted() {
-            properties.first_line_indent = paragraph.first_line_indent;
-        }
-        properties.right_indent = paragraph.right_indent;
-        let decorations = run_properties(number.run_style(), base);
-        let characters = properties
-            .character_properties
-            .as_mut()
-            .expect("number character properties");
-        characters.strikethrough = decorations.strikethrough;
-        characters.underline = decorations.underline;
-        characters.baseline_shift = decorations.baseline_shift;
-        characters.background_color = decorations.background_color;
-        let textbox = package.add_number_textbox_preset(properties);
-        return Ok(Text::from_layout_prompt(
-            textbox,
-            RunContents::unstyled(suffix.to_owned()),
-        ));
-    }
+        NumberEmission::Literal { reason } => reason,
+    };
     let parts = match number.content() {
         PageNumberContent::Field(parts) | PageNumberContent::Literal(parts) => parts,
     };
-    let contents = RunContents(vec![Constituent::Run(TextRun {
-        string: parts.plain_text(),
-        style: run_overrides(number.run_style(), base)
-            .map(|delta| CharacterFormatting::new(package.add_character_preset(delta))),
-    })]);
+    let style = run_overrides(number.run_style(), base)
+        .map(|delta| CharacterFormatting::new(package.add_character_preset(delta)));
     let properties = number_paragraph_overrides(number, base);
     let level = presets.level(package, ListLevel::One);
-    Ok(Text::new(
-        presets.textbox(package),
-        vec![Paragraph::number(&level, properties, contents)],
-    ))
+    let paragraphs = parts
+        .plain_text()
+        .split(UNSUPPORTED_RUN_SEPARATORS)
+        .map(|string| {
+            Paragraph::number(
+                &level,
+                properties.clone(),
+                RunContents(vec![Constituent::Run(TextRun {
+                    string: string.to_owned(),
+                    style: style.clone(),
+                })]),
+            )
+        })
+        .collect();
+    Ok(EmittedNumber::Literal {
+        number: LiteralNumber(Text::new(presets.textbox(package), paragraphs)),
+        reason,
+    })
 }
 
 fn number_paragraph_overrides(number: &PageNumberOverrides, base: &TextStyle) -> ParagraphStyle {
@@ -1046,11 +1103,15 @@ fn plain_contents<'package>(text: String) -> Result<RunContents<'package>, Inval
 
 /// Slot runs, cell runs and prompts share the separators split by notes.
 fn audit_string(text: &str) -> Result<(), &'static str> {
-    if text.contains(UNSUPPORTED_RUN_SEPARATORS) {
+    if contains_run_separator(text) {
         Err("paragraph breaks or literal line separators in run text")
     } else {
         Ok(())
     }
+}
+
+pub(super) fn contains_run_separator(text: &str) -> bool {
+    text.contains(UNSUPPORTED_RUN_SEPARATORS)
 }
 
 #[cfg(any(test, feature = "keyx-test-support"))]

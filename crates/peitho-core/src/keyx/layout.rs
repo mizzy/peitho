@@ -58,7 +58,10 @@ where
                     .expect("the sealed input's layout was registered");
                 (layout, page)
             });
-            emit(DeckEmitter::new(package, input.design()), &mut pages)
+            emit(
+                DeckEmitter::new(package, input.design(), input.pages().map(|(_, page)| page)),
+                &mut pages,
+            )
         },
     )?;
     Ok((
@@ -233,7 +236,7 @@ impl<'package> LayoutBindings<'package> {
                     let text = super::text::number_prompt(presets.textbox(package.registrations()));
                     let handle = package.add_slide_number_placeholder(
                         reference,
-                        SlideNumber::new(frame, number.wrap, text, true),
+                        SlideNumber::new(frame, number.wrap, text),
                     )?;
                     Ok::<_, LayoutError>(BoundNumber {
                         reference: handle,

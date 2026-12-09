@@ -8,7 +8,7 @@ use super::package::{
     CharacterPreset, DataRef, LayoutRef, ListPreset, ParagraphPreset, PngRef, PresetRef,
     TextboxPreset,
 };
-use super::text::RunContents;
+use super::text::{NumberSuffix, RunContents};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InvalidValue(&'static str);
@@ -170,7 +170,8 @@ impl TextFramePt {
     }
 
     /// A measured number without soft wraps keeps derivation's no-wrap choice.
-    /// Measurement 1 established natural width with width_valid = false.
+    /// Measurement 5, slide 225 (right-aligned) established natural width with
+    /// width_valid = false.
     pub(super) fn number(frame: FramePt, wrap: crate::pptx::design::BodyWrap) -> Self {
         Self(FramePt {
             width_valid: Some(matches!(wrap, crate::pptx::design::BodyWrap::Square)),
@@ -1332,9 +1333,11 @@ pub(super) enum PlaceholderKind {
 }
 
 /// The automatic number is a predefined placeholder, never an inline field.
-/// Only this constructor supplies its required, explicit visibility flag.
+/// Its text can only be the suffix of the automatic field. Production numbers
+/// are visible; omission is the only production way to hide one.
 pub(super) struct SlideNumber<'package> {
-    textbox: Textbox<'package>,
+    geometry: TextFramePt,
+    suffix: NumberSuffix<'package>,
     is_visible: bool,
 }
 
@@ -1342,23 +1345,36 @@ impl<'package> SlideNumber<'package> {
     pub(super) fn new(
         frame: FramePt,
         wrap: crate::pptx::design::BodyWrap,
-        text: Text<'package>,
-        is_visible: bool,
+        suffix: NumberSuffix<'package>,
     ) -> Self {
         Self {
-            textbox: Textbox {
-                geometry: TextFramePt::number(frame, wrap),
-                preset_identifier: text.preset(),
-                text,
-            },
-            is_visible,
+            geometry: TextFramePt::number(frame, wrap),
+            suffix,
+            is_visible: true,
+        }
+    }
+
+    #[cfg(feature = "keyx-test-support")]
+    pub(super) fn hidden_for_probe(
+        frame: FramePt,
+        wrap: crate::pptx::design::BodyWrap,
+        suffix: NumberSuffix<'package>,
+    ) -> Self {
+        Self {
+            is_visible: false,
+            ..Self::new(frame, wrap, suffix)
         }
     }
 
     pub(super) fn into_object(self) -> SlideObject<'package> {
+        let text = self.suffix.into_text();
         SlideObject {
             source_kind: SourceKind::Placeholder,
-            object: CanvasObject::Textbox(self.textbox),
+            object: CanvasObject::Textbox(Textbox {
+                geometry: self.geometry,
+                preset_identifier: text.preset(),
+                text,
+            }),
             placeholder_info: Some(PlaceholderInfo::Defined(PlaceholderDefinition {
                 kind: PlaceholderKind::SlideNumber,
                 is_visible: Some(self.is_visible),

@@ -27,7 +27,7 @@ fn fields(value: &Value, at: &str, allowed: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn number_text(textbox: &Value, at: &str) -> Result<String> {
+fn number_text(textbox: &Value, at: &str, automatic: bool) -> Result<String> {
     fields(textbox, at, &["geometry", "preset_identifier", "text"])?;
     let geometry = &textbox["geometry"];
     fields(
@@ -61,27 +61,44 @@ fn number_text(textbox: &Value, at: &str) -> Result<String> {
     fields(text, &path, &["paragraphs"])?;
     let paragraphs = text["paragraphs"]
         .as_array()
-        .filter(|p| p.len() == 1)
-        .ok_or_else(|| error(&path, "number requires one measured paragraph"))?;
-    let paragraph = &paragraphs[0];
-    let path = format!("{path}/paragraphs/0");
-    fields(paragraph, &path, &["contents", "style"])?;
-    let parts = paragraph["contents"]
-        .as_array()
-        .filter(|p| p.len() == 1)
+        .filter(|p| !p.is_empty() && (!automatic || p.len() == 1))
         .ok_or_else(|| {
             error(
                 &path,
-                "number requires one exact literal run, never a number field",
+                "number requires measured paragraphs; automatic requires one",
             )
         })?;
-    fields(&parts[0], &format!("{path}/contents/0"), &["run"])?;
-    let run = &parts[0]["run"];
-    fields(run, &format!("{path}/contents/0/run"), &["string", "style"])?;
-    run["string"]
-        .as_str()
-        .map(str::to_owned)
-        .ok_or_else(|| error(&path, "number run requires its exact measured string"))
+    let mut strings = Vec::new();
+    for (index, paragraph) in paragraphs.iter().enumerate() {
+        let path = format!("{path}/paragraphs/{index}");
+        fields(paragraph, &path, &["contents", "style"])?;
+        let parts = paragraph["contents"]
+            .as_array()
+            .filter(|p| p.len() == 1)
+            .ok_or_else(|| {
+                error(
+                    &path,
+                    "number requires one exact literal run, never a number field",
+                )
+            })?;
+        fields(&parts[0], &format!("{path}/contents/0"), &["run"])?;
+        let run = &parts[0]["run"];
+        fields(run, &format!("{path}/contents/0/run"), &["string", "style"])?;
+        if paragraph.get("style") != paragraphs[0].get("style")
+            || run.get("style") != paragraphs[0]["contents"][0]["run"].get("style")
+        {
+            return Err(error(
+                &path,
+                "every literal number paragraph requires the same number style",
+            ));
+        }
+        strings.push(
+            run["string"]
+                .as_str()
+                .ok_or_else(|| error(&path, "number run requires its exact measured string"))?,
+        );
+    }
+    Ok(strings.join("\n"))
 }
 
 fn number_placeholder<'a>(object: &'a Value, at: &str) -> Result<&'a Value> {
@@ -109,7 +126,7 @@ fn number_placeholder<'a>(object: &'a Value, at: &str) -> Result<&'a Value> {
     }
     fields(&object["object"], &pointer(at, "object"), &["textbox"])?;
     let textbox = &object["object"]["textbox"];
-    number_text(textbox, &format!("{at}/object/textbox"))?;
+    number_text(textbox, &format!("{at}/object/textbox"), true)?;
     Ok(textbox)
 }
 
@@ -146,7 +163,7 @@ impl KeyxPackage {
                         "layout number must be available for slides to turn on",
                     ));
                 }
-                if !number_text(textbox, &format!("{at}/object/textbox"))?.is_empty() {
+                if !number_text(textbox, &format!("{at}/object/textbox"), true)?.is_empty() {
                     return Err(error(&at, "layout number has no authored prompt text"));
                 }
                 paths.insert(format!("{at}/object/textbox"));
@@ -213,6 +230,7 @@ impl KeyxPackage {
                     if number_text(
                         &object["object"]["textbox"],
                         &format!("{at}/object/textbox"),
+                        false,
                     )?
                     .is_empty()
                     {

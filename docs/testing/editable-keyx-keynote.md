@@ -422,7 +422,7 @@ scripts/keyx-keynote-check.sh open .screenshots/keyx/numbers.keyx .screenshots/k
 On copies of `numbers.keyx` and `text-probe.keyx`:
 
 1. Read every text item's text, position, size, font and font size on
-   probe slides 186–228 through the scripting interface. An automatic
+   probe slides 186–230 through the scripting interface. An automatic
    number reads as U+FFFC. Export the slide images and read what is drawn.
    Compare with the plan's Task 13 **Measured** table.
 2. In `numbers.keyx`, check each slide's number, then move the last slide
@@ -760,7 +760,7 @@ SHA-256 `bf38674c458bbc62b5e9c00ef6aefb7b81e810827319fbd0abe9f42cc53ddba6`,
 2026-12-09, macOS 27.2.1, Keynote 16.0, Japanese UI. `numbers.keyx` SHA-256
 `d94587640fccc3d07e813a3745f7f95444c1c2124de3b54aef055be4b1b4d5aa`,
 `text-probe.keyx`
-`7d4c4ff727cdfb36718e453249130118ab9681f5727cbf61b833b7977c829280`.
+`196b878789f37a25e984e8cc0c4320c672f646223d5b05962c3a00ede851a4d3`.
 
 - `open` on `numbers.keyx` returned 0: three slides, the no-warnings line.
 - Steps 1 and 2 passed; the observations are in the plan's Task 13

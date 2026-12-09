@@ -445,10 +445,6 @@ impl<'package> Package<'package> {
         &mut self.registrations
     }
 
-    pub(super) fn next_slide_position(&self) -> usize {
-        self.main.slides.len() + 1
-    }
-
     pub fn add_paragraph_preset(
         &mut self,
         style: ParagraphStyle,
@@ -838,8 +834,9 @@ impl<'package> SlideWriter<'_, 'package> {
         &mut self,
         frame: FramePt,
         wrap: crate::pptx::design::BodyWrap,
-        text: Text<'package>,
+        number: super::text::LiteralNumber<'package>,
     ) {
+        let text = number.into_text();
         self.slide.contents.push(SlideObject {
             source_kind: SourceKind::User,
             object: CanvasObject::Textbox(Textbox {
@@ -1448,12 +1445,11 @@ mod tests {
             let paragraph = package.add_paragraph_preset(ParagraphStyle::default());
             let textbox = package.add_textbox_preset(paragraph, TextLayout::measured());
             let frame = FramePt::new(860.0, 500.0, 80.0, 24.0).unwrap();
-            let number = |visible| {
+            let number = || {
                 SlideNumber::new(
                     frame,
                     BodyWrap::NoWrap,
                     super::super::text::number_prompt(textbox),
-                    visible,
                 )
             };
             let background = || {
@@ -1461,24 +1457,22 @@ mod tests {
             };
             let own = package.add_layout("own", background()).unwrap();
             let other = package.add_layout("other", background()).unwrap();
-            let handle = package
-                .add_slide_number_placeholder(own, number(true))
-                .unwrap();
+            let handle = package.add_slide_number_placeholder(own, number()).unwrap();
             assert!(matches!(
-                package.add_slide_number_placeholder(own, number(true)),
+                package.add_slide_number_placeholder(own, number()),
                 Err(PackageError::DuplicatePlaceholder)
             ));
             assert!(matches!(
                 package
                     .add_slide(other)
                     .unwrap()
-                    .fill_slide_number(handle, number(false)),
+                    .fill_slide_number(handle, number()),
                 Err(PackageError::ForeignLayoutPlaceholder)
             ));
             let mut slide = package.add_slide(own).unwrap();
-            slide.fill_slide_number(handle, number(false)).unwrap();
+            slide.fill_slide_number(handle, number()).unwrap();
             assert!(matches!(
-                slide.fill_slide_number(handle, number(true)),
+                slide.fill_slide_number(handle, number()),
                 Err(PackageError::PlaceholderAlreadyFilled)
             ));
         });

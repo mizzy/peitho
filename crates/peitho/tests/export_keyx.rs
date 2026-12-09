@@ -32,8 +32,8 @@ fn keyx_task13_number_probes() -> Result<(), Box<dyn Error>> {
     let before = KeyxPackage::read(&before_bytes)?;
     let bytes = fixtures::text_probe_package()?;
     let package = KeyxPackage::read(&bytes)?;
-    assert_eq!(package.slide_count(), 228);
-    assert_eq!(package.layout_count(), 196);
+    assert_eq!(package.slide_count(), 230);
+    assert_eq!(package.layout_count(), 198);
     assert_eq!(
         &package.main["slides"].as_array().unwrap()[..185],
         before.main["slides"].as_array().unwrap()
@@ -75,7 +75,7 @@ fn keyx_task13_number_probes() -> Result<(), Box<dyn Error>> {
     }
     let report = fixtures::number_probe_report(&bytes)?;
     let probes = report["probes"].as_array().unwrap();
-    assert_eq!(probes.len(), 43);
+    assert_eq!(probes.len(), 45);
     assert_eq!(probes[0]["slide_number"], 186);
     assert_eq!(probes[0]["layout"], probes[1]["layout"]);
     assert_eq!(
@@ -151,6 +151,41 @@ fn keyx_task13_number_probes() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn keyx_number_no_wrap_alignment_probes_append_after_slide_228() -> Result<(), Box<dyn Error>> {
+    let bytes = fixtures::text_probe_package()?;
+    let package = KeyxPackage::read(&bytes)?;
+    assert_eq!(package.slide_count(), 230);
+    let frozen = serde_json::to_vec(&package.main["slides"].as_array().unwrap()[..228])?;
+    assert_eq!(
+        Sha256::digest(&frozen)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>(),
+        "7e64fcc0b471dd5738811bc4cc9fe1a73e723bba8307bcdb4a44594713a5f1ca"
+    );
+    for (index, alignment) in [(228, "center"), (229, "left")] {
+        let textbox = package.text_placeholder(&package.main["slides"][index], "slide_number")?;
+        assert_eq!(
+            textbox["geometry"],
+            json!({"position":{"x":860.0,"y":500.0},"size":{"width":80.0,"height":24.0},"width_valid":false,"height_valid":false})
+        );
+        assert_eq!(
+            textbox["text"],
+            json!({"paragraphs":[{"contents":[{"run":{"string":" / 200 total pages long"}}]}]})
+        );
+        let paragraph = &package
+            .preset_properties(textbox["preset_identifier"].as_str().unwrap())?
+            ["paragraph_properties"]["preset_identifier"];
+        assert_eq!(
+            package.preset_properties(paragraph.as_str().unwrap())?["alignment"],
+            alignment
+        );
+    }
+    package.validate_probe(&schema::load_pinned()?)?;
+    Ok(())
+}
+
+#[test]
 fn keyx_number_override_probes_preserve_slides_1_through_222() -> Result<(), Box<dyn Error>> {
     let before_bytes = fixtures::task13_number_baseline_package()?;
     assert_eq!(
@@ -163,7 +198,7 @@ fn keyx_number_override_probes_preserve_slides_1_through_222() -> Result<(), Box
     let before = KeyxPackage::read(&before_bytes)?;
     let bytes = fixtures::text_probe_package()?;
     let package = KeyxPackage::read(&bytes)?;
-    assert_eq!(package.slide_count(), 228);
+    assert_eq!(package.slide_count(), 230);
     assert_eq!(
         &package.main["slides"].as_array().unwrap()[..222],
         before.main["slides"].as_array().unwrap()
@@ -186,7 +221,7 @@ fn keyx_number_override_probes_preserve_slides_1_through_222() -> Result<(), Box
     assert!(raw_main(&before_bytes)?.contains(&old_slides));
     assert!(raw_main(&bytes)?.contains(&old_slides[..old_slides.len() - 1]));
     let report = fixtures::number_probe_report(&bytes)?;
-    let probes = &report["probes"].as_array().unwrap()[37..];
+    let probes = &report["probes"].as_array().unwrap()[37..43];
     assert_eq!(probes.len(), 6);
     let textbox =
         |probe: &serde_json::Value| probe["slide_number_objects"][0]["object"]["textbox"].clone();
@@ -455,6 +490,16 @@ fn keyx_page_numbers() -> Result<(), Box<dyn Error>> {
             }
             package.validate_emitted(&schemas)?;
             if matches!(form, NumberForm::Total) {
+                if !steps {
+                    assert_eq!(
+                        Sha256::digest(&fixture.output.bytes)
+                            .iter()
+                            .map(|b| format!("{b:02x}"))
+                            .collect::<String>(),
+                        "d94587640fccc3d07e813a3745f7f95444c1c2124de3b54aef055be4b1b4d5aa",
+                        "numbers.keyx must remain byte-identical"
+                    );
+                }
                 let report = fixtures::number_emission_report(&fixture)?;
                 fixtures::retain(
                     if steps {
@@ -482,6 +527,133 @@ fn keyx_page_numbers() -> Result<(), Box<dyn Error>> {
                 )?;
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn keyx_page_number_separators_become_literal_paragraphs() -> Result<(), Box<dyn Error>> {
+    let schemas = schema::load_pinned()?;
+    for steps in [false, true] {
+        for (form, name, expected) in [
+            (
+                fixtures::NumberForm::PrefixLineBreak,
+                "numbers-prefix-line-break",
+                [["Page", " 1 / 3"], ["Page", " 3 / 3"]],
+            ),
+            (
+                fixtures::NumberForm::SuffixLineSeparator,
+                "numbers-suffix-line-separator",
+                [["1 / 3", ""], ["3 / 3", ""]],
+            ),
+        ] {
+            let fixture = fixtures::numbers_fixture(steps, form)?;
+            let report = fixtures::number_emission_report(&fixture)?;
+            let package = KeyxPackage::read(&fixture.output.bytes)?;
+            let numbered: Vec<_> = report["slides"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|slide| slide["form"] != "omitted")
+                .collect();
+            assert_eq!(numbered.len(), if steps { 3 } else { 2 });
+            for slide in numbered {
+                let strings = expected[usize::from(slide["key"] == "last")];
+                assert_eq!(slide["form"], "literal");
+                let paragraphs = slide["number_object"]["object"]["textbox"]["text"]["paragraphs"]
+                    .as_array()
+                    .unwrap();
+                assert_eq!(paragraphs.len(), 2);
+                if slide["key"] == "links" {
+                    assert_eq!(
+                        paragraphs,
+                        &vec![
+                            json!({"contents":[{"run":{"string":strings[0]}}]}),
+                            json!({"contents":[{"run":{"string":strings[1]}}]}),
+                        ]
+                    );
+                }
+                for (paragraph, string) in paragraphs.iter().zip(strings) {
+                    assert_eq!(paragraph["contents"][0]["run"]["string"], string);
+                    assert_eq!(paragraph["contents"].as_array().unwrap().len(), 1);
+                    assert_eq!(paragraph.get("style"), paragraphs[0].get("style"));
+                    assert_eq!(
+                        paragraph["contents"][0]["run"].get("style"),
+                        paragraphs[0]["contents"][0]["run"].get("style")
+                    );
+                }
+            }
+            package.validate_emitted(&schemas)?;
+            if !steps {
+                fixtures::retain(&format!("{name}.keyx"), &fixture.output.bytes)?;
+                fixtures::retain(
+                    &format!("{name}-report.json"),
+                    &serde_json::to_vec_pretty(&report)?,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn keyx_number_runs_obey_the_independent_separator_check() -> Result<(), Box<dyn Error>> {
+    for steps in [false, true] {
+        let fixture = fixtures::numbers_fixture(steps, fixtures::NumberForm::Total)?;
+        let report = fixtures::number_emission_report(&fixture)?;
+        let number = &report["slides"][0]["number_object"];
+        for separator in [
+            '\n', '\r', '\u{000B}', '\u{000C}', '\u{0085}', '\u{2028}', '\u{2029}',
+        ] {
+            let mut package = KeyxPackage::read(&fixture.output.bytes)?;
+            let object = package.main["slides"][0]["contents"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|object| *object == number)
+                .unwrap();
+            object["object"]["textbox"]["text"]["paragraphs"][0]["contents"][0]["run"]["string"] =
+                json!(format!("bad{separator}number"));
+            let error = package.assert_all_references_resolve().unwrap_err();
+            assert!(error.to_string().contains("run"), "{error}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn keyx_number_separator_split_is_total_and_keeps_all_empty_paragraphs(
+) -> Result<(), Box<dyn Error>> {
+    let schemas = schema::load_pinned()?;
+    for steps in [false, true] {
+        let fixture = fixtures::numbers_fixture(steps, fixtures::NumberForm::SeparatorStress)?;
+        let package = KeyxPackage::read(&fixture.output.bytes)?;
+        let report = fixtures::number_emission_report(&fixture)?;
+        for slide in report["slides"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|slide| slide["form"] != "omitted")
+        {
+            assert_eq!(slide["form"], "literal");
+            let current = if slide["key"] == "last" { "3" } else { "1" };
+            let paragraphs = slide["number_object"]["object"]["textbox"]["text"]["paragraphs"]
+                .as_array()
+                .unwrap();
+            let strings: Vec<_> = paragraphs
+                .iter()
+                .map(|paragraph| paragraph["contents"][0]["run"]["string"].as_str().unwrap())
+                .collect();
+            assert_eq!(strings, ["", "", "Page", "", current, "", "", "", "", ""]);
+            for paragraph in paragraphs {
+                assert_eq!(paragraph.get("style"), paragraphs[0].get("style"));
+                assert_eq!(
+                    paragraph["contents"][0]["run"].get("style"),
+                    paragraphs[0]["contents"][0]["run"].get("style")
+                );
+            }
+        }
+        package.validate_emitted(&schemas)?;
     }
     Ok(())
 }
@@ -587,7 +759,7 @@ fn keyx_automatic_number_merges_run_and_paragraph_overrides_into_its_preset(
     );
     assert!(!fixture.output.keynote_diagnostics.iter().any(|d| matches!(
         d.kind(),
-        peitho_core::keyx::test_support::KeynoteDiagnosticKind::AutomaticNumberingLost(_)
+        peitho_core::keyx::test_support::KeynoteDiagnosticKind::AutomaticNumberingLost { .. }
     )));
     package.validate_emitted(&schema::load_pinned()?)?;
     Ok(())
@@ -607,38 +779,52 @@ fn keyx_page_number_diagnostics_are_located_and_only_describe_new_losses(
             fixtures::NumberForm::Decorated,
             fixtures::NumberForm::Affixes,
             fixtures::NumberForm::Wrapped,
+            fixtures::NumberForm::PrefixLineBreak,
+            fixtures::NumberForm::SuffixLineSeparator,
+            fixtures::NumberForm::SeparatorStress,
         ] {
             let fixture = fixtures::numbers_fixture(steps, form)?;
             let losses: Vec<_> = fixture
                 .output
                 .keynote_diagnostics
                 .iter()
-                .filter(|d| matches!(d.kind(), KeynoteDiagnosticKind::AutomaticNumberingLost(_)))
+                .filter(|d| {
+                    matches!(
+                        d.kind(),
+                        KeynoteDiagnosticKind::AutomaticNumberingLost { .. }
+                    )
+                })
                 .collect();
-            let loses_automatic = !steps
-                && matches!(
-                    form,
-                    fixtures::NumberForm::Decorated | fixtures::NumberForm::Affixes
-                );
-            assert_eq!(losses.len(), if loses_automatic { 2 } else { 0 });
+            let reason = match form {
+                fixtures::NumberForm::Decorated | fixtures::NumberForm::Affixes => {
+                    Some(AutomaticNumberingLostReason::Prefix)
+                }
+                fixtures::NumberForm::PrefixLineBreak
+                | fixtures::NumberForm::SuffixLineSeparator
+                | fixtures::NumberForm::SeparatorStress => {
+                    Some(AutomaticNumberingLostReason::LineBreakInNumberText)
+                }
+                _ => None,
+            };
+            let loses_automatic = !steps && reason.is_some();
+            assert_eq!(losses.len(), if loses_automatic { 1 } else { 0 });
             if loses_automatic {
-                for (fact, (key, step)) in losses.iter().zip([("links", 1), ("last", 0)]) {
-                    assert_eq!(
-                        fact.location(),
-                        &MeasurementLocation::PageNumber {
-                            key: key.into(),
-                            step
-                        }
-                    );
+                for fact in losses {
+                    assert_eq!(fact.location(), &MeasurementLocation::Deck);
                     assert_eq!(
                         fact.severity(),
                         peitho_core::pptx::capture::DiagnosticSeverity::Note
                     );
                     assert_eq!(
                         fact.kind(),
-                        &KeynoteDiagnosticKind::AutomaticNumberingLost(
-                            AutomaticNumberingLostReason::Prefix
-                        )
+                        &KeynoteDiagnosticKind::AutomaticNumberingLost {
+                            reason: reason.unwrap(),
+                            pages: 2,
+                            first: MeasurementLocation::PageNumber {
+                                key: "links".into(),
+                                step: 1
+                            },
+                        }
                     );
                 }
             }
@@ -1522,7 +1708,7 @@ fn keyx_task10_picture_probes() -> Result<(), Box<dyn Error>> {
     let bytes = fixtures::text_probe_package()?;
     fixtures::retain("text-probe.keyx", &bytes)?;
     let package = KeyxPackage::read(&bytes)?;
-    assert_eq!(package.slide_count(), 228, "all number override probes");
+    assert_eq!(package.slide_count(), 230, "all number override probes");
     let stable_slides = serde_json::to_vec(&package.main["slides"].as_array().unwrap()[..159])?;
     assert_eq!(
         Sha256::digest(&stable_slides)
@@ -1713,7 +1899,7 @@ fn keyx_task10_picture_probes() -> Result<(), Box<dyn Error>> {
 fn keyx_review_picture_probes_follow_production_layout_samples() -> Result<(), Box<dyn Error>> {
     let bytes = fixtures::text_probe_package()?;
     let package = KeyxPackage::read(&bytes)?;
-    assert_eq!(package.slide_count(), 228);
+    assert_eq!(package.slide_count(), 230);
     package.validate_probe(&schema::load_pinned()?)?;
     let layout_for = |slide: &serde_json::Value| {
         package.main["theme"]["slide_layouts"]
@@ -2815,7 +3001,7 @@ fn keyx_picture_checker_rejects_mutations() -> Result<(), Box<dyn Error>> {
 fn keyx_task9_table_probes() -> Result<(), Box<dyn Error>> {
     let bytes = fixtures::text_probe_package()?;
     let package = KeyxPackage::read(&bytes)?;
-    assert_eq!(package.slide_count(), 228);
+    assert_eq!(package.slide_count(), 230);
     package.validate_probe(&schema::load_pinned()?)?;
     let original_bytes = fixtures::task8_text_probe_package()?;
     assert_eq!(
@@ -2983,7 +3169,7 @@ fn keyx_task9_table_padding_probes() -> Result<(), Box<dyn Error>> {
     let bytes = fixtures::text_probe_package()?;
     let package = KeyxPackage::read(&bytes)?;
     package.validate_probe(&schema::load_pinned()?)?;
-    assert_eq!((package.slide_count(), package.layout_count()), (228, 196));
+    assert_eq!((package.slide_count(), package.layout_count()), (230, 198));
     let mut prefix = package.main.clone();
     prefix["slides"].as_array_mut().unwrap().truncate(103);
     prefix["theme"]["slide_layouts"]
@@ -3181,7 +3367,7 @@ fn keyx_task9_table_content_probes() -> Result<(), Box<dyn Error>> {
     let bytes = fixtures::text_probe_package()?;
     let package = KeyxPackage::read(&bytes)?;
     package.validate_probe(&schema::load_pinned()?)?;
-    assert_eq!((package.slide_count(), package.layout_count()), (228, 196));
+    assert_eq!((package.slide_count(), package.layout_count()), (230, 198));
     let mut prefix = package.main.clone();
     prefix["slides"].as_array_mut().unwrap().truncate(111);
     prefix["theme"]["slide_layouts"]
@@ -3403,7 +3589,7 @@ fn keyx_task9_table_import_probes() -> Result<(), Box<dyn Error>> {
     let bytes = fixtures::text_probe_package()?;
     let package = KeyxPackage::read(&bytes)?;
     package.validate_probe(&schema::load_pinned()?)?;
-    assert_eq!((package.slide_count(), package.layout_count()), (228, 196));
+    assert_eq!((package.slide_count(), package.layout_count()), (230, 198));
     let mut prefix = package.main.clone();
     prefix["slides"].as_array_mut().unwrap().truncate(115);
     prefix["theme"]["slide_layouts"]
@@ -3684,7 +3870,7 @@ fn keyx_task9_table_rich_and_resize_probes() -> Result<(), Box<dyn Error>> {
     let bytes = fixtures::text_probe_package()?;
     let package = KeyxPackage::read(&bytes)?;
     package.validate_probe(&schema::load_pinned()?)?;
-    assert_eq!((package.slide_count(), package.layout_count()), (228, 196));
+    assert_eq!((package.slide_count(), package.layout_count()), (230, 198));
     let mut prefix = package.main.clone();
     prefix["slides"].as_array_mut().unwrap().truncate(121);
     prefix["theme"]["slide_layouts"]
@@ -3832,7 +4018,7 @@ fn keyx_task9_table_right_indent_probe() -> Result<(), Box<dyn Error>> {
     let bytes = fixtures::text_probe_package()?;
     let package = KeyxPackage::read(&bytes)?;
     package.validate_probe(&schema::load_pinned()?)?;
-    assert_eq!((package.slide_count(), package.layout_count()), (228, 196));
+    assert_eq!((package.slide_count(), package.layout_count()), (230, 198));
     let mut prefix = package.main.clone();
     prefix["slides"].as_array_mut().unwrap().truncate(127);
     prefix["theme"]["slide_layouts"]
@@ -6051,7 +6237,7 @@ fn keyx_text_probe_includes_completed_notes_and_numbers() -> Result<(), Box<dyn 
     KeyxPackage::read(&output.bytes)?.validate_emitted(&schema::load_pinned()?)?;
     assert!(!output.keynote_diagnostics.iter().any(|d| matches!(
         d.kind(),
-        peitho_core::keyx::test_support::KeynoteDiagnosticKind::AutomaticNumberingLost(_)
+        peitho_core::keyx::test_support::KeynoteDiagnosticKind::AutomaticNumberingLost { .. }
     )));
     Ok(())
 }
@@ -6546,7 +6732,7 @@ fn keyx_text_property_probe() -> Result<(), Box<dyn Error>> {
             .collect::<String>(),
         "852f8b7cd4d4e42e7e27a6aa3366339e86f5bc453dea02387d2efd87b1bcc20f"
     );
-    assert_eq!((package.layout_count(), package.slide_count()), (196, 228));
+    assert_eq!((package.layout_count(), package.slide_count()), (198, 230));
     let mut texts = std::collections::BTreeSet::new();
     for (index, name) in [
         "baseline",

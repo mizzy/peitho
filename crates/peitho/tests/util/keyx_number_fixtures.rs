@@ -16,6 +16,9 @@ pub enum NumberForm {
     AllMissing,
     Wrapped,
     Styled,
+    PrefixLineBreak,
+    SuffixLineSeparator,
+    SeparatorStress,
 }
 
 pub struct NumbersFixture {
@@ -28,7 +31,12 @@ pub fn numbers_fixture(steps: bool, form: NumberForm) -> Result<NumbersFixture> 
     let mut source = m::links_numbers_notes_source(steps);
     if !matches!(
         form,
-        NumberForm::Total | NumberForm::Affixes | NumberForm::Wrapped | NumberForm::Styled
+        NumberForm::Total
+            | NumberForm::Affixes
+            | NumberForm::Wrapped
+            | NumberForm::Styled
+            | NumberForm::PrefixLineBreak
+            | NumberForm::SuffixLineSeparator
     ) {
         source = source.replace("page_numbers: current_of_total", "page_numbers: current");
     }
@@ -61,6 +69,13 @@ pub fn numbers_fixture(steps: bool, form: NumberForm) -> Result<NumbersFixture> 
                 number["text"]["suffix"] = json!(" / 3 (1)  ");
             }
             NumberForm::Wrapped => number["softWrapped"] = json!(true),
+            // CSS content: "Page\A " attr(data-peitho-page-number) ...
+            NumberForm::PrefixLineBreak => number["text"]["prefix"] = json!("Page\n "),
+            NumberForm::SuffixLineSeparator => number["text"]["suffix"] = json!(" / 3\u{2028}"),
+            NumberForm::SeparatorStress => {
+                number["text"]["prefix"] = json!("\n\nPage\r\n");
+                number["text"]["suffix"] = json!("\u{000B}\u{000C}\u{0085}\u{2028}\u{2029}");
+            }
             NumberForm::Styled => {
                 if key == "links" {
                     number["style"]["bold"] = json!(true);
@@ -537,6 +552,71 @@ pub fn append_number_override_probes(bytes: &[u8]) -> Result<Vec<u8>> {
             contents.extend(variant.slide_numbers);
             main["slides"].as_array_mut().unwrap().push(json!({
                 "identifier":variant.name,"layout":variant.layout,"contents":contents,
+            }));
+        }
+        Ok(())
+    })
+}
+
+/// Extend the frozen slides 1–228 with the unmeasured NoWrap alignments.
+pub fn append_number_alignment_probes(bytes: &[u8]) -> Result<Vec<u8>> {
+    use peitho_core::keyx::test_support::{edit_probe_json, number_property_probe};
+    let controls = KeyxPackage::read(&number_property_probe()?)?;
+    edit_probe_json(bytes, |main, presets| {
+        assert_eq!(main["slides"].as_array().unwrap().len(), 228);
+        let prefix = format!("{NUMBER_OVERRIDE_PROBE_PREFIX}alignment-");
+        let mut label = controls.main["slides"][0]["contents"][0].clone();
+        let base = controls.main["theme"]["slide_layouts"][0]["contents"][0].clone();
+        import_presets(&mut label, &controls, presets, &prefix)?;
+        let textbox = controls
+            .preset(
+                base["object"]["textbox"]["preset_identifier"]
+                    .as_str()
+                    .unwrap(),
+            )?
+            .clone();
+        let paragraph = controls
+            .preset(
+                textbox["properties"]["paragraph_properties"]["preset_identifier"]
+                    .as_str()
+                    .unwrap(),
+            )?
+            .clone();
+        for alignment in ["center", "left"] {
+            let name = format!("P3-NoWrap-{alignment}-long-suffix");
+            let layout = format!("{prefix}{alignment}");
+            let paragraph_id = format!("{layout}-paragraph");
+            let textbox_id = format!("{layout}-textbox");
+            let mut paragraph = paragraph.clone();
+            paragraph["identifier"] = json!(paragraph_id);
+            paragraph["properties"]["alignment"] = json!(alignment);
+            let mut textbox = textbox.clone();
+            textbox["identifier"] = json!(textbox_id);
+            textbox["properties"]["paragraph_properties"]["preset_identifier"] =
+                json!(paragraph_id);
+            presets.as_array_mut().unwrap().extend([paragraph, textbox]);
+            let mut number = base.clone();
+            number["object"]["textbox"]["preset_identifier"] = json!(textbox_id);
+            number["object"]["textbox"]["geometry"]["width_valid"] = json!(false);
+            main["theme"]["slide_layouts"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({
+                    "identifier":layout,"name":layout,
+                    "background":controls.main["theme"]["slide_layouts"][0]["background"],
+                    "contents":[number],
+                }));
+            set_text(
+                &mut number,
+                Some(
+                    json!({"paragraphs":[{"contents":[{"run":{"string":" / 200 total pages long"}}]}]}),
+                ),
+            );
+            let mut title = label.clone();
+            title["object"]["textbox"]["text"]["paragraphs"][0]["contents"][0]["run"]["string"] =
+                json!(name);
+            main["slides"].as_array_mut().unwrap().push(json!({
+                "identifier":name,"layout":layout,"contents":[title,number],
             }));
         }
         Ok(())

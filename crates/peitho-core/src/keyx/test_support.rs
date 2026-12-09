@@ -262,7 +262,7 @@ pub fn number_property_probe() -> Result<Vec<u8>, PackageError> {
         let frame = FramePt::new(860.0, 500.0, 80.0, 24.0)?;
         let reference = package.add_slide_number_placeholder(
             layout,
-            SlideNumber::new(frame, BodyWrap::Square, text::number_prompt(textbox), true),
+            SlideNumber::new(frame, BodyWrap::Square, text::number_prompt(textbox)),
         )?;
         for (label, visible) in [("m5-number-visible-a", true), ("m5-number-hidden", false)] {
             let mut slide = package.add_slide(layout)?;
@@ -270,15 +270,12 @@ pub fn number_property_probe() -> Result<Vec<u8>, PackageError> {
                 FramePt::new(54.0, 48.0, 852.0, 44.0)?,
                 Text::single(label_box, label)?,
             );
-            slide.fill_slide_number(
-                reference,
-                SlideNumber::new(
-                    frame,
-                    BodyWrap::Square,
-                    text::number_prompt(textbox),
-                    visible,
-                ),
-            )?;
+            let number = if visible {
+                SlideNumber::new(frame, BodyWrap::Square, text::number_prompt(textbox))
+            } else {
+                SlideNumber::hidden_for_probe(frame, BodyWrap::Square, text::number_prompt(textbox))
+            };
+            slide.fill_slide_number(reference, number)?;
         }
         let mut literal = package.add_slide(layout)?;
         literal.add_textbox(
@@ -287,9 +284,13 @@ pub fn number_property_probe() -> Result<Vec<u8>, PackageError> {
         );
         literal.fill_slide_number(
             reference,
-            SlideNumber::new(frame, BodyWrap::Square, text::number_prompt(textbox), false),
+            SlideNumber::hidden_for_probe(frame, BodyWrap::Square, text::number_prompt(textbox)),
         )?;
-        literal.add_literal_number(frame, BodyWrap::NoWrap, Text::single(textbox, "7")?);
+        literal.add_literal_number(
+            frame,
+            BodyWrap::NoWrap,
+            text::literal_number_for_probe(Text::single(textbox, "7")?),
+        );
         package.finish()
     })
 }

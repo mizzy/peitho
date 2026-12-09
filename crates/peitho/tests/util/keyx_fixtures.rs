@@ -1369,6 +1369,7 @@ pub fn text_probe_package() -> Result<Vec<u8>> {
         .get_or_init(|| {
             task13_number_baseline_package()
                 .and_then(|bytes| numbers::append_number_override_probes(&bytes))
+                .and_then(|bytes| numbers::append_number_alignment_probes(&bytes))
                 .map_err(|e| e.to_string())
         })
         .clone()
@@ -1424,10 +1425,12 @@ pub fn task11_complete_text_probe_package() -> Result<Vec<u8>> {
 
 /// Keep the repeatability assertion independent of the shared per-test cache.
 pub fn text_probe_package_uncached() -> Result<Vec<u8>> {
-    numbers::append_number_override_probes(&numbers::append_number_probes(
-        &notes::append_note_separator_probes(&notes::append_default_note_style_probes(
-            &notes::append_note_probes(&backgrounds::append_background_probes(
-                &task10_complete_text_probe_package_uncached()?,
+    numbers::append_number_alignment_probes(&numbers::append_number_override_probes(
+        &numbers::append_number_probes(&notes::append_note_separator_probes(
+            &notes::append_default_note_style_probes(&notes::append_note_probes(
+                &backgrounds::append_background_probes(
+                    &task10_complete_text_probe_package_uncached()?,
+                )?,
             )?)?,
         )?)?,
     )?)

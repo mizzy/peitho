@@ -2111,8 +2111,7 @@ impl KeyxPackage {
                     if key == "hyperlink" {
                         Self::assert_hyperlink(child, &location)?;
                     }
-                    if !number
-                        && key == "run"
+                    if key == "run"
                         && child["string"]
                             .as_str()
                             .is_some_and(|text| text.contains(UNSUPPORTED_RUN_SEPARATORS))
@@ -2122,16 +2121,15 @@ impl KeyxPackage {
                             "run string contains a paragraph break or unmeasured separator; use separate paragraphs or U+2028 line breaks",
                         ));
                     }
-                    if !number
-                        && key == "run"
-                        && child.get("style").is_some()
+                    if key == "run"
+                        && (number || child.get("style").is_some())
                         && child["string"]
                             .as_str()
                             .is_some_and(|text| text.contains('\u{2028}'))
                     {
                         return Err(error(
                             &pointer(&location, "string"),
-                            "styled run must not contain U+2028",
+                            "number or styled run must not contain U+2028",
                         ));
                     }
                     self.assert_measured_text(child, &location, number_paths, number)?;
