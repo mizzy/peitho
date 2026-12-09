@@ -232,12 +232,7 @@ impl<'design, 'package> DeckEmitter<'design, 'package> {
                     slide.set_background(registrations.add_png_resource(png));
                 }
                 if let Some(note) = page.notes() {
-                    slide.set_note(text::emit_note(
-                        registrations,
-                        &mut self.note_presets,
-                        note,
-                        &MeasurementLocation::notes_body(&page.page().key, page.page().step),
-                    )?);
+                    slide.set_note(text::emit_note(registrations, &mut self.note_presets, note));
                 }
                 let mut objects = Vec::new();
                 for (slot, group) in audited.into_groups(slide) {

@@ -404,7 +404,8 @@ On copies of `notes.keyx` and `text-probe.keyx`:
    line; slides without notes are empty.
 2. The font and size must be the ones a slide without notes reports
    (Keynote's own note style), not Helvetica 12 pt. Probe slides 174–181
-   show what each style form does.
+   show what each style form does; slides 182–185 show separator and
+   control characters.
 3. Look at the notes pane and the presenter display, and edit a note. If
    not done, record that.
 
@@ -716,15 +717,18 @@ SHA-256 `bf38674c458bbc62b5e9c00ef6aefb7b81e810827319fbd0abe9f42cc53ddba6`,
 ### Task 12: speaker notes
 
 2026-12-09, macOS 27.2.1, Keynote 16.0, Japanese UI. `notes.keyx` SHA-256
-`727c69b46ad8acb617479e64d146c8b88f08c5425d34b857ac3a2dd1d1c66de4`,
+`b7cf6d00501930e29f04c6e80129ab7a00a3f20f9fdf90c8970ee461bab542ce`,
 `text-probe.keyx`
-`12ce437ace0595dff8d7d9d850b263b40d10fca1602d38675efa2630dbf6c7d8`.
+`c7cd1a8c2d17dbfe9968a6e1eb354dab5f3b6902a611969eccf2136265475261`.
 
-- `open` on `notes.keyx` returned 0: nine slides, the no-warnings line.
+- `open` on `notes.keyx` returned 0: ten slides, the no-warnings line.
 - Steps 1 and 2 passed; the observations are in the plan's Task 12
   **Measured** table.
 - The first emitter gave note paragraphs a style preset with empty
   properties. Measured: Helvetica 12 pt, unlike a note typed in Keynote.
   Probes showed that a paragraph without a style takes Keynote's own note
   style; the emitter was changed and `notes.keyx` measured again.
+- A review found that a note containing U+2028 failed the export. The
+  note emitter now splits at those characters; slide 185 and `notes.keyx`
+  slide 10 read as two paragraphs.
 - Step 3 was not done (it needs Keynote's UI).

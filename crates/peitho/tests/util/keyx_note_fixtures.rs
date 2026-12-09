@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::source_support as m;
+use peitho_core::keyx::test_support::edit_probe_json;
 use peitho_core::pptx::{
     capture::CapturePlan, design::Typeface, measure::validate_measurement,
     test_support::CapturePlanTestExt, ImageBytes,
@@ -14,6 +15,13 @@ pub const DEFAULT_NOTE_STYLE_PROBES: [&str; 4] = [
     "n10-default-no-list-style-or-level",
     "n11-default-contents-only",
     "n12-default-inline-empty-style",
+];
+
+pub const NOTE_SEPARATOR_PROBES: [&str; 4] = [
+    "n13-raw-u2028-in-note-run",
+    "n14-raw-u000b-in-note-run",
+    "n15-u0001-and-u007f-in-note",
+    "n16-production-u2028-two-paragraphs",
 ];
 
 const LAYOUT: &str = r#"<section><slot name="title" accepts="inline" arity="1"></slot><slot name="body" accepts="blocks" arity="0..*"></slot></section>"#;
@@ -49,8 +57,12 @@ fn capture(source: &str, pages: Vec<Value>) -> Result<NotesFixture> {
 }
 
 fn page(key: &str, step: usize, body: Vec<Value>) -> Value {
+    titled_page(key, key, step, body)
+}
+
+fn titled_page(key: &str, title: &str, step: usize, body: Vec<Value>) -> Value {
     json!({"key":key,"step":step,"pageNumber":null,"rootStyle":m::root_style(),
-        "slots":[m::slot("title",vec![m::fragment("title:0",m::text(key))]),
+        "slots":[m::slot("title",vec![m::fragment("title:0",m::text(title))]),
         m::slot("body",body)]})
 }
 
@@ -103,6 +115,18 @@ fn notes_fixture_with_notes(include_notes: bool) -> Result<NotesFixture> {
         pages.push(page("reveal", step, body));
     }
     pages.push(page("last", 0, vec![]));
+    source.push_str(
+        "\n---\n\n<!-- {\"key\":\"notes-with-separators\"} -->\n# notes with separators\n",
+    );
+    if include_notes {
+        source.push_str("\n<!--A\u{2028}B-->\n");
+    }
+    pages.push(titled_page(
+        "notes-with-separators",
+        "notes with separators",
+        0,
+        vec![],
+    ));
     capture(&source, pages)
 }
 
@@ -111,105 +135,111 @@ pub fn notes_package() -> Result<ProbeOutput> {
 }
 
 pub fn note_text_package(note: &str) -> Result<ProbeOutput> {
-    let source =
-        format!("<!-- {{\"key\":\"note-audit\"}} -->\n# note-audit\n\n<!--start{note}end-->\n");
-    let fixture = capture(&source, vec![page("note-audit", 0, vec![])])?;
+    note_package("note-audit", &format!("start{note}end"))
+}
+
+fn note_package(key: &str, note: &str) -> Result<ProbeOutput> {
+    let source = format!("<!-- {{\"key\":\"{key}\"}} -->\n# {key}\n\n<!--{note}-->\n");
+    let fixture = capture(&source, vec![page(key, 0, vec![])])?;
     text_package_from(&fixture.images)
 }
 
 /// Append controls without rewriting any earlier slide, layout or preset.
 pub fn append_note_probes(bytes: &[u8]) -> Result<Vec<u8>> {
     let controls = KeyxPackage::read(&peitho_core::keyx::test_support::note_property_probe()?)?;
-    let mut archive = ZipArchive::new(Cursor::new(bytes))?;
-    let mut main: Value = serde_json::from_reader(archive.by_name("main.json")?)?;
-    let mut presets: Value = serde_json::from_reader(archive.by_name("presets.json")?)?;
-    let template = main["slides"][159]["contents"][0].clone();
-    for (index, name) in NOTE_PROBES.into_iter().enumerate() {
-        let mut label = template.clone();
-        label["object"]["textbox"]["text"]["paragraphs"][0]["contents"][0]["run"]["string"] =
-            json!(name);
-        let mut note = controls.main["slides"][index]["note"].clone();
-        import_presets(&mut note, &controls, &mut presets, "text-probe-notes-")?;
-        main["slides"].as_array_mut().unwrap().push(json!({
-            "identifier":format!("notes-probe-slide-{}",170+index),
-            "layout":"background-probe-solid-layout","contents":[label],"note":note,
-        }));
-    }
-    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
-    for index in 0..archive.len() {
-        let entry = archive.by_index(index)?;
-        let document = match entry.name() {
-            "main.json" => Some(&main),
-            "presets.json" => Some(&presets),
-            _ => None,
-        };
-        if let Some(document) = document {
-            zip.start_file(
-                entry.name(),
-                SimpleFileOptions::default()
-                    .compression_method(entry.compression())
-                    .last_modified_time(entry.last_modified().unwrap_or_default())
-                    .unix_permissions(entry.unix_mode().unwrap_or(0o644)),
-            )?;
-            serde_json::to_writer(&mut zip, document)?;
-        } else {
-            zip.raw_copy_file(entry)?;
+    edit_probe_json(bytes, |main, presets| {
+        let template = main["slides"][159]["contents"][0].clone();
+        for (index, name) in NOTE_PROBES.into_iter().enumerate() {
+            let mut label = template.clone();
+            label["object"]["textbox"]["text"]["paragraphs"][0]["contents"][0]["run"]["string"] =
+                json!(name);
+            let mut note = controls.main["slides"][index]["note"].clone();
+            import_presets(&mut note, &controls, presets, "text-probe-notes-")?;
+            main["slides"].as_array_mut().unwrap().push(json!({
+                "identifier":format!("notes-probe-slide-{}",170+index),
+                "layout":"background-probe-solid-layout","contents":[label],"note":note,
+            }));
         }
-    }
-    Ok(zip.finish()?.into_inner())
+        Ok(())
+    })
 }
 
 /// Slide.note documents that omitting Paragraph.style inherits Presenter Notes.
-/// Text has no note-level/default style field, so there is no slide 182 probe.
+/// Text has no note-level/default style field, so there is no control for it.
 pub fn append_default_note_style_probes(bytes: &[u8]) -> Result<Vec<u8>> {
-    let mut archive = ZipArchive::new(Cursor::new(bytes))?;
-    let mut main: Value = serde_json::from_reader(archive.by_name("main.json")?)?;
-    let template = main["slides"][169].clone();
-    for (index, name) in DEFAULT_NOTE_STYLE_PROBES.into_iter().enumerate() {
-        let mut slide = template.clone();
-        slide["identifier"] = json!(format!("notes-probe-slide-{}", 178 + index));
-        slide["contents"][0]["object"]["textbox"]["text"]["paragraphs"][0]["contents"][0]["run"]
-            ["string"] = json!(name);
-        let paragraph = &mut slide["note"]["paragraphs"][0];
-        paragraph["contents"][0]["run"]["string"] = json!("Default style probe 日本語");
-        let fields = paragraph.as_object_mut().unwrap();
-        match index {
-            0 => {
-                fields.remove("style");
+    edit_probe_json(bytes, |main, _| {
+        let template = main["slides"][169].clone();
+        for (index, name) in DEFAULT_NOTE_STYLE_PROBES.into_iter().enumerate() {
+            let mut slide = template.clone();
+            slide["identifier"] = json!(format!("notes-probe-slide-{}", 178 + index));
+            slide["contents"][0]["object"]["textbox"]["text"]["paragraphs"][0]["contents"][0]
+                ["run"]["string"] = json!(name);
+            let paragraph = &mut slide["note"]["paragraphs"][0];
+            paragraph["contents"][0]["run"]["string"] = json!("Default style probe 日本語");
+            let fields = paragraph.as_object_mut().unwrap();
+            match index {
+                0 => {
+                    fields.remove("style");
+                }
+                1 => {
+                    fields.remove("list_style");
+                    fields.remove("list_level");
+                }
+                2 => {
+                    fields.remove("style");
+                    fields.remove("list_style");
+                    fields.remove("list_level");
+                }
+                3 => {
+                    // Paragraph.style is ParagraphProperties itself, not a wrapper
+                    // with a nested `properties` key.
+                    fields.insert("style".into(), json!({}));
+                }
+                _ => unreachable!("four default note style probes"),
             }
-            1 => {
-                fields.remove("list_style");
-                fields.remove("list_level");
-            }
-            2 => {
-                fields.remove("style");
-                fields.remove("list_style");
-                fields.remove("list_level");
-            }
-            3 => {
-                // Paragraph.style is ParagraphProperties itself, not a wrapper
-                // with a nested `properties` key.
-                fields.insert("style".into(), json!({}));
-            }
-            _ => unreachable!("four default note style probes"),
+            main["slides"].as_array_mut().unwrap().push(slide);
         }
-        main["slides"].as_array_mut().unwrap().push(slide);
-    }
-    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
-    for index in 0..archive.len() {
-        let entry = archive.by_index(index)?;
-        if entry.name() == "main.json" {
-            zip.start_file(
-                entry.name(),
-                SimpleFileOptions::default()
-                    .compression_method(entry.compression())
-                    .last_modified_time(entry.last_modified().unwrap_or_default())
-                    .unix_permissions(entry.unix_mode().unwrap_or(0o644)),
-            )?;
-            serde_json::to_writer(&mut zip, &main)?;
-        } else {
-            zip.raw_copy_file(entry)?;
+        Ok(())
+    })
+}
+
+/// Raw separator runs are probe-only; slide 185 comes through the public parser
+/// and production note emitter. Rebase its list reference onto the existing
+/// identical no-label preset so every non-main ZIP entry stays untouched.
+pub fn append_note_separator_probes(bytes: &[u8]) -> Result<Vec<u8>> {
+    let production =
+        KeyxPackage::read(&note_package(NOTE_SEPARATOR_PROBES[3], "A\u{2028}B")?.bytes)?;
+    edit_probe_json(bytes, |main, presets| {
+        let template = main["slides"][177].clone();
+        let list_style = &template["note"]["paragraphs"][0]["list_style"];
+        let preset = presets
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|preset| preset["identifier"] == list_style["preset_identifier"])
+            .unwrap();
+        let mut split_note = production.main["slides"][0]["note"].clone();
+        for paragraph in split_note["paragraphs"].as_array_mut().unwrap() {
+            let id = paragraph["list_style"]["preset_identifier"]
+                .as_str()
+                .unwrap();
+            assert_eq!(production.preset_properties(id)?, &preset["properties"]);
+            paragraph["list_style"] = list_style.clone();
         }
-    }
-    Ok(zip.finish()?.into_inner())
+        for (index, name) in NOTE_SEPARATOR_PROBES.into_iter().enumerate() {
+            let mut slide = template.clone();
+            slide["identifier"] = json!(format!("notes-probe-slide-{}", 182 + index));
+            slide["contents"][0]["object"]["textbox"]["text"]["paragraphs"][0]["contents"][0]
+                ["run"]["string"] = json!(name);
+            if index < 3 {
+                // Deliberately bypass splitting to measure Keynote's raw runs.
+                slide["note"]["paragraphs"][0]["contents"][0]["run"]["string"] =
+                    json!(["A\u{2028}B", "A\u{000B}B", "A\u{0001}B\u{007F}C"][index]);
+            } else {
+                slide["note"] = split_note.clone();
+            }
+            main["slides"].as_array_mut().unwrap().push(slide);
+        }
+        Ok(())
+    })
 }

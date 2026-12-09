@@ -60,8 +60,9 @@ pub fn notes_json(notes: &Notes) -> Result<String> {
 ///
 /// `pptx/slide.rs` still carries its own inline copy because that file is under
 /// the PowerPoint attestation. Replace that copy with this function the next
-/// time the attested files change. The parity test drives the real PPTX emitter
-/// to keep the two implementations from drifting silently.
+/// time the attested files change. The parity test covers LF, lone CR and
+/// blank/trailing paragraphs through the real PPTX emitter. CRLF is normalised
+/// upstream and is covered only by this function's own unit test.
 pub(crate) fn paragraphs(note: &str) -> Vec<String> {
     note.replace("\r\n", "\n")
         .replace('\r', "\n")

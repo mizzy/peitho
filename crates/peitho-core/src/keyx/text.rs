@@ -28,7 +28,8 @@ use super::{
 // LF and vertical tab start paragraphs and reapply space-before.
 const KEYNOTE_LINE_BREAK: &str = "\u{2028}";
 
-// Only break_before may produce U+2028; FF and NEL remain unmeasured separators.
+// Content runs reserve U+2028 for break_before; FF and NEL remain unmeasured.
+// Unstyled notes split at every separator in this same audit definition.
 const UNSUPPORTED_RUN_SEPARATORS: [char; 7] = [
     '\n', '\r', '\u{000B}', '\u{000C}', '\u{0085}', '\u{2028}', '\u{2029}',
 ];
@@ -162,7 +163,7 @@ impl<'package> NotePresets<'package> {
     }
 }
 
-/// Constructible only by the audited notes emitter, never from arbitrary text.
+/// Constructible only by the notes emitter, after splitting audited separators.
 #[derive(Serialize)]
 pub(super) struct Note<'package> {
     paragraphs: Vec<NoteParagraph<'package>>,
@@ -180,24 +181,21 @@ pub(super) fn emit_note<'package>(
     package: &mut Registrations<'package>,
     presets: &mut Option<NotePresets<'package>>,
     note: &str,
-    location: &MeasurementLocation,
-) -> Result<Note<'package>, UnsupportedContent> {
-    let contents = crate::notes::paragraphs(note)
-        .into_iter()
-        .map(|line| {
-            plain_contents(line).map_err(|error| UnsupportedContent {
-                location: location.clone(),
-                content: error.to_string(),
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+) -> Note<'package> {
     let presets = presets.get_or_insert_with(|| NotePresets::register(package));
-    Ok(Note {
-        paragraphs: contents
-            .into_iter()
-            .map(|contents| NoteParagraph::new(presets, contents))
-            .collect(),
-    })
+    let mut paragraphs = Vec::new();
+    for line in crate::notes::paragraphs(note) {
+        // Notes carry no paragraph style, so every separator can become a
+        // paragraph boundary without losing formatting. str::split retains
+        // leading, adjacent and trailing empty paragraphs.
+        for text in line.split(UNSUPPORTED_RUN_SEPARATORS) {
+            paragraphs.push(NoteParagraph::new(
+                presets,
+                RunContents::unstyled(text.to_owned()),
+            ));
+        }
+    }
+    Note { paragraphs }
 }
 
 enum TextDefaults {
@@ -882,6 +880,13 @@ struct TextRun<'package> {
 pub(super) struct RunContents<'package>(Vec<Constituent<'package>>);
 
 impl RunContents<'_> {
+    fn unstyled(text: String) -> Self {
+        Self(vec![Constituent::Run(TextRun {
+            string: text,
+            style: None,
+        })])
+    }
+
     pub(super) fn plain_value(&self) -> String {
         self.0
             .iter()
@@ -904,16 +909,13 @@ pub(super) fn layout_prompt<'package>(
     Ok(Text::from_layout_prompt(preset, contents))
 }
 
-/// Unstyled notes and prompts use the same literal-text audit as content runs.
+/// Prompts use the same literal-text audit as content runs.
 fn plain_contents<'package>(text: String) -> Result<RunContents<'package>, InvalidValue> {
     audit_string(&text).map_err(InvalidValue::new)?;
-    Ok(RunContents(vec![Constituent::Run(TextRun {
-        string: text,
-        style: None,
-    })]))
+    Ok(RunContents::unstyled(text))
 }
 
-/// Slot runs, cell runs, notes and prompts share the same literal-text audit.
+/// Slot runs, cell runs and prompts share the separators split by notes.
 fn audit_string(text: &str) -> Result<(), &'static str> {
     if text.contains(UNSUPPORTED_RUN_SEPARATORS) {
         Err("paragraph breaks or literal line separators in run text")
@@ -932,10 +934,7 @@ pub(super) fn literal_contents<'package>(
 /// Measurement controls intentionally exercise unmeasured text strings.
 #[cfg(feature = "keyx-test-support")]
 pub(super) fn probe_contents<'package>(text: String) -> RunContents<'package> {
-    RunContents(vec![Constituent::Run(TextRun {
-        string: text,
-        style: None,
-    })])
+    RunContents::unstyled(text)
 }
 
 /// Only run emission can construct this styled, separator-free text piece.
