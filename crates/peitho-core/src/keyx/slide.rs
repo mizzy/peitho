@@ -19,7 +19,7 @@ use super::{
     media::ImageMediaError,
     model::{
         CharacterFill, Color, FramePt, InvalidValue, PaintShape, Picture, PictureEffects, RgbColor,
-        ShapePath, SlideBackground, Stroke, Table, TableCell, Text,
+        ShapePath, Stroke, Table, TableCell, Text,
     },
     package::{MediaKind, Package, PackageError, PlaceholderRef, SlideWriter},
     text::{self, TextPresets, UnsupportedContent},
@@ -232,9 +232,7 @@ impl<'design, 'package> DeckEmitter<'design, 'package> {
         self.package
             .with_slide(layout.reference(), |registrations, slide| {
                 if let Some(png) = page.background() {
-                    slide.set_background(SlideBackground::image(
-                        registrations.add_png_resource(png),
-                    ));
+                    slide.set_background(registrations.add_png_resource(png));
                 }
                 let mut objects = Vec::new();
                 for (slot, group) in audited.into_groups(slide) {
@@ -490,7 +488,7 @@ fn fill_object<'package>(
 
 #[cfg(test)]
 mod tests {
-    use super::super::model::{ParagraphStyle, SizePt, TextLayout};
+    use super::super::model::{ParagraphStyle, SizePt, SlideBackground, TextLayout};
     use super::*;
 
     #[test]
@@ -504,8 +502,9 @@ mod tests {
             line: Some(12),
         };
         Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut package| {
-            let first = package.add_layout("first").unwrap();
-            let other = package.add_layout("other").unwrap();
+            let background = || SlideBackground::solid(RgbColor::new(1.0, 1.0, 1.0).unwrap());
+            let first = package.add_layout("first", background()).unwrap();
+            let other = package.add_layout("other", background()).unwrap();
             let data = package
                 .add_data_resource(MediaKind::Png, Vec::new())
                 .picture();

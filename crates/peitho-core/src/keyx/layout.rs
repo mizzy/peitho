@@ -127,7 +127,6 @@ impl<'package> LayoutBindings<'package> {
     ) -> Result<Self, LayoutError> {
         let mut layouts = Vec::new();
         for (source_id, layout) in design.identified_layouts() {
-            let reference = package.add_layout(layout.name().as_str())?;
             // Derivation has already voted by decoded pixels. Carry its exact
             // chosen bytes; no PNG means the existing theme's light1 colour.
             let background = match layout.background_png() {
@@ -136,7 +135,7 @@ impl<'package> LayoutBindings<'package> {
                     design.theme().colors.light1.into(),
                 )),
             };
-            package.set_layout_background(reference, background)?;
+            let reference = package.add_layout(layout.name().as_str(), background)?;
             let mut placeholders = Vec::new();
             let mut text_presets = Vec::new();
             let mut has_body = false;

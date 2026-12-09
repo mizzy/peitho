@@ -38,7 +38,7 @@ pub fn minimal_title_package() -> Result<Vec<u8>> {
             RgbColor::new(0.09, 0.09, 0.09)?,
         )?);
         let textbox = p.add_textbox_preset(paragraph, TextLayout::new(0.0, false)?);
-        let layout = p.add_layout("minimal")?;
+        let layout = p.add_probe_layout("minimal")?;
         let title =
             p.add_title_placeholder(layout, textbox, FramePt::new(54.0, 48.0, 852.0, 44.0)?)?;
         p.add_slide(layout)?.fill_text(title, "Title")?;

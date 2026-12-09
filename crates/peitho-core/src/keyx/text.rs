@@ -1076,13 +1076,18 @@ mod tests {
 
     #[test]
     fn keyx_text_cannot_fill_another_presets_placeholder() {
-        use super::super::model::{FramePt, SizePt};
+        use super::super::model::{FramePt, SizePt, SlideBackground};
         Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut package| {
             let first = TextPresets::root(package.registrations(), &base_style());
             let second = TextPresets::root(package.registrations(), &base_style());
             let first_box = first.textbox(package.registrations());
             let second_box = second.textbox(package.registrations());
-            let layout = package.add_layout("binding").unwrap();
+            let layout = package
+                .add_layout(
+                    "binding",
+                    SlideBackground::solid(RgbColor::new(1.0, 1.0, 1.0).unwrap()),
+                )
+                .unwrap();
             let placeholder = package
                 .add_title_placeholder(
                     layout,

@@ -7,7 +7,7 @@
 //! ```
 //! use peitho_core::keyx::test_support::{Package, SizePt};
 //! let bytes = Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
-//!     let layout = p.add_layout("minimal").unwrap();
+//!     let layout = p.add_probe_layout("minimal").unwrap();
 //!     p.add_slide(layout)?;
 //!     p.finish()
 //! }).unwrap();
@@ -20,7 +20,7 @@
 //! use peitho_core::keyx::test_support::{Package, SizePt};
 //! let size = SizePt::new(960.0, 540.0).unwrap();
 //! Package::build(size, |mut first| {
-//!     let foreign = first.add_layout("first").unwrap();
+//!     let foreign = first.add_probe_layout("first").unwrap();
 //!     Package::build(size, |mut second| {
 //!         second.add_slide(foreign).unwrap();
 //!     });
@@ -60,11 +60,10 @@ pub fn background_property_probe(
     Package::build(SizePt::new(960.0, 540.0)?, |mut package| {
         let [normal, alternate, large, small] =
             pngs.map(|png| package.registrations().add_png_resource(&png));
-        let image_layout = package.add_layout("background-image-probe")?;
-        package.set_layout_background(image_layout, SlideBackground::image(normal))?;
-        let solid_layout = package.add_layout("background-solid-probe")?;
-        package.set_layout_background(
-            solid_layout,
+        let image_layout =
+            package.add_layout("background-image-probe", SlideBackground::image(normal))?;
+        let solid_layout = package.add_layout(
+            "background-solid-probe",
             SlideBackground::solid(RgbColor::new(0.2, 0.4, 0.6)?),
         )?;
         for index in 0..10 {
@@ -75,11 +74,11 @@ pub fn background_property_probe(
             })?;
             match index {
                 0 | 2 => {}
-                1 => slide.set_background(SlideBackground::image(alternate)),
-                3 => slide.set_background(SlideBackground::solid(RgbColor::new(0.9, 0.6, 0.2)?)),
-                4..=7 => slide.set_background(SlideBackground::image(normal)),
-                8 => slide.set_background(SlideBackground::image(large)),
-                9 => slide.set_background(SlideBackground::image(small)),
+                1 => slide.set_background(alternate),
+                3 => slide.set_solid_background_for_probe(RgbColor::new(0.9, 0.6, 0.2)?),
+                4..=7 => slide.set_background(normal),
+                8 => slide.set_background(large),
+                9 => slide.set_background(small),
                 _ => unreachable!("ten background controls"),
             }
         }
@@ -108,7 +107,7 @@ pub fn decimal_paren_right_number_format() -> serde_json::Value {
 /// Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
 ///     let paragraph = p.add_paragraph_preset(ParagraphStyle::default());
 ///     let textbox = p.add_textbox_preset(paragraph, TextLayout::measured());
-///     let layout = p.add_layout("scoped").unwrap();
+///     let layout = p.add_probe_layout("scoped").unwrap();
 ///     let title = p.add_title_placeholder(layout, textbox, FramePt::new(10.0, 20.0, 300.0, 80.0).unwrap()).unwrap();
 ///     with_slide(&mut p, layout, |registrations, slide| {
 ///         let paragraph = registrations.add_paragraph_preset(ParagraphStyle::default());
@@ -124,9 +123,9 @@ pub fn decimal_paren_right_number_format() -> serde_json::Value {
 /// ```compile_fail
 /// use peitho_core::keyx::test_support::{with_slide, Package, PackageError, SizePt};
 /// Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
-///     let layout = p.add_layout("scoped").unwrap();
+///     let layout = p.add_probe_layout("scoped").unwrap();
 ///     with_slide(&mut p, layout, |registrations, _| {
-///         registrations.add_layout("late")?;
+///         registrations.add_probe_layout("late")?;
 ///         Ok::<_, PackageError>(())
 ///     }).unwrap();
 /// });
@@ -137,7 +136,7 @@ pub fn decimal_paren_right_number_format() -> serde_json::Value {
 /// ```compile_fail
 /// use peitho_core::keyx::test_support::{with_slide, Package, PackageError, SizePt, ParagraphStyle, TextLayout, FramePt};
 /// Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
-///     let layout = p.add_layout("scoped").unwrap();
+///     let layout = p.add_probe_layout("scoped").unwrap();
 ///     with_slide(&mut p, layout, |registrations, _| {
 ///         let paragraph = registrations.add_paragraph_preset(ParagraphStyle::default());
 ///         let textbox = registrations.add_textbox_preset(paragraph, TextLayout::measured());
@@ -152,7 +151,7 @@ pub fn decimal_paren_right_number_format() -> serde_json::Value {
 /// ```compile_fail
 /// use peitho_core::keyx::test_support::{with_slide, Package, PackageError, SizePt};
 /// Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
-///     let layout = p.add_layout("scoped").unwrap();
+///     let layout = p.add_probe_layout("scoped").unwrap();
 ///     with_slide(&mut p, layout, |registrations, _| {
 ///         registrations.add_slide(layout)?;
 ///         Ok::<_, PackageError>(())
@@ -165,7 +164,7 @@ pub fn decimal_paren_right_number_format() -> serde_json::Value {
 /// ```compile_fail
 /// use peitho_core::keyx::test_support::{with_slide, Package, PackageError, SizePt};
 /// Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
-///     let layout = p.add_layout("scoped").unwrap();
+///     let layout = p.add_probe_layout("scoped").unwrap();
 ///     with_slide(&mut p, layout, |registrations, _| {
 ///         with_slide(registrations, layout, |_, _| Ok::<_, PackageError>(()))
 ///     }).unwrap();
@@ -336,7 +335,7 @@ pub fn table_property_probe() -> Result<Vec<u8>, ProbeError> {
                     vec![120.0, 200.0, 80.0],
                     rows,
                 )?;
-                let layout = package.add_layout(name)?;
+                let layout = package.add_probe_layout(name)?;
                 let mut slide = package.add_slide(layout)?;
                 slide.add_textbox(
                     FramePt::new(54.0, 30.0, 852.0, 30.0)?,
@@ -922,7 +921,7 @@ pub fn text_property_probe() -> Result<Vec<u8>, ProbeError> {
                     paragraph,
                     TextLayout::with_edges(case.padding, case.shrink)?,
                 );
-                let layout = package.add_layout(case.name)?;
+                let layout = package.add_probe_layout(case.name)?;
                 let frame =
                     case.layout_frame
                         .unwrap_or(FramePt::new(54.0, 96.0, case.width, case.height)?);

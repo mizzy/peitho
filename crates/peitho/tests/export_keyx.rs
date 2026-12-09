@@ -6315,7 +6315,7 @@ fn keyx_schema_emitted_packages() -> Result<(), Box<dyn Error>> {
         )?);
         let child = p.add_paragraph_preset_with_parent(base, ParagraphStyle::default());
         let textbox = p.add_textbox_preset(child, TextLayout::new(0.0, false)?);
-        let layout = p.add_layout("schema-parent")?;
+        let layout = p.add_probe_layout("schema-parent")?;
         let title =
             p.add_title_placeholder(layout, textbox, FramePt::new(54.0, 48.0, 852.0, 44.0)?)?;
         p.add_slide(layout)?.fill_text(title, "Parent schema")?;
@@ -6561,6 +6561,38 @@ fn keyx_schema_emitted_packages() -> Result<(), Box<dyn Error>> {
         regressions.push("union error dumped the whole large instance".to_owned());
     }
     assert!(regressions.is_empty(), "{}", regressions.join("\n"));
+    Ok(())
+}
+
+#[test]
+fn keyx_emitted_checker_rejects_missing_reference_targets() -> Result<(), Box<dyn Error>> {
+    let bytes = fixtures::layout_binding_package()?.bytes;
+    let schemas = schema::load_pinned()?;
+    KeyxPackage::read(&bytes)?.validate_emitted(&schemas)?;
+    for (pointer, target, message) in [
+        (
+            "/slides/0/contents/0/object/textbox/preset_identifier",
+            "missing-preset",
+            "missing preset target",
+        ),
+        (
+            "/slides/0/layout",
+            "missing-layout",
+            "missing layout target",
+        ),
+    ] {
+        let mut package = KeyxPackage::read(&bytes)?;
+        *package
+            .main
+            .pointer_mut(pointer)
+            .ok_or_else(|| format!("missing emitted reference {pointer}"))? = json!(target);
+        let error = package
+            .validate_emitted(&schemas)
+            .expect_err("strict checker accepted a missing reference target")
+            .to_string();
+        assert!(error.contains(&format!("main.json#{pointer}: ")), "{error}");
+        assert!(error.contains(&format!("{message} {target:?}")), "{error}");
+    }
     Ok(())
 }
 
