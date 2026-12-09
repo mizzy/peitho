@@ -17,7 +17,8 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 #[path = "keyx_totality_fixtures.rs"]
 mod totality;
 pub use totality::{
-    assert_retained_content_accounted_for, expected_keynote_diagnostics, totality_fixture,
+    assert_retained_content_accounted_for, automatic_totality_fixture,
+    expected_keynote_diagnostics, totality_fixture,
 };
 
 #[path = "keyx_script_fixtures.rs"]
@@ -1150,8 +1151,11 @@ pub fn unsupported_text_package(kind: &str) -> Result<ProbeOutput> {
         "highlight" => run["style"]["highlight"] = m::color(255, 255, 0, 0.5),
         "code" => run["text"] = json!("let x = 1;"),
         "run-newline" => run["text"] = json!("Text.\nnext"),
+        "run-carriage-return" => run["text"] = json!("Text.\rnext"),
+        "run-vertical-tab" => run["text"] = json!("Text.\u{000B}next"),
         "run-form-feed" => run["text"] = json!("Text.\u{000C}next"),
         "run-next-line" => run["text"] = json!("Text.\u{0085}next"),
+        "run-paragraph-separator" => run["text"] = json!("Text.\u{2029}next"),
         "run-line-separator" => {
             run["text"] = json!("Text.\u{2028}next");
             run["style"]["highlight"] = m::color(255, 224, 128, 0.5);

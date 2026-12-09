@@ -32,6 +32,35 @@ pub enum KeyxDiagnostic {
 }
 
 impl KeyxDiagnostic {
+    fn from_shared(fact: CaptureDiagnostic) -> Result<Self, KeyxBuildError> {
+        use crate::pptx::capture::DiagnosticKind;
+        // These facts are produced only by the pptx emitter. A new producer
+        // must deliberately decide its Keynote meaning before crossing here.
+        match &fact.kind {
+            DiagnosticKind::AdjacentOrderedLists
+            | DiagnosticKind::ForbiddenXmlCharacters { .. } => {
+                Err(KeyxBuildError::PptxEmitterOnlyDiagnostic {
+                    location: fact.location,
+                    kind: Box::new(fact.kind),
+                })
+            }
+            DiagnosticKind::NetworkIdleTimeout { .. }
+            | DiagnosticKind::ListLevelClamped { .. }
+            | DiagnosticKind::UnfilledSlot { .. }
+            | DiagnosticKind::RasterizedFragment { .. }
+            | DiagnosticKind::RasterizedSlot { .. }
+            | DiagnosticKind::HiddenFragment
+            | DiagnosticKind::RasterizedTable { .. }
+            | DiagnosticKind::Decoration { .. }
+            | DiagnosticKind::PlainTextLink { .. }
+            | DiagnosticKind::FontFallback { .. }
+            | DiagnosticKind::FontVariant { .. }
+            | DiagnosticKind::CustomFont { .. }
+            | DiagnosticKind::PrivateSystemFont { .. }
+            | DiagnosticKind::MissingPageNumber { .. } => Ok(Self::Shared(fact)),
+        }
+    }
+
     pub fn location(&self) -> &MeasurementLocation {
         match self {
             Self::Shared(fact) => &fact.location,
@@ -59,14 +88,40 @@ pub struct KeyxOutput {
 /// hidden-content notes without measuring or classifying content again.
 pub fn build(images: &ImageBytes) -> Result<KeyxOutput, KeyxBuildError> {
     let (bytes, shared, keynote) = slide::DeckEmitter::emit_all(images)?;
-    Ok(KeyxOutput {
-        bytes,
-        diagnostics: shared
-            .into_iter()
-            .map(KeyxDiagnostic::Shared)
-            .chain(keynote.into_iter().map(KeyxDiagnostic::Keynote))
-            .collect(),
-    })
+    let mut diagnostics = shared
+        .into_iter()
+        .map(KeyxDiagnostic::from_shared)
+        .collect::<Result<Vec<_>, _>>()?;
+    diagnostics.extend(keynote.into_iter().map(KeyxDiagnostic::Keynote));
+    Ok(KeyxOutput { bytes, diagnostics })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pptx::capture::DiagnosticKind;
+
+    #[test]
+    fn keyx_rejects_pptx_emitter_only_facts_at_the_shared_boundary() {
+        for kind in [
+            DiagnosticKind::AdjacentOrderedLists,
+            DiagnosticKind::ForbiddenXmlCharacters {
+                characters: vec!['\u{000B}'],
+            },
+        ] {
+            let fact = CaptureDiagnostic {
+                location: MeasurementLocation::Deck,
+                kind: kind.clone(),
+            };
+            let error = KeyxDiagnostic::from_shared(fact)
+                .expect_err("an emitter-only fact crossed the Keynote boundary");
+            assert!(
+                matches!(&error, KeyxBuildError::PptxEmitterOnlyDiagnostic { kind: actual, location: MeasurementLocation::Deck } if actual.as_ref() == &kind)
+            );
+            assert!(error.to_string().contains(&format!("{kind:?}")));
+            assert!(error.to_string().contains("internal error"));
+        }
+    }
 }
 
 #[cfg(feature = "keyx-test-support")]

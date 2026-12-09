@@ -22,6 +22,7 @@ use super::{
 pub enum LayoutError {
     Package(PackageError),
     MissingPlaceholder { location: MeasurementLocation },
+    MissingPictureSample { layout: String, slot: String },
 }
 
 impl fmt::Display for LayoutError {
@@ -32,6 +33,10 @@ impl fmt::Display for LayoutError {
                 f,
                 "{location}: content has no placeholder in the attached layout"
             ),
+            Self::MissingPictureSample { layout, slot } => write!(
+                f,
+                "internal error: layout {layout:?}, slot {slot:?}: no picture-placeholder sample"
+            ),
         }
     }
 }
@@ -40,7 +45,7 @@ impl std::error::Error for LayoutError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Package(error) => Some(error),
-            Self::MissingPlaceholder { .. } => None,
+            Self::MissingPlaceholder { .. } | Self::MissingPictureSample { .. } => None,
         }
     }
 }
@@ -166,12 +171,9 @@ impl<'package> LayoutBindings<'package> {
                                 }?;
                                 Some(Picture::new(frame, data.picture()))
                             })
-                            .ok_or_else(|| LayoutError::MissingPlaceholder {
-                                location: MeasurementLocation::Slot {
-                                    key: layout.name().as_str().into(),
-                                    step: 0,
-                                    slot: tag.into(),
-                                },
+                            .ok_or_else(|| LayoutError::MissingPictureSample {
+                                layout: layout.name().as_str().into(),
+                                slot: tag.into(),
                             })?;
                         // Measurement 3: the sample only supplies the layout
                         // frame and resource. Crop/radius masks live on each
@@ -355,6 +357,47 @@ mod tests {
         }
         assert!(main["slides"][0].get("background").is_none());
         assert_eq!(archive.len(), 3, "solid backgrounds register no media");
+    }
+
+    #[test]
+    fn keyx_missing_picture_sample_names_the_layout_and_slot() {
+        let base = empty_design();
+        let layout = LayoutInput::new(
+            Name::new("picture-layout").unwrap(),
+            None,
+            vec![PlaceholderInput {
+                name: Name::new("image").unwrap(),
+                frame: Rect::from_px(crate::pptx::measure::Rect {
+                    x: 10.0,
+                    y: 20.0,
+                    w: 100.0,
+                    h: 50.0,
+                })
+                .unwrap(),
+                content: PlaceholderContent::Picture,
+            }],
+            None,
+        )
+        .unwrap();
+        let design = DesignInput::new(
+            base.slide_size(),
+            base.theme().clone(),
+            base.root_style().clone(),
+            base.title_style().clone(),
+            layout,
+            vec![],
+        )
+        .unwrap();
+        Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut package| {
+            let error = match LayoutBindings::register(&mut package, &design, &[]) {
+                Err(error) => error,
+                Ok(_) => panic!("registered a picture placeholder without a sample"),
+            };
+            assert_eq!(
+                error.to_string(),
+                "internal error: layout \"picture-layout\", slot \"image\": no picture-placeholder sample"
+            );
+        });
     }
 
     #[test]

@@ -33,8 +33,9 @@ use super::{
 // LF and vertical tab start paragraphs and reapply space-before.
 const KEYNOTE_LINE_BREAK: &str = "\u{2028}";
 
-// Content runs reserve U+2028 for break_before; FF and NEL remain unmeasured.
-// Unstyled notes split at every separator in this same audit definition.
+// peitho rejects these seven characters inside content runs and reserves U+2028
+// for counted break_before. Only LF, VT and U+2028 have measured break behavior;
+// unstyled notes split at all seven as peitho's own separator policy.
 const UNSUPPORTED_RUN_SEPARATORS: [char; 7] = [
     '\n', '\r', '\u{000B}', '\u{000C}', '\u{0085}', '\u{2028}', '\u{2029}',
 ];
@@ -752,7 +753,7 @@ struct AuditedRuns<'text> {
 
 /// Check the inherited style and every run before granting access to emission.
 /// The sealed types have private fields: list every new text accessor here.
-/// Page-wide fragment paint and code checks belong to audit_page.
+/// Page-wide fragment paint checks belong to audit_page; code uses this run audit.
 fn ensure_supported<'text>(
     runs: &'text [RunOverrides],
     base: &'text TextStyle,
@@ -787,7 +788,7 @@ fn ensure_supported<'text>(
             .find(|c| UNSUPPORTED_RUN_SEPARATORS.contains(c))
         {
             return Err(reject(&format!(
-                "run text contains U+{:04X}; Keynote would read it as a line or paragraph break; remove it from the Markdown",
+                "text contains U+{:04X}, which cannot be written inside Keynote text; remove it from the Markdown",
                 u32::from(character),
             )));
         }
@@ -797,7 +798,7 @@ fn ensure_supported<'text>(
     Ok(AuditedRuns { runs, base })
 }
 
-/// A page whose every fragment passed the paint/code audit, including groups
+/// A page whose every fragment passed the paint audit, including groups
 /// that a content emitter can skip. Only audit_page can construct this wrapper.
 pub(super) struct AuditedPage<'page, I> {
     page: &'page PageOverrides<I>,
@@ -1211,7 +1212,6 @@ pub(super) fn emit_cell<'package>(
     location: &MeasurementLocation,
     diagnostics: &mut Vec<CaptureDiagnostic>,
 ) -> Result<super::model::CellText<'package>, UnsupportedContent> {
-    ensure_supported(&[], presets.defaults.first(), location)?;
     let paragraphs = emit_paragraphs(
         package,
         presets,

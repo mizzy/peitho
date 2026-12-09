@@ -182,17 +182,27 @@ fn render_shared_diagnostic(
                 format!("in-flight URLs: {}", in_flight_urls.iter().take(3)
                     .map(|url| format!("{url:?}")).collect::<Vec<_>>().join(", "))
             };
-            let export = match format { ExportFormat::PowerPoint => "PPTX", ExportFormat::Keynote => "Keynote .keyx" };
-            format!("{export} network activity did not stop within {} seconds; {pending}; continuing with page measurement", budget.as_secs_f64())
+            match format {
+                ExportFormat::PowerPoint => format!("PPTX network activity did not stop within {} seconds; {pending}; continuing with page measurement", budget.as_secs_f64()),
+                ExportFormat::Keynote => format!("network activity did not stop within {} seconds before the Keynote export measured the page; {pending}; continuing with page measurement", budget.as_secs_f64()),
+            }
         }
+        // keyx::build rejects these two emitter-only facts at its shared boundary.
         DiagnosticKind::AdjacentOrderedLists => match format {
             ExportFormat::PowerPoint => "adjacent ordered lists are numbered as one list in PowerPoint",
-            ExportFormat::Keynote => "adjacent ordered lists were written with explicit item numbers",
+            ExportFormat::Keynote => "adjacent ordered lists occur in the source",
         }.into(),
-        DiagnosticKind::ListLevelClamped { .. } => "list nesting exceeds nine levels; nesting and numbering beyond level nine are flattened".into(),
+        DiagnosticKind::ListLevelClamped { .. } => match format {
+            ExportFormat::PowerPoint => "list nesting exceeds nine levels; nesting and numbering beyond level nine are flattened",
+            ExportFormat::Keynote => "list levels deeper than nine were written at level nine",
+        }.into(),
         DiagnosticKind::ForbiddenXmlCharacters { characters } => {
             let characters = characters.iter().map(|c| format!("U+{:04X}", u32::from(*c))).collect::<Vec<_>>().join(", ");
-            format!("removed characters forbidden in XML 1.0: {characters}")
+            match format {
+                ExportFormat::PowerPoint => format!("removed characters forbidden in XML 1.0: {characters}"),
+                // keyx::build rejects this fact; keyx does not remove these characters.
+                ExportFormat::Keynote => format!("text contains {characters}"),
+            }
         }
         DiagnosticKind::UnfilledSlot { layout, slot } => format!("layout {layout:?}, slot {slot:?}: no slide fills this slot; no placeholder is created"),
         DiagnosticKind::RasterizedTable { reason } => {
@@ -266,11 +276,11 @@ fn render_shared_diagnostic(
         }
         DiagnosticKind::CustomFont { family } => match format {
             ExportFormat::PowerPoint => format!("font {family:?} is not embedded; recipients without it will see substitution and different line breaks"),
-            ExportFormat::Keynote => format!("font {family:?} is not embedded in the {}", format.extension()),
+            ExportFormat::Keynote => format!("font {family:?} is not embedded in the {}; Keynote shows a substitute font on a computer without it", format.extension()),
         },
         DiagnosticKind::PrivateSystemFont { family } => match format {
             ExportFormat::PowerPoint => format!("PowerPoint cannot use the system UI font {family:?}; it will substitute it with different widths and line breaks; naming a real font in the theme's font-family avoids this"),
-            ExportFormat::Keynote => format!("system UI font {family:?} is not embedded in the {}; name a portable font in the theme's font-family", format.extension()),
+            ExportFormat::Keynote => format!("private system font family {family:?} was written as is; name a portable font in the theme's font-family"),
         },
         DiagnosticKind::MissingPageNumber { pages, first } => {
             let affected = if *pages == 1 { "page has" } else { "pages have" };
@@ -369,7 +379,7 @@ fn fragment_raster_reason(
                 "its EXIF orientation cannot be safely carried by a native PPTX picture"
             }
             ExportFormat::Keynote => {
-                "its EXIF orientation was sent to browser capture by the shared image classifier"
+                "the image has an EXIF orientation; peitho wrote what the browser drew"
             }
         }
         .into(),
@@ -387,7 +397,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pptx_diagnostic_strings_are_pinned_before_format_parameterization() {
+    fn shared_diagnostic_strings_pin_every_variant_for_both_formats() {
         use peitho_core::pptx::{
             capture::{
                 CaptureDiagnostic, DiagnosticKind, FontScript, FontVariant, PptxDecorationKind,
@@ -399,119 +409,550 @@ mod tests {
                 TableRasterReason,
             },
         };
+        // Each exhaustive match and its fixtures come from the same entries.
+        // Adding an enum variant cannot leave the pin/sweep corpus unchanged.
+        macro_rules! exhaustive {
+            ($ty:ty; $($pattern:pat => $values:expr),+ $(,)?) => {{
+                let cases = [$($values),+].into_iter().flatten().collect::<Vec<_>>();
+                for (kind, _) in &cases {
+                    let kind: &$ty = kind;
+                    match kind { $($pattern => ()),+ }
+                }
+                cases
+            }};
+        }
         let font = |family: &str| ResolvedFont {
             family: Typeface::new(family).unwrap(),
             custom: false,
         };
-        // An exhaustive match makes adding a diagnostic require a wording pin.
-        fn expected(kind: &DiagnosticKind) -> (&'static str, bool) {
-            match kind {
-                DiagnosticKind::NetworkIdleTimeout { .. } => ("PPTX network activity did not stop within 20 seconds; in-flight URLs: \"https://example.test/pending\"; continuing with page measurement", false),
-                DiagnosticKind::AdjacentOrderedLists => ("adjacent ordered lists are numbered as one list in PowerPoint", true),
-                DiagnosticKind::ListLevelClamped { .. } => ("list nesting exceeds nine levels; nesting and numbering beyond level nine are flattened", false),
-                DiagnosticKind::ForbiddenXmlCharacters { .. } => ("removed characters forbidden in XML 1.0: U+000B, U+FFFE", false),
-                DiagnosticKind::UnfilledSlot { .. } => ("layout \"layout\", slot \"aside\": no slide fills this slot; no placeholder is created", false),
-                DiagnosticKind::RasterizedFragment { .. } => ("content was exported as an image because its EXIF orientation cannot be safely carried by a native PPTX picture", false),
-                DiagnosticKind::RasterizedSlot { .. } => ("the whole slot was exported as one image because fragment 'body:1': its EXIF orientation cannot be safely carried by a native PPTX picture", false),
-                DiagnosticKind::HiddenFragment => ("content is hidden by the layout's CSS and was not exported", false),
-                DiagnosticKind::RasterizedTable { .. } => ("table was exported as an image because its cells do not tile the table box", false),
-                DiagnosticKind::Decoration { .. } => ("gradient text remains in the background; editing the text in PowerPoint will not change its visible ink: paint detail", false),
-                DiagnosticKind::PlainTextLink { .. } => ("link \"javascript:alert(1)\" uses a scheme a pptx hyperlink does not support and is kept as plain text", false),
-                DiagnosticKind::FontFallback { .. } => ("East Asian font probe normal 400 for \"Brand, serif\" resolves to \"Actual\"; other glyphs use \"Fallback\"; per-glyph fallback fonts are not written to the pptx; PowerPoint will use the written family there", false),
-                DiagnosticKind::FontVariant { .. } => ("Latin font variant italic 700 for \"Brand, serif\" draws \"Actual\"; this drawn font is not written to the pptx for this variant; PowerPoint will use the written family \"Fallback\" there", false),
-                DiagnosticKind::CustomFont { .. } => ("font \"Custom\" is not embedded; recipients without it will see substitution and different line breaks", true),
-                DiagnosticKind::PrivateSystemFont { .. } => ("PowerPoint cannot use the system UI font \".Private\"; it will substitute it with different widths and line breaks; naming a real font in the theme's font-family avoids this", true),
-                DiagnosticKind::MissingPageNumber { .. } => ("page numbers are enabled but 2 pages have no measured page number, first: slide 'intro' step 1, page number", true),
-            }
-        }
-        fn keynote_expected(kind: &DiagnosticKind) -> &'static str {
-            match kind {
-                DiagnosticKind::NetworkIdleTimeout { .. } => "Keynote .keyx network activity did not stop within 20 seconds; in-flight URLs: \"https://example.test/pending\"; continuing with page measurement",
-                DiagnosticKind::AdjacentOrderedLists => "adjacent ordered lists were written with explicit item numbers",
-                DiagnosticKind::Decoration { .. } => "gradient text ink was written into the captured background image: paint detail",
-                DiagnosticKind::PlainTextLink { .. } => "link \"javascript:alert(1)\" was written as plain text because its scheme is outside peitho's supported hyperlink schemes",
-                DiagnosticKind::FontFallback { .. } => "East Asian font probe normal 400 for \"Brand, serif\" resolves to \"Actual\"; other glyphs use \"Fallback\"; per-glyph fallback fonts are not written to the .keyx",
-                DiagnosticKind::FontVariant { .. } => "Latin font variant italic 700 for \"Brand, serif\" draws \"Actual\"; this drawn font is not written to the .keyx for this variant; peitho wrote family \"Fallback\" with the measured bold and italic flags",
-                DiagnosticKind::CustomFont { .. } => "font \"Custom\" is not embedded in the .keyx",
-                DiagnosticKind::PrivateSystemFont { .. } => "system UI font \".Private\" is not embedded in the .keyx; name a portable font in the theme's font-family",
-                DiagnosticKind::RasterizedFragment { .. } => "content was exported as an image because its EXIF orientation was sent to browser capture by the shared image classifier",
-                DiagnosticKind::RasterizedSlot { .. } => "the whole slot was exported as one image because fragment 'body:1': its EXIF orientation was sent to browser capture by the shared image classifier",
-                DiagnosticKind::ListLevelClamped { .. }
-                | DiagnosticKind::ForbiddenXmlCharacters { .. }
-                | DiagnosticKind::UnfilledSlot { .. }
-                | DiagnosticKind::HiddenFragment
-                | DiagnosticKind::RasterizedTable { .. }
-                | DiagnosticKind::MissingPageNumber { .. } => expected(kind).0,
-            }
-        }
-        let cases = [
-            DiagnosticKind::NetworkIdleTimeout {
-                budget: std::time::Duration::from_secs(20),
-                in_flight_urls: vec!["https://example.test/pending".into()],
-            },
-            DiagnosticKind::AdjacentOrderedLists,
-            DiagnosticKind::ListLevelClamped { list: 9 },
-            DiagnosticKind::ForbiddenXmlCharacters {
-                characters: vec!['\u{b}', '\u{fffe}'],
-            },
-            DiagnosticKind::UnfilledSlot {
-                layout: "layout".into(),
-                slot: "aside".into(),
-            },
-            DiagnosticKind::RasterizedFragment {
-                reason: Some(FragmentRasterReason::ExifOrientation),
-            },
-            DiagnosticKind::RasterizedSlot {
-                reasons: vec![SlotRasterReason {
-                    fragment: "body:1".into(),
-                    reason: FragmentRasterReason::ExifOrientation,
-                }],
-            },
-            DiagnosticKind::HiddenFragment,
-            DiagnosticKind::RasterizedTable {
-                reason: TableRasterReason::NonTilingCells,
-            },
-            DiagnosticKind::Decoration {
-                kind: PptxDecorationKind::ClipText,
-                detail: Some("paint detail".into()),
-            },
-            DiagnosticKind::PlainTextLink {
-                href: "javascript:alert(1)".into(),
-                reason: PlainTextReason::UnsupportedScheme,
-            },
-            DiagnosticKind::FontFallback {
-                css_family: "Brand, serif".into(),
-                script: FontScript::EastAsian,
-                variant: FontVariant::default(),
-                selected: font("Actual"),
-                others: vec![font("Fallback")],
-            },
-            DiagnosticKind::FontVariant {
-                css_family: "Brand, serif".into(),
-                script: FontScript::Latin,
-                variant: FontVariant {
-                    bold: true,
-                    italic: true,
-                },
-                actual: font("Actual"),
-                selected: font("Fallback"),
-            },
-            DiagnosticKind::CustomFont {
-                family: "Custom".into(),
-            },
-            DiagnosticKind::PrivateSystemFont {
-                family: ".Private".into(),
-            },
-            DiagnosticKind::MissingPageNumber {
-                pages: 2,
-                first: MeasurementLocation::PageNumber {
-                    key: "intro".into(),
-                    step: 1,
-                },
-            },
-        ];
-        for kind in cases {
-            let (message, warning) = expected(&kind);
+        // PowerPoint literals below are transcribed from main's labels.rs.
+        // Neither formatter supplies any expected text.
+        let tables = exhaustive! { TableRasterReason;
+            TableRasterReason::NonTilingCells => vec![(TableRasterReason::NonTilingCells, "table was exported as an image because its cells do not tile the table box")],
+            TableRasterReason::ClippedOrTransformed => vec![(TableRasterReason::ClippedOrTransformed, "table was exported as an image because the table is clipped or transformed by CSS")],
+            TableRasterReason::ConflictingCellBorders => vec![(TableRasterReason::ConflictingCellBorders, "table was exported as an image because adjacent cells draw different borders on one edge")],
+            TableRasterReason::SeparateCellBorders => vec![(TableRasterReason::SeparateCellBorders, "table was exported as an image because adjacent cells draw separate borders on one edge")],
+            TableRasterReason::UnsupportedCellBorders => vec![(TableRasterReason::UnsupportedCellBorders, "table was exported as an image because its borders cannot be represented as table cell borders")],
+        };
+        let fragments = exhaustive! { FragmentRasterReason;
+            FragmentRasterReason::EmbeddedElement { .. } => vec![(
+                FragmentRasterReason::EmbeddedElement { tag: "svg".into() },
+                (
+                    "content was exported as an image because it contains an embedded <svg> element",
+                    "content was exported as an image because it contains an embedded <svg> element",
+                    "the whole slot was exported as one image because fragment 'body:1': it contains an embedded <svg> element",
+                    "the whole slot was exported as one image because fragment 'body:1': it contains an embedded <svg> element",
+                ),
+            )],
+            FragmentRasterReason::UnseparableMarkerPaint => vec![(
+                FragmentRasterReason::UnseparableMarkerPaint,
+                (
+                    "content was exported as an image because its retained list marker paint cannot be separated from item text",
+                    "content was exported as an image because its retained list marker paint cannot be separated from item text",
+                    "the whole slot was exported as one image because fragment 'body:1': its retained list marker paint cannot be separated from item text",
+                    "the whole slot was exported as one image because fragment 'body:1': its retained list marker paint cannot be separated from item text",
+                ),
+            )],
+            FragmentRasterReason::NonLeftListMarker => vec![(
+                FragmentRasterReason::NonLeftListMarker,
+                (
+                    "content was exported as an image because a native list marker requires left-aligned paragraph text",
+                    "content was exported as an image because a native list marker requires left-aligned paragraph text",
+                    "the whole slot was exported as one image because fragment 'body:1': a native list marker requires left-aligned paragraph text",
+                    "the whole slot was exported as one image because fragment 'body:1': a native list marker requires left-aligned paragraph text",
+                ),
+            )],
+            FragmentRasterReason::MultipleCellParagraphs => vec![(
+                FragmentRasterReason::MultipleCellParagraphs,
+                (
+                    "content was exported as an image because a table cell contains multiple paragraphs",
+                    "content was exported as an image because a table cell contains multiple paragraphs",
+                    "the whole slot was exported as one image because fragment 'body:1': a table cell contains multiple paragraphs",
+                    "the whole slot was exported as one image because fragment 'body:1': a table cell contains multiple paragraphs",
+                ),
+            )],
+            FragmentRasterReason::TextLeavingCell => vec![(
+                FragmentRasterReason::TextLeavingCell,
+                (
+                    "content was exported as an image because text leaves its table cell",
+                    "content was exported as an image because text leaves its table cell",
+                    "the whole slot was exported as one image because fragment 'body:1': text leaves its table cell",
+                    "the whole slot was exported as one image because fragment 'body:1': text leaves its table cell",
+                ),
+            )],
+            FragmentRasterReason::RightToLeft => vec![(
+                FragmentRasterReason::RightToLeft,
+                (
+                    "content was exported as an image because right-to-left text cannot be represented as native text",
+                    "content was exported as an image because right-to-left text cannot be represented as native text",
+                    "the whole slot was exported as one image because fragment 'body:1': right-to-left text cannot be represented as native text",
+                    "the whole slot was exported as one image because fragment 'body:1': right-to-left text cannot be represented as native text",
+                ),
+            )],
+            FragmentRasterReason::UnsupportedAlignment { .. } => vec![(
+                FragmentRasterReason::UnsupportedAlignment { value: "match-parent".into() },
+                (
+                    "content was exported as an image because text-align \"match-parent\" cannot be represented as native text",
+                    "content was exported as an image because text-align \"match-parent\" cannot be represented as native text",
+                    "the whole slot was exported as one image because fragment 'body:1': text-align \"match-parent\" cannot be represented as native text",
+                    "the whole slot was exported as one image because fragment 'body:1': text-align \"match-parent\" cannot be represented as native text",
+                ),
+            )],
+            FragmentRasterReason::TextAlignLast { .. } => vec![(
+                FragmentRasterReason::TextAlignLast { value: "center".into() },
+                (
+                    "content was exported as an image because text-align-last \"center\" cannot be represented as native text",
+                    "content was exported as an image because text-align-last \"center\" cannot be represented as native text",
+                    "the whole slot was exported as one image because fragment 'body:1': text-align-last \"center\" cannot be represented as native text",
+                    "the whole slot was exported as one image because fragment 'body:1': text-align-last \"center\" cannot be represented as native text",
+                ),
+            )],
+            FragmentRasterReason::PartiallyHidden => vec![(
+                FragmentRasterReason::PartiallyHidden,
+                (
+                    "content was exported as an image because CSS hides part of its content",
+                    "content was exported as an image because CSS hides part of its content",
+                    "the whole slot was exported as one image because fragment 'body:1': CSS hides part of its content",
+                    "the whole slot was exported as one image because fragment 'body:1': CSS hides part of its content",
+                ),
+            )],
+            FragmentRasterReason::FlexOrGrid => vec![(
+                FragmentRasterReason::FlexOrGrid,
+                (
+                    "content was exported as an image because its text is directly inside a flex or grid container",
+                    "content was exported as an image because its text is directly inside a flex or grid container",
+                    "the whole slot was exported as one image because fragment 'body:1': its text is directly inside a flex or grid container",
+                    "the whole slot was exported as one image because fragment 'body:1': its text is directly inside a flex or grid container",
+                ),
+            )],
+            FragmentRasterReason::MultiColumn => vec![(
+                FragmentRasterReason::MultiColumn,
+                (
+                    "content was exported as an image because its text uses multiple CSS columns",
+                    "content was exported as an image because its text uses multiple CSS columns",
+                    "the whole slot was exported as one image because fragment 'body:1': its text uses multiple CSS columns",
+                    "the whole slot was exported as one image because fragment 'body:1': its text uses multiple CSS columns",
+                ),
+            )],
+            FragmentRasterReason::InlineMidLineWrap => vec![(
+                FragmentRasterReason::InlineMidLineWrap,
+                (
+                    "content was exported as an image because an inline fragment starts mid-line and wraps",
+                    "content was exported as an image because an inline fragment starts mid-line and wraps",
+                    "the whole slot was exported as one image because fragment 'body:1': an inline fragment starts mid-line and wraps",
+                    "the whole slot was exported as one image because fragment 'body:1': an inline fragment starts mid-line and wraps",
+                ),
+            )],
+            FragmentRasterReason::AmbiguousInlineStart => vec![(
+                FragmentRasterReason::AmbiguousInlineStart,
+                (
+                    "content was exported as an image because a shifted inline makes its starting line ambiguous",
+                    "content was exported as an image because a shifted inline makes its starting line ambiguous",
+                    "the whole slot was exported as one image because fragment 'body:1': a shifted inline makes its starting line ambiguous",
+                    "the whole slot was exported as one image because fragment 'body:1': a shifted inline makes its starting line ambiguous",
+                ),
+            )],
+            FragmentRasterReason::InlineProbeRewrap => vec![(
+                FragmentRasterReason::InlineProbeRewrap,
+                (
+                    "content was exported as an image because line measurement probes rewrap its inline text",
+                    "content was exported as an image because line measurement probes rewrap its inline text",
+                    "the whole slot was exported as one image because fragment 'body:1': line measurement probes rewrap its inline text",
+                    "the whole slot was exported as one image because fragment 'body:1': line measurement probes rewrap its inline text",
+                ),
+            )],
+            FragmentRasterReason::UnrepresentableInlineContent => vec![(
+                FragmentRasterReason::UnrepresentableInlineContent,
+                (
+                    "content was exported as an image because in-flow content cannot share its native text geometry",
+                    "content was exported as an image because in-flow content cannot share its native text geometry",
+                    "the whole slot was exported as one image because fragment 'body:1': in-flow content cannot share its native text geometry",
+                    "the whole slot was exported as one image because fragment 'body:1': in-flow content cannot share its native text geometry",
+                ),
+            )],
+            FragmentRasterReason::RawHtmlInContainer => vec![(
+                FragmentRasterReason::RawHtmlInContainer,
+                (
+                    "content was exported as an image because raw HTML inside a list or blockquote needs browser painting",
+                    "content was exported as an image because raw HTML inside a list or blockquote needs browser painting",
+                    "the whole slot was exported as one image because fragment 'body:1': raw HTML inside a list or blockquote needs browser painting",
+                    "the whole slot was exported as one image because fragment 'body:1': raw HTML inside a list or blockquote needs browser painting",
+                ),
+            )],
+            FragmentRasterReason::ThematicBreakInContainer => vec![(
+                FragmentRasterReason::ThematicBreakInContainer,
+                (
+                    "content was exported as an image because a thematic break inside a list or blockquote needs browser painting",
+                    "content was exported as an image because a thematic break inside a list or blockquote needs browser painting",
+                    "the whole slot was exported as one image because fragment 'body:1': a thematic break inside a list or blockquote needs browser painting",
+                    "the whole slot was exported as one image because fragment 'body:1': a thematic break inside a list or blockquote needs browser painting",
+                ),
+            )],
+            FragmentRasterReason::BoxlessRoot => vec![(
+                FragmentRasterReason::BoxlessRoot,
+                (
+                    "content was exported as an image because its root has no box but its descendants are visible",
+                    "content was exported as an image because its root has no box but its descendants are visible",
+                    "the whole slot was exported as one image because fragment 'body:1': its root has no box but its descendants are visible",
+                    "the whole slot was exported as one image because fragment 'body:1': its root has no box but its descendants are visible",
+                ),
+            )],
+            FragmentRasterReason::NoGlyphInk => vec![(
+                FragmentRasterReason::NoGlyphInk,
+                (
+                    "content was exported as an image because its glyphs have no measurable native line geometry",
+                    "content was exported as an image because its glyphs have no measurable native line geometry",
+                    "the whole slot was exported as one image because fragment 'body:1': its glyphs have no measurable native line geometry",
+                    "the whole slot was exported as one image because fragment 'body:1': its glyphs have no measurable native line geometry",
+                ),
+            )],
+            FragmentRasterReason::ZeroLineExtent => vec![(
+                FragmentRasterReason::ZeroLineExtent,
+                (
+                    "content was exported as an image because its text has a zero-height line box",
+                    "content was exported as an image because its text has a zero-height line box",
+                    "the whole slot was exported as one image because fragment 'body:1': its text has a zero-height line box",
+                    "the whole slot was exported as one image because fragment 'body:1': its text has a zero-height line box",
+                ),
+            )],
+            FragmentRasterReason::UnsupportedPicturePainting => vec![(
+                FragmentRasterReason::UnsupportedPicturePainting,
+                (
+                    "content is rasterized as a picture",
+                    "content is rasterized as a picture",
+                    "the whole slot was exported as one image because fragment 'body:1': its CSS painting cannot be represented as a native picture",
+                    "the whole slot was exported as one image because fragment 'body:1': its CSS painting cannot be represented as a native picture",
+                ),
+            )],
+            FragmentRasterReason::ExifOrientation => vec![(
+                FragmentRasterReason::ExifOrientation,
+                (
+                    "content was exported as an image because its EXIF orientation cannot be safely carried by a native PPTX picture",
+                    "content was exported as an image because the image has an EXIF orientation; peitho wrote what the browser drew",
+                    "the whole slot was exported as one image because fragment 'body:1': its EXIF orientation cannot be safely carried by a native PPTX picture",
+                    "the whole slot was exported as one image because fragment 'body:1': the image has an EXIF orientation; peitho wrote what the browser drew",
+                ),
+            )],
+            FragmentRasterReason::UnreliableImageOrientation => vec![(
+                FragmentRasterReason::UnreliableImageOrientation,
+                (
+                    "content was exported as an image because its orientation metadata could not be read reliably",
+                    "content was exported as an image because its orientation metadata could not be read reliably",
+                    "the whole slot was exported as one image because fragment 'body:1': its orientation metadata could not be read reliably",
+                    "the whole slot was exported as one image because fragment 'body:1': its orientation metadata could not be read reliably",
+                ),
+            )],
+            FragmentRasterReason::UnsupportedPictureGeometry { .. } => vec![(
+                FragmentRasterReason::UnsupportedPictureGeometry { property: "object-position".into(), value: "min(10px, 20%) 50%".into() },
+                (
+                    "content was exported as an image because computed object-position \"min(10px, 20%) 50%\" cannot be represented as a native picture",
+                    "content was exported as an image because computed object-position \"min(10px, 20%) 50%\" cannot be represented as a native picture",
+                    "the whole slot was exported as one image because fragment 'body:1': computed object-position \"min(10px, 20%) 50%\" cannot be represented as a native picture",
+                    "the whole slot was exported as one image because fragment 'body:1': computed object-position \"min(10px, 20%) 50%\" cannot be represented as a native picture",
+                ),
+            )],
+        };
+        let decorations = exhaustive! { PptxDecorationKind;
+            PptxDecorationKind::Gradient => vec![(
+                PptxDecorationKind::Gradient,
+                (
+                    "in-content gradient remains in the background",
+                    "in-content gradient remains in the background",
+                    "in-content gradient remains in the background: paint detail",
+                    "in-content gradient remains in the background: paint detail",
+                ),
+            )],
+            PptxDecorationKind::Shadow => vec![(
+                PptxDecorationKind::Shadow,
+                (
+                    "in-content shadow remains in the background",
+                    "in-content shadow remains in the background",
+                    "in-content shadow remains in the background: paint detail",
+                    "in-content shadow remains in the background: paint detail",
+                ),
+            )],
+            PptxDecorationKind::Image => vec![(
+                PptxDecorationKind::Image,
+                (
+                    "in-content background image remains in the background",
+                    "in-content background image remains in the background",
+                    "in-content background image remains in the background: paint detail",
+                    "in-content background image remains in the background: paint detail",
+                ),
+            )],
+            PptxDecorationKind::Border => vec![(
+                PptxDecorationKind::Border,
+                (
+                    "in-content border remains in the background",
+                    "in-content border remains in the background",
+                    "in-content border remains in the background: paint detail",
+                    "in-content border remains in the background: paint detail",
+                ),
+            )],
+            PptxDecorationKind::Radius => vec![(
+                PptxDecorationKind::Radius,
+                (
+                    "in-content corner radius remains in the background",
+                    "in-content corner radius remains in the background",
+                    "in-content corner radius remains in the background: paint detail",
+                    "in-content corner radius remains in the background: paint detail",
+                ),
+            )],
+            PptxDecorationKind::Fill => vec![(
+                PptxDecorationKind::Fill,
+                (
+                    "in-content fill remains in the background",
+                    "in-content fill remains in the background",
+                    "in-content fill remains in the background: paint detail",
+                    "in-content fill remains in the background: paint detail",
+                ),
+            )],
+            PptxDecorationKind::Generated => vec![(
+                PptxDecorationKind::Generated,
+                (
+                    "generated content remains in the background",
+                    "generated content remains in the background",
+                    "generated content remains in the background: paint detail",
+                    "generated content remains in the background: paint detail",
+                ),
+            )],
+            PptxDecorationKind::Outline => vec![(
+                PptxDecorationKind::Outline,
+                (
+                    "in-content outline remains in the background",
+                    "in-content outline remains in the background",
+                    "in-content outline remains in the background: paint detail",
+                    "in-content outline remains in the background: paint detail",
+                ),
+            )],
+            PptxDecorationKind::Filter => vec![(
+                PptxDecorationKind::Filter,
+                (
+                    "in-content filter remains in the background",
+                    "in-content filter remains in the background",
+                    "in-content filter remains in the background: paint detail",
+                    "in-content filter remains in the background: paint detail",
+                ),
+            )],
+            PptxDecorationKind::BackdropFilter => vec![(
+                PptxDecorationKind::BackdropFilter,
+                (
+                    "in-content backdrop filter remains in the background",
+                    "in-content backdrop filter remains in the background",
+                    "in-content backdrop filter remains in the background: paint detail",
+                    "in-content backdrop filter remains in the background: paint detail",
+                ),
+            )],
+            PptxDecorationKind::MixBlendMode => vec![(
+                PptxDecorationKind::MixBlendMode,
+                (
+                    "in-content blend mode remains in the background",
+                    "in-content blend mode remains in the background",
+                    "in-content blend mode remains in the background: paint detail",
+                    "in-content blend mode remains in the background: paint detail",
+                ),
+            )],
+            PptxDecorationKind::ListImage => vec![(
+                PptxDecorationKind::ListImage,
+                (
+                    "list marker image remains in the background",
+                    "list marker image remains in the background",
+                    "list marker image remains in the background: paint detail",
+                    "list marker image remains in the background: paint detail",
+                ),
+            )],
+            PptxDecorationKind::PageNumberDecoration => vec![(
+                PptxDecorationKind::PageNumberDecoration,
+                (
+                    "page-number decoration remains in the background",
+                    "page-number decoration remains in the background",
+                    "page-number decoration remains in the background: paint detail",
+                    "page-number decoration remains in the background: paint detail",
+                ),
+            )],
+            PptxDecorationKind::ClipText => vec![(
+                PptxDecorationKind::ClipText,
+                (
+                    "gradient text remains in the background; editing the text in PowerPoint will not change its visible ink",
+                    "gradient text ink was written into the captured background image",
+                    "gradient text remains in the background; editing the text in PowerPoint will not change its visible ink: paint detail",
+                    "gradient text ink was written into the captured background image: paint detail",
+                ),
+            )],
+            PptxDecorationKind::GeneratedDecoration => vec![(
+                PptxDecorationKind::GeneratedDecoration,
+                (
+                    "generated decoration remains in the background",
+                    "generated decoration remains in the background",
+                    "generated decoration remains in the background: paint detail",
+                    "generated decoration remains in the background: paint detail",
+                ),
+            )],
+            PptxDecorationKind::JoiningDecoration => vec![(
+                PptxDecorationKind::JoiningDecoration,
+                (
+                    "joined-fragment decoration remains in the background",
+                    "joined-fragment decoration remains in the background",
+                    "joined-fragment decoration remains in the background: paint detail",
+                    "joined-fragment decoration remains in the background: paint detail",
+                ),
+            )],
+            PptxDecorationKind::BorderImage => vec![(
+                PptxDecorationKind::BorderImage,
+                (
+                    "in-content border image remains in the background",
+                    "in-content border image remains in the background",
+                    "in-content border image remains in the background: paint detail",
+                    "in-content border image remains in the background: paint detail",
+                ),
+            )],
+        };
+        let links = exhaustive! { PlainTextReason;
+            PlainTextReason::Relative => vec![(
+                PlainTextReason::Relative,
+                (
+                    "#local",
+                    "link \"#local\" is kept as plain text",
+                    "link \"#local\" is kept as plain text",
+                ),
+            )],
+            PlainTextReason::UnsupportedScheme => vec![(
+                PlainTextReason::UnsupportedScheme,
+                (
+                    "javascript:alert(1)",
+                    "link \"javascript:alert(1)\" uses a scheme a pptx hyperlink does not support and is kept as plain text",
+                    "link \"javascript:alert(1)\" was written as plain text because its scheme is outside peitho's supported hyperlink schemes",
+                ),
+            )],
+        };
+        let cases = exhaustive! { DiagnosticKind;
+            DiagnosticKind::NetworkIdleTimeout { .. } => vec![
+                (DiagnosticKind::NetworkIdleTimeout { budget: std::time::Duration::from_secs(20), in_flight_urls: vec!["https://example.test/pending".into()] },
+                    (
+                        "PPTX network activity did not stop within 20 seconds; in-flight URLs: \"https://example.test/pending\"; continuing with page measurement",
+                        "network activity did not stop within 20 seconds before the Keynote export measured the page; in-flight URLs: \"https://example.test/pending\"; continuing with page measurement",
+                        false,
+                    ),
+                ),
+                (DiagnosticKind::NetworkIdleTimeout { budget: std::time::Duration::from_secs(20), in_flight_urls: vec![] },
+                    (
+                        "PPTX network activity did not stop within 20 seconds; no requests currently in flight; continuing with page measurement",
+                        "network activity did not stop within 20 seconds before the Keynote export measured the page; no requests currently in flight; continuing with page measurement",
+                        false,
+                    ),
+                ),
+                (DiagnosticKind::NetworkIdleTimeout { budget: std::time::Duration::from_millis(1250), in_flight_urls: vec!["one".into(), "two".into(), "three".into(), "four".into()] },
+                    (
+                        "PPTX network activity did not stop within 1.25 seconds; in-flight URLs: \"one\", \"two\", \"three\"; continuing with page measurement",
+                        "network activity did not stop within 1.25 seconds before the Keynote export measured the page; in-flight URLs: \"one\", \"two\", \"three\"; continuing with page measurement",
+                        false,
+                    ),
+                ),
+            ],
+            DiagnosticKind::AdjacentOrderedLists => vec![
+                (DiagnosticKind::AdjacentOrderedLists,
+                    (
+                        "adjacent ordered lists are numbered as one list in PowerPoint",
+                        "adjacent ordered lists occur in the source",
+                        true,
+                    ),
+                ),
+            ],
+            DiagnosticKind::ListLevelClamped { .. } => vec![
+                (DiagnosticKind::ListLevelClamped { list: 9 },
+                    (
+                        "list nesting exceeds nine levels; nesting and numbering beyond level nine are flattened",
+                        "list levels deeper than nine were written at level nine",
+                        false,
+                    ),
+                ),
+            ],
+            DiagnosticKind::ForbiddenXmlCharacters { .. } => vec![
+                (DiagnosticKind::ForbiddenXmlCharacters { characters: vec!['\u{b}', '\u{fffe}'] },
+                    (
+                        "removed characters forbidden in XML 1.0: U+000B, U+FFFE",
+                        "text contains U+000B, U+FFFE",
+                        false,
+                    ),
+                ),
+            ],
+            DiagnosticKind::UnfilledSlot { .. } => vec![
+                (DiagnosticKind::UnfilledSlot { layout: "layout".into(), slot: "aside".into() },
+                    (
+                        "layout \"layout\", slot \"aside\": no slide fills this slot; no placeholder is created",
+                        "layout \"layout\", slot \"aside\": no slide fills this slot; no placeholder is created",
+                        false,
+                    ),
+                ),
+            ],
+            DiagnosticKind::RasterizedTable { .. } => tables.into_iter().map(|(reason, message)| (DiagnosticKind::RasterizedTable { reason }, (message, message, false))).collect(),
+            DiagnosticKind::RasterizedFragment { .. } => std::iter::once((DiagnosticKind::RasterizedFragment { reason: None }, ("content is rasterized as a picture", "content is rasterized as a picture", false))).chain(fragments.iter().map(|(reason, (pptx, keynote, _, _))| (DiagnosticKind::RasterizedFragment { reason: Some(reason.clone()) }, (*pptx, *keynote, false)))).collect(),
+            DiagnosticKind::RasterizedSlot { .. } => fragments.iter().map(|(reason, (_, _, pptx, keynote))| (DiagnosticKind::RasterizedSlot { reasons: vec![SlotRasterReason { fragment: "body:1".into(), reason: reason.clone() }] }, (*pptx, *keynote, false))).collect(),
+            DiagnosticKind::Decoration { .. } => decorations.into_iter().flat_map(|(kind, (pptx, keynote, pptx_detail, keynote_detail))| [(DiagnosticKind::Decoration { kind, detail: None }, (pptx, keynote, false)), (DiagnosticKind::Decoration { kind, detail: Some("paint detail".into()) }, (pptx_detail, keynote_detail, false))]).collect(),
+            DiagnosticKind::PlainTextLink { .. } => links.into_iter().map(|(reason, (href, pptx, keynote))| (DiagnosticKind::PlainTextLink { href: href.into(), reason }, (pptx, keynote, false))).collect(),
+            DiagnosticKind::HiddenFragment => vec![
+                (DiagnosticKind::HiddenFragment,
+                    (
+                        "content is hidden by the layout's CSS and was not exported",
+                        "content is hidden by the layout's CSS and was not exported",
+                        false,
+                    ),
+                ),
+            ],
+            DiagnosticKind::FontFallback { .. } => vec![
+                (DiagnosticKind::FontFallback { css_family: "Brand, serif".into(), script: FontScript::EastAsian, variant: FontVariant::default(), selected: font("Actual"), others: vec![font("Fallback")] },
+                    (
+                        "East Asian font probe normal 400 for \"Brand, serif\" resolves to \"Actual\"; other glyphs use \"Fallback\"; per-glyph fallback fonts are not written to the pptx; PowerPoint will use the written family there",
+                        "East Asian font probe normal 400 for \"Brand, serif\" resolves to \"Actual\"; other glyphs use \"Fallback\"; per-glyph fallback fonts are not written to the .keyx",
+                        false,
+                    ),
+                ),
+            ],
+            DiagnosticKind::FontVariant { .. } => vec![
+                (DiagnosticKind::FontVariant { css_family: "Brand, serif".into(), script: FontScript::Latin, variant: FontVariant { bold: true, italic: true }, actual: font("Actual"), selected: font("Fallback") },
+                    (
+                        "Latin font variant italic 700 for \"Brand, serif\" draws \"Actual\"; this drawn font is not written to the pptx for this variant; PowerPoint will use the written family \"Fallback\" there",
+                        "Latin font variant italic 700 for \"Brand, serif\" draws \"Actual\"; this drawn font is not written to the .keyx for this variant; peitho wrote family \"Fallback\" with the measured bold and italic flags",
+                        false,
+                    ),
+                ),
+            ],
+            DiagnosticKind::CustomFont { .. } => vec![
+                (DiagnosticKind::CustomFont { family: "Custom".into() },
+                    (
+                        "font \"Custom\" is not embedded; recipients without it will see substitution and different line breaks",
+                        "font \"Custom\" is not embedded in the .keyx; Keynote shows a substitute font on a computer without it",
+                        true,
+                    ),
+                ),
+            ],
+            DiagnosticKind::PrivateSystemFont { .. } => vec![
+                (DiagnosticKind::PrivateSystemFont { family: ".Private".into() },
+                    (
+                        "PowerPoint cannot use the system UI font \".Private\"; it will substitute it with different widths and line breaks; naming a real font in the theme's font-family avoids this",
+                        "private system font family \".Private\" was written as is; name a portable font in the theme's font-family",
+                        true,
+                    ),
+                ),
+            ],
+            DiagnosticKind::MissingPageNumber { .. } => vec![
+                (DiagnosticKind::MissingPageNumber { pages: 1, first: MeasurementLocation::PageNumber { key: "intro".into(), step: 1 } },
+                    (
+                        "page numbers are enabled but 1 page has no measured page number, first: slide 'intro' step 1, page number",
+                        "page numbers are enabled but 1 page has no measured page number, first: slide 'intro' step 1, page number",
+                        true,
+                    ),
+                ),
+                (DiagnosticKind::MissingPageNumber { pages: 2, first: MeasurementLocation::PageNumber { key: "intro".into(), step: 1 } },
+                    (
+                        "page numbers are enabled but 2 pages have no measured page number, first: slide 'intro' step 1, page number",
+                        "page numbers are enabled but 2 pages have no measured page number, first: slide 'intro' step 1, page number",
+                        true,
+                    ),
+                ),
+            ],
+        };
+        for (kind, (pptx, keynote, warning)) in cases {
             let diagnostic = CaptureDiagnostic {
                 location: MeasurementLocation::Deck,
                 kind,
@@ -524,18 +965,23 @@ mod tests {
                 };
                 assert_eq!(
                     render_pptx_diagnostic(&diagnostic, style),
-                    format!("{label}deck: {message}")
+                    format!("{label}deck: {pptx}"),
+                    "{:?}",
+                    diagnostic.kind
                 );
-                let keynote = render_keyx_diagnostic(
+                let rendered = render_keyx_diagnostic(
                     &peitho_core::keyx::KeyxDiagnostic::Shared(diagnostic.clone()),
                     style,
                 );
                 assert_eq!(
-                    keynote,
-                    format!("{label}deck: {}", keynote_expected(&diagnostic.kind))
+                    rendered,
+                    format!("{label}deck: {keynote}"),
+                    "{:?}",
+                    diagnostic.kind
                 );
-                for forbidden in ["PowerPoint", "PPTX", ".pptx"] {
-                    assert!(!keynote.contains(forbidden), "{keynote}");
+                let lowercase = rendered.to_ascii_lowercase();
+                for forbidden in ["powerpoint", "pptx"] {
+                    assert!(!lowercase.contains(forbidden), "{rendered}");
                 }
             }
         }

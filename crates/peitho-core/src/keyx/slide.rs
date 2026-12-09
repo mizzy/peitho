@@ -18,8 +18,8 @@ use super::{
     layout::{self, BoundLayout, LayoutBindings, LayoutError},
     media::ImageMediaError,
     model::{
-        CharacterFill, Color, FramePt, InvalidValue, PaintShape, Picture, PictureEffects, RgbColor,
-        ShapePath, SizePt, Stroke, Table, TableCell, Text,
+        CharacterFill, Color, FramePt, InvalidBorderWidth, InvalidValue, PaintShape, Picture,
+        PictureEffects, RgbColor, ShapePath, SizePt, Stroke, Table, TableCell, Text,
     },
     package::{MediaKind, Package, PackageError, PlaceholderRef, SlideWriter},
     text::{self, NotePresets, TextPresets, UnsupportedContent},
@@ -46,6 +46,10 @@ pub enum PageEmissionError {
         location: MeasurementLocation,
         content: String,
     },
+    PptxEmitterOnlyDiagnostic {
+        location: MeasurementLocation,
+        kind: Box<crate::pptx::capture::DiagnosticKind>,
+    },
 }
 
 impl fmt::Display for PageEmissionError {
@@ -57,6 +61,10 @@ impl fmt::Display for PageEmissionError {
             Self::MissingFrame { location } => write!(f, "{location}: text has no shape frame"),
             Self::Image { location, source } => write!(f, "{location}: {source}"),
             Self::UnsupportedContent { location, content } => write!(f, "{location}: {content}"),
+            Self::PptxEmitterOnlyDiagnostic { location, kind } => write!(
+                f,
+                "{location}: internal error: pptx-emitter-only diagnostic {kind:?} reached the Keynote export"
+            ),
         }
     }
 }
@@ -68,7 +76,9 @@ impl std::error::Error for PageEmissionError {
             Self::Layout(error) => Some(error),
             Self::Fill { source, .. } => Some(source.as_ref()),
             Self::Image { source, .. } => Some(source),
-            Self::MissingFrame { .. } | Self::UnsupportedContent { .. } => None,
+            Self::MissingFrame { .. }
+            | Self::UnsupportedContent { .. }
+            | Self::PptxEmitterOnlyDiagnostic { .. } => None,
         }
     }
 }
@@ -132,8 +142,8 @@ pub(super) fn fragment_shapes<C>(
         // requested border or fill simply because its content emits nothing.
         // Accepted located failure: measured borders may be outside Keynote's
         // range even after the shared checked LineWidth conversion.
-        let stroke = Stroke::from_border(box_style.border())
-            .map_err(|_| reject("box border width outside Keynote's 0.25..=100 point range"))?;
+        let stroke =
+            Stroke::from_border(box_style.border()).map_err(|error| reject(&error.to_string()))?;
         // Internal invariant: validate_measurement forbids paint without a
         // positive fragment rect; position_box retains its checked frame.
         let frame = box_style
@@ -157,9 +167,8 @@ pub(super) fn fragment_shapes<C>(
             })?,
             fill: decoration.fill().map(color),
             // Accepted located failure, as for the fragment's box stroke.
-            stroke: Stroke::from_border(decoration.border()).map_err(|_| {
-                reject("decoration border width outside Keynote's 0.25..=100 point range")
-            })?,
+            stroke: Stroke::from_border(decoration.border())
+                .map_err(|error| reject(&error.to_string()))?,
             path: path(decoration.frame(), decoration.geometry()),
         });
     }
@@ -418,7 +427,8 @@ impl<'design, 'package> DeckEmitter<'design, 'package> {
                                         let [left, top, right, bottom] = strokes;
                                         // Accepted located failure: the shared
                                         // LineWidth range is wider than Keynote's.
-                                        let stroke_error = |e: InvalidValue| context(e.to_string());
+                                        let stroke_error =
+                                            |e: InvalidBorderWidth| context(e.to_string());
                                         let strokes = [
                                             left.map_err(stroke_error)?,
                                             top.map_err(stroke_error)?,

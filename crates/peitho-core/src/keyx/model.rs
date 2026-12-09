@@ -27,6 +27,16 @@ impl fmt::Display for InvalidValue {
 
 impl std::error::Error for InvalidValue {}
 
+#[derive(Debug)]
+pub(super) struct InvalidBorderWidth(crate::pptx::design::LineWidth);
+
+impl fmt::Display for InvalidBorderWidth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let width = f64::from(self.0.get()) / 12_700.0;
+        write!(f, "a {width} pt border cannot be written to Keynote, which accepts 0.25 pt to 100 pt; change the border width in the layout CSS")
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(transparent)]
 pub(super) struct Finite(f64);
@@ -992,13 +1002,11 @@ impl Stroke {
     }
     pub(super) fn from_border(
         border: Option<&crate::pptx::layout::BorderInput>,
-    ) -> Result<Self, InvalidValue> {
+    ) -> Result<Self, InvalidBorderWidth> {
         border.map_or(Ok(Self::Empty), |border| {
             let width = border.width();
             if !(3_175..=1_270_000).contains(&width.get()) {
-                return Err(InvalidValue(
-                    "stroke width is outside Keynote's 0.25..=100 point range",
-                ));
+                return Err(InvalidBorderWidth(width));
             }
             Ok(Self::Line(LineStroke {
                 color: Color::Rgba(RgbColor::from_checked(border.color())),

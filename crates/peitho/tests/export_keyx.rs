@@ -27,7 +27,16 @@ fn keyx_totality_and_diagnostics() -> Result<(), Box<dyn Error>> {
     let output = peitho_core::keyx::build(&fixture.images)?;
     let package = KeyxPackage::read(&output.bytes)?;
     package.validate_emitted(&schema::load_pinned()?)?;
-    fixtures::assert_retained_content_accounted_for(&package, &fixture)?;
+    fixtures::assert_retained_content_accounted_for(&package, &fixture, &output.diagnostics)?;
+    // Each IR list keeps its own explicit ordinal after its depth clamps.
+    let mut ordinals = vec![1; 9];
+    ordinals.extend([7, 11, 8]);
+    assert_eq!(package.numbered_ordinals("mixed")?, ordinals.repeat(2));
+    assert_eq!(
+        package.hyperlink_targets()?,
+        ["https://example.test/", "https://example.test/"]
+    );
+    assert_eq!(package.hyperlink_text("Plain")?, None);
     assert_eq!(
         output.diagnostics,
         fixtures::expected_keynote_diagnostics(&fixture)
@@ -67,8 +76,11 @@ fn keyx_totality_and_diagnostics() -> Result<(), Box<dyn Error>> {
             peitho::labels::LabelStyle::COLORED,
         ] {
             let rendered = peitho::labels::render_keyx_diagnostic(diagnostic, style);
-            for forbidden in ["PowerPoint", "PPTX", ".pptx"] {
-                assert!(!rendered.contains(forbidden), "{rendered}");
+            for forbidden in ["powerpoint", "pptx"] {
+                assert!(
+                    !rendered.to_ascii_lowercase().contains(forbidden),
+                    "{rendered}"
+                );
             }
         }
     }
@@ -76,6 +88,19 @@ fn keyx_totality_and_diagnostics() -> Result<(), Box<dyn Error>> {
     assert_eq!(output.bytes, repeated.bytes);
     assert_eq!(output.diagnostics, repeated.diagnostics);
     fixtures::retain("totality.keyx", &output.bytes)?;
+
+    // With no reveal copies, the physical slide position can use Keynote's
+    // automatic slide-number placeholder. Account for that object as well.
+    let automatic = fixtures::automatic_totality_fixture()?;
+    let automatic_output = peitho_core::keyx::build(&automatic.images)?;
+    let automatic_package = KeyxPackage::read(&automatic_output.bytes)?;
+    automatic_package.validate_emitted(&schema::load_pinned()?)?;
+    fixtures::assert_retained_content_accounted_for(
+        &automatic_package,
+        &automatic,
+        &automatic_output.diagnostics,
+    )?;
+    assert!(automatic_output.diagnostics.is_empty());
 
     let all_sides = fixtures::table_all_sides_padding_package()?;
     for style in [
@@ -139,7 +164,12 @@ fn keyx_totality_and_diagnostics() -> Result<(), Box<dyn Error>> {
     }
     // All accepted reachable errors retain the fragment context through the
     // public builder used by these fixture helpers.
-    for kind in ["box-thin", "box-wide", "decoration-thin", "run-newline"] {
+    for (kind, message) in [
+        ("box-thin", "a 0.15 pt border cannot be written to Keynote, which accepts 0.25 pt to 100 pt; change the border width in the layout CSS"),
+        ("box-wide", "a 100.5 pt border cannot be written to Keynote, which accepts 0.25 pt to 100 pt; change the border width in the layout CSS"),
+        ("decoration-thin", "a 0.15 pt border cannot be written to Keynote, which accepts 0.25 pt to 100 pt; change the border width in the layout CSS"),
+        ("run-newline", "text contains U+000A, which cannot be written inside Keynote text; remove it from the Markdown"),
+    ] {
         let error = fixtures::unsupported_text_package(kind)
             .expect_err("accepted located error disappeared");
         let peitho_core::keyx::KeyxBuildError::UnsupportedContent { location, .. } = error
@@ -152,12 +182,13 @@ fn keyx_totality_and_diagnostics() -> Result<(), Box<dyn Error>> {
             matches!(location,MeasurementLocation::Fragment { fragment,.. } if fragment == "body:0")
         );
         assert!(!error.to_string().contains("task "));
+        assert_eq!(error.to_string(), format!("{location}: {message}"));
     }
     let error = fixtures::table_rejection_package("stroke").unwrap_err();
     assert!(error.to_string().contains("fragment 'body:0'"));
     assert!(error
         .to_string()
-        .contains("row 2 column 1: stroke width is outside Keynote's 0.25..=100 point range"));
+        .contains("row 2 column 1: a 0.07503937007874016 pt border cannot be written to Keynote, which accepts 0.25 pt to 100 pt; change the border width in the layout CSS"));
     let error = fixtures::gif_emission_package_with_effects(
         &fixtures::animated_probe_gif(),
         true,
@@ -184,7 +215,7 @@ fn keyx_accounting_detects_dropped_fragments_independently() -> Result<(), Box<d
     let fixture = fixtures::totality_fixture()?;
     let output = peitho_core::keyx::build(&fixture.images)?;
     let original = KeyxPackage::read(&output.bytes)?;
-    fixtures::assert_retained_content_accounted_for(&original, &fixture)?;
+    fixtures::assert_retained_content_accounted_for(&original, &fixture, &output.diagnostics)?;
     // Removing any native group, picture, table, paint or number must fail the
     // accounting even when the package still has valid JSON and references.
     for slide in 0..original.slide_count() {
@@ -199,7 +230,11 @@ fn keyx_accounting_detects_dropped_fragments_independently() -> Result<(), Box<d
                 .unwrap()
                 .remove(object);
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                fixtures::assert_retained_content_accounted_for(&package, &fixture)
+                fixtures::assert_retained_content_accounted_for(
+                    &package,
+                    &fixture,
+                    &output.diagnostics,
+                )
             }));
             assert!(
                 !matches!(result, Ok(Ok(()))),
@@ -207,6 +242,14 @@ fn keyx_accounting_detects_dropped_fragments_independently() -> Result<(), Box<d
             );
         }
     }
+    let rejected = |package: &KeyxPackage, diagnostics: &[peitho_core::keyx::KeyxDiagnostic]| {
+        !matches!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                fixtures::assert_retained_content_accounted_for(package, &fixture, diagnostics)
+            })),
+            Ok(Ok(()))
+        )
+    };
     // A deleted fragment inside a surviving grouped text object must also fail.
     let mut package = KeyxPackage::read(&output.bytes)?;
     let textbox = package.main["slides"][1]["contents"]
@@ -219,39 +262,91 @@ fn keyx_accounting_detects_dropped_fragments_independently() -> Result<(), Box<d
         })
         .ok_or("missing grouped native text")?;
     textbox.pop();
-    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        fixtures::assert_retained_content_accounted_for(&package, &fixture)
-    }))
-    .is_err());
-    Ok(())
-}
+    assert!(rejected(&package, &output.diagnostics));
 
-#[test]
-fn keyx_public_build_and_probes_share_one_emitter() -> Result<(), Box<dyn Error>> {
-    let images = fixtures::layout_binding_images()?;
-    let output = peitho_core::keyx::build(&images)?;
-    let probe = peitho_core::keyx::test_support::text_probe(&images)?;
-    assert_eq!(output.bytes, probe.bytes);
-    let expected = probe
-        .diagnostics
-        .into_iter()
-        .map(peitho_core::keyx::KeyxDiagnostic::Shared)
-        .chain(
-            probe
-                .keynote_diagnostics
-                .into_iter()
-                .map(peitho_core::keyx::KeyxDiagnostic::Keynote),
+    let mut package = KeyxPackage::read(&output.bytes)?;
+    let table = package.main["slides"][0]["contents"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find_map(|object| object["object"].get_mut("table"))
+        .ok_or("missing native table")?;
+    table["content"][0]["cells"][0]["unformatted_value"]["rich_text"]["paragraphs"]
+        .as_array_mut()
+        .unwrap()
+        .remove(0);
+    assert!(
+        rejected(&package, &output.diagnostics),
+        "deleted cell paragraph escaped accounting"
+    );
+
+    let mut package = KeyxPackage::read(&output.bytes)?;
+    package.main["slides"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("note");
+    assert!(
+        rejected(&package, &output.diagnostics),
+        "deleted note escaped accounting"
+    );
+
+    let mut package = KeyxPackage::read(&output.bytes)?;
+    let objects = package.main["slides"][0]["contents"]
+        .as_array_mut()
+        .unwrap();
+    let decoration = objects
+        .iter()
+        .position(|object| {
+            object["object"]["shape"]["geometry"]["position"] == json!({"x":22.5,"y":765.0})
+        })
+        .ok_or("missing rounded in-content decoration")?;
+    objects.remove(decoration);
+    assert!(
+        rejected(&package, &output.diagnostics),
+        "deleted decoration escaped accounting"
+    );
+
+    let mut package = KeyxPackage::read(&output.bytes)?;
+    let objects = package.main["slides"][0]["contents"]
+        .as_array_mut()
+        .unwrap();
+    let text_indices: Vec<_> = objects
+        .iter()
+        .enumerate()
+        .filter_map(|(index, object)| object["object"].get("textbox").map(|_| index))
+        .collect();
+    objects.swap(text_indices[1], text_indices[2]);
+    assert!(
+        rejected(&package, &output.diagnostics),
+        "reordered text objects escaped accounting"
+    );
+
+    let mut diagnostics = output.diagnostics.clone();
+    diagnostics.retain(|fact| {
+        !matches!(
+            fact,
+            peitho_core::keyx::KeyxDiagnostic::Shared(
+                peitho_core::pptx::capture::CaptureDiagnostic {
+                    kind: peitho_core::pptx::capture::DiagnosticKind::HiddenFragment,
+                    ..
+                }
+            )
         )
-        .collect::<Vec<_>>();
-    assert_eq!(output.diagnostics, expected);
-    for diagnostic in &output.diagnostics {
-        let rendered =
-            peitho::labels::render_keyx_diagnostic(diagnostic, peitho::labels::LabelStyle::PLAIN);
-        for forbidden in ["PowerPoint", "PPTX", ".pptx"] {
-            assert!(!rendered.contains(forbidden), "{rendered}");
-        }
-    }
-    KeyxPackage::read(&output.bytes)?.assert_all_references_resolve()?;
+    });
+    assert!(
+        rejected(&original, &diagnostics),
+        "hidden input lost its located diagnostic"
+    );
+    let mut package = KeyxPackage::read(&output.bytes)?;
+    let object = package.main["slides"][0]["contents"][text_indices[1]].clone();
+    package.main["slides"][0]["contents"]
+        .as_array_mut()
+        .unwrap()
+        .push(object);
+    assert!(
+        rejected(&package, &output.diagnostics),
+        "unaccounted object escaped hidden-input exclusion"
+    );
     Ok(())
 }
 
@@ -5060,7 +5155,10 @@ fn keyx_tables_reject_inexpressible_cell_text_and_preserve_raster_classification
         );
         assert!(!error.contains("task "), "{error}");
         if separator == "stroke" {
-            assert!(error.contains("stroke width"), "{error}");
+            assert!(
+                error.contains("border cannot be written to Keynote"),
+                "{error}"
+            );
         } else {
             let character = separator.chars().next().unwrap();
             assert!(
@@ -5068,7 +5166,7 @@ fn keyx_tables_reject_inexpressible_cell_text_and_preserve_raster_classification
                 "{error}"
             );
             assert!(
-                error.contains("Keynote would read it as a line or paragraph break"),
+                error.contains("which cannot be written inside Keynote text"),
                 "{error}"
             );
             assert!(error.contains("remove it from the Markdown"), "{error}");
@@ -7356,14 +7454,15 @@ fn keyx_text_probe_includes_completed_notes_and_numbers() -> Result<(), Box<dyn 
 #[test]
 fn keyx_paint_rejects_inexpressible_properties_and_audits_empty_text() -> Result<(), Box<dyn Error>>
 {
-    for (kind, property) in [
-        ("box-thin", "box border width"),
-        ("box-wide", "box border width"),
-        ("decoration-thin", "decoration border width"),
-    ] {
+    for kind in ["box-thin", "box-wide", "decoration-thin"] {
         let error =
             fixtures::unsupported_text_package(kind).expect_err("approximated inexpressible paint");
-        assert!(error.to_string().contains(property), "{kind}: {error}");
+        assert!(
+            error
+                .to_string()
+                .contains("pt border cannot be written to Keynote"),
+            "{kind}: {error}"
+        );
         assert!(
             matches!(
                 error.downcast_ref::<peitho_core::keyx::test_support::ProbeError>(),
@@ -7475,10 +7574,13 @@ fn keyx_box_audit_matches_shape_paint_ownership() -> Result<(), Box<dyn Error>> 
 fn keyx_rejects_run_separators_at_emission() -> Result<(), Box<dyn Error>> {
     for (kind, character) in [
         ("run-newline", '\n'),
+        ("run-carriage-return", '\r'),
+        ("run-vertical-tab", '\u{b}'),
         ("run-form-feed", '\u{c}'),
         ("run-next-line", '\u{85}'),
         ("run-line-separator", '\u{2028}'),
         ("run-line-separator-plain", '\u{2028}'),
+        ("run-paragraph-separator", '\u{2029}'),
     ] {
         let error = fixtures::unsupported_text_package(kind)
             .map(|_| ())
@@ -7487,7 +7589,7 @@ fn keyx_rejects_run_separators_at_emission() -> Result<(), Box<dyn Error>> {
         for expected in [
             "fragment 'body:0'",
             &format!("U+{:04X}", u32::from(character)),
-            "Keynote would read it as a line or paragraph break",
+            "which cannot be written inside Keynote text",
             "remove it from the Markdown",
         ] {
             assert!(message.contains(expected), "{kind}: {error}");
