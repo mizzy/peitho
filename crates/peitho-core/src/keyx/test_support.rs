@@ -53,11 +53,13 @@ pub use super::slide::PageEmissionError as ProbeError;
 
 /// Isolated background controls use the completed typed model and registry.
 /// Their arbitrary PNG sizes are independent of capture's integer device scale.
-pub fn background_property_probe(pngs: [Vec<u8>; 4]) -> Result<Vec<u8>, PackageError> {
+pub fn background_property_probe(
+    pngs: [crate::pptx::design::PngBytes; 4],
+) -> Result<Vec<u8>, PackageError> {
     use super::model::SlideBackground;
     Package::build(SizePt::new(960.0, 540.0)?, |mut package| {
         let [normal, alternate, large, small] =
-            pngs.map(|png| package.registrations().add_png_resource(png));
+            pngs.map(|png| package.registrations().add_png_resource(&png));
         let image_layout = package.add_layout("background-image-probe")?;
         package.set_layout_background(image_layout, SlideBackground::image(normal))?;
         let solid_layout = package.add_layout("background-solid-probe")?;

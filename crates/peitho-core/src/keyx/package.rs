@@ -10,6 +10,8 @@ use std::{
 use serde::{Serialize, Serializer};
 use zip::{write::SimpleFileOptions, CompressionMethod, DateTime, ZipWriter};
 
+use crate::pptx::design::PngBytes;
+
 use super::media::{AnimationLoop, Media};
 use super::model::{
     CanvasObject, CharacterDelta, Fill, FramePt, InvalidValue, ListStyle, Manifest, PaintShape,
@@ -368,8 +370,8 @@ impl<'package> Registrations<'package> {
         reference
     }
 
-    pub(super) fn add_png_resource(&mut self, bytes: Vec<u8>) -> PngRef<'package> {
-        PngRef(self.add_data_resource(MediaKind::Png, bytes))
+    pub(super) fn add_png_resource(&mut self, png: &PngBytes) -> PngRef<'package> {
+        PngRef(self.add_data_resource(MediaKind::Png, png.as_slice().to_vec()))
     }
 }
 
@@ -1240,12 +1242,24 @@ mod tests {
     #[test]
     fn keyx_resources_and_preset_parents_are_registered_with_their_handles() {
         use std::io::{Cursor, Read};
+        let mut png_bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png_bytes, 1, 1);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&[17, 34, 51])
+                .unwrap();
+        }
+        let png = PngBytes::new(png_bytes).unwrap();
         let bytes = Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
             let parent = p.add_paragraph_preset(title_style());
             let child = p.add_paragraph_preset_with_parent(parent, title_style());
             let textbox = p.add_textbox_preset(child, TextLayout::measured());
             let layout = p.add_layout("resource probe").unwrap();
-            let data = p.registrations().add_png_resource(b"probe bytes".to_vec());
+            let data = p.registrations().add_png_resource(&png);
             assert!(matches!(
                 p.registrations.data[data.data().index].reference.kind,
                 MediaKind::Png
@@ -1313,6 +1327,6 @@ mod tests {
             .unwrap()
             .read_to_end(&mut data)
             .unwrap();
-        assert_eq!(data, b"probe bytes");
+        assert_eq!(data, png.as_slice());
     }
 }

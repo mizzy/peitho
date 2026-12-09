@@ -898,6 +898,11 @@ impl KeyxPackage {
                         probe,
                         &mut checked_pngs,
                     )?;
+                } else if !probe && path == "/theme/slide_layouts" {
+                    return Err(error(
+                        &format!("main.json#{path}/{index}/background"),
+                        "emitted layout requires a background",
+                    ));
                 }
             }
         }
@@ -934,12 +939,13 @@ impl KeyxPackage {
             })?;
         if let Some(color) = fields.get("color") {
             if !explicit_rgba(color)
+                || color["rgba"]["alpha"].as_f64() != Some(1.0)
                 || color.as_object().is_none_or(|o| o.len() != 1)
                 || color["rgba"].as_object().is_none_or(|o| o.len() != 5)
             {
                 return Err(error(
                     &format!("{fill_at}/color"),
-                    "background colour requires explicit sRGB channels and alpha in 0..=1",
+                    "background colour requires explicit sRGB channels and alpha = 1",
                 ));
             }
             return Ok(());

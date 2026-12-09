@@ -124,6 +124,59 @@ pub fn backgrounds_fixture() -> Result<BackgroundFixture> {
     })
 }
 
+pub fn step_backgrounds_fixture() -> Result<BackgroundFixture> {
+    use peitho_core::pptx::{
+        capture::{CapturePlan, PngImage},
+        design::Typeface,
+        measure::validate_measurement,
+        test_support::CapturePlanTestExt,
+        ImageBytes,
+    };
+
+    let deck = m::render(
+        "---\npublic_reveal: steps\n---\n# Background steps\n\nBase.\n\n::: {reveal}\n\nFirst.\n\n:::\n\n::: {reveal}\n\nSecond.\n\n:::\n",
+    );
+    let pages = (0..=2)
+        .map(|step| {
+            let body = ["Base.", "First.", "Second."][..=step]
+                .iter()
+                .enumerate()
+                .map(|(index, text)| m::fragment(&format!("body:{index}"), m::text(text)))
+                .collect();
+            m::page("background-steps", step, body, vec![])
+        })
+        .collect();
+    let captures = vec![
+        m::capture_png_color(1280, 720, false, [255, 236, 210, 255])
+            .bytes()
+            .to_vec(),
+        m::capture_png_color(1280, 720, false, [238, 246, 255, 255])
+            .bytes()
+            .to_vec(),
+    ];
+    let measurement = m::measurement(pages);
+    let plan = CapturePlan::new(validate_measurement(&deck, &measurement)?, 1.0)?;
+    let mut results = m::capture_results(&plan);
+    for report in results.fonts.values_mut() {
+        for font in &mut report.fonts {
+            font.font.family = Typeface::new("Helvetica")?;
+            font.font.custom = false;
+        }
+    }
+    for (id, background) in &mut results.backgrounds {
+        background.png = PngImage::decode(captures[usize::from(id.step > 0)].clone())?;
+        background.diagnostics.clear();
+    }
+    let captured = plan.complete(results)?;
+    let (derived, _) = peitho_core::pptx::test_support::derive(&captured)?;
+    let images = ImageBytes::load(&captured, m::read_image_bytes)?;
+    Ok(BackgroundFixture {
+        output: text_package_from(&images)?,
+        derived,
+        captures,
+    })
+}
+
 fn background_png(rgba: bool, color: [u8; 4]) -> Result<Vec<u8>> {
     let channels = if rgba { 4 } else { 3 };
     let mut pixels = color[..channels].repeat(1280 * 720);
@@ -215,12 +268,14 @@ fn background_grid_png(width: u32, height: u32, alternate: bool) -> Result<Vec<u
 }
 
 pub fn background_probe_package() -> Result<Vec<u8>> {
+    use peitho_core::pptx::design::PngBytes;
+
     Ok(peitho_core::keyx::test_support::background_property_probe(
         [
-            background_grid_png(960, 540, false)?,
-            background_grid_png(960, 540, true)?,
-            background_grid_png(1920, 1080, false)?,
-            background_grid_png(480, 270, false)?,
+            PngBytes::new(background_grid_png(960, 540, false)?)?,
+            PngBytes::new(background_grid_png(960, 540, true)?)?,
+            PngBytes::new(background_grid_png(1920, 1080, false)?)?,
+            PngBytes::new(background_grid_png(480, 270, false)?)?,
         ],
     )?)
 }

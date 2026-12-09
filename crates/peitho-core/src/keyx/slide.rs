@@ -233,7 +233,7 @@ impl<'design, 'package> DeckEmitter<'design, 'package> {
             .with_slide(layout.reference(), |registrations, slide| {
                 if let Some(png) = page.background() {
                     slide.set_background(SlideBackground::image(
-                        registrations.add_png_resource(png.as_slice().to_vec()),
+                        registrations.add_png_resource(png),
                     ));
                 }
                 let mut objects = Vec::new();

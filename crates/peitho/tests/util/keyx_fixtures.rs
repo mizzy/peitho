@@ -16,7 +16,9 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[path = "keyx_background_fixtures.rs"]
 mod backgrounds;
-pub use backgrounds::{background_probe_package, backgrounds_fixture, BACKGROUND_PROBES};
+pub use backgrounds::{
+    background_probe_package, backgrounds_fixture, step_backgrounds_fixture, BACKGROUND_PROBES,
+};
 
 #[path = "keyx_picture_fixtures.rs"]
 mod pictures;
@@ -46,7 +48,6 @@ pub fn minimal_title_package() -> Result<Vec<u8>> {
 
 pub fn completed_packages() -> Result<Vec<Vec<u8>>> {
     let mut packages = vec![
-        minimal_title_package()?,
         layout_binding_package()?.bytes,
         text_geometry_package()?.bytes,
         text_differences_package()?.bytes,

@@ -131,11 +131,7 @@ impl<'package> LayoutBindings<'package> {
             // Derivation has already voted by decoded pixels. Carry its exact
             // chosen bytes; no PNG means the existing theme's light1 colour.
             let background = match layout.background_png() {
-                Some(png) => SlideBackground::image(
-                    package
-                        .registrations()
-                        .add_png_resource(png.as_slice().to_vec()),
-                ),
+                Some(png) => SlideBackground::image(package.registrations().add_png_resource(png)),
                 None => SlideBackground::solid(RgbColor::from_checked(
                     design.theme().colors.light1.into(),
                 )),

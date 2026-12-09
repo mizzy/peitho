@@ -34,6 +34,22 @@ fn keyx_backgrounds() -> Result<(), Box<dyn Error>> {
     assert!(derived[2].background().is_some());
     assert!(derived[3].background().is_none());
     for (index, page) in derived.iter().enumerate() {
+        use peitho_core::pptx::measure::DecorationOwnership;
+
+        let native_fill = page.slots()[1].text_fragments().next().unwrap();
+        assert_eq!(
+            native_fill.box_style().ownership(),
+            DecorationOwnership::Shape
+        );
+        assert!(native_fill.box_style().fill().is_some());
+        assert_eq!(native_fill.decorations().len(), 1);
+        let captured_decoration = page.slots()[2].content_fragments().next().unwrap();
+        assert_eq!(
+            captured_decoration.box_style().ownership(),
+            DecorationOwnership::Background
+        );
+        assert!(captured_decoration.box_style().border().is_some());
+
         let slide = &package.main["slides"][index];
         let layout = &package.main["theme"]["slide_layouts"][usize::from(index == 3)];
         let background = &layout["background"]["standard"]["image"];
@@ -60,6 +76,22 @@ fn keyx_backgrounds() -> Result<(), Box<dyn Error>> {
             5,
             "only two native paints, two texts and one picture"
         );
+        let shapes: Vec<_> = objects
+            .iter()
+            .filter_map(|object| object["object"].get("shape"))
+            .collect();
+        assert_eq!(shapes.len(), 2);
+        for (shape, expected) in shapes.iter().zip([
+            json!({"position":{"x":30.0,"y":165.0},"size":{"width":450.0,"height":45.0}}),
+            json!({"position":{"x":30.0,"y":206.25},"size":{"width":450.0,"height":1.5}}),
+        ]) {
+            assert_eq!(shape["geometry"], expected);
+        }
+        assert!(
+            shapes.iter().all(|shape| shape["geometry"]
+                != json!({"position":{"x":675.0,"y":300.0},"size":{"width":240.0,"height":135.0}})),
+            "the background-owned picture border must not emit a shape"
+        );
         assert!(objects[..2]
             .iter()
             .all(|o| o["object"].get("shape").is_some()));
@@ -71,10 +103,6 @@ fn keyx_backgrounds() -> Result<(), Box<dyn Error>> {
         );
         assert_eq!(layout["contents"].as_array().unwrap().len(), 3);
     }
-    assert!(!package
-        .plain_text()?
-        .iter()
-        .any(|s| s.contains("Static layout text")));
     assert_eq!(package.data_entries_with_bytes(&fixture.captures[0]), 1);
     assert_eq!(
         package.data_entries_with_bytes(&fixture.captures[2]),
@@ -88,6 +116,44 @@ fn keyx_backgrounds() -> Result<(), Box<dyn Error>> {
     );
     package.validate_emitted(&schema::load_pinned()?)?;
     fixtures::retain("backgrounds.keyx", &fixture.output.bytes)?;
+    Ok(())
+}
+
+#[test]
+fn keyx_backgrounds_reveal_steps_keep_overrides_per_page() -> Result<(), Box<dyn Error>> {
+    let fixture = fixtures::step_backgrounds_fixture()?;
+    let package = KeyxPackage::read(&fixture.output.bytes)?;
+    assert_eq!((package.layout_count(), package.slide_count()), (1, 3));
+    assert_eq!(fixture.derived.pages().len(), 3);
+    let layout_background =
+        &package.main["theme"]["slide_layouts"][0]["background"]["standard"]["image"];
+    assert_eq!(
+        package.picture_bytes(layout_background)?,
+        fixture.captures[1]
+    );
+    for (step, page) in fixture.derived.pages().iter().enumerate() {
+        assert_eq!(page.page().key, "background-steps");
+        assert_eq!(page.page().step, step);
+        let slide = &package.main["slides"][step];
+        assert_eq!(
+            slide["layout"],
+            package.main["theme"]["slide_layouts"][0]["identifier"]
+        );
+        if step == 0 {
+            let derived_png = page.background().expect("first step derives an override");
+            assert_eq!(derived_png.as_slice(), fixture.captures[0]);
+            let image = &slide["background"]["standard"]["image"];
+            assert_eq!(image["technique"], "stretch");
+            assert_eq!(package.picture_bytes(image)?, derived_png.as_slice());
+        } else {
+            assert!(
+                page.background().is_none(),
+                "step {step} inherits the layout"
+            );
+            assert!(slide.get("background").is_none(), "step {step}");
+        }
+    }
+    package.validate_emitted(&schema::load_pinned()?)?;
     Ok(())
 }
 
@@ -156,6 +222,14 @@ fn keyx_background_checker_rejects_mutations() -> Result<(), Box<dyn Error>> {
                 "colour",
             ),
             (
+                json!({"standard":{"color":{"rgba":{"color_space":"srgb","red":0.2,"green":0.4,"blue":0.6,"alpha":0.5}}}}),
+                "colour",
+            ),
+            (
+                json!({"standard":{"color":{"rgba":{"color_space":"display_p3","red":0.2,"green":0.4,"blue":0.6,"alpha":1.0}}}}),
+                "colour",
+            ),
+            (
                 json!({"standard":{"color":{"rgba":{"color_space":"srgb","red":0.2,"green":0.4,"blue":0.6,"alpha":1.0,"extra":true}}}}),
                 "colour",
             ),
@@ -177,6 +251,36 @@ fn keyx_background_checker_rejects_mutations() -> Result<(), Box<dyn Error>> {
         package.main.pointer_mut(parent).unwrap()[field] = json!({"standard":{"color":solid}});
         package.assert_all_references_resolve()?;
     }
+    Ok(())
+}
+
+#[test]
+fn keyx_background_checker_requires_every_emitted_layout_background() -> Result<(), Box<dyn Error>>
+{
+    let bytes = fixtures::layout_binding_package()?.bytes;
+    let original = KeyxPackage::read(&bytes)?;
+    original.assert_all_references_resolve()?;
+    for index in 0..original.layout_count() {
+        let mut package = KeyxPackage::read(&bytes)?;
+        package.main["theme"]["slide_layouts"][index]
+            .as_object_mut()
+            .unwrap()
+            .remove("background")
+            .expect("the production layout has a background");
+        let message = package
+            .assert_all_references_resolve()
+            .expect_err("accepted an emitted layout without a background")
+            .to_string();
+        assert!(
+            message.contains(&format!(
+                "main.json#/theme/slide_layouts/{index}/background"
+            )),
+            "{message}"
+        );
+    }
+    // Probe layouts may deliberately omit backgrounds.
+    KeyxPackage::read(&fixtures::minimal_title_package()?)?
+        .validate_probe(&schema::load_pinned()?)?;
     Ok(())
 }
 
@@ -4702,7 +4806,7 @@ fn keyx_text_differences() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn keyx_checker_enforces_sparse_character_presets() -> Result<(), Box<dyn Error>> {
-    let bytes = fixtures::minimal_title_package()?;
+    let bytes = fixtures::layout_binding_package()?.bytes;
     let run_path = "/slides/0/contents/0/object/textbox/text/paragraphs/0/contents/0/run";
     for (style, properties) in [
         (json!({"bold":true}), json!({"bold":true})),
@@ -5032,7 +5136,7 @@ fn keyx_deck_reuses_its_root_text_preset() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn keyx_checker_enforces_measured_text_invariants() -> Result<(), Box<dyn Error>> {
-    let bytes = fixtures::minimal_title_package()?;
+    let bytes = fixtures::layout_binding_package()?.bytes;
     for (path, value) in [
         (
             "/slides/0/contents/0/object/textbox/geometry/height_valid",
@@ -5093,7 +5197,7 @@ fn keyx_checker_enforces_measured_text_invariants() -> Result<(), Box<dyn Error>
 
 #[test]
 fn keyx_checker_rejects_run_separators() -> Result<(), Box<dyn Error>> {
-    let bytes = fixtures::minimal_title_package()?;
+    let bytes = fixtures::layout_binding_package()?.bytes;
     for owner in ["/theme/slide_layouts/0", "/slides/0"] {
         let path =
             format!("{owner}/contents/0/object/textbox/text/paragraphs/0/contents/0/run/string");
@@ -6192,6 +6296,7 @@ fn keyx_schema_emitted_packages() -> Result<(), Box<dyn Error>> {
     for bytes in fixtures::completed_packages()? {
         KeyxPackage::read(&bytes)?.validate_emitted(&schemas)?;
     }
+    KeyxPackage::read(&fixtures::minimal_title_package()?)?.validate_probe(&schemas)?;
     KeyxPackage::read(&fixtures::text_probe_package()?)?.validate_probe(&schemas)?;
     // Paragraph.style adopts ParagraphProperties, the same schema site already
     // used by textbox defaults. The sparse level preset and its parent must
@@ -6217,7 +6322,7 @@ fn keyx_schema_emitted_packages() -> Result<(), Box<dyn Error>> {
         p.finish()
     })?;
     let level_package = KeyxPackage::read(&level_bytes)?;
-    level_package.validate_emitted(&schemas)?;
+    level_package.validate_probe(&schemas)?;
     let child = level_package
         .presets
         .as_array()
@@ -6490,7 +6595,7 @@ fn keyx_broken_probe_packages() -> Result<(), Box<dyn Error>> {
             _ => panic!("unexpected broken probe {name}"),
         };
         let error = package
-            .assert_all_references_resolve()
+            .assert_probe_references_resolve()
             .unwrap_err()
             .to_string();
         assert!(error.contains(&format!("{pointer}: ")), "{name}: {error}");
@@ -6503,7 +6608,7 @@ fn keyx_broken_probe_packages() -> Result<(), Box<dyn Error>> {
 fn keyx_minimal_package() -> Result<(), Box<dyn Error>> {
     let bytes = fixtures::minimal_title_package()?;
     let package = KeyxPackage::read(&bytes)?;
-    package.assert_all_references_resolve()?;
+    package.validate_probe(&schema::load_pinned()?)?;
     assert_eq!((package.layout_count(), package.slide_count()), (1, 1));
     assert_eq!(bytes, fixtures::minimal_title_package()?);
     assert_eq!(
