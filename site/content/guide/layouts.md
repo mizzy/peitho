@@ -293,7 +293,9 @@ layout does decides how much of the result is editable:
   borders and radii; square boxes can have different solid borders on each side.
   You can select, move and restyle these fixed-size shapes; editing text does
   not move or resize them. Shadows, gradients, non-solid borders, non-uniform
-  radii, rounded boxes with non-uniform borders, bordered inline boxes,
+  radii, rounded boxes with non-uniform borders, rounded or filled boxes that
+  are not block-level (`inline-block`, `inline-flex`, table parts), bordered
+  inline boxes,
   `::before` / `::after` content and image bullets stay in the background with a
   `note:` and do not follow edited text. Keep decoration that must track text
   simple (a plain colour and size are carried as text formatting), or accept

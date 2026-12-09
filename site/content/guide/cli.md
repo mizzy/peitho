@@ -762,7 +762,8 @@ What becomes a picture or stays in the background:
   generated content — is one background image per slide. It looks right, and it
   does not move when you edit the text on top of it.
 - On slot content, shadows, gradients, non-solid borders, non-uniform radii,
-  rounded boxes with non-uniform borders, bordered inline boxes,
+  rounded boxes with non-uniform borders, rounded or filled boxes that are not
+  block-level (`inline-block`, `inline-flex`, table parts), bordered inline boxes,
   `::before` / `::after` content and image bullets stay in the background image
   with a `note:` and do not follow edited text. Keep decoration that must track
   text simple (a plain colour and size are carried as text formatting), or

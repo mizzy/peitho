@@ -29,8 +29,9 @@ non-uniform radii, and every box `box()` classifies as background-owned.
    `MeasuredDecoration` gains `radiusPx` (finite, nonnegative; validated like
    the box radius). `deny_unknown_fields` stays, the field is required.
 2. Page (`packages/peitho-present/src/pptxMeasure.ts`): in `decorations()`
-   the condition `box.ownership === "shape" && box.radiusPx === 0` drops the
-   radius test; the pushed descendant box carries `radiusPx: box.radiusPx`.
+   the condition `box.ownership === "shape" && box.radiusPx === 0` keeps the
+   radius test only for displays outside block/flow-root/list-item/flex/grid
+   (see "As built"); the pushed descendant box carries `radiusPx: box.radiusPx`.
    Code-line markers and per-side border strips carry `radiusPx: 0`. The
    transfer of `background-color` / border colours is unchanged, so the
    background capture clears exactly what the shape now owns and the
