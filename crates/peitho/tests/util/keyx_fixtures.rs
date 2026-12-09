@@ -14,6 +14,10 @@ use crate::keyx_package::KeyxPackage;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+#[path = "keyx_script_fixtures.rs"]
+mod scripts;
+pub use scripts::{script_override_fixture, script_runs_package, SCRIPT_PROBES, SCRIPT_TEXT};
+
 #[path = "keyx_reveal_fixtures.rs"]
 mod reveal;
 pub use reveal::{reveal_fixture, REVEAL_CSS, REVEAL_LAYOUT};
@@ -66,6 +70,8 @@ pub fn minimal_title_package() -> Result<Vec<u8>> {
 
 pub fn completed_packages() -> Result<Vec<Vec<u8>>> {
     let mut packages = vec![
+        script_runs_package(false)?.bytes,
+        script_override_fixture()?.0.bytes,
         layout_binding_package()?.bytes,
         text_geometry_package()?.bytes,
         text_differences_package()?.bytes,
@@ -1001,7 +1007,22 @@ fn text_package_with_derivation_assets(
     for (id, report) in &mut results.fonts {
         for font in &mut report.fonts {
             font.font.family = Typeface::new(
-                if (font_case == Some("font-pair")
+                if font_case == Some("script-pair")
+                    && matches!(id.css_family.as_str(), "Script Asian" | "Script Both")
+                    && id.script == peitho_core::pptx::capture::FontScript::EastAsian
+                {
+                    "Hiragino Sans"
+                } else if font_case == Some("script-pair")
+                    && matches!(id.css_family.as_str(), "Script Latin" | "Script Both")
+                    && id.script == peitho_core::pptx::capture::FontScript::Latin
+                {
+                    "Courier"
+                } else if font_case == Some("script-pair")
+                    && id.css_family != "Script Equal"
+                    && id.script == peitho_core::pptx::capture::FontScript::EastAsian
+                {
+                    "Hiragino Mincho ProN"
+                } else if (font_case == Some("font-pair")
                     || (font_case == Some("font-override") && id.css_family == "Cell Run"))
                     && id.script == peitho_core::pptx::capture::FontScript::EastAsian
                 {
@@ -1407,6 +1428,19 @@ pub fn text_probe_package() -> Result<Vec<u8>> {
         std::sync::OnceLock::new();
     BYTES
         .get_or_init(|| {
+            before_script_probes_package()
+                .and_then(|bytes| scripts::append_script_probes(&bytes))
+                .map_err(|e| e.to_string())
+        })
+        .clone()
+        .map_err(Into::into)
+}
+
+pub fn before_script_probes_package() -> Result<Vec<u8>> {
+    static BYTES: std::sync::OnceLock<std::result::Result<Vec<u8>, String>> =
+        std::sync::OnceLock::new();
+    BYTES
+        .get_or_init(|| {
             task13_number_baseline_package()
                 .and_then(|bytes| numbers::append_number_override_probes(&bytes))
                 .and_then(|bytes| numbers::append_number_alignment_probes(&bytes))
@@ -1465,12 +1499,12 @@ pub fn task11_complete_text_probe_package() -> Result<Vec<u8>> {
 
 /// Keep the repeatability assertion independent of the shared per-test cache.
 pub fn text_probe_package_uncached() -> Result<Vec<u8>> {
-    numbers::append_number_alignment_probes(&numbers::append_number_override_probes(
-        &numbers::append_number_probes(&notes::append_note_separator_probes(
-            &notes::append_default_note_style_probes(&notes::append_note_probes(
-                &backgrounds::append_background_probes(
+    scripts::append_script_probes(&numbers::append_number_alignment_probes(
+        &numbers::append_number_override_probes(&numbers::append_number_probes(
+            &notes::append_note_separator_probes(&notes::append_default_note_style_probes(
+                &notes::append_note_probes(&backgrounds::append_background_probes(
                     &task10_complete_text_probe_package_uncached()?,
-                )?,
+                )?)?,
             )?)?,
         )?)?,
     )?)

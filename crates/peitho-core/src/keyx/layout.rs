@@ -129,9 +129,9 @@ impl<'package> LayoutBindings<'package> {
                 let handle = match styles {
                     Some(styles) => {
                         let presets = TextPresets::register(package.registrations(), styles);
-                        let textbox = presets.textbox(package.registrations());
+                        let prompt = presets.prompt(package.registrations(), tag)?;
                         let handle =
-                            package.add_text_placeholder(reference, textbox, frame, info, tag)?;
+                            package.add_text_placeholder_text(reference, frame, info, prompt)?;
                         text_presets.push((placeholder.name.clone(), handle, presets));
                         handle
                     }

@@ -1,5 +1,10 @@
 //! Project checked text styles and sparse derivation overrides into Keynote presets.
 
+mod runs;
+
+use runs::EffectiveFonts;
+pub(super) use runs::RunContents;
+
 use serde::Serialize;
 use std::{cell::RefCell, collections::BTreeMap, fmt, num::NonZeroU32};
 
@@ -10,18 +15,16 @@ use crate::pptx::{
         PageNumberContent, PageNumberOverrides, PageOverrides, ParagraphOverrides,
         ParagraphStyleOverrides, RunOverrides, RunStyleOverrides, SlotGroup, SlotOverrides,
     },
-    links::LinkTarget,
     measure::MeasurementLocation,
 };
 
 use super::{
     diagnostic::AutomaticNumberingLostReason,
     model::{
-        Alignment, CharacterDelta, CharacterFill, CharacterFormatting, CharacterProperties, Color,
-        Finite, FramePt, InvalidValue, ListLabel, ListLevelProperties, ListNumberLabel,
-        ListStringLabel, ListStyle, NoteParagraph, NumberDecoration, NumberFormat, NumberKind,
-        Paragraph, ParagraphLineSpacing, ParagraphStyle, Property, RgbColor, SlideNumber, Text,
-        TextLayout, TextLine,
+        Alignment, CharacterFill, CharacterProperties, Color, Finite, FramePt, InvalidValue,
+        ListLabel, ListLevelProperties, ListNumberLabel, ListStringLabel, ListStyle, NoteParagraph,
+        NumberDecoration, NumberFormat, NumberKind, Paragraph, ParagraphLineSpacing,
+        ParagraphStyle, Property, RgbColor, SlideNumber, Text, TextLayout, TextLine,
     },
     package::{ListPreset, ParagraphPreset, PresetRef, Registrations, TextboxPreset},
 };
@@ -243,6 +246,24 @@ impl<'package> LevelPresets<'_, 'package> {
 }
 
 impl<'package> TextPresets<'package> {
+    pub(super) fn prompt(
+        &self,
+        package: &mut Registrations<'package>,
+        prompt: &str,
+    ) -> Result<Text<'package>, InvalidValue> {
+        audit_string(prompt).map_err(|_| {
+            InvalidValue::new("paragraph breaks or literal line separators in prompt text")
+        })?;
+        let contents = RunContents::styled(
+            package,
+            prompt,
+            EffectiveFonts::base(&self.defaults.first().fonts),
+            CharacterProperties::default(),
+            None,
+        );
+        Ok(Text::from_layout_prompt(self.textbox(package), contents))
+    }
+
     pub(super) fn register(package: &mut Registrations<'package>, styles: &TextStyles) -> Self {
         Self::new(package, TextDefaults::Slot(styles.clone()))
     }
@@ -684,10 +705,6 @@ fn paragraph_overrides(style: &ParagraphStyleOverrides) -> ParagraphStyle {
     }
 }
 
-fn run_overrides(style: &RunStyleOverrides, base: &TextStyle) -> Option<CharacterDelta> {
-    CharacterDelta::new(run_properties(style, base))
-}
-
 fn run_properties(style: &RunStyleOverrides, base: &TextStyle) -> CharacterProperties {
     let mut properties = CharacterProperties {
         font_name: style.latin().map(|name| name.as_str().to_owned()).into(),
@@ -738,7 +755,6 @@ fn ensure_supported<'text>(
     base: &'text TextStyle,
     location: &MeasurementLocation,
 ) -> Result<AuditedRuns<'text>, UnsupportedContent> {
-    use crate::pptx::design::FontPair;
     let reject = |content: &str| UnsupportedContent {
         location: location.clone(),
         content: content.to_owned(),
@@ -751,7 +767,7 @@ fn ensure_supported<'text>(
         color: _,
         bold: _,
         italic: _,
-        fonts,
+        fonts: _,
         alignment: _,
         line_spacing: _,
         space_before: _,
@@ -759,23 +775,10 @@ fn ensure_supported<'text>(
         bullet: _,
         bullet_color: _,
     } = base;
-    let FontPair { latin, east_asian } = fonts;
-    // The list plan and paragraph_overrides project paragraph geometry.
-    if latin != east_asian {
-        return Err(reject(
-            "distinct Latin/East Asian font families (Issue #867)",
-        ));
-    }
     for run in runs {
-        let style = run.style();
         audit_string(run.text()).map_err(reject)?;
-        // emit_runs consumes counted breaks and classified links;
-        // run_overrides consumes supported character properties.
-        if style.east_asian().unwrap_or(east_asian) != style.latin().unwrap_or(latin) {
-            return Err(reject(
-                "distinct Latin/East Asian font overrides (Issue #867)",
-            ));
-        }
+        // emit_runs consumes counted breaks, links and both script fonts;
+        // run_properties consumes the other supported character properties.
     }
     Ok(AuditedRuns { runs, base })
 }
@@ -832,80 +835,8 @@ impl<I> AuditedGroup<'_, I> {
     }
 }
 
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum Constituent<'package> {
-    Run(TextRun<'package>),
-    Hyperlink(HyperlinkField<'package>),
-}
-
-/// Apple's field contains exactly one run. Its destination can only come from
-/// the shared link decision and checked relationship-target encoding; its run
-/// can only be a styled text piece, never a counted break constituent.
-#[derive(Clone, Serialize)]
-struct HyperlinkField<'package> {
-    target: HyperlinkTarget,
-    run: TextPiece<'package>,
-}
-
-impl<'package> HyperlinkField<'package> {
-    fn new(url: &crate::pptx::links::ExternalUrl, run: TextPiece<'package>) -> Self {
-        Self {
-            target: HyperlinkTarget {
-                url: url.relationship_target(),
-            },
-            run,
-        }
-    }
-}
-
-#[derive(Clone, Serialize)]
-struct HyperlinkTarget {
-    #[serde(serialize_with = "serialize_relationship_target")]
-    url: crate::pptx::links::RelationshipTarget,
-}
-
-fn serialize_relationship_target<S: serde::Serializer>(
-    target: &crate::pptx::links::RelationshipTarget,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    serializer.serialize_str(target.as_str())
-}
-
-#[derive(Clone, Serialize)]
-struct TextRun<'package> {
-    string: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    style: Option<CharacterFormatting<'package>>,
-}
-
-/// Opaque outside text: production runs come from audited content or prompts,
-/// separator-split notes and literal numbers, or an audited automatic suffix.
-#[derive(Clone, Serialize)]
-#[cfg_attr(any(test, feature = "keyx-test-support"), derive(Default))]
-#[serde(transparent)]
-pub(super) struct RunContents<'package>(Vec<Constituent<'package>>);
-
-impl RunContents<'_> {
-    fn unstyled(text: String) -> Self {
-        Self(vec![Constituent::Run(TextRun {
-            string: text,
-            style: None,
-        })])
-    }
-
-    pub(super) fn plain_value(&self) -> String {
-        self.0
-            .iter()
-            .map(|c| match c {
-                Constituent::Run(run) => run.string.as_str(),
-                Constituent::Hyperlink(field) => field.run.0.string.as_str(),
-            })
-            .collect()
-    }
-}
-
-/// Layout prompts carry literal text without character overrides.
+/// Unstyled controls carry no script pair; production prompts use TextPresets.
+#[cfg(any(test, feature = "keyx-test-support"))]
 pub(super) fn layout_prompt<'package>(
     preset: super::package::PresetRef<'package, TextboxPreset>,
     prompt: String,
@@ -1053,24 +984,8 @@ pub(super) fn emit_number<'package>(
     frame: FramePt,
     nonphysical_fields: bool,
     physical_position: usize,
-    location: &MeasurementLocation,
-) -> Result<EmittedNumber<'package>, UnsupportedContent> {
+) -> EmittedNumber<'package> {
     let base = presets.defaults.first();
-    let reject = |content: &str| UnsupportedContent {
-        location: location.clone(),
-        content: content.into(),
-    };
-    if base.fonts.latin != base.fonts.east_asian
-        || number.run_style().latin().unwrap_or(&base.fonts.latin)
-            != number
-                .run_style()
-                .east_asian()
-                .unwrap_or(&base.fonts.east_asian)
-    {
-        return Err(reject(
-            "distinct Latin/East Asian font families (Issue #867)",
-        ));
-    }
     let reason = match number_emission(
         NumberInput::from(number),
         nonphysical_fields,
@@ -1124,41 +1039,48 @@ pub(super) fn emit_number<'package>(
             characters.baseline_shift = decorations.baseline_shift;
             characters.background_color = decorations.background_color;
             let textbox = package.add_number_textbox_preset(properties);
-            return Ok(EmittedNumber::Automatic(SlideNumber::new(
+            return EmittedNumber::Automatic(SlideNumber::new(
                 frame,
                 number.wrap(),
                 NumberSuffix(Text::from_layout_prompt(
                     textbox,
-                    RunContents::unstyled(suffix.to_owned()),
+                    RunContents::styled(
+                        package,
+                        suffix,
+                        EffectiveFonts::base(&style.fonts),
+                        CharacterProperties::default(),
+                        None,
+                    ),
                 )),
-            )));
+            ));
         }
         NumberEmission::Literal { reason } => reason,
     };
     let parts = match number.content() {
         PageNumberContent::Field(parts) | PageNumberContent::Literal(parts) => parts,
     };
-    let style = run_overrides(number.run_style(), base)
-        .map(|delta| CharacterFormatting::new(package.add_character_preset(delta)));
-    let properties = number_paragraph_overrides(number, base);
-    let level = presets.level(package, ListLevel::One);
-    let paragraphs = number_paragraphs(&parts.plain_text())
+    let contents: Vec<_> = number_paragraphs(&parts.plain_text())
         .into_iter()
         .map(|string| {
-            Paragraph::number(
-                &level,
-                properties.clone(),
-                RunContents(vec![Constituent::Run(TextRun {
-                    string,
-                    style: style.clone(),
-                })]),
+            RunContents::styled(
+                package,
+                &string,
+                EffectiveFonts::for_run(&base.fonts, number.run_style()),
+                run_properties(number.run_style(), base),
+                None,
             )
         })
         .collect();
-    Ok(EmittedNumber::Literal {
+    let properties = number_paragraph_overrides(number, base);
+    let level = presets.level(package, ListLevel::One);
+    let paragraphs = contents
+        .into_iter()
+        .map(|contents| Paragraph::number(&level, properties.clone(), contents))
+        .collect();
+    EmittedNumber::Literal {
         number: LiteralNumber(Text::new(presets.textbox(package), paragraphs)),
         reason,
-    })
+    }
 }
 
 fn number_paragraphs(text: &str) -> Vec<String> {
@@ -1192,6 +1114,7 @@ fn number_paragraph_overrides(number: &PageNumberOverrides, base: &TextStyle) ->
 }
 
 /// Prompts use the same literal-text audit as content runs.
+#[cfg(any(test, feature = "keyx-test-support"))]
 fn plain_contents<'package>(text: String) -> Result<RunContents<'package>, InvalidValue> {
     audit_string(&text).map_err(InvalidValue::new)?;
     Ok(RunContents::unstyled(text))
@@ -1223,52 +1146,25 @@ pub(super) fn probe_contents<'package>(text: String) -> RunContents<'package> {
     RunContents::unstyled(text)
 }
 
-/// Only run emission can construct this styled, separator-free text piece.
-/// Hyperlink fields accept this type; counted break runs cannot be wrapped.
-#[derive(Clone, serde::Serialize)]
-#[serde(transparent)]
-struct TextPiece<'package>(TextRun<'package>);
-
-impl<'package> TextPiece<'package> {
-    fn into_constituent(self, link: Option<&LinkTarget>) -> Constituent<'package> {
-        match link {
-            Some(LinkTarget::External(url)) if !self.0.string.is_empty() => {
-                Constituent::Hyperlink(HyperlinkField::new(url, self))
-            }
-            // The remaining External case has empty text.
-            Some(LinkTarget::External(_)) | Some(LinkTarget::PlainText(_)) | None => {
-                Constituent::Run(self.0)
-            }
-        }
-    }
-}
-
 /// Emit audited text pieces and separate, unstyled counted breaks.
 fn emit_runs<'package>(
     package: &mut Registrations<'package>,
     audited: AuditedRuns<'_>,
 ) -> RunContents<'package> {
-    RunContents(
-        audited
-            .runs
-            .iter()
-            .flat_map(|run| {
-                let breaks = (run.break_before() > 0).then(|| {
-                    Constituent::Run(TextRun {
-                        string: KEYNOTE_LINE_BREAK.repeat(run.break_before()),
-                        style: None,
-                    })
-                });
-                let text = TextPiece(TextRun {
-                    string: run.text().to_owned(),
-                    style: run_overrides(run.style(), audited.base)
-                        .map(|delta| CharacterFormatting::new(package.add_character_preset(delta))),
-                });
-                let text = text.into_constituent(run.link());
-                breaks.into_iter().chain(std::iter::once(text))
-            })
-            .collect(),
-    )
+    let mut contents = RunContents::default();
+    for run in audited.runs {
+        contents.append(
+            RunContents::styled(
+                package,
+                run.text(),
+                EffectiveFonts::for_run(&audited.base.fonts, run.style()),
+                run_properties(run.style(), audited.base),
+                run.link(),
+            )
+            .with_breaks(run.break_before()),
+        );
+    }
+    contents
 }
 
 pub(super) fn emit<'package, I>(
@@ -1573,33 +1469,59 @@ mod tests {
     }
 
     #[test]
-    fn keyx_empty_linked_text_stays_an_ordinary_run() {
-        use super::super::model::SizePt;
-        use crate::pptx::links::classify_link;
+    fn keyx_layout_sample_text_passes_through_script_splitting() {
+        use super::super::model::{
+            PlaceholderDefinition, PlaceholderInfo, SizePt, SlideBackground,
+        };
+        use serde_json::{json, Value};
+        use std::io::Cursor;
+        use zip::ZipArchive;
 
-        let link = classify_link("https://example.com/").unwrap();
-        Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut package| {
-            let delta = CharacterDelta::new(CharacterProperties {
-                underline: TextLine::Single.into(),
-                ..CharacterProperties::default()
-            })
-            .unwrap();
-            let styled =
-                CharacterFormatting::new(package.registrations().add_character_preset(delta));
-            for style in [None, Some(styled)] {
-                let run = TextRun {
-                    string: String::new(),
-                    style,
-                };
-                let expected = serde_json::to_value(&run).unwrap();
-                let constituent = TextPiece(run).into_constituent(Some(&link));
-                assert!(matches!(constituent, Constituent::Run(_)));
-                assert_eq!(
-                    serde_json::to_value(constituent).unwrap(),
-                    serde_json::json!({"run": expected})
-                );
-            }
+        let (wire, bytes) = Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut package| {
+            let mut base = base_style();
+            base.fonts.east_asian = Typeface::new("Hiragino Mincho ProN").unwrap();
+            let presets = TextPresets::root(package.registrations(), &base);
+            let prompt = presets
+                .prompt(package.registrations(), "Latin 日本語 text")
+                .unwrap();
+            let wire = serde_json::to_value(&prompt).unwrap();
+            let layout = package
+                .add_layout(
+                    "script-prompt",
+                    SlideBackground::solid(RgbColor::new(1.0, 1.0, 1.0).unwrap()),
+                )
+                .unwrap();
+            package
+                .add_text_placeholder_text(
+                    layout,
+                    FramePt::new(54.0, 96.0, 852.0, 240.0).unwrap(),
+                    PlaceholderInfo::Defined(PlaceholderDefinition::title()),
+                    prompt,
+                )
+                .unwrap();
+            package.add_slide(layout).unwrap();
+            (wire, package.finish().unwrap())
         });
+        let runs = wire["paragraphs"][0]["contents"].as_array().unwrap();
+        assert_eq!(
+            runs.iter()
+                .map(|r| r["run"]["string"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["Latin ", "日本語", " text"]
+        );
+        assert!(runs[0]["run"].get("style").is_none());
+        assert!(runs[2]["run"].get("style").is_none());
+        let id = &runs[1]["run"]["style"]["preset_identifier"];
+        let mut archive = ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let presets: Value =
+            serde_json::from_reader(archive.by_name("presets.json").unwrap()).unwrap();
+        let properties = &presets
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["identifier"] == *id)
+            .unwrap()["properties"];
+        assert_eq!(properties, &json!({"font_name":"Hiragino Mincho ProN"}));
     }
 
     #[test]

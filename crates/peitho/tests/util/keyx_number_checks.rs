@@ -27,7 +27,12 @@ fn fields(value: &Value, at: &str, allowed: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn number_text(textbox: &Value, at: &str, automatic: bool) -> Result<String> {
+fn number_text(
+    package: &KeyxPackage,
+    textbox: &Value,
+    at: &str,
+    automatic: bool,
+) -> Result<String> {
     fields(textbox, at, &["geometry", "preset_identifier", "text"])?;
     let geometry = &textbox["geometry"];
     fields(
@@ -69,39 +74,72 @@ fn number_text(textbox: &Value, at: &str, automatic: bool) -> Result<String> {
             )
         })?;
     let mut strings = Vec::new();
+    let mut common_characters = None;
     for (index, paragraph) in paragraphs.iter().enumerate() {
         let path = format!("{path}/paragraphs/{index}");
         fields(paragraph, &path, &["contents", "style"])?;
         let parts = paragraph["contents"]
             .as_array()
-            .filter(|p| p.len() == 1)
+            .filter(|p| !p.is_empty())
             .ok_or_else(|| {
                 error(
                     &path,
-                    "number requires one exact literal run, never a number field",
+                    "number requires exact literal runs, never a number field",
                 )
             })?;
-        fields(&parts[0], &format!("{path}/contents/0"), &["run"])?;
-        let run = &parts[0]["run"];
-        fields(run, &format!("{path}/contents/0/run"), &["string", "style"])?;
-        if paragraph.get("style") != paragraphs[0].get("style")
-            || run.get("style") != paragraphs[0]["contents"][0]["run"].get("style")
-        {
+        if paragraph.get("style") != paragraphs[0].get("style") {
             return Err(error(
                 &path,
                 "every literal number paragraph requires the same number style",
             ));
         }
-        strings.push(
-            run["string"]
-                .as_str()
-                .ok_or_else(|| error(&path, "number run requires its exact measured string"))?,
-        );
+        if automatic && paragraph.get("style").is_some() {
+            return Err(error(
+                &path,
+                "automatic number style must come from its textbox preset",
+            ));
+        }
+        let mut text = String::new();
+        for (index, part) in parts.iter().enumerate() {
+            let path = format!("{path}/contents/{index}");
+            fields(part, &path, &["run"])?;
+            let run = &part["run"];
+            fields(run, &pointer(&path, "run"), &["string", "style"])?;
+            // Script stretches can change only the family. All other run
+            // properties must stay identical across the measured number.
+            let mut characters = package.character_delta(run)?;
+            characters
+                .as_object_mut()
+                .ok_or("number character properties required")?
+                .remove("font_name");
+            if automatic && characters.as_object().is_none_or(|p| !p.is_empty()) {
+                return Err(error(
+                    &path,
+                    "automatic number style must come from its textbox preset",
+                ));
+            }
+            if common_characters
+                .as_ref()
+                .is_some_and(|common| common != &characters)
+            {
+                return Err(error(
+                    &path,
+                    "every literal number paragraph requires the same number style",
+                ));
+            }
+            common_characters = Some(characters);
+            text.push_str(
+                run["string"]
+                    .as_str()
+                    .ok_or_else(|| error(&path, "number run requires its exact measured string"))?,
+            );
+        }
+        strings.push(text);
     }
     Ok(strings.join("\n"))
 }
 
-fn number_placeholder<'a>(object: &'a Value, at: &str) -> Result<&'a Value> {
+fn number_placeholder<'a>(package: &KeyxPackage, object: &'a Value, at: &str) -> Result<&'a Value> {
     fields(object, at, &["source_kind", "object", "placeholder_info"])?;
     let info = &object["placeholder_info"];
     fields(info, &pointer(at, "placeholder_info"), &["defined"])?;
@@ -126,7 +164,7 @@ fn number_placeholder<'a>(object: &'a Value, at: &str) -> Result<&'a Value> {
     }
     fields(&object["object"], &pointer(at, "object"), &["textbox"])?;
     let textbox = &object["object"]["textbox"];
-    number_text(textbox, &format!("{at}/object/textbox"), true)?;
+    number_text(package, textbox, &format!("{at}/object/textbox"), true)?;
     Ok(textbox)
 }
 
@@ -153,7 +191,7 @@ impl KeyxPackage {
                     continue;
                 }
                 let at = format!("main.json#/theme/slide_layouts/{index}/contents/{object_index}");
-                let textbox = number_placeholder(object, &at)?;
+                let textbox = number_placeholder(self, object, &at)?;
                 if number.replace(textbox).is_some() {
                     return Err(error(&at, "layout has duplicate slide_number placeholders"));
                 }
@@ -163,7 +201,7 @@ impl KeyxPackage {
                         "layout number must be available for slides to turn on",
                     ));
                 }
-                if !number_text(textbox, &format!("{at}/object/textbox"), true)?.is_empty() {
+                if !number_text(self, textbox, &format!("{at}/object/textbox"), true)?.is_empty() {
                     return Err(error(&at, "layout number has no authored prompt text"));
                 }
                 paths.insert(format!("{at}/object/textbox"));
@@ -196,7 +234,7 @@ impl KeyxPackage {
             {
                 let at = format!("main.json#/slides/{index}/contents/{object_index}");
                 if is_number(object) {
-                    let textbox = number_placeholder(object, &at)?;
+                    number_placeholder(self, object, &at)?;
                     if control.replace(object).is_some() {
                         return Err(error(&at, "slide has duplicate slide_number placeholders"));
                     }
@@ -204,15 +242,6 @@ impl KeyxPackage {
                         return Err(error(
                             &at,
                             "automatic number must be visible; omitted numbers have no object",
-                        ));
-                    }
-                    let paragraph = &textbox["text"]["paragraphs"][0];
-                    if paragraph.get("style").is_some()
-                        || paragraph["contents"][0]["run"].get("style").is_some()
-                    {
-                        return Err(error(
-                            &at,
-                            "automatic number style must come from its textbox preset",
                         ));
                     }
                     paths.insert(format!("{at}/object/textbox"));
@@ -228,6 +257,7 @@ impl KeyxPackage {
                     fields(object, &at, &["source_kind", "object"])?;
                     fields(&object["object"], &pointer(&at, "object"), &["textbox"])?;
                     if number_text(
+                        self,
                         &object["object"]["textbox"],
                         &format!("{at}/object/textbox"),
                         false,

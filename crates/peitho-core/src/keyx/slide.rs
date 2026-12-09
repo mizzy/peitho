@@ -478,8 +478,7 @@ impl<'design, 'package> DeckEmitter<'design, 'package> {
                         frame,
                         self.nonphysical_fields,
                         physical_position,
-                        &location,
-                    )? {
+                    ) {
                         text::EmittedNumber::Automatic(number) => {
                             slide.fill_slide_number(bound.reference, number)?;
                         }

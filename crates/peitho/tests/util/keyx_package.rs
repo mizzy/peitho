@@ -642,6 +642,21 @@ impl KeyxPackage {
         Ok(self.preset_properties(identifier)?.clone())
     }
 
+    pub fn styled_runs(&self, paragraph: &Value) -> Result<Vec<(String, Value)>> {
+        paragraph["contents"]
+            .as_array()
+            .ok_or("missing paragraph contents")?
+            .iter()
+            .map(|part| {
+                let run = constituent_run(part);
+                Ok((
+                    string(&run["string"], "main.json#/run/string")?.to_owned(),
+                    self.character_delta(run)?,
+                ))
+            })
+            .collect()
+    }
+
     pub fn plain_text(&self) -> Result<Vec<String>> {
         self.main["slides"]
             .as_array()
