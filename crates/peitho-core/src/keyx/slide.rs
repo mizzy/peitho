@@ -6,26 +6,88 @@ use crate::pptx::{
     capture::CaptureDiagnostic,
     design::DesignInput,
     layout::{
-        ContentOverrides, FragmentOverrides, PageOverrides, PicturePlacement, SlotGeometry,
-        SlotGroup,
+        ContentOverrides, FragmentOverrides, PageNumberContent, PageNumberOverrides, PageOverrides,
+        PicturePlacement, SlotGeometry, SlotGroup,
     },
     measure::{DecorationOwnership, MeasurementLocation},
     NativeImage,
 };
 
 use super::{
-    diagnostic::{CellPaddingCollector, KeynoteDiagnostic},
+    diagnostic::{AutomaticNumberingLostReason, CellPaddingCollector, KeynoteDiagnostic},
     layout::{self, BoundLayout, LayoutError},
     media::ImageMediaError,
     model::{
         CharacterFill, Color, FramePt, InvalidValue, PaintShape, Picture, PictureEffects, RgbColor,
-        ShapePath, Stroke, Table, TableCell, Text,
+        ShapePath, SlideNumber, Stroke, Table, TableCell, Text,
     },
     package::{MediaKind, Package, PackageError, PlaceholderRef, SlideWriter},
     text::{self, NotePresets, TextPresets, UnsupportedContent},
 };
 
 pub(super) type Emission = (Vec<u8>, Vec<CaptureDiagnostic>, Vec<KeynoteDiagnostic>);
+
+/// A read-only projection of the sealed derivation, also permitting direct
+/// policy tests for counters that upstream currently rejects before emission.
+enum NumberInput<'number> {
+    Field {
+        prefix: &'number str,
+        current: &'number str,
+        suffix: &'number str,
+    },
+    Literal,
+}
+
+impl<'number> From<&'number PageNumberOverrides> for NumberInput<'number> {
+    fn from(number: &'number PageNumberOverrides) -> Self {
+        match number.content() {
+            PageNumberContent::Field(parts) => Self::Field {
+                prefix: parts.prefix(),
+                current: parts.current(),
+                suffix: parts.suffix(),
+            },
+            PageNumberContent::Literal(_) => Self::Literal,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum NumberEmission<'number> {
+    Omit,
+    Placeholder {
+        suffix: &'number str,
+    },
+    Literal {
+        reason: Option<AutomaticNumberingLostReason>,
+    },
+}
+
+/// Measurement 5, Keynote 16: slide-local predefined placeholders prepend the
+/// physical field to their authored text. Layout text is ignored; omission hides.
+/// P1/P2 (slides 223/224) confirm that a slide-local textbox preset styles both
+/// the field and its suffix, so style overrides preserve automatic numbering.
+fn number_emission(
+    number: Option<NumberInput<'_>>,
+    physical_position: usize,
+) -> NumberEmission<'_> {
+    let Some(number) = number else {
+        return NumberEmission::Omit;
+    };
+    let reason = match number {
+        NumberInput::Literal => None,
+        NumberInput::Field { prefix, .. } if !prefix.is_empty() => {
+            Some(AutomaticNumberingLostReason::Prefix)
+        }
+        NumberInput::Field { current, .. } if current != physical_position.to_string() => {
+            Some(AutomaticNumberingLostReason::NotPhysicalNumber {
+                current: current.into(),
+                physical_position,
+            })
+        }
+        NumberInput::Field { suffix, .. } => return NumberEmission::Placeholder { suffix },
+    };
+    NumberEmission::Literal { reason }
+}
 
 #[derive(Debug)]
 pub enum PageEmissionError {
@@ -219,13 +281,8 @@ impl<'design, 'package> DeckEmitter<'design, 'package> {
         layout: &BoundLayout<'package>,
         page: &PageOverrides<Arc<NativeImage>>,
     ) -> Result<(), PageEmissionError> {
-        if page.page_number().is_some() {
-            return Err(PageEmissionError::UnsupportedContent {
-                location: page.page().location(),
-                content: "page numbers (task 13)".into(),
-            });
-        }
         let audited = text::audit_page(page)?;
+        let physical_position = self.package.next_slide_position();
         self.package
             .with_slide(layout.reference(), |registrations, slide| {
                 if let Some(png) = page.background() {
@@ -441,6 +498,50 @@ impl<'design, 'package> DeckEmitter<'design, 'package> {
                 for (location, object) in objects {
                     fill_object(slide, &location, object)?;
                 }
+                let location = MeasurementLocation::PageNumber {
+                    key: page.page().key.clone(),
+                    step: page.page().step,
+                };
+                let emission =
+                    number_emission(page.page_number().map(NumberInput::from), physical_position);
+                if let Some(number) = page.page_number() {
+                    let bound = layout
+                        .number()
+                        .ok_or_else(|| LayoutError::MissingPlaceholder {
+                            location: location.clone(),
+                        })?;
+                    let suffix = match &emission {
+                        NumberEmission::Placeholder { suffix } => Some(*suffix),
+                        NumberEmission::Literal { .. } | NumberEmission::Omit => None,
+                    };
+                    let text = text::emit_number(
+                        registrations,
+                        &bound.presets,
+                        number,
+                        suffix,
+                        &location,
+                    )?;
+                    let frame = number
+                        .transform()
+                        .map(layout::frame)
+                        .transpose()?
+                        .unwrap_or(bound.frame);
+                    match emission {
+                        NumberEmission::Placeholder { .. } => slide.fill_slide_number(
+                            bound.reference,
+                            SlideNumber::new(frame, number.wrap(), text, true),
+                        )?,
+                        NumberEmission::Literal { reason, .. } => {
+                            slide.add_literal_number(frame, number.wrap(), text);
+                            if let Some(reason) = reason {
+                                self.keynote_diagnostics.push(
+                                    KeynoteDiagnostic::automatic_numbering_lost(location, reason),
+                                );
+                            }
+                        }
+                        NumberEmission::Omit => {}
+                    }
+                }
                 Ok(())
             })
     }
@@ -490,6 +591,61 @@ fn fill_object<'package>(
 mod tests {
     use super::super::model::{ParagraphStyle, SizePt, SlideBackground, TextLayout};
     use super::*;
+
+    #[test]
+    fn keyx_number_decision_requires_an_exact_physical_field_and_no_prefix() {
+        for suffix in ["", " / 200", " (3)  "] {
+            assert_eq!(
+                number_emission(
+                    Some(NumberInput::Field {
+                        prefix: "",
+                        current: "3",
+                        suffix,
+                    }),
+                    3
+                ),
+                NumberEmission::Placeholder { suffix }
+            );
+        }
+        for prefix in ["Day 1 · ", " ", "3"] {
+            assert_eq!(
+                number_emission(
+                    Some(NumberInput::Field {
+                        prefix,
+                        current: "3",
+                        suffix: " / 200",
+                    }),
+                    3
+                ),
+                NumberEmission::Literal {
+                    reason: Some(AutomaticNumberingLostReason::Prefix)
+                }
+            );
+        }
+        for current in ["I", "03", "3 ", "2", "4", "٣", "", "+3"] {
+            assert_eq!(
+                number_emission(
+                    Some(NumberInput::Field {
+                        prefix: "",
+                        current,
+                        suffix: " / 200",
+                    }),
+                    3
+                ),
+                NumberEmission::Literal {
+                    reason: Some(AutomaticNumberingLostReason::NotPhysicalNumber {
+                        current: current.into(),
+                        physical_position: 3,
+                    }),
+                }
+            );
+        }
+        assert_eq!(
+            number_emission(Some(NumberInput::Literal), 1),
+            NumberEmission::Literal { reason: None }
+        );
+        assert_eq!(number_emission(None, 3), NumberEmission::Omit);
+    }
 
     #[test]
     fn keyx_probe_fill_failures_keep_fragment_context() {

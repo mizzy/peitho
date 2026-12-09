@@ -842,6 +842,33 @@ KEYX_ARTIFACT_DIR=.screenshots/keyx cargo test -p peitho --test export_keyx keyx
 scripts/keyx-keynote-check.sh open .screenshots/keyx/numbers.keyx .screenshots/keyx/numbers-open
 ```
 
+**As built** (2026-12-09):
+
+- Derivation decides each page's number: `PageNumberContent::Field` or `Literal` with the measured prefix, current number and suffix, the layout placeholder's frame, style and wrap, and sparse per-page overrides. A hidden number and a missing measurement both arrive as no number (the missing case keeps its shared warning and stays in the background image). A deck with any step copy arrives all `Literal`, as in the pptx export.
+- One typed function makes the only keyx decision, from Measurement 5. A number is written as Keynote's automatic placeholder exactly when it is a `Field`, its measured prefix is empty, and its measured current text equals the page's physical position in the package. The slide then carries the predefined `slide_number` text box at the page's frame with the measured suffix as its text, so `3 / 12` stays automatic for the `3`. Otherwise the exact measured text is written as an untagged text box at the same frame and style, with a located Keynote-only fact naming the reason (a prefix; a current text that is not the physical number, such as a non-decimal counter). An upstream `Literal` is written the same way without a new fact: the pptx export has the same limit and says nothing there either.
+- No number means the slide omits the object, which is enough to hide the layout's placeholder (measured); the same omission keeps a literal page from also showing the automatic number.
+- The layout's placeholder carries the voted frame and a text box preset, and no text (Keynote ignores layout text). The field takes its style only from the object's text box preset, so a page with a style override gets a preset of its own, with the paragraph and run overrides merged in and deduplicated by the registry.
+- The total in `current / total` is the measured literal, as in the pptx export.
+- The independent checker reads number objects strictly (the predefined kind only on a text box, visible, frame, preset, text forms; a literal is never tagged), with mutation tests.
+
+**Measured** — Measurement 5, 2026-12-09, Keynote 16.0 (macOS 27.2.1, Japanese UI). `numbers.keyx` SHA-256 `d94587640fccc3d07e813a3745f7f95444c1c2124de3b54aef055be4b1b4d5aa`; probes are slides 186–228 of `text-probe.keyx` `7d4c4ff727cdfb36718e453249130118ab9681f5727cbf61b833b7977c829280`. Method: scratch copies; each text item's text, position, size, font and font size read through the scripting interface (an automatic number reads as U+FFFC); slide images exported and read; closed without saving.
+
+| Written | Observed |
+|---|---|
+| a predefined `slide_number` text box or shape on the slide, empty text, `is_visible` true or omitted (slides 186, 187, 193, 220, 222) | the slide's physical number, at the written frame, in the text box preset's style |
+| text on the slide's placeholder, in any of the three text forms (slides 195, 199–201, 205–207, 211–213, 217–219) | the number first, then the text: `195Day 1 · 1`, `2111 / 200`. A suffix is expressible, a prefix is not |
+| text on the layout's placeholder (slides 196–198, 202–204, 208–210, 214–216) | ignored; only the number shows |
+| the slide omits the object while its layout has one (slide 192); `is_visible` false (slides 188, 221) | no number |
+| a frame override on the slide (slide 189) | the number moves to it |
+| a paragraph or run style on the slide's text (slide 190) | styles the appended text only; the number keeps the preset's style |
+| the slide's placeholder references another text box preset, without and with a suffix (slides 223, 224) | number and suffix take that preset's font, size, weight and colour |
+| no-wrap and wrapping geometry with a long suffix, right aligned (slides 225, 226) | no-wrap: one line growing leftwards from the right edge; wrapping: the 80 pt box, several lines |
+| a custom tag named `slide_number`; an untagged literal (slides 194, 191) | ordinary text |
+| production-path pages: an automatic number with a suffix, a literal with a prefix (slides 227, 228) | `227 / 228` automatic; `Day 3 · 228` as text |
+| `numbers.keyx` (three slides), then slide 3 moved to the front in Keynote | opens with the no-warnings line; `1 / 3`, no number, `3 / 3`; after the move the moved slide shows `1 / 3` and the former first slide `2 / 3`: the current number renumbers, the total stays literal |
+
+Not measured: inserting and deleting slides by hand, and the Format panel's slide-number checkbox (both need the UI; the scripted move shows the renumbering). The schema has no total-count field and no skipped-slide flag.
+
 ### 14. Preserve public reveal pages without another reveal consumer
 
 **Dependencies:** 13. **Goal:** Emit exactly the retained final/step pages, their order, emphasis, notes, and logical page numbers.

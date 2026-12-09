@@ -66,14 +66,37 @@ impl CellPaddingRaisedToMinimum {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AutomaticNumberingLostReason {
+    Prefix,
+    NotPhysicalNumber {
+        current: String,
+        physical_position: usize,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeynoteDiagnosticKind {
     CellPaddingRaisedToMinimum(CellPaddingRaisedToMinimum),
+    /// A derived automatic number was emitted as its exact measured literal.
+    AutomaticNumberingLost(AutomaticNumberingLostReason),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeynoteDiagnostic {
     location: MeasurementLocation,
     kind: KeynoteDiagnosticKind,
+}
+
+impl KeynoteDiagnostic {
+    pub(super) fn automatic_numbering_lost(
+        location: MeasurementLocation,
+        reason: AutomaticNumberingLostReason,
+    ) -> Self {
+        Self {
+            location,
+            kind: KeynoteDiagnosticKind::AutomaticNumberingLost(reason),
+        }
+    }
 }
 
 #[cfg(feature = "keyx-test-support")]
@@ -88,7 +111,8 @@ impl KeynoteDiagnostic {
 
     pub fn severity(&self) -> DiagnosticSeverity {
         match self.kind {
-            KeynoteDiagnosticKind::CellPaddingRaisedToMinimum(_) => DiagnosticSeverity::Note,
+            KeynoteDiagnosticKind::CellPaddingRaisedToMinimum(_)
+            | KeynoteDiagnosticKind::AutomaticNumberingLost(_) => DiagnosticSeverity::Note,
         }
     }
 }

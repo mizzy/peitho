@@ -7,8 +7,8 @@ use crate::pptx::{
     capture::{CaptureDiagnostic, DiagnosticKind},
     design::{Bullet, FontSize, ListLevel, NumberingScheme, TextAlignment, TextStyle, TextStyles},
     layout::{
-        PageOverrides, ParagraphOverrides, ParagraphStyleOverrides, RunOverrides,
-        RunStyleOverrides, SlotGroup, SlotOverrides,
+        PageNumberContent, PageNumberOverrides, PageOverrides, ParagraphOverrides,
+        ParagraphStyleOverrides, RunOverrides, RunStyleOverrides, SlotGroup, SlotOverrides,
     },
     links::LinkTarget,
     measure::MeasurementLocation,
@@ -683,6 +683,10 @@ fn paragraph_overrides(style: &ParagraphStyleOverrides) -> ParagraphStyle {
 }
 
 fn run_overrides(style: &RunStyleOverrides, base: &TextStyle) -> Option<CharacterDelta> {
+    CharacterDelta::new(run_properties(style, base))
+}
+
+fn run_properties(style: &RunStyleOverrides, base: &TextStyle) -> CharacterProperties {
     let mut properties = CharacterProperties {
         font_name: style.latin().map(|name| name.as_str().to_owned()).into(),
         font_size: style
@@ -709,7 +713,7 @@ fn run_overrides(style: &RunStyleOverrides, base: &TextStyle) -> Option<Characte
     // Checked absolute spacing can differ while the emitted em ratio stays
     // inherited, for example 1 pt / 24 pt and 1.5 pt / 36 pt.
     properties.tracking = difference(Finite::tracking(letter_spacing, font_size), tracking(base));
-    CharacterDelta::new(properties)
+    properties
 }
 
 #[derive(Debug)]
@@ -907,6 +911,131 @@ pub(super) fn layout_prompt<'package>(
         InvalidValue::new("paragraph breaks or literal line separators in prompt text")
     })?;
     Ok(Text::from_layout_prompt(preset, contents))
+}
+
+/// A number placeholder has no authored prompt. Its kind supplies the number.
+pub(super) fn number_prompt<'package>(
+    preset: PresetRef<'package, TextboxPreset>,
+) -> Text<'package> {
+    Text::from_layout_prompt(preset, RunContents::unstyled(String::new()))
+}
+
+/// Number text is already measured and paired with its logical page upstream.
+/// Retain it verbatim, including whitespace and separator characters; it is not
+/// an ordinary content run and must never be parsed to recover a number.
+pub(super) fn emit_number<'package>(
+    package: &mut Registrations<'package>,
+    presets: &TextPresets<'package>,
+    number: &PageNumberOverrides,
+    automatic_suffix: Option<&str>,
+    location: &MeasurementLocation,
+) -> Result<Text<'package>, UnsupportedContent> {
+    let base = presets.defaults.first();
+    let reject = |content: &str| UnsupportedContent {
+        location: location.clone(),
+        content: content.into(),
+    };
+    if base.fonts.latin != base.fonts.east_asian
+        || number.run_style().latin().unwrap_or(&base.fonts.latin)
+            != number
+                .run_style()
+                .east_asian()
+                .unwrap_or(&base.fonts.east_asian)
+    {
+        return Err(reject(
+            "distinct Latin/East Asian font families (Issue #867)",
+        ));
+    }
+    if let Some(suffix) = automatic_suffix {
+        // P1/P2 measured that the slide-local textbox preset styles both the
+        // automatic field and its suffix.
+        let style = TextStyle {
+            font_size: number.run_style().font_size().unwrap_or(base.font_size),
+            letter_spacing: number
+                .run_style()
+                .letter_spacing()
+                .unwrap_or(base.letter_spacing),
+            color: number.run_style().color().unwrap_or(base.color),
+            bold: number.run_style().bold().unwrap_or(base.bold),
+            italic: number.run_style().italic().unwrap_or(base.italic),
+            fonts: crate::pptx::design::FontPair {
+                latin: number
+                    .run_style()
+                    .latin()
+                    .unwrap_or(&base.fonts.latin)
+                    .clone(),
+                east_asian: number
+                    .run_style()
+                    .east_asian()
+                    .unwrap_or(&base.fonts.east_asian)
+                    .clone(),
+            },
+            alignment: number.style().alignment().unwrap_or(base.alignment),
+            line_spacing: number.style().line_spacing().unwrap_or(base.line_spacing),
+            space_before: number.style().space_before().unwrap_or(base.space_before),
+            ..base.clone()
+        };
+        let mut properties = paragraph_style(&style);
+        let paragraph = number_paragraph_overrides(number, base);
+        if !paragraph.left_indent.is_omitted() {
+            properties.left_indent = paragraph.left_indent;
+        }
+        if !paragraph.first_line_indent.is_omitted() {
+            properties.first_line_indent = paragraph.first_line_indent;
+        }
+        properties.right_indent = paragraph.right_indent;
+        let decorations = run_properties(number.run_style(), base);
+        let characters = properties
+            .character_properties
+            .as_mut()
+            .expect("number character properties");
+        characters.strikethrough = decorations.strikethrough;
+        characters.underline = decorations.underline;
+        characters.baseline_shift = decorations.baseline_shift;
+        characters.background_color = decorations.background_color;
+        let textbox = package.add_number_textbox_preset(properties);
+        return Ok(Text::from_layout_prompt(
+            textbox,
+            RunContents::unstyled(suffix.to_owned()),
+        ));
+    }
+    let parts = match number.content() {
+        PageNumberContent::Field(parts) | PageNumberContent::Literal(parts) => parts,
+    };
+    let contents = RunContents(vec![Constituent::Run(TextRun {
+        string: parts.plain_text(),
+        style: run_overrides(number.run_style(), base)
+            .map(|delta| CharacterFormatting::new(package.add_character_preset(delta))),
+    })]);
+    let properties = number_paragraph_overrides(number, base);
+    let level = presets.level(package, ListLevel::One);
+    Ok(Text::new(
+        presets.textbox(package),
+        vec![Paragraph::number(&level, properties, contents)],
+    ))
+}
+
+fn number_paragraph_overrides(number: &PageNumberOverrides, base: &TextStyle) -> ParagraphStyle {
+    let mut properties = paragraph_overrides(number.style());
+    properties.left_indent = number
+        .style()
+        .margin_left()
+        .map(|n| Finite::emu(n.get()))
+        .into();
+    if number.style().margin_left().is_some() || number.style().first_line().is_some() {
+        properties.first_line_indent = first_line(
+            number
+                .style()
+                .margin_left()
+                .map_or(base.indent.margin_left(), |n| n.get()),
+            number
+                .style()
+                .first_line()
+                .map_or(base.indent.first_line(), |n| n.get()),
+        )
+        .into();
+    }
+    properties
 }
 
 /// Prompts use the same literal-text audit as content runs.

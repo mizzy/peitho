@@ -168,6 +168,16 @@ impl TextFramePt {
             ..frame
         })
     }
+
+    /// A measured number without soft wraps keeps derivation's no-wrap choice.
+    /// Measurement 1 established natural width with width_valid = false.
+    pub(super) fn number(frame: FramePt, wrap: crate::pptx::design::BodyWrap) -> Self {
+        Self(FramePt {
+            width_valid: Some(matches!(wrap, crate::pptx::design::BodyWrap::Square)),
+            height_valid: Some(false),
+            ..frame
+        })
+    }
 }
 
 /// Opaque sRGB components in the inclusive range 0 through 1.
@@ -235,7 +245,7 @@ pub(super) struct CharacterFill {
     pub color: Color,
 }
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Alignment {
     Left,
@@ -245,7 +255,7 @@ pub(super) enum Alignment {
 }
 
 /// Sparse properties: omitted values inherit from the adopted paragraph preset.
-#[derive(Clone, Default, Serialize)]
+#[derive(Clone, Default, PartialEq, Serialize)]
 pub struct ParagraphStyle {
     #[serde(skip_serializing_if = "Property::is_omitted")]
     pub(super) alignment: Property<Alignment>,
@@ -319,13 +329,13 @@ impl CharacterDelta {
     }
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 pub(super) struct ParagraphLineSpacing {
     kind: LineSpacingKind,
     value: Finite,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum LineSpacingKind {
     Exact,
@@ -387,7 +397,7 @@ impl ParagraphStyle {
     }
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 struct InsetsPt {
     left: Finite,
     top: Finite,
@@ -395,14 +405,14 @@ struct InsetsPt {
     bottom: Finite,
 }
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VerticalAlignment {
     Top,
 }
 
 /// Padding in points, vertical alignment and the text-fit choice.
-#[derive(Serialize)]
+#[derive(PartialEq, Serialize)]
 pub struct TextLayout {
     padding: InsetsPt,
     vertical_alignment: VerticalAlignment,
@@ -1300,6 +1310,17 @@ pub(super) enum PlaceholderInfo {
 #[derive(Clone, Serialize)]
 pub(super) struct PlaceholderDefinition {
     pub kind: PlaceholderKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    is_visible: Option<bool>,
+}
+
+impl PlaceholderDefinition {
+    pub(super) fn new(kind: PlaceholderKind) -> Self {
+        Self {
+            is_visible: (kind == PlaceholderKind::SlideNumber).then_some(true),
+            kind,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize)]
@@ -1307,6 +1328,43 @@ pub(super) struct PlaceholderDefinition {
 pub(super) enum PlaceholderKind {
     Title,
     Body,
+    SlideNumber,
+}
+
+/// The automatic number is a predefined placeholder, never an inline field.
+/// Only this constructor supplies its required, explicit visibility flag.
+pub(super) struct SlideNumber<'package> {
+    textbox: Textbox<'package>,
+    is_visible: bool,
+}
+
+impl<'package> SlideNumber<'package> {
+    pub(super) fn new(
+        frame: FramePt,
+        wrap: crate::pptx::design::BodyWrap,
+        text: Text<'package>,
+        is_visible: bool,
+    ) -> Self {
+        Self {
+            textbox: Textbox {
+                geometry: TextFramePt::number(frame, wrap),
+                preset_identifier: text.preset(),
+                text,
+            },
+            is_visible,
+        }
+    }
+
+    pub(super) fn into_object(self) -> SlideObject<'package> {
+        SlideObject {
+            source_kind: SourceKind::Placeholder,
+            object: CanvasObject::Textbox(self.textbox),
+            placeholder_info: Some(PlaceholderInfo::Defined(PlaceholderDefinition {
+                kind: PlaceholderKind::SlideNumber,
+                is_visible: Some(self.is_visible),
+            })),
+        }
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -1405,6 +1463,19 @@ pub(super) struct Paragraph<'package> {
 }
 
 impl<'package> Paragraph<'package> {
+    pub(super) fn number(
+        level: &super::text::LevelPresets<'_, 'package>,
+        properties: ParagraphStyle,
+        contents: RunContents<'package>,
+    ) -> Self {
+        Self {
+            contents,
+            style: (!properties.is_empty())
+                .then(|| ParagraphFormatting::with_level(level, properties)),
+            list: None,
+        }
+    }
+
     #[cfg(any(test, feature = "keyx-test-support"))]
     pub(super) fn empty() -> Self {
         Self {

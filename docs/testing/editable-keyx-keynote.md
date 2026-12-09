@@ -409,6 +409,28 @@ On copies of `notes.keyx` and `text-probe.keyx`:
 3. Look at the notes pane and the presenter display, and edit a note. If
    not done, record that.
 
+## Task 13: page numbers (Measurement 5)
+
+```sh
+KEYX_ARTIFACT_DIR=.screenshots/keyx \
+  cargo test -p peitho --test export_keyx keyx_page_numbers -- --exact --nocapture
+KEYX_ARTIFACT_DIR=.screenshots/keyx \
+  cargo test -p peitho --test export_keyx keyx_task13_number_probes -- --exact --nocapture
+scripts/keyx-keynote-check.sh open .screenshots/keyx/numbers.keyx .screenshots/keyx/numbers-open
+```
+
+On copies of `numbers.keyx` and `text-probe.keyx`:
+
+1. Read every text item's text, position, size, font and font size on
+   probe slides 186–228 through the scripting interface. An automatic
+   number reads as U+FFFC. Export the slide images and read what is drawn.
+   Compare with the plan's Task 13 **Measured** table.
+2. In `numbers.keyx`, check each slide's number, then move the last slide
+   to the front through the scripting interface and export again: the
+   current numbers must follow the new order, the total stays as written.
+3. Insert and delete slides by hand and toggle the slide-number checkbox.
+   If not done, record that.
+
 ## Run record
 
 ### Task 1: minimal package
@@ -731,4 +753,19 @@ SHA-256 `bf38674c458bbc62b5e9c00ef6aefb7b81e810827319fbd0abe9f42cc53ddba6`,
 - A review found that a note containing U+2028 failed the export. The
   note emitter now splits at those characters; slide 185 and `notes.keyx`
   slide 10 read as two paragraphs.
+- Step 3 was not done (it needs Keynote's UI).
+
+### Task 13: page numbers (Measurement 5)
+
+2026-12-09, macOS 27.2.1, Keynote 16.0, Japanese UI. `numbers.keyx` SHA-256
+`d94587640fccc3d07e813a3745f7f95444c1c2124de3b54aef055be4b1b4d5aa`,
+`text-probe.keyx`
+`7d4c4ff727cdfb36718e453249130118ab9681f5727cbf61b833b7977c829280`.
+
+- `open` on `numbers.keyx` returned 0: three slides, the no-warnings line.
+- Steps 1 and 2 passed; the observations are in the plan's Task 13
+  **Measured** table. The field-versus-literal rule was written only after
+  the first probes (slides 186–222) were read; slides 223–228 then
+  confirmed that a slide's own text box preset styles the number, so a
+  style override stays automatic.
 - Step 3 was not done (it needs Keynote's UI).

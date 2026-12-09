@@ -40,8 +40,8 @@
 //! ```
 
 pub use super::diagnostic::{
-    CellPaddingRaise, CellPaddingRaisedToMinimum, CellSide, KeynoteDiagnostic,
-    KeynoteDiagnosticKind,
+    AutomaticNumberingLostReason, CellPaddingRaise, CellPaddingRaisedToMinimum, CellSide,
+    KeynoteDiagnostic, KeynoteDiagnosticKind,
 };
 pub use super::layout::LayoutError;
 pub use super::model::{FramePt, InvalidValue, ParagraphStyle, RgbColor, SizePt, TextLayout};
@@ -233,6 +233,65 @@ pub struct ProbeOutput {
     pub bytes: Vec<u8>,
     pub diagnostics: Vec<CaptureDiagnostic>,
     pub keynote_diagnostics: Vec<KeynoteDiagnostic>,
+}
+
+/// Measurement 5 starts with the production number model and registration.
+/// Further controls change only schema-supported properties in probe JSON.
+pub fn number_property_probe() -> Result<Vec<u8>, PackageError> {
+    use super::model::{Alignment, ParagraphLineSpacing, SlideBackground, SlideNumber};
+    use crate::pptx::design::{BodyWrap, LineSpacing};
+    Package::build(SizePt::new(960.0, 540.0)?, |mut package| {
+        let label_paragraph = package.add_paragraph_preset(ParagraphStyle::new(
+            "Helvetica",
+            24.0,
+            false,
+            RgbColor::new(0.0, 0.0, 0.0)?,
+        )?);
+        let label_box = package.add_textbox_preset(label_paragraph, TextLayout::measured());
+        let mut style =
+            ParagraphStyle::new("Helvetica", 14.0, false, RgbColor::new(0.8, 0.1, 0.2)?)?;
+        style.alignment = Alignment::Right.into();
+        style.line_spacing =
+            ParagraphLineSpacing::exact(LineSpacing::new(1800).expect("18 pt pitch")).into();
+        let paragraph = package.add_paragraph_preset(style);
+        let textbox = package.add_textbox_preset(paragraph, TextLayout::measured());
+        let layout = package.add_layout(
+            "m5-number-visible",
+            SlideBackground::solid(RgbColor::new(1.0, 1.0, 1.0)?),
+        )?;
+        let frame = FramePt::new(860.0, 500.0, 80.0, 24.0)?;
+        let reference = package.add_slide_number_placeholder(
+            layout,
+            SlideNumber::new(frame, BodyWrap::Square, text::number_prompt(textbox), true),
+        )?;
+        for (label, visible) in [("m5-number-visible-a", true), ("m5-number-hidden", false)] {
+            let mut slide = package.add_slide(layout)?;
+            slide.add_textbox(
+                FramePt::new(54.0, 48.0, 852.0, 44.0)?,
+                Text::single(label_box, label)?,
+            );
+            slide.fill_slide_number(
+                reference,
+                SlideNumber::new(
+                    frame,
+                    BodyWrap::Square,
+                    text::number_prompt(textbox),
+                    visible,
+                ),
+            )?;
+        }
+        let mut literal = package.add_slide(layout)?;
+        literal.add_textbox(
+            FramePt::new(54.0, 48.0, 852.0, 44.0)?,
+            Text::single(label_box, "m5-number-literal-7")?,
+        );
+        literal.fill_slide_number(
+            reference,
+            SlideNumber::new(frame, BodyWrap::Square, text::number_prompt(textbox), false),
+        )?;
+        literal.add_literal_number(frame, BodyWrap::NoWrap, Text::single(textbox, "7")?);
+        package.finish()
+    })
 }
 
 /// Measurement 2 only. Start with the typed production table, then omit or
@@ -1093,9 +1152,9 @@ pub fn text_property_probe() -> Result<Vec<u8>, ProbeError> {
                         layout,
                         textbox,
                         frame,
-                        PlaceholderInfo::Defined(PlaceholderDefinition {
-                            kind: PlaceholderKind::Title,
-                        }),
+                        PlaceholderInfo::Defined(PlaceholderDefinition::new(
+                            PlaceholderKind::Title,
+                        )),
                         case.name,
                     )?;
                     package.add_slide(layout)?.fill_text_at(

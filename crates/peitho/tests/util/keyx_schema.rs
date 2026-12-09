@@ -2,7 +2,8 @@
 //! schemas; reference checks and opening in Keynote remain separate acceptance gates.
 //! Apple's Preset.schema.json only constrains properties to an object. Peitho deliberately applies
 //! stricter body checks at exactly the reference sites its emitter writes:
-//! - Textbox.preset_identifier -> Stylesheet.ShapeStyle.ShapeProperties.schema.json.
+//! - Textbox/Shape.preset_identifier -> Stylesheet.ShapeStyle.ShapeProperties.schema.json.
+//!   Number measurement controls exercise both predefined placeholder object kinds.
 //! - ParagraphProperties.preset_identifier -> ParagraphProperties.schema.json, reached through
 //!   paragraph_properties in shape properties or Paragraph.style. Task 5 uses the latter for
 //!   sparse level presets; the schema traversal already follows Paragraph.style's Apple $ref.
@@ -64,7 +65,9 @@ const LIST_PROPERTIES: &str = "ListProperties.schema.json";
 
 fn property_schema(site: &str, field: &str) -> Option<&'static str> {
     match (site, field) {
-        ("Textbox.schema.json", "preset_identifier") => Some(SHAPE_PROPERTIES),
+        ("Textbox.schema.json" | "Shape.schema.json", "preset_identifier") => {
+            Some(SHAPE_PROPERTIES)
+        }
         (PARAGRAPH_PROPERTIES, "preset_identifier") => Some(PARAGRAPH_PROPERTIES),
         (CHARACTER_PROPERTIES, "preset_identifier") => Some(CHARACTER_PROPERTIES),
         (LIST_PROPERTIES, "preset_identifier") => Some(LIST_PROPERTIES),

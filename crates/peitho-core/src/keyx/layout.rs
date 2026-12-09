@@ -12,9 +12,9 @@ use crate::pptx::{
 use super::{
     model::{
         FramePt, InvalidValue, Picture, PlaceholderDefinition, PlaceholderInfo, PlaceholderKind,
-        RgbColor, SizePt, SlideBackground,
+        RgbColor, SizePt, SlideBackground, SlideNumber,
     },
-    package::{LayoutRef, MediaKind, Package, PackageError, PlaceholderRef},
+    package::{LayoutRef, MediaKind, NumberPlaceholderRef, Package, PackageError, PlaceholderRef},
     slide::{DeckEmitter, Emission},
     text::{points_from_emu, TextPresets},
 };
@@ -115,6 +115,13 @@ pub(super) struct BoundLayout<'package> {
     reference: LayoutRef<'package>,
     placeholders: Vec<(Name, PlaceholderRef<'package>, FramePt)>,
     text_presets: Vec<(Name, PlaceholderRef<'package>, TextPresets<'package>)>,
+    number: Option<BoundNumber<'package>>,
+}
+
+pub(super) struct BoundNumber<'package> {
+    pub reference: NumberPlaceholderRef<'package>,
+    pub frame: FramePt,
+    pub presets: TextPresets<'package>,
 }
 
 impl<'package> LayoutBindings<'package> {
@@ -144,17 +151,17 @@ impl<'package> LayoutBindings<'package> {
                 let tag = placeholder.name.as_str();
                 let (info, styles) = match &placeholder.content {
                     PlaceholderContent::Title(styles) => (
-                        PlaceholderInfo::Defined(PlaceholderDefinition {
-                            kind: PlaceholderKind::Title,
-                        }),
+                        PlaceholderInfo::Defined(PlaceholderDefinition::new(
+                            PlaceholderKind::Title,
+                        )),
                         Some(styles),
                     ),
                     PlaceholderContent::Body(styles) if !has_body => {
                         has_body = true;
                         (
-                            PlaceholderInfo::Defined(PlaceholderDefinition {
-                                kind: PlaceholderKind::Body,
-                            }),
+                            PlaceholderInfo::Defined(PlaceholderDefinition::new(
+                                PlaceholderKind::Body,
+                            )),
                             Some(styles),
                         )
                     }
@@ -218,12 +225,30 @@ impl<'package> LayoutBindings<'package> {
                 };
                 placeholders.push((placeholder.name.clone(), handle, frame));
             }
+            let number = layout
+                .page_number()
+                .map(|number| {
+                    let frame = frame(number.frame)?;
+                    let presets = TextPresets::root(package.registrations(), &number.style);
+                    let text = super::text::number_prompt(presets.textbox(package.registrations()));
+                    let handle = package.add_slide_number_placeholder(
+                        reference,
+                        SlideNumber::new(frame, number.wrap, text, true),
+                    )?;
+                    Ok::<_, LayoutError>(BoundNumber {
+                        reference: handle,
+                        frame,
+                        presets,
+                    })
+                })
+                .transpose()?;
             layouts.push((
                 source_id,
                 BoundLayout {
                     reference,
                     placeholders,
                     text_presets,
+                    number,
                 },
             ));
         }
@@ -232,6 +257,10 @@ impl<'package> LayoutBindings<'package> {
 }
 
 impl<'package> BoundLayout<'package> {
+    pub(super) fn number(&self) -> Option<&BoundNumber<'package>> {
+        self.number.as_ref()
+    }
+
     pub(super) fn text_placeholder(
         &self,
         name: &Name,
