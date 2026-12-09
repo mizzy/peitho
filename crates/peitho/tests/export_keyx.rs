@@ -1,4 +1,7 @@
-use std::{error::Error, io::Cursor};
+use std::{
+    error::Error,
+    io::{Cursor, Read},
+};
 
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -17,14 +20,316 @@ mod source_support;
 use keyx_package::KeyxPackage;
 
 #[test]
+fn keyx_backgrounds() -> Result<(), Box<dyn Error>> {
+    let fixture = fixtures::backgrounds_fixture()?;
+    let package = KeyxPackage::read(&fixture.output.bytes)?;
+    assert_ne!(fixture.captures[0], fixture.captures[1]);
+    assert_eq!(package.layout_count(), 2);
+    let derived = fixture.derived.pages();
+    assert!(derived[0].background().is_none());
+    assert!(
+        derived[1].background().is_none(),
+        "derivation compares decoded pixels"
+    );
+    assert!(derived[2].background().is_some());
+    assert!(derived[3].background().is_none());
+    for (index, page) in derived.iter().enumerate() {
+        let slide = &package.main["slides"][index];
+        let layout = &package.main["theme"]["slide_layouts"][usize::from(index == 3)];
+        let background = &layout["background"]["standard"]["image"];
+        assert_eq!(background["technique"], "stretch");
+        let expected = if index == 3 {
+            &fixture.captures[3]
+        } else {
+            &fixture.captures[0]
+        };
+        assert_eq!(package.picture_bytes(background)?, expected);
+        assert_eq!(
+            slide.get("background").is_some(),
+            page.background().is_some()
+        );
+        if let Some(png) = page.background() {
+            let image = &slide["background"]["standard"]["image"];
+            assert_eq!(image["technique"], "stretch");
+            assert_eq!(package.picture_bytes(image)?, png.as_slice());
+            assert_eq!(package.picture_bytes(image)?, fixture.captures[2]);
+        }
+        let objects = slide["contents"].as_array().unwrap();
+        assert_eq!(
+            objects.len(),
+            5,
+            "only two native paints, two texts and one picture"
+        );
+        assert!(objects[..2]
+            .iter()
+            .all(|o| o["object"].get("shape").is_some()));
+        assert!(
+            objects[2..]
+                .iter()
+                .all(|o| o["object"].get("shape").is_none()),
+            "background-owned picture paint must not be duplicated"
+        );
+        assert_eq!(layout["contents"].as_array().unwrap().len(), 3);
+    }
+    assert!(!package
+        .plain_text()?
+        .iter()
+        .any(|s| s.contains("Static layout text")));
+    assert_eq!(package.data_entries_with_bytes(&fixture.captures[0]), 1);
+    assert_eq!(
+        package.data_entries_with_bytes(&fixture.captures[2]),
+        1,
+        "layout background and slide override share the single registry"
+    );
+    assert_eq!(
+        package.data_entries_with_bytes(&fixture.captures[1]),
+        0,
+        "an inherited capture's alternate encoding is unused"
+    );
+    package.validate_emitted(&schema::load_pinned()?)?;
+    fixtures::retain("backgrounds.keyx", &fixture.output.bytes)?;
+    Ok(())
+}
+
+#[test]
+fn keyx_background_checker_rejects_mutations() -> Result<(), Box<dyn Error>> {
+    let bytes = fixtures::layout_binding_package()?.bytes;
+    let original = KeyxPackage::read(&bytes)?;
+    let image =
+        original.main["theme"]["slide_layouts"][0]["background"]["standard"]["image"].clone();
+    let solid = json!({"rgba":{"color_space":"srgb","red":0.2,"green":0.4,"blue":0.6,"alpha":1.0}});
+    for root in ["/theme/slide_layouts/0/background", "/slides/0/background"] {
+        for (background, rule) in [
+            (json!(null), "background"),
+            (json!({}), "standard"),
+            (json!({"standard":null}), "fill"),
+            (json!({"standard":{}}), "fill"),
+            (
+                json!({"standard":{"image":image},"standrad":{}}),
+                "background field",
+            ),
+            (json!({"standard":{"image":image,"color":solid}}), "fill"),
+            (json!({"standard":{"gradient":{}}}), "fill"),
+            (json!({"standard":{"colour":solid}}), "fill"),
+            (
+                json!({"standard":{"image":{"resource":image["resource"],"technique":"scale_to_fill"}}}),
+                "stretch",
+            ),
+            (
+                json!({"standard":{"image":{"resource":image["resource"],"technique":"strech"}}}),
+                "stretch",
+            ),
+            (
+                json!({"standard":{"image":{"resource":image["resource"]}}}),
+                "stretch",
+            ),
+            (
+                json!({"standard":{"image":{"resource":image["resource"],"technique":null}}}),
+                "stretch",
+            ),
+            (
+                json!({"standard":{"image":{"resource":image["resource"],"technique":"stretch","scale_percent":100}}}),
+                "image fill field",
+            ),
+            (
+                json!({"standard":{"image":{"resource":{},"technique":"stretch"}}}),
+                "indirect",
+            ),
+            (
+                json!({"standard":{"image":{"resource":{"indirect":{"filename":"missing.png"}},"technique":"stretch"}}}),
+                "does not resolve",
+            ),
+            (
+                json!({"standard":{"image":{"resource":{"indirect":{"filename":"../resource.png"}},"technique":"stretch"}}}),
+                "flat",
+            ),
+            (
+                json!({"standard":{"image":{"resource":{"indirect":{"filename":image["resource"]["indirect"]["filename"],"extra":true}},"technique":"stretch"}}}),
+                "resource field",
+            ),
+            (
+                json!({"standard":{"color":{"rgba":{"color_space":"srgb","red":-0.1,"green":0.4,"blue":0.6,"alpha":1.0}}}}),
+                "colour",
+            ),
+            (
+                json!({"standard":{"color":{"rgba":{"color_space":"srgb","red":0.2,"green":0.4,"blue":0.6}}}}),
+                "colour",
+            ),
+            (
+                json!({"standard":{"color":{"rgba":{"color_space":"srgb","red":0.2,"green":0.4,"blue":0.6,"alpha":1.0,"extra":true}}}}),
+                "colour",
+            ),
+        ] {
+            let mut package = KeyxPackage::read(&bytes)?;
+            let (parent, field) = root.rsplit_once('/').unwrap();
+            package.main.pointer_mut(parent).unwrap()[field] = background;
+            let message = package
+                .assert_all_references_resolve()
+                .expect_err("accepted broken background")
+                .to_string();
+            assert!(
+                message.contains(&format!("main.json#{root}")) && message.contains(rule),
+                "{root} ({rule}): {message}"
+            );
+        }
+        let mut package = KeyxPackage::read(&bytes)?;
+        let (parent, field) = root.rsplit_once('/').unwrap();
+        package.main.pointer_mut(parent).unwrap()[field] = json!({"standard":{"color":solid}});
+        package.assert_all_references_resolve()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn keyx_background_property_probe() -> Result<(), Box<dyn Error>> {
+    let bytes = fixtures::background_probe_package()?;
+    let package = KeyxPackage::read(&bytes)?;
+    assert_eq!((package.layout_count(), package.slide_count()), (2, 10));
+    for index in 0..10 {
+        assert_eq!(
+            package.main["slides"][index].get("background").is_some(),
+            !matches!(index, 0 | 2)
+        );
+    }
+    package.validate_emitted(&schema::load_pinned()?)?;
+    Ok(())
+}
+
+#[test]
+fn keyx_task11_background_probes() -> Result<(), Box<dyn Error>> {
+    let previous_bytes = fixtures::task10_complete_text_probe_package()?;
+    assert_eq!(
+        Sha256::digest(&previous_bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>(),
+        "254b229454cd1336abfe3e0a95f971104c70c936d2095d2f89fcb70f631fff0f"
+    );
+    let previous = KeyxPackage::read(&previous_bytes)?;
+    let bytes = fixtures::text_probe_package()?;
+    let package = KeyxPackage::read(&bytes)?;
+    assert_eq!(package.slide_count(), 169);
+    assert_eq!(
+        &package.main["slides"].as_array().unwrap()[..159],
+        previous.main["slides"].as_array().unwrap()
+    );
+    assert_eq!(
+        &package.main["theme"]["slide_layouts"].as_array().unwrap()[..previous.layout_count()],
+        previous.main["theme"]["slide_layouts"].as_array().unwrap()
+    );
+    assert_eq!(package.presets, previous.presets);
+    let mut before = ZipArchive::new(Cursor::new(&previous_bytes))?;
+    let mut after = ZipArchive::new(Cursor::new(&bytes))?;
+    for index in 0..before.len() {
+        let mut original = before.by_index(index)?;
+        if original.name() == "main.json" {
+            continue;
+        }
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        original.read_to_end(&mut a)?;
+        after.by_name(original.name())?.read_to_end(&mut b)?;
+        assert_eq!(
+            a,
+            b,
+            "existing {} must stay byte-identical",
+            original.name()
+        );
+    }
+    let image_layout = package.layout_named("background-probe-image")?;
+    let solid_layout = package.layout_named("background-probe-solid")?;
+    assert_eq!(
+        image_layout["background"]["standard"]["image"]["technique"],
+        "stretch"
+    );
+    assert_eq!(
+        solid_layout["background"],
+        json!({"standard":{"color":{"rgba":{
+        "color_space":"srgb","red":0.2,"green":0.4,"blue":0.6,"alpha":1.0}}}})
+    );
+    for (index, name) in fixtures::BACKGROUND_PROBES.into_iter().enumerate() {
+        let slide = &package.main["slides"][159 + index];
+        assert_eq!(
+            slide["contents"][0]["object"]["textbox"]["text"]["paragraphs"][0]["contents"][0]
+                ["run"]["string"],
+            name
+        );
+        assert_eq!(
+            &slide["layout"],
+            if index == 2 {
+                &solid_layout["identifier"]
+            } else {
+                &image_layout["identifier"]
+            }
+        );
+        assert_eq!(slide.get("background").is_some(), !matches!(index, 0 | 2));
+        if index == 2 {
+            continue;
+        }
+        if index == 3 {
+            assert_eq!(
+                slide["background"]["standard"]["color"]["rgba"],
+                json!({
+                "color_space":"srgb","red":0.9,"green":0.6,"blue":0.2,"alpha":1.0})
+            );
+            continue;
+        }
+        let background = slide
+            .get("background")
+            .unwrap_or(&image_layout["background"]);
+        let image = &background["standard"]["image"];
+        let technique = match index {
+            4 => "natural_size",
+            5 => "scale_to_fill",
+            6 => "scale_to_fit",
+            7 => "tile",
+            _ => "stretch",
+        };
+        assert_eq!(image["technique"], technique);
+        assert_eq!(
+            image.get("scale_percent"),
+            matches!(index, 4 | 7).then_some(&json!(100))
+        );
+        let data = package.picture_bytes(image)?;
+        let mut reader = png::Decoder::new(Cursor::new(data)).read_info()?;
+        let (width, height) = match index {
+            8 => (1920, 1080),
+            9 => (480, 270),
+            _ => (960, 540),
+        };
+        assert_eq!((reader.info().width, reader.info().height), (width, height));
+        let mut pixels = vec![0; reader.output_buffer_size().ok_or("PNG too large")?];
+        reader.next_frame(&mut pixels)?;
+        if index != 1 {
+            for (x, y, color) in [
+                (10, 10, [255, 0, 0]),
+                (950, 10, [0, 255, 0]),
+                (10, 530, [0, 0, 255]),
+                (950, 530, [255, 255, 0]),
+            ] {
+                let offset = ((y * height / 540 * width + x * width / 960) * 3) as usize;
+                assert_eq!(pixels[offset..offset + 3], color, "{name} corner");
+            }
+        }
+    }
+    assert_ne!(
+        package.main["slides"][160]["background"],
+        image_layout["background"]
+    );
+    package.validate_probe(&schema::load_pinned()?)?;
+    fixtures::retain("text-probe.keyx", &bytes)?;
+    Ok(())
+}
+
+#[test]
 fn keyx_task10_picture_probes() -> Result<(), Box<dyn Error>> {
     let bytes = fixtures::text_probe_package()?;
     fixtures::retain("text-probe.keyx", &bytes)?;
     let package = KeyxPackage::read(&bytes)?;
     assert_eq!(
         package.slide_count(),
-        159,
-        "picture probes through slide 155 plus four review controls"
+        169,
+        "picture probes through slide 159 plus ten background controls"
     );
     let stable_slides = serde_json::to_vec(&package.main["slides"].as_array().unwrap()[..159])?;
     assert_eq!(
@@ -216,7 +521,7 @@ fn keyx_task10_picture_probes() -> Result<(), Box<dyn Error>> {
 fn keyx_review_picture_probes_follow_production_layout_samples() -> Result<(), Box<dyn Error>> {
     let bytes = fixtures::text_probe_package()?;
     let package = KeyxPackage::read(&bytes)?;
-    assert_eq!(package.slide_count(), 159);
+    assert_eq!(package.slide_count(), 169);
     package.validate_probe(&schema::load_pinned()?)?;
     let layout_for = |slide: &serde_json::Value| {
         package.main["theme"]["slide_layouts"]
@@ -1318,7 +1623,7 @@ fn keyx_picture_checker_rejects_mutations() -> Result<(), Box<dyn Error>> {
 fn keyx_task9_table_probes() -> Result<(), Box<dyn Error>> {
     let bytes = fixtures::text_probe_package()?;
     let package = KeyxPackage::read(&bytes)?;
-    assert_eq!(package.slide_count(), 159);
+    assert_eq!(package.slide_count(), 169);
     package.validate_probe(&schema::load_pinned()?)?;
     let original_bytes = fixtures::task8_text_probe_package()?;
     assert_eq!(
@@ -1486,7 +1791,7 @@ fn keyx_task9_table_padding_probes() -> Result<(), Box<dyn Error>> {
     let bytes = fixtures::text_probe_package()?;
     let package = KeyxPackage::read(&bytes)?;
     package.validate_probe(&schema::load_pinned()?)?;
-    assert_eq!((package.slide_count(), package.layout_count()), (159, 155));
+    assert_eq!((package.slide_count(), package.layout_count()), (169, 157));
     let mut prefix = package.main.clone();
     prefix["slides"].as_array_mut().unwrap().truncate(103);
     prefix["theme"]["slide_layouts"]
@@ -1684,7 +1989,7 @@ fn keyx_task9_table_content_probes() -> Result<(), Box<dyn Error>> {
     let bytes = fixtures::text_probe_package()?;
     let package = KeyxPackage::read(&bytes)?;
     package.validate_probe(&schema::load_pinned()?)?;
-    assert_eq!((package.slide_count(), package.layout_count()), (159, 155));
+    assert_eq!((package.slide_count(), package.layout_count()), (169, 157));
     let mut prefix = package.main.clone();
     prefix["slides"].as_array_mut().unwrap().truncate(111);
     prefix["theme"]["slide_layouts"]
@@ -1906,7 +2211,7 @@ fn keyx_task9_table_import_probes() -> Result<(), Box<dyn Error>> {
     let bytes = fixtures::text_probe_package()?;
     let package = KeyxPackage::read(&bytes)?;
     package.validate_probe(&schema::load_pinned()?)?;
-    assert_eq!((package.slide_count(), package.layout_count()), (159, 155));
+    assert_eq!((package.slide_count(), package.layout_count()), (169, 157));
     let mut prefix = package.main.clone();
     prefix["slides"].as_array_mut().unwrap().truncate(115);
     prefix["theme"]["slide_layouts"]
@@ -2187,7 +2492,7 @@ fn keyx_task9_table_rich_and_resize_probes() -> Result<(), Box<dyn Error>> {
     let bytes = fixtures::text_probe_package()?;
     let package = KeyxPackage::read(&bytes)?;
     package.validate_probe(&schema::load_pinned()?)?;
-    assert_eq!((package.slide_count(), package.layout_count()), (159, 155));
+    assert_eq!((package.slide_count(), package.layout_count()), (169, 157));
     let mut prefix = package.main.clone();
     prefix["slides"].as_array_mut().unwrap().truncate(121);
     prefix["theme"]["slide_layouts"]
@@ -2335,7 +2640,7 @@ fn keyx_task9_table_right_indent_probe() -> Result<(), Box<dyn Error>> {
     let bytes = fixtures::text_probe_package()?;
     let package = KeyxPackage::read(&bytes)?;
     package.validate_probe(&schema::load_pinned()?)?;
-    assert_eq!((package.slide_count(), package.layout_count()), (159, 155));
+    assert_eq!((package.slide_count(), package.layout_count()), (169, 157));
     let mut prefix = package.main.clone();
     prefix["slides"].as_array_mut().unwrap().truncate(127);
     prefix["theme"]["slide_layouts"]
@@ -5041,7 +5346,7 @@ fn keyx_text_property_probe() -> Result<(), Box<dyn Error>> {
             .collect::<String>(),
         "852f8b7cd4d4e42e7e27a6aa3366339e86f5bc453dea02387d2efd87b1bcc20f"
     );
-    assert_eq!((package.layout_count(), package.slide_count()), (155, 159));
+    assert_eq!((package.layout_count(), package.slide_count()), (157, 169));
     let mut texts = std::collections::BTreeSet::new();
     for (index, name) in [
         "baseline",

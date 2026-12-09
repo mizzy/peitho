@@ -19,7 +19,7 @@ use super::{
     media::ImageMediaError,
     model::{
         CharacterFill, Color, FramePt, InvalidValue, PaintShape, Picture, PictureEffects, RgbColor,
-        ShapePath, Stroke, Table, TableCell, Text,
+        ShapePath, SlideBackground, Stroke, Table, TableCell, Text,
     },
     package::{MediaKind, Package, PackageError, PlaceholderRef, SlideWriter},
     text::{self, TextPresets, UnsupportedContent},
@@ -218,10 +218,6 @@ impl<'design, 'package> DeckEmitter<'design, 'package> {
         page: &PageOverrides<Arc<NativeImage>>,
     ) -> Result<(), PageEmissionError> {
         for (unsupported, content) in [
-            (
-                page.background().is_some(),
-                "page background overrides (task 11)",
-            ),
             (page.page_number().is_some(), "page numbers (task 13)"),
             (page.notes().is_some(), "speaker notes (task 12)"),
         ] {
@@ -235,6 +231,11 @@ impl<'design, 'package> DeckEmitter<'design, 'package> {
         let audited = text::audit_page(page)?;
         self.package
             .with_slide(layout.reference(), |registrations, slide| {
+                if let Some(png) = page.background() {
+                    slide.set_background(SlideBackground::image(
+                        registrations.add_png_resource(png.as_slice().to_vec()),
+                    ));
+                }
                 let mut objects = Vec::new();
                 for (slot, group) in audited.into_groups(slide) {
                     let location = MeasurementLocation::Slot {

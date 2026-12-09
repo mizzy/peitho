@@ -12,7 +12,7 @@ use crate::pptx::{
 use super::{
     model::{
         FramePt, InvalidValue, Picture, PlaceholderDefinition, PlaceholderInfo, PlaceholderKind,
-        SizePt,
+        RgbColor, SizePt, SlideBackground,
     },
     package::{LayoutRef, MediaKind, Package, PackageError, PlaceholderRef},
     slide::{DeckEmitter, Emission},
@@ -128,12 +128,19 @@ impl<'package> LayoutBindings<'package> {
         let mut layouts = Vec::new();
         for (source_id, layout) in design.identified_layouts() {
             let reference = package.add_layout(layout.name().as_str())?;
-            // Probe backgrounds reuse Task 1's container seam. Page overrides
-            // and the complete background policy belong to Task 11.
-            if let Some(png) = layout.background_png() {
-                let data = package.add_data_resource(MediaKind::Png, png.as_slice().to_vec());
-                package.set_layout_background(reference, data)?;
-            }
+            // Derivation has already voted by decoded pixels. Carry its exact
+            // chosen bytes; no PNG means the existing theme's light1 colour.
+            let background = match layout.background_png() {
+                Some(png) => SlideBackground::image(
+                    package
+                        .registrations()
+                        .add_png_resource(png.as_slice().to_vec()),
+                ),
+                None => SlideBackground::solid(RgbColor::from_checked(
+                    design.theme().colors.light1.into(),
+                )),
+            };
+            package.set_layout_background(reference, background)?;
             let mut placeholders = Vec::new();
             let mut text_presets = Vec::new();
             let mut has_body = false;
@@ -319,7 +326,7 @@ mod tests {
                 },
                 colors: ThemeColors {
                     dark1: black,
-                    light1: white,
+                    light1: OpaqueColor::new(23, 45, 67),
                     dark2: black,
                     light2: white,
                     accents: [black; 6],
@@ -333,6 +340,41 @@ mod tests {
             Vec::new(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn keyx_layout_without_capture_uses_theme_light1() {
+        let design = empty_design();
+        let bytes = Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut package| {
+            let bindings = LayoutBindings::register(&mut package, &design, &[]).unwrap();
+            package
+                .add_slide(bindings.layouts[0].1.reference())
+                .unwrap();
+            package.finish().unwrap()
+        });
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        let main: serde_json::Value =
+            serde_json::from_reader(archive.by_name("main.json").unwrap()).unwrap();
+        let fill = &main["theme"]["slide_layouts"][0]["background"]["standard"];
+        assert_eq!(
+            fill.as_object().unwrap().keys().collect::<Vec<_>>(),
+            ["color"]
+        );
+        let rgba = &fill["color"]["rgba"];
+        assert_eq!(rgba["color_space"], "srgb");
+        assert_eq!(rgba["alpha"], 1.0);
+        for (channel, expected) in [
+            ("red", 23.0 / 255.0),
+            ("green", 45.0 / 255.0),
+            ("blue", 67.0 / 255.0),
+        ] {
+            assert!(
+                (rgba[channel].as_f64().unwrap() - expected).abs() < 1e-15,
+                "{channel}"
+            );
+        }
+        assert!(main["slides"][0].get("background").is_none());
+        assert_eq!(archive.len(), 3, "solid backgrounds register no media");
     }
 
     #[test]

@@ -51,6 +51,40 @@ pub use super::package::{
 };
 pub use super::slide::PageEmissionError as ProbeError;
 
+/// Isolated background controls use the completed typed model and registry.
+/// Their arbitrary PNG sizes are independent of capture's integer device scale.
+pub fn background_property_probe(pngs: [Vec<u8>; 4]) -> Result<Vec<u8>, PackageError> {
+    use super::model::SlideBackground;
+    Package::build(SizePt::new(960.0, 540.0)?, |mut package| {
+        let [normal, alternate, large, small] =
+            pngs.map(|png| package.registrations().add_png_resource(png));
+        let image_layout = package.add_layout("background-image-probe")?;
+        package.set_layout_background(image_layout, SlideBackground::image(normal))?;
+        let solid_layout = package.add_layout("background-solid-probe")?;
+        package.set_layout_background(
+            solid_layout,
+            SlideBackground::solid(RgbColor::new(0.2, 0.4, 0.6)?),
+        )?;
+        for index in 0..10 {
+            let mut slide = package.add_slide(if index == 2 {
+                solid_layout
+            } else {
+                image_layout
+            })?;
+            match index {
+                0 | 2 => {}
+                1 => slide.set_background(SlideBackground::image(alternate)),
+                3 => slide.set_background(SlideBackground::solid(RgbColor::new(0.9, 0.6, 0.2)?)),
+                4..=7 => slide.set_background(SlideBackground::image(normal)),
+                8 => slide.set_background(SlideBackground::image(large)),
+                9 => slide.set_background(SlideBackground::image(small)),
+                _ => unreachable!("ten background controls"),
+            }
+        }
+        package.finish()
+    })
+}
+
 use crate::pptx::{capture::CaptureDiagnostic, design::TextStyle, ImageBytes};
 
 use super::{layout, model::Text, text};

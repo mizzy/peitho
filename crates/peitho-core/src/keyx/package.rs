@@ -12,11 +12,10 @@ use zip::{write::SimpleFileOptions, CompressionMethod, DateTime, ZipWriter};
 
 use super::media::{AnimationLoop, Media};
 use super::model::{
-    CanvasObject, CharacterDelta, Fill, FramePt, ImageFill, ImageTechnique, IndirectResource,
-    InvalidValue, ListStyle, Manifest, PaintShape, ParagraphStyle, Picture, PlaceholderDefinition,
-    PlaceholderInfo, PlaceholderKind, Presentation, Property, Resource, SizePt, Slide,
-    SlideBackground, SlideLayout, SlideObject, SourceKind, Stroke, Text, TextFramePt, TextLayout,
-    Textbox, Theme,
+    CanvasObject, CharacterDelta, Fill, FramePt, InvalidValue, ListStyle, Manifest, PaintShape,
+    ParagraphStyle, Picture, PlaceholderDefinition, PlaceholderInfo, PlaceholderKind, Presentation,
+    Property, SizePt, Slide, SlideBackground, SlideLayout, SlideObject, SourceKind, Stroke, Text,
+    TextFramePt, TextLayout, Textbox, Theme,
 };
 
 // Invariance prevents a handle from being coerced to a nested package's brand.
@@ -84,6 +83,16 @@ pub struct DataRef<'package> {
     kind: MediaKind,
     media: Media,
     brand: Brand<'package>,
+}
+
+/// Only PNG registration can mint a background resource handle.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PngRef<'package>(DataRef<'package>);
+
+impl<'package> PngRef<'package> {
+    pub(super) fn data(self) -> DataRef<'package> {
+        self.0
+    }
 }
 
 /// Registered still media, including single-frame GIF and PNG resources.
@@ -358,6 +367,10 @@ impl<'package> Registrations<'package> {
         self.data.push(RegisteredData { reference, bytes });
         reference
     }
+
+    pub(super) fn add_png_resource(&mut self, bytes: Vec<u8>) -> PngRef<'package> {
+        PngRef(self.add_data_resource(MediaKind::Png, bytes))
+    }
 }
 
 impl Package<'_> {
@@ -542,6 +555,7 @@ impl<'package> Package<'package> {
         Slide {
             identifier: format!("slide-{}", self.main.slides.len() + 1),
             layout,
+            background: None,
             contents: Vec::new(),
         }
     }
@@ -578,22 +592,17 @@ impl<'package> Package<'package> {
         self.registrations.add_data_resource(kind, bytes)
     }
 
-    pub fn set_layout_background(
+    pub(super) fn set_layout_background(
         &mut self,
         layout: LayoutRef<'package>,
-        data: DataRef<'package>,
+        background: SlideBackground<'package>,
     ) -> Result<(), PackageError> {
         self.main
             .theme
             .slide_layouts
             .get_mut(layout.index)
             .ok_or(PackageError::MissingLayout)?
-            .background = Some(SlideBackground {
-            standard: Fill::Image(ImageFill {
-                resource: Resource::Indirect(IndirectResource { filename: data }),
-                technique: ImageTechnique::Stretch,
-            }),
-        });
+            .background = Some(background);
         Ok(())
     }
 
@@ -648,6 +657,10 @@ pub struct SlideWriter<'writer, 'package> {
 }
 
 impl<'package> SlideWriter<'_, 'package> {
+    pub(super) fn set_background(&mut self, background: SlideBackground<'package>) {
+        self.slide.background = Some(background);
+    }
+
     pub(super) fn prepend_paint(&mut self, shapes: Vec<PaintShape>) {
         self.slide.contents.splice(
             0..0,
@@ -1232,15 +1245,16 @@ mod tests {
             let child = p.add_paragraph_preset_with_parent(parent, title_style());
             let textbox = p.add_textbox_preset(child, TextLayout::measured());
             let layout = p.add_layout("resource probe").unwrap();
-            let data = p.add_data_resource(MediaKind::Png, b"probe bytes".to_vec());
+            let data = p.registrations().add_png_resource(b"probe bytes".to_vec());
             assert!(matches!(
-                p.registrations.data[data.index].reference.kind,
+                p.registrations.data[data.data().index].reference.kind,
                 MediaKind::Png
             ));
             for index in 1..10 {
                 p.add_data_resource(MediaKind::Png, vec![index]);
             }
-            p.set_layout_background(layout, data).unwrap();
+            p.set_layout_background(layout, SlideBackground::image(data))
+                .unwrap();
             let title = p
                 .add_title_placeholder(
                     layout,

@@ -365,6 +365,30 @@ On copies of `pictures.keyx` and `text-probe.keyx`:
 4. Replace a tagged picture in Keynote, edit a layout's image frame, and
    play the movie in a slideshow. If not done, record that.
 
+## Task 11: backgrounds
+
+```sh
+KEYX_ARTIFACT_DIR=.screenshots/keyx \
+  cargo test -p peitho --test export_keyx keyx_backgrounds -- --exact --nocapture
+KEYX_ARTIFACT_DIR=.screenshots/keyx \
+  cargo test -p peitho --test export_keyx keyx_task11_background_probes -- --exact --nocapture
+scripts/keyx-keynote-check.sh open .screenshots/keyx/backgrounds.keyx .screenshots/keyx/backgrounds-open
+```
+
+On copies of `backgrounds.keyx` and `text-probe.keyx`:
+
+1. Export the slide images. Convert them to sRGB before reading colours
+   (`sips -m "/System/Library/ColorSync/Profiles/sRGB Profile.icc"`):
+   Keynote writes them in Display P3.
+2. Probe slides 160–169: inherited layout image, slide override, solid
+   fills, the techniques, and `stretch` with other pixel sizes. Compare
+   with the plan's Task 11 **Measured** table.
+3. In `backgrounds.keyx`, add a new slide from each layout through the
+   scripting interface and check it shows that layout's background; check
+   the override page shows its own.
+4. Edit a layout's background in Keynote and check that inheriting slides
+   follow. If not done, record that.
+
 ## Run record
 
 ### Task 1: minimal package
@@ -652,3 +676,20 @@ SHA-256 `87d093df43c33c18c61bf282a23f5ecda8e888efb1633f23275386f95ebc8ec0`,
   (`pictures.keyx` slide 5).
 - Step 4 was not done (it needs Keynote's UI).
 - Not done: comparison with Chrome's PDF (synthetic fixture geometry).
+
+
+### Task 11: backgrounds
+
+2026-12-09, macOS 27.2.1, Keynote 16.0, Japanese UI. `backgrounds.keyx`
+SHA-256 `bf38674c458bbc62b5e9c00ef6aefb7b81e810827319fbd0abe9f42cc53ddba6`,
+`text-probe.keyx`
+`4b49d1e70cf9a90cf2e12aae82994008e481846fba6032d404a5b8475c6f8a75`.
+
+- `open` on `backgrounds.keyx` returned 0: four slides, the no-warnings
+  line.
+- Steps 1–3 passed; the observations are in the plan's Task 11 **Measured**
+  table. The solid colours first looked wrong: the exported images are
+  Display P3. After conversion to sRGB they match the written values.
+- Slides 1–159 of `text-probe.keyx` are byte-identical to the previous
+  package after main's #869 and #871 changes to the pptx capture.
+- Step 4 was not done (it needs Keynote's UI).
