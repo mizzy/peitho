@@ -70,13 +70,15 @@ the one per-operation deadline.
 
 ## Verification switch
 
-Read `PEITHO_PPTX_CAPTURE_EVERY_BACKGROUND` once in the shared CLI export wiring,
-outside the executor, and parse it into `BackgroundCaptureMode`. Only `1`
-selects `CaptureEvery`: one default screenshot per background, with no probe.
-Unset, empty and all other values select `ProbeThenCapture`. The shared capture
-API receives the mode explicitly, so another export using this wiring receives
-the same choice; this branch has no Keynote CLI export path. This is a
-verification aid, with no CLI flag or site documentation.
+`PEITHO_PPTX_CAPTURE_EVERY_BACKGROUND=1` selects `CaptureEvery`: one default
+screenshot per background, with no probe. Unset, empty and all other values
+select `ProbeThenCapture`. One function reads the variable
+(`pptx_background_capture_mode_from_env`); `run_pptx_export_with`, the only
+production caller of `with_pptx_capture`, passes its result in
+`PptxCaptureOptions`, and the executor receives the mode as a value. A future
+second caller of `with_pptx_capture` (for example a Keynote CLI export) must
+take the mode from the same function, or the switch does nothing for it. This
+is a verification aid, with no CLI flag or site documentation.
 
 ## Tests
 
