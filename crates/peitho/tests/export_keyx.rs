@@ -356,7 +356,7 @@ fn keyx_task13_number_probes() -> Result<(), Box<dyn Error>> {
         "c7cd1a8c2d17dbfe9968a6e1eb354dab5f3b6902a611969eccf2136265475261"
     );
     let before = KeyxPackage::read(&before_bytes)?;
-    let bytes = fixtures::text_probe_package()?;
+    let bytes = fixtures::before_script_probes_package()?;
     // Pins the measured probe bytes; emitter changes must update this hash together with the measurement record.
     assert_eq!(
         Sha256::digest(&bytes)
@@ -479,7 +479,7 @@ fn keyx_task13_number_probes() -> Result<(), Box<dyn Error>> {
         }
     }
     package.validate_probe(&schema::load_pinned()?)?;
-    fixtures::retain("text-probe.keyx", &bytes)?;
+    fixtures::retain("text-probe.keyx", &fixtures::text_probe_package()?)?;
     fixtures::retain("number-probes.json", &serde_json::to_vec_pretty(&report)?)?;
     Ok(())
 }
@@ -488,7 +488,7 @@ fn keyx_task13_number_probes() -> Result<(), Box<dyn Error>> {
 fn keyx_number_no_wrap_alignment_probes_append_after_slide_228() -> Result<(), Box<dyn Error>> {
     let bytes = fixtures::text_probe_package()?;
     let package = KeyxPackage::read(&bytes)?;
-    assert_eq!(package.slide_count(), 230);
+    assert_eq!(package.slide_count(), 242);
     let frozen = serde_json::to_vec(&package.main["slides"].as_array().unwrap()[..228])?;
     assert_eq!(
         Sha256::digest(&frozen)
@@ -532,7 +532,7 @@ fn keyx_number_override_probes_preserve_slides_1_through_222() -> Result<(), Box
     let before = KeyxPackage::read(&before_bytes)?;
     let bytes = fixtures::text_probe_package()?;
     let package = KeyxPackage::read(&bytes)?;
-    assert_eq!(package.slide_count(), 230);
+    assert_eq!(package.slide_count(), 242);
     assert_eq!(
         &package.main["slides"].as_array().unwrap()[..222],
         before.main["slides"].as_array().unwrap()
@@ -2042,7 +2042,7 @@ fn keyx_task10_picture_probes() -> Result<(), Box<dyn Error>> {
     let bytes = fixtures::text_probe_package()?;
     fixtures::retain("text-probe.keyx", &bytes)?;
     let package = KeyxPackage::read(&bytes)?;
-    assert_eq!(package.slide_count(), 230, "all number override probes");
+    assert_eq!(package.slide_count(), 242, "all number override probes");
     let stable_slides = serde_json::to_vec(&package.main["slides"].as_array().unwrap()[..159])?;
     assert_eq!(
         Sha256::digest(&stable_slides)
@@ -2233,7 +2233,7 @@ fn keyx_task10_picture_probes() -> Result<(), Box<dyn Error>> {
 fn keyx_review_picture_probes_follow_production_layout_samples() -> Result<(), Box<dyn Error>> {
     let bytes = fixtures::text_probe_package()?;
     let package = KeyxPackage::read(&bytes)?;
-    assert_eq!(package.slide_count(), 230);
+    assert_eq!(package.slide_count(), 242);
     package.validate_probe(&schema::load_pinned()?)?;
     let layout_for = |slide: &serde_json::Value| {
         package.main["theme"]["slide_layouts"]
@@ -3335,7 +3335,7 @@ fn keyx_picture_checker_rejects_mutations() -> Result<(), Box<dyn Error>> {
 fn keyx_task9_table_probes() -> Result<(), Box<dyn Error>> {
     let bytes = fixtures::text_probe_package()?;
     let package = KeyxPackage::read(&bytes)?;
-    assert_eq!(package.slide_count(), 230);
+    assert_eq!(package.slide_count(), 242);
     package.validate_probe(&schema::load_pinned()?)?;
     let original_bytes = fixtures::task8_text_probe_package()?;
     assert_eq!(
@@ -3503,7 +3503,7 @@ fn keyx_task9_table_padding_probes() -> Result<(), Box<dyn Error>> {
     let bytes = fixtures::text_probe_package()?;
     let package = KeyxPackage::read(&bytes)?;
     package.validate_probe(&schema::load_pinned()?)?;
-    assert_eq!((package.slide_count(), package.layout_count()), (230, 198));
+    assert_eq!((package.slide_count(), package.layout_count()), (242, 210));
     let mut prefix = package.main.clone();
     prefix["slides"].as_array_mut().unwrap().truncate(103);
     prefix["theme"]["slide_layouts"]
@@ -3701,7 +3701,7 @@ fn keyx_task9_table_content_probes() -> Result<(), Box<dyn Error>> {
     let bytes = fixtures::text_probe_package()?;
     let package = KeyxPackage::read(&bytes)?;
     package.validate_probe(&schema::load_pinned()?)?;
-    assert_eq!((package.slide_count(), package.layout_count()), (230, 198));
+    assert_eq!((package.slide_count(), package.layout_count()), (242, 210));
     let mut prefix = package.main.clone();
     prefix["slides"].as_array_mut().unwrap().truncate(111);
     prefix["theme"]["slide_layouts"]
@@ -3923,7 +3923,7 @@ fn keyx_task9_table_import_probes() -> Result<(), Box<dyn Error>> {
     let bytes = fixtures::text_probe_package()?;
     let package = KeyxPackage::read(&bytes)?;
     package.validate_probe(&schema::load_pinned()?)?;
-    assert_eq!((package.slide_count(), package.layout_count()), (230, 198));
+    assert_eq!((package.slide_count(), package.layout_count()), (242, 210));
     let mut prefix = package.main.clone();
     prefix["slides"].as_array_mut().unwrap().truncate(115);
     prefix["theme"]["slide_layouts"]
@@ -4204,7 +4204,7 @@ fn keyx_task9_table_rich_and_resize_probes() -> Result<(), Box<dyn Error>> {
     let bytes = fixtures::text_probe_package()?;
     let package = KeyxPackage::read(&bytes)?;
     package.validate_probe(&schema::load_pinned()?)?;
-    assert_eq!((package.slide_count(), package.layout_count()), (230, 198));
+    assert_eq!((package.slide_count(), package.layout_count()), (242, 210));
     let mut prefix = package.main.clone();
     prefix["slides"].as_array_mut().unwrap().truncate(121);
     prefix["theme"]["slide_layouts"]
@@ -4352,7 +4352,7 @@ fn keyx_task9_table_right_indent_probe() -> Result<(), Box<dyn Error>> {
     let bytes = fixtures::text_probe_package()?;
     let package = KeyxPackage::read(&bytes)?;
     package.validate_probe(&schema::load_pinned()?)?;
-    assert_eq!((package.slide_count(), package.layout_count()), (230, 198));
+    assert_eq!((package.slide_count(), package.layout_count()), (242, 210));
     let mut prefix = package.main.clone();
     prefix["slides"].as_array_mut().unwrap().truncate(127);
     prefix["theme"]["slide_layouts"]
@@ -4813,16 +4813,7 @@ fn keyx_table_plain_cell_shares_complete_first_paragraph_style() -> Result<(), B
 fn keyx_tables_reject_inexpressible_cell_text_and_preserve_raster_classification(
 ) -> Result<(), Box<dyn Error>> {
     for separator in [
-        "\n",
-        "\r",
-        "\u{000B}",
-        "\u{000C}",
-        "\u{0085}",
-        "\u{2028}",
-        "\u{2029}",
-        "font-pair",
-        "font-override",
-        "stroke",
+        "\n", "\r", "\u{000B}", "\u{000C}", "\u{0085}", "\u{2028}", "\u{2029}", "stroke",
     ] {
         let error = fixtures::table_rejection_package(separator)
             .expect_err("cell bypassed text/paint audit")
@@ -4830,17 +4821,11 @@ fn keyx_tables_reject_inexpressible_cell_text_and_preserve_raster_classification
         assert!(
             error.contains("body:0")
                 && error.contains("task 9")
-                && error.contains(if separator == "font-pair" {
-                    "row 1 column 1"
-                } else {
-                    "row 2 column 1"
-                }),
+                && error.contains("row 2 column 1"),
             "{error}"
         );
         assert!(
-            error.contains(if separator.starts_with("font-") {
-                "Issue #867"
-            } else if separator == "stroke" {
+            error.contains(if separator == "stroke" {
                 "stroke width"
             } else {
                 "separator"
@@ -6549,18 +6534,514 @@ fn keyx_schema_checks_character_preset_properties() -> Result<(), Box<dyn Error>
 }
 
 #[test]
-fn keyx_rejects_text_owned_by_later_tasks() -> Result<(), Box<dyn Error>> {
-    use peitho_core::keyx::test_support::ProbeError;
-    let error = fixtures::unsupported_text_package("font-pair")
-        .expect_err("silently emitted distinct Latin/East Asian font families");
-    let probe = error
-        .downcast_ref::<ProbeError>()
-        .ok_or_else(|| error.to_string())?;
-    assert!(
-        matches!(probe, ProbeError::UnsupportedContent { .. }),
-        "{error}"
+fn keyx_script_fonts_follow_only_the_east_asian_stretches() -> Result<(), Box<dyn Error>> {
+    let output = fixtures::script_runs_package(false)?;
+    let package = KeyxPackage::read(&output.bytes)?;
+    package.validate_emitted_with_number_fonts(
+        &schema::load_pinned()?,
+        fixtures::SCRIPT_NUMBER_FONT_PAIRS,
+    )?;
+    for (index, name) in fixtures::SCRIPT_PROBES.into_iter().enumerate() {
+        let slide = &package.main["slides"][index];
+        let objects = slide["contents"].as_array().unwrap();
+        let paragraph = if index == 4 {
+            &objects[0]["object"]["table"]["content"][1]["cells"][0]["unformatted_value"]
+                ["rich_text"]["paragraphs"][0]
+        } else {
+            &objects[0]["object"]["textbox"]["text"]["paragraphs"][0]
+        };
+        let runs = package.styled_runs(paragraph)?;
+        assert_eq!(
+            runs.iter()
+                .map(|(text, _)| text.as_str())
+                .collect::<String>(),
+            fixtures::SCRIPT_TEXT,
+            "{name}"
+        );
+        let expected = if index == 7 {
+            vec![fixtures::SCRIPT_TEXT]
+        } else {
+            vec!["Latin ", "日本語", " Latin"]
+        };
+        assert_eq!(
+            runs.iter()
+                .map(|(text, _)| text.as_str())
+                .collect::<Vec<_>>(),
+            expected,
+            "{name}"
+        );
+        // Count from the input's known Japanese characters, independently of
+        // the emitter's classifier and its chosen stretch boundaries.
+        let expected_count = if index == 7 {
+            0
+        } else {
+            fixtures::SCRIPT_TEXT
+                .chars()
+                .filter(|c| "日本語".contains(*c))
+                .count()
+        };
+        let mut count = 0;
+        for (text, delta) in &runs {
+            let east_asian = index != 7 && text.chars().any(|c| "日本語".contains(c));
+            assert_eq!(
+                delta["font_name"].as_str(),
+                east_asian.then_some("Hiragino Mincho ProN"),
+                "{name}: {text}"
+            );
+            if east_asian {
+                count += text.chars().count();
+            }
+        }
+        assert_eq!(count, expected_count, "{name}");
+        if index != 7 {
+            let mut inherited_delta = runs[0].1.clone();
+            inherited_delta.as_object_mut().unwrap().remove("font_name");
+            for (_, delta) in &runs {
+                let mut delta = delta.clone();
+                delta.as_object_mut().unwrap().remove("font_name");
+                assert_eq!(
+                    delta, inherited_delta,
+                    "{name}: a stretch lost a run property"
+                );
+            }
+        }
+        if index == 2 {
+            for part in paragraph["contents"].as_array().unwrap() {
+                assert_eq!(
+                    part["hyperlink"]["target"]["url"],
+                    "https://example.com/scripts"
+                );
+            }
+        }
+        if index == 5 {
+            assert!(runs
+                .iter()
+                .all(|(_, delta)| delta.get("background_color").is_some()));
+        }
+        if matches!(index, 6 | 8) {
+            let number = &objects[1]["object"]["textbox"]["text"]["paragraphs"][0];
+            let number_runs = package.styled_runs(number)?;
+            let input = if index == 6 { "Page 7 頁" } else { " 頁" };
+            assert_eq!(
+                number_runs
+                    .iter()
+                    .map(|(s, _)| s.as_str())
+                    .collect::<String>(),
+                input
+            );
+            assert_eq!(
+                number_runs
+                    .iter()
+                    .filter(|(_, d)| d["font_name"] == "Hiragino Mincho ProN")
+                    .map(|(s, _)| s.chars().count())
+                    .sum::<usize>(),
+                input.matches('頁').count()
+            );
+            assert_eq!(number_runs.last().unwrap().0, "頁");
+            for (text, delta) in number_runs {
+                assert_eq!(
+                    delta["font_name"].as_str(),
+                    text.contains('頁').then_some("Hiragino Mincho ProN"),
+                    "{name} number: {text}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn keyx_equal_script_pair_preserves_package_bytes() -> Result<(), Box<dyn Error>> {
+    let bytes = fixtures::script_runs_package(true)?.bytes;
+    let digest = Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    // Recorded by running this input through the pre-split exporter.
+    assert_eq!(
+        digest,
+        "9a04ab5b34f9fef6b55ecda22b60d3861e1be40d7c411756cfb6e5783db01e3b"
     );
-    assert!(error.to_string().contains("Issue #867"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn keyx_table_script_fonts_accept_inherited_and_overridden_pairs() -> Result<(), Box<dyn Error>> {
+    for override_font in [false, true] {
+        let output = fixtures::table_script_fonts_package(override_font)?;
+        let package = KeyxPackage::read(&output.bytes)?;
+        package.validate_emitted(&schema::load_pinned()?)?;
+        let table = package.main["slides"][0]["contents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|object| object["object"].get("table"))
+            .ok_or("missing table")?;
+        let paragraph =
+            &table["content"][1]["cells"][0]["unformatted_value"]["rich_text"]["paragraphs"][0];
+        let runs = package.styled_runs(paragraph)?;
+        assert_eq!(
+            runs.iter()
+                .map(|(text, _)| text.as_str())
+                .collect::<Vec<_>>(),
+            ["Latin ", "日本語"]
+        );
+        assert_eq!(runs[1].1["font_name"], "Hiragino Sans");
+        assert_ne!(runs[0].1["font_name"], "Hiragino Sans");
+    }
+    Ok(())
+}
+
+#[test]
+fn keyx_script_probes_append_after_all_existing_slides() -> Result<(), Box<dyn Error>> {
+    let before_bytes = fixtures::before_script_probes_package()?;
+    let before = KeyxPackage::read(&before_bytes)?;
+    let bytes = fixtures::before_script_review_probes_package()?;
+    assert_eq!(
+        Sha256::digest(&bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>(),
+        "48f67ac1ee51424d35b66298a8bec0bec38a1a9e7ba2265a35aebabc427994c2"
+    );
+    let package = KeyxPackage::read(&bytes)?;
+    package.validate_probe(&schema::load_pinned()?)?;
+    assert_eq!(
+        package.slide_count(),
+        before.slide_count() + fixtures::SCRIPT_PROBES.len()
+    );
+    assert_eq!(
+        &package.main["slides"].as_array().unwrap()[..before.slide_count()],
+        before.main["slides"].as_array().unwrap()
+    );
+    assert_eq!(
+        &package.main["theme"]["slide_layouts"].as_array().unwrap()[..before.layout_count()],
+        before.main["theme"]["slide_layouts"].as_array().unwrap()
+    );
+    assert_eq!(
+        &package.presets.as_array().unwrap()[..before.presets.as_array().unwrap().len()],
+        before.presets.as_array().unwrap()
+    );
+    let old_slides = serde_json::to_string(&before.main["slides"])?;
+    let mut before_zip = ZipArchive::new(Cursor::new(&before_bytes))?;
+    let mut after_zip = ZipArchive::new(Cursor::new(&bytes))?;
+    let mut old_main = String::new();
+    let mut new_main = String::new();
+    before_zip
+        .by_name("main.json")?
+        .read_to_string(&mut old_main)?;
+    after_zip
+        .by_name("main.json")?
+        .read_to_string(&mut new_main)?;
+    assert!(old_main.contains(&old_slides));
+    assert!(new_main.contains(&old_slides[..old_slides.len() - 1]));
+    assert_eq!(before_zip.len(), after_zip.len());
+    for index in 0..before_zip.len() {
+        let entry = before_zip.by_index(index)?;
+        if matches!(entry.name(), "main.json" | "presets.json") {
+            continue;
+        }
+        let after = after_zip.by_name(entry.name())?;
+        let start = entry.data_start() as usize;
+        let after_start = after.data_start() as usize;
+        assert_eq!(
+            before_bytes[start..start + entry.compressed_size() as usize],
+            bytes[after_start..after_start + after.compressed_size() as usize]
+        );
+    }
+    for (offset, name) in fixtures::SCRIPT_PROBES.into_iter().enumerate() {
+        let index = before.slide_count() + offset;
+        assert_eq!(package.main["slides"][index]["identifier"], name);
+        assert_eq!(
+            package.main["slides"][index]["layout"],
+            package.layout_named(name)?["identifier"]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn keyx_neutral_and_rounded_decoration_probes_preserve_slides_1_through_241(
+) -> Result<(), Box<dyn Error>> {
+    let before_bytes = fixtures::before_rounded_decoration_probe_package()?;
+    let before_digest = Sha256::digest(&before_bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let before = KeyxPackage::read(&before_bytes)?;
+    assert_eq!(before.slide_count(), 241);
+    let preceding = KeyxPackage::read(&fixtures::before_script_review_probes_package()?)?;
+    assert_eq!(preceding.slide_count(), 239);
+    assert_eq!(
+        &before.main["slides"].as_array().unwrap()[..preceding.slide_count()],
+        preceding.main["slides"].as_array().unwrap(),
+        "appending review probes must preserve every earlier slide field"
+    );
+    assert_eq!(
+        &before.main["theme"]["slide_layouts"].as_array().unwrap()[..preceding.layout_count()],
+        preceding.main["theme"]["slide_layouts"].as_array().unwrap()
+    );
+    assert_eq!(
+        &before.presets.as_array().unwrap()[..preceding.presets.as_array().unwrap().len()],
+        preceding.presets.as_array().unwrap()
+    );
+    let bytes = fixtures::text_probe_package()?;
+    let package = KeyxPackage::read(&bytes)?;
+    assert_eq!(package.slide_count(), 242);
+    assert_eq!(
+        &package.main["slides"].as_array().unwrap()[..241],
+        before.main["slides"].as_array().unwrap()
+    );
+    assert_eq!(
+        &package.main["theme"]["slide_layouts"].as_array().unwrap()[..before.layout_count()],
+        before.main["theme"]["slide_layouts"].as_array().unwrap()
+    );
+    assert_eq!(
+        &package.presets.as_array().unwrap()[..before.presets.as_array().unwrap().len()],
+        before.presets.as_array().unwrap()
+    );
+    let old_slides = serde_json::to_string(&before.main["slides"])?;
+    let mut before_zip = ZipArchive::new(Cursor::new(&before_bytes))?;
+    let mut after_zip = ZipArchive::new(Cursor::new(&bytes))?;
+    let mut old_main = String::new();
+    let mut new_main = String::new();
+    before_zip
+        .by_name("main.json")?
+        .read_to_string(&mut old_main)?;
+    after_zip
+        .by_name("main.json")?
+        .read_to_string(&mut new_main)?;
+    assert!(old_main.contains(&old_slides));
+    assert!(new_main.contains(&old_slides[..old_slides.len() - 1]));
+    assert_eq!(before_zip.len(), after_zip.len());
+    for index in 0..before_zip.len() {
+        let entry = before_zip.by_index(index)?;
+        if matches!(entry.name(), "main.json" | "presets.json") {
+            continue;
+        }
+        let after = after_zip.by_name(entry.name())?;
+        let start = entry.data_start() as usize;
+        let after_start = after.data_start() as usize;
+        assert_eq!(
+            before_bytes[start..start + entry.compressed_size() as usize],
+            bytes[after_start..after_start + after.compressed_size() as usize]
+        );
+    }
+    for (offset, name) in fixtures::SCRIPT_REVIEW_PROBES.into_iter().enumerate() {
+        let slide = &package.main["slides"][239 + offset];
+        assert_eq!(slide["identifier"], name);
+        assert_eq!(slide["layout"], package.layout_named(name)?["identifier"]);
+        let textbox = &slide["contents"][0]["object"]["textbox"];
+        let paragraph = &textbox["text"]["paragraphs"][0];
+        let runs = package.styled_runs(paragraph)?;
+        let text = fixtures::SCRIPT_IVS_TEXT;
+        assert_eq!(
+            runs.iter()
+                .map(|(text, _)| text.as_str())
+                .collect::<String>(),
+            text
+        );
+        let expected = match offset {
+            0 => vec!["葛\u{e0100}飾区", " ", "と", " ", "葛飾区"],
+            _ => vec![text],
+        };
+        assert_eq!(
+            runs.iter()
+                .map(|(text, _)| text.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        for (text, delta) in runs {
+            let east_asian =
+                offset % 2 == 0 && text.chars().all(|c| "葛飾区と\u{e0100}".contains(c));
+            assert_eq!(
+                delta.get("font_name"),
+                east_asian.then(|| json!("Hiragino Mincho ProN")).as_ref()
+            );
+        }
+        let properties =
+            package.preset_properties(textbox["preset_identifier"].as_str().unwrap())?;
+        let paragraph = package.preset_properties(
+            properties["paragraph_properties"]["preset_identifier"]
+                .as_str()
+                .unwrap(),
+        )?;
+        assert_eq!(paragraph["character_properties"]["font_name"], "Helvetica");
+    }
+    let slide = &package.main["slides"][241];
+    assert_eq!(slide["identifier"], "rounded-code-decoration");
+    assert_eq!(
+        slide["layout"],
+        package.layout_named("rounded-code-decoration")?["identifier"]
+    );
+    let objects = slide["contents"].as_array().unwrap();
+    assert_eq!(
+        objects.len(),
+        3,
+        "outer box, decoration and native code text"
+    );
+    let outer = &objects[0]["object"]["shape"];
+    assert!(outer.is_object());
+    assert!(outer.get("path").is_none(), "outer box must stay square");
+    let decoration = &objects[1]["object"]["shape"];
+    assert_eq!(
+        decoration["geometry"],
+        json!({"position":{"x":60.75,"y":120.75},"size":{"width":298.5,"height":88.5}})
+    );
+    assert_eq!(
+        decoration["fill"]["color"]["rgba"],
+        json!({"color_space":"srgb","red":238.0/255.0,"green":242.0/255.0,"blue":247.0/255.0,"alpha":1.0})
+    );
+    assert_eq!(decoration["stroke"]["line"]["width"], 1.5);
+    assert_eq!(
+        decoration["stroke"]["line"]["color"]["rgba"],
+        json!({"color_space":"srgb","red":51.0/255.0,"green":85.0/255.0,"blue":119.0/255.0,"alpha":1.0})
+    );
+    // Read commands from the package independently of ShapeGeometry and ShapePath.
+    assert_eq!(package.shape_path_counts(241)?, [(10, 4)]);
+    let path: Vec<_> = decoration["path"]["bezier"]["path"]
+        .as_str()
+        .unwrap()
+        .split_whitespace()
+        .collect();
+    for arc in path.windows(3).filter(|tokens| tokens[0] == "A") {
+        for radius in &arc[1..] {
+            // CSS radius 16 minus half the 2px stroke, at 0.75pt/px.
+            assert!((radius.parse::<f64>()? - 11.25).abs() < 0.001);
+        }
+    }
+    let code = &objects[2]["object"]["textbox"];
+    assert!(code.is_object());
+    assert_eq!(code["geometry"]["position"], json!({"x":72.0,"y":90.0}));
+    let paragraphs = code["text"]["paragraphs"].as_array().unwrap();
+    assert_eq!(paragraphs.len(), 2);
+    for (paragraph, expected) in paragraphs.iter().zip([
+        "example.rs",
+        "let answer = 42;\u{2028}println!(\"{answer}\");",
+    ]) {
+        assert_eq!(
+            package
+                .styled_runs(paragraph)?
+                .iter()
+                .map(|(text, _)| text.as_str())
+                .collect::<String>(),
+            expected
+        );
+    }
+    package.validate_probe(&schema::load_pinned()?)?;
+    let digest = Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    println!(
+        "text-probe.keyx: {} slides, sha256 {digest}",
+        package.slide_count()
+    );
+    println!("before rounded decoration: 241 slides, sha256 {before_digest}");
+    fixtures::retain("text-probe.keyx", &bytes)?;
+    assert_eq!(
+        before_digest,
+        "2e28c60fb9b427c7714b6f6b74aba10efea37b80fb49b929713114ec36c7c385"
+    );
+    assert_eq!(
+        digest,
+        "3095e36b2067134b3d06c40c409452bbb80d687f94f604b73f0069dfe2e1ad0a"
+    );
+    Ok(())
+}
+
+#[test]
+fn keyx_script_fonts_resolve_each_override_and_cover_prompts_code_and_numbers(
+) -> Result<(), Box<dyn Error>> {
+    let (output, derived) = fixtures::script_override_fixture()?;
+    let package = KeyxPackage::read(&output.bytes)?;
+    package.validate_emitted_with_number_fonts(
+        &schema::load_pinned()?,
+        fixtures::SCRIPT_OVERRIDE_NUMBER_FONT_PAIRS,
+    )?;
+    let slide = &package.main["slides"][3];
+    let body = package.text_placeholder(slide, "body")?;
+    let runs = package.styled_runs(&body["text"]["paragraphs"][0])?;
+    let expected = [
+        ("Base ", None),
+        ("First ", Some("Courier")),
+        ("日本語", Some("Hiragino Mincho ProN")),
+        (" Second ", None),
+        ("日本語", Some("Hiragino Sans")),
+        (" Third ", Some("Courier")),
+        ("日本語", Some("Hiragino Sans")),
+        (" Equal 日本語", None),
+    ];
+    assert_eq!(runs.len(), expected.len());
+    for ((text, delta), (expected_text, family)) in runs.iter().zip(expected) {
+        assert_eq!(text, expected_text);
+        assert_eq!(delta["font_name"].as_str(), family);
+        if text != "Base " {
+            assert_eq!(delta["bold"], true);
+            assert_eq!(delta["italic"], true);
+        }
+    }
+    let prompt = package.text_placeholder(package.layout_named("script-overrides")?, "body")?;
+    let prompt_runs = package.styled_runs(&prompt["text"]["paragraphs"][0])?;
+    assert_eq!(prompt_runs, [("body".to_owned(), json!({}))]);
+    for index in [3, 4] {
+        let number = derived.pages()[index].page_number().unwrap();
+        assert_eq!(
+            number.run_style().latin().map(|f| f.as_str()),
+            Some("Courier")
+        );
+        assert_eq!(
+            number.run_style().east_asian().map(|f| f.as_str()),
+            Some("Hiragino Sans")
+        );
+        let objects = package.main["slides"][index]["contents"]
+            .as_array()
+            .unwrap();
+        let number = &objects.last().unwrap()["object"]["textbox"];
+        let runs = package.styled_runs(&number["text"]["paragraphs"][0])?;
+        let expected = if index == 3 { "頁 4 頁" } else { " 頁" };
+        assert_eq!(
+            runs.iter().map(|(s, _)| s.as_str()).collect::<String>(),
+            expected
+        );
+        assert_eq!(
+            runs.iter()
+                .filter(|(_, d)| d["font_name"] == "Hiragino Sans")
+                .map(|(s, _)| s.chars().count())
+                .sum::<usize>(),
+            expected.matches('頁').count()
+        );
+    }
+    let objects = package.main["slides"][4]["contents"].as_array().unwrap();
+    for text in ["Block 日本語", "More 日本語"] {
+        let object = objects
+            .iter()
+            .find(|o| {
+                o["object"]["textbox"]["text"]["paragraphs"]
+                    .as_array()
+                    .is_some_and(|p| {
+                        package.styled_runs(&p[0]).is_ok_and(|runs| {
+                            runs.iter().map(|(s, _)| s.as_str()).collect::<String>() == text
+                        })
+                    })
+            })
+            .ok_or("missing code text box")?;
+        assert_eq!(
+            object["source_kind"],
+            if text == "Block 日本語" {
+                "placeholder"
+            } else {
+                "user"
+            }
+        );
+        let runs = package.styled_runs(&object["object"]["textbox"]["text"]["paragraphs"][0])?;
+        assert_eq!(runs.len(), 2);
+        assert_eq!(
+            runs[0].1["font_name"].as_str(),
+            (text == "More 日本語").then_some("Courier")
+        );
+        assert_eq!(runs[1].1["font_name"], "Hiragino Sans");
+    }
     Ok(())
 }
 
@@ -7151,7 +7632,7 @@ fn keyx_text_property_probe() -> Result<(), Box<dyn Error>> {
             .collect::<String>(),
         "852f8b7cd4d4e42e7e27a6aa3366339e86f5bc453dea02387d2efd87b1bcc20f"
     );
-    assert_eq!((package.layout_count(), package.slide_count()), (198, 230));
+    assert_eq!((package.layout_count(), package.slide_count()), (210, 242));
     let mut texts = std::collections::BTreeSet::new();
     for (index, name) in [
         "baseline",
@@ -7994,8 +8475,8 @@ fn keyx_schema_warm_cache() -> Result<(), Box<dyn Error>> {
 #[test]
 fn keyx_schema_emitted_packages() -> Result<(), Box<dyn Error>> {
     let schemas = schema::load_pinned()?;
-    for bytes in fixtures::completed_packages()? {
-        KeyxPackage::read(&bytes)?.validate_emitted(&schemas)?;
+    for (bytes, number_fonts) in fixtures::completed_packages()? {
+        KeyxPackage::read(&bytes)?.validate_emitted_with_number_fonts(&schemas, number_fonts)?;
     }
     KeyxPackage::read(&fixtures::minimal_title_package()?)?.validate_probe(&schemas)?;
     KeyxPackage::read(&fixtures::text_probe_package()?)?.validate_probe(&schemas)?;

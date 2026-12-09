@@ -448,6 +448,21 @@ On copies of both packages:
 2. Export the slide images and look at every reveal position: content
    appears step by step, and the code emphasis moves with the step.
 
+## East Asian typeface (Issue #867)
+
+Slides 231–241 of `text-probe.keyx` pair Helvetica with Hiragino Mincho ProN.
+
+1. Export the slide images of a scratch copy and close it without saving.
+2. On slides 231–237 and 239 the characters `日本語` (and `頁` in the page
+   number) are drawn in a Mincho face and the Latin text in Helvetica. Slide
+   238, whose pair is equal, shows Keynote's gothic fallback for `日本語`.
+3. On slide 233 the link underline is continuous across the three stretches;
+   on slide 236 the code highlight is continuous.
+4. Slide 240 (`葛` + U+E0100) is Mincho throughout with no stray glyph or gap;
+   slide 241 is the same text with an equal pair, in the gothic fallback.
+5. Slide 242: the inner box of the titled code block has rounded corners, a
+   pale fill and a 2 px border, and sits behind the code text.
+
 ## Run record
 
 ### Task 1: minimal package
@@ -798,3 +813,21 @@ SHA-256 `016ccdf6f7b79b7db1bb0c3a7ba62be329f304feacdcd9a6ea6002582c4bb64c`,
 - `open` returned 0 for both: two and six slides, the no-warnings line.
 - Steps 1 and 2 passed; the observations are in the plan's Task 14
   **Measured** table.
+
+### East Asian typeface (Issue #867)
+
+2026-12-09, macOS 27.2.1, Keynote 16.0, Japanese UI. `text-probe.keyx`
+SHA-256 `3095e36b2067134b3d06c40c409452bbb80d687f94f604b73f0069dfe2e1ad0a`
+(242 slides). Slides 231–239 were first read from an earlier build
+(`48f67ac1…`, 239 slides) and slides 240–242 from a second one
+(`0d51fb46…`, in which a test helper had renamed a preset on slide 240).
+This build is what the emitter writes; its exported images of slides 231,
+235 and 239–242 are byte-identical to the earlier readings.
+
+- The scratch copy opened with 242 slides; images were exported and the
+  document closed without saving.
+- Steps 2–5 passed as written. In the bold italic run of slide 232 the
+  Mincho stretch is bold and upright. On slide 240 the variant selected by
+  U+E0100 could not be told from the plain glyph at 1 px per point.
+- Reading `font of character` through the scripting interface fails, so the
+  faces were judged from the images only.

@@ -15,10 +15,13 @@ use crate::pptx::design::PngBytes;
 use super::media::{AnimationLoop, Media};
 use super::model::{
     CanvasObject, CharacterDelta, Fill, FramePt, InvalidValue, ListStyle, Manifest, PaintShape,
-    ParagraphStyle, Picture, PlaceholderDefinition, PlaceholderInfo, PlaceholderKind, Presentation,
-    Property, SizePt, Slide, SlideBackground, SlideLayout, SlideNumber, SlideObject, SourceKind,
-    Stroke, Text, TextFramePt, TextLayout, Textbox, Theme,
+    ParagraphStyle, Picture, PlaceholderInfo, PlaceholderKind, Presentation, Property, SizePt,
+    Slide, SlideBackground, SlideLayout, SlideNumber, SlideObject, SourceKind, Stroke, Text,
+    TextFramePt, TextLayout, Textbox, Theme,
 };
+
+#[cfg(any(test, feature = "keyx-test-support"))]
+use super::model::PlaceholderDefinition;
 
 // Invariance prevents a handle from being coerced to a nested package's brand.
 type Brand<'package> = PhantomData<fn(&'package ()) -> &'package ()>;
@@ -507,6 +510,7 @@ impl<'package> Package<'package> {
         Ok(reference)
     }
 
+    #[cfg(any(test, feature = "keyx-test-support"))]
     pub fn add_title_placeholder(
         &mut self,
         layout: LayoutRef<'package>,
@@ -522,6 +526,7 @@ impl<'package> Package<'package> {
         )
     }
 
+    #[cfg(any(test, feature = "keyx-test-support"))]
     pub(super) fn add_text_placeholder(
         &mut self,
         layout: LayoutRef<'package>,
@@ -530,13 +535,24 @@ impl<'package> Package<'package> {
         info: PlaceholderInfo,
         prompt: &str,
     ) -> Result<PlaceholderRef<'package>, PackageError> {
+        let text = super::text::layout_prompt(preset, prompt.to_owned())?;
+        self.add_text_placeholder_text(layout, frame, info, text)
+    }
+
+    pub(super) fn add_text_placeholder_text(
+        &mut self,
+        layout: LayoutRef<'package>,
+        frame: FramePt,
+        info: PlaceholderInfo,
+        text: Text<'package>,
+    ) -> Result<PlaceholderRef<'package>, PackageError> {
         self.add_placeholder(
             layout,
             info,
             CanvasObject::Textbox(Textbox {
                 geometry: TextFramePt::new(frame),
-                preset_identifier: preset,
-                text: super::text::layout_prompt(preset, prompt.to_owned())?,
+                preset_identifier: text.preset(),
+                text,
             }),
         )
     }

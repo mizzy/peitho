@@ -24,9 +24,13 @@ pub mod parser;
 pub mod phase;
 mod plain;
 pub mod pptx;
+#[cfg(test)]
+#[path = "../tests/support/pptx_measure.rs"]
+mod pptx_measure_test_support;
 pub mod present_config;
 pub mod rehearsal;
 pub mod render;
+mod script;
 pub(crate) mod slide_compare;
 pub mod slide_edit;
 pub mod slide_source;

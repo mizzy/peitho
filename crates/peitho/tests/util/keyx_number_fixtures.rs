@@ -627,7 +627,7 @@ pub fn append_number_alignment_probes(bytes: &[u8]) -> Result<Vec<u8>> {
 /// descriptions. Include all new presets so every frame and style is reviewable.
 pub fn number_probe_report(bytes: &[u8]) -> Result<Value> {
     let package = KeyxPackage::read(bytes)?;
-    let probes: Vec<_> = package.main["slides"].as_array().unwrap().iter().enumerate().skip(185).map(|(index, slide)| {
+    let probes: Vec<_> = package.main["slides"].as_array().unwrap().iter().enumerate().skip(185).take(45).map(|(index, slide)| {
         let layout = package.main["theme"]["slide_layouts"].as_array().unwrap().iter().find(|l| l["identifier"] == slide["layout"]).unwrap();
         json!({"slide_number":index+1,"title":slide["identifier"],"layout":slide["layout"],
             "layout_number_objects":layout["contents"],

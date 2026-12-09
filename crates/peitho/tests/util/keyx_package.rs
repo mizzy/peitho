@@ -13,6 +13,9 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 type Targets = BTreeMap<String, String>;
 type StyleNames = BTreeMap<String, Vec<String>>;
 
+/// Caller-authored (slide index, (Latin family, East Asian family)) expectations.
+pub type NumberFontPairs<'a> = &'a [(usize, (&'a str, &'a str))];
+
 #[path = "keyx_number_checks.rs"]
 mod numbers;
 
@@ -642,6 +645,21 @@ impl KeyxPackage {
         Ok(self.preset_properties(identifier)?.clone())
     }
 
+    pub fn styled_runs(&self, paragraph: &Value) -> Result<Vec<(String, Value)>> {
+        paragraph["contents"]
+            .as_array()
+            .ok_or("missing paragraph contents")?
+            .iter()
+            .map(|part| {
+                let run = constituent_run(part);
+                Ok((
+                    string(&run["string"], "main.json#/run/string")?.to_owned(),
+                    self.character_delta(run)?,
+                ))
+            })
+            .collect()
+    }
+
     pub fn plain_text(&self) -> Result<Vec<String>> {
         self.main["slides"]
             .as_array()
@@ -677,6 +695,38 @@ impl KeyxPackage {
 
     pub fn main_json_bytes(&self) -> &[u8] {
         &self.entries["main.json"]
+    }
+
+    /// Count SVG commands in serialized native shapes without consulting the emitter.
+    pub fn shape_path_counts(&self, slide_index: usize) -> Result<Vec<(usize, usize)>> {
+        let at = format!("main.json#/slides/{slide_index}/contents");
+        let objects = self.main["slides"][slide_index]["contents"]
+            .as_array()
+            .ok_or_else(|| error(&at, "missing slide contents"))?;
+        let mut counts = Vec::new();
+        for (index, object) in objects.iter().enumerate() {
+            let Some(path) = object.pointer("/object/shape/path") else {
+                continue;
+            };
+            let path = path
+                .pointer("/bezier/path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    error(
+                        &format!("{at}/{index}/object/shape/path"),
+                        "missing SVG path",
+                    )
+                })?;
+            let commands: Vec<_> = path
+                .split_whitespace()
+                .filter(|token| token.len() == 1 && token.as_bytes()[0].is_ascii_alphabetic())
+                .collect();
+            counts.push((
+                commands.len(),
+                commands.iter().filter(|&&c| c == "A").count(),
+            ));
+        }
+        Ok(counts)
     }
 
     /// Independently resolve the paragraph chain and character delta, so tests
@@ -926,6 +976,13 @@ impl KeyxPackage {
     }
 
     pub fn assert_all_references_resolve(&self) -> Result<()> {
+        self.assert_all_references_resolve_with_number_fonts(&[])
+    }
+
+    pub fn assert_all_references_resolve_with_number_fonts(
+        &self,
+        number_fonts: NumberFontPairs<'_>,
+    ) -> Result<()> {
         for (index, slide) in self.main["slides"]
             .as_array()
             .into_iter()
@@ -949,7 +1006,7 @@ impl KeyxPackage {
         self.assert_references_resolve(false)?;
         self.assert_paint_shapes()?;
         self.assert_tables(&self.main, "main.json#")?;
-        let numbers = self.assert_page_numbers()?;
+        let numbers = self.assert_page_numbers(number_fonts)?;
         self.assert_measured_text(&self.main, "main.json#", &numbers, false)
     }
 
@@ -1984,6 +2041,15 @@ impl KeyxPackage {
     /// Product entry: Apple schemas, structure and the measured text policy.
     pub fn validate_emitted(&self, schemas: &crate::schema::Schemas) -> Result<()> {
         self.assert_all_references_resolve()?;
+        schemas.validate(self)
+    }
+
+    pub fn validate_emitted_with_number_fonts(
+        &self,
+        schemas: &crate::schema::Schemas,
+        number_fonts: NumberFontPairs<'_>,
+    ) -> Result<()> {
+        self.assert_all_references_resolve_with_number_fonts(number_fonts)?;
         schemas.validate(self)
     }
 
