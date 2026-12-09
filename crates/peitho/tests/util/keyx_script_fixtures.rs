@@ -16,6 +16,18 @@ pub const SCRIPT_PROBES: [&str; 9] = [
     "script-number-suffix",
 ];
 
+pub const SCRIPT_NUMBER_FONT_PAIRS: NumberFontPairs<'static> = &[
+    (6, ("Helvetica", "Hiragino Mincho ProN")),
+    (8, ("Helvetica", "Hiragino Mincho ProN")),
+];
+pub const SCRIPT_OVERRIDE_NUMBER_FONT_PAIRS: NumberFontPairs<'static> = &[
+    (0, ("Helvetica", "Hiragino Mincho ProN")),
+    (1, ("Helvetica", "Hiragino Mincho ProN")),
+    (2, ("Helvetica", "Hiragino Mincho ProN")),
+    (3, ("Courier", "Hiragino Sans")),
+    (4, ("Courier", "Hiragino Sans")),
+];
+
 pub const SCRIPT_IVS_TEXT: &str = "葛\u{e0100}飾区 と 葛飾区";
 pub const SCRIPT_REVIEW_PROBES: [&str; 2] = ["script-ivs", "script-ivs-equal-control"];
 
@@ -226,29 +238,7 @@ pub fn script_review_package() -> Result<ProbeOutput> {
 }
 
 pub(super) fn append_script_review_probes(bytes: &[u8]) -> Result<Vec<u8>> {
-    let mut production = KeyxPackage::read(&script_review_package()?.bytes)?;
-    // Removing the bullet layouts must not renumber slide 240's frozen font preset.
-    let font = production
-        .presets
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .find(|preset| preset["identifier"] == "preset-5")
-        .ok_or("missing script review font preset")?;
-    assert_eq!(
-        font["properties"],
-        json!({"font_name":"Hiragino Mincho ProN"})
-    );
-    font["identifier"] = json!("preset-9");
-    for part in production.main["slides"][0]["contents"][0]["object"]["textbox"]["text"]
-        ["paragraphs"][0]["contents"]
-        .as_array_mut()
-        .unwrap()
-    {
-        if part["run"]["style"]["preset_identifier"] == "preset-5" {
-            part["run"]["style"]["preset_identifier"] = json!("preset-9");
-        }
-    }
+    let production = KeyxPackage::read(&script_review_package()?.bytes)?;
     production.assert_all_references_resolve()?;
     append_script_package(
         bytes,

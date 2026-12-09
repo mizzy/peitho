@@ -13,6 +13,9 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 type Targets = BTreeMap<String, String>;
 type StyleNames = BTreeMap<String, Vec<String>>;
 
+/// Caller-authored (slide index, (Latin family, East Asian family)) expectations.
+pub type NumberFontPairs<'a> = &'a [(usize, (&'a str, &'a str))];
+
 #[path = "keyx_number_checks.rs"]
 mod numbers;
 
@@ -973,6 +976,13 @@ impl KeyxPackage {
     }
 
     pub fn assert_all_references_resolve(&self) -> Result<()> {
+        self.assert_all_references_resolve_with_number_fonts(&[])
+    }
+
+    pub fn assert_all_references_resolve_with_number_fonts(
+        &self,
+        number_fonts: NumberFontPairs<'_>,
+    ) -> Result<()> {
         for (index, slide) in self.main["slides"]
             .as_array()
             .into_iter()
@@ -996,7 +1006,7 @@ impl KeyxPackage {
         self.assert_references_resolve(false)?;
         self.assert_paint_shapes()?;
         self.assert_tables(&self.main, "main.json#")?;
-        let numbers = self.assert_page_numbers()?;
+        let numbers = self.assert_page_numbers(number_fonts)?;
         self.assert_measured_text(&self.main, "main.json#", &numbers, false)
     }
 
@@ -2031,6 +2041,15 @@ impl KeyxPackage {
     /// Product entry: Apple schemas, structure and the measured text policy.
     pub fn validate_emitted(&self, schemas: &crate::schema::Schemas) -> Result<()> {
         self.assert_all_references_resolve()?;
+        schemas.validate(self)
+    }
+
+    pub fn validate_emitted_with_number_fonts(
+        &self,
+        schemas: &crate::schema::Schemas,
+        number_fonts: NumberFontPairs<'_>,
+    ) -> Result<()> {
+        self.assert_all_references_resolve_with_number_fonts(number_fonts)?;
         schemas.validate(self)
     }
 

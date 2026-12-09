@@ -6537,7 +6537,10 @@ fn keyx_schema_checks_character_preset_properties() -> Result<(), Box<dyn Error>
 fn keyx_script_fonts_follow_only_the_east_asian_stretches() -> Result<(), Box<dyn Error>> {
     let output = fixtures::script_runs_package(false)?;
     let package = KeyxPackage::read(&output.bytes)?;
-    package.validate_emitted(&schema::load_pinned()?)?;
+    package.validate_emitted_with_number_fonts(
+        &schema::load_pinned()?,
+        fixtures::SCRIPT_NUMBER_FONT_PAIRS,
+    )?;
     for (index, name) in fixtures::SCRIPT_PROBES.into_iter().enumerate() {
         let slide = &package.main["slides"][index];
         let objects = slide["contents"].as_array().unwrap();
@@ -6579,8 +6582,13 @@ fn keyx_script_fonts_follow_only_the_east_asian_stretches() -> Result<(), Box<dy
         };
         let mut count = 0;
         for (text, delta) in &runs {
-            if delta["font_name"] == "Hiragino Mincho ProN" {
-                assert!(text.chars().all(|c| "日本語".contains(c)), "{name}: {text}");
+            let east_asian = index != 7 && text.chars().any(|c| "日本語".contains(c));
+            assert_eq!(
+                delta["font_name"].as_str(),
+                east_asian.then_some("Hiragino Mincho ProN"),
+                "{name}: {text}"
+            );
+            if east_asian {
                 count += text.chars().count();
             }
         }
@@ -6630,6 +6638,13 @@ fn keyx_script_fonts_follow_only_the_east_asian_stretches() -> Result<(), Box<dy
                 input.matches('頁').count()
             );
             assert_eq!(number_runs.last().unwrap().0, "頁");
+            for (text, delta) in number_runs {
+                assert_eq!(
+                    delta["font_name"].as_str(),
+                    text.contains('頁').then_some("Hiragino Mincho ProN"),
+                    "{name} number: {text}"
+                );
+            }
         }
     }
     Ok(())
@@ -6749,15 +6764,27 @@ fn keyx_script_probes_append_after_all_existing_slides() -> Result<(), Box<dyn E
 fn keyx_neutral_and_rounded_decoration_probes_preserve_slides_1_through_241(
 ) -> Result<(), Box<dyn Error>> {
     let before_bytes = fixtures::before_rounded_decoration_probe_package()?;
-    assert_eq!(
-        Sha256::digest(&before_bytes)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>(),
-        "d2911aa0146c73f2ad40aee4e21e846b51d0c1609f96fb80103e0f07b0fdb78f"
-    );
+    let before_digest = Sha256::digest(&before_bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
     let before = KeyxPackage::read(&before_bytes)?;
     assert_eq!(before.slide_count(), 241);
+    let preceding = KeyxPackage::read(&fixtures::before_script_review_probes_package()?)?;
+    assert_eq!(preceding.slide_count(), 239);
+    assert_eq!(
+        &before.main["slides"].as_array().unwrap()[..preceding.slide_count()],
+        preceding.main["slides"].as_array().unwrap(),
+        "appending review probes must preserve every earlier slide field"
+    );
+    assert_eq!(
+        &before.main["theme"]["slide_layouts"].as_array().unwrap()[..preceding.layout_count()],
+        preceding.main["theme"]["slide_layouts"].as_array().unwrap()
+    );
+    assert_eq!(
+        &before.presets.as_array().unwrap()[..preceding.presets.as_array().unwrap().len()],
+        preceding.presets.as_array().unwrap()
+    );
     let bytes = fixtures::text_probe_package()?;
     let package = KeyxPackage::read(&bytes)?;
     assert_eq!(package.slide_count(), 242);
@@ -6906,15 +6933,20 @@ fn keyx_neutral_and_rounded_decoration_probes_preserve_slides_1_through_241(
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
-    assert_eq!(
-        digest,
-        "0d51fb4617c863a4c1812315e9f0ffc9d6af037026a1839ce9c1f058d3861407"
-    );
     println!(
         "text-probe.keyx: {} slides, sha256 {digest}",
         package.slide_count()
     );
+    println!("before rounded decoration: 241 slides, sha256 {before_digest}");
     fixtures::retain("text-probe.keyx", &bytes)?;
+    assert_eq!(
+        before_digest,
+        "2e28c60fb9b427c7714b6f6b74aba10efea37b80fb49b929713114ec36c7c385"
+    );
+    assert_eq!(
+        digest,
+        "3095e36b2067134b3d06c40c409452bbb80d687f94f604b73f0069dfe2e1ad0a"
+    );
     Ok(())
 }
 
@@ -6923,7 +6955,10 @@ fn keyx_script_fonts_resolve_each_override_and_cover_prompts_code_and_numbers(
 ) -> Result<(), Box<dyn Error>> {
     let (output, derived) = fixtures::script_override_fixture()?;
     let package = KeyxPackage::read(&output.bytes)?;
-    package.validate_emitted(&schema::load_pinned()?)?;
+    package.validate_emitted_with_number_fonts(
+        &schema::load_pinned()?,
+        fixtures::SCRIPT_OVERRIDE_NUMBER_FONT_PAIRS,
+    )?;
     let slide = &package.main["slides"][3];
     let body = package.text_placeholder(slide, "body")?;
     let runs = package.styled_runs(&body["text"]["paragraphs"][0])?;
@@ -8440,8 +8475,8 @@ fn keyx_schema_warm_cache() -> Result<(), Box<dyn Error>> {
 #[test]
 fn keyx_schema_emitted_packages() -> Result<(), Box<dyn Error>> {
     let schemas = schema::load_pinned()?;
-    for bytes in fixtures::completed_packages()? {
-        KeyxPackage::read(&bytes)?.validate_emitted(&schemas)?;
+    for (bytes, number_fonts) in fixtures::completed_packages()? {
+        KeyxPackage::read(&bytes)?.validate_emitted_with_number_fonts(&schemas, number_fonts)?;
     }
     KeyxPackage::read(&fixtures::minimal_title_package()?)?.validate_probe(&schemas)?;
     KeyxPackage::read(&fixtures::text_probe_package()?)?.validate_probe(&schemas)?;

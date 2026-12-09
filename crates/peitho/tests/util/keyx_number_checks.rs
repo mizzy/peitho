@@ -32,7 +32,7 @@ fn number_text(
     textbox: &Value,
     at: &str,
     automatic: bool,
-    expected_east_asian: Option<&str>,
+    expected_fonts: Option<(&str, &str)>,
 ) -> Result<String> {
     fields(textbox, at, &["geometry", "preset_identifier", "text"])?;
     let geometry = &textbox["geometry"];
@@ -116,7 +116,7 @@ fn number_text(
                 .as_object_mut()
                 .ok_or("number character properties required")?
                 .remove("font_name");
-            // The script fixtures author only 頁 in automatic suffixes. Keep
+            // The script fixtures author only 頁 in number affixes. Keep
             // this expectation independent of the exporter's classifier and
             // check the exact family, including selector/joiner continuations.
             if automatic && characters.as_object().is_none_or(|p| !p.is_empty()) {
@@ -125,20 +125,25 @@ fn number_text(
                     "automatic number style must come from its textbox preset",
                 ));
             }
-            if automatic
-                && font_name.is_some_and(|font| {
-                    expected_east_asian.is_none()
-                        || font.as_str() != expected_east_asian
-                        || string.is_empty()
-                        || !string.chars().all(|c| {
-                            matches!(c, '頁' | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}' | '\u{200c}' | '\u{200d}')
-                        })
-                })
-            {
-                return Err(error(
-                    &path,
-                    "automatic number font requires an East Asian/neutral run and its expected East Asian family",
-                ));
+            if let Some(font) = font_name {
+                let neutral = |c| matches!(c, '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}' | '\u{200c}' | '\u{200d}');
+                let east_asian =
+                    string.contains('頁') && string.chars().all(|c| c == '頁' || neutral(c));
+                // These are the fixtures' authored Latin characters, rather
+                // than a second implementation of the production classifier.
+                let latin_stretch = !string.is_empty()
+                    && string.chars().all(|c| {
+                        c.is_ascii() || matches!(c, '·' | '\u{0085}' | '\u{2028}') || neutral(c)
+                    });
+                let valid = expected_fonts.is_some_and(|(latin, asian)| {
+                    (east_asian && font == asian) || (!automatic && latin_stretch && font == latin)
+                });
+                if !valid {
+                    return Err(error(
+                        &path,
+                        "number font requires a single script stretch and its expected family",
+                    ));
+                }
             }
             if common_characters
                 .as_ref()
@@ -161,7 +166,7 @@ fn number_placeholder<'a>(
     package: &KeyxPackage,
     object: &'a Value,
     at: &str,
-    expected_east_asian: Option<&str>,
+    expected_fonts: Option<(&str, &str)>,
 ) -> Result<&'a Value> {
     fields(object, at, &["source_kind", "object", "placeholder_info"])?;
     let info = &object["placeholder_info"];
@@ -192,7 +197,7 @@ fn number_placeholder<'a>(
         textbox,
         &format!("{at}/object/textbox"),
         true,
-        expected_east_asian,
+        expected_fonts,
     )?;
     Ok(textbox)
 }
@@ -200,7 +205,10 @@ fn number_placeholder<'a>(
 impl KeyxPackage {
     /// Return only paths whose widths and exact literal strings follow the
     /// number policy. Ordinary content retains its stricter fixed-width audit.
-    pub(super) fn assert_page_numbers(&self) -> Result<BTreeSet<String>> {
+    pub(super) fn assert_page_numbers(
+        &self,
+        expected_fonts: NumberFontPairs<'_>,
+    ) -> Result<BTreeSet<String>> {
         let mut paths = BTreeSet::new();
         let mut layouts = BTreeMap::new();
         for (index, layout) in self.main["theme"]["slide_layouts"]
@@ -242,7 +250,7 @@ impl KeyxPackage {
                     layout["identifier"]
                         .as_str()
                         .ok_or("number layout identifier required")?,
-                    (number, layout["name"].as_str()),
+                    number,
                 );
             }
         }
@@ -252,19 +260,13 @@ impl KeyxPackage {
             .flatten()
             .enumerate()
         {
-            let Some((base, layout_name)) = slide["layout"].as_str().and_then(|id| layouts.get(id))
-            else {
+            let Some(base) = slide["layout"].as_str().and_then(|id| layouts.get(id)) else {
                 continue;
             };
-            // Known authored fixture inputs, not values inferred from the
-            // emitted run or its selected character preset.
-            let expected_east_asian = match (layout_name, index) {
-                (Some("script-number-suffix"), _) | (Some("script-overrides"), 0..=2) => {
-                    Some("Hiragino Mincho ProN")
-                }
-                (Some("script-overrides"), 4) => Some("Hiragino Sans"),
-                _ => None,
-            };
+            let expected_pair = expected_fonts
+                .iter()
+                .find(|(slide, _)| *slide == index)
+                .map(|(_, pair)| *pair);
             let mut control = None;
             let mut literals = 0;
             for (object_index, object) in slide["contents"]
@@ -275,7 +277,7 @@ impl KeyxPackage {
             {
                 let at = format!("main.json#/slides/{index}/contents/{object_index}");
                 if is_number(object) {
-                    number_placeholder(self, object, &at, expected_east_asian)?;
+                    number_placeholder(self, object, &at, expected_pair)?;
                     if control.replace(object).is_some() {
                         return Err(error(&at, "slide has duplicate slide_number placeholders"));
                     }
@@ -302,7 +304,7 @@ impl KeyxPackage {
                         &object["object"]["textbox"],
                         &format!("{at}/object/textbox"),
                         false,
-                        None,
+                        expected_pair,
                     )?
                     .is_empty()
                     {
@@ -333,7 +335,17 @@ mod tests {
     fn keyx_automatic_number_checker_restricts_script_fonts() -> Result<()> {
         let bytes = crate::fixtures::script_runs_package(false)?.bytes;
         let original = KeyxPackage::read(&bytes)?;
-        original.assert_page_numbers()?;
+        let fonts = crate::fixtures::SCRIPT_NUMBER_FONT_PAIRS;
+        original.assert_page_numbers(fonts)?;
+        assert!(original.assert_page_numbers(&[]).is_err());
+        let mut renamed = KeyxPackage::read(&bytes)?;
+        for layout in renamed.main["theme"]["slide_layouts"]
+            .as_array_mut()
+            .unwrap()
+        {
+            layout["name"] = json!("unrelated name");
+        }
+        renamed.assert_page_numbers(fonts)?;
         let textbox_path = "/slides/8/contents/1/object/textbox";
         let run_path = format!("{textbox_path}/text/paragraphs/0/contents/1/run");
         assert_eq!(original.main.pointer(&run_path).unwrap()["string"], "頁");
@@ -341,7 +353,7 @@ mod tests {
             let mut package = KeyxPackage::read(&bytes)?;
             package.main.pointer_mut(&run_path).unwrap()["string"] = json!(string);
             assert!(
-                package.assert_page_numbers().is_err(),
+                package.assert_page_numbers(fonts).is_err(),
                 "accepted an automatic number font on {string:?}"
             );
         }
@@ -356,14 +368,63 @@ mod tests {
             .unwrap();
         preset["properties"]["font_name"] = json!("Wrong East Asian Family");
         assert!(
-            package.assert_page_numbers().is_err(),
+            package.assert_page_numbers(fonts).is_err(),
             "accepted the wrong East Asian family"
         );
 
         let mut package = KeyxPackage::read(&bytes)?;
         package.main.pointer_mut(&run_path).unwrap()["string"] =
             json!("頁\u{fe0f}\u{e0100}\u{200c}\u{200d}");
-        package.assert_page_numbers()?;
+        package.assert_page_numbers(fonts)?;
+        Ok(())
+    }
+
+    #[test]
+    fn keyx_literal_number_checker_restricts_script_fonts() -> Result<()> {
+        let bytes = crate::fixtures::script_runs_package(false)?.bytes;
+        let fonts = crate::fixtures::SCRIPT_NUMBER_FONT_PAIRS;
+        KeyxPackage::read(&bytes)?.assert_page_numbers(fonts)?;
+        for (index, text, family, accepted) in [
+            (0, "Page 7 ", None, true),
+            (0, "Page 7 ", Some("Helvetica"), true),
+            (0, "Page 7 ", Some("Hiragino Mincho ProN"), false),
+            (0, "Page 7 ", Some("Wrong Latin Family"), false),
+            (1, "頁", None, true),
+            (1, "頁", Some("Hiragino Mincho ProN"), true),
+            (1, "頁", Some("Helvetica"), false),
+            (1, "頁", Some("Wrong East Asian Family"), false),
+            (1, "頁A", Some("Helvetica"), false),
+            (1, "頁A", Some("Hiragino Mincho ProN"), false),
+            (1, "日本語", Some("Helvetica"), false),
+            (
+                1,
+                "頁\u{fe0f}\u{e0100}\u{200c}\u{200d}",
+                Some("Hiragino Mincho ProN"),
+                true,
+            ),
+        ] {
+            let mut package = KeyxPackage::read(&bytes)?;
+            let path = format!(
+                "/slides/6/contents/1/object/textbox/text/paragraphs/0/contents/{index}/run"
+            );
+            let run = package.main.pointer_mut(&path).unwrap();
+            run["string"] = json!(text);
+            if let Some(family) = family {
+                run["style"] = json!({"preset_identifier":"number-font-mutation"});
+                package.presets.as_array_mut().unwrap().push(json!({
+                    "identifier":"number-font-mutation", "properties":{"font_name":family}
+                }));
+            } else {
+                run.as_object_mut().unwrap().remove("style");
+            }
+            let result = package.assert_page_numbers(fonts);
+            assert_eq!(result.is_ok(), accepted, "{text:?}, {family:?}: {result:?}");
+            if let Err(failure) = result {
+                let failure = failure.to_string();
+                assert!(failure.contains("expected family"), "{failure}");
+                assert!(failure.contains("main.json#/slides/6"), "{failure}");
+            }
+        }
         Ok(())
     }
 

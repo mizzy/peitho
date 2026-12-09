@@ -817,9 +817,12 @@ SHA-256 `016ccdf6f7b79b7db1bb0c3a7ba62be329f304feacdcd9a6ea6002582c4bb64c`,
 ### East Asian typeface (Issue #867)
 
 2026-12-09, macOS 27.2.1, Keynote 16.0, Japanese UI. `text-probe.keyx`
-SHA-256 `0d51fb4617c863a4c1812315e9f0ffc9d6af037026a1839ce9c1f058d3861407`
+SHA-256 `3095e36b2067134b3d06c40c409452bbb80d687f94f604b73f0069dfe2e1ad0a`
 (242 slides). Slides 231–239 were first read from an earlier build
-(`48f67ac1…`, 239 slides); they are byte-identical in this one.
+(`48f67ac1…`, 239 slides) and slides 240–242 from a second one
+(`0d51fb46…`, in which a test helper had renamed a preset on slide 240).
+This build is what the emitter writes; its exported images of slides 231,
+235 and 239–242 are byte-identical to the earlier readings.
 
 - The scratch copy opened with 242 slides; images were exported and the
   document closed without saving.

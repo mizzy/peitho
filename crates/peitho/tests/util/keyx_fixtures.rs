@@ -10,15 +10,15 @@ use peitho_core::keyx::test_support::{
 use serde_json::{json, Value};
 use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
 
-use crate::keyx_package::KeyxPackage;
+use crate::keyx_package::{KeyxPackage, NumberFontPairs};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[path = "keyx_script_fixtures.rs"]
 mod scripts;
 pub use scripts::{
-    script_override_fixture, script_runs_package, SCRIPT_IVS_TEXT, SCRIPT_PROBES,
-    SCRIPT_REVIEW_PROBES, SCRIPT_TEXT,
+    script_override_fixture, script_runs_package, SCRIPT_IVS_TEXT, SCRIPT_NUMBER_FONT_PAIRS,
+    SCRIPT_OVERRIDE_NUMBER_FONT_PAIRS, SCRIPT_PROBES, SCRIPT_REVIEW_PROBES, SCRIPT_TEXT,
 };
 
 #[path = "keyx_reveal_fixtures.rs"]
@@ -71,10 +71,8 @@ pub fn minimal_title_package() -> Result<Vec<u8>> {
     })?)
 }
 
-pub fn completed_packages() -> Result<Vec<Vec<u8>>> {
+pub fn completed_packages() -> Result<Vec<(Vec<u8>, NumberFontPairs<'static>)>> {
     let mut packages = vec![
-        script_runs_package(false)?.bytes,
-        script_override_fixture()?.0.bytes,
         scripts::script_review_package()?.bytes,
         layout_binding_package()?.bytes,
         text_geometry_package()?.bytes,
@@ -107,6 +105,14 @@ pub fn completed_packages() -> Result<Vec<Vec<u8>>> {
     ] {
         packages.push(raster_table_package(reason)?.bytes);
     }
+    let mut packages: Vec<_> = packages.into_iter().map(|bytes| (bytes, &[][..])).collect();
+    packages.extend([
+        (script_runs_package(false)?.bytes, SCRIPT_NUMBER_FONT_PAIRS),
+        (
+            script_override_fixture()?.0.bytes,
+            SCRIPT_OVERRIDE_NUMBER_FONT_PAIRS,
+        ),
+    ]);
     Ok(packages)
 }
 
@@ -1105,13 +1111,10 @@ pub fn unsupported_text_package(kind: &str) -> Result<ProbeOutput> {
         "empty-code" => "# Test\n\nBefore.\n\n```\n```\n",
         "empty-box" | "empty-decoration" => "# Test\n\nBefore.\n\n```\n```\n",
         "picture-decoration" | "picture-box" => "# Test\n\n![Picture](native.png)\n",
-        "font-pair" => "# Test\n\nLatin 日本語.\n",
         _ => "# Test\n\nText.\n",
     };
     let mut paragraph = if matches!(kind, "list" | "bullet-color") {
         m::item("Text.", 0, false, None)
-    } else if kind == "font-pair" {
-        m::paragraph("Latin 日本語.")
     } else {
         m::paragraph("Text.")
     };
@@ -1132,10 +1135,10 @@ pub fn unsupported_text_package(kind: &str) -> Result<ProbeOutput> {
         }
         "run-line-separator-plain" => run["text"] = json!("Text.\u{2028}next"),
         "bullet-color" => paragraph["list"]["marker"]["color"] = m::color(200, 20, 30, 1.0),
-        "list" | "box" | "box-border" | "decoration" | "font-pair" | "empty-code"
-        | "picture-decoration" | "picture-box" | "unpainted-radius" | "background-paint"
-        | "box-thin" | "box-wide" | "decoration-thin" | "empty-box" | "empty-decoration"
-        | "break-highlight" | "break-underline" | "break-strike" => {}
+        "list" | "box" | "box-border" | "decoration" | "empty-code" | "picture-decoration"
+        | "picture-box" | "unpainted-radius" | "background-paint" | "box-thin" | "box-wide"
+        | "decoration-thin" | "empty-box" | "empty-decoration" | "break-highlight"
+        | "break-underline" | "break-strike" => {}
         _ => panic!("unknown unsupported-text fixture {kind}"),
     }
     if kind == "bold" {
@@ -1229,17 +1232,9 @@ pub fn unsupported_text_package(kind: &str) -> Result<ProbeOutput> {
     let measured = m::measurement(vec![page]);
     let plan = CapturePlan::new(validate_measurement(&deck, &measured)?, 1.0)?;
     let mut results = m::capture_results(&plan);
-    for (id, report) in &mut results.fonts {
+    for report in results.fonts.values_mut() {
         for font in &mut report.fonts {
-            font.font.family = Typeface::new(
-                if kind == "font-pair"
-                    && id.script == peitho_core::pptx::capture::FontScript::EastAsian
-                {
-                    "Hiragino Sans"
-                } else {
-                    "Helvetica"
-                },
-            )?;
+            font.font.family = Typeface::new("Helvetica")?;
             font.font.custom = false;
         }
     }
