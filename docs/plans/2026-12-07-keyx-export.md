@@ -954,6 +954,24 @@ cargo test -p peitho --lib labels
 scripts/keyx-keynote-check.sh open .screenshots/keyx/totality.keyx .screenshots/keyx/totality-open
 ```
 
+**As built** — 2026-12-10.
+
+- `keyx::build(&ImageBytes) -> Result<KeyxOutput, KeyxBuildError>` is public without the test-support feature and is the one path the probes use too; the dead-code allowances on the keyx modules are gone. `KeyxOutput.diagnostics` is one stream of `KeyxDiagnostic::{Shared, Keynote}`: shared facts first (planning and capture, derivation, shared emission facts, merged by `EmissionInput::diagnostics_with`), then Keynote-only facts in emission order, deduplicated by logical location and kind. The logical location is the shared `LogicalLocation` of the pptx capture; the keyx-local copy and its parity test are removed.
+- The export is total over retained content except for three located errors, each an author decision: a shape or table-cell stroke outside Keynote's 0.25–100 pt range; an animated image whose placement needs a crop or rounded corners (2026-12-09); and run text of a native paragraph or table cell that contains LF, CR, U+000B, U+000C, U+0085, U+2028 or U+2029 (2026-12-10: Keynote reads them as line or paragraph breaks; ordinary newlines and tabs never arrive, because the page collapses them). The separator error names the fragment (and row and column for a cell) and the character as U+XXXX and asks for its removal from the Markdown. Every other error construction site was audited as unreachable for input that passed validation and derivation; the audit table is in the pull request. A distinct Latin/East Asian font pair, the fourth candidate, was removed by Issue #867 before this task.
+- No user-visible message names a plan task any more.
+- `labels.rs` has one exhaustive formatter parameterized by application; `render_pptx_diagnostic` is its wrapper and a test pins its output for every variant, byte for byte. `render_keyx_diagnostic` never says PowerPoint, PPTX or `.pptx`, and where the pptx message states what PowerPoint does, the Keynote message states only what peitho wrote (adjacent ordered lists, gradient text, font fallback and substitution, unsupported link schemes, EXIF orientation).
+- `keyx_totality_and_diagnostics` counts 37 input fragments against the package's objects independently of the emitter, with mutation tests for a deleted object and for a deleted paragraph inside grouped text, and compares the diagnostics with an exact typed vector.
+
+**Measured** — 2026-12-10, Keynote 16.0 (macOS 27.2.1, Japanese UI). `totality.keyx` SHA-256 `9d30a0b75ed0dc7162a6f143223d3b1dc2152a475de29d5c251b15f6daf9826b`.
+
+| Check | Result |
+|---|---|
+| `scripts/keyx-keynote-check.sh open` | the no-warnings line; three slides, layouts `mixed` and `inline` |
+| slides 1 and 2 (step copies of one logical slide) | nine text items and seven images each, the note `Speaker note.` on both, number `1` on both |
+| slide 3 | three text items, one image, no note, number `2` |
+
+Not measured: appearance. The fixture's geometry and captures are synthetic (boxes overlap text), so the exported images only show that every object is drawn; a real deck comes with the CLI (Task 16).
+
 ### 16. Wire the approved CLI in its own driver
 
 **Dependencies:** 15. **Goal:** Support `peitho export keyx [deck] [-o out.keyx]` with existing output, capture, and failure behavior.

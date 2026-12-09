@@ -56,10 +56,7 @@ impl fmt::Display for PageEmissionError {
             Self::Fill { location, source } => write!(f, "{location}: {source}"),
             Self::MissingFrame { location } => write!(f, "{location}: text has no shape frame"),
             Self::Image { location, source } => write!(f, "{location}: {source}"),
-            Self::UnsupportedContent { location, content } => write!(
-                f,
-                "{location}: {content} is not supported by the completed Keynote emitters"
-            ),
+            Self::UnsupportedContent { location, content } => write!(f, "{location}: {content}"),
         }
     }
 }
@@ -71,24 +68,30 @@ impl std::error::Error for PageEmissionError {
             Self::Layout(error) => Some(error),
             Self::Fill { source, .. } => Some(source.as_ref()),
             Self::Image { source, .. } => Some(source),
-            _ => None,
+            Self::MissingFrame { .. } | Self::UnsupportedContent { .. } => None,
         }
     }
 }
 
 impl From<PackageError> for PageEmissionError {
     fn from(error: PackageError) -> Self {
+        // Package identity/shape errors are internal: the sealed derivation
+        // and LayoutBindings provide one package's layouts, presets and slots.
         Self::Package(error)
     }
 }
 impl From<InvalidValue> for PageEmissionError {
     fn from(error: InvalidValue) -> Self {
+        // Internal conversion guard: derivation checks finite integer geometry
+        // and positive extents before exposing it to this emitter.
         Self::Package(error.into())
     }
 }
 
 impl From<LayoutError> for PageEmissionError {
     fn from(error: LayoutError) -> Self {
+        // Internal binding guard: derivation binds every page and inherited
+        // slot to the layout registered by LayoutBindings::register.
         Self::Layout(error)
     }
 }
@@ -127,13 +130,19 @@ pub(super) fn fragment_shapes<C>(
     {
         // Validate paint even for positionless EmptyText: no shape may lose a
         // requested border or fill simply because its content emits nothing.
+        // Accepted located failure: measured borders may be outside Keynote's
+        // range even after the shared checked LineWidth conversion.
         let stroke = Stroke::from_border(box_style.border())
             .map_err(|_| reject("box border width outside Keynote's 0.25..=100 point range"))?;
+        // Internal invariant: validate_measurement forbids paint without a
+        // positive fragment rect; position_box retains its checked frame.
         let frame = box_style
             .frame()
             .ok_or_else(|| reject("box fill/border without a frame"))?;
         shapes.push(PaintShape {
-            geometry: layout::frame(frame).map_err(|_| reject("box geometry"))?,
+            geometry: layout::frame(frame).map_err(|_| {
+                reject("Keynote requires a finite box frame with positive dimensions")
+            })?,
             fill: box_style.fill().map(color),
             stroke,
             path: path(frame, box_style.geometry()),
@@ -141,9 +150,13 @@ pub(super) fn fragment_shapes<C>(
     }
     for decoration in fragment.decorations() {
         shapes.push(PaintShape {
-            geometry: layout::frame(decoration.frame())
-                .map_err(|_| reject("decoration geometry"))?,
+            // Internal invariant: validate_measurement and position_box retain
+            // only finite, positive decoration frames.
+            geometry: layout::frame(decoration.frame()).map_err(|_| {
+                reject("Keynote requires a finite decoration frame with positive dimensions")
+            })?,
             fill: decoration.fill().map(color),
+            // Accepted located failure, as for the fragment's box stroke.
             stroke: Stroke::from_border(decoration.border()).map_err(|_| {
                 reject("decoration border width outside Keynote's 0.25..=100 point range")
             })?,
@@ -174,6 +187,9 @@ fn text_frame(
         SlotGeometry::Inherited => Ok(None),
         SlotGeometry::Override(rect) => Ok(Some(layout::frame(rect)?)),
         SlotGeometry::NoFrame | SlotGeometry::NoPlaceholder | SlotGeometry::Content => {
+            // Internal invariant: derivation's slot_geometry assigns a native
+            // text placeholder Inherited/Override; the emitter handles the one
+            // positionless, paragraph-free NoPlaceholder case before this call.
             Err(PageEmissionError::MissingFrame {
                 location: location.clone(),
             })
@@ -327,6 +343,10 @@ impl<'design, 'package> DeckEmitter<'design, 'package> {
                                     *frame,
                                 )?;
                                 let kind = src.kind().into();
+                                // AnimatedMask is an accepted located failure.
+                                // InvalidValue is internal: derivation requires
+                                // positive frames and SourceCrop validates sums
+                                // below one, so map_picture stays finite/positive.
                                 let located = |source| PageEmissionError::Image {
                                     location: fragment.location().clone(),
                                     source,
@@ -378,7 +398,7 @@ impl<'design, 'package> DeckEmitter<'design, 'package> {
                                     for (c, cell) in row.cells().iter().enumerate() {
                                         let context = |message| {
                                             reject(format!(
-                                                "table cell (task 9), row {} column {}: {message}",
+                                                "table cell, row {} column {}: {message}",
                                                 r + 1,
                                                 c + 1
                                             ))
@@ -396,6 +416,8 @@ impl<'design, 'package> DeckEmitter<'design, 'package> {
                                             .each_ref()
                                             .map(|b| Stroke::from_border(b.as_ref()));
                                         let [left, top, right, bottom] = strokes;
+                                        // Accepted located failure: the shared
+                                        // LineWidth range is wider than Keynote's.
                                         let stroke_error = |e: InvalidValue| context(e.to_string());
                                         let strokes = [
                                             left.map_err(stroke_error)?,
@@ -417,6 +439,9 @@ impl<'design, 'package> DeckEmitter<'design, 'package> {
                                     }
                                     rows.push((text::points_from_emu(row.height().get()), cells));
                                 }
+                                // Internal invariant: validate_measurement checks
+                                // a nonempty rectangular grid; derivation checks
+                                // positive column widths/row heights in EMU.
                                 let table = Table::new(
                                     layout::frame(*frame)?,
                                     table
@@ -466,6 +491,8 @@ impl<'design, 'package> DeckEmitter<'design, 'package> {
                     step: page.page().step,
                 };
                 if let Some(number) = page.page_number() {
+                    // Internal invariant: derivation registers a page-number
+                    // placeholder for every layout with retained page numbers.
                     let bound = layout
                         .number()
                         .ok_or_else(|| LayoutError::MissingPlaceholder {
@@ -512,6 +539,8 @@ fn fill_object<'package>(
     location: &MeasurementLocation,
     object: PageObject<'package>,
 ) -> Result<(), PageEmissionError> {
+    // Internal invariant: LayoutBindings and derivation pair each placeholder
+    // with its own layout, kind and presets, and select at most one filling group.
     let located = |source| PageEmissionError::Fill {
         location: location.clone(),
         source: Box::new(source),
@@ -530,6 +559,8 @@ fn fill_object<'package>(
             frame,
             text,
         } => slide.add_textbox(
+            // Internal invariant: the TextBox branch always supplies its
+            // checked group frame when constructing this PageObject.
             frame.ok_or_else(|| PageEmissionError::MissingFrame {
                 location: location.clone(),
             })?,

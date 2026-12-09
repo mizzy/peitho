@@ -138,7 +138,7 @@ pub fn background_property_probe(
 
 use crate::pptx::{capture::CaptureDiagnostic, design::TextStyle, ImageBytes};
 
-use super::{model::Text, slide::DeckEmitter, text};
+use super::{model::Text, text};
 
 /// The exhaustive production mapping includes this variant, which derivation's
 /// measured marker vocabulary does not currently produce. Probe it explicitly.
@@ -233,6 +233,28 @@ pub struct ProbeOutput {
     pub bytes: Vec<u8>,
     pub diagnostics: Vec<CaptureDiagnostic>,
     pub keynote_diagnostics: Vec<KeynoteDiagnostic>,
+}
+
+/// Construct an expected fact from caller-authored half-EMU increases, without
+/// running a content emitter or the cell-padding compensation.
+pub fn cell_padding_diagnostic(
+    location: crate::pptx::measure::MeasurementLocation,
+    row: usize,
+    column: usize,
+    sides: &[(CellSide, u64)],
+) -> KeynoteDiagnostic {
+    let mut facts = Vec::new();
+    super::diagnostic::CellPaddingCollector::new(&location, &mut facts).record(
+        row,
+        column,
+        sides
+            .iter()
+            .map(|(side, amount)| CellPaddingRaise::from_twice_emu(*side, *amount))
+            .collect(),
+    );
+    facts
+        .pop()
+        .expect("a padding expectation needs at least one side")
 }
 
 /// Measurement 5 starts with the production number model and registration.
@@ -577,9 +599,17 @@ pub fn table_property_probe() -> Result<Vec<u8>, ProbeError> {
 
 /// Assemble completed text, table and picture emitters over one sealed derivation.
 pub fn text_probe(images: &ImageBytes) -> Result<ProbeOutput, ProbeError> {
-    let (bytes, diagnostics, keynote_diagnostics) = DeckEmitter::emit_all(images)?;
+    let output = super::build(images)?;
+    let mut diagnostics = Vec::new();
+    let mut keynote_diagnostics = Vec::new();
+    for fact in output.diagnostics {
+        match fact {
+            super::KeyxDiagnostic::Shared(fact) => diagnostics.push(fact),
+            super::KeyxDiagnostic::Keynote(fact) => keynote_diagnostics.push(fact),
+        }
+    }
     Ok(ProbeOutput {
-        bytes,
+        bytes: output.bytes,
         diagnostics,
         keynote_diagnostics,
     })

@@ -1,9 +1,9 @@
 //! Keynote-only facts observed while emitting the checked derivation.
 
-use crate::pptx::measure::MeasurementLocation;
-
-#[cfg(feature = "keyx-test-support")]
-use crate::pptx::capture::DiagnosticSeverity;
+use crate::pptx::{
+    capture::{DiagnosticSeverity, LogicalLocation},
+    measure::MeasurementLocation,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CellSide {
@@ -29,7 +29,6 @@ impl CellPaddingRaise {
     }
 }
 
-#[cfg(feature = "keyx-test-support")]
 impl CellPaddingRaise {
     pub fn side(&self) -> CellSide {
         self.side
@@ -48,7 +47,6 @@ pub struct CellPaddingRaisedToMinimum {
     sides: Vec<CellPaddingRaise>,
 }
 
-#[cfg(feature = "keyx-test-support")]
 impl CellPaddingRaisedToMinimum {
     /// One-based row within the fragment's table.
     pub fn row(&self) -> usize {
@@ -123,7 +121,6 @@ impl KeynoteDiagnostic {
     }
 }
 
-#[cfg(feature = "keyx-test-support")]
 impl KeynoteDiagnostic {
     pub fn location(&self) -> &MeasurementLocation {
         &self.location
@@ -137,36 +134,6 @@ impl KeynoteDiagnostic {
         match self.kind {
             KeynoteDiagnosticKind::CellPaddingRaisedToMinimum(_)
             | KeynoteDiagnosticKind::AutomaticNumberingLost { .. } => DiagnosticSeverity::Note,
-        }
-    }
-}
-
-// The shared key is local to pptx::capture::deduplicate_diagnostics. Keep this
-// equivalent key pinned against that deduplicator with the same test input.
-#[derive(PartialEq, Eq)]
-enum LogicalLocation<'a> {
-    Deck,
-    Page(&'a str),
-    PageNumber(&'a str),
-    NotesBody(&'a str),
-    Slot(&'a str, &'a str),
-    Fragment(&'a str, &'a str, &'a str),
-}
-
-impl<'a> From<&'a MeasurementLocation> for LogicalLocation<'a> {
-    fn from(location: &'a MeasurementLocation) -> Self {
-        match location {
-            MeasurementLocation::Deck => Self::Deck,
-            MeasurementLocation::Page { key, .. } => Self::Page(key),
-            MeasurementLocation::PageNumber { key, .. } => Self::PageNumber(key),
-            MeasurementLocation::NotesBody { key, .. } => Self::NotesBody(key),
-            MeasurementLocation::Slot { key, slot, .. } => Self::Slot(key, slot),
-            MeasurementLocation::Fragment {
-                key,
-                slot,
-                fragment,
-                ..
-            } => Self::Fragment(key, slot, fragment),
         }
     }
 }
@@ -215,81 +182,6 @@ impl<'a> CellPaddingCollector<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn keyx_padding_identity_matches_shared_diagnostics_and_keeps_first_context() {
-        use crate::pptx::{
-            capture::{CaptureDiagnostic, DiagnosticKind},
-            test_support::deduplicate_diagnostics,
-        };
-
-        fn locations(key: &str, step: usize, line: Option<usize>) -> Vec<MeasurementLocation> {
-            let mut locations = vec![
-                MeasurementLocation::Deck,
-                MeasurementLocation::Page {
-                    key: key.into(),
-                    step,
-                },
-                MeasurementLocation::PageNumber {
-                    key: key.into(),
-                    step,
-                },
-                MeasurementLocation::NotesBody {
-                    key: key.into(),
-                    step,
-                },
-            ];
-            locations.extend(["body", "aside"].map(|slot| MeasurementLocation::Slot {
-                key: key.into(),
-                step,
-                slot: slot.into(),
-            }));
-            locations.extend(
-                [("body", "body:0"), ("body", "body:1"), ("aside", "body:0")].map(
-                    |(slot, fragment)| MeasurementLocation::Fragment {
-                        key: key.into(),
-                        step,
-                        slot: slot.into(),
-                        fragment: fragment.into(),
-                        line,
-                    },
-                ),
-            );
-            locations
-        }
-
-        let mut input = locations("first", 1, Some(10));
-        input.extend(locations("first", 0, Some(20)));
-        input.extend(locations("first", 2, None));
-        input.extend(locations("second", 0, Some(10)));
-        let mut padding = Vec::new();
-        let mut shared = Vec::new();
-        for location in &input {
-            CellPaddingCollector::new(location, &mut padding).record(
-                1,
-                1,
-                vec![CellPaddingRaise::from_twice_emu(CellSide::Left, 100)],
-            );
-            shared.push(CaptureDiagnostic {
-                location: location.clone(),
-                kind: DiagnosticKind::HiddenFragment,
-            });
-        }
-        deduplicate_diagnostics(&mut shared);
-        let mut expected = locations("first", 1, Some(10));
-        expected.extend(locations("second", 0, Some(10)).into_iter().skip(1));
-        assert_eq!(
-            shared.iter().map(|fact| &fact.location).collect::<Vec<_>>(),
-            expected.iter().collect::<Vec<_>>()
-        );
-        assert_eq!(
-            padding
-                .iter()
-                .map(|fact| &fact.location)
-                .collect::<Vec<_>>(),
-            shared.iter().map(|fact| &fact.location).collect::<Vec<_>>()
-        );
-    }
 
     #[test]
     fn keyx_automatic_numbering_losses_aggregate_per_deck_and_reason() {

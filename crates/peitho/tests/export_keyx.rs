@@ -20,6 +20,242 @@ mod source_support;
 use keyx_package::KeyxPackage;
 
 #[test]
+fn keyx_totality_and_diagnostics() -> Result<(), Box<dyn Error>> {
+    use peitho_core::keyx::{AutomaticNumberingLostReason, KeynoteDiagnosticKind, KeyxDiagnostic};
+    use peitho_core::pptx::{capture::DiagnosticSeverity, measure::MeasurementLocation};
+    let fixture = fixtures::totality_fixture()?;
+    let output = peitho_core::keyx::build(&fixture.images)?;
+    let package = KeyxPackage::read(&output.bytes)?;
+    package.validate_emitted(&schema::load_pinned()?)?;
+    fixtures::assert_retained_content_accounted_for(&package, &fixture)?;
+    assert_eq!(
+        output.diagnostics,
+        fixtures::expected_keynote_diagnostics(&fixture)
+    );
+    // Both step copies carry the table; its four padding facts occur once,
+    // after shared planning/capture, derivation and list-emission facts.
+    assert_eq!(
+        output
+            .diagnostics
+            .iter()
+            .filter(|fact| matches!(fact, KeyxDiagnostic::Keynote(_)))
+            .count(),
+        4
+    );
+    for fact in &output.diagnostics {
+        assert_eq!(fact.severity(), DiagnosticSeverity::Note);
+        if let KeyxDiagnostic::Keynote(fact) = fact {
+            assert!(matches!(
+                fact.location(),
+                MeasurementLocation::Fragment { step: 0, .. }
+            ));
+            let rendered = peitho::labels::render_keyx_diagnostic(
+                &KeyxDiagnostic::Keynote(fact.clone()),
+                peitho::labels::LabelStyle::PLAIN,
+            );
+            assert!(
+                rendered.contains(
+                    "cell padding raised to Keynote's minimum: left +2.06252 pt, right +0.18748 pt"
+                ),
+                "{rendered}"
+            );
+        }
+    }
+    for diagnostic in &output.diagnostics {
+        for style in [
+            peitho::labels::LabelStyle::PLAIN,
+            peitho::labels::LabelStyle::COLORED,
+        ] {
+            let rendered = peitho::labels::render_keyx_diagnostic(diagnostic, style);
+            for forbidden in ["PowerPoint", "PPTX", ".pptx"] {
+                assert!(!rendered.contains(forbidden), "{rendered}");
+            }
+        }
+    }
+    let repeated = peitho_core::keyx::build(&fixture.images)?;
+    assert_eq!(output.bytes, repeated.bytes);
+    assert_eq!(output.diagnostics, repeated.diagnostics);
+    fixtures::retain("totality.keyx", &output.bytes)?;
+
+    let all_sides = fixtures::table_all_sides_padding_package()?;
+    for style in [
+        peitho::labels::LabelStyle::PLAIN,
+        peitho::labels::LabelStyle::COLORED,
+    ] {
+        assert_eq!(peitho::labels::render_keyx_diagnostic(&KeyxDiagnostic::Keynote(all_sides.keynote_diagnostics[0].clone()),style),format!("{}slide 'tables' step 0, slot 'body', fragment 'body:0' at source line 2: row 1 column 1: cell padding raised to Keynote's minimum: left +3 pt, top +1 pt, right +3 pt, bottom +1 pt",style.note()));
+    }
+
+    for (form, reason, wording) in [
+        (
+            fixtures::NumberForm::Decorated,
+            AutomaticNumberingLostReason::Prefix,
+            "the measured number has a prefix",
+        ),
+        (
+            fixtures::NumberForm::PrefixLineBreak,
+            AutomaticNumberingLostReason::LineBreakInNumberText,
+            "the measured number text contains a line or paragraph break",
+        ),
+        (
+            fixtures::NumberForm::SuffixLineSeparator,
+            AutomaticNumberingLostReason::LineBreakInNumberText,
+            "the measured number text contains a line or paragraph break",
+        ),
+    ] {
+        let fixture = fixtures::numbers_fixture(false, form)?;
+        let output = peitho_core::keyx::build(&source_support::image_bytes(&fixture.derived))?;
+        KeyxPackage::read(&output.bytes)?.validate_emitted(&schema::load_pinned()?)?;
+        let facts: Vec<_> = output
+            .diagnostics
+            .iter()
+            .filter_map(|fact| match fact {
+                KeyxDiagnostic::Shared(_) => None,
+                KeyxDiagnostic::Keynote(fact) => match fact.kind() {
+                    KeynoteDiagnosticKind::AutomaticNumberingLost { .. } => Some(fact),
+                    KeynoteDiagnosticKind::CellPaddingRaisedToMinimum(_) => None,
+                },
+            })
+            .collect();
+        assert_eq!(facts.len(), 1);
+        let first = MeasurementLocation::PageNumber {
+            key: "links".into(),
+            step: 1,
+        };
+        assert_eq!(facts[0].location(), &MeasurementLocation::Deck);
+        assert_eq!(
+            facts[0].kind(),
+            &KeynoteDiagnosticKind::AutomaticNumberingLost {
+                reason,
+                pages: 2,
+                first: first.clone()
+            }
+        );
+        for style in [
+            peitho::labels::LabelStyle::PLAIN,
+            peitho::labels::LabelStyle::COLORED,
+        ] {
+            assert_eq!(peitho::labels::render_keyx_diagnostic(&KeyxDiagnostic::Keynote(facts[0].clone()),style),format!("{}deck: automatic page numbering was replaced with measured text on 2 pages because {wording}; first: {first}",style.note()));
+        }
+    }
+    // All accepted reachable errors retain the fragment context through the
+    // public builder used by these fixture helpers.
+    for kind in ["box-thin", "box-wide", "decoration-thin", "run-newline"] {
+        let error = fixtures::unsupported_text_package(kind)
+            .expect_err("accepted located error disappeared");
+        let peitho_core::keyx::KeyxBuildError::UnsupportedContent { location, .. } = error
+            .downcast_ref::<peitho_core::keyx::KeyxBuildError>()
+            .ok_or("unstructured build error")?
+        else {
+            panic!("{error}");
+        };
+        assert!(
+            matches!(location,MeasurementLocation::Fragment { fragment,.. } if fragment == "body:0")
+        );
+        assert!(!error.to_string().contains("task "));
+    }
+    let error = fixtures::table_rejection_package("stroke").unwrap_err();
+    assert!(error.to_string().contains("fragment 'body:0'"));
+    assert!(error
+        .to_string()
+        .contains("row 2 column 1: stroke width is outside Keynote's 0.25..=100 point range"));
+    let error = fixtures::gif_emission_package_with_effects(
+        &fixtures::animated_probe_gif(),
+        true,
+        json!({"l":0.25,"t":0.0,"r":0.0,"b":0.0}),
+        0.0,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            error.downcast_ref::<peitho_core::keyx::KeyxBuildError>(),
+            Some(peitho_core::keyx::KeyxBuildError::Image {
+                location: MeasurementLocation::Fragment { .. },
+                ..
+            })
+        ),
+        "{error}"
+    );
+    assert!(error.to_string().contains("a Keynote movie has no mask"));
+    Ok(())
+}
+
+#[test]
+fn keyx_accounting_detects_dropped_fragments_independently() -> Result<(), Box<dyn Error>> {
+    let fixture = fixtures::totality_fixture()?;
+    let output = peitho_core::keyx::build(&fixture.images)?;
+    let original = KeyxPackage::read(&output.bytes)?;
+    fixtures::assert_retained_content_accounted_for(&original, &fixture)?;
+    // Removing any native group, picture, table, paint or number must fail the
+    // accounting even when the package still has valid JSON and references.
+    for slide in 0..original.slide_count() {
+        for object in 0..original.main["slides"][slide]["contents"]
+            .as_array()
+            .unwrap()
+            .len()
+        {
+            let mut package = KeyxPackage::read(&output.bytes)?;
+            package.main["slides"][slide]["contents"]
+                .as_array_mut()
+                .unwrap()
+                .remove(object);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                fixtures::assert_retained_content_accounted_for(&package, &fixture)
+            }));
+            assert!(
+                !matches!(result, Ok(Ok(()))),
+                "deleting page {slide} object {object} escaped input accounting"
+            );
+        }
+    }
+    // A deleted fragment inside a surviving grouped text object must also fail.
+    let mut package = KeyxPackage::read(&output.bytes)?;
+    let textbox = package.main["slides"][1]["contents"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find_map(|object| {
+            let paragraphs = object["object"]["textbox"]["text"]["paragraphs"].as_array_mut()?;
+            (paragraphs.len() > 1).then_some(paragraphs)
+        })
+        .ok_or("missing grouped native text")?;
+    textbox.pop();
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        fixtures::assert_retained_content_accounted_for(&package, &fixture)
+    }))
+    .is_err());
+    Ok(())
+}
+
+#[test]
+fn keyx_public_build_and_probes_share_one_emitter() -> Result<(), Box<dyn Error>> {
+    let images = fixtures::layout_binding_images()?;
+    let output = peitho_core::keyx::build(&images)?;
+    let probe = peitho_core::keyx::test_support::text_probe(&images)?;
+    assert_eq!(output.bytes, probe.bytes);
+    let expected = probe
+        .diagnostics
+        .into_iter()
+        .map(peitho_core::keyx::KeyxDiagnostic::Shared)
+        .chain(
+            probe
+                .keynote_diagnostics
+                .into_iter()
+                .map(peitho_core::keyx::KeyxDiagnostic::Keynote),
+        )
+        .collect::<Vec<_>>();
+    assert_eq!(output.diagnostics, expected);
+    for diagnostic in &output.diagnostics {
+        let rendered =
+            peitho::labels::render_keyx_diagnostic(diagnostic, peitho::labels::LabelStyle::PLAIN);
+        for forbidden in ["PowerPoint", "PPTX", ".pptx"] {
+            assert!(!rendered.contains(forbidden), "{rendered}");
+        }
+    }
+    KeyxPackage::read(&output.bytes)?.assert_all_references_resolve()?;
+    Ok(())
+}
+
+#[test]
 fn keyx_reveal_pages() -> Result<(), Box<dyn Error>> {
     use peitho_core::pptx::layout::{PageNumberContent, SlotGeometry};
     use serde_json::Value;
@@ -4819,19 +5055,24 @@ fn keyx_tables_reject_inexpressible_cell_text_and_preserve_raster_classification
             .expect_err("cell bypassed text/paint audit")
             .to_string();
         assert!(
-            error.contains("body:0")
-                && error.contains("task 9")
-                && error.contains("row 2 column 1"),
+            error.contains("body:0") && error.contains("row 2 column 1"),
             "{error}"
         );
-        assert!(
-            error.contains(if separator == "stroke" {
-                "stroke width"
-            } else {
-                "separator"
-            }),
-            "{error}"
-        );
+        assert!(!error.contains("task "), "{error}");
+        if separator == "stroke" {
+            assert!(error.contains("stroke width"), "{error}");
+        } else {
+            let character = separator.chars().next().unwrap();
+            assert!(
+                error.contains(&format!("U+{:04X}", u32::from(character))),
+                "{error}"
+            );
+            assert!(
+                error.contains("Keynote would read it as a line or paragraph break"),
+                "{error}"
+            );
+            assert!(error.contains("remove it from the Markdown"), "{error}");
+        }
     }
     for reason in [
         "nonTilingCells",
@@ -7232,17 +7473,26 @@ fn keyx_box_audit_matches_shape_paint_ownership() -> Result<(), Box<dyn Error>> 
 
 #[test]
 fn keyx_rejects_run_separators_at_emission() -> Result<(), Box<dyn Error>> {
-    for kind in [
-        "run-newline",
-        "run-form-feed",
-        "run-next-line",
-        "run-line-separator",
-        "run-line-separator-plain",
+    for (kind, character) in [
+        ("run-newline", '\n'),
+        ("run-form-feed", '\u{c}'),
+        ("run-next-line", '\u{85}'),
+        ("run-line-separator", '\u{2028}'),
+        ("run-line-separator-plain", '\u{2028}'),
     ] {
         let error = fixtures::unsupported_text_package(kind)
             .map(|_| ())
             .expect_err("emitted an unsupported separator in run text");
-        assert!(error.to_string().contains("run text"), "{kind}: {error}");
+        let message = error.to_string();
+        for expected in [
+            "fragment 'body:0'",
+            &format!("U+{:04X}", u32::from(character)),
+            "Keynote would read it as a line or paragraph break",
+            "remove it from the Markdown",
+        ] {
+            assert!(message.contains(expected), "{kind}: {error}");
+        }
+        assert!(!message.contains("task "), "{message}");
     }
     Ok(())
 }

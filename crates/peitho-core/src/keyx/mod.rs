@@ -1,25 +1,73 @@
-//! Editable Keynote package construction.
+//! Editable Keynote packages from sealed, validated capture and derivation output.
 //!
-//! Feature-gated probes assemble the completed emitters. The production entry point will
-//! consume sealed capture output when the content emitters are complete.
+//! [`build`] consumes every retained page in order and returns one diagnostics
+//! stream: shared planning/capture, derivation and emission facts first, then
+//! Keynote-specific emission facts. Probes use this same entry point.
 
 mod diagnostic;
-
-#[cfg_attr(not(feature = "keyx-test-support"), allow(dead_code))]
-mod media;
-
-// Remove these dead-code allowances when the export command uses these modules.
-#[cfg_attr(not(feature = "keyx-test-support"), allow(dead_code))]
 mod layout;
-
-#[cfg_attr(not(feature = "keyx-test-support"), allow(dead_code))]
+mod media;
 mod model;
-#[cfg_attr(not(feature = "keyx-test-support"), allow(dead_code))]
 mod package;
-#[cfg_attr(not(feature = "keyx-test-support"), allow(dead_code))]
 mod slide;
-#[cfg_attr(not(feature = "keyx-test-support"), allow(dead_code))]
 mod text;
+
+use crate::pptx::{
+    capture::{CaptureDiagnostic, DiagnosticSeverity},
+    measure::MeasurementLocation,
+    ImageBytes,
+};
+
+pub use diagnostic::{
+    AutomaticNumberingLostReason, CellPaddingRaise, CellPaddingRaisedToMinimum, CellSide,
+    KeynoteDiagnostic, KeynoteDiagnosticKind,
+};
+pub use slide::PageEmissionError as KeyxBuildError;
+
+/// One structured fact about the retained content or its Keynote representation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeyxDiagnostic {
+    Shared(CaptureDiagnostic),
+    Keynote(KeynoteDiagnostic),
+}
+
+impl KeyxDiagnostic {
+    pub fn location(&self) -> &MeasurementLocation {
+        match self {
+            Self::Shared(fact) => &fact.location,
+            Self::Keynote(fact) => fact.location(),
+        }
+    }
+
+    pub fn severity(&self) -> DiagnosticSeverity {
+        match self {
+            Self::Shared(fact) => fact.severity(),
+            Self::Keynote(fact) => fact.severity(),
+        }
+    }
+}
+
+/// Package bytes and diagnostics in deterministic stage order. Logical facts
+/// retain their first source location across reveal step copies.
+#[derive(Debug)]
+pub struct KeyxOutput {
+    pub bytes: Vec<u8>,
+    pub diagnostics: Vec<KeyxDiagnostic>,
+}
+
+/// Emit native content and the shared classifier's pictures, backgrounds and
+/// hidden-content notes without measuring or classifying content again.
+pub fn build(images: &ImageBytes) -> Result<KeyxOutput, KeyxBuildError> {
+    let (bytes, shared, keynote) = slide::DeckEmitter::emit_all(images)?;
+    Ok(KeyxOutput {
+        bytes,
+        diagnostics: shared
+            .into_iter()
+            .map(KeyxDiagnostic::Shared)
+            .chain(keynote.into_iter().map(KeyxDiagnostic::Keynote))
+            .collect(),
+    })
+}
 
 #[cfg(feature = "keyx-test-support")]
 #[doc(hidden)]

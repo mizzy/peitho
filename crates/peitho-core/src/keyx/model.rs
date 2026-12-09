@@ -211,6 +211,7 @@ impl RgbColor {
         }
     }
 
+    #[cfg(any(test, feature = "keyx-test-support"))]
     pub fn new(red: f64, green: f64, blue: f64) -> Result<Self, InvalidValue> {
         let component = |v| {
             Finite::checked(
@@ -340,6 +341,7 @@ pub(super) struct ParagraphLineSpacing {
 #[serde(rename_all = "snake_case")]
 enum LineSpacingKind {
     Exact,
+    #[cfg(feature = "keyx-test-support")]
     Relative,
 }
 
@@ -365,6 +367,7 @@ impl ParagraphLineSpacing {
 }
 
 impl ParagraphStyle {
+    #[cfg(any(test, feature = "keyx-test-support"))]
     pub fn new(
         font_name: impl Into<String>,
         font_size: f64,
@@ -594,7 +597,11 @@ impl<'package> Table<'package> {
         rows: Vec<(f64, Vec<TableCell<'package>>)>,
     ) -> Result<Self, InvalidValue> {
         if widths.is_empty() || rows.is_empty() {
-            return Err(InvalidValue("task 9: table must have columns and rows"));
+            // Internal invariant: validate_measurement requires a nonempty
+            // rectangular table, retained by derivation's TableOverrides.
+            return Err(InvalidValue(
+                "Keynote tables require at least one column and one row",
+            ));
         }
         let columns = widths
             .into_iter()
@@ -611,7 +618,7 @@ impl<'package> Table<'package> {
             .map(|(height, cells)| {
                 if cells.len() != columns.len() {
                     return Err(InvalidValue(
-                        "task 9: row cell count differs from column count",
+                        "Keynote tables require each row to have one cell per column",
                     ));
                 }
                 Ok(TableRow {
@@ -1499,7 +1506,7 @@ impl<'package> Paragraph<'package> {
         }
     }
 
-    #[cfg(any(test, feature = "keyx-test-support"))]
+    #[cfg(feature = "keyx-test-support")]
     pub(super) fn empty() -> Self {
         Self {
             contents: RunContents::empty(),

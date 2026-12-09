@@ -488,7 +488,7 @@ impl ResolvedList {
             Self::Number {
                 scheme, ordinal, ..
             } => *ordinal = numbering.ordinal(location, paragraph, *scheme, *ordinal)?,
-            _ => numbering.interrupt(paragraph),
+            Self::NoLabel { .. } | Self::Bullet { .. } => numbering.interrupt(paragraph),
         }
         Ok(resolved)
     }
@@ -563,7 +563,7 @@ impl ListPlan {
     pub(super) fn ordinal(&self) -> Option<u32> {
         match self.current() {
             ResolvedList::Number { ordinal, .. } => Some(ordinal.get()),
-            _ => None,
+            ResolvedList::NoLabel { .. } | ResolvedList::Bullet { .. } => None,
         }
     }
 
@@ -660,6 +660,8 @@ impl Numbering {
         scheme: NumberingScheme,
         seed: NonZeroU32,
     ) -> Result<NonZeroU32, &'static str> {
+        // Internal invariant: derivation's measured_bullet and compare_paragraph
+        // retain the list decision for every native numbered paragraph.
         let list = paragraph
             .list()
             .ok_or("native numbering without a derived list decision")?
@@ -669,6 +671,9 @@ impl Numbering {
             .remove(&list)
             .filter(|run| &run.location == location && run.scheme == scheme && run.seed == seed)
         {
+            // Internal invariant: validate_measurement checks every native
+            // ordinal against its marker range (at most 32767), and derivation
+            // checks its counters before retaining the run seed.
             Some(run) => run
                 .ordinal
                 .checked_add(1)
@@ -774,7 +779,18 @@ fn ensure_supported<'text>(
         bullet_color: _,
     } = base;
     for run in runs {
-        audit_string(run.text()).map_err(reject)?;
+        // Accepted located failure: validation retains authored separator
+        // characters in native runs; only counted break_before is representable.
+        if let Some(character) = run
+            .text()
+            .chars()
+            .find(|c| UNSUPPORTED_RUN_SEPARATORS.contains(c))
+        {
+            return Err(reject(&format!(
+                "run text contains U+{:04X}; Keynote would read it as a line or paragraph break; remove it from the Markdown",
+                u32::from(character),
+            )));
+        }
         // emit_runs consumes counted breaks, links and both script fonts;
         // run_properties consumes the other supported character properties.
     }
@@ -1236,6 +1252,8 @@ fn emit_paragraphs<'text, 'package>(
             });
         }
         let level = presets.level(package, paragraph.level());
+        // Internal invariant: derivation retains native list decisions and
+        // bounded ordinals, as required by Numbering::ordinal above.
         let effective =
             ResolvedList::new(paragraph, level.style, location, &mut numbering).map_err(reject)?;
         let is_list = paragraph.list().is_some() || effective.has_label();
@@ -1250,6 +1268,9 @@ fn emit_paragraphs<'text, 'package>(
                 paragraph_overrides(paragraph.style()),
                 contents,
             )
+            // Internal invariant: position_text extends the frame to include
+            // native label columns; nonnegative measured hanging distances and
+            // checked font sizes make the active list's indents representable.
             .map_err(|e| reject(&e.to_string()))?,
         );
     }

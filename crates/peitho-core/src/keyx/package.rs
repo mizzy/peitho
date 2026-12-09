@@ -448,6 +448,7 @@ impl<'package> Package<'package> {
         &mut self.registrations
     }
 
+    #[cfg(any(test, feature = "keyx-test-support"))]
     pub fn add_paragraph_preset(
         &mut self,
         style: ParagraphStyle,
@@ -455,6 +456,7 @@ impl<'package> Package<'package> {
         self.registrations.add_paragraph_preset(style)
     }
 
+    #[cfg(any(test, feature = "keyx-test-support"))]
     pub fn add_paragraph_preset_with_parent(
         &mut self,
         parent: PresetRef<'package, ParagraphPreset>,
@@ -464,6 +466,7 @@ impl<'package> Package<'package> {
             .add_paragraph_preset_with_parent(parent, style)
     }
 
+    #[cfg(any(test, feature = "keyx-test-support"))]
     pub fn add_textbox_preset(
         &mut self,
         paragraph: PresetRef<'package, ParagraphPreset>,
@@ -625,6 +628,7 @@ impl<'package> Package<'package> {
         Ok(reference)
     }
 
+    #[cfg(any(test, feature = "keyx-test-support"))]
     pub fn add_slide(
         &mut self,
         layout: LayoutRef<'package>,
