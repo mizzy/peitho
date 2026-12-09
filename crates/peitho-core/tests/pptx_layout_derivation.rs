@@ -147,6 +147,40 @@ fn pptx_decoration_geometry_matches_the_root_box_on_the_stroke_inset_frame() {
 }
 
 #[test]
+fn pptx_huge_root_radius_derives_as_a_pill() {
+    assert_huge_radius_derives_as_a_pill(false);
+}
+
+#[test]
+fn pptx_huge_decoration_radius_derives_as_a_pill() {
+    assert_huge_radius_derives_as_a_pill(true);
+}
+
+fn assert_huge_radius_derives_as_a_pill(descendant: bool) {
+    use layout::ShapeGeometry;
+    let deck = m::render(m::CODE_BOX_SOURCE);
+    for border in [None, Some(4.0), Some(1.25)] {
+        let measured = m::code_box_measurement(999999.0, border, descendant);
+        let captured = capture(&deck, &measured);
+        let derived = test_support::derive(&captured).unwrap().0;
+        let fragment = derived.pages()[0].slots()[2]
+            .text_fragments()
+            .next()
+            .unwrap();
+        let geometry = if descendant {
+            fragment.decorations()[0].geometry()
+        } else {
+            fragment.box_style().geometry()
+        };
+        assert_eq!(
+            geometry,
+            ShapeGeometry::RoundRect(design::CornerAdjustment::new(50000).unwrap()),
+            "descendant={descendant}, border={border:?}"
+        );
+    }
+}
+
+#[test]
 fn pptx_boxless_fragment_frame_remains_absent_through_derivation() {
     let deck = m::render("# \n");
     let mut page = m::page("slide-1", 0, vec![], vec![]);

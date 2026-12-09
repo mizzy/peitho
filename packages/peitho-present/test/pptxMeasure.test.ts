@@ -4215,6 +4215,68 @@ it.each(["td", "th"])("keeps rounded %s boxes out of decorations", async tag => 
   expect(fragment.decorations).toEqual([]);
 });
 
+const descendantFillStyle = (radius: number): Record<string, string> => ({
+  backgroundColor: "rgb(255, 255, 0)",
+  ...Object.fromEntries(["TopLeft", "TopRight", "BottomRight", "BottomLeft"].map(corner =>
+    [`border${corner}Radius`, `${radius}px`]))
+});
+
+it.each([0, 12])("keeps main's table-row fill ownership for radius %spx", async radius => {
+  const browser = layout();
+  const slide = fixture('<table data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">'
+    + '<tbody><tr><td>Cell</td></tr></tbody></table>');
+  browser.boxes.set(slide, rect(100, 200, 1280, 720));
+  const row = slide.querySelector("tr")!;
+  browser.styles.set(row, { ...descendantFillStyle(radius), display: "table-row" });
+  const api = await captureApi();
+  const measurement: PptxMeasurement = JSON.parse(await api.measurePptx(document));
+  const fragment = measurement.pages[0].slots[0].fragments[0];
+  expect(fragment.content.kind).toBe("table");
+  expect(fragment.decorations).toEqual(radius === 0 ? [{
+    rect: { x: 10, y: 20, w: 200, h: 30 }, fill: { r: 255, g: 255, b: 0, a: 1 }, border: null, radiusPx: 0
+  }] : []);
+  const background = JSON.parse(api.preparePptxBackground(document, { key: "intro", step: 3 }));
+  expect(background.diagnostics).toEqual(radius === 0 ? [] : [
+    { key: "intro", step: 3, slot: "body", fragment: "body:0", kind: "radius" }
+  ]);
+  expect(row.style.backgroundColor).toBe(radius === 0 ? "transparent" : "rgb(255, 255, 0)");
+});
+
+it.each(["table-row", "table-row-group", "table-header-group", "table-footer-group", "table-column", "table-column-group"]
+  .flatMap(display => [0, 12].map(radius => ({ display, radius }))))(
+  "uses computed $display for a div's radius-$radius decoration", async ({ display, radius }) => {
+    const browser = layout();
+    const slide = fixture('<div data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">'
+      + '<div class="paint"></div><p>Text</p></div>');
+    browser.boxes.set(slide, rect(100, 200, 1280, 720));
+    browser.styles.set(slide.querySelector(".paint")!, { ...descendantFillStyle(radius), display });
+    const fragment = (await measured()).pages[0].slots[0].fragments[0];
+    expect(fragment.content.kind).toBe("text");
+    expect(fragment.decorations).toEqual(radius === 0 ? [{
+      rect: { x: 10, y: 20, w: 200, h: 30 }, fill: { r: 255, g: 255, b: 0, a: 1 }, border: null, radiusPx: 0
+    }] : []);
+  }
+);
+
+it("transfers a rounded list-item descendant fill with its radius", async () => {
+  const browser = layout();
+  const slide = fixture('<ul data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">'
+    + '<li>Item</li></ul>');
+  browser.boxes.set(slide, rect(100, 200, 1280, 720));
+  const item = slide.querySelector("li")!;
+  browser.styles.set(item, { ...descendantFillStyle(12), display: "list-item" });
+  const api = await captureApi();
+  const measurement: PptxMeasurement = JSON.parse(await api.measurePptx(document));
+  const fragment = measurement.pages[0].slots[0].fragments[0];
+  expect(fragment.content.kind).toBe("text");
+  expect(fragment.decorations).toEqual([{
+    rect: { x: 10, y: 20, w: 200, h: 30 }, fill: { r: 255, g: 255, b: 0, a: 1 }, border: null, radiusPx: 12
+  }]);
+  const background = JSON.parse(api.preparePptxBackground(document, { key: "intro", step: 3 }));
+  expect(background.diagnostics).toEqual([]);
+  expect(item.style.backgroundColor).toBe("transparent");
+});
+
 it("transfers solid blockquote bars and code-line bands separately from the fragment box", async () => {
   const browser = layout();
   const slide = fixture(`<div data-peitho-slot="body" data-peitho-accepts="blocks">`

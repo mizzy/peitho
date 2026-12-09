@@ -739,6 +739,8 @@ What you can edit in PowerPoint:
   formatting is inherited from the layout and master, and changing the master
   changes whatever the slides inherit from it (a slide that differs from its
   layout carries its own position and formatting).
+- Block boxes with a plain solid fill, uniform solid border and uniform corner
+  radius are native shapes. This includes code boxes with or without a title.
 - Markdown tables are PowerPoint tables.
 - Markdown images are pictures (PNG, JPEG, and GIF as they are, animation
   included). The exception is a JPEG or PNG whose EXIF orientation tag makes
@@ -756,6 +758,9 @@ What becomes a picture or stays in the background:
   logos, rules, gradients, shadows, borders, list bullets that are images or
   generated content — is one background image per slide. It looks right, and it
   does not move when you edit the text on top of it.
+- On slot content, shadows, gradients, non-uniform radii or borders, bordered
+  inline boxes, `::before` / `::after` content and image bullets stay in the
+  background image with a `note:` and do not follow edited text.
 - Math, embed cards, Mermaid and other `code_images` output, and SVG or WebP
   images are pictures.
 - A fragment that PowerPoint text cannot represent (right-to-left text,

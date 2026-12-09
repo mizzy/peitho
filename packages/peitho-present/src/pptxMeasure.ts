@@ -2149,8 +2149,12 @@ class Measurement {
       const marker = this.codeMarker(element);
       const rect = this.rect(element);
       const inline = style.display === "inline" || (style.display === "inline-block" && !element.matches(".code-line"));
+      // Border radii do not apply to internal table boxes.
+      const tableInternal = ["table-row", "table-row-group", "table-header-group", "table-footer-group",
+        "table-column", "table-column-group"].includes(style.display);
       // Inline backgrounds are run highlights; native table cells own their styling.
       if (!this.affected(element) && !inline && !element.matches("td,th")
+        && (!tableInternal || box.radiusPx === 0)
         && (box.ownership === "shape" || marker !== null)) {
         if (element !== ownRoot && (box.fill || box.border)) push({ rect, fill: box.fill, border: box.border, radiusPx: box.radiusPx }, element,
           ...(box.fill ? ["background-color" as const] : []),

@@ -85,6 +85,18 @@ non-uniform radii, and every box `box()` classifies as background-owned.
 
 - `ShapeGeometry::Rect` is chosen when the radius is 0 after the px→EMU
   conversion (the rule `box_shape` applied), not when the CSS value is 0.
+- Table-internal elements keep the radius-0 decoration rule, selected by
+  computed display: `table-row`, `table-row-group`, `table-header-group`,
+  `table-footer-group`, `table-column` and `table-column-group`. Browsers ignore
+  their authored radius; rounded fills retain their background paint and note.
+- Shape geometry clamps the radius in px to `radius_px.min(rect.w + rect.h)`
+  using the measured box rect before any radius-to-EMU conversion. The bound
+  preserves the stroke-centreline clamp and Rect/RoundRect decision while
+  allowing huge authored radii to form pills. Without a rect, validation stays
+  unchanged.
+- The frozen `tour-container-code-border` case (peitho-tour's fenced code
+  inside a blockquote) now gets a native rounded decoration and loses its
+  retained-border note.
 - Measured on a real 126-page deck (2026-12-09): 28.70 MiB → 21.77 MiB,
   slide background overrides 28 → 16. Twelve of the fourteen slides with a
   titled code block now share their layout background; the other two keep an

@@ -1671,6 +1671,7 @@ fn position_box<C>(
                 geometry: shape_geometry(
                     decoration.radius_px,
                     decoration.border.as_ref(),
+                    Some(decoration.rect),
                     Some(frame),
                     context,
                 )?,
@@ -1703,6 +1704,7 @@ fn position_box<C>(
         geometry: shape_geometry(
             box_style.radius_px,
             box_style.border.as_ref().filter(|_| owns_stroke),
+            rect,
             paint_frame,
             context,
         )?,
@@ -2593,9 +2595,14 @@ fn inset_stroke(rect: measure::Rect, border: Option<&MeasuredBorder>) -> measure
 fn shape_geometry(
     radius_px: f64,
     border: Option<&MeasuredBorder>,
+    measured_rect: Option<measure::Rect>,
     frame: Option<Rect>,
     context: &Context,
 ) -> Result<ShapeGeometry> {
+    // w + h still reaches for_frame's half-short-side cap after the stroke
+    // inset (border <= short side). This preserves existing corners and the
+    // Rect/RoundRect decision while avoiding radius conversion overflow.
+    let radius_px = measured_rect.map_or(radius_px, |rect| radius_px.min(rect.w + rect.h));
     let radius = context.check(EmuExtent::from_px(radius_px))?;
     let centreline_radius = if let Some(border) = border {
         context.check(EmuExtent::from_px(
@@ -3237,6 +3244,19 @@ pub(in crate::pptx) fn decorated_fragment_fixture() -> FragmentOverrides<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn geometry_without_a_measured_rect_keeps_radius_validation() {
+        let context = Context {
+            layout: "radius".into(),
+            location: MeasurementLocation::page("frameless", 0),
+        };
+        assert_eq!(
+            shape_geometry(12.0, None, None, None, &context).unwrap(),
+            ShapeGeometry::RoundRect(CornerAdjustment::ZERO)
+        );
+        assert!(shape_geometry(999999.0, None, None, None, &context).is_err());
+    }
 
     #[test]
     fn missing_placeholder_level_is_a_located_error() {

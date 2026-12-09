@@ -115,8 +115,9 @@ pub(super) fn fragment_shapes<C>(
     let color = |color| CharacterFill {
         color: Color::Rgba(RgbColor::from_checked(color)),
     };
+    // Both exporters take the corner decision from ShapeGeometry, so drawing
+    // any box requires deciding its corners.
     let path = |frame, geometry| match geometry {
-        // ShapePath::rounded(frame, CornerAdjustment::ZERO) also returns None.
         ShapeGeometry::Rect => None,
         ShapeGeometry::RoundRect(corner) => ShapePath::rounded(frame, corner),
     };
