@@ -24,7 +24,6 @@ use super::{
         TextLayout, TextLine,
     },
     package::{ListPreset, ParagraphPreset, PresetRef, Registrations, TextboxPreset},
-    slide::NumberEmission,
 };
 
 // Measurement 1, Keynote 16, probes 42/48/49: U+2028 breaks only the line;
@@ -958,7 +957,93 @@ pub(super) enum EmittedNumber<'package> {
     },
 }
 
-/// Consume the decision once: placeholders carry only an audited suffix;
+/// A read-only projection of the sealed derivation, also permitting direct
+/// policy tests for counters that upstream currently rejects before emission.
+enum NumberInput<'number> {
+    Field {
+        prefix: &'number str,
+        current: &'number str,
+        suffix: &'number str,
+    },
+    Literal,
+}
+
+impl<'number> From<&'number PageNumberOverrides> for NumberInput<'number> {
+    fn from(number: &'number PageNumberOverrides) -> Self {
+        match number.content() {
+            PageNumberContent::Field(parts) => Self::Field {
+                prefix: parts.prefix(),
+                current: parts.current(),
+                suffix: parts.suffix(),
+            },
+            PageNumberContent::Literal(_) => Self::Literal,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum NumberEmission<'number> {
+    Placeholder {
+        suffix: &'number str,
+    },
+    Literal {
+        reason: Option<AutomaticNumberingLostReason>,
+    },
+}
+
+pub(super) fn has_nonphysical_fields<'number>(
+    numbers: impl IntoIterator<Item = Option<&'number PageNumberOverrides>>,
+) -> bool {
+    has_nonphysical_number_inputs(
+        numbers
+            .into_iter()
+            .map(|number| number.map(NumberInput::from)),
+    )
+}
+
+fn has_nonphysical_number_inputs<'number>(
+    numbers: impl IntoIterator<Item = Option<NumberInput<'number>>>,
+) -> bool {
+    numbers.into_iter().enumerate().any(|(index, number)| {
+        matches!(number, Some(NumberInput::Field { current, .. }) if current != (index + 1).to_string())
+    })
+}
+
+/// Measurement 5, Keynote 16: slide-local predefined placeholders prepend the
+/// physical field to their authored text. Layout text is ignored; omission hides.
+/// P1/P2 (slides 223/224) confirm that a slide-local textbox preset styles both
+/// the field and its suffix, so style overrides preserve automatic numbering.
+fn number_emission(
+    number: NumberInput<'_>,
+    nonphysical_fields: bool,
+    physical_position: usize,
+) -> NumberEmission<'_> {
+    let reason = match number {
+        NumberInput::Literal => None,
+        NumberInput::Field { current, .. }
+            if nonphysical_fields || current != physical_position.to_string() =>
+        {
+            Some(AutomaticNumberingLostReason::NotPhysicalNumber)
+        }
+        NumberInput::Field {
+            prefix,
+            current,
+            suffix,
+        } if [prefix, current, suffix]
+            .into_iter()
+            .any(contains_run_separator) =>
+        {
+            Some(AutomaticNumberingLostReason::LineBreakInNumberText)
+        }
+        NumberInput::Field { prefix, .. } if !prefix.is_empty() => {
+            Some(AutomaticNumberingLostReason::Prefix)
+        }
+        NumberInput::Field { suffix, .. } => return NumberEmission::Placeholder { suffix },
+    };
+    NumberEmission::Literal { reason }
+}
+
+/// Decide and build together: placeholders carry only an audited suffix;
 /// literals split the exact measured text at every audited separator, keeping
 /// empty paragraphs and applying the same number style to each paragraph.
 pub(super) fn emit_number<'package>(
@@ -966,7 +1051,8 @@ pub(super) fn emit_number<'package>(
     presets: &TextPresets<'package>,
     number: &PageNumberOverrides,
     frame: FramePt,
-    emission: NumberEmission<'_>,
+    nonphysical_fields: bool,
+    physical_position: usize,
     location: &MeasurementLocation,
 ) -> Result<EmittedNumber<'package>, UnsupportedContent> {
     let base = presets.defaults.first();
@@ -985,7 +1071,11 @@ pub(super) fn emit_number<'package>(
             "distinct Latin/East Asian font families (Issue #867)",
         ));
     }
-    let reason = match emission {
+    let reason = match number_emission(
+        NumberInput::from(number),
+        nonphysical_fields,
+        physical_position,
+    ) {
         NumberEmission::Placeholder { suffix } => {
             // P1/P2 measured that the slide-local textbox preset styles both the
             // automatic field and its suffix.
@@ -1052,15 +1142,14 @@ pub(super) fn emit_number<'package>(
         .map(|delta| CharacterFormatting::new(package.add_character_preset(delta)));
     let properties = number_paragraph_overrides(number, base);
     let level = presets.level(package, ListLevel::One);
-    let paragraphs = parts
-        .plain_text()
-        .split(UNSUPPORTED_RUN_SEPARATORS)
+    let paragraphs = number_paragraphs(&parts.plain_text())
+        .into_iter()
         .map(|string| {
             Paragraph::number(
                 &level,
                 properties.clone(),
                 RunContents(vec![Constituent::Run(TextRun {
-                    string: string.to_owned(),
+                    string,
                     style: style.clone(),
                 })]),
             )
@@ -1070,6 +1159,13 @@ pub(super) fn emit_number<'package>(
         number: LiteralNumber(Text::new(presets.textbox(package), paragraphs)),
         reason,
     })
+}
+
+fn number_paragraphs(text: &str) -> Vec<String> {
+    text.replace("\r\n", "\n")
+        .split(UNSUPPORTED_RUN_SEPARATORS)
+        .map(str::to_owned)
+        .collect()
 }
 
 fn number_paragraph_overrides(number: &PageNumberOverrides, base: &TextStyle) -> ParagraphStyle {
@@ -1274,6 +1370,187 @@ mod tests {
         BulletCharacter, FontPair, FontSize, LetterSpacing, LineSpacing, ParagraphIndent,
         TextSpacing, Typeface,
     };
+
+    #[test]
+    fn keyx_number_decision_checks_its_own_physical_position() {
+        for (current, physical_position) in [("1", 2), ("9", 3), ("3", 4), ("03", 3)] {
+            assert_eq!(
+                number_emission(
+                    NumberInput::Field {
+                        prefix: "",
+                        current,
+                        suffix: " / 200",
+                    },
+                    false,
+                    physical_position,
+                ),
+                NumberEmission::Literal {
+                    reason: Some(AutomaticNumberingLostReason::NotPhysicalNumber),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn keyx_number_decision_requires_an_exact_physical_field_and_no_prefix() {
+        for suffix in ["", " / 200", " (3)  "] {
+            assert_eq!(
+                number_emission(
+                    NumberInput::Field {
+                        prefix: "",
+                        current: "3",
+                        suffix
+                    },
+                    false,
+                    3,
+                ),
+                NumberEmission::Placeholder { suffix }
+            );
+        }
+        for prefix in ["Day 1 · ", " ", "3"] {
+            assert_eq!(
+                number_emission(
+                    NumberInput::Field {
+                        prefix,
+                        current: "3",
+                        suffix: " / 200"
+                    },
+                    false,
+                    3,
+                ),
+                NumberEmission::Literal {
+                    reason: Some(AutomaticNumberingLostReason::Prefix)
+                }
+            );
+        }
+        for current in ["I", "03", "3 ", "2", "4", "٣", "", "+3"] {
+            let input = || NumberInput::Field {
+                prefix: "",
+                current,
+                suffix: " / 200",
+            };
+            let guard = has_nonphysical_number_inputs([None, None, Some(input())]);
+            assert!(guard);
+            assert_eq!(
+                number_emission(input(), guard, 3),
+                NumberEmission::Literal {
+                    reason: Some(AutomaticNumberingLostReason::NotPhysicalNumber),
+                }
+            );
+        }
+        assert_eq!(
+            number_emission(NumberInput::Literal, false, 1),
+            NumberEmission::Literal { reason: None }
+        );
+        assert_eq!(
+            number_emission(NumberInput::Literal, true, 1),
+            NumberEmission::Literal { reason: None }
+        );
+    }
+
+    #[test]
+    fn keyx_number_decision_audits_all_three_measured_parts() {
+        for separator in [
+            '\n', '\r', '\u{000B}', '\u{000C}', '\u{0085}', '\u{2028}', '\u{2029}',
+        ] {
+            let text = format!("before{separator}after");
+            for part in 0..3 {
+                let mut parts = ["", "1", " / 3"];
+                parts[part] = &text;
+                let [prefix, current, suffix] = parts;
+                assert_eq!(
+                    number_emission(
+                        NumberInput::Field {
+                            prefix,
+                            current,
+                            suffix
+                        },
+                        false,
+                        1,
+                    ),
+                    NumberEmission::Literal {
+                        reason: Some(if part == 1 {
+                            AutomaticNumberingLostReason::NotPhysicalNumber
+                        } else {
+                            AutomaticNumberingLostReason::LineBreakInNumberText
+                        })
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn keyx_number_decision_never_mixes_nonphysical_fields_with_placeholders() {
+        for changed_at in 0..3 {
+            let mut fields = ["1", "2", "3"];
+            fields[changed_at] = "9";
+            let input = |current| NumberInput::Field {
+                prefix: "",
+                current,
+                suffix: " / 3",
+            };
+            let guard = has_nonphysical_number_inputs(fields.map(|current| Some(input(current))));
+            assert!(guard);
+            for (index, current) in fields.into_iter().enumerate() {
+                assert_eq!(
+                    number_emission(input(current), guard, index + 1),
+                    NumberEmission::Literal {
+                        reason: Some(AutomaticNumberingLostReason::NotPhysicalNumber),
+                    }
+                );
+            }
+            // The deck-wide reason also applies to fields with affixes/breaks.
+            assert_eq!(
+                number_emission(
+                    NumberInput::Field {
+                        prefix: "Page\n ",
+                        current: "1",
+                        suffix: ""
+                    },
+                    guard,
+                    1,
+                ),
+                NumberEmission::Literal {
+                    reason: Some(AutomaticNumberingLostReason::NotPhysicalNumber)
+                }
+            );
+        }
+        // Omitted and already-literal pages occupy physical positions but
+        // cannot trigger the guard. A later Field still uses that position.
+        assert!(!has_nonphysical_number_inputs([
+            Some(NumberInput::Field {
+                prefix: "",
+                current: "1",
+                suffix: ""
+            }),
+            None,
+            Some(NumberInput::Literal),
+            Some(NumberInput::Field {
+                prefix: "",
+                current: "4",
+                suffix: ""
+            }),
+        ]));
+    }
+
+    #[test]
+    fn keyx_number_paragraphs_treat_crlf_as_one_break() {
+        for (text, expected) in [
+            ("", vec![""]),
+            ("\r\n", vec!["", ""]),
+            ("\r\n\r\n", vec!["", "", ""]),
+            ("before\r\nafter", vec!["before", "after"]),
+            ("before\r\r\nafter", vec!["before", "", "after"]),
+            ("before\n\rafter", vec!["before", "", "after"]),
+            (
+                "\n\nPage\r\n1\u{000B}\u{000C}\u{0085}\u{2028}\u{2029}",
+                vec!["", "", "Page", "1", "", "", "", "", ""],
+            ),
+        ] {
+            assert_eq!(number_paragraphs(text), expected, "{text:?}");
+        }
+    }
 
     fn base_style() -> TextStyle {
         TextStyle {

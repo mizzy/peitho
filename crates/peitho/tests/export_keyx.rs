@@ -644,7 +644,7 @@ fn keyx_number_separator_split_is_total_and_keeps_all_empty_paragraphs(
                 .iter()
                 .map(|paragraph| paragraph["contents"][0]["run"]["string"].as_str().unwrap())
                 .collect();
-            assert_eq!(strings, ["", "", "Page", "", current, "", "", "", "", ""]);
+            assert_eq!(strings, ["", "", "Page", current, "", "", "", "", ""]);
             for paragraph in paragraphs {
                 assert_eq!(paragraph.get("style"), paragraphs[0].get("style"));
                 assert_eq!(

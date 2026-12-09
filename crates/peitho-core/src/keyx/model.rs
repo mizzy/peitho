@@ -1316,10 +1316,17 @@ pub(super) struct PlaceholderDefinition {
 }
 
 impl PlaceholderDefinition {
-    pub(super) fn new(kind: PlaceholderKind) -> Self {
+    pub(super) fn title() -> Self {
         Self {
-            is_visible: (kind == PlaceholderKind::SlideNumber).then_some(true),
-            kind,
+            kind: PlaceholderKind::Title,
+            is_visible: None,
+        }
+    }
+
+    pub(super) fn body() -> Self {
+        Self {
+            kind: PlaceholderKind::Body,
+            is_visible: None,
         }
     }
 }

@@ -6,70 +6,17 @@ use crate::pptx::{
     design::{DesignInput, LayoutId, Name, PlaceholderContent, Rect},
     layout::{ContentOverrides, PageOverrides, PicturePlacement},
     measure::MeasurementLocation,
-    ImageBytes, NativeImage,
+    NativeImage,
 };
 
 use super::{
     model::{
-        FramePt, InvalidValue, Picture, PlaceholderDefinition, PlaceholderInfo, PlaceholderKind,
-        RgbColor, SizePt, SlideBackground, SlideNumber,
+        FramePt, InvalidValue, Picture, PlaceholderDefinition, PlaceholderInfo, RgbColor,
+        SlideBackground, SlideNumber,
     },
     package::{LayoutRef, MediaKind, NumberPlaceholderRef, Package, PackageError, PlaceholderRef},
-    slide::{DeckEmitter, Emission},
     text::{points_from_emu, TextPresets},
 };
-
-type EmissionPage<'layout, 'input, 'package> = (
-    &'layout BoundLayout<'package>,
-    &'input PageOverrides<Arc<NativeImage>>,
-);
-
-/// Compose package construction and diagnostics around one sealed input.
-pub(super) fn emit<'input, E>(
-    images: &'input ImageBytes,
-    emit: impl for<'package, 'layout> FnOnce(
-        DeckEmitter<'input, 'package>,
-        &mut dyn ExactSizeIterator<Item = EmissionPage<'layout, 'input, 'package>>,
-    ) -> Result<Emission, E>,
-) -> Result<Emission, E>
-where
-    E: From<InvalidValue> + From<LayoutError>,
-{
-    let input = images.emission_input();
-    let size = input.design().slide_size();
-    let (bytes, diagnostics, keynote_diagnostics) = Package::build(
-        SizePt::new(
-            f64::from(size.width()) / 12700.0,
-            f64::from(size.height()) / 12700.0,
-        )?,
-        |mut package| {
-            let layouts = LayoutBindings::register(
-                &mut package,
-                input.design(),
-                &input.pages().collect::<Vec<_>>(),
-            )?;
-            let mut pages = input.pages().map(|(source, page)| {
-                // Both IDs and registrations originate in this sealed input;
-                // callers can only observe the already-bound pair.
-                let (_, layout) = layouts
-                    .layouts
-                    .iter()
-                    .find(|(id, _)| *id == source)
-                    .expect("the sealed input's layout was registered");
-                (layout, page)
-            });
-            emit(
-                DeckEmitter::new(package, input.design(), input.pages().map(|(_, page)| page)),
-                &mut pages,
-            )
-        },
-    )?;
-    Ok((
-        bytes,
-        input.diagnostics_with(diagnostics),
-        keynote_diagnostics,
-    ))
-}
 
 #[derive(Debug)]
 pub enum LayoutError {
@@ -110,7 +57,7 @@ impl From<InvalidValue> for LayoutError {
     }
 }
 
-struct LayoutBindings<'package> {
+pub(super) struct LayoutBindings<'package> {
     layouts: Vec<(LayoutId, BoundLayout<'package>)>,
 }
 
@@ -128,9 +75,19 @@ pub(super) struct BoundNumber<'package> {
 }
 
 impl<'package> LayoutBindings<'package> {
+    pub(super) fn get(&self, source: LayoutId) -> &BoundLayout<'package> {
+        // Both the source ID and registrations originate in the sealed input.
+        &self
+            .layouts
+            .iter()
+            .find(|(id, _)| *id == source)
+            .expect("the sealed input's layout was registered")
+            .1
+    }
+
     // Placeholder content comes from an already classified first image on a
     // bound page. This is resource selection, never a second layout vote.
-    fn register(
+    pub(super) fn register(
         package: &mut Package<'package>,
         design: &DesignInput,
         pages: &[(LayoutId, &PageOverrides<Arc<NativeImage>>)],
@@ -154,17 +111,13 @@ impl<'package> LayoutBindings<'package> {
                 let tag = placeholder.name.as_str();
                 let (info, styles) = match &placeholder.content {
                     PlaceholderContent::Title(styles) => (
-                        PlaceholderInfo::Defined(PlaceholderDefinition::new(
-                            PlaceholderKind::Title,
-                        )),
+                        PlaceholderInfo::Defined(PlaceholderDefinition::title()),
                         Some(styles),
                     ),
                     PlaceholderContent::Body(styles) if !has_body => {
                         has_body = true;
                         (
-                            PlaceholderInfo::Defined(PlaceholderDefinition::new(
-                                PlaceholderKind::Body,
-                            )),
+                            PlaceholderInfo::Defined(PlaceholderDefinition::body()),
                             Some(styles),
                         )
                     }

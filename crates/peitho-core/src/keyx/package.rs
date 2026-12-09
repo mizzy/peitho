@@ -517,7 +517,7 @@ impl<'package> Package<'package> {
             layout,
             preset,
             frame,
-            PlaceholderInfo::Defined(PlaceholderDefinition::new(PlaceholderKind::Title)),
+            PlaceholderInfo::Defined(PlaceholderDefinition::title()),
             "Title",
         )
     }
@@ -1186,7 +1186,7 @@ mod tests {
                     layout,
                     textbox,
                     frame,
-                    PlaceholderInfo::Defined(PlaceholderDefinition::new(PlaceholderKind::Body)),
+                    PlaceholderInfo::Defined(PlaceholderDefinition::body()),
                     "Body",
                 )
                 .unwrap();
@@ -1214,7 +1214,7 @@ mod tests {
                     layout,
                     textbox,
                     frame,
-                    PlaceholderInfo::Defined(PlaceholderDefinition::new(PlaceholderKind::Body)),
+                    PlaceholderInfo::Defined(PlaceholderDefinition::body()),
                     "Body",
                 )
                 .unwrap();
@@ -1253,9 +1253,7 @@ mod tests {
                         layout,
                         textbox,
                         FramePt::new(54.0, 48.0, 852.0, 44.0).unwrap(),
-                        PlaceholderInfo::Defined(PlaceholderDefinition::new(
-                            PlaceholderKind::Title,
-                        )),
+                        PlaceholderInfo::Defined(PlaceholderDefinition::title()),
                         &format!("before{separator}after"),
                     )
                     .unwrap_err();

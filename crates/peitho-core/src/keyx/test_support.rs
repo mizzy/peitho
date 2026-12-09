@@ -138,7 +138,7 @@ pub fn background_property_probe(
 
 use crate::pptx::{capture::CaptureDiagnostic, design::TextStyle, ImageBytes};
 
-use super::{layout, model::Text, text};
+use super::{model::Text, slide::DeckEmitter, text};
 
 /// The exhaustive production mapping includes this variant, which derivation's
 /// measured marker vocabulary does not currently produce. Probe it explicitly.
@@ -577,13 +577,7 @@ pub fn table_property_probe() -> Result<Vec<u8>, ProbeError> {
 
 /// Assemble completed text, table and picture emitters over one sealed derivation.
 pub fn text_probe(images: &ImageBytes) -> Result<ProbeOutput, ProbeError> {
-    let (bytes, diagnostics, keynote_diagnostics) =
-        layout::emit(images, |mut emitter, pages| -> Result<_, ProbeError> {
-            for (layout, page) in pages {
-                emitter.emit(layout, page)?;
-            }
-            Ok(emitter.finish()?)
-        })?;
+    let (bytes, diagnostics, keynote_diagnostics) = DeckEmitter::emit_all(images)?;
     Ok(ProbeOutput {
         bytes,
         diagnostics,
@@ -686,9 +680,7 @@ pub fn note_property_probe() -> Result<Vec<u8>, ProbeError> {
 /// Isolated Measurement 1 inputs. This raw construction seam is feature-gated,
 /// and is never an alternate product export path or a source of derived values.
 pub fn text_property_probe() -> Result<Vec<u8>, ProbeError> {
-    use super::model::{
-        Finite, ParagraphLineSpacing, PlaceholderDefinition, PlaceholderInfo, PlaceholderKind,
-    };
+    use super::model::{Finite, ParagraphLineSpacing, PlaceholderDefinition, PlaceholderInfo};
     use std::io::{Cursor, Write};
 
     use serde_json::Value;
@@ -1153,9 +1145,7 @@ pub fn text_property_probe() -> Result<Vec<u8>, ProbeError> {
                         layout,
                         textbox,
                         frame,
-                        PlaceholderInfo::Defined(PlaceholderDefinition::new(
-                            PlaceholderKind::Title,
-                        )),
+                        PlaceholderInfo::Defined(PlaceholderDefinition::title()),
                         case.name,
                     )?;
                     package.add_slide(layout)?.fill_text_at(

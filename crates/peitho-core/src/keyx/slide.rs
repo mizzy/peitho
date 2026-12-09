@@ -6,96 +6,26 @@ use crate::pptx::{
     capture::CaptureDiagnostic,
     design::DesignInput,
     layout::{
-        ContentOverrides, FragmentOverrides, PageNumberContent, PageNumberOverrides, PageOverrides,
-        PicturePlacement, SlotGeometry, SlotGroup,
+        ContentOverrides, FragmentOverrides, PageOverrides, PicturePlacement, SlotGeometry,
+        SlotGroup,
     },
     measure::{DecorationOwnership, MeasurementLocation},
-    NativeImage,
+    ImageBytes, NativeImage,
 };
 
 use super::{
-    diagnostic::{AutomaticNumberingLostReason, CellPaddingCollector, KeynoteDiagnostic},
-    layout::{self, BoundLayout, LayoutError},
+    diagnostic::{CellPaddingCollector, KeynoteDiagnostic},
+    layout::{self, BoundLayout, LayoutBindings, LayoutError},
     media::ImageMediaError,
     model::{
         CharacterFill, Color, FramePt, InvalidValue, PaintShape, Picture, PictureEffects, RgbColor,
-        ShapePath, Stroke, Table, TableCell, Text,
+        ShapePath, SizePt, Stroke, Table, TableCell, Text,
     },
     package::{MediaKind, Package, PackageError, PlaceholderRef, SlideWriter},
     text::{self, NotePresets, TextPresets, UnsupportedContent},
 };
 
 pub(super) type Emission = (Vec<u8>, Vec<CaptureDiagnostic>, Vec<KeynoteDiagnostic>);
-
-/// A read-only projection of the sealed derivation, also permitting direct
-/// policy tests for counters that upstream currently rejects before emission.
-enum NumberInput<'number> {
-    Field {
-        prefix: &'number str,
-        current: &'number str,
-        suffix: &'number str,
-    },
-    Literal,
-}
-
-impl<'number> From<&'number PageNumberOverrides> for NumberInput<'number> {
-    fn from(number: &'number PageNumberOverrides) -> Self {
-        match number.content() {
-            PageNumberContent::Field(parts) => Self::Field {
-                prefix: parts.prefix(),
-                current: parts.current(),
-                suffix: parts.suffix(),
-            },
-            PageNumberContent::Literal(_) => Self::Literal,
-        }
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum NumberEmission<'number> {
-    Placeholder {
-        suffix: &'number str,
-    },
-    Literal {
-        reason: Option<AutomaticNumberingLostReason>,
-    },
-}
-
-fn has_nonphysical_fields<'number>(
-    numbers: impl IntoIterator<Item = Option<NumberInput<'number>>>,
-) -> bool {
-    numbers.into_iter().enumerate().any(|(index, number)| {
-        matches!(number, Some(NumberInput::Field { current, .. }) if current != (index + 1).to_string())
-    })
-}
-
-/// Measurement 5, Keynote 16: slide-local predefined placeholders prepend the
-/// physical field to their authored text. Layout text is ignored; omission hides.
-/// P1/P2 (slides 223/224) confirm that a slide-local textbox preset styles both
-/// the field and its suffix, so style overrides preserve automatic numbering.
-fn number_emission(number: NumberInput<'_>, nonphysical_fields: bool) -> NumberEmission<'_> {
-    let reason = match number {
-        NumberInput::Literal => None,
-        NumberInput::Field { .. } if nonphysical_fields => {
-            Some(AutomaticNumberingLostReason::NotPhysicalNumber)
-        }
-        NumberInput::Field {
-            prefix,
-            current,
-            suffix,
-        } if [prefix, current, suffix]
-            .into_iter()
-            .any(text::contains_run_separator) =>
-        {
-            Some(AutomaticNumberingLostReason::LineBreakInNumberText)
-        }
-        NumberInput::Field { prefix, .. } if !prefix.is_empty() => {
-            Some(AutomaticNumberingLostReason::Prefix)
-        }
-        NumberInput::Field { suffix, .. } => return NumberEmission::Placeholder { suffix },
-    };
-    NumberEmission::Literal { reason }
-}
 
 #[derive(Debug)]
 pub enum PageEmissionError {
@@ -246,8 +176,7 @@ fn text_frame(
     }
 }
 
-/// One package owns one design and one lazily registered root preset. Page
-/// callers receive no package accessor or root-style/cache arguments.
+/// One package owns the complete page loop and one lazily registered root preset.
 pub(super) struct DeckEmitter<'design, 'package> {
     package: Package<'package>,
     design: &'design DesignInput,
@@ -259,46 +188,57 @@ pub(super) struct DeckEmitter<'design, 'package> {
 }
 
 impl<'design, 'package> DeckEmitter<'design, 'package> {
-    pub(super) fn new(
-        package: Package<'package>,
-        design: &'design DesignInput,
-        pages: impl IntoIterator<Item = &'design PageOverrides<Arc<NativeImage>>>,
-    ) -> Self {
-        let nonphysical_fields = has_nonphysical_fields(
-            pages
-                .into_iter()
-                .map(|page| page.page_number().map(NumberInput::from)),
-        );
-        Self {
-            package,
-            design,
-            root_preset: None,
-            note_presets: None,
-            diagnostics: Vec::new(),
-            keynote_diagnostics: Vec::new(),
-            nonphysical_fields,
-        }
-    }
-
-    pub(super) fn take_keynote_diagnostics(&mut self) -> Vec<KeynoteDiagnostic> {
-        // Task 15 wraps shared facts in KeyxDiagnostic::Shared, renders these
-        // Keynote-only facts, and merges/deduplicates by logical location and kind.
-        std::mem::take(&mut self.keynote_diagnostics)
-    }
-
-    pub(super) fn finish(mut self) -> Result<Emission, PackageError> {
-        let keynote_diagnostics = self.take_keynote_diagnostics();
+    pub(super) fn emit_all(images: &ImageBytes) -> Result<Emission, PageEmissionError> {
+        let input = images.emission_input();
+        let size = input.design().slide_size();
+        let nonphysical_fields =
+            text::has_nonphysical_fields(input.pages().map(|(_, page)| page.page_number()));
+        let (bytes, diagnostics, keynote_diagnostics) = Package::build(
+            SizePt::new(
+                f64::from(size.width()) / 12700.0,
+                f64::from(size.height()) / 12700.0,
+            )?,
+            |mut package| -> Result<Emission, PageEmissionError> {
+                let layouts = LayoutBindings::register(
+                    &mut package,
+                    input.design(),
+                    &input.pages().collect::<Vec<_>>(),
+                )?;
+                let mut emitter = DeckEmitter {
+                    package,
+                    design: input.design(),
+                    root_preset: None,
+                    note_presets: None,
+                    diagnostics: Vec::new(),
+                    keynote_diagnostics: Vec::new(),
+                    nonphysical_fields,
+                };
+                for (index, (source, page)) in input.pages().enumerate() {
+                    emitter.emit(layouts.get(source), page, index + 1)?;
+                }
+                Ok(emitter.finish()?)
+            },
+        )?;
         Ok((
-            self.package.finish()?,
-            self.diagnostics,
+            bytes,
+            input.diagnostics_with(diagnostics),
             keynote_diagnostics,
         ))
     }
 
-    pub(super) fn emit(
+    fn finish(self) -> Result<Emission, PackageError> {
+        Ok((
+            self.package.finish()?,
+            self.diagnostics,
+            self.keynote_diagnostics,
+        ))
+    }
+
+    fn emit(
         &mut self,
         layout: &BoundLayout<'package>,
         page: &PageOverrides<Arc<NativeImage>>,
+        physical_position: usize,
     ) -> Result<(), PageEmissionError> {
         let audited = text::audit_page(page)?;
         self.package
@@ -521,8 +461,6 @@ impl<'design, 'package> DeckEmitter<'design, 'package> {
                     step: page.page().step,
                 };
                 if let Some(number) = page.page_number() {
-                    let emission =
-                        number_emission(NumberInput::from(number), self.nonphysical_fields);
                     let bound = layout
                         .number()
                         .ok_or_else(|| LayoutError::MissingPlaceholder {
@@ -538,7 +476,8 @@ impl<'design, 'package> DeckEmitter<'design, 'package> {
                         &bound.presets,
                         number,
                         frame,
-                        emission,
+                        self.nonphysical_fields,
+                        physical_position,
                         &location,
                     )? {
                         text::EmittedNumber::Automatic(number) => {
@@ -608,141 +547,6 @@ fn fill_object<'package>(
 mod tests {
     use super::super::model::{ParagraphStyle, SizePt, SlideBackground, TextLayout};
     use super::*;
-
-    #[test]
-    fn keyx_number_decision_requires_an_exact_physical_field_and_no_prefix() {
-        for suffix in ["", " / 200", " (3)  "] {
-            assert_eq!(
-                number_emission(
-                    NumberInput::Field {
-                        prefix: "",
-                        current: "3",
-                        suffix
-                    },
-                    false
-                ),
-                NumberEmission::Placeholder { suffix }
-            );
-        }
-        for prefix in ["Day 1 · ", " ", "3"] {
-            assert_eq!(
-                number_emission(
-                    NumberInput::Field {
-                        prefix,
-                        current: "3",
-                        suffix: " / 200"
-                    },
-                    false
-                ),
-                NumberEmission::Literal {
-                    reason: Some(AutomaticNumberingLostReason::Prefix)
-                }
-            );
-        }
-        for current in ["I", "03", "3 ", "2", "4", "٣", "", "+3"] {
-            let input = || NumberInput::Field {
-                prefix: "",
-                current,
-                suffix: " / 200",
-            };
-            let guard = has_nonphysical_fields([None, None, Some(input())]);
-            assert!(guard);
-            assert_eq!(
-                number_emission(input(), guard),
-                NumberEmission::Literal {
-                    reason: Some(AutomaticNumberingLostReason::NotPhysicalNumber),
-                }
-            );
-        }
-        assert_eq!(
-            number_emission(NumberInput::Literal, false),
-            NumberEmission::Literal { reason: None }
-        );
-        assert_eq!(
-            number_emission(NumberInput::Literal, true),
-            NumberEmission::Literal { reason: None }
-        );
-    }
-
-    #[test]
-    fn keyx_number_decision_audits_all_three_measured_parts() {
-        for separator in [
-            '\n', '\r', '\u{000B}', '\u{000C}', '\u{0085}', '\u{2028}', '\u{2029}',
-        ] {
-            let text = format!("before{separator}after");
-            for part in 0..3 {
-                let mut parts = ["", "1", " / 3"];
-                parts[part] = &text;
-                let [prefix, current, suffix] = parts;
-                assert_eq!(
-                    number_emission(
-                        NumberInput::Field {
-                            prefix,
-                            current,
-                            suffix
-                        },
-                        false
-                    ),
-                    NumberEmission::Literal {
-                        reason: Some(AutomaticNumberingLostReason::LineBreakInNumberText)
-                    }
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn keyx_number_decision_never_mixes_nonphysical_fields_with_placeholders() {
-        for changed_at in 0..3 {
-            let mut fields = ["1", "2", "3"];
-            fields[changed_at] = "9";
-            let input = |current| NumberInput::Field {
-                prefix: "",
-                current,
-                suffix: " / 3",
-            };
-            let guard = has_nonphysical_fields(fields.map(|current| Some(input(current))));
-            assert!(guard);
-            for current in fields {
-                assert_eq!(
-                    number_emission(input(current), guard),
-                    NumberEmission::Literal {
-                        reason: Some(AutomaticNumberingLostReason::NotPhysicalNumber),
-                    }
-                );
-            }
-            // The deck-wide reason also applies to fields with affixes/breaks.
-            assert_eq!(
-                number_emission(
-                    NumberInput::Field {
-                        prefix: "Page\n ",
-                        current: "1",
-                        suffix: ""
-                    },
-                    guard
-                ),
-                NumberEmission::Literal {
-                    reason: Some(AutomaticNumberingLostReason::NotPhysicalNumber)
-                }
-            );
-        }
-        // Omitted and already-literal pages occupy physical positions but
-        // cannot trigger the guard. A later Field still uses that position.
-        assert!(!has_nonphysical_fields([
-            Some(NumberInput::Field {
-                prefix: "",
-                current: "1",
-                suffix: ""
-            }),
-            None,
-            Some(NumberInput::Literal),
-            Some(NumberInput::Field {
-                prefix: "",
-                current: "4",
-                suffix: ""
-            }),
-        ]));
-    }
 
     #[test]
     fn keyx_probe_fill_failures_keep_fragment_context() {
