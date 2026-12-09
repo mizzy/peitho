@@ -16,8 +16,8 @@ use super::media::{AnimationLoop, Media};
 use super::model::{
     CanvasObject, CharacterDelta, Fill, FramePt, InvalidValue, ListStyle, Manifest, PaintShape,
     ParagraphStyle, Picture, PlaceholderDefinition, PlaceholderInfo, PlaceholderKind, Presentation,
-    Property, SizePt, Slide, SlideBackground, SlideLayout, SlideObject, SourceKind, Stroke, Text,
-    TextFramePt, TextLayout, Textbox, Theme,
+    Property, SizePt, Slide, SlideBackground, SlideLayout, SlideNumber, SlideObject, SourceKind,
+    Stroke, Text, TextFramePt, TextLayout, Textbox, Theme,
 };
 
 // Invariance prevents a handle from being coerced to a nested package's brand.
@@ -35,6 +35,10 @@ pub struct PlaceholderRef<'package> {
     layout: LayoutRef<'package>,
     index: usize,
 }
+
+/// A predefined slide-number placeholder, minted with its owning layout.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct NumberPlaceholderRef<'package>(PlaceholderRef<'package>);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParagraphPreset {}
@@ -348,6 +352,47 @@ impl<'package> Registrations<'package> {
         }
     }
 
+    /// Number fields take their entire style from the textbox preset. Reuse
+    /// matching registered properties, including the layout's original style.
+    pub(super) fn add_number_textbox_preset(
+        &mut self,
+        style: ParagraphStyle,
+    ) -> PresetRef<'package, TextboxPreset> {
+        let paragraph = self
+            .presets
+            .iter()
+            .find_map(|preset| match preset {
+                Preset::Paragraph(preset)
+                    if preset.parent_identifier.is_none() && preset.properties == style =>
+                {
+                    Some(PresetRef::<ParagraphPreset> {
+                        id: preset.identifier,
+                        brand: PhantomData,
+                        kind: PhantomData,
+                    })
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| self.add_paragraph_preset(style));
+        let layout = TextLayout::measured();
+        self.presets
+            .iter()
+            .find_map(|preset| match preset {
+                Preset::Textbox(preset)
+                    if preset.properties.paragraph_properties.preset_identifier == paragraph
+                        && preset.properties.layout_properties == layout =>
+                {
+                    Some(PresetRef {
+                        id: preset.identifier,
+                        brand: PhantomData,
+                        kind: PhantomData,
+                    })
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| self.add_textbox_preset(paragraph, layout))
+    }
+
     /// Register one resource per (media kind, byte sequence).
     /// The sealed input already validated its media kind; never sniff it again.
     pub fn add_data_resource(&mut self, kind: MediaKind, bytes: Vec<u8>) -> DataRef<'package> {
@@ -472,9 +517,7 @@ impl<'package> Package<'package> {
             layout,
             preset,
             frame,
-            PlaceholderInfo::Defined(PlaceholderDefinition {
-                kind: PlaceholderKind::Title,
-            }),
+            PlaceholderInfo::Defined(PlaceholderDefinition::title()),
             "Title",
         )
     }
@@ -505,6 +548,22 @@ impl<'package> Package<'package> {
         info: PlaceholderInfo,
     ) -> Result<PlaceholderRef<'package>, PackageError> {
         self.add_placeholder(layout, info, picture.into_placeholder().into_object())
+    }
+
+    pub(super) fn add_slide_number_placeholder(
+        &mut self,
+        layout: LayoutRef<'package>,
+        number: SlideNumber<'package>,
+    ) -> Result<NumberPlaceholderRef<'package>, PackageError> {
+        let object = number.into_object();
+        self.add_placeholder(
+            layout,
+            object
+                .placeholder_info
+                .expect("number has a predefined placeholder"),
+            object.object,
+        )
+        .map(NumberPlaceholderRef)
     }
 
     fn add_placeholder(
@@ -747,6 +806,41 @@ impl<'package> SlideWriter<'_, 'package> {
             source_kind: SourceKind::User,
             object: CanvasObject::Textbox(Textbox {
                 geometry: TextFramePt::new(frame),
+                preset_identifier: text.preset(),
+                text,
+            }),
+            placeholder_info: None,
+        });
+    }
+
+    pub(super) fn fill_slide_number(
+        &mut self,
+        placeholder: NumberPlaceholderRef<'package>,
+        number: SlideNumber<'package>,
+    ) -> Result<(), PackageError> {
+        let inherited = self.placeholder(placeholder.0)?;
+        let object = number.into_object();
+        if !matches!(inherited.object, CanvasObject::Textbox(_)) {
+            return Err(PackageError::WrongPlaceholderKind);
+        }
+        // Measurement 5: the slide object's preset styles its field. P1 checks
+        // a preset different from the layout's; ordinary text stays stricter.
+        self.slide.contents.push(object);
+        self.filled_placeholders.insert(placeholder.0.index);
+        Ok(())
+    }
+
+    pub(super) fn add_literal_number(
+        &mut self,
+        frame: FramePt,
+        wrap: crate::pptx::design::BodyWrap,
+        number: super::text::LiteralNumber<'package>,
+    ) {
+        let text = number.into_text();
+        self.slide.contents.push(SlideObject {
+            source_kind: SourceKind::User,
+            object: CanvasObject::Textbox(Textbox {
+                geometry: TextFramePt::number(frame, wrap),
                 preset_identifier: text.preset(),
                 text,
             }),
@@ -1092,9 +1186,7 @@ mod tests {
                     layout,
                     textbox,
                     frame,
-                    PlaceholderInfo::Defined(PlaceholderDefinition {
-                        kind: PlaceholderKind::Body,
-                    }),
+                    PlaceholderInfo::Defined(PlaceholderDefinition::body()),
                     "Body",
                 )
                 .unwrap();
@@ -1122,9 +1214,7 @@ mod tests {
                     layout,
                     textbox,
                     frame,
-                    PlaceholderInfo::Defined(PlaceholderDefinition {
-                        kind: PlaceholderKind::Body,
-                    }),
+                    PlaceholderInfo::Defined(PlaceholderDefinition::body()),
                     "Body",
                 )
                 .unwrap();
@@ -1163,9 +1253,7 @@ mod tests {
                         layout,
                         textbox,
                         FramePt::new(54.0, 48.0, 852.0, 44.0).unwrap(),
-                        PlaceholderInfo::Defined(PlaceholderDefinition {
-                            kind: PlaceholderKind::Title,
-                        }),
+                        PlaceholderInfo::Defined(PlaceholderDefinition::title()),
                         &format!("before{separator}after"),
                     )
                     .unwrap_err();
@@ -1346,5 +1434,73 @@ mod tests {
             .read_to_end(&mut data)
             .unwrap();
         assert_eq!(data, png.as_slice());
+    }
+
+    #[test]
+    fn keyx_number_registration_and_fill_keep_layout_ownership() {
+        use crate::pptx::design::BodyWrap;
+        Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut package| {
+            let paragraph = package.add_paragraph_preset(ParagraphStyle::default());
+            let textbox = package.add_textbox_preset(paragraph, TextLayout::measured());
+            let frame = FramePt::new(860.0, 500.0, 80.0, 24.0).unwrap();
+            let number = || {
+                SlideNumber::new(
+                    frame,
+                    BodyWrap::NoWrap,
+                    super::super::text::number_prompt(textbox),
+                )
+            };
+            let background = || {
+                SlideBackground::solid(super::super::model::RgbColor::new(1.0, 1.0, 1.0).unwrap())
+            };
+            let own = package.add_layout("own", background()).unwrap();
+            let other = package.add_layout("other", background()).unwrap();
+            let handle = package.add_slide_number_placeholder(own, number()).unwrap();
+            assert!(matches!(
+                package.add_slide_number_placeholder(own, number()),
+                Err(PackageError::DuplicatePlaceholder)
+            ));
+            assert!(matches!(
+                package
+                    .add_slide(other)
+                    .unwrap()
+                    .fill_slide_number(handle, number()),
+                Err(PackageError::ForeignLayoutPlaceholder)
+            ));
+            let mut slide = package.add_slide(own).unwrap();
+            slide.fill_slide_number(handle, number()).unwrap();
+            assert!(matches!(
+                slide.fill_slide_number(handle, number()),
+                Err(PackageError::PlaceholderAlreadyFilled)
+            ));
+        });
+    }
+
+    #[test]
+    fn keyx_number_presets_deduplicate_the_entire_effective_style() {
+        Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut package| {
+            let mut style = ParagraphStyle::new(
+                "Helvetica",
+                14.0,
+                true,
+                super::super::model::RgbColor::new(1.0, 0.0, 0.0).unwrap(),
+            )
+            .unwrap();
+            let paragraph = package.add_paragraph_preset(style.clone());
+            let original = package.add_textbox_preset(paragraph, TextLayout::measured());
+            let registry = package.registrations();
+            assert_eq!(registry.add_number_textbox_preset(style.clone()), original);
+            assert_eq!(registry.presets.len(), 2);
+            style.alignment = super::super::model::Alignment::Right.into();
+            let styled = registry.add_number_textbox_preset(style.clone());
+            assert_ne!(styled, original);
+            assert_eq!(registry.add_number_textbox_preset(style.clone()), styled);
+            assert_eq!(registry.presets.len(), 4);
+            style.character_properties.as_mut().unwrap().bold = false.into();
+            let normal = registry.add_number_textbox_preset(style.clone());
+            assert_ne!(normal, styled);
+            assert_eq!(registry.add_number_textbox_preset(style), normal);
+            assert_eq!(registry.presets.len(), 6);
+        });
     }
 }

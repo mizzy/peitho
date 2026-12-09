@@ -40,8 +40,8 @@
 //! ```
 
 pub use super::diagnostic::{
-    CellPaddingRaise, CellPaddingRaisedToMinimum, CellSide, KeynoteDiagnostic,
-    KeynoteDiagnosticKind,
+    AutomaticNumberingLostReason, CellPaddingRaise, CellPaddingRaisedToMinimum, CellSide,
+    KeynoteDiagnostic, KeynoteDiagnosticKind,
 };
 pub use super::layout::LayoutError;
 pub use super::model::{FramePt, InvalidValue, ParagraphStyle, RgbColor, SizePt, TextLayout};
@@ -138,7 +138,7 @@ pub fn background_property_probe(
 
 use crate::pptx::{capture::CaptureDiagnostic, design::TextStyle, ImageBytes};
 
-use super::{layout, model::Text, text};
+use super::{model::Text, slide::DeckEmitter, text};
 
 /// The exhaustive production mapping includes this variant, which derivation's
 /// measured marker vocabulary does not currently produce. Probe it explicitly.
@@ -233,6 +233,66 @@ pub struct ProbeOutput {
     pub bytes: Vec<u8>,
     pub diagnostics: Vec<CaptureDiagnostic>,
     pub keynote_diagnostics: Vec<KeynoteDiagnostic>,
+}
+
+/// Measurement 5 starts with the production number model and registration.
+/// Further controls change only schema-supported properties in probe JSON.
+pub fn number_property_probe() -> Result<Vec<u8>, PackageError> {
+    use super::model::{Alignment, ParagraphLineSpacing, SlideBackground, SlideNumber};
+    use crate::pptx::design::{BodyWrap, LineSpacing};
+    Package::build(SizePt::new(960.0, 540.0)?, |mut package| {
+        let label_paragraph = package.add_paragraph_preset(ParagraphStyle::new(
+            "Helvetica",
+            24.0,
+            false,
+            RgbColor::new(0.0, 0.0, 0.0)?,
+        )?);
+        let label_box = package.add_textbox_preset(label_paragraph, TextLayout::measured());
+        let mut style =
+            ParagraphStyle::new("Helvetica", 14.0, false, RgbColor::new(0.8, 0.1, 0.2)?)?;
+        style.alignment = Alignment::Right.into();
+        style.line_spacing =
+            ParagraphLineSpacing::exact(LineSpacing::new(1800).expect("18 pt pitch")).into();
+        let paragraph = package.add_paragraph_preset(style);
+        let textbox = package.add_textbox_preset(paragraph, TextLayout::measured());
+        let layout = package.add_layout(
+            "m5-number-visible",
+            SlideBackground::solid(RgbColor::new(1.0, 1.0, 1.0)?),
+        )?;
+        let frame = FramePt::new(860.0, 500.0, 80.0, 24.0)?;
+        let reference = package.add_slide_number_placeholder(
+            layout,
+            SlideNumber::new(frame, BodyWrap::Square, text::number_prompt(textbox)),
+        )?;
+        for (label, visible) in [("m5-number-visible-a", true), ("m5-number-hidden", false)] {
+            let mut slide = package.add_slide(layout)?;
+            slide.add_textbox(
+                FramePt::new(54.0, 48.0, 852.0, 44.0)?,
+                Text::single(label_box, label)?,
+            );
+            let number = if visible {
+                SlideNumber::new(frame, BodyWrap::Square, text::number_prompt(textbox))
+            } else {
+                SlideNumber::hidden_for_probe(frame, BodyWrap::Square, text::number_prompt(textbox))
+            };
+            slide.fill_slide_number(reference, number)?;
+        }
+        let mut literal = package.add_slide(layout)?;
+        literal.add_textbox(
+            FramePt::new(54.0, 48.0, 852.0, 44.0)?,
+            Text::single(label_box, "m5-number-literal-7")?,
+        );
+        literal.fill_slide_number(
+            reference,
+            SlideNumber::hidden_for_probe(frame, BodyWrap::Square, text::number_prompt(textbox)),
+        )?;
+        literal.add_literal_number(
+            frame,
+            BodyWrap::NoWrap,
+            text::literal_number_for_probe(Text::single(textbox, "7")?),
+        );
+        package.finish()
+    })
 }
 
 /// Measurement 2 only. Start with the typed production table, then omit or
@@ -517,13 +577,7 @@ pub fn table_property_probe() -> Result<Vec<u8>, ProbeError> {
 
 /// Assemble completed text, table and picture emitters over one sealed derivation.
 pub fn text_probe(images: &ImageBytes) -> Result<ProbeOutput, ProbeError> {
-    let (bytes, diagnostics, keynote_diagnostics) =
-        layout::emit(images, |mut emitter, pages| -> Result<_, ProbeError> {
-            for (layout, page) in pages {
-                emitter.emit(layout, page)?;
-            }
-            Ok(emitter.finish()?)
-        })?;
+    let (bytes, diagnostics, keynote_diagnostics) = DeckEmitter::emit_all(images)?;
     Ok(ProbeOutput {
         bytes,
         diagnostics,
@@ -626,9 +680,7 @@ pub fn note_property_probe() -> Result<Vec<u8>, ProbeError> {
 /// Isolated Measurement 1 inputs. This raw construction seam is feature-gated,
 /// and is never an alternate product export path or a source of derived values.
 pub fn text_property_probe() -> Result<Vec<u8>, ProbeError> {
-    use super::model::{
-        Finite, ParagraphLineSpacing, PlaceholderDefinition, PlaceholderInfo, PlaceholderKind,
-    };
+    use super::model::{Finite, ParagraphLineSpacing, PlaceholderDefinition, PlaceholderInfo};
     use std::io::{Cursor, Write};
 
     use serde_json::Value;
@@ -1093,9 +1145,7 @@ pub fn text_property_probe() -> Result<Vec<u8>, ProbeError> {
                         layout,
                         textbox,
                         frame,
-                        PlaceholderInfo::Defined(PlaceholderDefinition {
-                            kind: PlaceholderKind::Title,
-                        }),
+                        PlaceholderInfo::Defined(PlaceholderDefinition::title()),
                         case.name,
                     )?;
                     package.add_slide(layout)?.fill_text_at(

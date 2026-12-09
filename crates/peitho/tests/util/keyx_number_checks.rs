@@ -1,0 +1,410 @@
+//! Independent checks of predefined numbers and their untagged literal fallbacks.
+
+use super::*;
+
+pub(super) fn is_number(object: &Value) -> bool {
+    object["placeholder_info"]["defined"]["kind"] == "slide_number"
+}
+
+pub(super) fn same_placeholder(left: &Value, right: &Value) -> bool {
+    // Visibility is a per-slide value, never part of placeholder identity.
+    if left["defined"]["kind"] == "slide_number" && right["defined"]["kind"] == "slide_number" {
+        true
+    } else {
+        left == right
+    }
+}
+
+fn fields(value: &Value, at: &str, allowed: &[&str]) -> Result<()> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| error(at, "number object required"))?;
+    for key in object.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(error(&pointer(at, key), "unexpected number field"));
+        }
+    }
+    Ok(())
+}
+
+fn number_text(textbox: &Value, at: &str, automatic: bool) -> Result<String> {
+    fields(textbox, at, &["geometry", "preset_identifier", "text"])?;
+    let geometry = &textbox["geometry"];
+    fields(
+        geometry,
+        &pointer(at, "geometry"),
+        &["position", "size", "width_valid", "height_valid"],
+    )?;
+    for (owner, keys) in [("position", ["x", "y"]), ("size", ["width", "height"])] {
+        let path = format!("{at}/geometry/{owner}");
+        fields(&geometry[owner], &path, &keys)?;
+        for key in keys {
+            if !geometry[owner][key]
+                .as_f64()
+                .is_some_and(|v| v.is_finite() && (owner != "size" || v > 0.0))
+            {
+                return Err(error(
+                    &pointer(&path, key),
+                    "finite measured number geometry required",
+                ));
+            }
+        }
+    }
+    if geometry["width_valid"].as_bool().is_none() || geometry["height_valid"] != false {
+        return Err(error(
+            &pointer(at, "geometry"),
+            "number requires explicit wrap width and natural height",
+        ));
+    }
+    let text = &textbox["text"];
+    let path = pointer(at, "text");
+    fields(text, &path, &["paragraphs"])?;
+    let paragraphs = text["paragraphs"]
+        .as_array()
+        .filter(|p| !p.is_empty() && (!automatic || p.len() == 1))
+        .ok_or_else(|| {
+            error(
+                &path,
+                "number requires measured paragraphs; automatic requires one",
+            )
+        })?;
+    let mut strings = Vec::new();
+    for (index, paragraph) in paragraphs.iter().enumerate() {
+        let path = format!("{path}/paragraphs/{index}");
+        fields(paragraph, &path, &["contents", "style"])?;
+        let parts = paragraph["contents"]
+            .as_array()
+            .filter(|p| p.len() == 1)
+            .ok_or_else(|| {
+                error(
+                    &path,
+                    "number requires one exact literal run, never a number field",
+                )
+            })?;
+        fields(&parts[0], &format!("{path}/contents/0"), &["run"])?;
+        let run = &parts[0]["run"];
+        fields(run, &format!("{path}/contents/0/run"), &["string", "style"])?;
+        if paragraph.get("style") != paragraphs[0].get("style")
+            || run.get("style") != paragraphs[0]["contents"][0]["run"].get("style")
+        {
+            return Err(error(
+                &path,
+                "every literal number paragraph requires the same number style",
+            ));
+        }
+        strings.push(
+            run["string"]
+                .as_str()
+                .ok_or_else(|| error(&path, "number run requires its exact measured string"))?,
+        );
+    }
+    Ok(strings.join("\n"))
+}
+
+fn number_placeholder<'a>(object: &'a Value, at: &str) -> Result<&'a Value> {
+    fields(object, at, &["source_kind", "object", "placeholder_info"])?;
+    let info = &object["placeholder_info"];
+    fields(info, &pointer(at, "placeholder_info"), &["defined"])?;
+    fields(
+        &info["defined"],
+        &format!("{at}/placeholder_info/defined"),
+        &["kind", "is_visible"],
+    )?;
+    if info["defined"]["kind"] != "slide_number"
+        || info["defined"]["is_visible"].as_bool().is_none()
+    {
+        return Err(error(
+            &format!("{at}/placeholder_info/defined"),
+            "number kind and explicit is_visible required",
+        ));
+    }
+    if object["source_kind"] != "placeholder" {
+        return Err(error(
+            &pointer(at, "source_kind"),
+            "number must be a predefined placeholder",
+        ));
+    }
+    fields(&object["object"], &pointer(at, "object"), &["textbox"])?;
+    let textbox = &object["object"]["textbox"];
+    number_text(textbox, &format!("{at}/object/textbox"), true)?;
+    Ok(textbox)
+}
+
+impl KeyxPackage {
+    /// Return only paths whose widths and exact literal strings follow the
+    /// number policy. Ordinary content retains its stricter fixed-width audit.
+    pub(super) fn assert_page_numbers(&self) -> Result<BTreeSet<String>> {
+        let mut paths = BTreeSet::new();
+        let mut layouts = BTreeMap::new();
+        for (index, layout) in self.main["theme"]["slide_layouts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            let mut number = None;
+            for (object_index, object) in layout["contents"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
+                if !is_number(object) {
+                    continue;
+                }
+                let at = format!("main.json#/theme/slide_layouts/{index}/contents/{object_index}");
+                let textbox = number_placeholder(object, &at)?;
+                if number.replace(textbox).is_some() {
+                    return Err(error(&at, "layout has duplicate slide_number placeholders"));
+                }
+                if object["placeholder_info"]["defined"]["is_visible"] != true {
+                    return Err(error(
+                        &at,
+                        "layout number must be available for slides to turn on",
+                    ));
+                }
+                if !number_text(textbox, &format!("{at}/object/textbox"), true)?.is_empty() {
+                    return Err(error(&at, "layout number has no authored prompt text"));
+                }
+                paths.insert(format!("{at}/object/textbox"));
+            }
+            if let Some(number) = number {
+                layouts.insert(
+                    layout["identifier"]
+                        .as_str()
+                        .ok_or("number layout identifier required")?,
+                    number,
+                );
+            }
+        }
+        for (index, slide) in self.main["slides"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            let Some(base) = slide["layout"].as_str().and_then(|id| layouts.get(id)) else {
+                continue;
+            };
+            let mut control = None;
+            let mut literals = 0;
+            for (object_index, object) in slide["contents"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
+                let at = format!("main.json#/slides/{index}/contents/{object_index}");
+                if is_number(object) {
+                    let textbox = number_placeholder(object, &at)?;
+                    if control.replace(object).is_some() {
+                        return Err(error(&at, "slide has duplicate slide_number placeholders"));
+                    }
+                    if object["placeholder_info"]["defined"]["is_visible"] != true {
+                        return Err(error(
+                            &at,
+                            "automatic number must be visible; omitted numbers have no object",
+                        ));
+                    }
+                    let paragraph = &textbox["text"]["paragraphs"][0];
+                    if paragraph.get("style").is_some()
+                        || paragraph["contents"][0]["run"].get("style").is_some()
+                    {
+                        return Err(error(
+                            &at,
+                            "automatic number style must come from its textbox preset",
+                        ));
+                    }
+                    paths.insert(format!("{at}/object/textbox"));
+                } else if object["object"]["textbox"]["preset_identifier"]
+                    == base["preset_identifier"]
+                {
+                    if object["source_kind"] != "user" || object.get("placeholder_info").is_some() {
+                        return Err(error(
+                            &at,
+                            "literal number must be an untagged user text box",
+                        ));
+                    }
+                    fields(object, &at, &["source_kind", "object"])?;
+                    fields(&object["object"], &pointer(&at, "object"), &["textbox"])?;
+                    if number_text(
+                        &object["object"]["textbox"],
+                        &format!("{at}/object/textbox"),
+                        false,
+                    )?
+                    .is_empty()
+                    {
+                        return Err(error(&at, "literal number cannot be empty"));
+                    }
+                    literals += 1;
+                    paths.insert(format!("{at}/object/textbox"));
+                }
+            }
+            let at = format!("main.json#/slides/{index}/contents");
+            if literals > 1 || (literals != 0 && control.is_some()) {
+                return Err(error(
+                    &at,
+                    "literal number must be unique and omit the automatic number",
+                ));
+            }
+        }
+        Ok(paths)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn keyx_number_checker_rejects_mutations() -> Result<()> {
+        for automatic in [false, true] {
+            let form = if automatic {
+                crate::fixtures::NumberForm::Total
+            } else {
+                crate::fixtures::NumberForm::Decorated
+            };
+            let bytes = crate::fixtures::numbers_fixture(false, form)?.output.bytes;
+            let original = KeyxPackage::read(&bytes)?;
+            original.assert_all_references_resolve()?;
+            let contents = original.main["slides"][0]["contents"].as_array().unwrap();
+            let base = &original.layout_named("measurement")?["contents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|o| is_number(o))
+                .unwrap()["object"]["textbox"]["preset_identifier"];
+            let index = contents
+                .iter()
+                .position(|o| {
+                    if automatic {
+                        is_number(o)
+                    } else {
+                        o["source_kind"] == "user"
+                            && o["object"]["textbox"]["preset_identifier"] == *base
+                    }
+                })
+                .unwrap();
+            let object = format!("/slides/0/contents/{index}");
+            let textbox = format!("{object}/object/textbox");
+            let mut mutations = vec![
+                (
+                    format!("{textbox}/geometry/width_valid"),
+                    Value::Null,
+                    "explicit wrap width",
+                ),
+                (
+                    format!("{textbox}/geometry/height_valid"),
+                    json!(true),
+                    "natural height",
+                ),
+                (
+                    format!("{textbox}/geometry/size/width"),
+                    json!(0),
+                    "finite measured number geometry",
+                ),
+                (
+                    format!("{textbox}/text"),
+                    json!({"string":"1"}),
+                    "unexpected number field",
+                ),
+                (
+                    format!("{textbox}/text/paragraphs/0/contents/0"),
+                    json!({"slide_number":{}}),
+                    "unexpected number field",
+                ),
+                (
+                    format!("{textbox}/text/paragraphs/0/contents/0/run"),
+                    json!({"string":"1","field":"slide_number"}),
+                    "unexpected number field",
+                ),
+            ];
+            if automatic {
+                let character = &original
+                    .presets
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|p| p["properties"].get("character_fill").is_some())
+                    .unwrap()["identifier"];
+                mutations.extend([
+                    (format!("{object}/placeholder_info/defined/is_visible"), Value::Null, "explicit is_visible"),
+                    (format!("{object}/placeholder_info/defined/is_visible"), json!(false), "must be visible"),
+                    (format!("{textbox}/text/paragraphs/0"), json!({"style":{"alignment":"left"},"contents":[{"run":{"string":" / 3"}}]}), "textbox preset"),
+                    (format!("{textbox}/text/paragraphs/0/contents/0/run"), json!({"string":" / 3","style":{"preset_identifier":character}}), "textbox preset"),
+                ]);
+            } else {
+                mutations.push((
+                    format!("{textbox}/text/paragraphs/0/contents/0/run/string"),
+                    json!(""),
+                    "literal number cannot be empty",
+                ));
+            }
+            for (path, value, message) in mutations {
+                let mut package = KeyxPackage::read(&bytes)?;
+                *package.main.pointer_mut(&path).unwrap() = value;
+                let failure = package
+                    .assert_all_references_resolve()
+                    .expect_err("accepted invalid number")
+                    .to_string();
+                assert!(failure.contains(message), "{path}: {failure}");
+                assert!(failure.contains("main.json#/slides/0"), "{failure}");
+            }
+            let mut omitted = KeyxPackage::read(&bytes)?;
+            omitted.main["slides"][0]["contents"]
+                .as_array_mut()
+                .unwrap()
+                .remove(index);
+            omitted.assert_all_references_resolve()?;
+            let mut duplicate = KeyxPackage::read(&bytes)?;
+            duplicate.main["slides"][0]["contents"]
+                .as_array_mut()
+                .unwrap()
+                .push(contents[index].clone());
+            assert!(duplicate
+                .assert_all_references_resolve()
+                .unwrap_err()
+                .to_string()
+                .contains(if automatic {
+                    "already claimed"
+                } else {
+                    "unique"
+                }));
+            let other_form = if automatic {
+                crate::fixtures::NumberForm::Decorated
+            } else {
+                crate::fixtures::NumberForm::Total
+            };
+            let other_bytes = crate::fixtures::numbers_fixture(false, other_form)?
+                .output
+                .bytes;
+            let other = KeyxPackage::read(&other_bytes)?;
+            let additional = other.main["slides"][0]["contents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|o| {
+                    if automatic {
+                        o["source_kind"] == "user"
+                            && o["object"]["textbox"]["preset_identifier"] == *base
+                    } else {
+                        is_number(o)
+                    }
+                })
+                .unwrap()
+                .clone();
+            let mut both = KeyxPackage::read(&bytes)?;
+            both.main["slides"][0]["contents"]
+                .as_array_mut()
+                .unwrap()
+                .push(additional);
+            assert!(both
+                .assert_all_references_resolve()
+                .unwrap_err()
+                .to_string()
+                .contains("omit the automatic number"));
+        }
+        Ok(())
+    }
+}
