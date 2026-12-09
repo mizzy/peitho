@@ -46,6 +46,15 @@ const PPTX_MEASURE_JS: &str = include_str!("../../../packages/peitho-present/dis
 // An identity transform keeps absolute/fixed layout children anchored to the
 // slide even without page-number positioning, just as on the fitted surfaces.
 const UNSCALED_SLIDE_RULE: &str = ".peitho-slide { transform: scale(1); }";
+// Chrome dithers gradients in raster-tile coordinates, and tiles are laid out
+// from the origin of the composited layer they belong to (measured in software
+// raster: a 254 device-pixel pitch, which a 720px slide at 2x is not a multiple
+// of). In one document-wide layer the same background therefore has other
+// pixels on every page, and no two captures share a pixel hash (Issue #871). A
+// layer per canvas-sized wrap starts every slide's tiles at the slide's own
+// origin. It must be the clipping wrap, not the slide: content overflowing the
+// slide to the top or left moves a slide layer's origin (measured).
+const PPTX_SLIDE_LAYER_RULE: &str = ".peitho-slide-wrap { will-change: transform; }";
 const LINT_MEASURE_JS: &str = include_str!("lint_measure.js");
 const CODE_EMPHASIS_CSS: &str = include_str!("../assets/code-emphasis.css");
 const CODE_TITLE_CSS: &str = include_str!("../assets/code-title.css");
@@ -3037,6 +3046,7 @@ pub fn render_pptx_measure_document(
     html, body {{ margin: 0; padding: 0; }}
     body, .peitho-slide-wrap {{ width: {canvas_width}px; }}
     .peitho-slide-wrap {{ height: {canvas_height}px; overflow: hidden; }}
+    {PPTX_SLIDE_LAYER_RULE}
     {UNSCALED_SLIDE_RULE}
   </style>
 </head>
@@ -9444,6 +9454,7 @@ Paragraph after heading.
         let document =
             render_pptx_measure_document(&deck.check_stylesheet_imports_with(|_| true)).unwrap();
         assert!(document.contains(".peitho-slide { transform: scale(1); }"));
+        assert!(document.contains(".peitho-slide-wrap { will-change: transform; }"));
         let records = pptx_page_records(&document);
         assert_eq!(
             records[0]["slots"],
