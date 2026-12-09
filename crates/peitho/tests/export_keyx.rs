@@ -488,7 +488,7 @@ fn keyx_task13_number_probes() -> Result<(), Box<dyn Error>> {
 fn keyx_number_no_wrap_alignment_probes_append_after_slide_228() -> Result<(), Box<dyn Error>> {
     let bytes = fixtures::text_probe_package()?;
     let package = KeyxPackage::read(&bytes)?;
-    assert_eq!(package.slide_count(), 241);
+    assert_eq!(package.slide_count(), 242);
     let frozen = serde_json::to_vec(&package.main["slides"].as_array().unwrap()[..228])?;
     assert_eq!(
         Sha256::digest(&frozen)
@@ -532,7 +532,7 @@ fn keyx_number_override_probes_preserve_slides_1_through_222() -> Result<(), Box
     let before = KeyxPackage::read(&before_bytes)?;
     let bytes = fixtures::text_probe_package()?;
     let package = KeyxPackage::read(&bytes)?;
-    assert_eq!(package.slide_count(), 241);
+    assert_eq!(package.slide_count(), 242);
     assert_eq!(
         &package.main["slides"].as_array().unwrap()[..222],
         before.main["slides"].as_array().unwrap()
@@ -2042,7 +2042,7 @@ fn keyx_task10_picture_probes() -> Result<(), Box<dyn Error>> {
     let bytes = fixtures::text_probe_package()?;
     fixtures::retain("text-probe.keyx", &bytes)?;
     let package = KeyxPackage::read(&bytes)?;
-    assert_eq!(package.slide_count(), 241, "all number override probes");
+    assert_eq!(package.slide_count(), 242, "all number override probes");
     let stable_slides = serde_json::to_vec(&package.main["slides"].as_array().unwrap()[..159])?;
     assert_eq!(
         Sha256::digest(&stable_slides)
@@ -2233,7 +2233,7 @@ fn keyx_task10_picture_probes() -> Result<(), Box<dyn Error>> {
 fn keyx_review_picture_probes_follow_production_layout_samples() -> Result<(), Box<dyn Error>> {
     let bytes = fixtures::text_probe_package()?;
     let package = KeyxPackage::read(&bytes)?;
-    assert_eq!(package.slide_count(), 241);
+    assert_eq!(package.slide_count(), 242);
     package.validate_probe(&schema::load_pinned()?)?;
     let layout_for = |slide: &serde_json::Value| {
         package.main["theme"]["slide_layouts"]
@@ -3335,7 +3335,7 @@ fn keyx_picture_checker_rejects_mutations() -> Result<(), Box<dyn Error>> {
 fn keyx_task9_table_probes() -> Result<(), Box<dyn Error>> {
     let bytes = fixtures::text_probe_package()?;
     let package = KeyxPackage::read(&bytes)?;
-    assert_eq!(package.slide_count(), 241);
+    assert_eq!(package.slide_count(), 242);
     package.validate_probe(&schema::load_pinned()?)?;
     let original_bytes = fixtures::task8_text_probe_package()?;
     assert_eq!(
@@ -3503,7 +3503,7 @@ fn keyx_task9_table_padding_probes() -> Result<(), Box<dyn Error>> {
     let bytes = fixtures::text_probe_package()?;
     let package = KeyxPackage::read(&bytes)?;
     package.validate_probe(&schema::load_pinned()?)?;
-    assert_eq!((package.slide_count(), package.layout_count()), (241, 209));
+    assert_eq!((package.slide_count(), package.layout_count()), (242, 210));
     let mut prefix = package.main.clone();
     prefix["slides"].as_array_mut().unwrap().truncate(103);
     prefix["theme"]["slide_layouts"]
@@ -3701,7 +3701,7 @@ fn keyx_task9_table_content_probes() -> Result<(), Box<dyn Error>> {
     let bytes = fixtures::text_probe_package()?;
     let package = KeyxPackage::read(&bytes)?;
     package.validate_probe(&schema::load_pinned()?)?;
-    assert_eq!((package.slide_count(), package.layout_count()), (241, 209));
+    assert_eq!((package.slide_count(), package.layout_count()), (242, 210));
     let mut prefix = package.main.clone();
     prefix["slides"].as_array_mut().unwrap().truncate(111);
     prefix["theme"]["slide_layouts"]
@@ -3923,7 +3923,7 @@ fn keyx_task9_table_import_probes() -> Result<(), Box<dyn Error>> {
     let bytes = fixtures::text_probe_package()?;
     let package = KeyxPackage::read(&bytes)?;
     package.validate_probe(&schema::load_pinned()?)?;
-    assert_eq!((package.slide_count(), package.layout_count()), (241, 209));
+    assert_eq!((package.slide_count(), package.layout_count()), (242, 210));
     let mut prefix = package.main.clone();
     prefix["slides"].as_array_mut().unwrap().truncate(115);
     prefix["theme"]["slide_layouts"]
@@ -4204,7 +4204,7 @@ fn keyx_task9_table_rich_and_resize_probes() -> Result<(), Box<dyn Error>> {
     let bytes = fixtures::text_probe_package()?;
     let package = KeyxPackage::read(&bytes)?;
     package.validate_probe(&schema::load_pinned()?)?;
-    assert_eq!((package.slide_count(), package.layout_count()), (241, 209));
+    assert_eq!((package.slide_count(), package.layout_count()), (242, 210));
     let mut prefix = package.main.clone();
     prefix["slides"].as_array_mut().unwrap().truncate(121);
     prefix["theme"]["slide_layouts"]
@@ -4352,7 +4352,7 @@ fn keyx_task9_table_right_indent_probe() -> Result<(), Box<dyn Error>> {
     let bytes = fixtures::text_probe_package()?;
     let package = KeyxPackage::read(&bytes)?;
     package.validate_probe(&schema::load_pinned()?)?;
-    assert_eq!((package.slide_count(), package.layout_count()), (241, 209));
+    assert_eq!((package.slide_count(), package.layout_count()), (242, 210));
     let mut prefix = package.main.clone();
     prefix["slides"].as_array_mut().unwrap().truncate(127);
     prefix["theme"]["slide_layouts"]
@@ -6746,15 +6746,23 @@ fn keyx_script_probes_append_after_all_existing_slides() -> Result<(), Box<dyn E
 }
 
 #[test]
-fn keyx_neutral_probes_append_after_slide_239() -> Result<(), Box<dyn Error>> {
-    let before_bytes = fixtures::before_script_review_probes_package()?;
+fn keyx_neutral_and_rounded_decoration_probes_preserve_slides_1_through_241(
+) -> Result<(), Box<dyn Error>> {
+    let before_bytes = fixtures::before_rounded_decoration_probe_package()?;
+    assert_eq!(
+        Sha256::digest(&before_bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>(),
+        "d2911aa0146c73f2ad40aee4e21e846b51d0c1609f96fb80103e0f07b0fdb78f"
+    );
     let before = KeyxPackage::read(&before_bytes)?;
-    assert_eq!(before.slide_count(), 239);
+    assert_eq!(before.slide_count(), 241);
     let bytes = fixtures::text_probe_package()?;
     let package = KeyxPackage::read(&bytes)?;
-    assert_eq!(package.slide_count(), 241);
+    assert_eq!(package.slide_count(), 242);
     assert_eq!(
-        &package.main["slides"].as_array().unwrap()[..239],
+        &package.main["slides"].as_array().unwrap()[..241],
         before.main["slides"].as_array().unwrap()
     );
     assert_eq!(
@@ -6833,6 +6841,66 @@ fn keyx_neutral_probes_append_after_slide_239() -> Result<(), Box<dyn Error>> {
         )?;
         assert_eq!(paragraph["character_properties"]["font_name"], "Helvetica");
     }
+    let slide = &package.main["slides"][241];
+    assert_eq!(slide["identifier"], "rounded-code-decoration");
+    assert_eq!(
+        slide["layout"],
+        package.layout_named("rounded-code-decoration")?["identifier"]
+    );
+    let objects = slide["contents"].as_array().unwrap();
+    assert_eq!(
+        objects.len(),
+        3,
+        "outer box, decoration and native code text"
+    );
+    let outer = &objects[0]["object"]["shape"];
+    assert!(outer.is_object());
+    assert!(outer.get("path").is_none(), "outer box must stay square");
+    let decoration = &objects[1]["object"]["shape"];
+    assert_eq!(
+        decoration["geometry"],
+        json!({"position":{"x":60.75,"y":120.75},"size":{"width":298.5,"height":88.5}})
+    );
+    assert_eq!(
+        decoration["fill"]["color"]["rgba"],
+        json!({"color_space":"srgb","red":238.0/255.0,"green":242.0/255.0,"blue":247.0/255.0,"alpha":1.0})
+    );
+    assert_eq!(decoration["stroke"]["line"]["width"], 1.5);
+    assert_eq!(
+        decoration["stroke"]["line"]["color"]["rgba"],
+        json!({"color_space":"srgb","red":51.0/255.0,"green":85.0/255.0,"blue":119.0/255.0,"alpha":1.0})
+    );
+    // Read commands from the package independently of ShapeGeometry and ShapePath.
+    assert_eq!(package.shape_path_counts(241)?, [(10, 4)]);
+    let path: Vec<_> = decoration["path"]["bezier"]["path"]
+        .as_str()
+        .unwrap()
+        .split_whitespace()
+        .collect();
+    for arc in path.windows(3).filter(|tokens| tokens[0] == "A") {
+        for radius in &arc[1..] {
+            // CSS radius 16 minus half the 2px stroke, at 0.75pt/px.
+            assert!((radius.parse::<f64>()? - 11.25).abs() < 0.001);
+        }
+    }
+    let code = &objects[2]["object"]["textbox"];
+    assert!(code.is_object());
+    assert_eq!(code["geometry"]["position"], json!({"x":72.0,"y":90.0}));
+    let paragraphs = code["text"]["paragraphs"].as_array().unwrap();
+    assert_eq!(paragraphs.len(), 2);
+    for (paragraph, expected) in paragraphs.iter().zip([
+        "example.rs",
+        "let answer = 42;\u{2028}println!(\"{answer}\");",
+    ]) {
+        assert_eq!(
+            package
+                .styled_runs(paragraph)?
+                .iter()
+                .map(|(text, _)| text.as_str())
+                .collect::<String>(),
+            expected
+        );
+    }
     package.validate_probe(&schema::load_pinned()?)?;
     let digest = Sha256::digest(&bytes)
         .iter()
@@ -6840,7 +6908,7 @@ fn keyx_neutral_probes_append_after_slide_239() -> Result<(), Box<dyn Error>> {
         .collect::<String>();
     assert_eq!(
         digest,
-        "d2911aa0146c73f2ad40aee4e21e846b51d0c1609f96fb80103e0f07b0fdb78f"
+        "0d51fb4617c863a4c1812315e9f0ffc9d6af037026a1839ce9c1f058d3861407"
     );
     println!(
         "text-probe.keyx: {} slides, sha256 {digest}",
@@ -7529,7 +7597,7 @@ fn keyx_text_property_probe() -> Result<(), Box<dyn Error>> {
             .collect::<String>(),
         "852f8b7cd4d4e42e7e27a6aa3366339e86f5bc453dea02387d2efd87b1bcc20f"
     );
-    assert_eq!((package.layout_count(), package.slide_count()), (209, 241));
+    assert_eq!((package.layout_count(), package.slide_count()), (210, 242));
     let mut texts = std::collections::BTreeSet::new();
     for (index, name) in [
         "baseline",

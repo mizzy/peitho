@@ -450,7 +450,7 @@ On copies of both packages:
 
 ## East Asian typeface (Issue #867)
 
-Slides 231–239 of `text-probe.keyx` pair Helvetica with Hiragino Mincho ProN.
+Slides 231–241 of `text-probe.keyx` pair Helvetica with Hiragino Mincho ProN.
 
 1. Export the slide images of a scratch copy and close it without saving.
 2. On slides 231–237 and 239 the characters `日本語` (and `頁` in the page
@@ -458,6 +458,10 @@ Slides 231–239 of `text-probe.keyx` pair Helvetica with Hiragino Mincho ProN.
    238, whose pair is equal, shows Keynote's gothic fallback for `日本語`.
 3. On slide 233 the link underline is continuous across the three stretches;
    on slide 236 the code highlight is continuous.
+4. Slide 240 (`葛` + U+E0100) is Mincho throughout with no stray glyph or gap;
+   slide 241 is the same text with an equal pair, in the gothic fallback.
+5. Slide 242: the inner box of the titled code block has rounded corners, a
+   pale fill and a 2 px border, and sits behind the code text.
 
 ## Run record
 
@@ -813,12 +817,14 @@ SHA-256 `016ccdf6f7b79b7db1bb0c3a7ba62be329f304feacdcd9a6ea6002582c4bb64c`,
 ### East Asian typeface (Issue #867)
 
 2026-12-09, macOS 27.2.1, Keynote 16.0, Japanese UI. `text-probe.keyx`
-SHA-256 `48f67ac1ee51424d35b66298a8bec0bec38a1a9e7ba2265a35aebabc427994c2`
-(239 slides).
+SHA-256 `0d51fb4617c863a4c1812315e9f0ffc9d6af037026a1839ce9c1f058d3861407`
+(242 slides). Slides 231–239 were first read from an earlier build
+(`48f67ac1…`, 239 slides); they are byte-identical in this one.
 
-- The scratch copy opened with 239 slides; images were exported and the
+- The scratch copy opened with 242 slides; images were exported and the
   document closed without saving.
-- Steps 2 and 3 passed as written. In the bold italic run of slide 232 the
-  Mincho stretch is bold and upright.
+- Steps 2–5 passed as written. In the bold italic run of slide 232 the
+  Mincho stretch is bold and upright. On slide 240 the variant selected by
+  U+E0100 could not be told from the plain glyph at 1 px per point.
 - Reading `font of character` through the scripting interface fails, so the
   faces were judged from the images only.

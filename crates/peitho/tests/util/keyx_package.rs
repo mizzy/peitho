@@ -694,6 +694,38 @@ impl KeyxPackage {
         &self.entries["main.json"]
     }
 
+    /// Count SVG commands in serialized native shapes without consulting the emitter.
+    pub fn shape_path_counts(&self, slide_index: usize) -> Result<Vec<(usize, usize)>> {
+        let at = format!("main.json#/slides/{slide_index}/contents");
+        let objects = self.main["slides"][slide_index]["contents"]
+            .as_array()
+            .ok_or_else(|| error(&at, "missing slide contents"))?;
+        let mut counts = Vec::new();
+        for (index, object) in objects.iter().enumerate() {
+            let Some(path) = object.pointer("/object/shape/path") else {
+                continue;
+            };
+            let path = path
+                .pointer("/bezier/path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    error(
+                        &format!("{at}/{index}/object/shape/path"),
+                        "missing SVG path",
+                    )
+                })?;
+            let commands: Vec<_> = path
+                .split_whitespace()
+                .filter(|token| token.len() == 1 && token.as_bytes()[0].is_ascii_alphabetic())
+                .collect();
+            counts.push((
+                commands.len(),
+                commands.iter().filter(|&&c| c == "A").count(),
+            ));
+        }
+        Ok(counts)
+    }
+
     /// Independently resolve the paragraph chain and character delta, so tests
     /// compare what the reader inherits rather than only checking sparse keys.
     pub fn effective_characters(&self, name: &str) -> Result<Value> {

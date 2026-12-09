@@ -1461,6 +1461,75 @@ pub fn text_probe_package() -> Result<Vec<u8>> {
         std::sync::OnceLock::new();
     BYTES
         .get_or_init(|| {
+            before_rounded_decoration_probe_package()
+                .and_then(|bytes| append_rounded_decoration_probe(&bytes))
+                .map_err(|e| e.to_string())
+        })
+        .clone()
+        .map_err(Into::into)
+}
+
+fn append_rounded_decoration_probe(bytes: &[u8]) -> Result<Vec<u8>> {
+    use crate::source_support as m;
+    use peitho_core::keyx::test_support::edit_probe_json;
+
+    let name = "rounded-code-decoration";
+    let source = "<!-- {\"key\":\"rounded-code-decoration\"} -->\n```rust title=example.rs\nlet answer = 42;\nprintln!(\"{answer}\");\n```\n";
+    let layout = r#"<section><slot name="code" accepts="code" arity="1"></slot></section>"#;
+    let mut title = m::paragraph("example.rs");
+    title["spaceBeforePx"] = json!(16);
+    title["linePitchPx"] = json!(24);
+    let mut body = m::paragraph("let answer = 42;\nprintln!(\"{answer}\");");
+    body["spaceBeforePx"] = json!(32);
+    body["linePitchPx"] = json!(32);
+    let mut code = m::fragment("code:0", json!({"kind":"text","paragraphs":[title,body]}));
+    for paragraph in code["content"]["paragraphs"].as_array_mut().unwrap() {
+        for run in paragraph["runs"].as_array_mut().unwrap() {
+            run["style"]["fontFamily"] = json!("Courier");
+            run["style"]["sizePx"] = json!(20);
+        }
+    }
+    code["rect"] = json!({"x":64,"y":104,"w":432,"h":192});
+    code["box"] = json!({"fill":m::color(255,255,255,1.0),
+        "border":{"color":m::color(51,85,119,1.0),"widthPx":1.0},
+        "radiusPx":0.0,"ownership":"shape"});
+    code["decorations"] = json!([{"rect":{"x":80,"y":160,"w":400,"h":120},
+        "fill":m::color(238,242,247,1.0),
+        "border":{"color":m::color(51,85,119,1.0),"widthPx":2.0},"radiusPx":16.0}]);
+    let mut slot = m::slot("code", vec![code]);
+    slot["frame"] = json!({"x":96,"y":120,"w":368,"h":144});
+    let page = json!({"key":name,"step":0,"rootStyle":m::root_style(),"pageNumber":null,
+        "slots":[slot]});
+    let production = KeyxPackage::read(
+        &text_package_from_measurement(source, &[(name, layout)], vec![page])?.bytes,
+    )?;
+    edit_probe_json(bytes, |main, presets| {
+        let mut slide = production.main["slides"][0].clone();
+        let mut layout = production.layout_named(name)?.clone();
+        let identifier = format!("text-probe-{name}");
+        for value in [&mut slide, &mut layout] {
+            import_presets(value, &production, presets, "text-probe-rounded-code-")?;
+        }
+        layout["identifier"] = json!(identifier);
+        layout["background"] = json!({"standard":{"color":{"rgba":{
+            "color_space":"srgb","red":1.0,"green":1.0,"blue":1.0,"alpha":1.0
+        }}}});
+        slide["identifier"] = json!(name);
+        slide["layout"] = json!(identifier);
+        main["theme"]["slide_layouts"]
+            .as_array_mut()
+            .unwrap()
+            .push(layout);
+        main["slides"].as_array_mut().unwrap().push(slide);
+        Ok(())
+    })
+}
+
+pub fn before_rounded_decoration_probe_package() -> Result<Vec<u8>> {
+    static BYTES: std::sync::OnceLock<std::result::Result<Vec<u8>, String>> =
+        std::sync::OnceLock::new();
+    BYTES
+        .get_or_init(|| {
             before_script_review_probes_package()
                 .and_then(|bytes| scripts::append_script_review_probes(&bytes))
                 .map_err(|e| e.to_string())
@@ -1545,13 +1614,13 @@ pub fn task11_complete_text_probe_package() -> Result<Vec<u8>> {
 
 /// Keep the repeatability assertion independent of the shared per-test cache.
 pub fn text_probe_package_uncached() -> Result<Vec<u8>> {
-    scripts::append_script_review_probes(&scripts::append_script_probes(
-        &numbers::append_number_alignment_probes(&numbers::append_number_override_probes(
-            &numbers::append_number_probes(&notes::append_note_separator_probes(
-                &notes::append_default_note_style_probes(&notes::append_note_probes(
-                    &backgrounds::append_background_probes(
+    append_rounded_decoration_probe(&scripts::append_script_review_probes(
+        &scripts::append_script_probes(&numbers::append_number_alignment_probes(
+            &numbers::append_number_override_probes(&numbers::append_number_probes(
+                &notes::append_note_separator_probes(&notes::append_default_note_style_probes(
+                    &notes::append_note_probes(&backgrounds::append_background_probes(
                         &task10_complete_text_probe_package_uncached()?,
-                    )?,
+                    )?)?,
                 )?)?,
             )?)?,
         )?)?,
