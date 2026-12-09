@@ -4221,60 +4221,91 @@ const descendantFillStyle = (radius: number): Record<string, string> => ({
     [`border${corner}Radius`, `${radius}px`]))
 });
 
-it.each([0, 12])("keeps main's table-row fill ownership for radius %spx", async radius => {
-  const browser = layout();
-  const slide = fixture('<table data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">'
-    + '<tbody><tr><td>Cell</td></tr></tbody></table>');
-  browser.boxes.set(slide, rect(100, 200, 1280, 720));
-  const row = slide.querySelector("tr")!;
-  browser.styles.set(row, { ...descendantFillStyle(radius), display: "table-row" });
-  const api = await captureApi();
-  const measurement: PptxMeasurement = JSON.parse(await api.measurePptx(document));
-  const fragment = measurement.pages[0].slots[0].fragments[0];
-  expect(fragment.content.kind).toBe("table");
-  expect(fragment.decorations).toEqual(radius === 0 ? [{
-    rect: { x: 10, y: 20, w: 200, h: 30 }, fill: { r: 255, g: 255, b: 0, a: 1 }, border: null, radiusPx: 0
-  }] : []);
-  const background = JSON.parse(api.preparePptxBackground(document, { key: "intro", step: 3 }));
-  expect(background.diagnostics).toEqual(radius === 0 ? [] : [
-    { key: "intro", step: 3, slot: "body", fragment: "body:0", kind: "radius" }
-  ]);
-  expect(row.style.backgroundColor).toBe(radius === 0 ? "transparent" : "rgb(255, 255, 0)");
-});
+type DescendantDisplayCase = {
+  name: string; display: string; rounded: boolean; square?: boolean;
+  context?: "row" | "list"; codeLine?: boolean; style?: Record<string, string>;
+};
+const descendantDisplayCases: DescendantDisplayCase[] = [
+  { name: "block", display: "block", rounded: true },
+  { name: "flow-root", display: "flow-root", rounded: true },
+  { name: "list-item", display: "list-item", rounded: true },
+  { name: "flex", display: "flex", rounded: true },
+  { name: "grid", display: "grid", rounded: true },
+  { name: "inline", display: "inline", rounded: false, square: false },
+  { name: "inline-block", display: "inline-block", rounded: false, square: false },
+  { name: "inline-flex", display: "inline-flex", rounded: false },
+  { name: "inline-grid", display: "inline-grid", rounded: false },
+  { name: "inline-table", display: "inline-table", rounded: false },
+  { name: "ruby", display: "ruby", rounded: false },
+  { name: "ruby-base", display: "ruby-base", rounded: false },
+  { name: "ruby-text", display: "ruby-text", rounded: false },
+  { name: "ruby-base-container", display: "ruby-base-container", rounded: false },
+  { name: "ruby-text-container", display: "ruby-text-container", rounded: false },
+  { name: "code-line inline-block", display: "inline-block", codeLine: true, rounded: false },
+  { name: "collapsed table", display: "table", style: { borderCollapse: "collapse" }, rounded: false },
+  { name: "table-cell", display: "table-cell", rounded: false },
+  { name: "table-caption", display: "table-caption", rounded: false },
+  { name: "table-row", display: "table-row", rounded: false },
+  { name: "table-row-group", display: "table-row-group", rounded: false },
+  { name: "table-header-group", display: "table-header-group", rounded: false },
+  { name: "table-footer-group", display: "table-footer-group", rounded: false },
+  { name: "table-column", display: "table-column", rounded: false },
+  { name: "table-column-group", display: "table-column-group", rounded: false },
+  { name: "tr table-row", display: "table-row", context: "row", rounded: false },
+  { name: "li list-item", display: "list-item", context: "list", rounded: true },
+];
 
-it.each(["table-row", "table-row-group", "table-header-group", "table-footer-group", "table-column", "table-column-group"]
-  .flatMap(display => [0, 12].map(radius => ({ display, radius }))))(
-  "uses computed $display for a div's radius-$radius decoration", async ({ display, radius }) => {
+it.each(descendantDisplayCases.flatMap(input => [0, 12].map(radius => ({ ...input, radius }))))(
+  "keeps the scoped decoration ownership for $name with radius $radius", async input => {
     const browser = layout();
-    const slide = fixture('<div data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">'
-      + '<div class="paint"></div><p>Text</p></div>');
+    const html = input.context === "row"
+      ? '<table data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">'
+        + '<tbody><tr class="paint"><td>Cell</td></tr></tbody></table>'
+      : input.context === "list"
+        ? '<ul data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0"><li class="paint">Item</li></ul>'
+        : '<div data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">'
+          + '<div class="paint"></div><p>Text</p></div>';
+    const slide = fixture(html);
     browser.boxes.set(slide, rect(100, 200, 1280, 720));
-    browser.styles.set(slide.querySelector(".paint")!, { ...descendantFillStyle(radius), display });
-    const fragment = (await measured()).pages[0].slots[0].fragments[0];
-    expect(fragment.content.kind).toBe("text");
-    expect(fragment.decorations).toEqual(radius === 0 ? [{
-      rect: { x: 10, y: 20, w: 200, h: 30 }, fill: { r: 255, g: 255, b: 0, a: 1 }, border: null, radiusPx: 0
+    const paint = slide.querySelector<HTMLElement>(".paint")!;
+    if (input.codeLine) paint.classList.add("code-line");
+    browser.styles.set(paint, { ...descendantFillStyle(input.radius), display: input.display,
+      listStyleType: "none", ...input.style });
+    const api = await captureApi();
+    const measurement: PptxMeasurement = JSON.parse(await api.measurePptx(document));
+    const fragment = measurement.pages[0].slots[0].fragments[0];
+    const native = input.radius === 0 ? input.square !== false : input.rounded;
+    expect(fragment.content.kind).toBe(input.context === "row" ? "table" : "text");
+    expect(fragment.decorations).toEqual(native ? [{
+      rect: { x: 10, y: 20, w: 200, h: 30 }, fill: { r: 255, g: 255, b: 0, a: 1 }, border: null, radiusPx: input.radius
     }] : []);
+    const background = JSON.parse(api.preparePptxBackground(document, { key: "intro", step: 3 }));
+    expect(background.diagnostics).toEqual(native ? [] : [{
+      key: "intro", step: 3, slot: "body", fragment: "body:0", kind: input.radius === 0 ? "fill" : "radius"
+    }]);
+    expect(paint.style.backgroundColor).toBe(native ? "transparent" : "rgb(255, 255, 0)");
   }
 );
 
-it("transfers a rounded list-item descendant fill with its radius", async () => {
+it.each([0, 12])("transfers each painted root of a multi-root fragment with radius %spx", async radius => {
   const browser = layout();
-  const slide = fixture('<ul data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">'
-    + '<li>Item</li></ul>');
+  const slide = fixture('<div data-peitho-slot="body" data-peitho-accepts="blocks">'
+    + '<p data-peitho-frag="body:0">First</p><p data-peitho-frag="body:0">Second</p></div>');
   browser.boxes.set(slide, rect(100, 200, 1280, 720));
-  const item = slide.querySelector("li")!;
-  browser.styles.set(item, { ...descendantFillStyle(12), display: "list-item" });
+  for (const [index, root] of Array.from(slide.querySelectorAll("p")).entries()) {
+    browser.boxes.set(root, rect(110, 220 + index * 40, 200, 30));
+    browser.styles.set(root, { ...descendantFillStyle(radius), display: "block" });
+  }
   const api = await captureApi();
   const measurement: PptxMeasurement = JSON.parse(await api.measurePptx(document));
-  const fragment = measurement.pages[0].slots[0].fragments[0];
-  expect(fragment.content.kind).toBe("text");
-  expect(fragment.decorations).toEqual([{
-    rect: { x: 10, y: 20, w: 200, h: 30 }, fill: { r: 255, g: 255, b: 0, a: 1 }, border: null, radiusPx: 12
-  }]);
+  const fragments = measurement.pages[0].slots[0].fragments;
+  expect(fragments).toHaveLength(1);
+  expect(fragments[0].content.kind).toBe("text");
+  expect(fragments[0].decorations).toEqual([20, 60].map(y => ({
+    rect: { x: 10, y, w: 200, h: 30 }, fill: { r: 255, g: 255, b: 0, a: 1 }, border: null, radiusPx: radius
+  })));
   const background = JSON.parse(api.preparePptxBackground(document, { key: "intro", step: 3 }));
   expect(background.diagnostics).toEqual([]);
-  expect(item.style.backgroundColor).toBe("transparent");
 });
 
 it("transfers solid blockquote bars and code-line bands separately from the fragment box", async () => {
@@ -7041,6 +7072,9 @@ it.each(mainMeasurementCases)("matches recorded main measurement: $name", async 
   };
   if (frozenReason[input.name]) expect(result.pages[0].slots[0].raster?.reasons[0].reason.kind).toBe(frozenReason[input.name]);
   if (input.name === "tour-container-code-border") {
+    expect(window.getComputedStyle(slide.querySelector("pre")!).display).toBe("block");
+    expect(result.pages[0].slots[0].fragments[1].decorations).toHaveLength(1);
+    expect(result.pages[0].slots[0].fragments[1].decorations[0].radiusPx).toBe(12);
     const api = await import("../src/pptxMeasure");
     const background = JSON.parse(api.preparePptxBackground(document, { key: "intro", step: 3 }));
     expect(background.diagnostics).toEqual([]);

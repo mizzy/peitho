@@ -14,9 +14,11 @@ edited in PowerPoint.
 
 ## Decision
 
-A block-level descendant box that `box()` already classifies as
-shape-owned is transferred whatever its uniform radius is. The radius rides
-the wire and the shape is emitted with the same geometry rules as a root box.
+A descendant box that `box()` already classifies as shape-owned transfers a
+positive uniform radius only when its computed display is `block`, `flow-root`,
+`list-item`, `flex` or `grid`. All other displays retain the radius-0 rule;
+existing inline and table-cell exclusions still apply. The radius rides the
+wire and the shape is emitted with the same geometry rules as a root box.
 
 Out of scope (unchanged): inline boxes (run highlights), table cells,
 non-uniform radii, and every box `box()` classifies as background-owned.
@@ -85,15 +87,20 @@ non-uniform radii, and every box `box()` classifies as background-owned.
 
 - `ShapeGeometry::Rect` is chosen when the radius is 0 after the px→EMU
   conversion (the rule `box_shape` applied), not when the CSS value is 0.
-- Table-internal elements keep the radius-0 decoration rule, selected by
-  computed display: `table-row`, `table-row-group`, `table-header-group`,
-  `table-footer-group`, `table-column` and `table-column-group`. Browsers ignore
-  their authored radius; rounded fills retain their background paint and note.
+- Rounded descendant boxes transfer only for computed displays `block`,
+  `flow-root`, `list-item`, `flex` and `grid`. Every other display keeps the
+  radius-0 rule and existing exclusions: its radius does not apply or is not
+  measured by this exporter.
+- Beyond titled code blocks, rounded `li`, block, flex and grid descendant
+  fills are native. Each painted root of a multi-root fragment is handled as
+  a decoration and may now be rounded under the same display rule. Transferred
+  boxes lose their retained `radius` / `border` notes.
 - Shape geometry clamps the radius in px to `radius_px.min(rect.w + rect.h)`
   using the measured box rect before any radius-to-EMU conversion. The bound
   preserves the stroke-centreline clamp and Rect/RoundRect decision while
-  allowing huge authored radii to form pills. Without a rect, validation stays
-  unchanged.
+  allowing huge authored radii to form pills. A root box with a huge radius
+  that previously caused a derivation error now becomes a pill. Without a rect,
+  validation stays unchanged.
 - The frozen `tour-container-code-border` case (peitho-tour's fenced code
   inside a blockquote) now gets a native rounded decoration and loses its
   retained-border note.

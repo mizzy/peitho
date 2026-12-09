@@ -2566,15 +2566,8 @@ var PeithoPptxMeasure = (() => {
         const marker = this.codeMarker(element);
         const rect = this.rect(element);
         const inline = style.display === "inline" || style.display === "inline-block" && !element.matches(".code-line");
-        const tableInternal = [
-          "table-row",
-          "table-row-group",
-          "table-header-group",
-          "table-footer-group",
-          "table-column",
-          "table-column-group"
-        ].includes(style.display);
-        if (!this.affected(element) && !inline && !element.matches("td,th") && (!tableInternal || box.radiusPx === 0) && (box.ownership === "shape" || marker !== null)) {
+        const allowedRadius = box.radiusPx === 0 || ["block", "flow-root", "list-item", "flex", "grid"].includes(style.display);
+        if (!this.affected(element) && !inline && !element.matches("td,th") && allowedRadius && (box.ownership === "shape" || marker !== null)) {
           if (element !== ownRoot && (box.fill || box.border)) push(
             { rect, fill: box.fill, border: box.border, radiusPx: box.radiusPx },
             element,
