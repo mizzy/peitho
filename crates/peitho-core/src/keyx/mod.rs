@@ -5,6 +5,9 @@
 
 mod diagnostic;
 
+#[cfg_attr(not(feature = "keyx-test-support"), allow(dead_code))]
+mod media;
+
 // Remove these dead-code allowances when the export command uses these modules.
 #[cfg_attr(not(feature = "keyx-test-support"), allow(dead_code))]
 mod layout;

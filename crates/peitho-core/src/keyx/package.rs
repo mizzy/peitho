@@ -10,12 +10,13 @@ use std::{
 use serde::{Serialize, Serializer};
 use zip::{write::SimpleFileOptions, CompressionMethod, DateTime, ZipWriter};
 
+use super::media::{AnimationLoop, Media};
 use super::model::{
-    CanvasObject, CharacterDelta, Fill, FramePt, Image, ImageFill, ImageTechnique,
-    IndirectResource, InvalidValue, ListStyle, Manifest, PaintShape, ParagraphStyle,
-    PlaceholderDefinition, PlaceholderInfo, PlaceholderKind, Presentation, Property, Resource,
-    SizePt, Slide, SlideBackground, SlideLayout, SlideObject, SourceKind, Stroke, Text,
-    TextFramePt, TextLayout, Textbox, Theme,
+    CanvasObject, CharacterDelta, Fill, FramePt, ImageFill, ImageTechnique, IndirectResource,
+    InvalidValue, ListStyle, Manifest, PaintShape, ParagraphStyle, Picture, PlaceholderDefinition,
+    PlaceholderInfo, PlaceholderKind, Presentation, Property, Resource, SizePt, Slide,
+    SlideBackground, SlideLayout, SlideObject, SourceKind, Stroke, Text, TextFramePt, TextLayout,
+    Textbox, Theme,
 };
 
 // Invariance prevents a handle from being coerced to a nested package's brand.
@@ -67,11 +68,67 @@ impl MediaKind {
     }
 }
 
+impl From<crate::pptx::package::MediaKind> for MediaKind {
+    fn from(kind: crate::pptx::package::MediaKind) -> Self {
+        match kind {
+            crate::pptx::package::MediaKind::Png => Self::Png,
+            crate::pptx::package::MediaKind::Jpeg => Self::Jpeg,
+            crate::pptx::package::MediaKind::Gif => Self::Gif,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct DataRef<'package> {
     index: usize,
     kind: MediaKind,
+    media: Media,
     brand: Brand<'package>,
+}
+
+/// Registered still media, including single-frame GIF and PNG resources.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ImageRef<'package>(DataRef<'package>);
+
+/// Only media classified as animated at registration can reach Movie.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct AnimatedRef<'package> {
+    data: DataRef<'package>,
+    looping: AnimationLoop,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum PictureRef<'package> {
+    Still(ImageRef<'package>),
+    Animated(AnimatedRef<'package>),
+}
+
+impl<'package> DataRef<'package> {
+    pub(super) fn picture(self) -> PictureRef<'package> {
+        match self.media {
+            Media::Still => PictureRef::Still(ImageRef(self)),
+            Media::Animated(looping) => PictureRef::Animated(AnimatedRef {
+                data: self,
+                looping,
+            }),
+        }
+    }
+}
+
+impl<'package> AnimatedRef<'package> {
+    pub(super) fn data(self) -> DataRef<'package> {
+        self.data
+    }
+
+    pub(super) fn looping(self) -> AnimationLoop {
+        self.looping
+    }
+}
+
+impl<'package> ImageRef<'package> {
+    pub(super) fn data(self) -> DataRef<'package> {
+        self.0
+    }
 }
 
 struct RegisteredData<'package> {
@@ -281,8 +338,10 @@ impl<'package> Registrations<'package> {
     }
 
     /// Register one resource per (media kind, byte sequence).
-    /// Image validation belongs to the picture emitter.
+    /// The sealed input already validated its media kind; never sniff it again.
     pub fn add_data_resource(&mut self, kind: MediaKind, bytes: Vec<u8>) -> DataRef<'package> {
+        // Reuse the typed frame fact too: layout samples, repeated pictures
+        // and later slides must never walk the same media bytes again.
         if let Some(existing) = self
             .data
             .iter()
@@ -293,6 +352,7 @@ impl<'package> Registrations<'package> {
         let reference = DataRef {
             index: self.data.len(),
             kind,
+            media: Media::classify(kind, &bytes),
             brand: PhantomData,
         };
         self.data.push(RegisteredData { reference, bytes });
@@ -406,22 +466,13 @@ impl<'package> Package<'package> {
         )
     }
 
-    pub(super) fn add_image_placeholder(
+    pub(super) fn add_picture_placeholder(
         &mut self,
         layout: LayoutRef<'package>,
-        frame: FramePt,
-        data: DataRef<'package>,
+        picture: Picture<'package>,
         info: PlaceholderInfo,
     ) -> Result<PlaceholderRef<'package>, PackageError> {
-        self.add_placeholder(
-            layout,
-            info,
-            CanvasObject::Image(Image {
-                geometry: frame,
-                resource: Resource::Indirect(IndirectResource { filename: data }),
-                is_placeholder: true,
-            }),
-        )
+        self.add_placeholder(layout, info, picture.into_placeholder().into_object())
     }
 
     fn add_placeholder(
@@ -663,25 +714,6 @@ impl<'package> SlideWriter<'_, 'package> {
         Ok(())
     }
 
-    pub(super) fn fill_image(
-        &mut self,
-        placeholder: PlaceholderRef<'package>,
-        frame: Option<FramePt>,
-        data: DataRef<'package>,
-    ) -> Result<(), PackageError> {
-        let mut object = self.placeholder(placeholder)?;
-        let CanvasObject::Image(image) = &mut object.object else {
-            return Err(PackageError::WrongPlaceholderKind);
-        };
-        image.resource = Resource::Indirect(IndirectResource { filename: data });
-        if let Some(frame) = frame {
-            image.geometry = frame;
-        }
-        self.slide.contents.push(object);
-        self.filled_placeholders.insert(placeholder.index);
-        Ok(())
-    }
-
     pub(super) fn add_textbox(&mut self, frame: FramePt, text: Text<'package>) {
         self.slide.contents.push(SlideObject {
             source_kind: SourceKind::User,
@@ -702,14 +734,28 @@ impl<'package> SlideWriter<'_, 'package> {
         });
     }
 
-    pub(super) fn add_image(&mut self, frame: FramePt, data: DataRef<'package>) {
+    pub(super) fn fill_picture(
+        &mut self,
+        placeholder: PlaceholderRef<'package>,
+        picture: Picture<'package>,
+    ) -> Result<(), PackageError> {
+        let mut object = self.placeholder(placeholder)?;
+        if !matches!(
+            object.object,
+            CanvasObject::Image(_) | CanvasObject::Movie(_)
+        ) {
+            return Err(PackageError::WrongPlaceholderKind);
+        }
+        object.object = picture.into_placeholder().into_object();
+        self.slide.contents.push(object);
+        self.filled_placeholders.insert(placeholder.index);
+        Ok(())
+    }
+
+    pub(super) fn add_picture(&mut self, picture: Picture<'package>) {
         self.slide.contents.push(SlideObject {
             source_kind: SourceKind::User,
-            object: CanvasObject::Image(Image {
-                geometry: frame,
-                resource: Resource::Indirect(IndirectResource { filename: data }),
-                is_placeholder: false,
-            }),
+            object: picture.into_object(),
             placeholder_info: None,
         });
     }
@@ -921,23 +967,23 @@ mod tests {
         Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
             let first = p.add_layout("first").unwrap();
             let second = p.add_layout("second").unwrap();
-            let data = p.add_data_resource(MediaKind::Png, Vec::new());
+            let data = p.add_data_resource(MediaKind::Png, Vec::new()).picture();
             let frame = FramePt::new(10.0, 20.0, 30.0, 40.0).unwrap();
+            let picture = || Picture::new(frame, data);
             let image = p
-                .add_image_placeholder(first, frame, data, PlaceholderInfo::Tagged("image".into()))
+                .add_picture_placeholder(first, picture(), PlaceholderInfo::Tagged("image".into()))
                 .unwrap();
             assert!(matches!(
-                p.add_image_placeholder(
+                p.add_picture_placeholder(
                     first,
-                    frame,
-                    data,
+                    picture(),
                     PlaceholderInfo::Tagged("image".into())
                 ),
                 Err(PackageError::DuplicatePlaceholder)
             ));
             let mut foreign = p.add_slide(second).unwrap();
             assert!(matches!(
-                foreign.fill_image(image, None, data),
+                foreign.fill_picture(image, picture()),
                 Err(PackageError::ForeignLayoutPlaceholder)
             ));
             assert!(foreign.slide.contents.is_empty());
@@ -947,9 +993,9 @@ mod tests {
                 Err(PackageError::WrongPlaceholderKind)
             ));
             assert!(own.slide.contents.is_empty());
-            own.fill_image(image, None, data).unwrap();
+            own.fill_picture(image, picture()).unwrap();
             assert!(matches!(
-                own.fill_image(image, None, data),
+                own.fill_picture(image, picture()),
                 Err(PackageError::PlaceholderAlreadyFilled)
             ));
             assert_eq!(own.slide.contents.len(), 1);

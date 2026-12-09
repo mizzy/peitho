@@ -3,18 +3,19 @@
 use std::{fmt, sync::Arc};
 
 use crate::pptx::{
-    design::{DesignInput, LayoutId, Name, PlaceholderContent, PngBytes, Rect},
-    layout::PageOverrides,
+    design::{DesignInput, LayoutId, Name, PlaceholderContent, Rect},
+    layout::{ContentOverrides, PageOverrides, PicturePlacement},
     measure::MeasurementLocation,
     ImageBytes, NativeImage,
 };
 
 use super::{
     model::{
-        FramePt, InvalidValue, PlaceholderDefinition, PlaceholderInfo, PlaceholderKind, SizePt,
+        FramePt, InvalidValue, Picture, PlaceholderDefinition, PlaceholderInfo, PlaceholderKind,
+        SizePt,
     },
-    package::{DataRef, LayoutRef, MediaKind, Package, PackageError, PlaceholderRef},
-    slide::{DeckEmitter, Emission, PageScope},
+    package::{LayoutRef, MediaKind, Package, PackageError, PlaceholderRef},
+    slide::{DeckEmitter, Emission},
     text::{points_from_emu, TextPresets},
 };
 
@@ -26,8 +27,6 @@ type EmissionPage<'layout, 'input, 'package> = (
 /// Compose package construction and diagnostics around one sealed input.
 pub(super) fn emit<'input, E>(
     images: &'input ImageBytes,
-    image: &PngBytes,
-    scope: PageScope,
     emit: impl for<'package, 'layout> FnOnce(
         DeckEmitter<'input, 'package>,
         &mut dyn ExactSizeIterator<Item = EmissionPage<'layout, 'input, 'package>>,
@@ -44,8 +43,11 @@ where
             f64::from(size.height()) / 12700.0,
         )?,
         |mut package| {
-            let image = package.add_data_resource(MediaKind::Png, image.as_slice().to_vec());
-            let layouts = LayoutBindings::register(&mut package, input.design(), image)?;
+            let layouts = LayoutBindings::register(
+                &mut package,
+                input.design(),
+                &input.pages().collect::<Vec<_>>(),
+            )?;
             let mut pages = input.pages().map(|(source, page)| {
                 // Both IDs and registrations originate in this sealed input;
                 // callers can only observe the already-bound pair.
@@ -56,7 +58,7 @@ where
                     .expect("the sealed input's layout was registered");
                 (layout, page)
             });
-            emit(DeckEmitter::new(package, input.design(), scope), &mut pages)
+            emit(DeckEmitter::new(package, input.design()), &mut pages)
         },
     )?;
     Ok((
@@ -88,7 +90,7 @@ impl std::error::Error for LayoutError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Package(error) => Some(error),
-            _ => None,
+            Self::MissingPlaceholder { .. } => None,
         }
     }
 }
@@ -111,16 +113,17 @@ struct LayoutBindings<'package> {
 
 pub(super) struct BoundLayout<'package> {
     reference: LayoutRef<'package>,
-    placeholders: Vec<(Name, PlaceholderRef<'package>)>,
+    placeholders: Vec<(Name, PlaceholderRef<'package>, FramePt)>,
     text_presets: Vec<(Name, PlaceholderRef<'package>, TextPresets<'package>)>,
 }
 
 impl<'package> LayoutBindings<'package> {
-    // The explicit image resource avoids walking pages to pick a sample.
+    // Placeholder content comes from an already classified first image on a
+    // bound page. This is resource selection, never a second layout vote.
     fn register(
         package: &mut Package<'package>,
         design: &DesignInput,
-        image: DataRef<'package>,
+        pages: &[(LayoutId, &PageOverrides<Arc<NativeImage>>)],
     ) -> Result<Self, LayoutError> {
         let mut layouts = Vec::new();
         for (source_id, layout) in design.identified_layouts() {
@@ -167,9 +170,51 @@ impl<'package> LayoutBindings<'package> {
                         text_presets.push((placeholder.name.clone(), handle, presets));
                         handle
                     }
-                    None => package.add_image_placeholder(reference, frame, image, info)?,
+                    None => {
+                        let sample = pages
+                            .iter()
+                            .filter(|(id, _)| *id == source_id)
+                            .flat_map(|(_, page)| page.slots())
+                            .filter(|slot| slot.name() == &placeholder.name)
+                            .flat_map(|slot| slot.groups())
+                            .filter_map(|group| group.content_fragment())
+                            .find_map(|fragment| {
+                                let data = match fragment.content() {
+                                    ContentOverrides::Picture { src, picture, .. } => {
+                                        picture.inherits_placeholder().then(|| {
+                                            package.add_data_resource(
+                                                src.kind().into(),
+                                                src.bytes().to_vec(),
+                                            )
+                                        })
+                                    }
+                                    ContentOverrides::Raster { png, picture, .. } => picture
+                                        .as_ref()
+                                        .is_some_and(PicturePlacement::inherits_placeholder)
+                                        .then(|| {
+                                            package.add_data_resource(
+                                                MediaKind::Png,
+                                                png.as_slice().to_vec(),
+                                            )
+                                        }),
+                                    ContentOverrides::Table { .. } => None,
+                                }?;
+                                Some(Picture::new(frame, data.picture()))
+                            })
+                            .ok_or_else(|| LayoutError::MissingPlaceholder {
+                                location: MeasurementLocation::Slot {
+                                    key: layout.name().as_str().into(),
+                                    step: 0,
+                                    slot: tag.into(),
+                                },
+                            })?;
+                        // Measurement 3: the sample only supplies the layout
+                        // frame and resource. Crop/radius masks live on each
+                        // slide's image, where the actual placement is known.
+                        package.add_picture_placeholder(reference, sample, info)?
+                    }
                 };
-                placeholders.push((placeholder.name.clone(), handle));
+                placeholders.push((placeholder.name.clone(), handle, frame));
             }
             layouts.push((
                 source_id,
@@ -202,18 +247,30 @@ impl<'package> BoundLayout<'package> {
         self.reference
     }
 
-    pub(super) fn placeholder(
+    pub(super) fn picture_placement(
         &self,
         name: &Name,
         location: &MeasurementLocation,
-    ) -> Result<PlaceholderRef<'package>, LayoutError> {
-        self.placeholders
-            .iter()
-            .find(|(candidate, _)| candidate == name)
-            .map(|(_, handle)| *handle)
-            .ok_or_else(|| LayoutError::MissingPlaceholder {
-                location: location.clone(),
-            })
+        picture: Option<&PicturePlacement>,
+        ink: Rect,
+    ) -> Result<(Option<PlaceholderRef<'package>>, FramePt), LayoutError> {
+        match picture {
+            Some(PicturePlacement::Placeholder { transform, .. }) => {
+                let (_, handle, inherited) = self
+                    .placeholders
+                    .iter()
+                    .find(|(candidate, _, _)| candidate == name)
+                    .ok_or_else(|| LayoutError::MissingPlaceholder {
+                        location: location.clone(),
+                    })?;
+                Ok((
+                    Some(*handle),
+                    transform.map(frame).transpose()?.unwrap_or(*inherited),
+                ))
+            }
+            Some(PicturePlacement::Free { frame: rect, .. }) => Ok((None, frame(*rect)?)),
+            None => Ok((None, frame(ink)?)),
+        }
     }
 }
 
@@ -287,11 +344,24 @@ mod tests {
             slot: "absent".into(),
         };
         Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut package| {
-            let data = package.add_data_resource(MediaKind::Png, Vec::new());
-            let bindings = LayoutBindings::register(&mut package, &design, data).unwrap();
+            let bindings = LayoutBindings::register(&mut package, &design, &[]).unwrap();
             let layout = &bindings.layouts[0].1;
             let error = layout
-                .placeholder(&Name::new("absent").unwrap(), &location)
+                .picture_placement(
+                    &Name::new("absent").unwrap(),
+                    &location,
+                    Some(&PicturePlacement::Placeholder {
+                        alt: String::new(),
+                        transform: None,
+                    }),
+                    Rect::from_px(crate::pptx::measure::Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        w: 1.0,
+                        h: 1.0,
+                    })
+                    .unwrap(),
+                )
                 .unwrap_err();
             assert!(
                 matches!(&error, LayoutError::MissingPlaceholder { location: actual } if actual == &location)

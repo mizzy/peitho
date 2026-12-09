@@ -86,11 +86,29 @@ pub fn render_with_images(source: &str, images: &[(&str, &[u8])]) -> Deck<Render
     render_with_image_bytes(source, "", &[("measurement", MEASUREMENT_LAYOUT)], images)
 }
 
-fn render_with_image_bytes(
+pub fn render_with_image_bytes(
     source: &str,
     css: &str,
     layouts: &[(&str, &str)],
     images: &[(&str, &[u8])],
+) -> Deck<Rendered> {
+    render_inputs(source, css, layouts, images, &NoExternal)
+}
+
+pub fn render_with_oembed<F: OEmbedFetcher>(
+    source: &str,
+    layouts: &[(&str, &str)],
+    fetcher: &F,
+) -> Deck<Rendered> {
+    render_inputs(source, "", layouts, &[], fetcher)
+}
+
+fn render_inputs<F: OEmbedFetcher>(
+    source: &str,
+    css: &str,
+    layouts: &[(&str, &str)],
+    images: &[(&str, &[u8])],
+    fetcher: &F,
 ) -> Deck<Rendered> {
     let highlighter = Highlighter::defaults();
     let temp = tempfile::tempdir().unwrap();
@@ -101,7 +119,7 @@ fn render_with_image_bytes(
         Audience::Public,
         &NoExternal,
         &NoExternal,
-        &NoExternal,
+        fetcher,
         &temp.path().join("code"),
         &temp.path().join("embeds"),
     )
@@ -764,4 +782,49 @@ pub fn links_numbers_notes(steps: bool) -> PptxMeasurement {
         }
     }
     measurement(pages)
+}
+
+pub fn inline_slot_raster_fixture() -> (peitho_core::Deck<peitho_core::Rendered>, PptxMeasurement) {
+    let source = "<!-- {\"key\":\"shared\"} -->\n::: {slot=title}\n\n# First\n\n## Second\n\n:::\n";
+    let deck = render_with_layout_sources(
+        source,
+        "",
+        &[(
+            "measurement",
+            r#"<section><h1><slot name="title" accepts="inline" arity="1..*"></slot></h1></section>"#,
+        )],
+    );
+    let mut value = json!({"key":"shared","step":0,"rootStyle":root_style(),"pageNumber":null,
+        "slots":[slot("title",vec![fragment("title:0",json!({"kind":"slotRaster"})),fragment("title:1",json!({"kind":"slotRaster"}))])]});
+    value["slots"][0]["raster"] = json!({"rect":rect(),
+        "reasons":[{"fragment":"title:1","reason":{"kind":"inlineMidLineWrap"}}]});
+    for fragment in value["slots"][0]["fragments"].as_array_mut().unwrap() {
+        fragment["rect"] = serde_json::Value::Null;
+    }
+    let measured = measurement(vec![value]);
+    (deck, measured)
+}
+
+pub fn fragment_fallback_fixture() -> (peitho_core::Deck<peitho_core::Rendered>, PptxMeasurement) {
+    let source = "---\npublic_reveal: steps\n---\n# Fallbacks\n\nBefore.\n\nMarker.\n\nAfter.\n\n```\nHidden code\n```\n\n::: {reveal}\n\nLater.\n\n:::\n";
+    let mut pages = Vec::new();
+    for step in 0..=1 {
+        let mut body = vec![
+            fragment("body:0", text("Before.")),
+            fragment(
+                "body:1",
+                json!({"kind":"raster","reason":{"kind":"fragment","reason":{"kind":"embeddedElement","tag":"svg"}}}),
+            ),
+            fragment("body:2", text("After.")),
+        ];
+        if step == 1 {
+            body.push(fragment("body:3", text("Later.")));
+        }
+        let mut hidden = fragment("code:0", json!({"kind":"hidden"}));
+        hidden["rect"] = serde_json::Value::Null;
+        let mut page = page("fallbacks", step, body, vec![hidden]);
+        page["slots"][2]["frame"] = json!({"x":900,"y":500,"w":200,"h":100});
+        pages.push(page);
+    }
+    (render(source), measurement(pages))
 }

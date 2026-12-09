@@ -51,13 +51,9 @@ pub use super::package::{
 };
 pub use super::slide::PageEmissionError as ProbeError;
 
-use crate::pptx::{
-    capture::CaptureDiagnostic,
-    design::{PngBytes, TextStyle},
-    ImageBytes,
-};
+use crate::pptx::{capture::CaptureDiagnostic, design::TextStyle, ImageBytes};
 
-use super::{layout, model::Text, slide, text};
+use super::{layout, model::Text, text};
 
 /// The exhaustive production mapping includes this variant, which derivation's
 /// measured marker vocabulary does not currently produce. Probe it explicitly.
@@ -152,23 +148,6 @@ pub struct ProbeOutput {
     pub bytes: Vec<u8>,
     pub diagnostics: Vec<CaptureDiagnostic>,
     pub keynote_diagnostics: Vec<KeynoteDiagnostic>,
-}
-
-/// Task 4 attachment probe over one sealed derivation. It is deliberately not
-/// the production exporter; unsupported content fails with its source location.
-pub fn layout_probe(
-    images: &ImageBytes,
-    placeholder_png: &PngBytes,
-) -> Result<ProbeOutput, ProbeError> {
-    probe(images, placeholder_png, slide::PageScope::Attachment)
-}
-
-/// Assemble completed text/paint emitters; content owned by later tasks fails.
-pub fn text_probe(
-    images: &ImageBytes,
-    placeholder_png: &PngBytes,
-) -> Result<ProbeOutput, ProbeError> {
-    probe(images, placeholder_png, slide::PageScope::Text)
 }
 
 /// Measurement 2 only. Start with the typed production table, then omit or
@@ -451,22 +430,15 @@ pub fn table_property_probe() -> Result<Vec<u8>, ProbeError> {
     Ok(output.finish().map_err(PackageError::from)?.into_inner())
 }
 
-fn probe(
-    images: &ImageBytes,
-    placeholder_png: &PngBytes,
-    scope: slide::PageScope,
-) -> Result<ProbeOutput, ProbeError> {
-    let (bytes, diagnostics, keynote_diagnostics) = layout::emit(
-        images,
-        placeholder_png,
-        scope,
-        |mut emitter, pages| -> Result<_, ProbeError> {
+/// Assemble completed text, table and picture emitters over one sealed derivation.
+pub fn text_probe(images: &ImageBytes) -> Result<ProbeOutput, ProbeError> {
+    let (bytes, diagnostics, keynote_diagnostics) =
+        layout::emit(images, |mut emitter, pages| -> Result<_, ProbeError> {
             for (layout, page) in pages {
                 emitter.emit(layout, page)?;
             }
             Ok(emitter.finish()?)
-        },
-    )?;
+        })?;
     Ok(ProbeOutput {
         bytes,
         diagnostics,

@@ -14,6 +14,15 @@ use crate::keyx_package::KeyxPackage;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+#[path = "keyx_picture_fixtures.rs"]
+mod pictures;
+pub use pictures::{
+    animated_probe_gif, animated_probe_gif_with_loop, animated_probe_png,
+    animated_probe_png_with_plays, gif_emission_package, gif_emission_package_with_effects,
+    picture_fallback_fixtures, picture_grid_png, png_emission_package,
+    png_emission_package_with_effects, FallbackFixture, PICTURE_PROBES,
+};
+
 pub fn minimal_title_package() -> Result<Vec<u8>> {
     Ok(Package::build(SizePt::new(960.0, 540.0)?, |mut p| {
         let paragraph = p.add_paragraph_preset(ParagraphStyle::new(
@@ -32,7 +41,7 @@ pub fn minimal_title_package() -> Result<Vec<u8>> {
 }
 
 pub fn completed_packages() -> Result<Vec<Vec<u8>>> {
-    Ok(vec![
+    let mut packages = vec![
         minimal_title_package()?,
         layout_binding_package()?.bytes,
         text_geometry_package()?.bytes,
@@ -40,7 +49,108 @@ pub fn completed_packages() -> Result<Vec<Vec<u8>>> {
         lists_package()?.bytes,
         links_package()?.bytes,
         tables_package()?.bytes,
-    ])
+        pictures_package()?.bytes,
+        pictures_painting_package()?.bytes,
+    ];
+    packages.extend(
+        picture_fallback_fixtures()?
+            .into_iter()
+            .map(|f| f.output.bytes),
+    );
+    for reason in [
+        "nonTilingCells",
+        "clippedOrTransformed",
+        "conflictingCellBorders",
+        "separateCellBorders",
+        "unsupportedCellBorders",
+    ] {
+        packages.push(raster_table_package(reason)?.bytes);
+    }
+    Ok(packages)
+}
+
+/// Reuse the shared PPTX picture/conversion/math fixture and sealed pipeline.
+pub fn pictures_package() -> Result<ProbeOutput> {
+    Ok(pictures_package_with_derivation()?.0)
+}
+
+pub fn pictures_package_with_derivation(
+) -> Result<(ProbeOutput, peitho_core::pptx::layout::DerivedLayouts)> {
+    let measured = serde_json::to_value(crate::source_support::mixed())?;
+    let mut pages = measured["pages"].as_array().unwrap().clone();
+    let mut source = crate::source_support::MIXED.to_owned();
+    for key in ["pictures-crop", "pictures-override"] {
+        source.push_str(&format!(
+            "\n---\n\n<!-- {{\"key\":\"{key}\"}} -->\n{}",
+            crate::source_support::MIXED
+        ));
+        let mut page = pages[0].clone();
+        page["key"] = json!(key);
+        let picture = &mut page["slots"][3]["fragments"][0];
+        if key == "pictures-crop" {
+            picture["content"]["crop"] = json!({"l":0.25,"t":0.0,"r":0.25,"b":0.0});
+            picture["content"]["cornerRadius"] = json!({"px":8.0});
+        } else {
+            picture["rect"] = json!({"x":80.0,"y":420.0,"w":150.0,"h":100.0});
+        }
+        pages.push(page);
+    }
+    // Appended production movie fixtures; the earlier slides keep their inputs.
+    let gif = animated_probe_gif();
+    let apng = animated_probe_png()?;
+    for (key, label, asset, bytes) in [
+        ("pictures-animated", "GIF", "animated.gif", gif.as_slice()),
+        (
+            "pictures-animated-png",
+            "PNG",
+            "animated.png",
+            apng.as_slice(),
+        ),
+    ] {
+        let path = peitho_core::ResolvedImagePath::from_hashed_asset(asset, bytes)?;
+        source.push_str(&format!("\n---\n\n<!-- {{\"key\":\"{key}\"}} -->\n# Animated {label}\n\n![Red and blue animated {label}]({asset})\n"));
+        let mut page = crate::source_support::page(key, 0, vec![], vec![]);
+        let mut image = crate::source_support::fragment(
+            "image:0",
+            json!({"kind":"picture", "src":path.as_str(),
+        "crop":null,"cornerRadius":{"px":0},"opacity":0.5}),
+        );
+        image["rect"] = json!({"x":100.0/0.75,"y":120.0/0.75,"w":400.0/0.75,"h":200.0/0.75});
+        page["slots"][3] = crate::source_support::slot("image", vec![image]);
+        pages.push(page);
+    }
+    text_package_with_derivation_assets(
+        &source,
+        &[("measurement", LINKS_LAYOUT)],
+        pages,
+        None,
+        &[("animated.gif", &gif), ("animated.png", &apng)],
+    )
+}
+
+pub fn pictures_painting_package() -> Result<ProbeOutput> {
+    let mut measured = serde_json::to_value(crate::source_support::mixed())?;
+    let picture = &mut measured["pages"][0]["slots"][3]["fragments"][0];
+    picture["content"]["crop"] = json!({"l":0.25,"t":0.0,"r":0.25,"b":0.0});
+    picture["content"]["cornerRadius"] = json!({"px":8.0});
+    text_package_from_measurement(
+        crate::source_support::MIXED,
+        &[("measurement", LINKS_LAYOUT)],
+        measured["pages"].as_array().unwrap().clone(),
+    )
+}
+
+pub fn jpeg_only_package() -> Result<ProbeOutput> {
+    use crate::source_support as m;
+    let mut page = m::page("only", 0, vec![], vec![]);
+    let mut image = serde_json::to_value(&m::mixed().pages[0].slots[3].fragments[1])?;
+    image["id"] = json!("image:0");
+    page["slots"][3] = m::slot("image", vec![image]);
+    text_package_from_measurement(
+        "# Only\n\n![JPEG](native.jpg)\n",
+        &[("measurement", LINKS_LAYOUT)],
+        vec![page],
+    )
 }
 
 const LINKS_LAYOUT: &str = r#"<section><slot name="title" accepts="inline" arity="1"></slot><slot name="body" accepts="blocks" arity="0..*"></slot><slot name="code" accepts="code" arity="0..*"></slot><slot name="image" accepts="image" arity="0..*"></slot></section>"#;
@@ -775,12 +885,33 @@ fn text_package_with_font_pairs(
     pages: Vec<Value>,
     font_case: Option<&str>,
 ) -> Result<ProbeOutput> {
+    Ok(text_package_with_derivation(source, layouts, pages, font_case)?.0)
+}
+
+fn text_package_with_derivation(
+    source: &str,
+    layouts: &[(&str, &str)],
+    pages: Vec<Value>,
+    font_case: Option<&str>,
+) -> Result<(ProbeOutput, peitho_core::pptx::layout::DerivedLayouts)> {
+    text_package_with_derivation_assets(source, layouts, pages, font_case, &[])
+}
+
+fn text_package_with_derivation_assets(
+    source: &str,
+    layouts: &[(&str, &str)],
+    pages: Vec<Value>,
+    font_case: Option<&str>,
+    assets: &[(&str, &[u8])],
+) -> Result<(ProbeOutput, peitho_core::pptx::layout::DerivedLayouts)> {
     use crate::source_support as m;
     use peitho_core::pptx::{
-        capture::CapturePlan, design::Typeface, measure::validate_measurement,
-        test_support::CapturePlanTestExt, ImageBytes,
+        capture::CapturePlan,
+        design::Typeface,
+        measure::validate_measurement,
+        test_support::{self, CapturePlanTestExt},
     };
-    let deck = m::render_with_layout_sources(source, "", layouts);
+    let deck = m::render_with_image_bytes(source, "", layouts, assets);
     let measured = m::measurement(pages);
     let plan = CapturePlan::new(validate_measurement(&deck, &measured)?, 1.0)?;
     let mut results = m::capture_results(&plan);
@@ -806,8 +937,14 @@ fn text_package_with_font_pairs(
         background.diagnostics.clear();
     }
     let captured = plan.complete(results)?;
-    let images = ImageBytes::load(&captured, m::read_image_bytes)?;
-    text_package_from(&images)
+    let (derived, _) = test_support::derive(&captured)?;
+    let images = test_support::load_images(&derived, |src| {
+        assets
+            .iter()
+            .find(|(name, _)| src.as_str().ends_with(name))
+            .map_or_else(|| m::read_image_bytes(src), |(_, bytes)| Ok(bytes.to_vec()))
+    })?;
+    Ok((text_package_from(&images)?, derived))
 }
 
 pub fn root_preset_reuse_package() -> Result<ProbeOutput> {
@@ -1187,6 +1324,20 @@ pub fn text_geometry_package() -> Result<ProbeOutput> {
 }
 
 pub fn text_probe_package() -> Result<Vec<u8>> {
+    static BYTES: std::sync::OnceLock<std::result::Result<Vec<u8>, String>> =
+        std::sync::OnceLock::new();
+    BYTES
+        .get_or_init(|| text_probe_package_uncached().map_err(|e| e.to_string()))
+        .clone()
+        .map_err(Into::into)
+}
+
+/// Keep the repeatability assertion independent of the shared per-test cache.
+pub fn text_probe_package_uncached() -> Result<Vec<u8>> {
+    pictures::append_picture_probes(&task9_complete_text_probe_package()?)
+}
+
+pub fn task9_complete_text_probe_package() -> Result<Vec<u8>> {
     append_table_probes(&task8_text_probe_package()?, TableProbeBatch::Sixth)
 }
 
@@ -2632,23 +2783,11 @@ pub fn layout_binding_package() -> Result<ProbeOutput> {
 }
 
 pub fn layout_binding_package_from(images: &peitho_core::pptx::ImageBytes) -> Result<ProbeOutput> {
-    let placeholder = peitho_core::pptx::design::PngBytes::new(
-        crate::source_support::fixture_image_bytes("native.png"),
-    )?;
-    Ok(peitho_core::keyx::test_support::layout_probe(
-        images,
-        &placeholder,
-    )?)
+    Ok(peitho_core::keyx::test_support::text_probe(images)?)
 }
 
 fn text_package_from(images: &peitho_core::pptx::ImageBytes) -> Result<ProbeOutput> {
-    let placeholder = peitho_core::pptx::design::PngBytes::new(
-        crate::source_support::fixture_image_bytes("native.png"),
-    )?;
-    Ok(peitho_core::keyx::test_support::text_probe(
-        images,
-        &placeholder,
-    )?)
+    Ok(peitho_core::keyx::test_support::text_probe(images)?)
 }
 
 pub fn layout_binding_images() -> Result<peitho_core::pptx::ImageBytes> {
