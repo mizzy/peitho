@@ -1943,24 +1943,17 @@ observer.observe(document.body, {childList:true});"#;
     }
 }
 
-/// Issue #871: Chrome dithers a gradient in tile-local coordinates, so the same
-/// gradient drawn at another document offset has other pixels unless every
-/// slide is rastered from its own origin.
-#[test]
-#[ignore = "requires real Chrome"]
-fn export_pptx_shares_one_gradient_background_between_slides_of_one_layout() {
-    let chrome = util::test_chrome_path().expect("Chrome is required for PPTX background test");
-    let dir = tempdir().unwrap();
-    fs::create_dir(dir.path().join("layouts")).unwrap();
-    fs::create_dir(dir.path().join("css")).unwrap();
+fn write_gradient_background_deck(dir: &Path) -> std::path::PathBuf {
+    fs::create_dir(dir.join("layouts")).unwrap();
+    fs::create_dir(dir.join("css")).unwrap();
     fs::write(
-        dir.path().join("layouts/main.html"),
+        dir.join("layouts/main.html"),
         r#"<section><h1 class="title"><slot name="title" accepts="inline" arity="1"></slot></h1></section>"#,
     )
     .unwrap();
-    fs::write(dir.path().join("css/theme.css"),
+    fs::write(dir.join("css/theme.css"),
         ".peitho-slide { position:relative; width:var(--peitho-canvas-width); height:var(--peitho-canvas-height); background:radial-gradient(circle at 85% 10%, rgba(8,142,175,0.1), rgba(0,0,0,0) 50%), linear-gradient(135deg, rgb(15,23,42), rgb(23,32,51)); color:white; font:24px/30px Arial; } .title { position:absolute; left:80px; top:100px; width:1000px; margin:0; font:inherit; }").unwrap();
-    let input = dir.path().join("deck.md");
+    let input = dir.join("deck.md");
     let slides_source: Vec<_> = (1..=6).map(|n| format!("# Slide {n}\n")).collect();
     fs::write(
         &input,
@@ -1970,6 +1963,18 @@ fn export_pptx_shares_one_gradient_background_between_slides_of_one_layout() {
         ),
     )
     .unwrap();
+    input
+}
+
+/// Issue #871: Chrome dithers a gradient in tile-local coordinates, so the same
+/// gradient drawn at another document offset has other pixels unless every
+/// slide is rastered from its own origin.
+#[test]
+#[ignore = "requires real Chrome"]
+fn export_pptx_shares_one_gradient_background_between_slides_of_one_layout() {
+    let chrome = util::test_chrome_path().expect("Chrome is required for PPTX background test");
+    let dir = tempdir().unwrap();
+    let input = write_gradient_background_deck(dir.path());
     Command::cargo_bin("peitho")
         .unwrap()
         .env("PEITHO_CHROME_PATH", chrome)
@@ -1995,6 +2000,90 @@ fn export_pptx_shares_one_gradient_background_between_slides_of_one_layout() {
     assert!(
         first[0] < 20 && last[0] > first[0] + 4,
         "top-left {first:?}, bottom-right {last:?}"
+    );
+}
+
+#[test]
+#[ignore = "requires real Chrome"]
+fn export_pptx_background_probe_is_byte_identical_to_capture_every() {
+    let chrome =
+        util::test_chrome_path().expect("Chrome is required for PPTX background probe test");
+    let dir = tempdir().unwrap();
+    fs::create_dir(dir.path().join("layouts")).unwrap();
+    fs::create_dir(dir.path().join("css")).unwrap();
+    for layout in ["a", "b"] {
+        fs::write(
+            dir.path().join(format!("layouts/{layout}.html")),
+            format!(
+                r#"<section class="background-{layout}"><h1 class="title"><slot name="title" accepts="inline" arity="1"></slot></h1></section>"#
+            ),
+        )
+        .unwrap();
+    }
+    fs::write(
+        dir.path().join("css/theme.css"),
+        r#".peitho-slide { position:relative; width:var(--peitho-canvas-width); height:var(--peitho-canvas-height); color:white; font:24px/30px Arial; }
+.title { position:absolute; left:80px; top:100px; width:1000px; margin:0; font:inherit; }
+.background-a { background:linear-gradient(135deg, rgb(15,23,42), rgb(23,32,51)); }
+.background-b { background:linear-gradient(45deg, rgb(90,30,10), rgb(150,80,30)); }
+.peitho-slide[data-slide-key="a-override"] { background:radial-gradient(circle at 25% 30%, rgb(100,20,100), rgb(30,10,60)); }"#,
+    )
+    .unwrap();
+    let mut slides: Vec<_> = ["a", "b", "a", "b", "a", "b"]
+        .into_iter()
+        .enumerate()
+        .map(|(index, layout)| {
+            format!(
+                "<!-- {{\"key\":\"slide-{index}\",\"layout\":\"{layout}\"}} -->\n# Slide {index}\n"
+            )
+        })
+        .collect();
+    slides.push("<!-- {\"key\":\"a-override\",\"layout\":\"a\"} -->\n# Override\n".into());
+    let input = dir.path().join("deck.md");
+    fs::write(
+        &input,
+        format!(
+            "---\nlayouts: layouts\ncss: css\n---\n{}",
+            slides.join("\n---\n")
+        ),
+    )
+    .unwrap();
+
+    let mut packages = Vec::new();
+    for capture_every in [false, true] {
+        let output = dir.path().join(if capture_every {
+            "every.pptx"
+        } else {
+            "probe.pptx"
+        });
+        let mut command = Command::cargo_bin("peitho").unwrap();
+        command.env("PEITHO_CHROME_PATH", &chrome);
+        if capture_every {
+            command.env("PEITHO_PPTX_CAPTURE_EVERY_BACKGROUND", "1");
+        } else {
+            command.env_remove("PEITHO_PPTX_CAPTURE_EVERY_BACKGROUND");
+        }
+        command
+            .args(["export", "pptx"])
+            .arg(&input)
+            .arg("-o")
+            .arg(&output)
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("exported 7 slide(s)"));
+        let bytes = fs::read(output).unwrap();
+        let pngs: Vec<_> = package_parts(&bytes)
+            .unwrap()
+            .into_iter()
+            .filter(|(name, _)| name.starts_with("ppt/media/") && name.ends_with(".png"))
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(pngs.len(), 3, "capture_every={capture_every}: {pngs:?}");
+        packages.push(bytes);
+    }
+    assert_eq!(
+        packages[0], packages[1],
+        "probe and capture-every PPTX bytes"
     );
 }
 
@@ -2775,6 +2864,36 @@ fn with_plain_page<T>(
     })()"#, deadline).unwrap();
     assert!(ready);
     inspect(&mut client, deadline)
+}
+
+#[test]
+#[ignore = "requires real Chrome"]
+fn export_pptx_fast_and_default_captures_have_equal_pixels_and_different_bytes() {
+    use peitho::cdp::{PngCaptureRequest, ScreenshotClip};
+    use peitho_core::pptx::capture::PngImage;
+
+    let chrome = util::test_chrome_path().expect("Chrome is required for PNG encoding test");
+    let deck = measurement_fixtures::render_with_css(
+        "# Probe encoding\n",
+        ".slide { width:var(--peitho-canvas-width); height:var(--peitho-canvas-height); background:radial-gradient(circle at 85% 10%, rgb(8,142,175), rgb(15,23,42)); color:white; font:24px/30px Arial; }",
+    );
+    with_plain_page(&chrome, &deck, |client, deadline| {
+        let clip = ScreenshotClip::new(0.0, 0.0, 1280.0, 720.0).unwrap();
+        let mut capture = |request| {
+            PngImage::decode(
+                client
+                    .page_capture_screenshot(request, deadline)
+                    .unwrap()
+                    .as_ref()
+                    .to_vec(),
+            )
+            .unwrap()
+        };
+        let fast = capture(PngCaptureRequest::fast(clip));
+        let default = capture(PngCaptureRequest::new(clip));
+        assert_eq!(fast.pixel_hash(), default.pixel_hash());
+        assert_ne!(fast.bytes(), default.bytes());
+    });
 }
 
 fn annotation_fixture() -> peitho_core::Deck<peitho_core::Rendered> {

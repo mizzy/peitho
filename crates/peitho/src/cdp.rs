@@ -21,7 +21,7 @@ use network::NetworkActivity;
 pub use network::{NetworkIdleOutcome, PptxNetworkTracking, SettledPptx};
 pub use pptx::{
     decode_pptx_measurement, execute_pptx_capture, measure_pptx, measurement_error,
-    pptx_operation_deadline, wait_for_pptx_ready, PptxMeasurementDiagnostic,
+    pptx_operation_deadline, wait_for_pptx_ready, BackgroundCaptureMode, PptxMeasurementDiagnostic,
     PPTX_MEASUREMENT_PAGE_TIMEOUT, PPTX_QUIET_PERIOD,
 };
 
@@ -363,6 +363,12 @@ enum CaptureExtent {
     BeyondViewport,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum PngEncoding {
+    Default,
+    Fast,
+}
+
 /// Public construction always captures beyond the viewport. Viewport-only
 /// requests belong to the OG path and cannot be assembled by callers.
 ///
@@ -388,6 +394,7 @@ enum CaptureExtent {
 pub struct PngCaptureRequest {
     clip: ScreenshotClip,
     extent: CaptureExtent,
+    encoding: PngEncoding,
 }
 
 impl PngCaptureRequest {
@@ -395,6 +402,15 @@ impl PngCaptureRequest {
         Self {
             clip,
             extent: CaptureExtent::BeyondViewport,
+            encoding: PngEncoding::Default,
+        }
+    }
+
+    /// Use Chrome's fast lossless PNG encoder with the same capture extent.
+    pub fn fast(clip: ScreenshotClip) -> Self {
+        Self {
+            encoding: PngEncoding::Fast,
+            ..Self::new(clip)
         }
     }
 
@@ -409,6 +425,7 @@ impl PngCaptureRequest {
                 height: f64::from(metrics.height),
             },
             extent: CaptureExtent::ViewportOnly,
+            encoding: PngEncoding::Default,
         }
     }
 
@@ -422,6 +439,9 @@ impl PngCaptureRequest {
             "x": cdp_number(clip.x), "y": cdp_number(clip.y),
             "width": cdp_number(clip.width), "height": cdp_number(clip.height), "scale": 1
         });
+        if matches!(self.encoding, PngEncoding::Fast) {
+            params["optimizeForSpeed"] = json!(true);
+        }
         params
     }
 }
@@ -1343,8 +1363,13 @@ mod tests {
                     }
                     steps.extend([
                         CdpStep::evaluation(&format!("document[Symbol.for('peitho.pptx.measure')].prepareBackground({identity})"), json!({"result":{"result":{"type":"string","value":json!({"key":background.id.key,"step":0,"clip":{"x":0,"y":0,"width":1280,"height":720},"diagnostics":[]}).to_string()}}})),
-                        CdpStep::result("Page.captureScreenshot", PngCaptureRequest::new(ScreenshotClip::new(0.0,0.0,1280.0,720.0).unwrap()).parameters(), json!({"data":base64::engine::general_purpose::STANDARD.encode(png)})),
                     ]);
+                    steps.extend(pptx_background_screenshot_steps(
+                        BackgroundCaptureMode::ProbeThenCapture,
+                        ScreenshotClip::new(0.0, 0.0, 1280.0, 720.0).unwrap(),
+                        &png,
+                        Some(&png),
+                    ));
                 }
                 CaptureOperation::Raster(_) => panic!("text fixture"),
             }
@@ -1353,7 +1378,13 @@ mod tests {
         assert_eq!(scripts, [FontScript::Latin, FontScript::EastAsian]);
         steps.extend(pptx_executor_discard_steps());
         with_cdp_peer(steps, |client, _| {
-            let captured = execute_pptx_capture(client, plan, Duration::from_secs(5)).unwrap();
+            let captured = execute_pptx_capture(
+                client,
+                plan,
+                Duration::from_secs(5),
+                BackgroundCaptureMode::ProbeThenCapture,
+            )
+            .unwrap();
             let fragment = captured
                 .measurement()
                 .pages()
@@ -1465,7 +1496,13 @@ mod tests {
             );
             steps.extend(pptx_executor_discard_steps());
             with_cdp_peer(steps, |client, _| {
-                let error = execute_pptx_capture(client, plan, Duration::from_secs(5)).unwrap_err();
+                let error = execute_pptx_capture(
+                    client,
+                    plan,
+                    Duration::from_secs(5),
+                    BackgroundCaptureMode::ProbeThenCapture,
+                )
+                .unwrap_err();
                 let message = error.to_string();
                 assert!(
                     message.contains(match failure {
@@ -1715,14 +1752,22 @@ mod tests {
                         .write_image_data(&vec![0; (width * height) as usize])
                         .unwrap();
                 }
-                steps.push(CdpStep::result(
-                    "Page.captureScreenshot",
-                    PngCaptureRequest::new(
-                        ScreenshotClip::new(0.0, 0.0, f64::from(width), f64::from(height)).unwrap(),
-                    )
-                    .parameters(),
-                    json!({"data":base64::engine::general_purpose::STANDARD.encode(png)}),
-                ));
+                let clip =
+                    ScreenshotClip::new(0.0, 0.0, f64::from(width), f64::from(height)).unwrap();
+                if raster {
+                    steps.push(CdpStep::result(
+                        "Page.captureScreenshot",
+                        PngCaptureRequest::new(clip).parameters(),
+                        json!({"data":base64::engine::general_purpose::STANDARD.encode(png)}),
+                    ));
+                } else {
+                    steps.extend(pptx_background_screenshot_steps(
+                        BackgroundCaptureMode::ProbeThenCapture,
+                        clip,
+                        &png,
+                        Some(&png),
+                    ));
+                }
                 if raster {
                     steps.extend([
                         CdpStep::evaluation(
@@ -1739,6 +1784,30 @@ mod tests {
             }
         }
         steps.push(pptx_status_step(None));
+        steps
+    }
+
+    fn pptx_background_screenshot_steps(
+        mode: BackgroundCaptureMode,
+        clip: ScreenshotClip,
+        probe: &[u8],
+        default_capture: Option<&[u8]>,
+    ) -> Vec<CdpStep> {
+        let mut steps = Vec::new();
+        if mode == BackgroundCaptureMode::ProbeThenCapture {
+            steps.push(CdpStep::result(
+                "Page.captureScreenshot",
+                PngCaptureRequest::fast(clip).parameters(),
+                json!({"data":base64::engine::general_purpose::STANDARD.encode(probe)}),
+            ));
+        }
+        if let Some(png) = default_capture {
+            steps.push(CdpStep::result(
+                "Page.captureScreenshot",
+                PngCaptureRequest::new(clip).parameters(),
+                json!({"data":base64::engine::general_purpose::STANDARD.encode(png)}),
+            ));
+        }
         steps
     }
 
@@ -1763,7 +1832,13 @@ mod tests {
         steps.extend(pptx_executor_discard_steps());
         with_cdp_peer(steps, |client, _| {
             let started = Instant::now();
-            let captured = execute_pptx_capture(client, plan, timeout).unwrap();
+            let captured = execute_pptx_capture(
+                client,
+                plan,
+                timeout,
+                BackgroundCaptureMode::ProbeThenCapture,
+            )
+            .unwrap();
             assert_eq!(captured.measurement().pages().count(), 1);
             assert!(started.elapsed() > timeout);
         });
@@ -1788,7 +1863,13 @@ mod tests {
         discard[0].delay = Duration::from_secs(3);
         steps.extend(discard);
         with_cdp_peer(steps, |client, _| {
-            let captured = execute_pptx_capture(client, plan, timeout).unwrap();
+            let captured = execute_pptx_capture(
+                client,
+                plan,
+                timeout,
+                BackgroundCaptureMode::ProbeThenCapture,
+            )
+            .unwrap();
             assert_eq!(captured.measurement().pages().count(), 1);
         });
     }
@@ -1810,7 +1891,8 @@ mod tests {
             (1, 4),
             (1, 5),
             (1, 6),
-            (2, 2),
+            (2, 2), // Fast background probe never answers.
+            (2, 3), // Default background capture never answers after the probe.
         ] {
             let (deck, measured) = pptx_executor_raster_fixture();
             let plan =
@@ -1853,7 +1935,13 @@ mod tests {
                 // Earlier operations have seconds to finish. Only the selected
                 // command never receives a response, independent of scheduling.
                 let timeout = Duration::from_secs(2);
-                let error = execute_pptx_capture(client, plan, timeout).unwrap_err();
+                let error = execute_pptx_capture(
+                    client,
+                    plan,
+                    timeout,
+                    BackgroundCaptureMode::ProbeThenCapture,
+                )
+                .unwrap_err();
                 assert_eq!(error.to_string(), expected.unwrap());
             });
         }
@@ -1889,8 +1977,13 @@ mod tests {
             }
             steps.extend(pptx_executor_discard_steps());
             with_cdp_peer(steps, |client, _| {
-                let error =
-                    execute_pptx_capture(client, plan, Duration::from_secs(10)).unwrap_err();
+                let error = execute_pptx_capture(
+                    client,
+                    plan,
+                    Duration::from_secs(10),
+                    BackgroundCaptureMode::ProbeThenCapture,
+                )
+                .unwrap_err();
                 assert_eq!(
                     error.to_string(),
                     "slide 'title' step 0: background PNG clip differs from the logical canvas"
@@ -1957,6 +2050,7 @@ mod tests {
         for failure in [
             "probe",
             "background JSON",
+            "background probe PNG",
             "background PNG",
             "plan",
             "raster JSON",
@@ -2033,15 +2127,18 @@ mod tests {
                         } else {
                             test_png()
                         };
-                        steps.push(CdpStep::result(
-                            "Page.captureScreenshot",
-                            PngCaptureRequest::new(
-                                ScreenshotClip::new(0.0, 0.0, 1280.0, 720.0).unwrap(),
-                            )
-                            .parameters(),
-                            json!({"data":base64::engine::general_purpose::STANDARD.encode(png)}),
+                        let probe = if failure == "background probe PNG" {
+                            b"\x89PNG\r\n\x1a\n".to_vec()
+                        } else {
+                            test_png()
+                        };
+                        steps.extend(pptx_background_screenshot_steps(
+                            BackgroundCaptureMode::ProbeThenCapture,
+                            ScreenshotClip::new(0.0, 0.0, 1280.0, 720.0).unwrap(),
+                            &probe,
+                            (failure != "background probe PNG").then_some(png.as_slice()),
                         ));
-                        if failure == "background PNG" {
+                        if matches!(failure, "background probe PNG" | "background PNG") {
                             break;
                         }
                     }
@@ -2055,7 +2152,13 @@ mod tests {
             }
             steps.extend(pptx_executor_discard_steps());
             with_cdp_peer(steps, |client, _| {
-                let error = execute_pptx_capture(client, plan, Duration::from_secs(5)).unwrap_err();
+                let error = execute_pptx_capture(
+                    client,
+                    plan,
+                    Duration::from_secs(5),
+                    BackgroundCaptureMode::ProbeThenCapture,
+                )
+                .unwrap_err();
                 let message = error.to_string();
                 assert_eq!(
                     message.matches("slide 'title' step 0").count(),
@@ -2085,7 +2188,8 @@ mod tests {
                     assert!(
                         message.contains(match failure {
                             "probe" => "probe creation failed",
-                            "background PNG" | "raster PNG" => "invalid capture PNG",
+                            "background probe PNG" | "background PNG" | "raster PNG" =>
+                                "invalid capture PNG",
                             "status before" | "status after" => "status check failed",
                             _ => "invalid PPTX capture JSON",
                         }),
@@ -2102,7 +2206,7 @@ mod tests {
                                     .any(|source| source.is::<CdpEvaluationError>()));
                             }
                         }
-                        "background PNG" | "raster PNG" => assert!(error
+                        "background probe PNG" | "background PNG" | "raster PNG" => assert!(error
                             .chain()
                             .any(|source| source.is::<peitho_core::pptx::capture::InvalidPng>())),
                         _ => assert!(error.chain().any(|source| source.is::<serde_json::Error>())),
@@ -2138,7 +2242,7 @@ mod tests {
         );
     }
 
-    struct CdpStep {
+    pub(super) struct CdpStep {
         method: &'static str,
         params: Value,
         response: Option<Value>,
@@ -2146,7 +2250,7 @@ mod tests {
     }
 
     impl CdpStep {
-        fn result(method: &'static str, params: Value, result: Value) -> Self {
+        pub(super) fn result(method: &'static str, params: Value, result: Value) -> Self {
             Self {
                 method,
                 params,
@@ -2155,7 +2259,7 @@ mod tests {
             }
         }
 
-        fn evaluation(expression: &str, response: Value) -> Self {
+        pub(super) fn evaluation(expression: &str, response: Value) -> Self {
             Self {
                 method: "Runtime.evaluate",
                 params: json!({"expression": expression, "returnByValue": true, "awaitPromise": true}),
@@ -2174,7 +2278,10 @@ mod tests {
         }
     }
 
-    fn with_cdp_peer(steps: Vec<CdpStep>, exercise: impl FnOnce(&mut CdpClient, Instant)) {
+    pub(super) fn with_cdp_peer(
+        steps: Vec<CdpStep>,
+        exercise: impl FnOnce(&mut CdpClient, Instant),
+    ) {
         let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .expect("fake CDP peer must be able to bind localhost");
         listener.set_nonblocking(true).unwrap();
@@ -2758,6 +2865,19 @@ mod tests {
             assert!(message.contains("left:"), "{message}");
             assert!(message.contains("right:"), "{message}");
         }
+    }
+
+    #[test]
+    fn pptx_cdp_fast_png_request_only_changes_encoding() {
+        let clip = ScreenshotClip::new(1600.25, 2000.5, 256.5, 128.25).unwrap();
+        let default = PngCaptureRequest::new(clip).parameters();
+        assert_eq!(
+            default.to_string(),
+            r#"{"format":"png","captureBeyondViewport":true,"clip":{"x":1600.25,"y":2000.5,"width":256.5,"height":128.25,"scale":1}}"#
+        );
+        let mut expected = default;
+        expected["optimizeForSpeed"] = json!(true);
+        assert_eq!(PngCaptureRequest::fast(clip).parameters(), expected);
     }
 
     #[test]

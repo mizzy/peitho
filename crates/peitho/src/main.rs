@@ -4151,6 +4151,21 @@ impl PptxMeasurementReady for cdp::SettledPptx<'_> {
     }
 }
 
+fn pptx_background_capture_mode(value: Option<&str>) -> cdp::BackgroundCaptureMode {
+    match value {
+        Some("1") => cdp::BackgroundCaptureMode::CaptureEvery,
+        _ => cdp::BackgroundCaptureMode::ProbeThenCapture,
+    }
+}
+
+fn pptx_background_capture_mode_from_env() -> cdp::BackgroundCaptureMode {
+    pptx_background_capture_mode(
+        env::var("PEITHO_PPTX_CAPTURE_EVERY_BACKGROUND")
+            .ok()
+            .as_deref(),
+    )
+}
+
 trait PptxCaptureClient {
     type Settled<'a>: PptxMeasurementReady
     where
@@ -4168,6 +4183,7 @@ trait PptxCaptureClient {
         &mut self,
         plan: peitho_core::pptx::capture::CapturePlan<'a>,
         timeout: Duration,
+        background_mode: cdp::BackgroundCaptureMode,
     ) -> miette::Result<peitho_core::pptx::capture::PlannedCapture<'a>>;
 }
 
@@ -4192,17 +4208,23 @@ impl PptxCaptureClient for cdp::CdpClient {
         &mut self,
         plan: peitho_core::pptx::capture::CapturePlan<'a>,
         timeout: Duration,
+        background_mode: cdp::BackgroundCaptureMode,
     ) -> miette::Result<peitho_core::pptx::capture::PlannedCapture<'a>> {
-        cdp::execute_pptx_capture(self, plan, timeout)
+        cdp::execute_pptx_capture(self, plan, timeout, background_mode)
     }
+}
+
+struct PptxCaptureOptions {
+    readiness_deadline: Instant,
+    operation_timeout: Duration,
+    background_mode: cdp::BackgroundCaptureMode,
 }
 
 fn with_pptx_capture<T, C: PptxCaptureClient>(
     client: &mut C,
     url: &str,
     artifacts: &BuildArtifacts,
-    readiness_deadline: Instant,
-    operation_timeout: Duration,
+    options: PptxCaptureOptions,
     // Raw JSON hooks support the manual pptx_plan_dump diagnostic utility.
     measurement_ready: impl FnOnce(&str) -> miette::Result<()>,
     use_capture: impl FnOnce(&str, &peitho_core::pptx::capture::PlannedCapture<'_>) -> miette::Result<T>,
@@ -4214,6 +4236,11 @@ fn with_pptx_capture<T, C: PptxCaptureClient>(
         capture::CapturePlan,
         measure::{validate_measurement, PptxMeasurement},
     };
+    let PptxCaptureOptions {
+        readiness_deadline,
+        operation_timeout,
+        background_mode,
+    } = options;
 
     // Chrome startup, navigation and readiness consume the initial budget.
     // Network idle and measurement each start a fresh operation budget.
@@ -4228,7 +4255,7 @@ fn with_pptx_capture<T, C: PptxCaptureClient>(
             let plan = CapturePlan::new(validated, 2.0)
                 .map_err(cdp::measurement_error)?
                 .with_pre_measurement_diagnostic(network_diagnostic.clone());
-            let captured = client.capture(plan, operation_timeout)?;
+            let captured = client.capture(plan, operation_timeout, background_mode)?;
             use_capture(&json, &captured)
         })
         .map_err(|error| pptx_error_with_network_diagnostic(error, network_diagnostic.as_ref()))?;
@@ -4277,8 +4304,11 @@ fn run_pptx_export_with<C: PptxCaptureClient>(
             client,
             &url,
             artifacts,
-            deadline,
-            timeout,
+            PptxCaptureOptions {
+                readiness_deadline: deadline,
+                operation_timeout: timeout,
+                background_mode: pptx_background_capture_mode_from_env(),
+            },
             |_| Ok(()),
             |_, captured| {
                 let pages = captured.measurement().pages().count();

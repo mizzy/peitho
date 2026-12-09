@@ -1,9 +1,25 @@
 use super::*;
+
 use peitho_core::pptx::{
     capture::{CaptureDiagnostic, DiagnosticKind},
     measure::{InvalidMeasurement, MeasurementLocation},
     InvalidImageBytes, PackageBuildError, PptxOutput,
 };
+
+#[test]
+fn pptx_background_capture_mode_only_accepts_one() {
+    use cdp::BackgroundCaptureMode::{CaptureEvery, ProbeThenCapture};
+    for (value, expected) in [
+        (None, ProbeThenCapture),
+        (Some("1"), CaptureEvery),
+        (Some("0"), ProbeThenCapture),
+        (Some(""), ProbeThenCapture),
+        (Some("other"), ProbeThenCapture),
+        (Some(" 1"), ProbeThenCapture),
+    ] {
+        assert_eq!(pptx_background_capture_mode(value), expected, "{value:?}");
+    }
+}
 
 #[cfg(unix)]
 fn export_error_report(error: miette::Report, kind: CdpExportKind) -> miette::Report {
@@ -261,6 +277,7 @@ mod measurement_fixture;
 struct FakePptxClient {
     measurement: Option<miette::Result<String>>,
     capture_fails: bool,
+    captured_mode: Option<cdp::BackgroundCaptureMode>,
 }
 
 struct FakeSettledPptx {
@@ -302,11 +319,13 @@ impl PptxCaptureClient for FakePptxClient {
         &mut self,
         plan: peitho_core::pptx::capture::CapturePlan<'a>,
         _: Duration,
+        background_mode: cdp::BackgroundCaptureMode,
     ) -> miette::Result<peitho_core::pptx::capture::PlannedCapture<'a>> {
         use peitho_core::pptx::{
             capture::{BackgroundPng, PptxCaptureClip},
             test_support::CapturePlanTestExt,
         };
+        self.captured_mode = Some(background_mode);
         if self.capture_fails {
             return Err(miette::miette!(
                 help = "capture help sentinel",
@@ -328,6 +347,52 @@ impl PptxCaptureClient for FakePptxClient {
             },
         );
         plan.complete(results).map_err(cdp::measurement_error)
+    }
+}
+
+#[test]
+fn with_pptx_capture_passes_parsed_background_mode_to_client() {
+    use cdp::BackgroundCaptureMode::{CaptureEvery, ProbeThenCapture};
+    use measurement_fixture as m;
+
+    let artifacts = BuildArtifacts {
+        combined_source: String::new(),
+        slide_count: 1,
+        rendered: m::render("# intro\n"),
+        manifest_json: String::new(),
+        slide_sources_json: String::new(),
+        image_assets: vec![],
+        fonts_source: None,
+        input_paths: vec![],
+    };
+    let measurement =
+        serde_json::to_string(&m::measurement(vec![m::page("intro", 0, vec![], vec![])])).unwrap();
+    for (value, expected) in [
+        (None, ProbeThenCapture),
+        (Some("1"), CaptureEvery),
+        (Some("0"), ProbeThenCapture),
+        (Some("other"), ProbeThenCapture),
+    ] {
+        let mut client = FakePptxClient {
+            measurement: Some(Ok(measurement.clone())),
+            capture_fails: false,
+            captured_mode: None,
+        };
+        let (pages, _) = with_pptx_capture(
+            &mut client,
+            "file:///pptx-measure.html",
+            &artifacts,
+            PptxCaptureOptions {
+                readiness_deadline: Instant::now() + CHROME_ONE_SHOT_TIMEOUT,
+                operation_timeout: CHROME_ONE_SHOT_TIMEOUT,
+                background_mode: pptx_background_capture_mode(value),
+            },
+            |_| Ok(()),
+            |_, captured| Ok(captured.measurement().pages().count()),
+        )
+        .unwrap();
+        assert_eq!(pages, 1);
+        assert_eq!(client.captured_mode, Some(expected), "{value:?}");
     }
 }
 
@@ -386,6 +451,7 @@ fn pptx_network_note_survives_measurement_capture_build_and_write_errors_as_one_
         let mut client = FakePptxClient {
             measurement: Some(measurement),
             capture_fails: phase == "capture",
+            captured_mode: None,
         };
         let output_path = workspace.path().join("out.pptx");
         let output = OutputFile::new(&output_path, &[]).unwrap();
