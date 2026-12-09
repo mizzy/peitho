@@ -1502,7 +1502,7 @@ impl<'package> Paragraph<'package> {
     #[cfg(any(test, feature = "keyx-test-support"))]
     pub(super) fn empty() -> Self {
         Self {
-            contents: RunContents::default(),
+            contents: RunContents::empty(),
             style: None,
             list: None,
         }

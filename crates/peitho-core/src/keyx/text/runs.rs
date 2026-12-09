@@ -8,6 +8,7 @@ use crate::pptx::{
     layout::RunStyleOverrides,
     links::{ExternalUrl, LinkTarget, RelationshipTarget},
 };
+use crate::script::script_neutral;
 
 use super::super::{
     model::{CharacterDelta, CharacterFormatting, CharacterProperties},
@@ -73,7 +74,7 @@ fn serialize_relationship_target<S: serde::Serializer>(
 
 /// Private run fields prevent any sibling emitter from skipping the splitter.
 /// Even inherited, unstyled text goes through the same construction seam.
-#[derive(Clone, Default, Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(transparent)]
 pub(in crate::keyx) struct RunContents<'package>(Vec<Constituent<'package>>);
 
@@ -90,9 +91,28 @@ impl<'package> RunContents<'package> {
         })
     }
 
-    pub(super) fn unstyled(text: String) -> Self {
+    pub(super) fn speaker_note(text: &str) -> Self {
+        Self::inherited(text)
+    }
+
+    /// An accumulator with no runs; it cannot introduce fontless authored text.
+    pub(in crate::keyx) fn empty() -> Self {
+        Self(Vec::new())
+    }
+
+    /// Preserve the empty run required by the number placeholder's wire form.
+    pub(super) fn empty_number_prompt() -> Self {
+        Self::inherited("")
+    }
+
+    #[cfg(any(test, feature = "keyx-test-support"))]
+    pub(super) fn for_probe(text: &str) -> Self {
+        Self::inherited(text)
+    }
+
+    fn inherited(text: &str) -> Self {
         Self::split(
-            &text,
+            text,
             EffectiveFonts(None),
             CharacterProperties::default(),
             None,
@@ -115,6 +135,12 @@ impl<'package> RunContents<'package> {
         let mut previous = None;
         if east_asian_font.is_some() {
             for (offset, character) in text.char_indices() {
+                // Neutrals continue the current stretch. Before any script is
+                // known they remain in the first stretch; all-neutral text
+                // falls back to Latin below.
+                if script_neutral(character) {
+                    continue;
+                }
                 let script = east_asian(character);
                 if let Some(previous) = previous.filter(|previous| *previous != script) {
                     stretches.push((&text[start..offset], previous));
@@ -156,7 +182,7 @@ impl<'package> RunContents<'package> {
         if count == 0 {
             return self;
         }
-        let mut contents = Self::unstyled(super::KEYNOTE_LINE_BREAK.repeat(count));
+        let mut contents = Self::inherited(&super::KEYNOTE_LINE_BREAK.repeat(count));
         contents.append(self);
         contents
     }
@@ -281,6 +307,102 @@ mod tests {
                 ),
                 (" text".into(), json!({}), false),
             ]
+        );
+    }
+
+    #[test]
+    fn keyx_split_ivs_after_kanji_stays_with_its_base() {
+        assert_eq!(
+            split(
+                "葛\u{e0100}飾",
+                false,
+                CharacterProperties::default(),
+                false,
+                0
+            ),
+            [(
+                "葛\u{e0100}飾".into(),
+                json!({"font_name":"Hiragino Mincho ProN"}),
+                false
+            )]
+        );
+    }
+
+    #[test]
+    fn keyx_split_variation_selector_after_kanji_stays_with_its_base() {
+        assert_eq!(
+            split(
+                "葛\u{fe0f}飾",
+                false,
+                CharacterProperties::default(),
+                false,
+                0
+            ),
+            [(
+                "葛\u{fe0f}飾".into(),
+                json!({"font_name":"Hiragino Mincho ProN"}),
+                false
+            )]
+        );
+    }
+
+    #[test]
+    fn keyx_split_joiner_between_kanji_stays_in_the_stretch() {
+        assert_eq!(
+            split(
+                "葛\u{200d}飾",
+                false,
+                CharacterProperties::default(),
+                false,
+                0
+            ),
+            [(
+                "葛\u{200d}飾".into(),
+                json!({"font_name":"Hiragino Mincho ProN"}),
+                false
+            )]
+        );
+    }
+
+    #[test]
+    fn keyx_split_leading_neutrals_join_the_first_script() {
+        for (text, expected) in [
+            (
+                "\u{fe0f}\u{200d}葛A",
+                vec![
+                    (
+                        "\u{fe0f}\u{200d}葛".into(),
+                        json!({"font_name":"Hiragino Mincho ProN"}),
+                        false,
+                    ),
+                    ("A".into(), json!({}), false),
+                ],
+            ),
+            (
+                "\u{e0100}\u{200c}A葛",
+                vec![
+                    ("\u{e0100}\u{200c}A".into(), json!({}), false),
+                    (
+                        "葛".into(),
+                        json!({"font_name":"Hiragino Mincho ProN"}),
+                        false,
+                    ),
+                ],
+            ),
+        ] {
+            assert_eq!(
+                split(text, false, CharacterProperties::default(), false, 0),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn keyx_split_only_neutrals_is_one_latin_stretch() {
+        let text = "\u{fe00}\u{fe0f}\u{e0100}\u{e01ef}\u{200c}\u{200d}";
+        assert_eq!(
+            split(text, false, CharacterProperties::default(), false, 0),
+            [(text.into(), json!({}), false)]
         );
     }
 

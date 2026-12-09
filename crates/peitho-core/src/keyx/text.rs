@@ -194,10 +194,7 @@ pub(super) fn emit_note<'package>(
         // paragraph boundary without losing formatting. str::split retains
         // leading, adjacent and trailing empty paragraphs.
         for text in line.split(UNSUPPORTED_RUN_SEPARATORS) {
-            paragraphs.push(NoteParagraph::new(
-                presets,
-                RunContents::unstyled(text.to_owned()),
-            ));
+            paragraphs.push(NoteParagraph::new(presets, RunContents::speaker_note(text)));
         }
     }
     Note { paragraphs }
@@ -447,6 +444,7 @@ impl ResolvedList {
             },
             // Keep schema defaults for label scale, font and vertical offset.
             Bullet::Character(character) => Self::Bullet {
+                // Derivation yields only •, ◦, ▪; native_bullets_are_not_east_asian pins their classification.
                 label: ListStringLabel {
                     string: character.get().to_string(),
                 },
@@ -853,7 +851,7 @@ pub(super) fn number_prompt<'package>(
 ) -> NumberSuffix<'package> {
     NumberSuffix(Text::from_layout_prompt(
         preset,
-        RunContents::unstyled(String::new()),
+        RunContents::empty_number_prompt(),
     ))
 }
 
@@ -1117,7 +1115,7 @@ fn number_paragraph_overrides(number: &PageNumberOverrides, base: &TextStyle) ->
 #[cfg(any(test, feature = "keyx-test-support"))]
 fn plain_contents<'package>(text: String) -> Result<RunContents<'package>, InvalidValue> {
     audit_string(&text).map_err(InvalidValue::new)?;
-    Ok(RunContents::unstyled(text))
+    Ok(RunContents::for_probe(&text))
 }
 
 /// Slot runs, cell runs and prompts share the separators split by notes.
@@ -1143,7 +1141,7 @@ pub(super) fn literal_contents<'package>(
 /// Measurement controls intentionally exercise unmeasured text strings.
 #[cfg(feature = "keyx-test-support")]
 pub(super) fn probe_contents<'package>(text: String) -> RunContents<'package> {
-    RunContents::unstyled(text)
+    RunContents::for_probe(&text)
 }
 
 /// Emit audited text pieces and separate, unstyled counted breaks.
@@ -1151,7 +1149,7 @@ fn emit_runs<'package>(
     package: &mut Registrations<'package>,
     audited: AuditedRuns<'_>,
 ) -> RunContents<'package> {
-    let mut contents = RunContents::default();
+    let mut contents = RunContents::empty();
     for run in audited.runs {
         contents.append(
             RunContents::styled(
@@ -1652,7 +1650,7 @@ mod tests {
                     &level,
                     &plan,
                     properties,
-                    RunContents::default(),
+                    RunContents::empty(),
                 )
                 .unwrap();
                 let wire = serde_json::to_value(paragraph).unwrap();

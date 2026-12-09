@@ -1,7 +1,6 @@
 //! Compare the shared rule with real PPTX notes parts without changing attested code.
 
-#[path = "../tests/support/pptx_measure.rs"]
-mod m;
+use crate::pptx_measure_test_support as m;
 
 use std::io::{Cursor, Read};
 

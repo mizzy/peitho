@@ -16,7 +16,10 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[path = "keyx_script_fixtures.rs"]
 mod scripts;
-pub use scripts::{script_override_fixture, script_runs_package, SCRIPT_PROBES, SCRIPT_TEXT};
+pub use scripts::{
+    script_override_fixture, script_runs_package, SCRIPT_IVS_TEXT, SCRIPT_PROBES,
+    SCRIPT_REVIEW_PROBES, SCRIPT_TEXT,
+};
 
 #[path = "keyx_reveal_fixtures.rs"]
 mod reveal;
@@ -72,6 +75,7 @@ pub fn completed_packages() -> Result<Vec<Vec<u8>>> {
     let mut packages = vec![
         script_runs_package(false)?.bytes,
         script_override_fixture()?.0.bytes,
+        scripts::script_review_package()?.bytes,
         layout_binding_package()?.bytes,
         text_geometry_package()?.bytes,
         text_differences_package()?.bytes,
@@ -541,20 +545,29 @@ pub fn table_rejection_package(kind: &str) -> Result<ProbeOutput> {
     let mut pages = tables_input()?;
     let cell = &mut pages[0]["slots"][0]["fragments"][0]["content"]["rows"][1]["cells"][0];
     match kind {
-        "font-pair" | "font-override" => {
-            cell["paragraphs"][0]["runs"][0]["text"] = json!("Latin \u{65e5}\u{672c}\u{8a9e}");
-            if kind == "font-override" {
-                cell["paragraphs"][0]["runs"][0]["style"]["fontFamily"] = json!("Cell Run");
-            }
-        }
         "stroke" => cell["borders"][0]["widthPx"] = json!(0.1),
         _ => cell["paragraphs"][0]["runs"][0]["text"] = json!(format!("a{kind}b")),
+    }
+    text_package_from_measurement(TABLES_SOURCE, &[("tables", LINK_PROBE_LAYOUT)], pages)
+}
+
+pub fn table_script_fonts_package(override_font: bool) -> Result<ProbeOutput> {
+    let mut pages = tables_input()?;
+    let run = &mut pages[0]["slots"][0]["fragments"][0]["content"]["rows"][1]["cells"][0]
+        ["paragraphs"][0]["runs"][0];
+    run["text"] = json!("Latin 日本語");
+    if override_font {
+        run["style"]["fontFamily"] = json!("Cell Run");
     }
     text_package_with_font_pairs(
         TABLES_SOURCE,
         &[("tables", LINK_PROBE_LAYOUT)],
         pages,
-        Some(kind),
+        Some(if override_font {
+            "font-override"
+        } else {
+            "font-pair"
+        }),
     )
 }
 
@@ -1428,6 +1441,19 @@ pub fn text_probe_package() -> Result<Vec<u8>> {
         std::sync::OnceLock::new();
     BYTES
         .get_or_init(|| {
+            before_script_review_probes_package()
+                .and_then(|bytes| scripts::append_script_review_probes(&bytes))
+                .map_err(|e| e.to_string())
+        })
+        .clone()
+        .map_err(Into::into)
+}
+
+pub fn before_script_review_probes_package() -> Result<Vec<u8>> {
+    static BYTES: std::sync::OnceLock<std::result::Result<Vec<u8>, String>> =
+        std::sync::OnceLock::new();
+    BYTES
+        .get_or_init(|| {
             before_script_probes_package()
                 .and_then(|bytes| scripts::append_script_probes(&bytes))
                 .map_err(|e| e.to_string())
@@ -1499,11 +1525,13 @@ pub fn task11_complete_text_probe_package() -> Result<Vec<u8>> {
 
 /// Keep the repeatability assertion independent of the shared per-test cache.
 pub fn text_probe_package_uncached() -> Result<Vec<u8>> {
-    scripts::append_script_probes(&numbers::append_number_alignment_probes(
-        &numbers::append_number_override_probes(&numbers::append_number_probes(
-            &notes::append_note_separator_probes(&notes::append_default_note_style_probes(
-                &notes::append_note_probes(&backgrounds::append_background_probes(
-                    &task10_complete_text_probe_package_uncached()?,
+    scripts::append_script_review_probes(&scripts::append_script_probes(
+        &numbers::append_number_alignment_probes(&numbers::append_number_override_probes(
+            &numbers::append_number_probes(&notes::append_note_separator_probes(
+                &notes::append_default_note_style_probes(&notes::append_note_probes(
+                    &backgrounds::append_background_probes(
+                        &task10_complete_text_probe_package_uncached()?,
+                    )?,
                 )?)?,
             )?)?,
         )?)?,

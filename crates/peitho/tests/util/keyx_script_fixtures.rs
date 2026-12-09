@@ -16,6 +16,9 @@ pub const SCRIPT_PROBES: [&str; 9] = [
     "script-number-suffix",
 ];
 
+pub const SCRIPT_IVS_TEXT: &str = "葛\u{e0100}飾区 と 葛飾区";
+pub const SCRIPT_REVIEW_PROBES: [&str; 2] = ["script-ivs", "script-ivs-equal-control"];
+
 pub fn script_runs_package(equal: bool) -> Result<ProbeOutput> {
     let layout = r#"<section><slot name="body" accepts="blocks" arity="1..*"></slot></section>"#;
     let mut source = "---\npage_numbers: current\n---\n".to_owned();
@@ -184,15 +187,91 @@ pub fn script_override_fixture() -> Result<(ProbeOutput, peitho_core::pptx::layo
 
 /// Append production objects after every frozen text, table and number probe.
 pub(super) fn append_script_probes(bytes: &[u8]) -> Result<Vec<u8>> {
-    use peitho_core::keyx::test_support::edit_probe_json;
     let production = KeyxPackage::read(&script_runs_package(false)?.bytes)?;
+    append_script_package(bytes, &production, &SCRIPT_PROBES, "text-probe-scripts-")
+}
+
+pub fn script_review_package() -> Result<ProbeOutput> {
+    let layout = r#"<section><slot name="body" accepts="blocks" arity="1..*"></slot></section>"#;
+    let mut source = String::new();
+    let mut pages = Vec::new();
+    for (index, name) in SCRIPT_REVIEW_PROBES.into_iter().enumerate() {
+        if index > 0 {
+            source.push_str("\n---\n\n");
+        }
+        let text = SCRIPT_IVS_TEXT;
+        source.push_str(&format!(
+            "<!-- {{\"key\":\"{name}\",\"layout\":\"{name}\"}} -->\n"
+        ));
+        source.push_str(text);
+        source.push('\n');
+        let mut paragraph = m::paragraph(text);
+        let mut root = m::root_style();
+        if index % 2 == 1 {
+            root["style"]["fontFamily"] = json!("Script Equal");
+            paragraph["runs"][0]["style"]["fontFamily"] = json!("Script Equal");
+        }
+        let mut fragment = m::fragment("body:0", json!({"kind":"text","paragraphs":[paragraph]}));
+        fragment["rect"] = json!({"x":72.0,"y":128.0,"w":1136.0,"h":48.0});
+        pages.push(
+            json!({"key":name,"step":0,"rootStyle":root,"pageNumber":null,
+            "slots":[m::slot("body",vec![fragment])]}),
+        );
+    }
+    let layouts: Vec<_> = SCRIPT_REVIEW_PROBES
+        .into_iter()
+        .map(|name| (name, layout))
+        .collect();
+    text_package_with_font_pairs(&source, &layouts, pages, Some("script-pair"))
+}
+
+pub(super) fn append_script_review_probes(bytes: &[u8]) -> Result<Vec<u8>> {
+    let mut production = KeyxPackage::read(&script_review_package()?.bytes)?;
+    // Removing the bullet layouts must not renumber slide 240's frozen font preset.
+    let font = production
+        .presets
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|preset| preset["identifier"] == "preset-5")
+        .ok_or("missing script review font preset")?;
+    assert_eq!(
+        font["properties"],
+        json!({"font_name":"Hiragino Mincho ProN"})
+    );
+    font["identifier"] = json!("preset-9");
+    for part in production.main["slides"][0]["contents"][0]["object"]["textbox"]["text"]
+        ["paragraphs"][0]["contents"]
+        .as_array_mut()
+        .unwrap()
+    {
+        if part["run"]["style"]["preset_identifier"] == "preset-5" {
+            part["run"]["style"]["preset_identifier"] = json!("preset-9");
+        }
+    }
+    production.assert_all_references_resolve()?;
+    append_script_package(
+        bytes,
+        &production,
+        &SCRIPT_REVIEW_PROBES,
+        "text-probe-script-review-",
+    )
+}
+
+fn append_script_package(
+    bytes: &[u8],
+    production: &KeyxPackage,
+    names: &[&str],
+    prefix: &str,
+) -> Result<Vec<u8>> {
+    use peitho_core::keyx::test_support::edit_probe_json;
     edit_probe_json(bytes, |main, presets| {
-        for (index, name) in SCRIPT_PROBES.into_iter().enumerate() {
+        for (index, name) in names.iter().enumerate() {
             let mut slide = production.main["slides"][index].clone();
             let mut layout = production.layout_named(name)?.clone();
             let identifier = format!("text-probe-{name}");
-            import_presets(&mut slide, &production, presets, "text-probe-scripts-")?;
-            import_presets(&mut layout, &production, presets, "text-probe-scripts-")?;
+            import_presets(&mut slide, production, presets, prefix)?;
+            import_presets(&mut layout, production, presets, prefix)?;
             layout["identifier"] = json!(identifier);
             layout["background"] = json!({"standard":{"color":{"rgba":{
                 "color_space":"srgb","red":1.0,"green":1.0,"blue":1.0,"alpha":1.0
