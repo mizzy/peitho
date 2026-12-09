@@ -7054,6 +7054,36 @@ fn keyx_paint_rejects_inexpressible_properties_and_audits_empty_text() -> Result
 }
 
 #[test]
+fn keyx_rounded_decorations_match_root_box_shape_bytes() -> Result<(), Box<dyn Error>> {
+    let output = fixtures::code_box_package()?;
+    let package = KeyxPackage::read(&output.bytes)?;
+    package.validate_emitted(&schema::load_pinned()?)?;
+    for (index, &(radius, border)) in source_support::CODE_BOX_CASES.iter().enumerate() {
+        let shapes: Vec<_> = package.main["slides"][index]["contents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|object| object["object"].get("shape"))
+            .collect();
+        assert_eq!(shapes.len(), 2);
+        assert_eq!(
+            serde_json::to_string(shapes[0])?,
+            serde_json::to_string(shapes[1])?,
+            "radius={radius}, border={border:?}"
+        );
+        if radius == 0.0 || radius <= border.unwrap_or(0.0) / 2.0 {
+            assert!(shapes[0].get("path").is_none());
+        } else {
+            assert!(shapes[0]["path"]["bezier"]["path"]
+                .as_str()
+                .unwrap()
+                .contains('A'));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn keyx_box_audit_matches_shape_paint_ownership() -> Result<(), Box<dyn Error>> {
     for kind in ["unpainted-radius", "background-paint"] {
         let output = fixtures::unsupported_text_package(kind)?;

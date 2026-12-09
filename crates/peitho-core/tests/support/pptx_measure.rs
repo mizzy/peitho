@@ -336,6 +336,57 @@ pub fn reveal_only_body(body: &str, content: Value) -> (Deck<Rendered>, PptxMeas
 pub const BASELINE: &str =
     "# Intro\n\nBefore.\n\n```rust\nfn main() {}\n```\n\nAfter.\n\n---\n\n# Closing\n\nDone.\n";
 
+pub const CODE_BOX_SOURCE: &str = "# Code\n\n```\ncode\n```\n";
+
+pub fn code_box_measurement(
+    radius: f64,
+    border_width: Option<f64>,
+    descendant: bool,
+) -> PptxMeasurement {
+    let mut code = fragment("code:0", text("code"));
+    code["rect"] = json!({"x":20,"y":100,"w":600,"h":100});
+    let fill = color(240, 240, 240, 1.0);
+    let border = border_width.map(|width| json!({"color":color(1,2,3,0.5),"widthPx":width}));
+    if descendant {
+        code["decorations"] =
+            json!([{"rect":code["rect"],"fill":fill,"border":border,"radiusPx":radius}]);
+    } else {
+        code["box"] = json!({"fill":fill,"border":border,"radiusPx":radius,"ownership":"shape"});
+    }
+    code["content"]["paragraphs"][0]["spaceBeforePx"] = json!(14);
+    let mut page = page("code", 0, vec![], vec![code]);
+    page["slots"][2]["frame"] = json!({"x":34,"y":114,"w":572,"h":72});
+    measurement(vec![page])
+}
+
+pub const CODE_BOX_CASES: &[(f64, Option<f64>)] = &[
+    (0.0, Some(4.0)),
+    (0.0, None),
+    (1.0, Some(4.0)),
+    (12.0, Some(4.0)),
+    (12.0, Some(1.25)),
+    (12.0, None),
+    (1000.0, Some(4.0)),
+    (0.00001, Some(4.0)),
+];
+
+pub fn code_box_pairs() -> (String, PptxMeasurement) {
+    let mut source = Vec::new();
+    let mut pages = Vec::new();
+    for (index, &(radius, border)) in CODE_BOX_CASES.iter().enumerate() {
+        let mut page =
+            serde_json::to_value(&code_box_measurement(radius, border, false).pages[0]).unwrap();
+        let key = format!("code-{index}");
+        page["key"] = json!(key);
+        let code = &mut page["slots"][2]["fragments"][0];
+        code["decorations"] = json!([{"rect":code["rect"],"fill":code["box"]["fill"],
+            "border":code["box"]["border"],"radiusPx":radius}]);
+        source.push(format!("<!-- {{\"key\":\"{key}\"}} -->\n{CODE_BOX_SOURCE}"));
+        pages.push(page);
+    }
+    (source.join("\n---\n\n"), measurement(pages))
+}
+
 pub fn baseline() -> PptxMeasurement {
     measurement(vec![
         page(
@@ -513,7 +564,8 @@ pub fn rich() -> PptxMeasurement {
         {"heightPx": 40.75, "cells": [cell("Cell"), cell("")]},
     ]});
     let mut quote = fragment("body:1", text("Quote."));
-    quote["decorations"] = json!([{"rect": rect(), "fill": color(51,85,119,1.0), "border": null}]);
+    quote["decorations"] =
+        json!([{"radiusPx":0,"rect": rect(), "fill": color(51,85,119,1.0), "border": null}]);
     let mut code = fragment(
         "code:0",
         json!({"kind":"text", "paragraphs":[paragraph("Example"),paragraph("fn main() {}")]}),

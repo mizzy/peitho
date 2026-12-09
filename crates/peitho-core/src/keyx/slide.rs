@@ -6,8 +6,8 @@ use crate::pptx::{
     capture::CaptureDiagnostic,
     design::DesignInput,
     layout::{
-        ContentOverrides, FragmentOverrides, PageOverrides, PicturePlacement, SlotGeometry,
-        SlotGroup,
+        ContentOverrides, FragmentOverrides, PageOverrides, PicturePlacement, ShapeGeometry,
+        SlotGeometry, SlotGroup,
     },
     measure::{DecorationOwnership, MeasurementLocation},
     ImageBytes, NativeImage,
@@ -115,8 +115,13 @@ pub(super) fn fragment_shapes<C>(
     let color = |color| CharacterFill {
         color: Color::Rgba(RgbColor::from_checked(color)),
     };
+    // Both exporters take the corner decision from ShapeGeometry, so drawing
+    // any box requires deciding its corners.
+    let path = |frame, geometry| match geometry {
+        ShapeGeometry::Rect => None,
+        ShapeGeometry::RoundRect(corner) => ShapePath::rounded(frame, corner),
+    };
     let box_style = fragment.box_style();
-    // Location carries identity, paint is independent of code status, and corner_adjustment already encodes radius.
     if box_style.ownership() == DecorationOwnership::Shape
         && (box_style.fill().is_some() || box_style.border().is_some())
     {
@@ -131,7 +136,7 @@ pub(super) fn fragment_shapes<C>(
             geometry: layout::frame(frame).map_err(|_| reject("box geometry"))?,
             fill: box_style.fill().map(color),
             stroke,
-            path: ShapePath::rounded(frame, box_style.corner_adjustment()),
+            path: path(frame, box_style.geometry()),
         });
     }
     for decoration in fragment.decorations() {
@@ -142,7 +147,7 @@ pub(super) fn fragment_shapes<C>(
             stroke: Stroke::from_border(decoration.border()).map_err(|_| {
                 reject("decoration border width outside Keynote's 0.25..=100 point range")
             })?,
-            path: None,
+            path: path(decoration.frame(), decoration.geometry()),
         });
     }
     Ok(())

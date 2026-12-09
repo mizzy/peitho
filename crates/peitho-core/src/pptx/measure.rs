@@ -954,6 +954,8 @@ pub struct MeasuredDecoration {
     pub fill: Option<MeasuredColor>,
     #[serde(deserialize_with = "required_option")]
     pub border: Option<MeasuredBorder>,
+    /// Finite and nonnegative, in CSS pixels.
+    pub radius_px: f64,
 }
 
 #[cfg_attr(any(test, feature = "ts-bindings"), derive(ts_rs::TS))]
@@ -2359,6 +2361,7 @@ fn validate_page<'a>(
                 validate_rect(decoration.rect, "decoration rect", &location)?;
                 validate_color(decoration.fill.as_ref(), &location)?;
                 validate_border(decoration.border.as_ref(), &location)?;
+                nonnegative(decoration.radius_px, "decoration radius", &location)?;
                 if decoration.fill.is_none() && decoration.border.is_none() {
                     return Err(location.error("decoration has neither fill nor border"));
                 }
