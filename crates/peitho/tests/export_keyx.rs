@@ -330,12 +330,16 @@ fn keyx_review_picture_probes_follow_production_layout_samples() -> Result<(), B
     let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
     let first = reader.next_frame(&mut pixels)?;
     assert!(pixels[..first.buffer_size()]
-        .chunks_exact(4)
-        .all(|p| p == [255, 0, 0, 255]));
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .all(|p| *p == [255, 0, 0, 255]));
     let second = reader.next_frame(&mut pixels)?;
     assert!(pixels[..second.buffer_size()]
-        .chunks_exact(4)
-        .all(|p| p == [0, 0, 255, 255]));
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .all(|p| *p == [0, 0, 255, 255]));
     Ok(())
 }
 
