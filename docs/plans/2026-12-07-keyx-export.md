@@ -734,6 +734,26 @@ KEYX_ARTIFACT_DIR=.screenshots/keyx cargo test -p peitho --test export_keyx keyx
 scripts/keyx-keynote-check.sh open .screenshots/keyx/backgrounds.keyx .screenshots/keyx/backgrounds-open
 ```
 
+**As built** (2026-12-09):
+
+- A layout's background is the PNG derivation chose (`LayoutInput::background_png`), registered through the media registry and written as an image fill with technique `stretch`; a layout with no PNG gets a solid fill in the theme's existing `light1` colour (sRGB, alpha 1) and registers no media. A slide writes no `background` when it inherits and an image fill only when derivation gave the page an override (`PageOverrides::background`). The keyx side compares no pixels and votes on nothing.
+- The background type has two private-field constructors, image (from a registered PNG reference) and solid (from a checked colour), and a PNG reference is minted only from signature-checked `PngBytes` (derivation is the only production source), so a background cannot name an unregistered file, another media kind or another technique. The production layout constructor takes the background as a required argument and the production slide setter takes only a PNG reference, so a layout without a background and a solid slide override cannot be written outside the test-support probes. Equal bytes are one file in `Data/`; two captures with equal decoded pixels but different encodings are already one background by derivation's vote.
+- Decoration is not duplicated: what the captured background owns (static layout text, an image's own border and shadow) is only in the background image and gets no shape (the emitter never reads layout HTML, so static text cannot reach it; the border case is asserted); the fill shapes the emitter writes for native fragments stay at the bottom of the slide's objects, below all content, as before. `keyx_backgrounds` asserts the exact shapes and their frames for a fixture with one decoration of each owner. A reveal step copy carries its own override or inherits, page by page.
+- The independent checker requires a background on every emitted layout and reads backgrounds strictly (exactly one of an image fill or a colour; the resource resolves and is a PNG by its bytes; technique `stretch`; sRGB, alpha exactly 1), with a mutation test per rule. The solid branch is not reachable from derivation today, which always supplies a PNG; it mirrors the pptx master's `light1` default.
+
+**Measured** — 2026-12-09, Keynote 16.0 (macOS 27.2.1, Japanese UI). `backgrounds.keyx` SHA-256 `bf38674c458bbc62b5e9c00ef6aefb7b81e810827319fbd0abe9f42cc53ddba6`; probes are slides 160–169 of `text-probe.keyx` `4b49d1e70cf9a90cf2e12aae82994008e481846fba6032d404a5b8475c6f8a75`. Method as before: scratch copies, slide images exported at 1 px per point, pixels read, closed without saving. **Keynote's exported slide images carry the Display P3 profile**; colours must be converted to sRGB before they are compared with written values (a written sRGB (230, 153, 51) reads (218, 156, 73) in the raw file). Earlier measurements read black, white and positions, which the profile does not move.
+
+| Written | Observed |
+|---|---|
+| layout image fill, `stretch`, 960 × 540 PNG; the slide writes no background (slide 160) | the slide shows the layout's image, edge to edge |
+| the same layout, slide with its own image fill (slide 161) | the slide's image replaces the layout's |
+| layout solid colour, slide inherits (slide 162); image layout with a solid slide override (slide 163) | the written colour, exact after conversion to sRGB (within 1/255) |
+| `stretch` with a 1920 × 1080 and a 480 × 270 PNG (slides 168, 169) | both fill the slide exactly; the pixel size does not matter |
+| `natural_size`, `scale_to_fill`, `scale_to_fit`, `tile` with a 960 × 540 PNG (slides 164–167) | the same picture as `stretch` at this size; only `stretch` is emitted |
+| `backgrounds.keyx` (two layouts, four slides, one page override) | opens with the no-warnings line; slides 1 and 2 show their layout's background, slide 3 its override, slide 4 the other layout's; a new slide made in Keynote from each layout shows that layout's background |
+
+Not measured: editing a layout's background in Keynote and watching inheriting slides follow (the new-slide check shows inheritance; the edit needs the UI). Since #871 the pptx derivation shares one background image between slides that draw the same pixels; the keyx emitter takes that result as is.
+
 ### 12. Preserve retained speaker notes
 
 **Dependencies:** 11. **Goal:** Put authored notes on the page they already belong to, with no positional reassignment.

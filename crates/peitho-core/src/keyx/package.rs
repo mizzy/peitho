@@ -10,13 +10,14 @@ use std::{
 use serde::{Serialize, Serializer};
 use zip::{write::SimpleFileOptions, CompressionMethod, DateTime, ZipWriter};
 
+use crate::pptx::design::PngBytes;
+
 use super::media::{AnimationLoop, Media};
 use super::model::{
-    CanvasObject, CharacterDelta, Fill, FramePt, ImageFill, ImageTechnique, IndirectResource,
-    InvalidValue, ListStyle, Manifest, PaintShape, ParagraphStyle, Picture, PlaceholderDefinition,
-    PlaceholderInfo, PlaceholderKind, Presentation, Property, Resource, SizePt, Slide,
-    SlideBackground, SlideLayout, SlideObject, SourceKind, Stroke, Text, TextFramePt, TextLayout,
-    Textbox, Theme,
+    CanvasObject, CharacterDelta, Fill, FramePt, InvalidValue, ListStyle, Manifest, PaintShape,
+    ParagraphStyle, Picture, PlaceholderDefinition, PlaceholderInfo, PlaceholderKind, Presentation,
+    Property, SizePt, Slide, SlideBackground, SlideLayout, SlideObject, SourceKind, Stroke, Text,
+    TextFramePt, TextLayout, Textbox, Theme,
 };
 
 // Invariance prevents a handle from being coerced to a nested package's brand.
@@ -84,6 +85,16 @@ pub struct DataRef<'package> {
     kind: MediaKind,
     media: Media,
     brand: Brand<'package>,
+}
+
+/// Only PNG registration can mint a background resource handle.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PngRef<'package>(DataRef<'package>);
+
+impl<'package> PngRef<'package> {
+    pub(super) fn data(self) -> DataRef<'package> {
+        self.0
+    }
 }
 
 /// Registered still media, including single-frame GIF and PNG resources.
@@ -358,6 +369,10 @@ impl<'package> Registrations<'package> {
         self.data.push(RegisteredData { reference, bytes });
         reference
     }
+
+    pub(super) fn add_png_resource(&mut self, png: &PngBytes) -> PngRef<'package> {
+        PngRef(self.add_data_resource(MediaKind::Png, png.as_slice().to_vec()))
+    }
 }
 
 impl Package<'_> {
@@ -409,9 +424,26 @@ impl<'package> Package<'package> {
         self.registrations.add_textbox_preset(paragraph, layout)
     }
 
-    pub fn add_layout(
+    pub(super) fn add_layout(
         &mut self,
         name: impl Into<String>,
+        background: SlideBackground<'package>,
+    ) -> Result<LayoutRef<'package>, PackageError> {
+        self.register_layout(name, Some(background))
+    }
+
+    #[cfg(feature = "keyx-test-support")]
+    pub fn add_probe_layout(
+        &mut self,
+        name: impl Into<String>,
+    ) -> Result<LayoutRef<'package>, PackageError> {
+        self.register_layout(name, None)
+    }
+
+    fn register_layout(
+        &mut self,
+        name: impl Into<String>,
+        background: Option<SlideBackground<'package>>,
     ) -> Result<LayoutRef<'package>, PackageError> {
         let name = name.into();
         if self.main.theme.slide_layouts.iter().any(|l| l.name == name) {
@@ -424,7 +456,7 @@ impl<'package> Package<'package> {
         self.main.theme.slide_layouts.push(SlideLayout {
             identifier: reference,
             name,
-            background: None,
+            background,
             contents: Vec::new(),
         });
         Ok(reference)
@@ -542,6 +574,7 @@ impl<'package> Package<'package> {
         Slide {
             identifier: format!("slide-{}", self.main.slides.len() + 1),
             layout,
+            background: None,
             contents: Vec::new(),
         }
     }
@@ -576,25 +609,6 @@ impl<'package> Package<'package> {
 
     pub fn add_data_resource(&mut self, kind: MediaKind, bytes: Vec<u8>) -> DataRef<'package> {
         self.registrations.add_data_resource(kind, bytes)
-    }
-
-    pub fn set_layout_background(
-        &mut self,
-        layout: LayoutRef<'package>,
-        data: DataRef<'package>,
-    ) -> Result<(), PackageError> {
-        self.main
-            .theme
-            .slide_layouts
-            .get_mut(layout.index)
-            .ok_or(PackageError::MissingLayout)?
-            .background = Some(SlideBackground {
-            standard: Fill::Image(ImageFill {
-                resource: Resource::Indirect(IndirectResource { filename: data }),
-                technique: ImageTechnique::Stretch,
-            }),
-        });
-        Ok(())
     }
 
     /// Same metadata and deflate level as the PPTX writer. JSON-first order
@@ -648,6 +662,15 @@ pub struct SlideWriter<'writer, 'package> {
 }
 
 impl<'package> SlideWriter<'_, 'package> {
+    pub(super) fn set_background(&mut self, png: PngRef<'package>) {
+        self.slide.background = Some(SlideBackground::image(png));
+    }
+
+    #[cfg(feature = "keyx-test-support")]
+    pub(super) fn set_solid_background_for_probe(&mut self, color: super::model::RgbColor) {
+        self.slide.background = Some(SlideBackground::solid(color));
+    }
+
     pub(super) fn prepend_paint(&mut self, shapes: Vec<PaintShape>) {
         self.slide.contents.splice(
             0..0,
@@ -842,6 +865,10 @@ mod tests {
     use super::*;
     use crate::keyx::model::{FramePt, ParagraphStyle, RgbColor, TextLayout};
 
+    fn white_background<'package>() -> SlideBackground<'package> {
+        SlideBackground::solid(RgbColor::new(1.0, 1.0, 1.0).unwrap())
+    }
+
     fn title_style() -> ParagraphStyle {
         ParagraphStyle::new(
             "Helvetica-Bold",
@@ -855,7 +882,7 @@ mod tests {
     #[test]
     fn keyx_unregistered_placeholder_returns_an_error() {
         let error = Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
-            let layout = p.add_layout("lookup").unwrap();
+            let layout = p.add_layout("lookup", white_background()).unwrap();
             let missing = PlaceholderRef { layout, index: 0 };
             p.add_slide(layout)
                 .unwrap()
@@ -882,7 +909,7 @@ mod tests {
     fn keyx_page_writer_registers_presets_and_keeps_paint_behind_existing_content() {
         use crate::keyx::model::{CharacterFill, Color};
         let bytes = Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
-            let layout = p.add_layout("page-writer").unwrap();
+            let layout = p.add_layout("page-writer", white_background()).unwrap();
             p.add_slide(layout).unwrap();
             p.with_slide(layout, |p, slide| {
                 let paragraph = p.add_paragraph_preset(title_style());
@@ -943,7 +970,7 @@ mod tests {
             assert_ne!(first.index, jpeg.index);
             let different = p.add_data_resource(MediaKind::Png, b"different".to_vec());
             assert_ne!(first.index, different.index);
-            let layout = p.add_layout("resources").unwrap();
+            let layout = p.add_layout("resources", white_background()).unwrap();
             p.add_slide(layout).unwrap();
             p.finish().unwrap()
         });
@@ -965,8 +992,8 @@ mod tests {
     #[test]
     fn keyx_tagged_image_handles_reject_foreign_and_wrong_kind_fills_atomically() {
         Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
-            let first = p.add_layout("first").unwrap();
-            let second = p.add_layout("second").unwrap();
+            let first = p.add_layout("first", white_background()).unwrap();
+            let second = p.add_layout("second", white_background()).unwrap();
             let data = p.add_data_resource(MediaKind::Png, Vec::new()).picture();
             let frame = FramePt::new(10.0, 20.0, 30.0, 40.0).unwrap();
             let picture = || Picture::new(frame, data);
@@ -1007,8 +1034,8 @@ mod tests {
         Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
             let paragraph = p.add_paragraph_preset(title_style());
             let textbox = p.add_textbox_preset(paragraph, TextLayout::measured());
-            let first = p.add_layout("first").unwrap();
-            let second = p.add_layout("second").unwrap();
+            let first = p.add_layout("first", white_background()).unwrap();
+            let second = p.add_layout("second", white_background()).unwrap();
             let title = p
                 .add_title_placeholder(
                     first,
@@ -1031,8 +1058,8 @@ mod tests {
         Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
             let paragraph = p.add_paragraph_preset(title_style());
             let textbox = p.add_textbox_preset(paragraph, TextLayout::measured());
-            let layout = p.add_layout("minimal").unwrap();
-            assert!(p.add_layout("minimal").is_err());
+            let layout = p.add_layout("minimal", white_background()).unwrap();
+            assert!(p.add_layout("minimal", white_background()).is_err());
             let frame = FramePt::new(54.0, 48.0, 852.0, 44.0).unwrap();
             let title = p.add_title_placeholder(layout, textbox, frame).unwrap();
             assert!(p.add_title_placeholder(layout, textbox, frame).is_err());
@@ -1053,7 +1080,7 @@ mod tests {
         Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
             let paragraph = p.add_paragraph_preset(title_style());
             let textbox = p.add_textbox_preset(paragraph, TextLayout::measured());
-            let layout = p.add_layout("minimal").unwrap();
+            let layout = p.add_layout("minimal", white_background()).unwrap();
             let frame = FramePt::new(54.0, 48.0, 852.0, 44.0).unwrap();
             let body = p
                 .add_text_placeholder(
@@ -1083,7 +1110,7 @@ mod tests {
         Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
             let paragraph = p.add_paragraph_preset(title_style());
             let textbox = p.add_textbox_preset(paragraph, TextLayout::measured());
-            let layout = p.add_layout("minimal").unwrap();
+            let layout = p.add_layout("minimal", white_background()).unwrap();
             let frame = FramePt::new(54.0, 48.0, 852.0, 44.0).unwrap();
             let body = p
                 .add_text_placeholder(
@@ -1125,7 +1152,7 @@ mod tests {
             Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
                 let paragraph = p.add_paragraph_preset(title_style());
                 let textbox = p.add_textbox_preset(paragraph, TextLayout::measured());
-                let layout = p.add_layout("prompt audit").unwrap();
+                let layout = p.add_layout("prompt audit", white_background()).unwrap();
                 let error = p
                     .add_text_placeholder(
                         layout,
@@ -1152,7 +1179,7 @@ mod tests {
         let bytes = Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
             let paragraph = p.add_paragraph_preset(title_style());
             let textbox = p.add_textbox_preset(paragraph, TextLayout::measured());
-            let layout = p.add_layout("minimal").unwrap();
+            let layout = p.add_layout("minimal", white_background()).unwrap();
             let title = p
                 .add_title_placeholder(
                     layout,
@@ -1192,7 +1219,7 @@ mod tests {
         let bytes = Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
             let paragraph = p.add_paragraph_preset(title_style());
             let textbox = p.add_textbox_preset(paragraph, TextLayout::measured());
-            let layout = p.add_layout("minimal").unwrap();
+            let layout = p.add_layout("minimal", white_background()).unwrap();
             let title = p
                 .add_title_placeholder(
                     layout,
@@ -1217,7 +1244,8 @@ mod tests {
             serde_json::from_reader(zip.by_name("presets.json").unwrap()).unwrap();
         assert!(main["theme"]["slide_layouts"][0]
             .get("background")
-            .is_none());
+            .is_some());
+        assert!(main["slides"][0].get("background").is_none());
         for preset in presets.as_array().unwrap() {
             assert!(preset.get("parent_identifier").is_none());
             assert!(preset["properties"].get("fill").is_none());
@@ -1227,20 +1255,33 @@ mod tests {
     #[test]
     fn keyx_resources_and_preset_parents_are_registered_with_their_handles() {
         use std::io::{Cursor, Read};
+        let mut png_bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png_bytes, 1, 1);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&[17, 34, 51])
+                .unwrap();
+        }
+        let png = PngBytes::new(png_bytes).unwrap();
         let bytes = Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut p| {
             let parent = p.add_paragraph_preset(title_style());
             let child = p.add_paragraph_preset_with_parent(parent, title_style());
             let textbox = p.add_textbox_preset(child, TextLayout::measured());
-            let layout = p.add_layout("resource probe").unwrap();
-            let data = p.add_data_resource(MediaKind::Png, b"probe bytes".to_vec());
+            let data = p.registrations().add_png_resource(&png);
             assert!(matches!(
-                p.registrations.data[data.index].reference.kind,
+                p.registrations.data[data.data().index].reference.kind,
                 MediaKind::Png
             ));
             for index in 1..10 {
                 p.add_data_resource(MediaKind::Png, vec![index]);
             }
-            p.set_layout_background(layout, data).unwrap();
+            let layout = p
+                .add_layout("resource probe", SlideBackground::image(data))
+                .unwrap();
             let title = p
                 .add_title_placeholder(
                     layout,
@@ -1299,6 +1340,6 @@ mod tests {
             .unwrap()
             .read_to_end(&mut data)
             .unwrap();
-        assert_eq!(data, b"probe bytes");
+        assert_eq!(data, png.as_slice());
     }
 }

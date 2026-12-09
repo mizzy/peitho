@@ -5,7 +5,8 @@ use std::{fmt, num::NonZeroU32};
 
 use super::diagnostic::{CellPaddingCollector, CellPaddingRaise, CellSide};
 use super::package::{
-    CharacterPreset, DataRef, LayoutRef, ListPreset, ParagraphPreset, PresetRef, TextboxPreset,
+    CharacterPreset, DataRef, LayoutRef, ListPreset, ParagraphPreset, PngRef, PresetRef,
+    TextboxPreset,
 };
 use super::text::RunContents;
 
@@ -533,6 +534,8 @@ pub(super) struct Slide<'package> {
     pub identifier: String,
     #[serde(serialize_with = "super::package::serialize_layout_ref")]
     pub layout: LayoutRef<'package>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub background: Option<SlideBackground<'package>>,
     pub contents: Vec<SlideObject<'package>>,
 }
 
@@ -1543,19 +1546,39 @@ impl<'package> CharacterFormatting<'package> {
 
 #[derive(Serialize)]
 pub(super) struct SlideBackground<'package> {
-    pub standard: Fill<'package>,
+    standard: Fill<'package>,
+}
+
+impl<'package> SlideBackground<'package> {
+    pub(super) fn image(png: PngRef<'package>) -> Self {
+        Self {
+            standard: Fill::Image(ImageFill {
+                resource: Resource::Indirect(IndirectResource {
+                    filename: png.data(),
+                }),
+                technique: ImageTechnique::Stretch,
+            }),
+        }
+    }
+
+    pub(super) fn solid(color: RgbColor) -> Self {
+        Self {
+            standard: Fill::Color(Color::Rgba(color)),
+        }
+    }
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Fill<'package> {
     Image(ImageFill<'package>),
+    Color(Color),
 }
 
 #[derive(Serialize)]
 pub(super) struct ImageFill<'package> {
-    pub resource: Resource<'package>,
-    pub technique: ImageTechnique,
+    resource: Resource<'package>,
+    technique: ImageTechnique,
 }
 
 #[derive(Serialize)]

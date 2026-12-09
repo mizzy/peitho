@@ -218,10 +218,6 @@ impl<'design, 'package> DeckEmitter<'design, 'package> {
         page: &PageOverrides<Arc<NativeImage>>,
     ) -> Result<(), PageEmissionError> {
         for (unsupported, content) in [
-            (
-                page.background().is_some(),
-                "page background overrides (task 11)",
-            ),
             (page.page_number().is_some(), "page numbers (task 13)"),
             (page.notes().is_some(), "speaker notes (task 12)"),
         ] {
@@ -235,6 +231,9 @@ impl<'design, 'package> DeckEmitter<'design, 'package> {
         let audited = text::audit_page(page)?;
         self.package
             .with_slide(layout.reference(), |registrations, slide| {
+                if let Some(png) = page.background() {
+                    slide.set_background(registrations.add_png_resource(png));
+                }
                 let mut objects = Vec::new();
                 for (slot, group) in audited.into_groups(slide) {
                     let location = MeasurementLocation::Slot {
@@ -489,7 +488,7 @@ fn fill_object<'package>(
 
 #[cfg(test)]
 mod tests {
-    use super::super::model::{ParagraphStyle, SizePt, TextLayout};
+    use super::super::model::{ParagraphStyle, SizePt, SlideBackground, TextLayout};
     use super::*;
 
     #[test]
@@ -503,8 +502,9 @@ mod tests {
             line: Some(12),
         };
         Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut package| {
-            let first = package.add_layout("first").unwrap();
-            let other = package.add_layout("other").unwrap();
+            let background = || SlideBackground::solid(RgbColor::new(1.0, 1.0, 1.0).unwrap());
+            let first = package.add_layout("first", background()).unwrap();
+            let other = package.add_layout("other", background()).unwrap();
             let data = package
                 .add_data_resource(MediaKind::Png, Vec::new())
                 .picture();

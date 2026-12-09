@@ -860,6 +860,7 @@ impl KeyxPackage {
     }
 
     pub fn assert_all_references_resolve(&self) -> Result<()> {
+        self.assert_backgrounds(false)?;
         self.assert_character_presets()?;
         // Completed fixtures use an image slot named "image". Derived-page
         // callers also check each object against its actual source slot below.
@@ -873,6 +874,186 @@ impl KeyxPackage {
         self.assert_paint_shapes()?;
         self.assert_tables(&self.main, "main.json#")?;
         self.assert_measured_text(&self.main, "main.json#")
+    }
+
+    fn assert_backgrounds(&self, probe: bool) -> Result<()> {
+        let mut checked_pngs = BTreeSet::new();
+        for (path, owners) in [
+            (
+                "/theme/slide_layouts",
+                self.main.pointer("/theme/slide_layouts"),
+            ),
+            ("/slides", self.main.get("slides")),
+        ] {
+            for (index, owner) in owners
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
+                if let Some(background) = owner.get("background") {
+                    self.assert_background(
+                        background,
+                        &format!("main.json#{path}/{index}/background"),
+                        probe,
+                        &mut checked_pngs,
+                    )?;
+                } else if !probe && path == "/theme/slide_layouts" {
+                    return Err(error(
+                        &format!("main.json#{path}/{index}/background"),
+                        "emitted layout requires a background",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn assert_background(
+        &self,
+        background: &Value,
+        at: &str,
+        probe: bool,
+        checked_pngs: &mut BTreeSet<String>,
+    ) -> Result<()> {
+        let fields = background
+            .as_object()
+            .ok_or_else(|| error(at, "expected background object"))?;
+        for key in fields.keys() {
+            if key != "standard" {
+                return Err(error(&pointer(at, key), "unsupported background field"));
+            }
+        }
+        let standard = background
+            .get("standard")
+            .ok_or_else(|| error(at, "background requires standard"))?;
+        let fill_at = format!("{at}/standard");
+        let fields = standard
+            .as_object()
+            .filter(|fields| fields.len() == 1)
+            .ok_or_else(|| {
+                error(
+                    &fill_at,
+                    "background fill must be exactly one image or colour",
+                )
+            })?;
+        if let Some(color) = fields.get("color") {
+            if !explicit_rgba(color)
+                || color["rgba"]["alpha"].as_f64() != Some(1.0)
+                || color.as_object().is_none_or(|o| o.len() != 1)
+                || color["rgba"].as_object().is_none_or(|o| o.len() != 5)
+            {
+                return Err(error(
+                    &format!("{fill_at}/color"),
+                    "background colour requires explicit sRGB channels and alpha = 1",
+                ));
+            }
+            return Ok(());
+        }
+        let image = fields.get("image").ok_or_else(|| {
+            error(
+                &fill_at,
+                "background fill must be exactly one image or colour",
+            )
+        })?;
+        let at = format!("{fill_at}/image");
+        let fields = image
+            .as_object()
+            .ok_or_else(|| error(&at, "expected image fill"))?;
+        for key in fields.keys() {
+            if !(["resource", "technique"].contains(&key.as_str())
+                || probe && key == "scale_percent")
+            {
+                return Err(error(
+                    &pointer(&at, key),
+                    "unsupported background image fill field",
+                ));
+            }
+        }
+        let technique = image["technique"].as_str();
+        if if probe {
+            !matches!(
+                technique,
+                Some("stretch" | "natural_size" | "scale_to_fill" | "scale_to_fit" | "tile")
+            )
+        } else {
+            technique != Some("stretch")
+        } {
+            return Err(error(&format!("{at}/technique"), "background technique must be stretch in emitted packages or a schema technique in probes"));
+        }
+        if matches!(technique, Some("natural_size" | "tile")) {
+            if !image["scale_percent"]
+                .as_f64()
+                .is_some_and(|n| n.is_finite() && (10.0..=200.0).contains(&n))
+            {
+                return Err(error(
+                    &format!("{at}/scale_percent"),
+                    "natural-size and tiled probes require an explicit scale_percent in 10..=200",
+                ));
+            }
+        } else if image.get("scale_percent").is_some() {
+            return Err(error(
+                &format!("{at}/scale_percent"),
+                "unsupported background image fill field",
+            ));
+        }
+        let resource = &image["resource"];
+        let resource_at = format!("{at}/resource");
+        if resource
+            .as_object()
+            .is_none_or(|o| o.len() != 1 || !o.contains_key("indirect"))
+        {
+            return Err(error(
+                &resource_at,
+                "background requires one indirect PNG resource",
+            ));
+        }
+        if resource["indirect"]
+            .as_object()
+            .is_none_or(|o| o.len() != 1 || !o.contains_key("filename"))
+        {
+            return Err(error(
+                &format!("{resource_at}/indirect"),
+                "unsupported background resource field; filename required",
+            ));
+        }
+        let at = format!("{resource_at}/indirect/filename");
+        let filename = string(&resource["indirect"]["filename"], &at)?;
+        if !filename_is_flat(filename) {
+            return Err(error(&at, "background resource filename must be flat"));
+        }
+        if !filename.ends_with(".png") {
+            return Err(error(&at, "background resource must be a PNG"));
+        }
+        let bytes = self
+            .entries
+            .get(&format!("Data/{filename}"))
+            .ok_or_else(|| error(&at, format!("missing resource target {filename:?}: background resource does not resolve")))?;
+        if !checked_pngs.insert(filename.to_owned()) {
+            return Ok(());
+        }
+        assert_media_magic(filename, bytes, &at)?;
+        let decode = || -> Result<()> {
+            let mut reader = png::Decoder::new(Cursor::new(bytes)).read_info()?;
+            let size = reader
+                .output_buffer_size()
+                .ok_or("PNG dimensions exceed decoder limits")?;
+            reader.next_frame(&mut vec![0; size])?;
+            Ok(())
+        };
+        decode().map_err(|cause| {
+            error(
+                &at,
+                format!("background resource must be a valid PNG: {cause}"),
+            )
+        })?;
+        if png_animation_plays(bytes).is_some() {
+            return Err(error(
+                &at,
+                "background resource must be a still PNG capture",
+            ));
+        }
+        Ok(())
     }
 
     fn assert_pictures(&self, value: &Value, location: &str, image_slot: &str) -> Result<()> {
@@ -1656,6 +1837,7 @@ impl KeyxPackage {
 
     /// Measurement controls deliberately violate the product text policy.
     pub fn validate_probe(&self, schemas: &crate::schema::Schemas) -> Result<()> {
+        self.assert_backgrounds(true)?;
         schemas.validate(self)?;
         self.assert_probe_references_resolve()
     }
@@ -2236,6 +2418,47 @@ mod tests {
     use zip::{write::SimpleFileOptions, ZipWriter};
 
     use super::KeyxPackage;
+
+    #[test]
+    fn keyx_background_resources_reject_mutations() {
+        let bytes = crate::fixtures::layout_binding_package().unwrap().bytes;
+        let original = KeyxPackage::read(&bytes).unwrap();
+        let root = "/theme/slide_layouts/0/background/standard/image/resource/indirect/filename";
+        let filename = original.main.pointer(root).unwrap().as_str().unwrap();
+        let png = &original.entries[&format!("Data/{filename}")];
+        for (name, replacement, rule) in [
+            (filename, b"\xff\xd8\xff".to_vec(), "magic bytes"),
+            (filename, b"\x89PNG\r\n\x1a\n".to_vec(), "valid PNG"),
+            (filename, png[..png.len() - 12].to_vec(), "valid PNG"),
+            (
+                "resolved.jpg",
+                crate::source_support::fixture_image_bytes("native.jpg"),
+                "must be a PNG",
+            ),
+            (
+                "resolved.gif",
+                crate::source_support::fixture_image_bytes("native.gif"),
+                "must be a PNG",
+            ),
+            (
+                filename,
+                crate::fixtures::animated_probe_png().unwrap(),
+                "still PNG",
+            ),
+        ] {
+            let mut package = KeyxPackage::read(&bytes).unwrap();
+            *package.main.pointer_mut(root).unwrap() = json!(name);
+            package.entries.insert(format!("Data/{name}"), replacement);
+            let message = package
+                .assert_all_references_resolve()
+                .expect_err("accepted invalid background resource")
+                .to_string();
+            assert!(
+                message.contains(&format!("main.json#{root}")) && message.contains(rule),
+                "{message}"
+            );
+        }
+    }
 
     #[test]
     fn independent_gif_metadata_counts_complete_frames_before_any_stop() {

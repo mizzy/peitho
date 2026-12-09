@@ -512,7 +512,7 @@ fn production_probes() -> Result<Vec<u8>> {
     Ok(text_package_from(&images)?.bytes)
 }
 
-fn rebase_resources(value: &mut Value, names: &BTreeMap<String, String>) -> Result<()> {
+pub(super) fn rebase_resources(value: &mut Value, names: &BTreeMap<String, String>) -> Result<()> {
     match value {
         Value::Object(fields) => {
             if let Some(resource) = fields.get_mut("indirect") {
