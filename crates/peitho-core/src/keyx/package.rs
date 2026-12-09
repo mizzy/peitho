@@ -576,6 +576,7 @@ impl<'package> Package<'package> {
             layout,
             background: None,
             contents: Vec::new(),
+            note: None,
         }
     }
 
@@ -662,6 +663,10 @@ pub struct SlideWriter<'writer, 'package> {
 }
 
 impl<'package> SlideWriter<'_, 'package> {
+    pub(super) fn set_note(&mut self, note: super::text::Note<'package>) {
+        self.slide.note = Some(note);
+    }
+
     pub(super) fn set_background(&mut self, png: PngRef<'package>) {
         self.slide.background = Some(SlideBackground::image(png));
     }

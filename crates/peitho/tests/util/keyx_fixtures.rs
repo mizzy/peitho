@@ -14,6 +14,13 @@ use crate::keyx_package::KeyxPackage;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+#[path = "keyx_note_fixtures.rs"]
+mod notes;
+pub use notes::{
+    note_text_package, notes_fixture, notes_fixture_without_notes, notes_package,
+    DEFAULT_NOTE_STYLE_PROBES, NOTE_PROBES, NOTE_SEPARATOR_PROBES,
+};
+
 #[path = "keyx_background_fixtures.rs"]
 mod backgrounds;
 pub use backgrounds::{
@@ -57,6 +64,7 @@ pub fn completed_packages() -> Result<Vec<Vec<u8>>> {
         pictures_package()?.bytes,
         pictures_painting_package()?.bytes,
         backgrounds_fixture()?.output.bytes,
+        notes_package()?.bytes,
     ];
     packages.extend(
         picture_fallback_fixtures()?
@@ -1334,6 +1342,36 @@ pub fn text_probe_package() -> Result<Vec<u8>> {
         std::sync::OnceLock::new();
     BYTES
         .get_or_init(|| {
+            default_note_style_probe_package()
+                .and_then(|bytes| notes::append_note_separator_probes(&bytes))
+                .map_err(|e| e.to_string())
+        })
+        .clone()
+        .map_err(Into::into)
+}
+
+pub fn default_note_style_probe_package() -> Result<Vec<u8>> {
+    notes::append_default_note_style_probes(&task12_complete_text_probe_package()?)
+}
+
+pub fn task12_complete_text_probe_package() -> Result<Vec<u8>> {
+    static BYTES: std::sync::OnceLock<std::result::Result<Vec<u8>, String>> =
+        std::sync::OnceLock::new();
+    BYTES
+        .get_or_init(|| {
+            task11_complete_text_probe_package()
+                .and_then(|bytes| notes::append_note_probes(&bytes))
+                .map_err(|e| e.to_string())
+        })
+        .clone()
+        .map_err(Into::into)
+}
+
+pub fn task11_complete_text_probe_package() -> Result<Vec<u8>> {
+    static BYTES: std::sync::OnceLock<std::result::Result<Vec<u8>, String>> =
+        std::sync::OnceLock::new();
+    BYTES
+        .get_or_init(|| {
             task10_complete_text_probe_package()
                 .and_then(|bytes| backgrounds::append_background_probes(&bytes))
                 .map_err(|e| e.to_string())
@@ -1344,7 +1382,11 @@ pub fn text_probe_package() -> Result<Vec<u8>> {
 
 /// Keep the repeatability assertion independent of the shared per-test cache.
 pub fn text_probe_package_uncached() -> Result<Vec<u8>> {
-    backgrounds::append_background_probes(&task10_complete_text_probe_package_uncached()?)
+    notes::append_note_separator_probes(&notes::append_default_note_style_probes(
+        &notes::append_note_probes(&backgrounds::append_background_probes(
+            &task10_complete_text_probe_package_uncached()?,
+        )?)?,
+    )?)
 }
 
 pub fn task10_complete_text_probe_package() -> Result<Vec<u8>> {

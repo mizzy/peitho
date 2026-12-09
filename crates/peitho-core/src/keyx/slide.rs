@@ -22,7 +22,7 @@ use super::{
         ShapePath, Stroke, Table, TableCell, Text,
     },
     package::{MediaKind, Package, PackageError, PlaceholderRef, SlideWriter},
-    text::{self, TextPresets, UnsupportedContent},
+    text::{self, NotePresets, TextPresets, UnsupportedContent},
 };
 
 pub(super) type Emission = (Vec<u8>, Vec<CaptureDiagnostic>, Vec<KeynoteDiagnostic>);
@@ -182,6 +182,7 @@ pub(super) struct DeckEmitter<'design, 'package> {
     package: Package<'package>,
     design: &'design DesignInput,
     root_preset: Option<TextPresets<'package>>,
+    note_presets: Option<NotePresets<'package>>,
     diagnostics: Vec<CaptureDiagnostic>,
     keynote_diagnostics: Vec<KeynoteDiagnostic>,
 }
@@ -192,6 +193,7 @@ impl<'design, 'package> DeckEmitter<'design, 'package> {
             package,
             design,
             root_preset: None,
+            note_presets: None,
             diagnostics: Vec::new(),
             keynote_diagnostics: Vec::new(),
         }
@@ -217,22 +219,20 @@ impl<'design, 'package> DeckEmitter<'design, 'package> {
         layout: &BoundLayout<'package>,
         page: &PageOverrides<Arc<NativeImage>>,
     ) -> Result<(), PageEmissionError> {
-        for (unsupported, content) in [
-            (page.page_number().is_some(), "page numbers (task 13)"),
-            (page.notes().is_some(), "speaker notes (task 12)"),
-        ] {
-            if unsupported {
-                return Err(PageEmissionError::UnsupportedContent {
-                    location: page.page().location(),
-                    content: content.into(),
-                });
-            }
+        if page.page_number().is_some() {
+            return Err(PageEmissionError::UnsupportedContent {
+                location: page.page().location(),
+                content: "page numbers (task 13)".into(),
+            });
         }
         let audited = text::audit_page(page)?;
         self.package
             .with_slide(layout.reference(), |registrations, slide| {
                 if let Some(png) = page.background() {
                     slide.set_background(registrations.add_png_resource(png));
+                }
+                if let Some(note) = page.notes() {
+                    slide.set_note(text::emit_note(registrations, &mut self.note_presets, note));
                 }
                 let mut objects = Vec::new();
                 for (slot, group) in audited.into_groups(slide) {

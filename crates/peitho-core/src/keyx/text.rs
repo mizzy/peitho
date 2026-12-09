@@ -18,17 +18,18 @@ use super::{
     model::{
         Alignment, CharacterDelta, CharacterFill, CharacterFormatting, CharacterProperties, Color,
         Finite, InvalidValue, ListLabel, ListLevelProperties, ListNumberLabel, ListStringLabel,
-        ListStyle, NumberDecoration, NumberFormat, NumberKind, Paragraph, ParagraphLineSpacing,
-        ParagraphStyle, Property, RgbColor, Text, TextLayout, TextLine,
+        ListStyle, NoteParagraph, NumberDecoration, NumberFormat, NumberKind, Paragraph,
+        ParagraphLineSpacing, ParagraphStyle, Property, RgbColor, Text, TextLayout, TextLine,
     },
-    package::{ParagraphPreset, PresetRef, Registrations, TextboxPreset},
+    package::{ListPreset, ParagraphPreset, PresetRef, Registrations, TextboxPreset},
 };
 
 // Measurement 1, Keynote 16, probes 42/48/49: U+2028 breaks only the line;
 // LF and vertical tab start paragraphs and reapply space-before.
 const KEYNOTE_LINE_BREAK: &str = "\u{2028}";
 
-// Only break_before may produce U+2028; FF and NEL remain unmeasured separators.
+// Content runs reserve U+2028 for break_before; FF and NEL remain unmeasured.
+// Unstyled notes split at every separator in this same audit definition.
 const UNSUPPORTED_RUN_SEPARATORS: [char; 7] = [
     '\n', '\r', '\u{000B}', '\u{000C}', '\u{0085}', '\u{2028}', '\u{2029}',
 ];
@@ -136,6 +137,65 @@ pub(super) struct TextPresets<'package> {
     // Register levels on first use: contiguous derivation defaults can include
     // an unused intermediate level, which must not become an orphan preset.
     levels: RefCell<BTreeMap<u8, PresetRef<'package, ParagraphPreset>>>,
+}
+
+/// Independent of every slot and root text style; registered only for notes.
+pub(super) struct NotePresets<'package> {
+    list: PresetRef<'package, ListPreset>,
+}
+
+impl<'package> NotePresets<'package> {
+    pub(super) fn register(package: &mut Registrations<'package>) -> Self {
+        Self {
+            list: package.add_list_preset(ListStyle {
+                levels: vec![ListLevelProperties {
+                    label: ListLabel::None,
+                    label_indent: Finite::hundredths(0),
+                    text_indent: Finite::hundredths(0),
+                }],
+                font_color: None,
+            }),
+        }
+    }
+
+    pub(super) fn list(&self) -> PresetRef<'package, ListPreset> {
+        self.list
+    }
+}
+
+/// Constructible only by the notes emitter, after splitting audited separators.
+#[derive(Serialize)]
+pub(super) struct Note<'package> {
+    paragraphs: Vec<NoteParagraph<'package>>,
+}
+
+#[cfg(feature = "keyx-test-support")]
+impl Note<'_> {
+    pub(super) fn without_paragraphs_for_probe(mut self) -> Self {
+        self.paragraphs.clear();
+        self
+    }
+}
+
+pub(super) fn emit_note<'package>(
+    package: &mut Registrations<'package>,
+    presets: &mut Option<NotePresets<'package>>,
+    note: &str,
+) -> Note<'package> {
+    let presets = presets.get_or_insert_with(|| NotePresets::register(package));
+    let mut paragraphs = Vec::new();
+    for line in crate::notes::paragraphs(note) {
+        // Notes carry no paragraph style, so every separator can become a
+        // paragraph boundary without losing formatting. str::split retains
+        // leading, adjacent and trailing empty paragraphs.
+        for text in line.split(UNSUPPORTED_RUN_SEPARATORS) {
+            paragraphs.push(NoteParagraph::new(
+                presets,
+                RunContents::unstyled(text.to_owned()),
+            ));
+        }
+    }
+    Note { paragraphs }
 }
 
 enum TextDefaults {
@@ -702,21 +762,13 @@ fn ensure_supported<'text>(
     }
     for run in runs {
         let style = run.style();
+        audit_string(run.text()).map_err(reject)?;
         // emit_runs consumes counted breaks and classified links;
         // run_overrides consumes supported character properties.
-        for (present, content) in [
-            (
-                run.text().contains(UNSUPPORTED_RUN_SEPARATORS),
-                "paragraph breaks or literal line separators in run text",
-            ),
-            (
-                style.east_asian().unwrap_or(east_asian) != style.latin().unwrap_or(latin),
+        if style.east_asian().unwrap_or(east_asian) != style.latin().unwrap_or(latin) {
+            return Err(reject(
                 "distinct Latin/East Asian font overrides (Issue #867)",
-            ),
-        ] {
-            if present {
-                return Err(reject(content));
-            }
+            ));
         }
     }
     Ok(AuditedRuns { runs, base })
@@ -821,13 +873,20 @@ struct TextRun<'package> {
     style: Option<CharacterFormatting<'package>>,
 }
 
-/// Opaque outside text: production runs come from audited emission or layout prompts.
+/// Opaque outside text: production runs come from audited content, notes or prompts.
 #[derive(Clone, Serialize)]
 #[cfg_attr(any(test, feature = "keyx-test-support"), derive(Default))]
 #[serde(transparent)]
 pub(super) struct RunContents<'package>(Vec<Constituent<'package>>);
 
 impl RunContents<'_> {
+    fn unstyled(text: String) -> Self {
+        Self(vec![Constituent::Run(TextRun {
+            string: text,
+            style: None,
+        })])
+    }
+
     pub(super) fn plain_value(&self) -> String {
         self.0
             .iter()
@@ -839,41 +898,43 @@ impl RunContents<'_> {
     }
 }
 
-/// The only production literal-text path constructs a complete layout prompt.
+/// Layout prompts carry literal text without character overrides.
 pub(super) fn layout_prompt<'package>(
     preset: super::package::PresetRef<'package, TextboxPreset>,
     prompt: String,
 ) -> Result<Text<'package>, InvalidValue> {
-    Ok(Text::from_layout_prompt(preset, prompt_contents(prompt)?))
+    let contents = plain_contents(prompt).map_err(|_| {
+        InvalidValue::new("paragraph breaks or literal line separators in prompt text")
+    })?;
+    Ok(Text::from_layout_prompt(preset, contents))
 }
 
-/// Placeholder prompts have no style overrides; audit their literal text too.
-fn prompt_contents<'package>(text: String) -> Result<RunContents<'package>, InvalidValue> {
+/// Prompts use the same literal-text audit as content runs.
+fn plain_contents<'package>(text: String) -> Result<RunContents<'package>, InvalidValue> {
+    audit_string(&text).map_err(InvalidValue::new)?;
+    Ok(RunContents::unstyled(text))
+}
+
+/// Slot runs, cell runs and prompts share the separators split by notes.
+fn audit_string(text: &str) -> Result<(), &'static str> {
     if text.contains(UNSUPPORTED_RUN_SEPARATORS) {
-        return Err(InvalidValue::new(
-            "paragraph breaks or literal line separators in prompt text",
-        ));
+        Err("paragraph breaks or literal line separators in run text")
+    } else {
+        Ok(())
     }
-    Ok(RunContents(vec![Constituent::Run(TextRun {
-        string: text,
-        style: None,
-    })]))
 }
 
 #[cfg(any(test, feature = "keyx-test-support"))]
 pub(super) fn literal_contents<'package>(
     text: String,
 ) -> Result<RunContents<'package>, InvalidValue> {
-    prompt_contents(text)
+    plain_contents(text)
 }
 
 /// Measurement controls intentionally exercise unmeasured text strings.
 #[cfg(feature = "keyx-test-support")]
 pub(super) fn probe_contents<'package>(text: String) -> RunContents<'package> {
-    RunContents(vec![Constituent::Run(TextRun {
-        string: text,
-        style: None,
-    })])
+    RunContents::unstyled(text)
 }
 
 /// Only run emission can construct this styled, separator-free text piece.

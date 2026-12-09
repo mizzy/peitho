@@ -537,6 +537,8 @@ pub(super) struct Slide<'package> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub background: Option<SlideBackground<'package>>,
     pub contents: Vec<SlideObject<'package>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<super::text::Note<'package>>,
 }
 
 #[derive(Clone, Serialize)]
@@ -1366,6 +1368,29 @@ impl<'package> Text<'package> {
                 style: None,
                 list: None,
             }],
+        }
+    }
+}
+
+#[derive(Clone, Serialize)]
+pub(super) struct NoteParagraph<'package> {
+    contents: RunContents<'package>,
+    list_style: ListAdoption<'package>,
+    list_level: u8,
+}
+
+impl<'package> NoteParagraph<'package> {
+    /// Keynote 16, slide 178: omit style to inherit Presenter Notes defaults.
+    pub(super) fn new(
+        presets: &super::text::NotePresets<'package>,
+        contents: RunContents<'package>,
+    ) -> Self {
+        Self {
+            contents,
+            list_style: ListAdoption {
+                preset_identifier: presets.list(),
+            },
+            list_level: 0,
         }
     }
 }

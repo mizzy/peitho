@@ -20,6 +20,471 @@ mod source_support;
 use keyx_package::KeyxPackage;
 
 #[test]
+fn keyx_notes() -> Result<(), Box<dyn Error>> {
+    let fixture = fixtures::notes_fixture()?;
+    let output = peitho_core::keyx::test_support::text_probe(&fixture.images)?;
+    let package = KeyxPackage::read(&output.bytes)?;
+    let expected = [
+        ("first", 0, Some("First\n\nThird")),
+        ("absent", 0, None),
+        ("empty", 0, None),
+        ("boundaries", 0, Some("a\nb\nc\nd")),
+        ("whitespace", 0, Some("first  \n \tinner\t \nlast")),
+        ("unicode", 0, Some("日本語 😀 e\u{301}")),
+        ("reveal", 0, Some("Repeat\n\nnote.")),
+        ("reveal", 1, Some("Repeat\n\nnote.")),
+        ("last", 0, Some("After discarded slides")),
+        ("notes-with-separators", 0, Some("A\nB")),
+    ];
+    assert_eq!(package.slide_count(), expected.len());
+    assert_eq!(fixture.derived.pages()[9].notes(), Some("A\u{2028}B"));
+    let list_style = &package.main["slides"][0]["note"]["paragraphs"][0]["list_style"];
+    let list_id = list_style["preset_identifier"].as_str().unwrap();
+    assert_eq!(
+        package.preset_properties(list_id)?,
+        &json!({"levels":[{"label":"none","label_indent":0.0,"text_indent":0.0}]})
+    );
+    for (index, ((key, step, text), page)) in expected
+        .into_iter()
+        .zip(fixture.derived.pages())
+        .enumerate()
+    {
+        assert_eq!((&*page.page().key, page.page().step), (key, step));
+        if let Some(note) = package.main["slides"][index].get("note") {
+            for paragraph in note["paragraphs"].as_array().unwrap() {
+                assert!(paragraph.get("style").is_none(), "{paragraph}");
+                assert_eq!(&paragraph["list_style"], list_style);
+                assert_eq!(paragraph["list_level"], 0);
+            }
+        }
+        assert_eq!(package.note_text(index)?.as_deref(), text);
+        assert_eq!(page.notes().is_some(), text.is_some());
+    }
+    assert_eq!(
+        package.main["slides"][6]["note"],
+        package.main["slides"][7]["note"]
+    );
+    let without_notes = fixtures::notes_fixture_without_notes()?;
+    let without_notes = peitho_core::keyx::test_support::text_probe(&without_notes.images)?;
+    let without_notes = KeyxPackage::read(&without_notes.bytes)?;
+    assert!(without_notes.main["slides"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|slide| slide.get("note").is_none()));
+    let mut expected_presets = without_notes.presets.as_array().unwrap().clone();
+    assert!(expected_presets.iter().all(|preset| {
+        preset["properties"].get("levels").is_none() && preset["properties"] != json!({})
+    }));
+    expected_presets.push(json!({
+        "identifier":list_id,
+        "properties":{"levels":[{"label":"none","label_indent":0.0,"text_indent":0.0}]}
+    }));
+    assert_eq!(package.presets, json!(expected_presets));
+    let json = serde_json::to_string(&package.main)?;
+    assert!(!json.contains("PRESENT_ONLY_NOTES_MUST_NOT_APPEAR"));
+    assert!(!json.contains("DRAFT_NOTES_MUST_NOT_APPEAR"));
+    package.validate_emitted(&schema::load_pinned()?)?;
+    fixtures::retain("notes.keyx", &output.bytes)?;
+    fixtures::retain("notes.md", fixture.source.as_bytes())?;
+    Ok(())
+}
+
+#[test]
+fn keyx_notes_split_audited_separators_and_preserve_empty_paragraphs() -> Result<(), Box<dyn Error>>
+{
+    let schemas = schema::load_pinned()?;
+    for separator in ['\u{000B}', '\u{000C}', '\u{0085}', '\u{2028}', '\u{2029}'] {
+        for (body, expected) in [
+            (separator.to_string(), vec!["start", "end"]),
+            (
+                format!("\n{separator}{separator}\r\n{separator}\r"),
+                vec!["start", "", "", "", "", "", "end"],
+            ),
+        ] {
+            let output = fixtures::note_text_package(&body)?;
+            let package = KeyxPackage::read(&output.bytes)?;
+            let paragraphs: Vec<_> = package.main["slides"][0]["note"]["paragraphs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| p["contents"][0]["run"]["string"].as_str().unwrap())
+                .collect();
+            assert_eq!(paragraphs, expected, "separator U+{:04X}", separator as u32);
+            package.validate_emitted(&schemas)?;
+        }
+    }
+    let output = fixtures::note_text_package("\u{0001}\u{007f}\t<&>\"\\")?;
+    let package = KeyxPackage::read(&output.bytes)?;
+    assert_eq!(
+        package.note_text(0)?.as_deref(),
+        Some("start\u{0001}\u{007f}\t<&>\"\\end")
+    );
+    package.validate_emitted(&schemas)?;
+    Ok(())
+}
+
+#[test]
+fn keyx_notes_checker_rejects_mutations() -> Result<(), Box<dyn Error>> {
+    let bytes = fixtures::notes_package()?.bytes;
+    let original = KeyxPackage::read(&bytes)?;
+    original.assert_all_references_resolve()?;
+    let note = &original.main["slides"][0]["note"];
+    let paragraph = &note["paragraphs"][0];
+    assert!(paragraph.get("style").is_none());
+    let text_style_id = original.presets[0]["identifier"].as_str().unwrap();
+    let list_id = paragraph["list_style"]["preset_identifier"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        original.preset_properties(list_id)?,
+        &json!({"levels":[{
+        "label":"none","label_indent":0.0,"text_indent":0.0}]})
+    );
+    let list_index = original
+        .presets
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|p| p["identifier"] == list_id)
+        .unwrap();
+    let root = "/slides/0/note";
+    for (suffix, value) in [
+        ("", json!(null)),
+        ("", json!("text")),
+        ("", json!({"string":"text"})),
+        ("", json!({"text_runs":[]})),
+        ("/paragrahps", json!([])),
+        ("/paragraphs", json!([])),
+        ("/paragraphs", json!(null)),
+        ("/paragraphs", json!({})),
+        ("/paragraphs/0", json!({})),
+        ("/paragraphs/0", json!(null)),
+        ("/paragraphs/0/contents", json!([])),
+        ("/paragraphs/0/contents", json!(null)),
+        (
+            "/paragraphs/0/contents",
+            json!([{"hyperlink":{"run":{"string":"x"},"url":"https://example.com"}}]),
+        ),
+        (
+            "/paragraphs/0/contents/0",
+            json!({"run":{"string":"x"},"shape":{}}),
+        ),
+        ("/paragraphs/0/contents/0/run", json!({"string":1})),
+        (
+            "/paragraphs/0/contents/0/run",
+            json!({"string":"x","stirng":"y"}),
+        ),
+        (
+            "/paragraphs/0/contents/0/run",
+            json!({"string":"x","style":{}}),
+        ),
+        ("/paragraphs/0/contents/0/run/string", json!("a\nb")),
+        ("/paragraphs/0/contents/0/run/string", json!("a\u{2028}b")),
+        ("/paragraphs/0/style", json!({})),
+        ("/paragraphs/0/style", json!(null)),
+        (
+            "/paragraphs/0/style",
+            json!({"preset_identifier":"missing"}),
+        ),
+        ("/paragraphs/0/style", json!({"preset_identifier":list_id})),
+        (
+            "/paragraphs/0/style",
+            json!({"preset_identifier":text_style_id}),
+        ),
+        (
+            "/paragraphs/0/list_style",
+            json!({"preset_identifier":"missing"}),
+        ),
+        (
+            "/paragraphs/0/list_style",
+            json!({"preset_identifier":text_style_id}),
+        ),
+        (
+            "/paragraphs/0/list_style",
+            json!({"preset_identifier":list_id,"levels":[]}),
+        ),
+        ("/paragraphs/0/list_level", json!(1)),
+        ("/paragraphs/0/list_level", json!(-1)),
+        ("/paragraphs/0/list_level", json!("0")),
+        ("/paragraphs/0/list_level", json!(null)),
+        ("/paragraphs/0/list_start", json!(1)),
+        ("/paragraphs/0/break_type", json!("line")),
+    ] {
+        let mut package = KeyxPackage::read(&bytes)?;
+        let path = format!("{root}{suffix}");
+        // Object additions and replacements both go through this small test seam.
+        let (parent, key) = path.rsplit_once('/').unwrap();
+        let parent = package.main.pointer_mut(parent).unwrap();
+        if let Some(object) = parent.as_object_mut() {
+            object.insert(key.to_owned(), value);
+        } else {
+            parent[key.parse::<usize>()?] = value;
+        }
+        let error = package
+            .assert_all_references_resolve()
+            .expect_err(&format!("accepted note mutation at {path}"));
+        assert!(error.to_string().contains("note"), "{path}: {error}");
+    }
+    for field in ["list_style", "list_level"] {
+        let mut package = KeyxPackage::read(&bytes)?;
+        package.main["slides"][0]["note"]["paragraphs"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove(field);
+        let error = package
+            .assert_all_references_resolve()
+            .expect_err(&format!("accepted note without {field}"));
+        assert!(error.to_string().contains(field), "{error}");
+    }
+    let mut styled = KeyxPackage::read(&bytes)?;
+    styled.presets.as_array_mut().unwrap().push(json!({
+        "identifier":"forbidden-note-style","properties":{}
+    }));
+    styled.main["slides"][0]["note"]["paragraphs"][0]["style"] =
+        json!({"preset_identifier":"forbidden-note-style"});
+    let error = styled
+        .assert_all_references_resolve()
+        .expect_err("accepted a note adopting an empty paragraph preset");
+    assert!(
+        error.to_string().contains("/note/paragraphs/0/style"),
+        "{error}"
+    );
+    for (index, suffix, value) in [
+        (list_index, "/parent_identifier", json!(list_id)),
+        (
+            list_index,
+            "/properties/levels/0/label",
+            json!({"string":{"string":"*"}}),
+        ),
+        (list_index, "/properties/levels/0/label_indent", json!(1)),
+        (list_index, "/properties/levels/0/text_indent", json!(1)),
+        (list_index, "/properties/levels/0/lable", json!("none")),
+        (list_index, "/properties/font_color", json!({})),
+    ] {
+        let mut package = KeyxPackage::read(&bytes)?;
+        let path = format!("/{index}{suffix}");
+        let (parent, key) = path.rsplit_once('/').unwrap();
+        package
+            .presets
+            .pointer_mut(parent)
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .insert(key.into(), value);
+        assert!(
+            package.assert_all_references_resolve().is_err(),
+            "accepted note preset mutation {path}"
+        );
+    }
+    // Apple's open-world schema accepts unknown keys, so the independent gate is required.
+    let mut package = KeyxPackage::read(&bytes)?;
+    package.main["slides"][0]["note"]["paragrahps"] = json!([]);
+    schema::load_pinned()?.validate(&package)?;
+    assert!(package.assert_all_references_resolve().is_err());
+    Ok(())
+}
+
+#[test]
+fn keyx_task12_note_probes() -> Result<(), Box<dyn Error>> {
+    let previous_bytes = fixtures::task11_complete_text_probe_package()?;
+    assert_eq!(
+        Sha256::digest(&previous_bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>(),
+        "4b49d1e70cf9a90cf2e12aae82994008e481846fba6032d404a5b8475c6f8a75"
+    );
+    let previous = KeyxPackage::read(&previous_bytes)?;
+    let original_notes_bytes = fixtures::task12_complete_text_probe_package()?;
+    assert_eq!(
+        Sha256::digest(&original_notes_bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>(),
+        "a40373bad1f301c4d3542d9c4f453eed352804ccd551cc41af2c8d139b23f1ca",
+        "the complete slides 1-177 package must remain byte-identical"
+    );
+    let original_notes = KeyxPackage::read(&original_notes_bytes)?;
+    let bytes = fixtures::default_note_style_probe_package()?;
+    let package = KeyxPackage::read(&bytes)?;
+    assert_eq!(package.slide_count(), 181);
+    assert_eq!(
+        Sha256::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>(),
+        "12ce437ace0595dff8d7d9d850b263b40d10fca1602d38675efa2630dbf6c7d8",
+        "the measured slides 1-181 package must remain byte-identical"
+    );
+    let mut original_main = package.main.clone();
+    original_main["slides"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(177);
+    assert_eq!(
+        serde_json::to_vec(&original_main)?,
+        serde_json::to_vec(&original_notes.main)?,
+        "appending default-style probes must preserve all earlier slides and theme"
+    );
+    assert_eq!(
+        serde_json::to_vec(&package.main["slides"].as_array().unwrap()[..169])?,
+        serde_json::to_vec(&previous.main["slides"])?
+    );
+    assert_eq!(package.main["theme"], previous.main["theme"]);
+    assert_eq!(
+        &package.presets.as_array().unwrap()[..previous.presets.as_array().unwrap().len()],
+        previous.presets.as_array().unwrap()
+    );
+    let mut before = ZipArchive::new(Cursor::new(&original_notes_bytes))?;
+    let mut after = ZipArchive::new(Cursor::new(&bytes))?;
+    assert_eq!(before.len(), after.len());
+    for index in 0..before.len() {
+        let mut entry = before.by_index(index)?;
+        if entry.name() == "main.json" {
+            continue;
+        }
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        entry.read_to_end(&mut a)?;
+        after.by_name(entry.name())?.read_to_end(&mut b)?;
+        assert_eq!(a, b, "existing {} changed", entry.name());
+    }
+    let expected: &[&[&str]] = &[
+        &["One paragraph."],
+        &["First", "", "Third"],
+        &["  leading\tand trailing  "],
+        &["日本語 😀 e\u{301}"],
+        &["Same note style sample."],
+        &["Same note style sample."],
+        &[],
+        &[""],
+    ];
+    for (index, (name, expected)) in fixtures::NOTE_PROBES.into_iter().zip(expected).enumerate() {
+        let slide = &package.main["slides"][169 + index];
+        assert_eq!(
+            slide["contents"][0]["object"]["textbox"]["text"]["paragraphs"][0]["contents"][0]
+                ["run"]["string"],
+            name
+        );
+        let texts: Vec<_> = slide["note"]["paragraphs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["contents"][0]["run"]["string"].as_str().unwrap())
+            .collect();
+        assert_eq!(texts, *expected, "slide {}: {name}", 170 + index);
+        for paragraph in slide["note"]["paragraphs"].as_array().unwrap() {
+            let style = package
+                .preset_properties(paragraph["style"]["preset_identifier"].as_str().unwrap())?;
+            if index == 4 {
+                assert_eq!(style["character_properties"]["font_name"], "Helvetica");
+                assert_eq!(style["character_properties"]["font_size"], 24.0);
+            } else {
+                assert_eq!(style, &json!({}));
+            }
+        }
+    }
+    for (index, name) in fixtures::DEFAULT_NOTE_STYLE_PROBES.into_iter().enumerate() {
+        let slide = &package.main["slides"][177 + index];
+        assert_eq!(
+            slide["contents"][0]["object"]["textbox"]["text"]["paragraphs"][0]["contents"][0]
+                ["run"]["string"],
+            name
+        );
+        let paragraphs = slide["note"]["paragraphs"].as_array().unwrap();
+        assert_eq!(paragraphs.len(), 1);
+        assert_eq!(
+            paragraphs[0]["contents"],
+            json!([{"run":{"string":"Default style probe 日本語"}}])
+        );
+    }
+    package.validate_probe(&schema::load_pinned()?)?;
+    Ok(())
+}
+
+#[test]
+fn keyx_note_separator_probes_preserve_slides_1_through_181() -> Result<(), Box<dyn Error>> {
+    let previous_bytes = fixtures::default_note_style_probe_package()?;
+    let previous = KeyxPackage::read(&previous_bytes)?;
+    let bytes = fixtures::text_probe_package()?;
+    let package = KeyxPackage::read(&bytes)?;
+    assert_eq!(package.slide_count(), 185);
+    let mut previous_main = package.main.clone();
+    previous_main["slides"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(181);
+    assert_eq!(
+        serde_json::to_vec(&previous_main)?,
+        serde_json::to_vec(&previous.main)?
+    );
+    assert_eq!(package.presets, previous.presets);
+    let mut before = ZipArchive::new(Cursor::new(&previous_bytes))?;
+    let mut after = ZipArchive::new(Cursor::new(&bytes))?;
+    assert_eq!(before.len(), after.len());
+    for index in 0..before.len() {
+        let entry = before.by_index(index)?;
+        if entry.name() == "main.json" {
+            continue;
+        }
+        let copied = after.by_name(entry.name())?;
+        let start = entry.data_start() as usize;
+        let end = start + entry.compressed_size() as usize;
+        let copied_start = copied.data_start() as usize;
+        let copied_end = copied_start + copied.compressed_size() as usize;
+        assert_eq!(
+            previous_bytes[start..end],
+            bytes[copied_start..copied_end],
+            "raw ZIP entry {} changed",
+            entry.name()
+        );
+    }
+    let expected: &[&[&str]] = &[
+        &["A\u{2028}B"],
+        &["A\u{000B}B"],
+        &["A\u{0001}B\u{007F}C"],
+        &["A", "B"],
+    ];
+    for (index, (name, expected)) in fixtures::NOTE_SEPARATOR_PROBES
+        .into_iter()
+        .zip(expected)
+        .enumerate()
+    {
+        let slide = &package.main["slides"][181 + index];
+        assert_eq!(
+            slide["identifier"],
+            format!("notes-probe-slide-{}", 182 + index)
+        );
+        assert_eq!(
+            slide["contents"][0]["object"]["textbox"]["text"]["paragraphs"][0]["contents"][0]
+                ["run"]["string"],
+            name
+        );
+        let paragraphs = slide["note"]["paragraphs"].as_array().unwrap();
+        assert_eq!(paragraphs.len(), expected.len());
+        for (paragraph, expected) in paragraphs.iter().zip(*expected) {
+            assert!(paragraph.get("style").is_none());
+            assert_eq!(paragraph["contents"], json!([{"run":{"string":expected}}]));
+        }
+    }
+    for index in [181, 182] {
+        let error = package
+            .note_text(index)
+            .expect_err("raw separator is probe-only");
+        assert!(error.to_string().contains("separator"), "{error}");
+    }
+    assert_eq!(
+        package.note_text(183)?.as_deref(),
+        Some("A\u{0001}B\u{007F}C")
+    );
+    assert_eq!(package.note_text(184)?.as_deref(), Some("A\nB"));
+    package.validate_probe(&schema::load_pinned()?)?;
+    fixtures::retain("text-probe.keyx", &bytes)?;
+    Ok(())
+}
+
+#[test]
 fn keyx_backgrounds() -> Result<(), Box<dyn Error>> {
     let fixture = fixtures::backgrounds_fixture()?;
     let package = KeyxPackage::read(&fixture.output.bytes)?;
@@ -310,7 +775,7 @@ fn keyx_task11_background_probes() -> Result<(), Box<dyn Error>> {
         "254b229454cd1336abfe3e0a95f971104c70c936d2095d2f89fcb70f631fff0f"
     );
     let previous = KeyxPackage::read(&previous_bytes)?;
-    let bytes = fixtures::text_probe_package()?;
+    let bytes = fixtures::task11_complete_text_probe_package()?;
     let package = KeyxPackage::read(&bytes)?;
     assert_eq!(package.slide_count(), 169);
     assert_eq!(
@@ -421,7 +886,6 @@ fn keyx_task11_background_probes() -> Result<(), Box<dyn Error>> {
         image_layout["background"]
     );
     package.validate_probe(&schema::load_pinned()?)?;
-    fixtures::retain("text-probe.keyx", &bytes)?;
     Ok(())
 }
 
@@ -432,8 +896,8 @@ fn keyx_task10_picture_probes() -> Result<(), Box<dyn Error>> {
     let package = KeyxPackage::read(&bytes)?;
     assert_eq!(
         package.slide_count(),
-        169,
-        "picture probes through slide 159 plus ten background controls"
+        185,
+        "picture probes through slide 159 plus ten background and sixteen note controls"
     );
     let stable_slides = serde_json::to_vec(&package.main["slides"].as_array().unwrap()[..159])?;
     assert_eq!(
@@ -625,7 +1089,7 @@ fn keyx_task10_picture_probes() -> Result<(), Box<dyn Error>> {
 fn keyx_review_picture_probes_follow_production_layout_samples() -> Result<(), Box<dyn Error>> {
     let bytes = fixtures::text_probe_package()?;
     let package = KeyxPackage::read(&bytes)?;
-    assert_eq!(package.slide_count(), 169);
+    assert_eq!(package.slide_count(), 185);
     package.validate_probe(&schema::load_pinned()?)?;
     let layout_for = |slide: &serde_json::Value| {
         package.main["theme"]["slide_layouts"]
@@ -1727,7 +2191,7 @@ fn keyx_picture_checker_rejects_mutations() -> Result<(), Box<dyn Error>> {
 fn keyx_task9_table_probes() -> Result<(), Box<dyn Error>> {
     let bytes = fixtures::text_probe_package()?;
     let package = KeyxPackage::read(&bytes)?;
-    assert_eq!(package.slide_count(), 169);
+    assert_eq!(package.slide_count(), 185);
     package.validate_probe(&schema::load_pinned()?)?;
     let original_bytes = fixtures::task8_text_probe_package()?;
     assert_eq!(
@@ -1895,7 +2359,7 @@ fn keyx_task9_table_padding_probes() -> Result<(), Box<dyn Error>> {
     let bytes = fixtures::text_probe_package()?;
     let package = KeyxPackage::read(&bytes)?;
     package.validate_probe(&schema::load_pinned()?)?;
-    assert_eq!((package.slide_count(), package.layout_count()), (169, 157));
+    assert_eq!((package.slide_count(), package.layout_count()), (185, 157));
     let mut prefix = package.main.clone();
     prefix["slides"].as_array_mut().unwrap().truncate(103);
     prefix["theme"]["slide_layouts"]
@@ -2093,7 +2557,7 @@ fn keyx_task9_table_content_probes() -> Result<(), Box<dyn Error>> {
     let bytes = fixtures::text_probe_package()?;
     let package = KeyxPackage::read(&bytes)?;
     package.validate_probe(&schema::load_pinned()?)?;
-    assert_eq!((package.slide_count(), package.layout_count()), (169, 157));
+    assert_eq!((package.slide_count(), package.layout_count()), (185, 157));
     let mut prefix = package.main.clone();
     prefix["slides"].as_array_mut().unwrap().truncate(111);
     prefix["theme"]["slide_layouts"]
@@ -2315,7 +2779,7 @@ fn keyx_task9_table_import_probes() -> Result<(), Box<dyn Error>> {
     let bytes = fixtures::text_probe_package()?;
     let package = KeyxPackage::read(&bytes)?;
     package.validate_probe(&schema::load_pinned()?)?;
-    assert_eq!((package.slide_count(), package.layout_count()), (169, 157));
+    assert_eq!((package.slide_count(), package.layout_count()), (185, 157));
     let mut prefix = package.main.clone();
     prefix["slides"].as_array_mut().unwrap().truncate(115);
     prefix["theme"]["slide_layouts"]
@@ -2596,7 +3060,7 @@ fn keyx_task9_table_rich_and_resize_probes() -> Result<(), Box<dyn Error>> {
     let bytes = fixtures::text_probe_package()?;
     let package = KeyxPackage::read(&bytes)?;
     package.validate_probe(&schema::load_pinned()?)?;
-    assert_eq!((package.slide_count(), package.layout_count()), (169, 157));
+    assert_eq!((package.slide_count(), package.layout_count()), (185, 157));
     let mut prefix = package.main.clone();
     prefix["slides"].as_array_mut().unwrap().truncate(121);
     prefix["theme"]["slide_layouts"]
@@ -2744,7 +3208,7 @@ fn keyx_task9_table_right_indent_probe() -> Result<(), Box<dyn Error>> {
     let bytes = fixtures::text_probe_package()?;
     let package = KeyxPackage::read(&bytes)?;
     package.validate_probe(&schema::load_pinned()?)?;
-    assert_eq!((package.slide_count(), package.layout_count()), (169, 157));
+    assert_eq!((package.slide_count(), package.layout_count()), (185, 157));
     let mut prefix = package.main.clone();
     prefix["slides"].as_array_mut().unwrap().truncate(127);
     prefix["theme"]["slide_layouts"]
@@ -4952,11 +5416,13 @@ fn keyx_mixed_slots_carry_tables_and_rasters() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn keyx_text_probe_names_later_page_tasks() -> Result<(), Box<dyn Error>> {
-    for (kind, task) in [("notes", "task 12"), ("numbers", "task 13")] {
-        let error =
-            fixtures::later_text_content_package(kind).expect_err("emitted later page properties");
-        assert!(error.to_string().contains(task), "{kind}: {error}");
-    }
+    let output = fixtures::later_text_content_package("notes")?;
+    assert_eq!(
+        KeyxPackage::read(&output.bytes)?.note_text(0)?.as_deref(),
+        Some("Speaker note.")
+    );
+    let error = fixtures::later_text_content_package("numbers").expect_err("emitted page number");
+    assert!(error.to_string().contains("task 13"), "{error}");
     Ok(())
 }
 
@@ -5450,7 +5916,7 @@ fn keyx_text_property_probe() -> Result<(), Box<dyn Error>> {
             .collect::<String>(),
         "852f8b7cd4d4e42e7e27a6aa3366339e86f5bc453dea02387d2efd87b1bcc20f"
     );
-    assert_eq!((package.layout_count(), package.slide_count()), (157, 169));
+    assert_eq!((package.layout_count(), package.slide_count()), (157, 185));
     let mut texts = std::collections::BTreeSet::new();
     for (index, name) in [
         "baseline",

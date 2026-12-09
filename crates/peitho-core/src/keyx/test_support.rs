@@ -51,6 +51,56 @@ pub use super::package::{
 };
 pub use super::slide::PageEmissionError as ProbeError;
 
+/// Edit probe JSON while raw-copying every entry except main and changed presets.
+pub fn edit_probe_json<E>(
+    bytes: &[u8],
+    edit: impl FnOnce(&mut serde_json::Value, &mut serde_json::Value) -> Result<(), E>,
+) -> Result<Vec<u8>, E>
+where
+    E: From<PackageError>,
+{
+    use serde_json::Value;
+    use std::io::Cursor;
+    use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
+
+    let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(PackageError::from)?;
+    let mut main: Value =
+        serde_json::from_reader(archive.by_name("main.json").map_err(PackageError::from)?)
+            .map_err(PackageError::from)?;
+    let mut presets: Value = serde_json::from_reader(
+        archive
+            .by_name("presets.json")
+            .map_err(PackageError::from)?,
+    )
+    .map_err(PackageError::from)?;
+    let original_presets = presets.clone();
+    edit(&mut main, &mut presets)?;
+    let mut output = ZipWriter::new(Cursor::new(Vec::new()));
+    for index in 0..archive.len() {
+        let entry = archive.by_index(index).map_err(PackageError::from)?;
+        let document = match entry.name() {
+            "main.json" => Some(&main),
+            "presets.json" if presets != original_presets => Some(&presets),
+            _ => None,
+        };
+        if let Some(document) = document {
+            output
+                .start_file(
+                    entry.name(),
+                    SimpleFileOptions::default()
+                        .compression_method(entry.compression())
+                        .last_modified_time(entry.last_modified().unwrap_or_default())
+                        .unix_permissions(entry.unix_mode().unwrap_or(0o644)),
+                )
+                .map_err(PackageError::from)?;
+            serde_json::to_writer(&mut output, document).map_err(PackageError::from)?;
+        } else {
+            output.raw_copy_file(entry).map_err(PackageError::from)?;
+        }
+    }
+    Ok(output.finish().map_err(PackageError::from)?.into_inner())
+}
+
 /// Isolated background controls use the completed typed model and registry.
 /// Their arbitrary PNG sizes are independent of capture's integer device scale.
 pub fn background_property_probe(
@@ -478,6 +528,98 @@ pub fn text_probe(images: &ImageBytes) -> Result<ProbeOutput, ProbeError> {
         bytes,
         diagnostics,
         keynote_diagnostics,
+    })
+}
+
+pub const NOTE_PROBES: [&str; 8] = [
+    "n1-one-paragraph",
+    "n2-three-paragraphs-empty-middle",
+    "n3-spaces-and-tab",
+    "n4-cjk-emoji-combining",
+    "n5-explicit-Helvetica-24pt",
+    "n6-default-note-style",
+    "n7-empty-zero-paragraphs",
+    "n8-empty-one-paragraph",
+];
+
+/// Note controls use the real splitter and preset registry. The
+/// unreachable empty-note inputs and zero-paragraph form exist only here.
+pub fn note_property_probe() -> Result<Vec<u8>, ProbeError> {
+    use super::model::ParagraphFormatting;
+
+    let (bytes, default_style, explicit_style) =
+        Package::build(SizePt::new(960.0, 540.0)?, |mut package| {
+            let label = package.add_paragraph_preset(ParagraphStyle::new(
+                "Helvetica",
+                24.0,
+                false,
+                RgbColor::new(0.0, 0.0, 0.0)?,
+            )?);
+            let label = package.add_textbox_preset(label, TextLayout::new(0.0, false)?);
+            let layout = package.add_probe_layout("notes-probe")?;
+            let explicit = package.add_paragraph_preset(ParagraphStyle::new(
+                "Helvetica",
+                24.0,
+                false,
+                RgbColor::new(0.0, 0.0, 0.0)?,
+            )?);
+            let mut presets = Some(text::NotePresets::register(package.registrations()));
+            let defaults = package.add_paragraph_preset(ParagraphStyle::default());
+            let default_style = serde_json::to_value(ParagraphFormatting::probe_base(defaults))
+                .map_err(PackageError::from)?;
+            let explicit_style = serde_json::to_value(ParagraphFormatting::probe_base(explicit))
+                .map_err(PackageError::from)?;
+            for (index, (name, body)) in NOTE_PROBES
+                .into_iter()
+                .zip([
+                    "One paragraph.",
+                    "First\n\nThird",
+                    "  leading\tand trailing  ",
+                    "日本語 😀 e\u{301}",
+                    "Same note style sample.",
+                    "Same note style sample.",
+                    "",
+                    "",
+                ])
+                .enumerate()
+            {
+                package.with_slide(layout, |registrations, slide| -> Result<(), ProbeError> {
+                    slide.add_textbox(
+                        FramePt::new(54.0, 48.0, 852.0, 44.0)?,
+                        Text::single(label, name)?,
+                    );
+                    let note = text::emit_note(registrations, &mut presets, body);
+                    slide.set_note(if index == 6 {
+                        note.without_paragraphs_for_probe()
+                    } else {
+                        note
+                    });
+                    Ok(())
+                })?;
+            }
+            Ok::<_, ProbeError>((package.finish()?, default_style, explicit_style))
+        })?;
+
+    // Keep the measured controls byte-identical while production omits style.
+    // These paragraph presets and wire edits exist only in this probe seam.
+    edit_probe_json(&bytes, |main, _| {
+        for (index, slide) in main["slides"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .enumerate()
+        {
+            for paragraph in slide["note"]["paragraphs"].as_array_mut().unwrap() {
+                // Preserve field order as well as values for the retained package.
+                *paragraph = serde_json::json!({
+                    "contents":paragraph["contents"],
+                    "style":if index == 4 { &explicit_style } else { &default_style },
+                    "list_style":paragraph["list_style"],
+                    "list_level":paragraph["list_level"],
+                });
+            }
+        }
+        Ok(())
     })
 }
 
