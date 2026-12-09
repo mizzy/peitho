@@ -431,6 +431,23 @@ On copies of `numbers.keyx` and `text-probe.keyx`:
 3. Insert and delete slides by hand and toggle the slide-number checkbox.
    If not done, record that.
 
+## Task 14: reveal pages
+
+```sh
+KEYX_ARTIFACT_DIR=.screenshots/keyx \
+  cargo test -p peitho --test export_keyx keyx_reveal_pages -- --exact --nocapture
+scripts/keyx-keynote-check.sh open .screenshots/keyx/reveal-final.keyx .screenshots/keyx/reveal-final-open
+scripts/keyx-keynote-check.sh open .screenshots/keyx/reveal-steps.keyx .screenshots/keyx/reveal-steps-open
+```
+
+On copies of both packages:
+
+1. Read every slide's text items, presenter notes and skipped flag through
+   the scripting interface: slide counts 2 and 6, the text of each step,
+   the numbers, the repeated note, no skipped slide.
+2. Export the slide images and look at every reveal position: content
+   appears step by step, and the code emphasis moves with the step.
+
 ## Run record
 
 ### Task 1: minimal package
@@ -770,3 +787,14 @@ SHA-256 `bf38674c458bbc62b5e9c00ef6aefb7b81e810827319fbd0abe9f42cc53ddba6`,
   style override stays automatic. Slides 229 and 230, added after a
   review, showed that a no-wrap number stays anchored by its alignment.
 - Step 3 was not done (it needs Keynote's UI).
+
+### Task 14: reveal pages
+
+2026-12-09, macOS 27.2.1, Keynote 16.0, Japanese UI. `reveal-final.keyx`
+SHA-256 `016ccdf6f7b79b7db1bb0c3a7ba62be329f304feacdcd9a6ea6002582c4bb64c`,
+`reveal-steps.keyx`
+`b99f38fbb78e0dc36fd26d5e1c4b8dad9eaf40a7ceb17c9af6cf83ef7caab521`.
+
+- `open` returned 0 for both: two and six slides, the no-warnings line.
+- Steps 1 and 2 passed; the observations are in the plan's Task 14
+  **Measured** table.

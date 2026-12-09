@@ -20,6 +20,354 @@ mod source_support;
 use keyx_package::KeyxPackage;
 
 #[test]
+fn keyx_reveal_pages() -> Result<(), Box<dyn Error>> {
+    use peitho_core::pptx::layout::PageNumberContent;
+    use serde_json::Value;
+
+    fn texts(slide: &Value) -> Vec<String> {
+        slide["contents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|object| object["object"].get("textbox"))
+            .map(|textbox| {
+                textbox["text"]["paragraphs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|paragraph| {
+                        paragraph["contents"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|part| part["run"]["string"].as_str().unwrap())
+                            .collect::<String>()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .collect()
+    }
+
+    let final_fixture = fixtures::reveal_fixture(false)?;
+    let steps_fixture = fixtures::reveal_fixture(true)?;
+    assert_eq!(
+        steps_fixture.source,
+        final_fixture
+            .source
+            .replace("public_reveal: final", "public_reveal: steps")
+    );
+    let final_package = KeyxPackage::read(&final_fixture.output.bytes)?;
+    let steps_package = KeyxPackage::read(&steps_fixture.output.bytes)?;
+    assert_eq!(final_package.slide_count(), 2);
+    assert_eq!(steps_package.slide_count(), 6);
+    assert_eq!(final_package.layout_count(), 1);
+    assert_eq!(steps_package.layout_count(), 1);
+    // Pin actual captured pixels: the marker moves to the other code line.
+    for (capture, expected) in [
+        (
+            0,
+            [
+                [255, 255, 255],
+                [255, 255, 255],
+                [255, 255, 255],
+                [255, 255, 255],
+            ],
+        ),
+        (
+            1,
+            [
+                [217, 163, 0],
+                [255, 235, 175],
+                [255, 255, 255],
+                [255, 255, 255],
+            ],
+        ),
+        (
+            2,
+            [
+                [255, 255, 255],
+                [255, 255, 255],
+                [217, 163, 0],
+                [255, 235, 175],
+            ],
+        ),
+    ] {
+        let mut reader =
+            png::Decoder::new(Cursor::new(&steps_fixture.backgrounds[capture])).read_info()?;
+        let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut pixels)?;
+        assert_eq!(
+            (info.width, info.height, info.color_type),
+            (1280, 720, png::ColorType::Rgb)
+        );
+        for ((x, y), color) in [(100, 400), (200, 400), (100, 432), (200, 432)]
+            .into_iter()
+            .zip(expected)
+        {
+            let offset = (y * 1280 + x) * 3;
+            assert_eq!(pixels[offset..offset + 3], color);
+        }
+    }
+    let final_layout = final_package.layout_named("reveal")?;
+    let steps_layout = steps_package.layout_named("reveal")?;
+    for slot in ["title", "body", "code", "slide_number"] {
+        assert_eq!(
+            final_package.text_placeholder(final_layout, slot)?["geometry"],
+            steps_package.text_placeholder(steps_layout, slot)?["geometry"],
+            "only fully revealed pages may vote for {slot} geometry"
+        );
+    }
+    // Four early titles are at x=40 CSS px. If copies voted, that position
+    // would win instead of this final-page frame.
+    assert_eq!(
+        steps_package.text_placeholder(steps_layout, "title")?["geometry"],
+        json!({"position":{"x":75.0,"y":60.0},"size":{"width":600.0,"height":24.0},
+            "width_valid":true,"height_valid":false})
+    );
+    assert!(steps_fixture.measured.pages[0].slots[1].frame.is_some());
+    assert!(steps_fixture.measured.pages[0].slots[1]
+        .fragments
+        .is_empty());
+    assert!(steps_fixture.derived.pages()[0].slots()[1]
+        .groups()
+        .is_empty());
+    assert!(steps_package
+        .text_placeholder(&steps_package.main["slides"][0], "body")
+        .is_err());
+    assert!(steps_package
+        .text_placeholder(&steps_package.main["slides"][2], "code")
+        .is_err());
+
+    let schemas = schema::load_pinned()?;
+    for (steps, fixture, package) in [
+        (false, &final_fixture, &final_package),
+        (true, &steps_fixture, &steps_package),
+    ] {
+        let expected_pages: &[(&str, usize)] = if steps {
+            &[
+                ("first", 0),
+                ("first", 1),
+                ("first", 2),
+                ("skipped", 0),
+                ("skipped", 1),
+                ("skipped", 2),
+            ]
+        } else {
+            &[("first", 2), ("skipped", 2)]
+        };
+        let expected_texts: &[&[&str]] = if steps {
+            &[
+                &["Reveal", "1"],
+                &["Reveal", "First.", "1"],
+                &["Reveal", "First.\nSecond.", "1"],
+                &["Skipped", "Skipped body.", "alpha()\u{2028}beta()", "2"],
+                &["Skipped", "Skipped body.", "alpha()\u{2028}beta()", "2"],
+                &["Skipped", "Skipped body.", "alpha()\u{2028}beta()", "2"],
+            ]
+        } else {
+            &[
+                &["Reveal", "First.\nSecond.", ""],
+                &["Skipped", "Skipped body.", "alpha()\u{2028}beta()", ""],
+            ]
+        };
+        let expected_numbers: &[&str] = if steps {
+            &["1", "1", "1", "2", "2", "2"]
+        } else {
+            &["1", "2"]
+        };
+        let expected_backgrounds: &[Option<usize>] = if steps {
+            &[None, None, None, None, Some(1), Some(2)]
+        } else {
+            &[None, None]
+        };
+        let expected_alphas: &[[f64; 2]] = if steps {
+            &[[1.0, 1.0], [1.0, 0.45], [0.45, 1.0]]
+        } else {
+            &[[1.0, 1.0]]
+        };
+        assert_eq!(fixture.derived.pages().len(), expected_pages.len());
+        // The private document and its validator share the page authority.
+        let records: Value = serde_json::from_str(
+            fixture
+                .document
+                .split_once("id=\"peitho-pptx-pages\">")
+                .unwrap()
+                .1
+                .split_once("</script>")
+                .unwrap()
+                .0,
+        )?;
+        assert_eq!(
+            records
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|page| (
+                    page["key"].as_str().unwrap(),
+                    page["step"].as_u64().unwrap() as usize
+                ))
+                .collect::<Vec<_>>(),
+            expected_pages
+        );
+        let layout = package.layout_named("reveal")?;
+        assert_eq!(
+            package.picture_bytes(&layout["background"]["standard"]["image"])?,
+            fixture.backgrounds[0]
+        );
+        for (index, &(key, step)) in expected_pages.iter().enumerate() {
+            let page = &fixture.derived.pages()[index];
+            let slide = &package.main["slides"][index];
+            assert_eq!((page.page().key.as_str(), page.page().step), (key, step));
+            assert_eq!(slide["layout"], layout["identifier"]);
+            assert_eq!(texts(slide), expected_texts[index]);
+            let expected_note = (key == "first").then_some("Speaker first.\n\nSpeaker third.");
+            assert_eq!(page.notes(), expected_note);
+            assert_eq!(package.note_text(index)?.as_deref(), expected_note);
+            let number = page.page_number().unwrap().content();
+            let measured_text = match number {
+                PageNumberContent::Field(text) => {
+                    assert!(!steps);
+                    text.plain_text()
+                }
+                PageNumberContent::Literal(text) => {
+                    assert!(steps);
+                    text.plain_text()
+                }
+            };
+            assert_eq!(measured_text, expected_numbers[index]);
+            let number_object = slide["contents"].as_array().unwrap().last().unwrap();
+            if steps {
+                assert_eq!(number_object["source_kind"], "user");
+                assert!(number_object.get("placeholder_info").is_none());
+                assert!(slide["contents"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|object| object["placeholder_info"]["defined"]["kind"] != "slide_number"));
+            } else {
+                assert_eq!(number_object["source_kind"], "placeholder");
+                assert_eq!(
+                    number_object["placeholder_info"],
+                    json!({"defined":{"kind":"slide_number","is_visible":true}})
+                );
+            }
+            assert!(number_object["object"]["textbox"].is_object());
+            match expected_backgrounds[index] {
+                Some(capture) => {
+                    assert_eq!(
+                        page.background().unwrap().as_slice(),
+                        fixture.backgrounds[capture]
+                    );
+                    assert_eq!(
+                        package.picture_bytes(&slide["background"]["standard"]["image"])?,
+                        fixture.backgrounds[capture]
+                    );
+                }
+                None => {
+                    assert!(page.background().is_none());
+                    assert!(slide.get("background").is_none());
+                }
+            }
+            if key == "skipped" {
+                let code = package.text_placeholder(slide, "code")?;
+                let box_style =
+                    package.preset_properties(code["preset_identifier"].as_str().unwrap())?;
+                let base = package.preset_properties(
+                    box_style["paragraph_properties"]["preset_identifier"]
+                        .as_str()
+                        .unwrap(),
+                )?;
+                let paragraph = &code["text"]["paragraphs"][0];
+                for (line, text) in ["alpha()", "beta()"].into_iter().enumerate() {
+                    let run = &paragraph["contents"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|part| part["run"]["string"] == text)
+                        .unwrap()["run"];
+                    let delta = package.character_delta(run)?;
+                    let alpha = delta.pointer("/character_fill/color/rgba/alpha").unwrap_or(
+                        &base["character_properties"]["character_fill"]["color"]["rgba"]["alpha"],
+                    );
+                    assert_eq!(
+                        alpha.as_f64(),
+                        Some(expected_alphas[if steps { step } else { 0 }][line]),
+                        "page {index}, {text}"
+                    );
+                }
+            }
+        }
+        for private in [
+            "DRAFT_TITLE",
+            "DRAFT_BODY",
+            "DRAFT_NOTE",
+            "PRIVATE_TITLE",
+            "PRIVATE_BODY",
+            "PRIVATE_NOTE",
+        ] {
+            assert!(!fixture.document.contains(private));
+            assert!(!serde_json::to_string(&package.main)?.contains(private));
+        }
+        assert!(fixture.output.keynote_diagnostics.is_empty());
+        package.validate_emitted(&schemas)?;
+        let name = if steps {
+            "reveal-steps"
+        } else {
+            "reveal-final"
+        };
+        fixtures::retain(&format!("{name}.keyx"), &fixture.output.bytes)?;
+        fixtures::retain(&format!("{name}.md"), fixture.source.as_bytes())?;
+    }
+    fixtures::retain("reveal.html", fixtures::REVEAL_LAYOUT.as_bytes())?;
+    fixtures::retain("reveal.css", fixtures::REVEAL_CSS.as_bytes())?;
+    Ok(())
+}
+
+#[test]
+fn keyx_checker_rejects_reveal_controls() -> Result<(), Box<dyn Error>> {
+    let bytes = fixtures::layout_binding_package()?.bytes;
+    let schemas = schema::load_pinned()?;
+    KeyxPackage::read(&bytes)?.validate_emitted(&schemas)?;
+    // Apple's pinned Slide, SlideLayout, SlideObject and CanvasObject schemas
+    // define no build/transition/animation/skip fields. These are deliberately
+    // invented keys: the open-world schemas accept them, our checker must not.
+    for owner in [
+        "/slides/0",
+        "/theme/slide_layouts/0",
+        "/slides/0/contents/0",
+        "/theme/slide_layouts/0/contents/0",
+        "/slides/0/contents/0/object/textbox",
+        "/theme/slide_layouts/0/contents/0/object/textbox",
+    ] {
+        for key in [
+            "build",
+            "builds",
+            "transition",
+            "transitions",
+            "animation",
+            "animations",
+            "skip",
+            "is_skipped",
+        ] {
+            let mut package = KeyxPackage::read(&bytes)?;
+            package.main.pointer_mut(owner).unwrap()[key] = json!(true);
+            schemas.validate(&package)?;
+            let failure = package
+                .validate_emitted(&schemas)
+                .expect_err("accepted an invented reveal control")
+                .to_string();
+            assert!(
+                failure.contains(&format!("main.json#{owner}/{key}")),
+                "{failure}"
+            );
+            assert!(failure.contains("reveal control"), "{failure}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn keyx_task13_number_probes() -> Result<(), Box<dyn Error>> {
     let before_bytes = fixtures::task12_text_probe_package()?;
     assert_eq!(
@@ -31,6 +379,13 @@ fn keyx_task13_number_probes() -> Result<(), Box<dyn Error>> {
     );
     let before = KeyxPackage::read(&before_bytes)?;
     let bytes = fixtures::text_probe_package()?;
+    assert_eq!(
+        Sha256::digest(&bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>(),
+        "196b878789f37a25e984e8cc0c4320c672f646223d5b05962c3a00ede851a4d3"
+    );
     let package = KeyxPackage::read(&bytes)?;
     assert_eq!(package.slide_count(), 230);
     assert_eq!(package.layout_count(), 198);

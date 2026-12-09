@@ -903,6 +903,21 @@ KEYX_ARTIFACT_DIR=.screenshots/keyx cargo test -p peitho --test export_keyx keyx
 scripts/keyx-keynote-check.sh open .screenshots/keyx/reveal-steps.keyx .screenshots/keyx/reveal-steps-open
 ```
 
+**As built** (2026-12-09):
+
+- Production code needed no change. The emitter already owns the loop over the sealed page view (Task 13) and writes each page as it arrives: one page per logical slide in final mode, positions 0 to N per slide in steps mode, each with its own fragments, background, notes and number. Nothing in `keyx` reads `public_reveal`, and no Keynote build, transition, animation or skip key is written.
+- `keyx_reveal_pages` proves it through the production path (parser, render, sealed capture, derivation, emitter) for one deck in both modes, with literals: 2 pages and 6 pages (both retained slides have three positions; the sketch's 2 and 4 is the case where only the first slide is stepped); the text present at each step, with the body slot absent at step 0; automatic numbers in final mode and literal `1, 1, 1, 2, 2, 2` in steps mode; the note on every copy of its slide; the `skip` slide present as an ordinary slide; `draft` and `present_only` content absent; the same layout placeholder geometry in both modes, because layouts are voted from final pages only; a background override exactly on the step pages whose stepped emphasis painted other pixels.
+- The independent checker rejects a build, transition, animation or skip key on any slide, layout or object, with a mutation test per key and position.
+
+**Measured** — 2026-12-09, Keynote 16.0 (macOS 27.2.1, Japanese UI). `reveal-final.keyx` SHA-256 `016ccdf6f7b79b7db1bb0c3a7ba62be329f304feacdcd9a6ea6002582c4bb64c`, `reveal-steps.keyx` `b99f38fbb78e0dc36fd26d5e1c4b8dad9eaf40a7ceb17c9af6cf83ef7caab521`. Method: scratch copies; every slide's text items, notes and skipped flag read through the scripting interface; slide images exported and looked at; closed without saving.
+
+| Package | Observed |
+|---|---|
+| `reveal-final.keyx` | opens with the no-warnings line; two slides, fully revealed, automatic numbers, the note on slide 1, neither slide skipped |
+| `reveal-steps.keyx` | opens with the no-warnings line; six slides: `Reveal` alone, then with `First.`, then with `First.` and `Second.`, each numbered `1` and carrying the same note; then three copies of the second slide numbered `2`, the first without emphasis, the second with the `alpha()` line highlighted and the other dimmed, the third with `beta()` highlighted; no slide skipped |
+
+Not measured: a deck's worth of real captures (the fixture's geometry is synthetic); that comes with the CLI in Task 16.
+
 ### 15. Compose the total emitter and its single diagnostics stream
 
 **Dependencies:** 14. **Goal:** Make the public `keyx::build(&ImageBytes)` complete over retained content, with every departure reported once.

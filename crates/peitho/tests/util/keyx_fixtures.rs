@@ -14,6 +14,10 @@ use crate::keyx_package::KeyxPackage;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+#[path = "keyx_reveal_fixtures.rs"]
+mod reveal;
+pub use reveal::{reveal_fixture, REVEAL_CSS, REVEAL_LAYOUT};
+
 #[path = "keyx_number_fixtures.rs"]
 mod numbers;
 pub use numbers::{
@@ -76,6 +80,8 @@ pub fn completed_packages() -> Result<Vec<Vec<u8>>> {
         numbers_fixture(true, NumberForm::Decorated)?.output.bytes,
         numbers_fixture(false, NumberForm::Missing)?.output.bytes,
         numbers_fixture(false, NumberForm::AllMissing)?.output.bytes,
+        reveal_fixture(false)?.output.bytes,
+        reveal_fixture(true)?.output.bytes,
     ];
     packages.extend(
         picture_fallback_fixtures()?
