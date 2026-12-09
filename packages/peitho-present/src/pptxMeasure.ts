@@ -2128,7 +2128,7 @@ class Measurement {
     const rect = this.rect(element);
     return {
       rect: { ...rect, x: rect.x + (width < 0 ? rect.w + width : 0), w: Math.min(Math.abs(width), rect.w) },
-      fill: this.color(match[1], this.opacity(element)), border: null
+      fill: this.color(match[1], this.opacity(element)), border: null, radiusPx: 0
     };
   }
 
@@ -2151,8 +2151,8 @@ class Measurement {
       const inline = style.display === "inline" || (style.display === "inline-block" && !element.matches(".code-line"));
       // Inline backgrounds are run highlights; native table cells own their styling.
       if (!this.affected(element) && !inline && !element.matches("td,th")
-        && ((box.ownership === "shape" && box.radiusPx === 0) || marker !== null)) {
-        if (element !== ownRoot && (box.fill || box.border)) push({ rect, fill: box.fill, border: box.border }, element,
+        && (box.ownership === "shape" || marker !== null)) {
+        if (element !== ownRoot && (box.fill || box.border)) push({ rect, fill: box.fill, border: box.border, radiusPx: box.radiusPx }, element,
           ...(box.fill ? ["background-color" as const] : []),
           ...(box.border ? SIDES.map((side) => `border-${side.toLowerCase()}-color` as PaintProperty) : []));
         if (marker) push(marker, element, "box-shadow");
@@ -2166,7 +2166,7 @@ class Measurement {
               y: rect.y + (index === 3 ? rect.h - border.widthPx : 0),
               w: vertical ? border.widthPx : rect.w, h: vertical ? rect.h : border.widthPx
             },
-            fill: border.color, border: null
+            fill: border.color, border: null, radiusPx: 0
           }, element, `border-${SIDES[index].toLowerCase()}-color` as PaintProperty);
         });
       }

@@ -4140,6 +4140,81 @@ it.each(["spacing", "table-border"])("rasterizes a table whose cells do not tile
   expect((await measured()).pages[0].slots[0].fragments[0].content.kind).toBe("raster");
 });
 
+const roundedDescendantStyle = {
+  backgroundColor: "rgb(255, 255, 0)",
+  ...Object.fromEntries(["Left", "Top", "Right", "Bottom"].flatMap(side => [
+    [`border${side}Width`, "4px"], [`border${side}Style`, "solid"], [`border${side}Color`, "rgb(17, 34, 51)"]
+  ])),
+  ...Object.fromEntries(["TopLeft", "TopRight", "BottomRight", "BottomLeft"].map(corner =>
+    [`border${corner}Radius`, "12px"]))
+};
+
+it("transfers a rounded descendant box and clears only its owned paint without diagnostics", async () => {
+  const browser = layout();
+  const slide = fixture('<figure data-peitho-slot="code" data-peitho-accepts="code" data-peitho-frag="code:0">'
+    + '<figcaption>Title</figcaption><pre><code>code</code></pre></figure>');
+  browser.boxes.set(slide, rect(100, 200, 1280, 720));
+  const pre = slide.querySelector("pre")!;
+  browser.boxes.set(pre, rect(120, 300, 600, 100));
+  browser.styles.set(pre, roundedDescendantStyle);
+  const api = await captureApi();
+  const measurement: PptxMeasurement = JSON.parse(await api.measurePptx(document));
+  const fragment = measurement.pages[0].slots[0].fragments[0];
+  expect(fragment.content.kind).toBe("text");
+  expect(fragment.decorations).toEqual([{
+    rect: { x: 20, y: 100, w: 600, h: 100 }, fill: { r: 255, g: 255, b: 0, a: 1 },
+    border: { color: { r: 17, g: 34, b: 51, a: 1 }, widthPx: 4 }, radiusPx: 12
+  }]);
+  const background = JSON.parse(api.preparePptxBackground(document, { key: "intro", step: 3 }));
+  expect(background.diagnostics).toEqual([]);
+  expect(pre.style.backgroundColor).toBe("transparent");
+  for (const side of ["left", "top", "right", "bottom"]) {
+    expect(pre.style.getPropertyValue(`border-${side}-color`)).toBe("transparent");
+  }
+  expect(pre.style.borderRadius).toBe("");
+});
+
+it.each<{ name: string; style: Record<string, string>; diagnostic: string }>([
+  { name: "non-uniform radii", style: { borderTopRightRadius: "8px" }, diagnostic: "border" },
+  { name: "gradient", style: { backgroundImage: "linear-gradient(red, blue)" }, diagnostic: "gradient" },
+  { name: "shadow", style: { boxShadow: "rgb(0, 0, 0) 2px 2px 4px 0px" }, diagnostic: "shadow" }
+])("retains a rounded descendant with $name in the background", async ({ style, diagnostic }) => {
+  const browser = layout();
+  const slide = fixture('<figure data-peitho-slot="code" data-peitho-accepts="code" data-peitho-frag="code:0">'
+    + '<figcaption>Title</figcaption><pre><code>code</code></pre></figure>');
+  const pre = slide.querySelector("pre")!;
+  browser.styles.set(pre, { ...roundedDescendantStyle, ...style });
+  const api = await captureApi();
+  const measurement: PptxMeasurement = JSON.parse(await api.measurePptx(document));
+  expect(measurement.pages[0].slots[0].fragments[0].decorations).toEqual([]);
+  const background = JSON.parse(api.preparePptxBackground(document, { key: "intro", step: 3 }));
+  expect(background.diagnostics).toContainEqual({ key: "intro", step: 3, slot: "code", fragment: "code:0", kind: diagnostic });
+  expect(pre.style.backgroundColor).toBe("rgb(255, 255, 0)");
+  expect(pre.style.borderLeftColor).toBe("rgb(17, 34, 51)");
+});
+
+it.each(["inline", "inline-block"])("keeps rounded %s boxes out of decorations", async display => {
+  const browser = layout();
+  const slide = fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">'
+    + '<code>inline</code></p>');
+  browser.styles.set(slide.querySelector("code")!, { ...roundedDescendantStyle, display });
+  const fragment = (await measured()).pages[0].slots[0].fragments[0];
+  expect(fragment.content.kind).toBe("text");
+  expect(fragment.decorations).toEqual([]);
+});
+
+it.each(["td", "th"])("keeps rounded %s boxes out of decorations", async tag => {
+  const browser = layout();
+  const slide = fixture('<table data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">'
+    + `<tr><${tag}>Cell</${tag}></tr></table>`);
+  const cell = slide.querySelector(tag)!;
+  browser.boxes.set(cell, rect(110, 220, 200, 60));
+  browser.styles.set(cell, { ...roundedDescendantStyle, fontSize: "12px", lineHeight: "18px" });
+  const fragment = (await measured()).pages[0].slots[0].fragments[0];
+  expect(fragment.content.kind).toBe("table");
+  expect(fragment.decorations).toEqual([]);
+});
+
 it("transfers solid blockquote bars and code-line bands separately from the fragment box", async () => {
   const browser = layout();
   const slide = fixture(`<div data-peitho-slot="body" data-peitho-accepts="blocks">`
@@ -4154,9 +4229,9 @@ it("transfers solid blockquote bars and code-line bands separately from the frag
   const result = (await measured()).pages[0].slots[0].fragments;
   expect(result[0].box.border).toBeNull();
   expect(result[0].decorations).toEqual([{ rect: { x: 10, y: 20, w: 4, h: 30 }, fill: { r: 0, g: 0, b: 0,
-    a: 1 }, border: null }]);
+    a: 1 }, border: null, radiusPx: 0 }]);
   expect(result[1].decorations).toContainEqual({ rect: { x: 20, y: 100, w: 600, h: 30 }, fill: { r: 255, g: 255,
-    b: 0, a: 1 }, border: null });
+    b: 0, a: 1 }, border: null, radiusPx: 0 });
   expect(paragraphs(await measured(), 1)[0].runs[0].style.highlight).toBeNull();
 });
 
@@ -4171,8 +4246,8 @@ it("measures the existing code-emphasis inset marker and its solid band as recta
   browser.styles.set(line, { display: "inline-block", backgroundColor: "rgb(255, 255, 0)",
     boxShadow: "rgb(0, 0, 0) 3px 0px 0px 0px inset" });
   expect((await measured()).pages[0].slots[0].fragments[0].decorations).toEqual([
-    { rect: { x: 20, y: 100, w: 600, h: 30 }, fill: { r: 255, g: 255, b: 0, a: 1 }, border: null },
-    { rect: { x: 20, y: 100, w: 3, h: 30 }, fill: { r: 0, g: 0, b: 0, a: 1 }, border: null }
+    { rect: { x: 20, y: 100, w: 600, h: 30 }, fill: { r: 255, g: 255, b: 0, a: 1 }, border: null, radiusPx: 0 },
+    { rect: { x: 20, y: 100, w: 3, h: 30 }, fill: { r: 0, g: 0, b: 0, a: 1 }, border: null, radiusPx: 0 }
   ]);
 });
 
@@ -6837,6 +6912,8 @@ it("keeps a visible caption when a table's cell grid has zero size", async () =>
 // Generated by importing the recorded main revision from a small git archive, using the same
 // layout stubs and the inputs in pptxMainCases.ts. These are persisted main
 // measurements, never an expectation measured by the implementation under test.
+// Issue #886 adds the required decoration radius and transfers the rounded
+// descendant in tour-container-code-border; other recorded values stay frozen.
 const mainMeasurements = JSON.parse(readFileSync("test/fixtures/pptx-main-measurements.json", "utf8")) as {
   revision: string; measurements: Record<string, PptxMeasurement>;
 };
@@ -6904,7 +6981,7 @@ it.each(mainMeasurementCases)("matches recorded main measurement: $name", async 
   if (input.name === "tour-container-code-border") {
     const api = await import("../src/pptxMeasure");
     const background = JSON.parse(api.preparePptxBackground(document, { key: "intro", step: 3 }));
-    expect(background.diagnostics).toContainEqual({ key: "intro", step: 3, slot: "body", fragment: "body:1", kind: "border" });
+    expect(background.diagnostics).toEqual([]);
   }
 });
 

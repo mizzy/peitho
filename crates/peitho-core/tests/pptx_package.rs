@@ -390,7 +390,7 @@ fn assert_reveal_list_fallback() {
 
 fn assert_converted_native_content() {
     use measurement_fixtures as m;
-    use peitho_core::pptx::layout::ContentOverrides;
+    use peitho_core::pptx::layout::{ContentOverrides, ShapeGeometry};
     let source = m::RICH.replace(
         "Text with `code` and [link](https://example.com).\n\n> Quote.\n\n",
         "",
@@ -430,9 +430,8 @@ fn assert_converted_native_content() {
             .next()
             .unwrap()
             .box_style()
-            .radius()
-            .get(),
-        42863
+            .geometry(),
+        ShapeGeometry::RoundRect(peitho_core::pptx::design::CornerAdjustment::new(7423).unwrap())
     );
     assert!(matches!(
         page.slots()[3]

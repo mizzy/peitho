@@ -62,7 +62,7 @@ pub fn backgrounds_fixture() -> Result<BackgroundFixture> {
         text["rect"] = json!({"x":40,"y":220,"w":600,"h":60});
         // This paint is native and must stay below its text.
         text["box"]["fill"] = m::color(255, 255, 255, 1.0);
-        text["decorations"] = json!([{"rect":{"x":40,"y":275,"w":600,"h":2},
+        text["decorations"] = json!([{"radiusPx":0,"rect":{"x":40,"y":275,"w":600,"h":2},
             "fill":m::color(0,100,180,1.0),"border":null}]);
         let mut picture = m::fragment(
             "image:0",

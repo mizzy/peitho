@@ -9,10 +9,10 @@ use super::{
         SourceCrop, NOTES_BODY_NAME,
     },
     layout::{
-        transform, xml_attribute, xml_text_lossy, BorderInput, BoxInput, ContentOverrides,
-        DecorationInput, PageNumberContent, PageNumberOverrides, PageOverrides, ParagraphOverrides,
-        ParagraphStyleOverrides, RunOverrides, RunStyleOverrides, SlotGeometry, SlotGroup,
-        TableOverrides, GROUP, SLIDE_NUMBER_FIELD_ID,
+        transform, xml_attribute, xml_text_lossy, BorderInput, ContentOverrides, PageNumberContent,
+        PageNumberOverrides, PageOverrides, ParagraphOverrides, ParagraphStyleOverrides,
+        RunOverrides, RunStyleOverrides, ShapeGeometry, SlotGeometry, SlotGroup, TableOverrides,
+        GROUP, SLIDE_NUMBER_FIELD_ID,
     },
     links::{LinkTarget, PlainTextReason},
     master::color_xml,
@@ -303,13 +303,22 @@ fn fragment_decoration<C>(
         if box_style.ownership() == DecorationOwnership::Shape
             && (box_style.fill().is_some() || box_style.border().is_some())
         {
-            xml.push_str(&box_shape(ids.next(fragment.location())?, frame, box_style));
+            xml.push_str(&rectangle(
+                ids.next(fragment.location())?,
+                frame,
+                box_style.geometry(),
+                box_style.fill(),
+                box_style.border(),
+            ));
         }
     }
     for decoration in fragment.decorations() {
-        xml.push_str(&decoration_shape(
+        xml.push_str(&rectangle(
             ids.next(fragment.location())?,
-            decoration,
+            decoration.frame(),
+            decoration.geometry(),
+            decoration.fill(),
+            decoration.border(),
         ));
     }
     Ok(())
@@ -843,30 +852,15 @@ fn border_tag(border: Option<&BorderInput>, tag: &str) -> String {
 fn rectangle(
     id: u32,
     frame: Rect,
-    geometry: &str,
+    geometry: ShapeGeometry,
     fill_color: Option<RgbColor>,
     line: Option<&BorderInput>,
 ) -> String {
-    format!("<p:sp><p:nvSpPr><p:cNvPr id=\"{id}\" name=\"Decoration {id}\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr>{}{geometry}{}{}</p:spPr></p:sp>",transform(frame),fill(fill_color),border(line))
-}
-
-fn box_shape(id: u32, frame: Rect, box_style: &BoxInput) -> String {
-    let geometry = if box_style.radius().get() == 0 {
-        "<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom>".into()
-    } else {
-        format!("<a:prstGeom prst=\"roundRect\"><a:avLst><a:gd name=\"adj\" fmla=\"val {}\"/></a:avLst></a:prstGeom>",box_style.corner_adjustment().get())
+    let geometry = match geometry {
+        ShapeGeometry::Rect => "<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom>".into(),
+        ShapeGeometry::RoundRect(corner) => format!("<a:prstGeom prst=\"roundRect\"><a:avLst><a:gd name=\"adj\" fmla=\"val {}\"/></a:avLst></a:prstGeom>",corner.get()),
     };
-    rectangle(id, frame, &geometry, box_style.fill(), box_style.border())
-}
-
-fn decoration_shape(id: u32, decoration: &DecorationInput) -> String {
-    rectangle(
-        id,
-        decoration.frame(),
-        "<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom>",
-        decoration.fill(),
-        decoration.border(),
-    )
+    format!("<p:sp><p:nvSpPr><p:cNvPr id=\"{id}\" name=\"Decoration {id}\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr>{}{geometry}{}{}</p:spPr></p:sp>",transform(frame),fill(fill_color),border(line))
 }
 
 #[cfg(test)]

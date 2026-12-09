@@ -12,4 +12,8 @@ rect: Rect,
 /**
  * Explicit null or a measured solid sRGB color.
  */
-fill: MeasuredColor | null, border: MeasuredBorder | null, };
+fill: MeasuredColor | null, border: MeasuredBorder | null, 
+/**
+ * Finite and nonnegative, in CSS pixels.
+ */
+radiusPx: number, };

@@ -668,6 +668,83 @@ fn export_pptx_fixture_matrix() {
     }
 }
 
+#[test]
+#[ignore = "requires real Chrome and xmllint"]
+fn export_pptx_titled_code_box_matches_untitled_in_the_chrome_matrix() {
+    let chrome =
+        util::test_chrome_path().expect("Chrome is required for the rounded code box matrix");
+    let dir = tempdir().unwrap();
+    fs::create_dir(dir.path().join("layouts")).unwrap();
+    fs::create_dir(dir.path().join("css")).unwrap();
+    fs::write(dir.path().join("layouts/main.html"),
+        r#"<section><h1><slot name="title" accepts="inline" arity="1"></slot></h1><slot name="code" accepts="code" arity="1"></slot></section>"#).unwrap();
+    fs::write(dir.path().join("deck.md"),
+        "---\nlayouts: layouts\ncss: css\n---\n<!-- {\"key\":\"untitled\"} -->\n# Code\n\n```rust\nfn main() {}\n```\n\n---\n\n<!-- {\"key\":\"titled\"} -->\n# Code\n\n```rust title=\"main.rs\"\nfn main() {}\n```\n").unwrap();
+    // Both pre boxes occupy the same slide coordinates. The native caption
+    // has its own line above the titled pre and owns no background paint.
+    for (radius, border, adjustment) in [(12, 4, 6410), (1, 4, 0), (12, 0, 7500)] {
+        fs::write(dir.path().join("css/theme.css"), format!(
+            ".peitho-slide {{ position:relative; box-sizing:border-box; width:var(--peitho-canvas-width); height:var(--peitho-canvas-height); background:white; color:black; font:24px/32px monospace; }} h1 {{ position:absolute; left:80px; top:40px; margin:0; font:inherit; }} .code-block {{ margin:0; width:1120px; height:360px; }} .code-title {{ position:absolute; left:80px; top:160px; margin:0; opacity:1; }} pre {{ position:absolute; box-sizing:border-box; left:80px; top:200px; width:1120px; height:160px; margin:0; padding:24px; background:rgb(240,240,240); border:{border}px solid rgba(1,2,3,0.5); border-radius:{radius}px; font:inherit; }} code {{ font:inherit; }}"
+        )).unwrap();
+        for mode in ["final", "steps"] {
+            let source = fs::read_to_string(dir.path().join("deck.md")).unwrap();
+            fs::write(
+                dir.path().join("deck.md"),
+                with_frontmatter_setting(&source, "public_reveal", mode),
+            )
+            .unwrap();
+            let context = format!("rounded-code-{radius}-{border}-{mode}");
+            let (bytes, stderr) = export_matrix(dir.path(), &chrome, &context, "pptx");
+            pptx_package_support::assert_package_valid_with(
+                &bytes,
+                &util::workspace_root().join("crates/peitho-core/tests/ooxml-xsd"),
+            )
+            .unwrap();
+            let parts = package_xml(&bytes);
+            let slides: Vec<_> = slides(&parts).collect();
+            assert_eq!(slides.len(), 2);
+            let mut properties = Vec::new();
+            for slide in slides {
+                let doc = roxmltree::Document::parse(slide).unwrap();
+                assert!(
+                    !doc.descendants().any(|n| n.has_tag_name("bg")),
+                    "{context}: {slide}"
+                );
+                let decorations: Vec<_> = doc
+                    .descendants()
+                    .filter(|n| {
+                        n.has_tag_name("sp")
+                            && n.descendants().any(|c| {
+                                c.has_tag_name("cNvPr")
+                                    && c.attribute("name")
+                                        .is_some_and(|name| name.starts_with("Decoration "))
+                            })
+                    })
+                    .collect();
+                assert_eq!(decorations.len(), 1, "{context}: {slide}");
+                let shape = decorations[0];
+                let geometry = shape
+                    .descendants()
+                    .find(|n| n.has_tag_name("prstGeom"))
+                    .unwrap();
+                assert_eq!(geometry.attribute("prst"), Some("roundRect"));
+                let expected = format!("val {adjustment}");
+                assert!(geometry.descendants().any(
+                    |n| n.has_tag_name("gd") && n.attribute("fmla") == Some(expected.as_str())
+                ));
+                let properties_node = shape.children().find(|n| n.has_tag_name("spPr")).unwrap();
+                properties.push(slide[properties_node.range()].to_owned());
+            }
+            // Includes the frame, solid fill, stroke and corner adjustment.
+            assert_eq!(properties[0], properties[1], "{context}");
+            assert!(
+                !stderr.contains("remains in the background"),
+                "{context}: {stderr}"
+            );
+        }
+    }
+}
+
 fn drawing_text(node: roxmltree::Node<'_, '_>) -> String {
     node.descendants()
         .filter(|n| n.has_tag_name(("http://schemas.openxmlformats.org/drawingml/2006/main", "t")))

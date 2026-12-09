@@ -3888,7 +3888,8 @@
                         "b": 0,
                         "a": 1
                       },
-                      "border": null
+                      "border": null,
+                      "radiusPx": 0
                     }
                   ]
                 }
@@ -4041,7 +4042,8 @@
                         "b": 0,
                         "a": 1
                       },
-                      "border": null
+                      "border": null,
+                      "radiusPx": 0
                     }
                   ]
                 }
@@ -7165,7 +7167,32 @@
                     ],
                     "textEndPx": 133.5
                   },
-                  "decorations": []
+                  "decorations": [
+                    {
+                      "rect": {
+                        "x": 110,
+                        "y": 260,
+                        "w": 1059,
+                        "h": 110.5
+                      },
+                      "fill": {
+                        "r": 9,
+                        "g": 14,
+                        "b": 28,
+                        "a": 0.8509803921568627
+                      },
+                      "border": {
+                        "color": {
+                          "r": 34,
+                          "g": 48,
+                          "b": 82,
+                          "a": 1
+                        },
+                        "widthPx": 1
+                      },
+                      "radiusPx": 12
+                    }
+                  ]
                 }
               ]
             }

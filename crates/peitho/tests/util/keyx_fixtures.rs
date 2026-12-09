@@ -864,7 +864,7 @@ pub fn text_differences_package() -> Result<ProbeOutput> {
     code["rect"] = json!({"x":40,"y":160,"w":600,"h":220});
     code["box"] = json!({"fill":m::color(240,242,244,0.75),
         "border":{"color":m::color(51,85,119,0.5),"widthPx":4.0},"radiusPx":12.0,"ownership":"shape"});
-    code["decorations"] = json!([{"rect":{"x":44,"y":164,"w":20,"h":80},
+    code["decorations"] = json!([{"radiusPx":0,"rect":{"x":44,"y":164,"w":20,"h":80},
         "fill":m::color(255,128,0,0.25),"border":null}]);
     let mut second = m::fragment("code:1", m::text("    second-code  \tend"));
     second["rect"] = json!({"x":40,"y":420,"w":600,"h":60});
@@ -883,6 +883,27 @@ pub fn text_differences_package() -> Result<ProbeOutput> {
         &[("text", layout), ("mixed", layout)],
         vec![first_page, second_page],
     )
+}
+
+pub fn code_box_package() -> Result<ProbeOutput> {
+    use crate::source_support as m;
+    use peitho_core::pptx::{
+        capture::CapturePlan,
+        measure::validate_measurement,
+        test_support::{self, CapturePlanTestExt},
+    };
+    let (source, measured) = m::code_box_pairs();
+    let deck = m::render(&source);
+    let plan = CapturePlan::new(validate_measurement(&deck, &measured)?, 1.0)?;
+    let mut results = m::capture_results(&plan);
+    for background in results.backgrounds.values_mut() {
+        background.diagnostics.clear();
+    }
+    let captured = plan.complete(results)?;
+    let (derived, _) = test_support::derive(&captured)?;
+    Ok(peitho_core::keyx::test_support::text_probe(
+        &m::image_bytes(&derived),
+    )?)
 }
 
 fn text_package_from_measurement(
@@ -1062,10 +1083,10 @@ pub fn unsupported_text_package(kind: &str) -> Result<ProbeOutput> {
     }
     if kind == "decoration" {
         fragment["decorations"] =
-            json!([{"rect":m::rect(),"fill":m::color(51,85,119,1.0),"border":null}]);
+            json!([{"radiusPx":0,"rect":m::rect(),"fill":m::color(51,85,119,1.0),"border":null}]);
     }
     if kind == "decoration-thin" {
-        fragment["decorations"] = json!([{"rect":m::rect(),"fill":null,
+        fragment["decorations"] = json!([{"radiusPx":0,"rect":m::rect(),"fill":null,
             "border":{"color":m::color(0,0,0,1.0),"widthPx":0.2}}]);
     }
     if kind == "empty-box" {
@@ -1073,7 +1094,7 @@ pub fn unsupported_text_package(kind: &str) -> Result<ProbeOutput> {
     }
     if kind == "empty-decoration" {
         fragment["decorations"] =
-            json!([{"rect":m::rect(),"fill":m::color(51,85,119,1.0),"border":null}]);
+            json!([{"radiusPx":0,"rect":m::rect(),"fill":m::color(51,85,119,1.0),"border":null}]);
     }
     let mut page = if kind == "code" {
         m::page("test", 0, vec![], vec![fragment])
@@ -1099,8 +1120,7 @@ pub fn unsupported_text_package(kind: &str) -> Result<ProbeOutput> {
             "crop":null,"cornerRadius":{"px":0},"opacity":1.0}),
         );
         if kind == "picture-decoration" {
-            picture["decorations"] =
-                json!([{"rect":m::rect(),"fill":m::color(51,85,119,1.0),"border":null}]);
+            picture["decorations"] = json!([{"radiusPx":0,"rect":m::rect(),"fill":m::color(51,85,119,1.0),"border":null}]);
         } else {
             picture["box"]["fill"] = m::color(240, 240, 240, 1.0);
         }
