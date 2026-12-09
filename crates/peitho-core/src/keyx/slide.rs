@@ -319,15 +319,15 @@ impl<'design, 'package> DeckEmitter<'design, 'package> {
                                     fragment.location().clone(),
                                     PageObject::Picture {
                                         placeholder,
-                                        picture: Picture::new(
+                                        picture: Picture::native(
                                             frame,
                                             data,
-                                            Some(PictureEffects {
+                                            PictureEffects {
                                                 opacity: *opacity,
                                                 crop: *crop,
                                                 corner: *corner,
                                                 description: picture.alt(),
-                                            }),
+                                            },
                                         )
                                         .map_err(located)?,
                                     },
@@ -431,11 +431,7 @@ impl<'design, 'package> DeckEmitter<'design, 'package> {
                                     PageObject::Picture {
                                         placeholder,
                                         // Capture already baked effects and alpha-trimmed its ink.
-                                        picture: Picture::new(frame, data, None)
-                                            .map_err(|source| PageEmissionError::Image {
-                                                location: fragment.location().clone(),
-                                                source,
-                                            })?
+                                        picture: Picture::new(frame, data)
                                             .described(picture.as_ref().map(PicturePlacement::alt)),
                                     },
                                 ));
@@ -515,8 +511,7 @@ mod tests {
             let placeholder = package
                 .add_picture_placeholder(
                     first,
-                    Picture::new(FramePt::new(10.0, 20.0, 30.0, 40.0).unwrap(), data, None)
-                        .unwrap(),
+                    Picture::new(FramePt::new(10.0, 20.0, 30.0, 40.0).unwrap(), data),
                     PlaceholderInfo::Tagged("image".into()),
                 )
                 .unwrap();
@@ -524,8 +519,7 @@ mod tests {
             let text_preset = package.add_textbox_preset(paragraph, TextLayout::measured());
             let image = || PageObject::Picture {
                 placeholder: Some(placeholder),
-                picture: Picture::new(FramePt::new(10.0, 20.0, 30.0, 40.0).unwrap(), data, None)
-                    .unwrap(),
+                picture: Picture::new(FramePt::new(10.0, 20.0, 30.0, 40.0).unwrap(), data),
             };
             let mut foreign = package.add_slide(other).unwrap();
             let error = fill_object(&mut foreign, &location, image()).unwrap_err();

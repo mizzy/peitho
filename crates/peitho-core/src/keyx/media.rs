@@ -13,11 +13,9 @@ pub(super) enum Media {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum AnimationLoop {
-    Once,
     Forever,
-    /// A format-specific finite count (extra repetitions in GIF, total plays
-    /// in APNG). Keynote has no finite count, so these are written to play once.
-    Finite(std::num::NonZeroU32),
+    /// No loop metadata or a finite count; Keynote plays these once.
+    NotForever,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,12 +48,13 @@ impl Media {
 }
 
 /// Walk complete PNG chunks without checking CRCs or decoding pixel data.
-/// Only an acTL before the first IDAT can animate the image. An incomplete
-/// stream, including one after acTL, falls back to a still image.
+/// Animation needs an acTL before the first IDAT and two complete fcTL chunks.
+/// A partial or malformed chunk ends the walk, preserving earlier facts.
 fn png_frames(bytes: &[u8]) -> Media {
-    (|| -> Option<Media> {
+    let mut frames = 0usize;
+    let mut looping = None;
+    let _ = (|| -> Option<()> {
         let mut input = bytes.get(8..)?; // The format is already known.
-        let mut media = Media::Still;
         let mut seen_idat = false;
         loop {
             let (header, tail) = input.split_at_checked(8)?;
@@ -66,24 +65,27 @@ fn png_frames(bytes: &[u8]) -> Media {
             match &header[4..] {
                 b"acTL" if !seen_idat => {
                     let control: &[u8; 8] = data.try_into().ok()?;
-                    let frames = u32::from_be_bytes(control[..4].try_into().ok()?);
                     let plays = u32::from_be_bytes(control[4..].try_into().ok()?);
-                    media = if frames >= 2 {
-                        Media::Animated(
-                            std::num::NonZeroU32::new(plays)
-                                .map_or(AnimationLoop::Forever, AnimationLoop::Finite),
-                        )
+                    looping = Some(if plays == 0 {
+                        AnimationLoop::Forever
                     } else {
-                        Media::Still
-                    };
+                        AnimationLoop::NotForever
+                    });
+                }
+                b"fcTL" => {
+                    let _: &[u8; 26] = data.try_into().ok()?;
+                    frames += 1;
                 }
                 b"IDAT" => seen_idat = true,
-                b"IEND" => return seen_idat.then_some(media),
+                b"IEND" => return Some(()),
                 _ => {}
             }
         }
-    })()
-    .unwrap_or(Media::Still)
+    })();
+    match looping {
+        Some(looping) if frames >= 2 => Media::Animated(looping),
+        _ => Media::Still,
+    }
 }
 
 /// Walk complete GIF blocks, including colour tables and data sub-blocks.
@@ -111,7 +113,7 @@ fn gif_frames(bytes: &[u8]) -> Media {
     }
 
     let mut frames = 0usize;
-    let mut looping = AnimationLoop::Once;
+    let mut looping = AnimationLoop::NotForever;
     // This is a best-effort metadata walk over upstream-validated media.
     // A partial block ends the walk without discarding earlier complete frames
     // or loop metadata. It must never prevent those bytes from being embedded.
@@ -133,11 +135,11 @@ fn gif_frames(bytes: &[u8]) -> Media {
                                     && block.len() == 3
                                     && block[0] == 1
                                 {
-                                    looping =
-                                        std::num::NonZeroU32::new(u32::from(u16::from_le_bytes([
-                                            block[1], block[2],
-                                        ])))
-                                        .map_or(AnimationLoop::Forever, AnimationLoop::Finite);
+                                    looping = if u16::from_le_bytes([block[1], block[2]]) == 0 {
+                                        AnimationLoop::Forever
+                                    } else {
+                                        AnimationLoop::NotForever
+                                    };
                                 }
                             })?;
                         }
@@ -174,18 +176,25 @@ mod tests {
         bytes.extend_from_slice(&[0; 4]); // CRCs are deliberately not validated.
     }
 
-    fn png(frames: u32, plays: u32, before_idat: bool) -> Vec<u8> {
+    fn png(declared_frames: u32, frames: u8, plays: u32, before_idat: bool) -> Vec<u8> {
         let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
         png_chunk(&mut bytes, b"IHDR", &[0; 13]);
-        let control = [frames.to_be_bytes(), plays.to_be_bytes()].concat();
+        let control = [declared_frames.to_be_bytes(), plays.to_be_bytes()].concat();
         if before_idat {
             png_chunk(&mut bytes, b"acTL", &control);
         }
         // A fake control inside an unrelated chunk is never animation metadata.
-        png_chunk(&mut bytes, b"tEXt", b"acTL\0\0\0\x02\0\0\0\0");
+        png_chunk(&mut bytes, b"tEXt", b"acTL\0\0\0\x02\0\0\0\0fcTLfcTL");
+        if frames != 0 {
+            png_chunk(&mut bytes, b"fcTL", &[0; 26]);
+        }
         png_chunk(&mut bytes, b"IDAT", b"compressed pixels are not decoded");
         if !before_idat {
             png_chunk(&mut bytes, b"acTL", &control);
+        }
+        for _ in 1..frames {
+            png_chunk(&mut bytes, b"fcTL", &[0; 26]);
+            png_chunk(&mut bytes, b"fdAT", &[0; 4]);
         }
         png_chunk(&mut bytes, b"IEND", &[]);
         bytes
@@ -193,17 +202,22 @@ mod tests {
 
     #[test]
     fn png_animation_requires_two_frames_and_control_before_idat() {
-        for frames in [0, 1, 2, u32::MAX] {
-            for before_idat in [false, true] {
-                assert_eq!(
-                    Media::classify(MediaKind::Png, &png(frames, 0, before_idat)),
-                    if before_idat && frames >= 2 {
-                        Media::Animated(AnimationLoop::Forever)
-                    } else {
-                        Media::Still
-                    },
-                    "{frames} frames, control before IDAT: {before_idat}"
-                );
+        for declared_frames in [0, 1, 2, u32::MAX] {
+            for frames in [0, 1, 2, 3] {
+                for before_idat in [false, true] {
+                    assert_eq!(
+                        Media::classify(
+                            MediaKind::Png,
+                            &png(declared_frames, frames, 0, before_idat)
+                        ),
+                        if before_idat && frames >= 2 {
+                            Media::Animated(AnimationLoop::Forever)
+                        } else {
+                            Media::Still
+                        },
+                        "{declared_frames} declared, {frames} observed, control before IDAT: {before_idat}"
+                    );
+                }
             }
         }
     }
@@ -212,26 +226,80 @@ mod tests {
     fn png_animation_records_infinite_and_finite_plays() {
         for plays in [0, 1, 3, u32::MAX] {
             assert_eq!(
-                Media::classify(MediaKind::Png, &png(2, plays, true)),
+                Media::classify(MediaKind::Png, &png(2, 2, plays, true)),
                 Media::Animated(if plays == 0 {
                     AnimationLoop::Forever
                 } else {
-                    AnimationLoop::Finite(std::num::NonZeroU32::new(plays).unwrap())
+                    AnimationLoop::NotForever
                 })
             );
         }
     }
 
     #[test]
-    fn unwalkable_png_chunk_streams_are_still_images() {
-        let bytes = png(2, 0, true);
-        for length in 0..bytes.len() {
-            assert_eq!(
-                Media::classify(MediaKind::Png, &bytes[..length]),
-                Media::Still,
-                "truncated prefix {length}"
-            );
+    fn truncated_pngs_retain_complete_frame_and_loop_facts() {
+        for plays in [0, 3] {
+            let bytes = png(2, 2, plays, true);
+            let second_control_end = bytes.windows(4).rposition(|w| w == b"fcTL").unwrap() + 34;
+            let animated = Media::Animated(if plays == 0 {
+                AnimationLoop::Forever
+            } else {
+                AnimationLoop::NotForever
+            });
+            for length in 0..bytes.len() {
+                assert_eq!(
+                    Media::classify(MediaKind::Png, &bytes[..length]),
+                    if length >= second_control_end {
+                        animated
+                    } else {
+                        Media::Still
+                    },
+                    "{plays} plays, truncated prefix {length}"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn png_frame_walk_stops_at_iend_and_malformed_chunks() {
+        for frames in [1, 2] {
+            let bytes = png(2, frames, 0, true);
+            let expected = if frames == 2 {
+                Media::Animated(AnimationLoop::Forever)
+            } else {
+                Media::Still
+            };
+            let mut after_iend = bytes.clone();
+            png_chunk(&mut after_iend, b"fcTL", &[0; 26]);
+            assert_eq!(png_frames(&after_iend), expected);
+
+            for length in [0, 25, 27, u32::MAX] {
+                let mut malformed = bytes[..bytes.len() - 12].to_vec();
+                malformed.extend_from_slice(&length.to_be_bytes());
+                malformed.extend_from_slice(b"fcTL");
+                malformed.extend_from_slice(&[0; 31]);
+                png_chunk(&mut malformed, b"fcTL", &[0; 26]);
+                assert_eq!(
+                    png_frames(&malformed),
+                    expected,
+                    "{frames} frames, length {length}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn png_animation_requires_control_but_not_idat() {
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        png_chunk(&mut bytes, b"fcTL", &[0; 26]);
+        png_chunk(&mut bytes, b"fcTL", &[0; 26]);
+        assert_eq!(png_frames(&bytes), Media::Still);
+        png_chunk(&mut bytes, b"acTL", &[0; 8]);
+        assert_eq!(png_frames(&bytes), Media::Animated(AnimationLoop::Forever));
+    }
+
+    #[test]
+    fn malformed_initial_png_controls_are_still_images() {
         for length in [0, 7, 9, u32::MAX] {
             let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
             bytes.extend_from_slice(&length.to_be_bytes());
@@ -239,6 +307,8 @@ mod tests {
             bytes.extend_from_slice(&[0, 0, 0, 2, 0, 0, 0, 0]);
             bytes.extend_from_slice(&[0; 4]);
             png_chunk(&mut bytes, b"IDAT", &[]);
+            png_chunk(&mut bytes, b"fcTL", &[0; 26]);
+            png_chunk(&mut bytes, b"fcTL", &[0; 26]);
             png_chunk(&mut bytes, b"IEND", &[]);
             assert_eq!(
                 Media::classify(MediaKind::Png, &bytes),
@@ -270,10 +340,13 @@ mod tests {
     #[test]
     fn multiple_frames_are_animated_even_without_a_loop_extension() {
         let bytes = multiple();
-        assert_eq!(gif_frames(&bytes), Media::Animated(AnimationLoop::Once));
+        assert_eq!(
+            gif_frames(&bytes),
+            Media::Animated(AnimationLoop::NotForever)
+        );
         assert_eq!(
             Media::classify(MediaKind::Gif, &bytes),
-            Media::Animated(AnimationLoop::Once)
+            Media::Animated(AnimationLoop::NotForever)
         );
     }
 
@@ -288,8 +361,11 @@ mod tests {
                 bytes.extend_from_slice(b"\x03\x01");
                 bytes.extend_from_slice(&count.to_le_bytes());
                 bytes.extend_from_slice(b"\x00;");
-                let expected = std::num::NonZeroU32::new(u32::from(count))
-                    .map_or(AnimationLoop::Forever, AnimationLoop::Finite);
+                let expected = if count == 0 {
+                    AnimationLoop::Forever
+                } else {
+                    AnimationLoop::NotForever
+                };
                 assert_eq!(gif_frames(&bytes), Media::Animated(expected));
                 for length in multiple().len() - 1..bytes.len() {
                     assert_eq!(
@@ -297,7 +373,7 @@ mod tests {
                         Media::Animated(if length >= bytes.len() - 2 {
                             expected
                         } else {
-                            AnimationLoop::Once
+                            AnimationLoop::NotForever
                         }),
                         "loop count {count}, prefix {length}"
                     );
@@ -317,7 +393,10 @@ mod tests {
             bytes.pop();
             bytes.extend_from_slice(extension);
             bytes.push(b';');
-            assert_eq!(gif_frames(&bytes), Media::Animated(AnimationLoop::Once));
+            assert_eq!(
+                gif_frames(&bytes),
+                Media::Animated(AnimationLoop::NotForever)
+            );
         }
     }
 
@@ -328,7 +407,7 @@ mod tests {
                 assert_eq!(
                     gif_frames(&bytes[..length]),
                     if length >= multiple().len() - 1 {
-                        Media::Animated(AnimationLoop::Once)
+                        Media::Animated(AnimationLoop::NotForever)
                     } else {
                         Media::Still
                     },
@@ -348,7 +427,7 @@ mod tests {
             (SINGLE[..SINGLE.len() - 1].to_vec(), Media::Still),
             (
                 multiple()[..multiple().len() - 1].to_vec(),
-                Media::Animated(AnimationLoop::Once),
+                Media::Animated(AnimationLoop::NotForever),
             ),
         ] {
             bytes.push(b'?');

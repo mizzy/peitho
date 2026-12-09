@@ -969,7 +969,7 @@ mod tests {
             let second = p.add_layout("second").unwrap();
             let data = p.add_data_resource(MediaKind::Png, Vec::new()).picture();
             let frame = FramePt::new(10.0, 20.0, 30.0, 40.0).unwrap();
-            let picture = || Picture::new(frame, data, None).unwrap();
+            let picture = || Picture::new(frame, data);
             let image = p
                 .add_picture_placeholder(first, picture(), PlaceholderInfo::Tagged("image".into()))
                 .unwrap();

@@ -1037,15 +1037,23 @@ pub(super) struct PictureEffects<'a> {
 }
 
 impl<'package> Picture<'package> {
-    pub(super) fn new(
+    pub(super) fn new(frame: FramePt, data: super::package::PictureRef<'package>) -> Self {
+        use super::package::PictureRef;
+        match data {
+            PictureRef::Still(data) => Self::Image(Image::new(frame, data)),
+            PictureRef::Animated(data) => Self::Movie(Movie::new(frame, data, None)),
+        }
+    }
+
+    pub(super) fn native(
         frame: FramePt,
         data: super::package::PictureRef<'package>,
-        effects: Option<PictureEffects<'_>>,
+        effects: PictureEffects<'_>,
     ) -> Result<Self, super::media::ImageMediaError> {
         use super::{media::ImageMediaError, package::PictureRef};
         Ok(match data {
-            PictureRef::Still(data) => Self::Image(match effects {
-                Some(effects) => Image::native(
+            PictureRef::Still(data) => Self::Image(
+                Image::native(
                     frame,
                     data,
                     effects.opacity,
@@ -1054,16 +1062,12 @@ impl<'package> Picture<'package> {
                     effects.description,
                 )
                 .map_err(ImageMediaError::InvalidValue)?,
-                None => Image::new(frame, data),
-            }),
+            ),
             PictureRef::Animated(data) => {
-                if effects
-                    .as_ref()
-                    .is_some_and(|e| e.crop.is_some() || e.corner.get() != 0)
-                {
+                if effects.crop.is_some() || effects.corner.get() != 0 {
                     return Err(ImageMediaError::AnimatedMask);
                 }
-                Self::Movie(Movie::new(frame, data, effects))
+                Self::Movie(Movie::new(frame, data, Some(effects)))
             }
         })
     }
@@ -1127,7 +1131,7 @@ impl From<super::media::AnimationLoop> for MovieLoop {
         match looping {
             AnimationLoop::Forever => Self::Repeating,
             // Keynote has no finite repeat count, so finite animations play once.
-            AnimationLoop::Once | AnimationLoop::Finite(_) => Self::None,
+            AnimationLoop::NotForever => Self::None,
         }
     }
 }
@@ -1584,19 +1588,11 @@ mod tests {
     #[test]
     fn keyx_movie_loop_policy_preserves_only_infinite_repetition() {
         use super::super::media::AnimationLoop;
-        assert_eq!(MovieLoop::from(AnimationLoop::Once), MovieLoop::None);
+        assert_eq!(MovieLoop::from(AnimationLoop::NotForever), MovieLoop::None);
         assert_eq!(
             MovieLoop::from(AnimationLoop::Forever),
             MovieLoop::Repeating
         );
-        for count in [1, 2, 256, u32::MAX] {
-            assert_eq!(
-                MovieLoop::from(AnimationLoop::Finite(
-                    std::num::NonZeroU32::new(count).unwrap()
-                )),
-                MovieLoop::None
-            );
-        }
     }
 
     #[test]

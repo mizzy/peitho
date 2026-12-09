@@ -279,34 +279,43 @@ fn gif_metadata(bytes: &[u8]) -> GifMetadata {
 // Independent PNG oracle: seek over complete chunks rather than sharing the
 // production slice walker. No CRC checking or image decoding is needed.
 fn png_animation_plays(bytes: &[u8]) -> Option<u32> {
-    let mut input = Cursor::new(bytes);
-    input.set_position(8);
     let mut plays = None;
-    let mut seen_idat = false;
-    loop {
-        let mut header = [0; 8];
-        input.read_exact(&mut header).ok()?;
-        let length = u32::from_be_bytes(header[..4].try_into().ok()?);
-        let end = input.position().checked_add(u64::from(length) + 4)?;
-        if end > bytes.len() as u64 {
-            return None;
-        }
-        match &header[4..] {
-            b"acTL" if !seen_idat => {
-                if length != 8 {
-                    return None;
-                }
-                let mut control = [0; 8];
-                input.read_exact(&mut control).ok()?;
-                let frames = u32::from_be_bytes(control[..4].try_into().ok()?);
-                plays = (frames >= 2).then(|| u32::from_be_bytes(control[4..].try_into().unwrap()));
+    let mut frames = 0usize;
+    let _ = (|| -> Option<()> {
+        let mut input = Cursor::new(bytes);
+        input.set_position(8);
+        let mut seen_idat = false;
+        loop {
+            let mut header = [0; 8];
+            input.read_exact(&mut header).ok()?;
+            let length = u32::from_be_bytes(header[..4].try_into().ok()?);
+            let end = input.position().checked_add(u64::from(length) + 4)?;
+            if end > bytes.len() as u64 {
+                return None;
             }
-            b"IDAT" => seen_idat = true,
-            b"IEND" => return plays.filter(|_| seen_idat),
-            _ => {}
+            match &header[4..] {
+                b"acTL" if !seen_idat => {
+                    if length != 8 {
+                        return None;
+                    }
+                    let mut control = [0; 8];
+                    input.read_exact(&mut control).ok()?;
+                    plays = Some(u32::from_be_bytes(control[4..].try_into().ok()?));
+                }
+                b"fcTL" => {
+                    if length != 26 {
+                        return None;
+                    }
+                    frames += 1;
+                }
+                b"IDAT" => seen_idat = true,
+                b"IEND" => return Some(()),
+                _ => {}
+            }
+            input.set_position(end);
         }
-        input.set_position(end);
-    }
+    })();
+    plays.filter(|_| frames >= 2)
 }
 
 /// None means still; Some records whether the animation repeats forever.
@@ -2998,17 +3007,25 @@ fn keyx_png_image_resources_reject_animation_before_idat_only() -> Result<()> {
     for plays in [0, 3] {
         let animated = crate::fixtures::animated_probe_png_with_plays(plays)?;
         let control = animated.windows(4).position(|w| w == b"acTL").unwrap() - 4;
-        let mut one_frame = animated.clone();
-        one_frame[control + 8..control + 12].copy_from_slice(&1u32.to_be_bytes());
+        let second_frame = animated.windows(4).rposition(|w| w == b"fcTL").unwrap() - 4;
+        let mut declared_one_frame = animated.clone();
+        declared_one_frame[control + 8..control + 12].copy_from_slice(&1u32.to_be_bytes());
+        let mut one_frame = animated[..second_frame].to_vec();
+        one_frame.extend_from_slice(&animated[animated.len() - 12..]);
         let mut late_control = animated.clone();
         let chunk: Vec<_> = late_control.drain(control..control + 20).collect();
         let end = late_control.len() - 12; // Move acTL just before IEND, after IDAT.
         late_control.splice(end..end, chunk);
         for (replacement, is_animated) in [
             (animated.clone(), true),
+            (declared_one_frame, true),
             (one_frame, false),
             (late_control, false),
-            (animated[..animated.len() - 1].to_vec(), false),
+            (animated[..animated.len() - 12].to_vec(), true),
+            (animated[..animated.len() - 1].to_vec(), true),
+            (animated[..animated.len() - 13].to_vec(), true),
+            (animated[..second_frame + 37].to_vec(), false),
+            (animated[..second_frame + 38].to_vec(), true),
         ] {
             let mut package = KeyxPackage::read(&bytes)?;
             *package

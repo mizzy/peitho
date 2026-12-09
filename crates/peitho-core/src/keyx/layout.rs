@@ -10,7 +10,6 @@ use crate::pptx::{
 };
 
 use super::{
-    media::ImageMediaError,
     model::{
         FramePt, InvalidValue, Picture, PlaceholderDefinition, PlaceholderInfo, PlaceholderKind,
         SizePt,
@@ -72,20 +71,13 @@ where
 #[derive(Debug)]
 pub enum LayoutError {
     Package(PackageError),
-    MissingPlaceholder {
-        location: MeasurementLocation,
-    },
-    Image {
-        location: MeasurementLocation,
-        source: ImageMediaError,
-    },
+    MissingPlaceholder { location: MeasurementLocation },
 }
 
 impl fmt::Display for LayoutError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Package(error) => error.fmt(f),
-            Self::Image { location, source } => write!(f, "{location}: {source}"),
             Self::MissingPlaceholder { location } => write!(
                 f,
                 "{location}: content has no placeholder in the attached layout"
@@ -98,8 +90,7 @@ impl std::error::Error for LayoutError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Package(error) => Some(error),
-            Self::Image { source, .. } => Some(source),
-            _ => None,
+            Self::MissingPlaceholder { .. } => None,
         }
     }
 }
@@ -208,12 +199,7 @@ impl<'package> LayoutBindings<'package> {
                                         }),
                                     ContentOverrides::Table { .. } => None,
                                 }?;
-                                Some(Picture::new(frame, data.picture(), None).map_err(|source| {
-                                    LayoutError::Image {
-                                        location: fragment.location().clone(),
-                                        source,
-                                    }
-                                }))
+                                Some(Picture::new(frame, data.picture()))
                             })
                             .ok_or_else(|| LayoutError::MissingPlaceholder {
                                 location: MeasurementLocation::Slot {
@@ -221,7 +207,7 @@ impl<'package> LayoutBindings<'package> {
                                     step: 0,
                                     slot: tag.into(),
                                 },
-                            })??;
+                            })?;
                         // Measurement 3: the sample only supplies the layout
                         // frame and resource. Crop/radius masks live on each
                         // slide's image, where the actual placement is known.

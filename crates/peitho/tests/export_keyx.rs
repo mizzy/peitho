@@ -857,6 +857,59 @@ fn keyx_animated_pngs_use_movies_in_image_slots() -> Result<(), Box<dyn Error>> 
 }
 
 #[test]
+fn keyx_png_export_counts_observed_frames_instead_of_declared_frames() -> Result<(), Box<dyn Error>>
+{
+    for plays in [0, 3] {
+        let animated = fixtures::animated_probe_png_with_plays(plays)?;
+        let control = animated.windows(4).position(|w| w == b"acTL").unwrap() - 4;
+        let second_frame = animated.windows(4).rposition(|w| w == b"fcTL").unwrap() - 4;
+        let mut declared_one_frame = animated.clone();
+        declared_one_frame[control + 8..control + 12].copy_from_slice(&1u32.to_be_bytes());
+        let mut one_frame = animated[..second_frame].to_vec();
+        one_frame.extend_from_slice(&animated[animated.len() - 12..]);
+        let mut late_control = animated.clone();
+        let chunk: Vec<_> = late_control.drain(control..control + 20).collect();
+        let end = late_control.len() - 12;
+        late_control.splice(end..end, chunk);
+        for (bytes, movie) in [
+            (declared_one_frame.as_slice(), true),
+            (&one_frame, false),
+            (&late_control, false),
+        ] {
+            for first in [true, false] {
+                let output = fixtures::png_emission_package(bytes, first)?;
+                let package = KeyxPackage::read(&output.bytes)?;
+                let object = package.main["slides"][0]["contents"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|o| {
+                        o["object"]
+                            .get("movie")
+                            .or_else(|| o["object"].get("image"))
+                            .is_some_and(|p| package.picture_bytes(p).unwrap() == bytes)
+                    })
+                    .ok_or("PNG bytes disappeared")?;
+                assert_eq!(
+                    object["object"].get("movie").is_some(),
+                    movie,
+                    "{} bytes, first {first}",
+                    bytes.len()
+                );
+                if movie {
+                    assert_eq!(
+                        object["object"]["movie"]["playback_options"]["loop_option"],
+                        if plays == 0 { "repeating" } else { "none" }
+                    );
+                }
+                package.assert_all_references_resolve()?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn keyx_animated_image_masks_fail_with_their_fragment_location() -> Result<(), Box<dyn Error>> {
     use peitho_core::keyx::test_support::ProbeError;
     let schemas = schema::load_pinned()?;
