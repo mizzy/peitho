@@ -430,6 +430,40 @@ pub fn tables_package() -> Result<ProbeOutput> {
     )
 }
 
+pub fn table_steps_package() -> Result<ProbeOutput> {
+    use crate::source_support as m;
+    use peitho_core::pptx::{
+        capture::CapturePlan, measure::validate_measurement, test_support::CapturePlanTestExt,
+        ImageBytes,
+    };
+
+    let source = format!(
+        "---\npublic_reveal: steps\n---\n{TABLES_SOURCE}\n::: {{reveal}}\n\nFirst.\n\n:::\n\n::: {{reveal}}\n\nSecond.\n\n:::\n"
+    );
+    let layout = r#"<section><slot name="body" accepts="blocks" arity="1..*"></slot></section>"#;
+    let deck = m::render_with_layout_sources(&source, "", &[("table-steps", layout)]);
+    let template = tables_input()?.remove(0);
+    let pages = (0..=2)
+        .map(|step| {
+            let mut page = template.clone();
+            page["step"] = json!(step);
+            for (index, text) in ["First.", "Second."].into_iter().take(step).enumerate() {
+                page["slots"][0]["fragments"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(m::fragment(&format!("body:{}", index + 1), m::text(text)));
+            }
+            page
+        })
+        .collect();
+    let measured = m::measurement(pages);
+    let plan = CapturePlan::new(validate_measurement(&deck, &measured)?, 1.0)?;
+    let results = m::capture_results(&plan);
+    let captured = plan.complete(results)?;
+    let images = ImageBytes::load(&captured, m::read_image_bytes)?;
+    text_package_from(&images)
+}
+
 pub fn table_comfortable_padding_package() -> Result<ProbeOutput> {
     let mut pages = tables_input()?;
     for row in pages[0]["slots"][0]["fragments"][0]["content"]["rows"]

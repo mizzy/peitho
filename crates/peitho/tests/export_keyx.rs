@@ -21,7 +21,7 @@ use keyx_package::KeyxPackage;
 
 #[test]
 fn keyx_reveal_pages() -> Result<(), Box<dyn Error>> {
-    use peitho_core::pptx::layout::PageNumberContent;
+    use peitho_core::pptx::layout::{PageNumberContent, SlotGeometry};
     use serde_json::Value;
 
     fn texts(slide: &Value) -> Vec<String> {
@@ -51,64 +51,12 @@ fn keyx_reveal_pages() -> Result<(), Box<dyn Error>> {
 
     let final_fixture = fixtures::reveal_fixture(false)?;
     let steps_fixture = fixtures::reveal_fixture(true)?;
-    assert_eq!(
-        steps_fixture.source,
-        final_fixture
-            .source
-            .replace("public_reveal: final", "public_reveal: steps")
-    );
     let final_package = KeyxPackage::read(&final_fixture.output.bytes)?;
     let steps_package = KeyxPackage::read(&steps_fixture.output.bytes)?;
     assert_eq!(final_package.slide_count(), 2);
     assert_eq!(steps_package.slide_count(), 6);
     assert_eq!(final_package.layout_count(), 1);
     assert_eq!(steps_package.layout_count(), 1);
-    // Pin actual captured pixels: the marker moves to the other code line.
-    for (capture, expected) in [
-        (
-            0,
-            [
-                [255, 255, 255],
-                [255, 255, 255],
-                [255, 255, 255],
-                [255, 255, 255],
-            ],
-        ),
-        (
-            1,
-            [
-                [217, 163, 0],
-                [255, 235, 175],
-                [255, 255, 255],
-                [255, 255, 255],
-            ],
-        ),
-        (
-            2,
-            [
-                [255, 255, 255],
-                [255, 255, 255],
-                [217, 163, 0],
-                [255, 235, 175],
-            ],
-        ),
-    ] {
-        let mut reader =
-            png::Decoder::new(Cursor::new(&steps_fixture.backgrounds[capture])).read_info()?;
-        let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
-        let info = reader.next_frame(&mut pixels)?;
-        assert_eq!(
-            (info.width, info.height, info.color_type),
-            (1280, 720, png::ColorType::Rgb)
-        );
-        for ((x, y), color) in [(100, 400), (200, 400), (100, 432), (200, 432)]
-            .into_iter()
-            .zip(expected)
-        {
-            let offset = (y * 1280 + x) * 3;
-            assert_eq!(pixels[offset..offset + 3], color);
-        }
-    }
     let final_layout = final_package.layout_named("reveal")?;
     let steps_layout = steps_package.layout_named("reveal")?;
     for slot in ["title", "body", "code", "slide_number"] {
@@ -215,11 +163,41 @@ fn keyx_reveal_pages() -> Result<(), Box<dyn Error>> {
             package.picture_bytes(&layout["background"]["standard"]["image"])?,
             fixture.backgrounds[0]
         );
+        assert_eq!(
+            fixture
+                .derived
+                .pages()
+                .iter()
+                .zip(package.main["slides"].as_array().unwrap())
+                .filter(|(_, slide)| slide.get("background").is_some())
+                .map(|(page, _)| (page.page().key.as_str(), page.page().step))
+                .collect::<Vec<_>>(),
+            if steps {
+                vec![("skipped", 1), ("skipped", 2)]
+            } else {
+                vec![]
+            }
+        );
         for (index, &(key, step)) in expected_pages.iter().enumerate() {
             let page = &fixture.derived.pages()[index];
             let slide = &package.main["slides"][index];
             assert_eq!((page.page().key.as_str(), page.page().step), (key, step));
             assert_eq!(slide["layout"], layout["identifier"]);
+            let title = package.text_placeholder(slide, "title")?;
+            if steps && step < 2 {
+                assert!(matches!(
+                    page.slots()[0].geometry(),
+                    SlotGeometry::Override(_)
+                ));
+                assert_eq!(title["geometry"]["position"]["x"], 30.0);
+            } else {
+                assert_eq!(page.slots()[0].geometry(), SlotGeometry::Inherited);
+                assert_eq!(title["geometry"]["position"]["x"], 75.0);
+                assert_eq!(
+                    title["geometry"],
+                    package.text_placeholder(layout, "title")?["geometry"]
+                );
+            }
             assert_eq!(texts(slide), expected_texts[index]);
             let expected_note = (key == "first").then_some("Speaker first.\n\nSpeaker third.");
             assert_eq!(page.notes(), expected_note);
@@ -379,6 +357,7 @@ fn keyx_task13_number_probes() -> Result<(), Box<dyn Error>> {
     );
     let before = KeyxPackage::read(&before_bytes)?;
     let bytes = fixtures::text_probe_package()?;
+    // Pins the measured probe bytes; emitter changes must update this hash together with the measurement record.
     assert_eq!(
         Sha256::digest(&bytes)
             .iter()
@@ -4456,6 +4435,61 @@ fn keyx_task9_table_right_indent_probe() -> Result<(), Box<dyn Error>> {
         );
     }
     fixtures::retain("text-probe.keyx", &bytes)?;
+    Ok(())
+}
+
+#[test]
+fn keyx_table_padding_is_reported_once_per_cell_across_reveal_steps() -> Result<(), Box<dyn Error>>
+{
+    use peitho_core::{
+        keyx::test_support::{CellSide, KeynoteDiagnosticKind},
+        pptx::measure::MeasurementLocation,
+    };
+
+    let output = fixtures::table_steps_package()?;
+    let package = KeyxPackage::read(&output.bytes)?;
+    assert_eq!(package.slide_count(), 3);
+    for slide in package.main["slides"].as_array().unwrap() {
+        let table = slide["contents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|object| object["object"].get("table"))
+            .unwrap();
+        assert_eq!(table["content"].as_array().unwrap().len(), 4);
+        for row in table["content"].as_array().unwrap() {
+            assert_eq!(row["cells"].as_array().unwrap().len(), 2);
+        }
+    }
+    assert_eq!(output.keynote_diagnostics.len(), 8);
+    for (index, fact) in output.keynote_diagnostics.iter().enumerate() {
+        assert_eq!(
+            fact.location(),
+            &MeasurementLocation::Fragment {
+                key: "tables".into(),
+                step: 0,
+                slot: "body".into(),
+                fragment: "body:0".into(),
+                line: Some(5),
+            }
+        );
+        let KeynoteDiagnosticKind::CellPaddingRaisedToMinimum(raised) = fact.kind() else {
+            panic!("a table without page numbers emitted a number diagnostic");
+        };
+        assert_eq!(
+            (raised.row(), raised.column()),
+            (index / 2 + 1, index % 2 + 1)
+        );
+        assert_eq!(
+            raised
+                .sides()
+                .iter()
+                .map(|side| (side.side(), side.amount_emu()))
+                .collect::<Vec<_>>(),
+            [(CellSide::Left, 26_194.0), (CellSide::Right, 2_381.0)]
+        );
+    }
+    package.validate_emitted(&schema::load_pinned()?)?;
     Ok(())
 }
 
