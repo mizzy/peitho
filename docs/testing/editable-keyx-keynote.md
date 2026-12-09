@@ -767,5 +767,6 @@ SHA-256 `bf38674c458bbc62b5e9c00ef6aefb7b81e810827319fbd0abe9f42cc53ddba6`,
   **Measured** table. The field-versus-literal rule was written only after
   the first probes (slides 186–222) were read; slides 223–228 then
   confirmed that a slide's own text box preset styles the number, so a
-  style override stays automatic.
+  style override stays automatic. Slides 229 and 230, added after a
+  review, showed that a no-wrap number stays anchored by its alignment.
 - Step 3 was not done (it needs Keynote's UI).
