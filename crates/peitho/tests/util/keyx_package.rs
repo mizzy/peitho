@@ -108,6 +108,34 @@ fn pointer(parent: &str, key: &str) -> String {
     format!("{parent}/{}", key.replace('~', "~0").replace('/', "~1"))
 }
 
+// Apple's pinned schema defines none of these controls. Its open-world object
+// validation accepts invented keys, so inspect keys recursively, including
+// nested slide/layout objects. Text and placeholder tag values are unrestricted.
+fn assert_no_reveal_controls(value: &Value, at: &str) -> Result<()> {
+    match value {
+        Value::Object(fields) => {
+            for (key, child) in fields {
+                let path = pointer(at, key);
+                let lower = key.to_ascii_lowercase();
+                if ["build", "transition", "animat", "skip"]
+                    .iter()
+                    .any(|stem| lower.contains(stem))
+                {
+                    return Err(error(&path, "unsupported reveal control"));
+                }
+                assert_no_reveal_controls(child, &path)?;
+            }
+        }
+        Value::Array(items) => {
+            for (index, child) in items.iter().enumerate() {
+                assert_no_reveal_controls(child, &format!("{at}/{index}"))?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn constituent_run(constituent: &Value) -> &Value {
     constituent
         .get("run")
@@ -1971,6 +1999,7 @@ impl KeyxPackage {
     }
 
     fn assert_references_resolve(&self, probe: bool) -> Result<()> {
+        assert_no_reveal_controls(&self.main, "main.json#")?;
         let presets = self
             .presets
             .as_array()
