@@ -456,6 +456,18 @@ On copies of both packages:
    slide 2 with ten, each with nine images and the note `Speaker note.`;
    slide 3 with three text items and one image.
 
+## Task 16: the command
+
+1. Run the matrix with `KEYX_ARTIFACT_DIR` set:
+   `cargo test -p peitho --test export_keyx keyx_schema_export_fixture_matrix -- --ignored --exact --test-threads=1 --nocapture`.
+2. `scripts/keyx-keynote-check.sh open <package> <new dir>` for every
+   package it wrote. Each opens; the only warnings allowed are missing fonts
+   that the export's own `warning:` lines named.
+3. `peitho export keyx examples/peitho-tour/deck.md -o <scratch>.keyx`, and
+   the same for `examples/code-emphasis` and `examples/incremental-reveal`.
+   Export the slide images of each: backgrounds, tables, code boxes and
+   pictures are drawn, and the two step decks have one slide per step.
+
 ## East Asian typeface (Issue #867)
 
 Slides 231–241 of `text-probe.keyx` pair Helvetica with Hiragino Mincho ProN.
@@ -849,3 +861,13 @@ This build is what the emitter writes; its exported images of slides 231,
 - Steps 1 and 2 passed as written. Slide images of a scratch copy were also
   exported: every object is drawn; the fixture is synthetic, so nothing was
   judged about appearance.
+
+### Task 16: the command
+
+2026-12-10, macOS 27.2.1, Keynote 16.0, Japanese UI.
+
+- Step 1: 20 of 20 passed, twice, with byte-identical packages.
+- Step 2: all 20 opened. Two showed the no-warnings line; 18 listed only
+  `Inter` (18) and `JetBrains Mono` (12) as missing fonts, both absent from
+  this machine and both named by the export.
+- Step 3 passed as written: 26, 18 and 11 slides. Fonts were substitutes.
