@@ -5,6 +5,14 @@ use crate::pptx::{
     measure::MeasurementLocation,
 };
 
+/// Format points for diagnostics with at most six decimals and no trailing zeros.
+pub fn format_diagnostic_points(points: f64) -> String {
+    format!("{points:.6}")
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_owned()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CellSide {
     Left,

@@ -19,8 +19,8 @@ use crate::pptx::{
 };
 
 pub use diagnostic::{
-    AutomaticNumberingLostReason, CellPaddingRaise, CellPaddingRaisedToMinimum, CellSide,
-    KeynoteDiagnostic, KeynoteDiagnosticKind,
+    format_diagnostic_points, AutomaticNumberingLostReason, CellPaddingRaise,
+    CellPaddingRaisedToMinimum, CellSide, KeynoteDiagnostic, KeynoteDiagnosticKind,
 };
 pub use slide::PageEmissionError as KeyxBuildError;
 

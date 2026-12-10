@@ -3,7 +3,9 @@
 use serde::{Serialize, Serializer};
 use std::{fmt, num::NonZeroU32};
 
-use super::diagnostic::{CellPaddingCollector, CellPaddingRaise, CellSide};
+use super::diagnostic::{
+    format_diagnostic_points, CellPaddingCollector, CellPaddingRaise, CellSide,
+};
 use super::package::{
     CharacterPreset, DataRef, LayoutRef, ListPreset, ParagraphPreset, PngRef, PresetRef,
     TextboxPreset,
@@ -30,10 +32,13 @@ impl std::error::Error for InvalidValue {}
 #[derive(Debug)]
 pub(super) struct InvalidBorderWidth(crate::pptx::design::LineWidth);
 
+// Stroke.Line.schema.json, properties.width: 0.25..=100 pt (12,700 EMU per pt).
+const STROKE_WIDTH_EMU: std::ops::RangeInclusive<u32> = 3_175..=1_270_000;
+
 impl fmt::Display for InvalidBorderWidth {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let width = f64::from(self.0.get()) / 12_700.0;
-        write!(f, "a {width} pt border cannot be written to Keynote, which accepts 0.25 pt to 100 pt; change the border width in the layout CSS")
+        let width = format_diagnostic_points(f64::from(self.0.get()) / 12_700.0);
+        write!(f, "a {width} pt border cannot be written to Keynote: its file format accepts border widths from 0.25 pt to 100 pt; change the border width in the layout CSS")
     }
 }
 
@@ -1005,7 +1010,7 @@ impl Stroke {
     ) -> Result<Self, InvalidBorderWidth> {
         border.map_or(Ok(Self::Empty), |border| {
             let width = border.width();
-            if !(3_175..=1_270_000).contains(&width.get()) {
+            if !STROKE_WIDTH_EMU.contains(&width.get()) {
                 return Err(InvalidBorderWidth(width));
             }
             Ok(Self::Line(LineStroke {

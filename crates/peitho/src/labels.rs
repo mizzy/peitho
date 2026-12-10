@@ -103,7 +103,8 @@ pub fn render_keyx_diagnostic(
     style: LabelStyle,
 ) -> String {
     use peitho_core::keyx::{
-        AutomaticNumberingLostReason, CellSide, KeynoteDiagnosticKind, KeyxDiagnostic,
+        format_diagnostic_points, AutomaticNumberingLostReason, CellSide, KeynoteDiagnosticKind,
+        KeyxDiagnostic,
     };
     use peitho_core::pptx::capture::DiagnosticSeverity;
     match diagnostic {
@@ -127,8 +128,7 @@ pub fn render_keyx_diagnostic(
                                 CellSide::Right => "right",
                                 CellSide::Bottom => "bottom",
                             };
-                            let amount = format!("{:.6}", raise.amount_emu() / 12700.0);
-                            let amount = amount.trim_end_matches('0').trim_end_matches('.');
+                            let amount = format_diagnostic_points(raise.amount_emu() / 12700.0);
                             format!("{side} +{amount} pt")
                         })
                         .collect::<Vec<_>>()
@@ -379,7 +379,7 @@ fn fragment_raster_reason(
                 "its EXIF orientation cannot be safely carried by a native PPTX picture"
             }
             ExportFormat::Keynote => {
-                "the image has an EXIF orientation; peitho wrote what the browser drew"
+                "the image has an EXIF orientation, so peitho wrote what the browser drew"
             }
         }
         .into(),
@@ -628,9 +628,9 @@ mod tests {
                 FragmentRasterReason::ExifOrientation,
                 (
                     "content was exported as an image because its EXIF orientation cannot be safely carried by a native PPTX picture",
-                    "content was exported as an image because the image has an EXIF orientation; peitho wrote what the browser drew",
+                    "content was exported as an image because the image has an EXIF orientation, so peitho wrote what the browser drew",
                     "the whole slot was exported as one image because fragment 'body:1': its EXIF orientation cannot be safely carried by a native PPTX picture",
-                    "the whole slot was exported as one image because fragment 'body:1': the image has an EXIF orientation; peitho wrote what the browser drew",
+                    "the whole slot was exported as one image because fragment 'body:1': the image has an EXIF orientation, so peitho wrote what the browser drew",
                 ),
             )],
             FragmentRasterReason::UnreliableImageOrientation => vec![(

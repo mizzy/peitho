@@ -165,9 +165,9 @@ fn keyx_totality_and_diagnostics() -> Result<(), Box<dyn Error>> {
     // All accepted reachable errors retain the fragment context through the
     // public builder used by these fixture helpers.
     for (kind, message) in [
-        ("box-thin", "a 0.15 pt border cannot be written to Keynote, which accepts 0.25 pt to 100 pt; change the border width in the layout CSS"),
-        ("box-wide", "a 100.5 pt border cannot be written to Keynote, which accepts 0.25 pt to 100 pt; change the border width in the layout CSS"),
-        ("decoration-thin", "a 0.15 pt border cannot be written to Keynote, which accepts 0.25 pt to 100 pt; change the border width in the layout CSS"),
+        ("box-thin", "a 0.15 pt border cannot be written to Keynote: its file format accepts border widths from 0.25 pt to 100 pt; change the border width in the layout CSS"),
+        ("box-wide", "a 100.5 pt border cannot be written to Keynote: its file format accepts border widths from 0.25 pt to 100 pt; change the border width in the layout CSS"),
+        ("decoration-thin", "a 0.15 pt border cannot be written to Keynote: its file format accepts border widths from 0.25 pt to 100 pt; change the border width in the layout CSS"),
         ("run-newline", "text contains U+000A, which cannot be written inside Keynote text; remove it from the Markdown"),
     ] {
         let error = fixtures::unsupported_text_package(kind)
@@ -188,7 +188,7 @@ fn keyx_totality_and_diagnostics() -> Result<(), Box<dyn Error>> {
     assert!(error.to_string().contains("fragment 'body:0'"));
     assert!(error
         .to_string()
-        .contains("row 2 column 1: a 0.07503937007874016 pt border cannot be written to Keynote, which accepts 0.25 pt to 100 pt; change the border width in the layout CSS"));
+        .contains("row 2 column 1: a 0.075039 pt border cannot be written to Keynote: its file format accepts border widths from 0.25 pt to 100 pt; change the border width in the layout CSS"));
     let error = fixtures::gif_emission_package_with_effects(
         &fixtures::animated_probe_gif(),
         true,
@@ -304,6 +304,20 @@ fn keyx_accounting_detects_dropped_fragments_independently() -> Result<(), Box<d
     assert!(
         rejected(&package, &output.diagnostics),
         "deleted decoration escaped accounting"
+    );
+
+    let mut package = KeyxPackage::read(&output.bytes)?;
+    let objects = package.main["slides"][0]["contents"]
+        .as_array_mut()
+        .unwrap();
+    let first_frame = objects[decoration]["object"]["shape"]["geometry"].clone();
+    let second_frame = objects[decoration + 1]["object"]["shape"]["geometry"].clone();
+    assert_ne!(first_frame, second_frame);
+    objects[decoration]["object"]["shape"]["geometry"] = second_frame;
+    objects[decoration + 1]["object"]["shape"]["geometry"] = first_frame;
+    assert!(
+        rejected(&package, &output.diagnostics),
+        "swapped decoration frames escaped accounting"
     );
 
     let mut package = KeyxPackage::read(&output.bytes)?;

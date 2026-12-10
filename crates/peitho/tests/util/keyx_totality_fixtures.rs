@@ -10,8 +10,8 @@ use peitho_core::{
         capture::{CaptureDiagnostic, CapturePlan, DiagnosticKind, PptxDecorationKind},
         design::Typeface,
         measure::{
-            validate_measurement, DecorationOwnership, MeasuredContent, MeasuredParagraph,
-            PptxMeasurement,
+            validate_measurement, DecorationOwnership, MeasuredColor, MeasuredContent,
+            MeasuredParagraph, PptxMeasurement, Rect,
         },
         test_support::CapturePlanTestExt,
         ImageBytes,
@@ -347,9 +347,18 @@ fn number(text: &str) -> Value {
     json!({"rect":{"x":1100,"y":680,"w":100,"h":24},"text":{"prefix":"","number":text,"suffix":""},"style":m::style(),"align":"right","linePitchPx":24,"softWrapped":false})
 }
 
-fn frame_points(frame: peitho_core::pptx::measure::Rect) -> Value {
-    let pt = |n: f64| (n * 9525.0).round() / 12700.0;
-    json!({"position":{"x":pt(frame.x),"y":pt(frame.y)},"size":{"width":pt(frame.w),"height":pt(frame.h)}})
+// 1 CSS px = 9,525 EMU = 0.75 pt; round to whole EMU before dividing by 12,700.
+fn px_points(px: f64) -> f64 {
+    (px * 9525.0).round() / 12700.0
+}
+
+fn frame_points(frame: Rect) -> Value {
+    json!({"position":{"x":px_points(frame.x),"y":px_points(frame.y)},"size":{"width":px_points(frame.w),"height":px_points(frame.h)}})
+}
+
+fn color_value(color: MeasuredColor) -> Value {
+    // sRGB bytes become fractions; alpha is quantized to 1/100,000.
+    json!({"rgba":{"color_space":"srgb","red":f64::from(color.r)/255.0,"green":f64::from(color.g)/255.0,"blue":f64::from(color.b)/255.0,"alpha":(color.a*100_000.0).round()/100_000.0}})
 }
 
 fn paragraph_text(paragraph: &MeasuredParagraph) -> String {
@@ -408,24 +417,64 @@ pub fn assert_retained_content_accounted_for(
             .iter()
             .flat_map(|slot| slot.fragments.iter().map(move |fragment| (slot, fragment)))
         {
-            let mut radii = Vec::new();
+            let mut paints = Vec::new();
             if fragment.r#box.ownership == DecorationOwnership::Shape
                 && (fragment.r#box.fill.is_some() || fragment.r#box.border.is_some())
             {
-                radii.push(fragment.r#box.radius_px);
+                paints.push((
+                    fragment.rect.ok_or("missing box paint frame")?,
+                    fragment.r#box.fill,
+                    fragment.r#box.border.as_ref(),
+                    fragment.r#box.radius_px,
+                ));
             }
-            radii.extend(
-                fragment
-                    .decorations
-                    .iter()
-                    .map(|decoration| decoration.radius_px),
-            );
-            for radius in radii {
+            paints.extend(fragment.decorations.iter().map(|decoration| {
+                (
+                    decoration.rect,
+                    decoration.fill,
+                    decoration.border.as_ref(),
+                    decoration.radius_px,
+                )
+            }));
+            for (rect, fill, border, radius) in paints {
                 let object = objects.next().ok_or("missing native paint object")?;
                 let shape = &object["object"]["shape"];
                 assert!(
                     shape.is_object(),
                     "page {index}, {}: native paint disappeared",
+                    fragment.id
+                );
+                // A native stroke is centered, so inset its path by half the
+                // CSS border width before converting the fixture's own rect.
+                let width = border.map_or(0.0, |border| border.width_px);
+                let frame = Rect {
+                    x: rect.x + width / 2.0,
+                    y: rect.y + width / 2.0,
+                    w: rect.w - width,
+                    h: rect.h - width,
+                };
+                assert_eq!(
+                    shape["geometry"],
+                    frame_points(frame),
+                    "page {index}, {}: native paint placement changed",
+                    fragment.id
+                );
+                let fill = fill.map(|color| json!({"color":color_value(color)}));
+                assert_eq!(
+                    shape.get("fill"),
+                    fill.as_ref(),
+                    "page {index}, {}: native paint fill changed",
+                    fragment.id
+                );
+                let stroke = border.map_or_else(
+                    || json!("empty"),
+                    |border| {
+                        json!({"line":{"color":color_value(border.color),"width":px_points(border.width_px),"pattern":"solid"}})
+                    },
+                );
+                assert_eq!(
+                    shape["stroke"], stroke,
+                    "page {index}, {}: native paint stroke changed",
                     fragment.id
                 );
                 assert_eq!(
@@ -541,6 +590,12 @@ pub fn assert_retained_content_accounted_for(
                         assert_eq!(
                             picture["mask"].get("path").is_some(),
                             corner_radius.px > 0.0
+                        );
+                    } else {
+                        assert_eq!(
+                            picture["geometry"],
+                            frame_points(first.rect.ok_or("missing native picture frame")?),
+                            "page {index}, {ids:?}: native picture placement changed"
                         );
                     }
                 }
