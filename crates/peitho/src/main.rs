@@ -3000,13 +3000,13 @@ fn write_shared_assets<'deck>(
     dir: &OutputRoot,
     artifacts: &'deck BuildArtifacts,
 ) -> miette::Result<peitho_core::UnavailableStylesheetImports<'deck>> {
-    write_shared_assets_for_export(dir, artifacts, "PPTX")
+    write_shared_assets_for_export(dir, artifacts, CdpExportKind::Pptx)
 }
 
 fn write_shared_assets_for_export<'deck>(
     dir: &OutputRoot,
     artifacts: &'deck BuildArtifacts,
-    export_label: &str,
+    export_kind: CdpExportKind,
 ) -> miette::Result<peitho_core::UnavailableStylesheetImports<'deck>> {
     fs::create_dir_all(dir.path()).into_diagnostic()?;
     fs::write(dir.join("peitho.css"), artifacts.rendered.css()).into_diagnostic()?;
@@ -3016,6 +3016,7 @@ fn write_shared_assets_for_export<'deck>(
     write_katex_fonts_assets(dir, artifacts.rendered.math_assets())?;
     let unavailable_imports = artifacts.rendered.check_stylesheet_imports(dir.path());
     let style = LabelStyle::for_stderr();
+    let export_label = export_kind.label();
     for (file_name, url, reason) in unavailable_imports.iter() {
         let explanation = match reason {
             peitho_core::StylesheetImportReason::Missing => {

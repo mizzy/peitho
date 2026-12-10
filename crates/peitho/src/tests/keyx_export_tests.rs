@@ -194,15 +194,21 @@ fn keyx_refuses_input_overlap_and_symlink_aliases_before_emission_or_chrome() {
 }
 
 fn image_fixture(workspace: &Path) -> (BuildArtifacts, String, peitho_core::ResolvedImagePath) {
-    let image = peitho_core::ResolvedImagePath::from_hashed_asset(
-        "native.png",
-        &m::fixture_image_bytes("native.png"),
-    )
-    .unwrap();
+    image_fixture_with_bytes(workspace, &m::fixture_image_bytes("native.png"))
+}
+
+fn image_fixture_with_bytes(
+    workspace: &Path,
+    bytes: &[u8],
+) -> (BuildArtifacts, String, peitho_core::ResolvedImagePath) {
+    let image = peitho_core::ResolvedImagePath::from_hashed_asset("native.png", bytes).unwrap();
     let artifacts = BuildArtifacts {
         combined_source: String::new(),
         slide_count: 1,
-        rendered: m::render("# export-to-pptx\n\n![PNG](native.png)\n"),
+        rendered: m::render_with_images(
+            "# export-to-pptx\n\n![PNG](native.png)\n",
+            &[("native.png", bytes)],
+        ),
         manifest_json: String::new(),
         slide_sources_json: String::new(),
         image_assets: vec![peitho_core::ResolvedImageAsset {
@@ -218,7 +224,7 @@ fn image_fixture(workspace: &Path) -> (BuildArtifacts, String, peitho_core::Reso
         vec![m::fragment(
             "image:0",
             serde_json::json!({
-                "kind":"picture", "crop":null, "cornerRadius":{"px":0}, "opacity":1.0, "src":m::image_src("native.png")
+                "kind":"picture", "crop":null, "cornerRadius":{"px":0}, "opacity":1.0, "src":image.as_str()
             }),
         )],
     );
@@ -291,7 +297,7 @@ fn keyx_network_note_survives_each_failure_once_and_output_is_preserved() {
             "peitho",
             "export",
             "keyx",
-            "deck-pptx-PowerPoint.md",
+            "deck.md",
             "-o",
             out_path.to_str().unwrap(),
         ])
@@ -418,6 +424,58 @@ fn keyx_network_note_survives_each_failure_once_and_output_is_preserved() {
         }
         fs::remove_dir_all(path).unwrap();
     }
+}
+
+#[test]
+fn keyx_masked_animated_image_failure_exposes_its_typed_source() {
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut bytes, 2, 2);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_animated(2, 0).unwrap();
+        let mut writer = encoder.write_header().unwrap();
+        for color in [[255, 0, 0, 255], [0, 0, 255, 255]] {
+            writer.write_image_data(&color.repeat(4)).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("assets")).unwrap();
+    let (artifacts, json, image) = image_fixture_with_bytes(dir.path(), &bytes);
+    fs::write(dir.path().join(image.as_str()), bytes).unwrap();
+    let mut measurement: serde_json::Value = serde_json::from_str(&json).unwrap();
+    measurement["pages"][0]["slots"][3]["fragments"][0]["content"]["cornerRadius"]["px"] = 8.into();
+    let mut client = FakeClient {
+        measurement: Some(Ok(measurement.to_string())),
+        capture_fails: false,
+        captured_mode: None,
+    };
+    let out = OutputFile::new(&dir.path().join("out.keyx"), &[]).unwrap();
+    let error = run_export_with(
+        dir.path(),
+        &artifacts,
+        &out,
+        CHROME_ONE_SHOT_TIMEOUT,
+        |capture| capture(&mut client, Instant::now() + CHROME_ONE_SHOT_TIMEOUT),
+    )
+    .unwrap_err();
+    let build_error = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<KeyxBuildDiagnostic>())
+        .expect("the typed Keynote build error must remain inspectable");
+    let keyx::KeyxBuildError::Image { source, .. } = &build_error.0 else {
+        panic!("expected a masked animated image failure: {build_error:?}");
+    };
+    assert_eq!(format!("{source:?}"), "AnimatedMask");
+    // Infer the media error's type through the public build-error variant.
+    fn assert_source_in_chain<E: std::error::Error + 'static>(error: &miette::Report, source: &E) {
+        assert!(error.chain().any(|cause| cause
+            .downcast_ref::<E>()
+            .is_some_and(|cause| std::ptr::eq(cause, source))));
+    }
+    assert_source_in_chain(&error, source);
+    assert!(!out.path().exists());
 }
 
 #[test]

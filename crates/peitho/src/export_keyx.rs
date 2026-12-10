@@ -1,6 +1,7 @@
 //! Wire the sealed editable-export pipeline to the Keynote command.
 
 use std::{
+    error::Error,
     io::{self, Write},
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -25,7 +26,8 @@ pub(super) fn export(input: PathBuf, out: Option<PathBuf>) -> miette::Result<()>
         with_export_workspace(
             artifacts,
             |workspace| {
-                let imports = write_shared_assets_for_export(workspace, artifacts, "Keynote")?;
+                let imports =
+                    write_shared_assets_for_export(workspace, artifacts, CdpExportKind::Keyx)?;
                 let html = core(peitho_core::render_pptx_measure_document(&imports))?;
                 std::fs::write(workspace.join("pptx-measure.html"), html).into_diagnostic()
             },
@@ -166,7 +168,11 @@ impl std::fmt::Display for KeyxBuildDiagnostic {
     }
 }
 
-impl std::error::Error for KeyxBuildDiagnostic {}
+impl Error for KeyxBuildDiagnostic {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        self.0.source()
+    }
+}
 
 impl miette::Diagnostic for KeyxBuildDiagnostic {}
 

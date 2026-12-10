@@ -352,8 +352,10 @@ fn keyx_schema_export_fixture_matrix() -> Result<(), Box<dyn Error>> {
         util::test_chrome_path().expect("Chrome is required for the Keynote fixture matrix");
     let schemas = schema::load_pinned()?;
     let mut failures = Vec::new();
-    for (row, &(name, source)) in cli_fixtures::MATRIX_ROWS.iter().enumerate() {
-        for mode in ["final", "steps"] {
+    for (row, &(name, source, final_slides, steps_slides)) in
+        cli_fixtures::MATRIX_ROWS.iter().enumerate()
+    {
+        for (mode, expected_slides) in [("final", final_slides), ("steps", steps_slides)] {
             let context = if mode == "final" {
                 name.to_owned()
             } else {
@@ -407,6 +409,7 @@ fn keyx_schema_export_fixture_matrix() -> Result<(), Box<dyn Error>> {
             fixtures::retain(&format!("{context}.keyx"), &bytes)?;
             let checked = KeyxPackage::read(&bytes).and_then(|package| {
                 package.validate_emitted_with_picture_slot(&schemas, image_slot.as_deref())?;
+                assert_eq!(package.slide_count(), expected_slides, "{context}");
                 assert_eq!(
                     stdout,
                     format!("exported {} slide(s) to {output}\n", package.slide_count()),

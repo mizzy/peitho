@@ -43,17 +43,23 @@ pub fn picture_slot(root: &Path) -> Result<Option<String>, Box<dyn Error>> {
 }
 
 // Match export_pptx's matrix, including its offline card and note fixtures.
-pub const MATRIX_ROWS: &[(&str, &str)] = &[
-    ("minimal", "examples/minimal/deck.md"),
-    ("two-column", "examples/two-column/deck.md"),
-    ("code-emphasis", "examples/code-emphasis/deck.md"),
-    ("math", "examples/math/deck.md"),
-    ("image-showcase", "examples/image-showcase/deck.md"),
-    ("footnotes", "examples/footnotes/deck.md"),
-    ("incremental-reveal", "examples/incremental-reveal/deck.md"),
-    ("notes", "crates/peitho/tests/fixtures/pptx/notes.md"),
-    ("mixed", "crates/peitho/tests/fixtures/pptx/mixed.md"),
-    ("cards", "crates/peitho/tests/fixtures/pptx/cards.md"),
+// Expected slide counts follow each path: final, then steps.
+pub const MATRIX_ROWS: &[(&str, &str, usize, usize)] = &[
+    ("minimal", "examples/minimal/deck.md", 3, 3),
+    ("two-column", "examples/two-column/deck.md", 3, 3),
+    ("code-emphasis", "examples/code-emphasis/deck.md", 8, 18),
+    ("math", "examples/math/deck.md", 3, 3),
+    ("image-showcase", "examples/image-showcase/deck.md", 1, 1),
+    ("footnotes", "examples/footnotes/deck.md", 4, 4),
+    (
+        "incremental-reveal",
+        "examples/incremental-reveal/deck.md",
+        3,
+        11,
+    ),
+    ("notes", "crates/peitho/tests/fixtures/pptx/notes.md", 3, 4),
+    ("mixed", "crates/peitho/tests/fixtures/pptx/mixed.md", 3, 3),
+    ("cards", "crates/peitho/tests/fixtures/pptx/cards.md", 2, 2),
 ];
 
 #[path = "../../../peitho-core/tests/support/embed_card_cache_key.rs"]
