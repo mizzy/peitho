@@ -415,8 +415,9 @@ pub(super) fn list_number_format(scheme: NumberingScheme) -> NumberFormat {
 /// font-relative text gaps. Only no-label items carry paragraph indents.
 /// Issue #898, measured in Keynote 16.0 on 2026-12-10: omit list_start only
 /// when the same written level, preset and scheme count on to the computed
-/// ordinal, including across deeper items and no-label paragraphs. Unmeasured
-/// continuations keep an explicit start; ordinal computation stays independent.
+/// ordinal. Count-on across unlabelled paragraphs and deeper items was measured
+/// at level 0 and at nested level 1. Unmeasured continuations keep an explicit
+/// start; ordinal computation stays independent.
 #[derive(Clone)]
 enum ResolvedList {
     NoLabel {

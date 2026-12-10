@@ -242,7 +242,9 @@ pub struct Registrations<'package> {
 
 impl<'package> Registrations<'package> {
     pub(super) fn add_list_preset(&mut self, style: ListStyle) -> PresetRef<'package, ListPreset> {
-        // Numbering identity is tracked per container, never by preset identity.
+        // Numbering::plan uses preset equality to decide whether Keynote can
+        // count on. Deduplicate by the full ListStyle so equal styles share a
+        // preset; without this reuse every numbered item would need list_start.
         let id = self
             .presets
             .iter()

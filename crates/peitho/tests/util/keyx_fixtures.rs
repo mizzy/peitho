@@ -770,6 +770,10 @@ fn list_cases() -> Vec<ListCase> {
             item("First",0,true,Some(3)),continued("Continued",0),item("Second",0,true,None)]]),
         ("nested-plain", "3. Parent\n\n   7. Child\n\n      Child continuation\n\n4. Parent again\n".into(), vec![vec![
             item("Parent",0,true,Some(3)),item("Child",1,true,Some(7)),continued("Child continuation",1),item("Parent again",0,true,None)]]),
+        ("nested-continuation", "1. P\n   1. a\n\n      cont\n\n   2. b\n   3. c\n      1. deep\n      2. deeper\n   4. d\n2. Q\n".into(), vec![vec![
+            item("P",0,true,Some(1)),item("a",1,true,Some(1)),continued("cont",1),
+            item("b",1,true,None),item("c",1,true,None),item("deep",2,true,Some(1)),
+            item("deeper",2,true,None),item("d",1,true,None),item("Q",0,true,None)]]),
         ("adjacent", "1. A\n2. B\n\n1) C\n2) D\n".into(), vec![vec![item("A",0,true,Some(1)),item("B",0,true,None)],vec![item("C",0,true,Some(1)),item("D",0,true,None)]]),
         ("flat", "1. One\n2. Two\n3. Three\n".into(), vec![vec![
             item("One",0,true,Some(1)),item("Two",0,true,None),item("Three",0,true,None)]]),

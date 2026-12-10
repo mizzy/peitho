@@ -6438,6 +6438,10 @@ fn keyx_lists() -> Result<(), Box<dyn Error>> {
     assert_eq!(package.numbered_ordinals("continuation")?, [3, 4]);
     assert_eq!(package.numbered_ordinals("bare-paragraphs")?, [1, 2, 3, 4]);
     assert_eq!(package.numbered_ordinals("deeper-bullet")?, [1, 2, 3]);
+    assert_eq!(
+        package.numbered_ordinals("nested-continuation")?,
+        [1, 1, 2, 3, 1, 2, 4, 2]
+    );
     for (name, texts, starts) in [
         (
             "bare-paragraphs",
@@ -6448,6 +6452,21 @@ fn keyx_lists() -> Result<(), Box<dyn Error>> {
             "deeper-bullet",
             vec!["a", "x", "y", "b", "c"],
             vec![Some(1), None, None, None, None],
+        ),
+        (
+            "nested-continuation",
+            vec!["P", "a", "cont", "b", "c", "deep", "deeper", "d", "Q"],
+            vec![
+                Some(1),
+                Some(1),
+                None,
+                None,
+                None,
+                Some(1),
+                None,
+                None,
+                None,
+            ],
         ),
     ] {
         let paragraphs = package.paragraphs_named(name)?;
@@ -6477,6 +6496,12 @@ fn keyx_lists() -> Result<(), Box<dyn Error>> {
     assert_eq!(package.list_levels("deeper-bullet")?, [0, 1, 1, 0, 0]);
     assert_eq!(package.list_label(deeper_bullet[1])?, Bullet);
     assert_eq!(package.list_label(deeper_bullet[2])?, Bullet);
+    let nested_continuation = package.paragraphs_named("nested-continuation")?;
+    assert_eq!(
+        package.list_levels("nested-continuation")?,
+        [0, 1, 1, 1, 1, 2, 2, 1, 0]
+    );
+    assert_eq!(package.list_label(nested_continuation[2])?, NoLabel);
     assert_eq!(package.numbered_ordinals("nested-plain")?, [3, 7, 4]);
     assert_eq!(package.numbered_ordinals("adjacent")?, [1, 2, 1, 2]);
     assert_eq!(package.numbered_ordinals("schemes")?, [1, 2, 3, 4, 5, 6, 7]);
