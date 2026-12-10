@@ -30,7 +30,7 @@ impl fmt::Display for InvalidValue {
 impl std::error::Error for InvalidValue {}
 
 #[derive(Debug)]
-pub(super) struct InvalidBorderWidth(crate::pptx::design::LineWidth);
+pub(super) struct InvalidBorderWidth(crate::export::measured::design::LineWidth);
 
 // Stroke.Line.schema.json, properties.width: 0.25..=100 pt (12,700 EMU per pt).
 const STROKE_WIDTH_EMU: std::ops::RangeInclusive<u32> = 3_175..=1_270_000;
@@ -64,8 +64,8 @@ impl Finite {
     }
 
     pub(super) fn tracking(
-        spacing: crate::pptx::design::LetterSpacing,
-        size: crate::pptx::design::FontSize,
+        spacing: crate::export::measured::design::LetterSpacing,
+        size: crate::export::measured::design::FontSize,
     ) -> Self {
         Self::ratio(
             i64::from(spacing.get()),
@@ -74,8 +74,8 @@ impl Finite {
     }
 
     pub(super) fn baseline(
-        shift: crate::pptx::design::Baseline,
-        size: crate::pptx::design::FontSize,
+        shift: crate::export::measured::design::Baseline,
+        size: crate::export::measured::design::FontSize,
     ) -> Self {
         Self::ratio(
             i64::from(shift.get()) * i64::from(size.get()),
@@ -187,9 +187,12 @@ impl TextFramePt {
     /// A measured number without soft wraps keeps derivation's no-wrap choice.
     /// Measurement 5, slide 225 (right-aligned) established natural width with
     /// width_valid = false.
-    pub(super) fn number(frame: FramePt, wrap: crate::pptx::design::BodyWrap) -> Self {
+    pub(super) fn number(frame: FramePt, wrap: crate::export::measured::design::BodyWrap) -> Self {
         Self(FramePt {
-            width_valid: Some(matches!(wrap, crate::pptx::design::BodyWrap::Square)),
+            width_valid: Some(matches!(
+                wrap,
+                crate::export::measured::design::BodyWrap::Square
+            )),
             height_valid: Some(false),
             ..frame
         })
@@ -207,7 +210,7 @@ pub struct RgbColor {
 }
 
 impl RgbColor {
-    pub(super) fn from_checked(color: crate::pptx::design::RgbColor) -> Self {
+    pub(super) fn from_checked(color: crate::export::measured::design::RgbColor) -> Self {
         let [red, green, blue] = color.channels().map(|channel| {
             Finite::ratio(
                 i64::from(channel),
@@ -361,7 +364,7 @@ enum LineSpacingKind {
 }
 
 impl ParagraphLineSpacing {
-    pub(super) fn exact(spacing: crate::pptx::design::LineSpacing) -> Self {
+    pub(super) fn exact(spacing: crate::export::measured::design::LineSpacing) -> Self {
         Self {
             kind: LineSpacingKind::Exact,
             value: Finite::hundredths(spacing.get()),
@@ -713,7 +716,7 @@ pub(super) struct TableCell<'package> {
 impl<'package> TableCell<'package> {
     pub(super) fn new(
         text: CellText<'package>,
-        derived_padding: [crate::pptx::design::CellMargin; 4],
+        derived_padding: [crate::export::measured::design::CellMargin; 4],
         fill: Option<CharacterFill>,
         edges: [Stroke; 4],
         row: usize,
@@ -830,7 +833,7 @@ struct KeynoteCellPadding(InsetsPt);
 
 impl KeynoteCellPadding {
     fn compensate(
-        derived: [crate::pptx::design::CellMargin; 4],
+        derived: [crate::export::measured::design::CellMargin; 4],
         strokes: &[Stroke; 4],
     ) -> (Self, Vec<CellPaddingRaise>) {
         let mut raised = Vec::new();
@@ -973,7 +976,7 @@ pub(super) enum Stroke {
 pub(super) struct LineStroke {
     color: Color,
     #[serde(serialize_with = "serialize_stroke_width")]
-    width: crate::pptx::design::LineWidth,
+    width: crate::export::measured::design::LineWidth,
     pattern: StrokePattern,
 }
 
@@ -984,7 +987,7 @@ enum StrokePattern {
 }
 
 fn serialize_stroke_width<S: Serializer>(
-    width: &crate::pptx::design::LineWidth,
+    width: &crate::export::measured::design::LineWidth,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     Finite::emu(width.get()).serialize(serializer)
@@ -1000,13 +1003,15 @@ impl Stroke {
         )?;
         Ok(Self::Line(LineStroke {
             color: Color::Rgba(color),
-            width: crate::pptx::design::LineWidth::new((width * 12_700.0).round() as u32)
-                .expect("probe width checked against Keynote range"),
+            width: crate::export::measured::design::LineWidth::new(
+                (width * 12_700.0).round() as u32
+            )
+            .expect("probe width checked against Keynote range"),
             pattern: StrokePattern::Solid,
         }))
     }
     pub(super) fn from_border(
-        border: Option<&crate::pptx::layout::BorderInput>,
+        border: Option<&crate::export::measured::layout::BorderInput>,
     ) -> Result<Self, InvalidBorderWidth> {
         border.map_or(Ok(Self::Empty), |border| {
             let width = border.width();
@@ -1034,8 +1039,8 @@ struct BezierPath {
 
 impl ShapePath {
     pub(super) fn rounded(
-        frame: crate::pptx::design::Rect,
-        corner: crate::pptx::design::CornerAdjustment,
+        frame: crate::export::measured::design::Rect,
+        corner: crate::export::measured::design::CornerAdjustment,
     ) -> Option<Self> {
         if corner.get() == 0 {
             return None;
@@ -1066,9 +1071,9 @@ pub(super) enum Picture<'package> {
 }
 
 pub(super) struct PictureEffects<'a> {
-    pub opacity: crate::pptx::design::Alpha,
-    pub crop: Option<crate::pptx::design::SourceCrop>,
-    pub corner: crate::pptx::design::CornerAdjustment,
+    pub opacity: crate::export::measured::design::Alpha,
+    pub crop: Option<crate::export::measured::design::SourceCrop>,
+    pub corner: crate::export::measured::design::CornerAdjustment,
     pub description: &'a str,
 }
 
@@ -1240,7 +1245,7 @@ impl<'package> Image<'package> {
         self
     }
 
-    pub(super) fn with_opacity(mut self, opacity: crate::pptx::design::Alpha) -> Self {
+    pub(super) fn with_opacity(mut self, opacity: crate::export::measured::design::Alpha) -> Self {
         self.opacity = Some(Finite(f64::from(opacity.get()) / 100000.0));
         self
     }
@@ -1255,9 +1260,9 @@ impl<'package> Image<'package> {
     pub(super) fn native(
         frame: FramePt,
         data: super::package::ImageRef<'package>,
-        opacity: crate::pptx::design::Alpha,
-        crop: Option<crate::pptx::design::SourceCrop>,
-        corner: crate::pptx::design::CornerAdjustment,
+        opacity: crate::export::measured::design::Alpha,
+        crop: Option<crate::export::measured::design::SourceCrop>,
+        corner: crate::export::measured::design::CornerAdjustment,
         description: &str,
     ) -> Result<Self, InvalidValue> {
         let mapped = map_picture(frame, crop, corner)?;
@@ -1285,8 +1290,8 @@ struct MappedPicture {
 
 fn map_picture(
     visible: FramePt,
-    crop: Option<crate::pptx::design::SourceCrop>,
-    corner: crate::pptx::design::CornerAdjustment,
+    crop: Option<crate::export::measured::design::SourceCrop>,
+    corner: crate::export::measured::design::CornerAdjustment,
 ) -> Result<MappedPicture, InvalidValue> {
     // Measurement 3 (p4-p7): expand and offset the whole image rectangle;
     // the mask geometry is the object's visible position and size in Keynote.
@@ -1371,7 +1376,7 @@ pub(super) struct SlideNumber<'package> {
 impl<'package> SlideNumber<'package> {
     pub(super) fn new(
         frame: FramePt,
-        wrap: crate::pptx::design::BodyWrap,
+        wrap: crate::export::measured::design::BodyWrap,
         suffix: NumberSuffix<'package>,
     ) -> Self {
         Self {
@@ -1384,7 +1389,7 @@ impl<'package> SlideNumber<'package> {
     #[cfg(feature = "keyx-test-support")]
     pub(super) fn hidden_for_probe(
         frame: FramePt,
-        wrap: crate::pptx::design::BodyWrap,
+        wrap: crate::export::measured::design::BodyWrap,
         suffix: NumberSuffix<'package>,
     ) -> Self {
         Self {
@@ -1757,7 +1762,7 @@ mod tests {
     #[test]
     fn keyx_cell_text_shares_the_complete_first_style_and_styles_every_paragraph() {
         use super::super::package::Package;
-        use crate::pptx::design::CellMargin;
+        use crate::export::measured::design::CellMargin;
         Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut package| {
             let preset = package.add_paragraph_preset(
                 ParagraphStyle::new(
@@ -1779,7 +1784,7 @@ mod tests {
                     left_indent: Finite::emu(25_400).into(),
                     first_line_indent: Finite::emu(38_100).into(),
                     line_spacing: ParagraphLineSpacing::exact(
-                        crate::pptx::design::LineSpacing::new(3000).unwrap(),
+                        crate::export::measured::design::LineSpacing::new(3000).unwrap(),
                     )
                     .into(),
                     ..ParagraphStyle::default()
@@ -1798,7 +1803,7 @@ mod tests {
             for paragraphs in [vec![first.clone()], vec![first, second]] {
                 let count = paragraphs.len();
                 let strokes = [Stroke::Empty, Stroke::Empty, Stroke::Empty, Stroke::Empty];
-                let location = crate::pptx::measure::MeasurementLocation::Fragment {
+                let location = crate::export::measured::measure::MeasurementLocation::Fragment {
                     key: "cell-style".into(),
                     step: 0,
                     slot: "body".into(),
@@ -1843,7 +1848,7 @@ mod tests {
 
     #[test]
     fn keyx_cell_padding_compensates_measurement_2_insets_in_retained_units() {
-        use crate::pptx::design::{CellMargin, LineWidth};
+        use crate::export::measured::design::{CellMargin, LineWidth};
 
         let line = |width| {
             Stroke::Line(LineStroke {

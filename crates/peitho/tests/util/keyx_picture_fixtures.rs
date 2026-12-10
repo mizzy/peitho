@@ -37,17 +37,17 @@ pub const PICTURE_PROBES: [&str; 27] = [
 
 pub struct FallbackFixture {
     pub output: ProbeOutput,
-    pub shared: Vec<peitho_core::pptx::capture::CaptureDiagnostic>,
+    pub shared: Vec<peitho_core::export::measured::capture::CaptureDiagnostic>,
     pub rasters: Vec<Vec<(Vec<u8>, Value)>>,
     pub picture_counts: Vec<usize>,
 }
 
 fn fallback_fixture(
     deck: &peitho_core::Deck<peitho_core::Rendered>,
-    measurement: &peitho_core::pptx::measure::PptxMeasurement,
+    measurement: &peitho_core::export::measured::measure::ExportMeasurement,
     trim: bool,
 ) -> Result<FallbackFixture> {
-    use peitho_core::pptx::{
+    use peitho_core::export::measured::{
         capture::{CapturePlan, RasterPng},
         design::Typeface,
         measure::validate_measurement,
@@ -99,7 +99,7 @@ fn fallback_fixture(
                 (raster.png().bytes().to_vec(), json!({"position":{"x":pt(p.x),"y":pt(p.y)},"size":{"width":pt(p.w),"height":pt(p.h)}}))
             }).collect()
     }).collect();
-    let (derived, _) = peitho_core::pptx::test_support::derive(&captured)?;
+    let (derived, _) = peitho_core::export::measured::test_support::derive(&captured)?;
     let picture_counts = derived
         .pages()
         .iter()
@@ -110,8 +110,8 @@ fn fallback_fixture(
                 .filter(|fragment| {
                     matches!(
                         fragment.content(),
-                        peitho_core::pptx::layout::ContentOverrides::Picture { .. }
-                            | peitho_core::pptx::layout::ContentOverrides::Raster { .. }
+                        peitho_core::export::measured::layout::ContentOverrides::Picture { .. }
+                            | peitho_core::export::measured::layout::ContentOverrides::Raster { .. }
                     )
                 })
                 .count()
@@ -131,7 +131,9 @@ fn fallback_fixture(
 }
 
 pub fn picture_fallback_fixtures() -> Result<Vec<FallbackFixture>> {
-    use peitho_core::pptx::measure::{FragmentRasterReason, MeasuredContent, RasterReason};
+    use peitho_core::export::measured::measure::{
+        FragmentRasterReason, MeasuredContent, RasterReason,
+    };
     let mut fixtures = Vec::new();
     let (deck, measured) = m::fragment_fallback_fixture();
     fixtures.push(fallback_fixture(&deck, &measured, true)?);
@@ -193,7 +195,7 @@ pub fn picture_fallback_fixtures() -> Result<Vec<FallbackFixture>> {
             panic!("text-only card fixture has no thumbnail")
         }
     }
-    let source = include_str!("../fixtures/pptx/cards.md");
+    let source = include_str!("../fixtures/export-measure/cards.md");
     let deck = m::render_with_oembed(source, &[("measurement", LINKS_LAYOUT)], &Cards);
     let pages = ["x-card", "generic-card"]
         .iter()
@@ -335,7 +337,7 @@ fn image_emission_package_with_effects(
     crop: Value,
     radius_px: f64,
 ) -> Result<ProbeOutput> {
-    use peitho_core::pptx::{
+    use peitho_core::export::measured::{
         capture::CapturePlan, design::Typeface, measure::validate_measurement,
         test_support::CapturePlanTestExt, ImageBytes,
     };
@@ -394,7 +396,7 @@ fn rect_pt(x: f64, y: f64, w: f64, h: f64) -> Value {
 }
 
 fn production_probes() -> Result<Vec<u8>> {
-    use peitho_core::pptx::{
+    use peitho_core::export::measured::{
         capture::CapturePlan, design::Typeface, measure::validate_measurement,
         test_support::CapturePlanTestExt, ImageBytes,
     };
@@ -815,15 +817,15 @@ fn append_review_picture_probes(
             .find(|fragment| {
                 matches!(
                     fragment.content(),
-                    peitho_core::pptx::layout::ContentOverrides::Picture { .. }
+                    peitho_core::export::measured::layout::ContentOverrides::Picture { .. }
                 )
             })
             .unwrap();
         assert!(
             matches!(
                 picture.content(),
-                peitho_core::pptx::layout::ContentOverrides::Picture {
-                    picture: peitho_core::pptx::layout::PicturePlacement::Placeholder {
+                peitho_core::export::measured::layout::ContentOverrides::Picture {
+                    picture: peitho_core::export::measured::layout::PicturePlacement::Placeholder {
                         transform: None,
                         ..
                     },

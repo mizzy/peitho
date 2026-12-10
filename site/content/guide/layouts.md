@@ -280,11 +280,16 @@ key rather than printing a slide whose script never found its root.
 ## Layouts and PowerPoint export
 
 `peitho export pptx` measures the rendered slide and rebuilds it from
-PowerPoint shapes, so a layout needs nothing PowerPoint-specific. What the
+PowerPoint shapes, so a layout needs nothing PowerPoint-specific. Keynote uses
+the same measurements and captures with its own package writer. What the
 layout does decides how much of the result is editable:
 
 - Only slot content becomes editable text. Text written in the layout HTML
   itself (a footer, a section label) is part of the slide's background image.
+- CSS-hidden content exports nothing and gets a `note:`. An empty resolved
+  `clip-path`, such as `inset(50%)`, hides the element and its descendants,
+  including positioned descendants. Undecidable paths stay visible. A 1x1
+  `overflow:hidden` box without an empty clip path remains visible.
 - Each HTML layout becomes a PowerPoint layout whose placeholders sit where the
   slots most often land, with the text style most slides share. A slot no slide
   fills gets no placeholder.
@@ -303,6 +308,11 @@ layout does decides how much of the result is editable:
 - A slot whose content cannot be laid out as PowerPoint text (for example an
   `inline` slot holding something that must be a picture) is exported as one
   picture.
+- Paragraphs within one fragment, such as a list or blockquote, must stack
+  vertically in source order to stay editable. Side-by-side or overlapping
+  paragraphs make that fragment a picture with a `note:`; the rest of the
+  slide stays editable. A flex or grid container can stay native when its
+  paragraphs still stack vertically.
 - Inline code keeps its font and colour, but the padding around it does not
   exist in PowerPoint text, so the words after it sit slightly further left
   than in the browser.

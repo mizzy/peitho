@@ -3,11 +3,11 @@
 
 use super::*;
 use crate::source_support as m;
-use peitho_core::pptx::{
+use peitho_core::export::measured::{
     capture::{CapturePlan, PngImage},
     design::Typeface,
     layout::DerivedLayouts,
-    measure::{validate_measurement, PptxMeasurement},
+    measure::{validate_measurement, ExportMeasurement},
     test_support::CapturePlanTestExt,
     ImageBytes,
 };
@@ -98,7 +98,7 @@ beta()
 pub struct RevealFixture {
     pub output: ProbeOutput,
     pub derived: DerivedLayouts,
-    pub measured: PptxMeasurement,
+    pub measured: ExportMeasurement,
     pub source: String,
     pub document: String,
     pub backgrounds: [Vec<u8>; 3],
@@ -112,7 +112,7 @@ pub fn reveal_fixture(steps: bool) -> Result<RevealFixture> {
     };
     let deck = m::render_with_layout_sources(&source, REVEAL_CSS, &[("reveal", REVEAL_LAYOUT)]);
     let workspace = tempfile::tempdir()?;
-    let document = peitho_core::render_pptx_measure_document(
+    let document = peitho_core::render_export_measure_document(
         &deck.check_stylesheet_imports(workspace.path()),
     )?;
     // Independent browser-wire fixture: measurement validation, not keyx,
@@ -206,7 +206,7 @@ pub fn reveal_fixture(steps: bool) -> Result<RevealFixture> {
         captured.diagnostics.clear();
     }
     let captured = plan.complete(results)?;
-    let (derived, _) = peitho_core::pptx::test_support::derive(&captured)?;
+    let (derived, _) = peitho_core::export::measured::test_support::derive(&captured)?;
     let images = ImageBytes::load(&captured, m::read_image_bytes)?;
     Ok(RevealFixture {
         output: text_package_from(&images)?,

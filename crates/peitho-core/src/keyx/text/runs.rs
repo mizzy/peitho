@@ -2,13 +2,13 @@
 
 use serde::Serialize;
 
-use crate::pptx::{
-    capture::east_asian,
+use crate::export::measured::script::script_neutral;
+use crate::export::measured::{
     design::{FontPair, Typeface},
     layout::RunStyleOverrides,
     links::{ExternalUrl, LinkTarget, RelationshipTarget},
+    script::east_asian,
 };
-use crate::script::script_neutral;
 
 use super::super::{
     model::{CharacterDelta, CharacterFormatting, CharacterProperties},
@@ -212,11 +212,11 @@ fn target(url: &ExternalUrl) -> HyperlinkTarget {
 mod tests {
     use super::*;
     use crate::{
-        keyx::{model::SizePt, package::Package},
-        pptx::{
+        export::measured::{
             design::{FontPair, Typeface},
             links::classify_link,
         },
+        keyx::{model::SizePt, package::Package},
     };
     use serde_json::{json, Value};
     use std::collections::BTreeMap;
@@ -511,8 +511,10 @@ mod tests {
             font_size: Finite::hundredths(3600).into(),
             bold: true.into(),
             italic: true.into(),
-            character_fill: super::super::fill(crate::pptx::design::RgbColor::new(17, 34, 51))
-                .into(),
+            character_fill: super::super::fill(crate::export::measured::design::RgbColor::new(
+                17, 34, 51,
+            ))
+            .into(),
             tracking: Finite::hundredths(10).into(),
             strikethrough: TextLine::Single.into(),
             underline: TextLine::Single.into(),

@@ -2,22 +2,27 @@
 
 use std::fmt;
 
-use super::{
-    capture::{CaptureDiagnostic, DiagnosticKind},
-    design::{
-        Alpha, Bullet, CornerAdjustment, LayoutParts, ListLevel, Name, Placeholder, Rect, RgbColor,
-        SourceCrop, NOTES_BODY_NAME,
+use {
+    super::{
+        layout::{
+            transform, xml_attribute, xml_text_lossy, LayoutParts, Placeholder, GROUP,
+            NOTES_BODY_NAME, SLIDE_NUMBER_FIELD_ID,
+        },
+        master::color_xml,
+        package::{Package, PartWriter, SlideHandle},
     },
-    layout::{
-        transform, xml_attribute, xml_text_lossy, BorderInput, ContentOverrides, PageNumberContent,
-        PageNumberOverrides, PageOverrides, ParagraphOverrides, ParagraphStyleOverrides,
-        RunOverrides, RunStyleOverrides, ShapeGeometry, SlotGeometry, SlotGroup, TableOverrides,
-        GROUP, SLIDE_NUMBER_FIELD_ID,
+    crate::export::measured::{
+        capture::{CaptureDiagnostic, DiagnosticKind},
+        design::{Alpha, Bullet, CornerAdjustment, ListLevel, Name, Rect, RgbColor, SourceCrop},
+        layout::{
+            BorderInput, ContentOverrides, PageNumberContent, PageNumberOverrides, PageOverrides,
+            ParagraphOverrides, ParagraphStyleOverrides, RunOverrides, RunStyleOverrides,
+            ShapeGeometry, SlotGeometry, SlotGroup, TableOverrides,
+        },
+        links::{LinkTarget, PlainTextReason},
+        measure::{DecorationOwnership, MeasurementLocation},
+        media::MediaKind,
     },
-    links::{LinkTarget, PlainTextReason},
-    master::color_xml,
-    measure::{DecorationOwnership, MeasurementLocation},
-    package::{MediaKind, Package, PartWriter, SlideHandle},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,7 +74,7 @@ impl SlideEmitter {
         &mut self,
         package: &mut Package<'package>,
         layout: &LayoutParts<'package>,
-        page: &PageOverrides<std::sync::Arc<super::NativeImage>>,
+        page: &PageOverrides<std::sync::Arc<crate::export::measured::media::NativeImage>>,
         notes_body_reference: &str,
     ) -> Result<SlideHandle<'package>, SlideEmissionError> {
         self.emit_with_ids(
@@ -85,7 +90,7 @@ impl SlideEmitter {
         &mut self,
         package: &mut Package<'package>,
         layout: &LayoutParts<'package>,
-        page: &PageOverrides<std::sync::Arc<super::NativeImage>>,
+        page: &PageOverrides<std::sync::Arc<crate::export::measured::media::NativeImage>>,
         notes_body_reference: &str,
         mut ids: ShapeIds,
     ) -> Result<SlideHandle<'package>, SlideEmissionError> {
@@ -280,7 +285,9 @@ impl SlideEmitter {
 }
 
 fn text_fragments(
-    fragments: &[super::layout::FragmentOverrides<super::layout::TextContent>],
+    fragments: &[crate::export::measured::layout::FragmentOverrides<
+        crate::export::measured::layout::TextContent,
+    >],
 ) -> Result<Vec<TextFragment<'_>>, SlideEmissionError> {
     fragments
         .iter()
@@ -296,7 +303,7 @@ fn text_fragments(
 fn fragment_decoration<C>(
     xml: &mut String,
     ids: &mut ShapeIds,
-    fragment: &super::layout::FragmentOverrides<C>,
+    fragment: &crate::export::measured::layout::FragmentOverrides<C>,
 ) -> Result<(), SlideEmissionError> {
     let box_style = fragment.box_style();
     if let Some(frame) = box_style.frame() {
@@ -375,8 +382,8 @@ struct TextFragment<'a> {
 
 /// A signature-checked native image or capture PNG.
 enum PictureMedia<'a> {
-    Native(&'a super::NativeImage),
-    Capture(&'a super::design::PngBytes),
+    Native(&'a crate::export::measured::media::NativeImage),
+    Capture(&'a crate::export::measured::design::PngBytes),
 }
 impl PictureMedia<'_> {
     fn bytes(&self) -> &[u8] {
@@ -875,7 +882,7 @@ mod tests {
 
     #[test]
     fn shape_id_exhaustion_in_fragment_emission_keeps_the_fragment_location() {
-        let fragment = super::super::layout::decorated_fragment_fixture();
+        let fragment = crate::export::measured::layout::decorated_fragment_fixture();
         let mut xml = String::new();
         let error =
             fragment_decoration(&mut xml, &mut ShapeIds(u32::MAX - 1), &fragment).unwrap_err();

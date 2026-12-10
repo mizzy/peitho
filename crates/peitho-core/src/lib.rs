@@ -6,6 +6,10 @@ pub mod domain;
 mod embed_card;
 mod emphasis;
 pub mod error;
+pub mod export;
+#[cfg(test)]
+#[path = "../tests/support/export_measure.rs"]
+mod export_measure_test_support;
 mod fence_info;
 mod generic_oembed;
 mod hash;
@@ -24,13 +28,9 @@ pub mod parser;
 pub mod phase;
 mod plain;
 pub mod pptx;
-#[cfg(test)]
-#[path = "../tests/support/pptx_measure.rs"]
-mod pptx_measure_test_support;
 pub mod present_config;
 pub mod rehearsal;
 pub mod render;
-mod script;
 pub(crate) mod slide_compare;
 pub mod slide_edit;
 pub mod slide_source;
@@ -87,13 +87,13 @@ pub use slide_source::{slide_sources_json, SlideSources};
 pub use theme::{build_theme_css, theme_fonts, CssFile, OverrideKeys, ThemeCss, ThemeFontAsset};
 
 #[cfg(not(test))]
-pub use render::render_pptx_measure_document;
+pub use render::render_export_measure_document;
 
 // Keep the existing attested capture unit test's call unchanged. Production
 // callers must supply the deck-bound check result to the renderer.
 #[cfg(test)]
-fn render_pptx_measure_document(deck: &Deck<Rendered>) -> Result<String> {
-    render::render_pptx_measure_document(&deck.check_stylesheet_imports_with(|_| true))
+fn render_export_measure_document(deck: &Deck<Rendered>) -> Result<String> {
+    render::render_export_measure_document(&deck.check_stylesheet_imports_with(|_| true))
 }
 
 /// ```compile_fail

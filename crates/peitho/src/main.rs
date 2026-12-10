@@ -1169,8 +1169,8 @@ fn export_pptx(input: PathBuf, out: Option<PathBuf>) -> miette::Result<()> {
     let pages = with_export_workspace(
         &artifacts,
         |workspace| {
-            write_export_workspace(workspace, &artifacts, "pptx-measure.html", |imports| {
-                core(peitho_core::render_pptx_measure_document(imports))
+            write_export_workspace(workspace, &artifacts, "export-measure.html", |imports| {
+                core(peitho_core::render_export_measure_document(imports))
             })
         },
         |chrome, workspace| {
@@ -1187,7 +1187,7 @@ fn export_pptx(input: PathBuf, out: Option<PathBuf>) -> miette::Result<()> {
     Ok(())
 }
 
-/// Retain PDF/PPTX workspaces only for a Chrome run or a later export failure.
+/// Retain export workspaces only for a Chrome run or a later export failure.
 fn with_export_workspace<T>(
     artifacts: &BuildArtifacts,
     emit: impl FnOnce(&OutputRoot) -> miette::Result<()>,
@@ -1219,10 +1219,10 @@ fn write_pptx_output(
     write(&output.bytes)
 }
 
-fn pptx_network_diagnostic(
+fn export_network_diagnostic(
     outcome: cdp::NetworkIdleOutcome,
-) -> Option<peitho_core::pptx::capture::PreMeasurementDiagnostic> {
-    use peitho_core::pptx::capture::PreMeasurementDiagnostic;
+) -> Option<peitho_core::export::measured::capture::PreMeasurementDiagnostic> {
+    use peitho_core::export::measured::capture::PreMeasurementDiagnostic;
     match outcome {
         cdp::NetworkIdleOutcome::Idle => None,
         cdp::NetworkIdleOutcome::TimedOut {
@@ -1237,15 +1237,23 @@ fn pptx_network_diagnostic(
 
 /// Before a successful build there is no output stream to print. Retain the
 /// readiness fact as one help line through the usual export error presentation.
-fn pptx_error_with_network_diagnostic(
+fn export_error_with_network_diagnostic(
     error: miette::Report,
-    diagnostic: Option<&peitho_core::pptx::capture::PreMeasurementDiagnostic>,
+    diagnostic: Option<&peitho_core::export::measured::capture::PreMeasurementDiagnostic>,
+    kind: MeasuredExportKind,
 ) -> miette::Report {
     let Some(diagnostic) = diagnostic else {
         return error;
     };
-    let note =
-        peitho::labels::render_pptx_diagnostic(&diagnostic.clone().into(), LabelStyle::PLAIN);
+    let note = match kind {
+        MeasuredExportKind::PowerPoint => {
+            peitho::labels::render_pptx_diagnostic(&diagnostic.clone().into(), LabelStyle::PLAIN)
+        }
+        MeasuredExportKind::Keynote => peitho::labels::render_keyx_diagnostic(
+            &peitho_core::keyx::KeyxDiagnostic::Shared(diagnostic.clone().into()),
+            LabelStyle::PLAIN,
+        ),
+    };
     let help = match diagnostics::report_help(&error) {
         Some(inner) => format!("{inner}\n{note}"),
         None => note,
@@ -1257,7 +1265,7 @@ fn pptx_error_with_network_diagnostic(
     })
 }
 
-fn read_pptx_asset(
+fn read_export_asset(
     workspace: &Path,
     assets: &[peitho_core::ResolvedImageAsset],
     src: &peitho_core::ResolvedImagePath,
@@ -1287,8 +1295,6 @@ impl fmt::Display for PptxPackageDiagnostic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         use peitho_core::pptx::PackageBuildError;
         match &self.0 {
-            PackageBuildError::Derivation(error) => error.fmt(f),
-            PackageBuildError::Image(error) => error.fmt(f),
             PackageBuildError::Design(error) => f.write_str(&error.headline()),
             PackageBuildError::Slide(error) => error.fmt(f),
             PackageBuildError::Package(error) => error.fmt(f),
@@ -1313,10 +1319,7 @@ impl miette::Diagnostic for PptxPackageDiagnostic {
                     Some(Box::new(&error.help))
                 }
             }
-            PackageBuildError::Derivation(_)
-            | PackageBuildError::Image(_)
-            | PackageBuildError::Slide(_)
-            | PackageBuildError::Package(_) => None,
+            PackageBuildError::Slide(_) | PackageBuildError::Package(_) => None,
         }
     }
 }
@@ -1325,15 +1328,34 @@ fn pptx_package_error(error: peitho_core::pptx::PackageBuildError) -> miette::Re
     miette::Report::new(PptxPackageDiagnostic(error))
 }
 
+#[derive(Debug)]
+struct ExportImageDiagnostic(peitho_core::export::measured::ImageLoadError);
+
+impl fmt::Display for ExportImageDiagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+impl Error for ExportImageDiagnostic {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.0)
+    }
+}
+impl miette::Diagnostic for ExportImageDiagnostic {}
+
+fn export_image_error(error: peitho_core::export::measured::ImageLoadError) -> miette::Report {
+    miette::Report::new(ExportImageDiagnostic(error))
+}
+
 fn build_pptx_output(
     workspace: &Path,
     artifacts: &BuildArtifacts,
-    captured: &peitho_core::pptx::capture::PlannedCapture<'_>,
+    captured: &peitho_core::export::measured::capture::PlannedCapture<'_>,
 ) -> miette::Result<peitho_core::pptx::PptxOutput> {
-    let images = peitho_core::pptx::ImageBytes::load(captured, |src| {
-        read_pptx_asset(workspace, &artifacts.image_assets, src)
+    let images = peitho_core::export::measured::ImageBytes::load(captured, |src| {
+        read_export_asset(workspace, &artifacts.image_assets, src)
     })
-    .map_err(pptx_package_error)?;
+    .map_err(export_image_error)?;
     peitho_core::pptx::build(&images).map_err(pptx_package_error)
 }
 
@@ -3000,14 +3022,6 @@ fn write_shared_assets<'deck>(
     dir: &OutputRoot,
     artifacts: &'deck BuildArtifacts,
 ) -> miette::Result<peitho_core::UnavailableStylesheetImports<'deck>> {
-    write_shared_assets_for_export(dir, artifacts, CdpExportKind::Pptx)
-}
-
-fn write_shared_assets_for_export<'deck>(
-    dir: &OutputRoot,
-    artifacts: &'deck BuildArtifacts,
-    export_kind: CdpExportKind,
-) -> miette::Result<peitho_core::UnavailableStylesheetImports<'deck>> {
     fs::create_dir_all(dir.path()).into_diagnostic()?;
     fs::write(dir.join("peitho.css"), artifacts.rendered.css()).into_diagnostic()?;
     write_image_assets(dir, &artifacts.image_assets)?;
@@ -3016,7 +3030,6 @@ fn write_shared_assets_for_export<'deck>(
     write_katex_fonts_assets(dir, artifacts.rendered.math_assets())?;
     let unavailable_imports = artifacts.rendered.check_stylesheet_imports(dir.path());
     let style = LabelStyle::for_stderr();
-    let export_label = export_kind.label();
     for (file_name, url, reason) in unavailable_imports.iter() {
         let explanation = match reason {
             peitho_core::StylesheetImportReason::Missing => {
@@ -3027,7 +3040,7 @@ fn write_shared_assets_for_export<'deck>(
             }
         };
         eprintln!(
-            "{}{} imports {url:?}, {explanation} and {export_label} export skips it",
+            "{}{} imports {url:?}, {explanation} and the PowerPoint and Keynote exports skip it",
             style.warning(),
             file_name.unwrap_or("theme CSS"),
         );
@@ -3460,7 +3473,7 @@ const CHROME_ONE_SHOT_TIMEOUT: Duration = Duration::from_secs(60);
 // for its informative error to arrive. The network's 500 ms quiet period stays
 // inside its separate 20 s wait; it does not consume the measurement budget.
 const _: () = assert!(
-    2 * cdp::PPTX_MEASUREMENT_PAGE_TIMEOUT.as_millis() + cdp::PPTX_QUIET_PERIOD.as_millis()
+    2 * cdp::EXPORT_MEASUREMENT_PAGE_TIMEOUT.as_millis() + cdp::EXPORT_QUIET_PERIOD.as_millis()
         < CHROME_ONE_SHOT_TIMEOUT.as_millis()
 );
 
@@ -4137,13 +4150,14 @@ fn run_chrome_print_with_timeout(
     )
 }
 
-fn prepare_pptx_measurement<'a>(
+fn prepare_export_measurement<'a>(
     client: &'a mut cdp::CdpClient,
     url: &str,
     artifacts: &BuildArtifacts,
     readiness_deadline: Instant,
     operation_timeout: Duration,
-) -> miette::Result<cdp::SettledPptx<'a>> {
+    kind: MeasuredExportKind,
+) -> miette::Result<cdp::SettledExportPage<'a>> {
     let ratio = artifacts.rendered.settings().aspect_ratio();
     client.set_device_metrics(
         cdp::DeviceMetrics::new(ratio.width(), ratio.height(), 2.0)?,
@@ -4151,41 +4165,45 @@ fn prepare_pptx_measurement<'a>(
     )?;
     client.page_enable(readiness_deadline)?;
     let mut tracking = client.enable_network_tracking(readiness_deadline)?;
-    tracking.navigate_to(url, "PPTX workspace", readiness_deadline)?;
-    cdp::wait_for_pptx_ready(&mut tracking, readiness_deadline)?;
-    tracking.wait_for_idle(cdp::pptx_operation_deadline(operation_timeout))
+    tracking.navigate_to(
+        url,
+        &format!("{} workspace", CdpExportKind::from(kind).label()),
+        readiness_deadline,
+    )?;
+    cdp::wait_for_export_measure_ready(&mut tracking, readiness_deadline)?;
+    tracking.wait_for_idle(cdp::export_operation_deadline(operation_timeout))
 }
 
 /// The measurement/capture boundary lets workflow tests exercise the same error
 /// wiring without Chrome or a listening socket. The CDP implementation retains
 /// the network token until the measurement call consumes it.
-trait PptxMeasurementReady {
+trait ExportMeasurementReady {
     fn outcome(&self) -> &cdp::NetworkIdleOutcome;
 }
 
-impl PptxMeasurementReady for cdp::SettledPptx<'_> {
+impl ExportMeasurementReady for cdp::SettledExportPage<'_> {
     fn outcome(&self) -> &cdp::NetworkIdleOutcome {
         self.outcome()
     }
 }
 
-fn pptx_background_capture_mode(value: Option<&str>) -> cdp::BackgroundCaptureMode {
+fn export_background_capture_mode(value: Option<&str>) -> cdp::BackgroundCaptureMode {
     match value {
         Some("1") => cdp::BackgroundCaptureMode::CaptureEvery,
         _ => cdp::BackgroundCaptureMode::ProbeThenCapture,
     }
 }
 
-fn pptx_background_capture_mode_from_env() -> cdp::BackgroundCaptureMode {
-    pptx_background_capture_mode(
-        env::var("PEITHO_PPTX_CAPTURE_EVERY_BACKGROUND")
+fn export_background_capture_mode_from_env() -> cdp::BackgroundCaptureMode {
+    export_background_capture_mode(
+        env::var("PEITHO_EXPORT_CAPTURE_EVERY_BACKGROUND")
             .ok()
             .as_deref(),
     )
 }
 
-trait PptxCaptureClient {
-    type Settled<'a>: PptxMeasurementReady
+trait ExportCaptureClient {
+    type Settled<'a>: ExportMeasurementReady
     where
         Self: 'a;
 
@@ -4195,18 +4213,19 @@ trait PptxCaptureClient {
         artifacts: &BuildArtifacts,
         readiness_deadline: Instant,
         operation_timeout: Duration,
+        kind: MeasuredExportKind,
     ) -> miette::Result<Self::Settled<'a>>;
     fn measure(settled: Self::Settled<'_>, deadline: Instant) -> miette::Result<String>;
     fn capture<'a>(
         &mut self,
-        plan: peitho_core::pptx::capture::CapturePlan<'a>,
+        plan: peitho_core::export::measured::capture::CapturePlan<'a>,
         timeout: Duration,
         background_mode: cdp::BackgroundCaptureMode,
-    ) -> miette::Result<peitho_core::pptx::capture::PlannedCapture<'a>>;
+    ) -> miette::Result<peitho_core::export::measured::capture::PlannedCapture<'a>>;
 }
 
-impl PptxCaptureClient for cdp::CdpClient {
-    type Settled<'a> = cdp::SettledPptx<'a>;
+impl ExportCaptureClient for cdp::CdpClient {
+    type Settled<'a> = cdp::SettledExportPage<'a>;
 
     fn prepare<'a>(
         &'a mut self,
@@ -4214,74 +4233,91 @@ impl PptxCaptureClient for cdp::CdpClient {
         artifacts: &BuildArtifacts,
         readiness_deadline: Instant,
         operation_timeout: Duration,
+        kind: MeasuredExportKind,
     ) -> miette::Result<Self::Settled<'a>> {
-        prepare_pptx_measurement(self, url, artifacts, readiness_deadline, operation_timeout)
+        prepare_export_measurement(
+            self,
+            url,
+            artifacts,
+            readiness_deadline,
+            operation_timeout,
+            kind,
+        )
     }
 
     fn measure(settled: Self::Settled<'_>, deadline: Instant) -> miette::Result<String> {
-        cdp::measure_pptx(settled, deadline)
+        cdp::measure_export(settled, deadline)
     }
 
     fn capture<'a>(
         &mut self,
-        plan: peitho_core::pptx::capture::CapturePlan<'a>,
+        plan: peitho_core::export::measured::capture::CapturePlan<'a>,
         timeout: Duration,
         background_mode: cdp::BackgroundCaptureMode,
-    ) -> miette::Result<peitho_core::pptx::capture::PlannedCapture<'a>> {
-        cdp::execute_pptx_capture(self, plan, timeout, background_mode)
+    ) -> miette::Result<peitho_core::export::measured::capture::PlannedCapture<'a>> {
+        cdp::execute_export_capture(self, plan, timeout, background_mode)
     }
 }
 
-struct PptxCaptureOptions {
+struct ExportCaptureOptions {
+    kind: MeasuredExportKind,
     readiness_deadline: Instant,
     operation_timeout: Duration,
     background_mode: cdp::BackgroundCaptureMode,
 }
 
-fn with_pptx_capture<T, C: PptxCaptureClient>(
+fn with_export_capture<T, C: ExportCaptureClient>(
     client: &mut C,
     url: &str,
     artifacts: &BuildArtifacts,
-    options: PptxCaptureOptions,
-    // Raw JSON hooks support the manual pptx_plan_dump diagnostic utility.
+    options: ExportCaptureOptions,
+    // Raw JSON hooks support the manual export_plan_dump diagnostic utility.
     measurement_ready: impl FnOnce(&str) -> miette::Result<()>,
-    use_capture: impl FnOnce(&str, &peitho_core::pptx::capture::PlannedCapture<'_>) -> miette::Result<T>,
+    use_capture: impl FnOnce(
+        &str,
+        &peitho_core::export::measured::capture::PlannedCapture<'_>,
+    ) -> miette::Result<T>,
 ) -> miette::Result<(
     T,
-    Option<peitho_core::pptx::capture::PreMeasurementDiagnostic>,
+    Option<peitho_core::export::measured::capture::PreMeasurementDiagnostic>,
 )> {
-    with_pptx_capture_error_handler(
+    let kind = options.kind;
+    with_export_capture_error_handler(
         client,
         url,
         artifacts,
         options,
         measurement_ready,
         use_capture,
-        pptx_error_with_network_diagnostic,
+        |error, diagnostic| export_error_with_network_diagnostic(error, diagnostic, kind),
     )
 }
 
 // Share the capture flow while each driver renders the typed network fact once.
-fn with_pptx_capture_error_handler<T, C: PptxCaptureClient>(
+fn with_export_capture_error_handler<T, C: ExportCaptureClient>(
     client: &mut C,
     url: &str,
     artifacts: &BuildArtifacts,
-    options: PptxCaptureOptions,
+    options: ExportCaptureOptions,
     measurement_ready: impl FnOnce(&str) -> miette::Result<()>,
-    use_capture: impl FnOnce(&str, &peitho_core::pptx::capture::PlannedCapture<'_>) -> miette::Result<T>,
+    use_capture: impl FnOnce(
+        &str,
+        &peitho_core::export::measured::capture::PlannedCapture<'_>,
+    ) -> miette::Result<T>,
     capture_error: impl FnOnce(
         miette::Report,
-        Option<&peitho_core::pptx::capture::PreMeasurementDiagnostic>,
+        Option<&peitho_core::export::measured::capture::PreMeasurementDiagnostic>,
     ) -> miette::Report,
 ) -> miette::Result<(
     T,
-    Option<peitho_core::pptx::capture::PreMeasurementDiagnostic>,
+    Option<peitho_core::export::measured::capture::PreMeasurementDiagnostic>,
 )> {
-    use peitho_core::pptx::{
+    use peitho_core::export::measured::{
         capture::CapturePlan,
-        measure::{validate_measurement, PptxMeasurement},
+        measure::{validate_measurement, ExportMeasurement},
     };
-    let PptxCaptureOptions {
+    let ExportCaptureOptions {
+        kind,
         readiness_deadline,
         operation_timeout,
         background_mode,
@@ -4289,12 +4325,12 @@ fn with_pptx_capture_error_handler<T, C: PptxCaptureClient>(
 
     // Chrome startup, navigation and readiness consume the initial budget.
     // Network idle and measurement each start a fresh operation budget.
-    let settled = client.prepare(url, artifacts, readiness_deadline, operation_timeout)?;
-    let network_diagnostic = pptx_network_diagnostic(settled.outcome().clone());
-    let result = C::measure(settled, cdp::pptx_operation_deadline(operation_timeout))
+    let settled = client.prepare(url, artifacts, readiness_deadline, operation_timeout, kind)?;
+    let network_diagnostic = export_network_diagnostic(settled.outcome().clone());
+    let result = C::measure(settled, cdp::export_operation_deadline(operation_timeout))
         .and_then(|json| {
             measurement_ready(&json)?;
-            let measurement: PptxMeasurement = serde_json::from_str(&json).into_diagnostic()?;
+            let measurement: ExportMeasurement = serde_json::from_str(&json).into_diagnostic()?;
             let validated = validate_measurement(&artifacts.rendered, &measurement)
                 .map_err(cdp::measurement_error)?;
             let plan = CapturePlan::new(validated, 2.0)
@@ -4325,16 +4361,22 @@ fn run_chrome_pptx_with_timeout(
     timeout: Duration,
 ) -> miette::Result<usize> {
     run_pptx_export_with(workspace.path(), artifacts, out, timeout, |capture| {
-        run_chrome_cdp_with_timeout(chrome, workspace, timeout, CdpExportKind::Pptx, capture)
+        run_chrome_cdp_with_timeout(
+            chrome,
+            workspace,
+            timeout,
+            MeasuredExportKind::PowerPoint.into(),
+            capture,
+        )
     })
 }
 
 type PptxCapturedOutput = (
     (usize, miette::Result<peitho_core::pptx::PptxOutput>),
-    Option<peitho_core::pptx::capture::PreMeasurementDiagnostic>,
+    Option<peitho_core::export::measured::capture::PreMeasurementDiagnostic>,
 );
 
-fn run_pptx_export_with<C: PptxCaptureClient>(
+fn run_pptx_export_with<C: ExportCaptureClient>(
     workspace: &Path,
     artifacts: &BuildArtifacts,
     out: &OutputFile,
@@ -4343,16 +4385,17 @@ fn run_pptx_export_with<C: PptxCaptureClient>(
         &mut dyn FnMut(&mut C, Instant) -> miette::Result<PptxCapturedOutput>,
     ) -> miette::Result<PptxCapturedOutput>,
 ) -> miette::Result<usize> {
-    let url = file_url(&workspace.join("pptx-measure.html"))?;
+    let url = file_url(&workspace.join("export-measure.html"))?;
     let ((pages, output), network_diagnostic) = run_capture(&mut |client, deadline| {
-        with_pptx_capture(
+        with_export_capture(
             client,
             &url,
             artifacts,
-            PptxCaptureOptions {
+            ExportCaptureOptions {
+                kind: MeasuredExportKind::PowerPoint,
                 readiness_deadline: deadline,
                 operation_timeout: timeout,
-                background_mode: pptx_background_capture_mode_from_env(),
+                background_mode: export_background_capture_mode_from_env(),
             },
             |_| Ok(()),
             |_, captured| {
@@ -4380,9 +4423,10 @@ fn run_pptx_export_with<C: PptxCaptureClient>(
             )
         })
         .map_err(|error| {
-            pptx_export_error(pptx_error_with_network_diagnostic(
+            pptx_export_error(export_error_with_network_diagnostic(
                 error,
                 network_diagnostic.as_ref(),
+                MeasuredExportKind::PowerPoint,
             ))
         })?;
     Ok(pages)
@@ -4417,11 +4461,26 @@ fn run_chrome_capture_with_timeout(
 }
 
 #[derive(Clone, Copy)]
+enum MeasuredExportKind {
+    PowerPoint,
+    Keynote,
+}
+
+#[derive(Clone, Copy)]
 enum CdpExportKind {
     Pdf,
     Og,
     Pptx,
     Keyx,
+}
+
+impl From<MeasuredExportKind> for CdpExportKind {
+    fn from(kind: MeasuredExportKind) -> Self {
+        match kind {
+            MeasuredExportKind::PowerPoint => Self::Pptx,
+            MeasuredExportKind::Keynote => Self::Keyx,
+        }
+    }
 }
 
 impl CdpExportKind {
@@ -4447,8 +4506,8 @@ impl CdpExportKind {
         match self {
             Self::Pdf => "inspect pdf.html in the kept workspace",
             Self::Og => "check the selected slide for layout script errors and fonts or images that failed to load",
-            Self::Pptx => "inspect pptx-measure.html and assets in the kept workspace",
-            Self::Keyx => "inspect pptx-measure.html and assets in the kept workspace for Keynote export",
+            Self::Pptx => "inspect export-measure.html and assets in the kept workspace",
+            Self::Keyx => "inspect export-measure.html and assets in the kept workspace for Keynote export",
         }
     }
 }
@@ -6653,6 +6712,7 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     mod chrome_stderr_tests;
+    mod export_measure_tests;
     mod pptx_export_tests;
     use base64::Engine as _;
     use chrono::TimeZone;
@@ -9937,7 +9997,7 @@ contexts:
                     (Some("imports.css"), "fonts/directory.css", Missing),
                 ]
             );
-            core(peitho_core::render_pptx_measure_document(imports))
+            core(peitho_core::render_export_measure_document(imports))
         })
         .unwrap();
 
@@ -12084,36 +12144,36 @@ contexts:
     }
 
     #[cfg(test)]
-    mod pptx_capture_tests;
-    use pptx_capture_tests::PptxTestPixels;
+    mod export_capture_tests;
+    use export_capture_tests::ExportTestPixels;
 
     #[test]
-    #[ignore = "requires Chrome; runs the ordered PPTX capture executor"]
-    fn pptx_capture_plan_executor() {
-        pptx_capture_tests::run_capture_plan();
+    #[ignore = "requires Chrome; runs the ordered export capture executor"]
+    fn export_capture_plan_executor() {
+        export_capture_tests::run_capture_plan();
     }
 
     #[test]
     #[ignore = "requires Chrome; checks unloaded font fallback, locale and terminal document listener"]
-    fn pptx_font_probe_unloadable_face_falls_back() {
-        pptx_capture_tests::run_unloadable_font_probe();
+    fn export_font_probe_unloadable_face_falls_back() {
+        export_capture_tests::run_unloadable_font_probe();
     }
 
     #[test]
-    #[ignore = "requires real Chrome; verifies PPTX capture cascade and pixels"]
-    fn pptx_capture_pixels() {
-        pptx_capture_tests::run_pixels();
+    #[ignore = "requires real Chrome; verifies export capture cascade and pixels"]
+    fn export_capture_pixels() {
+        export_capture_tests::run_pixels();
     }
 
     // Manual hand-off for inspecting the private document in a browser.
     #[test]
-    #[ignore = "manual PPTX measurement document dump; requires PEITHO_PPTX_MEASURE_DECK and PEITHO_PPTX_MEASURE_OUT"]
-    fn pptx_measure_dump() {
+    #[ignore = "manual export measurement document dump; requires PEITHO_EXPORT_MEASURE_DECK and PEITHO_EXPORT_MEASURE_OUT"]
+    fn export_measure_dump() {
         let (Some(deck), Some(out)) = (
-            std::env::var_os("PEITHO_PPTX_MEASURE_DECK"),
-            std::env::var_os("PEITHO_PPTX_MEASURE_OUT"),
+            std::env::var_os("PEITHO_EXPORT_MEASURE_DECK"),
+            std::env::var_os("PEITHO_EXPORT_MEASURE_OUT"),
         ) else {
-            eprintln!("Skipping pptx_measure_dump: set PEITHO_PPTX_MEASURE_DECK and PEITHO_PPTX_MEASURE_OUT");
+            eprintln!("Skipping export_measure_dump: set PEITHO_EXPORT_MEASURE_DECK and PEITHO_EXPORT_MEASURE_OUT");
             return;
         };
         let (deck, out) = (PathBuf::from(deck), PathBuf::from(out));
@@ -12123,15 +12183,15 @@ contexts:
             &test_output_root(&out, &artifacts),
             &artifacts,
             "index.html",
-            |imports| core(peitho_core::render_pptx_measure_document(imports)),
+            |imports| core(peitho_core::render_export_measure_document(imports)),
         )
         .unwrap();
         println!("Wrote {}", out.join("index.html").display());
     }
 
     // Test-only decoding of actual PNG pixels, not the PNG encoder's metadata.
-    fn pptx_raster_png_metadata(bytes: &[u8]) -> miette::Result<serde_json::Value> {
-        let pixels = PptxTestPixels::decode(bytes)?;
+    fn export_raster_png_metadata(bytes: &[u8]) -> miette::Result<serde_json::Value> {
+        let pixels = ExportTestPixels::decode(bytes)?;
         let (width, height) = (pixels.width, pixels.height);
         let samples = [
             ("top-left", 0, 0),
@@ -12148,7 +12208,7 @@ contexts:
     }
 
     #[test]
-    fn pptx_raster_alpha_samples_decode_transparency_and_opaque_rgb() {
+    fn export_raster_alpha_samples_decode_transparency_and_opaque_rgb() {
         for color in [png::ColorType::Rgba, png::ColorType::Rgb] {
             let mut bytes = Vec::new();
             let mut pixels = vec![0; 3 * 3 * color.samples()];
@@ -12167,7 +12227,7 @@ contexts:
                     .write_image_data(&pixels)
                     .unwrap();
             }
-            let metadata = pptx_raster_png_metadata(&bytes).unwrap();
+            let metadata = export_raster_png_metadata(&bytes).unwrap();
             let actual: Vec<_> = metadata["alphaSamples"]
                 .as_array()
                 .unwrap()
@@ -12186,22 +12246,22 @@ contexts:
     }
 
     // Zero-based page index in measurement order (including reveal copies).
-    // PEITHO_PPTX_MEASURE_DECK=/absolute/deck.md PEITHO_PPTX_MEASURE_PAGE=0 \
-    // PEITHO_PPTX_MEASURE_OUT=/tmp/pptx-background cargo test -p peitho \
-    // --bin peitho tests::pptx_background_dump -- --ignored --exact --nocapture
+    // PEITHO_EXPORT_MEASURE_DECK=/absolute/deck.md PEITHO_EXPORT_MEASURE_PAGE=0 \
+    // PEITHO_EXPORT_MEASURE_OUT=/tmp/export-background cargo test -p peitho \
+    // --bin peitho tests::export_background_dump -- --ignored --exact --nocapture
     #[test]
-    #[ignore = "manual Chrome background comparison; requires PEITHO_PPTX_MEASURE_DECK, PEITHO_PPTX_MEASURE_PAGE and PEITHO_PPTX_MEASURE_OUT"]
-    fn pptx_background_dump() {
+    #[ignore = "manual Chrome background comparison; requires PEITHO_EXPORT_MEASURE_DECK, PEITHO_EXPORT_MEASURE_PAGE and PEITHO_EXPORT_MEASURE_OUT"]
+    fn export_background_dump() {
         let (Some(deck), Some(page_index), Some(out)) = (
-            std::env::var_os("PEITHO_PPTX_MEASURE_DECK"),
-            std::env::var_os("PEITHO_PPTX_MEASURE_PAGE"),
-            std::env::var_os("PEITHO_PPTX_MEASURE_OUT"),
+            std::env::var_os("PEITHO_EXPORT_MEASURE_DECK"),
+            std::env::var_os("PEITHO_EXPORT_MEASURE_PAGE"),
+            std::env::var_os("PEITHO_EXPORT_MEASURE_OUT"),
         ) else {
-            eprintln!("Skipping pptx_background_dump: set PEITHO_PPTX_MEASURE_DECK, PEITHO_PPTX_MEASURE_PAGE (zero-based), and PEITHO_PPTX_MEASURE_OUT");
+            eprintln!("Skipping export_background_dump: set PEITHO_EXPORT_MEASURE_DECK, PEITHO_EXPORT_MEASURE_PAGE (zero-based), and PEITHO_EXPORT_MEASURE_OUT");
             return;
         };
         let chrome = chrome_test_util::test_chrome_path()
-            .expect("Chrome is required for pptx_background_dump");
+            .expect("Chrome is required for export_background_dump");
         let page_index: usize = page_index
             .to_str()
             .expect("page index must be UTF-8")
@@ -12213,7 +12273,7 @@ contexts:
             &test_output_root(&out, &artifacts),
             &artifacts,
             "index.html",
-            |imports| core(peitho_core::render_pptx_measure_document(imports)),
+            |imports| core(peitho_core::render_export_measure_document(imports)),
         )
         .unwrap();
         let profile = tempfile::tempdir().unwrap();
@@ -12224,13 +12284,13 @@ contexts:
             CHROME_ONE_SHOT_TIMEOUT,
             CdpExportKind::Pptx,
             |client, deadline| {
-                capture_pptx_background(client, deadline, &artifacts, &out, &url, page_index)
+                capture_export_background(client, deadline, &artifacts, &out, &url, page_index)
             },
         )
         .unwrap();
     }
 
-    fn capture_pptx_background(
+    fn capture_export_background(
         client: &mut cdp::CdpClient,
         deadline: Instant,
         artifacts: &BuildArtifacts,
@@ -12238,18 +12298,27 @@ contexts:
         url: &str,
         page_index: usize,
     ) -> miette::Result<()> {
-        let settled =
-            prepare_pptx_measurement(client, url, artifacts, deadline, CHROME_ONE_SHOT_TIMEOUT)?;
-        let measurement_json = cdp::measure_pptx(
-            settled,
-            cdp::pptx_operation_deadline(CHROME_ONE_SHOT_TIMEOUT),
+        let settled = prepare_export_measurement(
+            client,
+            url,
+            artifacts,
+            deadline,
+            CHROME_ONE_SHOT_TIMEOUT,
+            MeasuredExportKind::PowerPoint,
         )?;
-        let deadline = cdp::pptx_operation_deadline(CHROME_ONE_SHOT_TIMEOUT);
+        let measurement_json = cdp::measure_export(
+            settled,
+            cdp::export_operation_deadline(CHROME_ONE_SHOT_TIMEOUT),
+        )?;
+        let deadline = cdp::export_operation_deadline(CHROME_ONE_SHOT_TIMEOUT);
         fs::write(out.join("measurement.json"), &measurement_json).into_diagnostic()?;
-        let measurement: peitho_core::pptx::measure::PptxMeasurement =
+        let measurement: peitho_core::export::measured::measure::ExportMeasurement =
             serde_json::from_str(&measurement_json).into_diagnostic()?;
-        peitho_core::pptx::measure::validate_measurement(&artifacts.rendered, &measurement)
-            .map_err(|error| miette::miette!("{error}"))?;
+        peitho_core::export::measured::measure::validate_measurement(
+            &artifacts.rendered,
+            &measurement,
+        )
+        .map_err(|error| miette::miette!("{error}"))?;
         let page = measurement.pages.get(page_index).ok_or_else(|| {
             miette::miette!(
                 "page index {page_index} is outside the {} measured pages",
@@ -12277,7 +12346,7 @@ contexts:
             .filter(|fragment| {
                 matches!(
                     fragment.content,
-                    peitho_core::pptx::measure::MeasuredContent::Raster { .. }
+                    peitho_core::export::measured::measure::MeasuredContent::Raster { .. }
                 )
             })
             .enumerate()
@@ -12286,7 +12355,7 @@ contexts:
                 serde_json::json!({"key": page.key, "step": page.step, "fragment": fragment.id});
             let raster_json: String = client.evaluate_json(
                 &format!(
-                    "document[Symbol.for('peitho.pptx.measure')].isolateRaster({raster_identity})"
+                    "document[Symbol.for('peitho.export.measure')].isolateRaster({raster_identity})"
                 ),
                 deadline,
             )?;
@@ -12302,7 +12371,7 @@ contexts:
                 deadline,
             )?;
             fs::write(out.join(format!("raster-{index}.png")), png.as_ref()).into_diagnostic()?;
-            let png_metadata = pptx_raster_png_metadata(png.as_ref())?;
+            let png_metadata = export_raster_png_metadata(png.as_ref())?;
             println!("Raster {index} alpha: {}", png_metadata["alphaSamples"]);
             let mut metadata: serde_json::Value =
                 serde_json::from_str(&raster_json).into_diagnostic()?;
@@ -12315,7 +12384,7 @@ contexts:
             )
             .into_diagnostic()?;
             client.evaluate_json::<serde_json::Value>(
-                "document[Symbol.for('peitho.pptx.measure')].restoreRaster()",
+                "document[Symbol.for('peitho.export.measure')].restoreRaster()",
                 deadline,
             )?;
             client.set_transparent_capture_background(false, deadline)?;
@@ -12327,7 +12396,7 @@ contexts:
                     const slide = Array.from(document.querySelectorAll('section.peitho-slide')).find(node =>
                         node.getAttribute('data-slide-key') === identity.key &&
                         node.getAttribute('data-peitho-step') === String(identity.step));
-                    if (!slide) throw new Error('PptxCaptureDomError: missing page before capture');
+                    if (!slide) throw new Error('ExportCaptureDomError: missing page before capture');
                     const rect = slide.getBoundingClientRect();
                     return {{x: rect.left + scrollX, y: rect.top + scrollY, width: rect.width, height: rect.height}};
                 }})()"#), deadline)?;
@@ -12340,14 +12409,14 @@ contexts:
         let before = client.page_capture_screenshot(request, deadline)?;
         fs::write(out.join("before.png"), before).into_diagnostic()?;
         let background_json: String = client.evaluate_json(
-            &format!("document[Symbol.for('peitho.pptx.measure')].prepareBackground({identity})"),
+            &format!("document[Symbol.for('peitho.export.measure')].prepareBackground({identity})"),
             deadline,
         )?;
         fs::write(out.join("background.json"), &background_json).into_diagnostic()?;
         let background: Background = serde_json::from_str(&background_json).into_diagnostic()?;
         if before_clip != background.clip {
             return Err(miette::miette!(
-                "PPTX background clip changed: {before_clip:?} -> {:?}",
+                "export capture background clip changed: {before_clip:?} -> {:?}",
                 background.clip
             ));
         }
@@ -12363,24 +12432,26 @@ contexts:
 
     // Validate a saved measurement independently of capture.
     #[test]
-    #[ignore = "manual PPTX measurement validation; requires PEITHO_PPTX_MEASURE_DECK and PEITHO_PPTX_MEASURE_JSON"]
-    fn pptx_measure_validate() {
+    #[ignore = "manual export measurement validation; requires PEITHO_EXPORT_MEASURE_DECK and PEITHO_EXPORT_MEASURE_JSON"]
+    fn export_measure_validate() {
         let (Some(deck), Some(json)) = (
-            std::env::var_os("PEITHO_PPTX_MEASURE_DECK"),
-            std::env::var_os("PEITHO_PPTX_MEASURE_JSON"),
+            std::env::var_os("PEITHO_EXPORT_MEASURE_DECK"),
+            std::env::var_os("PEITHO_EXPORT_MEASURE_JSON"),
         ) else {
-            eprintln!("Skipping pptx_measure_validate: set PEITHO_PPTX_MEASURE_DECK and PEITHO_PPTX_MEASURE_JSON");
+            eprintln!("Skipping export_measure_validate: set PEITHO_EXPORT_MEASURE_DECK and PEITHO_EXPORT_MEASURE_JSON");
             return;
         };
         let (deck, json) = (PathBuf::from(deck), PathBuf::from(json));
         let artifacts = build_cli_artifacts(&deck, BuildTarget::Public).unwrap();
-        let measurement = serde_json::from_str::<peitho_core::pptx::measure::PptxMeasurement>(
-            &fs::read_to_string(json).unwrap(),
-        )
+        let measurement = serde_json::from_str::<
+            peitho_core::export::measured::measure::ExportMeasurement,
+        >(&fs::read_to_string(json).unwrap())
         .unwrap();
-        let validated =
-            peitho_core::pptx::measure::validate_measurement(&artifacts.rendered, &measurement)
-                .unwrap_or_else(|error| panic!("{error}"));
+        let validated = peitho_core::export::measured::measure::validate_measurement(
+            &artifacts.rendered,
+            &measurement,
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
         let pages = validated.pages().len();
         let slots: usize = validated.pages().map(|page| page.slots().len()).sum();
         let fragments: usize = validated
@@ -13408,9 +13479,11 @@ exec sleep 30
 
     #[test]
     #[ignore = "requires Chrome; measures experimental platform-font reporting"]
-    fn pptx_cdp_platform_fonts_report_actual_families() {
+    fn export_cdp_platform_fonts_report_actual_families() {
         let Some(chrome) = chrome_test_util::test_chrome_path() else {
-            eprintln!("skipping pptx_cdp_platform_fonts_report_actual_families: Chrome not found");
+            eprintln!(
+                "skipping export_cdp_platform_fonts_report_actual_families: Chrome not found"
+            );
             return;
         };
         const MISSING_FAMILY: &str = "Peitho Missing Font 776 Never Installed";

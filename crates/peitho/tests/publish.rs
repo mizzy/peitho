@@ -217,8 +217,8 @@ fn publish_rejects_measurement_annotations_anywhere_under_dist() {
             "attribute data-peitho-accepts",
         ),
         (
-            r#"<img data-peitho-pptx-raster src="image.svg">"#,
-            "attribute data-peitho-pptx-raster",
+            r#"<img data-peitho-export-raster src="image.svg">"#,
+            "attribute data-peitho-export-raster",
         ),
         ("<!--peitho-frag body:0-->body", "comment peitho-frag"),
         ("body<!--peitho-frag-->", "comment peitho-frag"),
@@ -237,7 +237,7 @@ fn publish_rejects_measurement_annotations_anywhere_under_dist() {
 
             assert_publish_rejects_annotation_at(
                 &dist,
-                &format!("distribution contains private PPTX measurement {diagnostic}:"),
+                &format!("distribution contains private export measurement {diagnostic}:"),
                 relative,
             );
         }
@@ -396,10 +396,10 @@ fn publish_accepts_measurement_source_examples_and_step_attributes() {
         dist.join("slides/000-arch-1.html"),
         concat!(
             r#"<section data-slide-key="arch-1" data-peitho-step="0">"#,
-            "<p>data-peitho-frag data-peitho-slot data-peitho-accepts data-peitho-pptx-raster</p>",
+            "<p>data-peitho-frag data-peitho-slot data-peitho-accepts data-peitho-export-raster</p>",
             "<pre><code>&lt;p data-peitho-frag=&quot;body:0&quot; ",
             "data-peitho-slot=&quot;body&quot; data-peitho-accepts=&quot;blocks&quot; ",
-            "data-peitho-pptx-raster=&quot;true&quot;&gt;&lt;/p&gt;</code></pre>",
+            "data-peitho-export-raster=&quot;true&quot;&gt;&lt;/p&gt;</code></pre>",
             "<code>&lt;!--peitho-frag body:0--&gt;body&lt;!--peitho-frag--&gt;</code>",
             "</section>"
         ),

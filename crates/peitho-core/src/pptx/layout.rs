@@ -1,14 +1,13 @@
 //! Layout XML prepared from design inputs, before entering the package scope.
 
-mod derivation;
-pub use derivation::*;
-
-use super::design::{
-    is_xml_character, BodyWrap, BulletCharacter, LayoutInput, Name, Placeholder,
+use super::master;
+use super::package::{DesignBodies, DesignXml, LayoutHandle, Package, PartWriter};
+use crate::export::measured::design::{
+    is_xml_character, BodyWrap, BulletCharacter, DesignInput, LayoutId, LayoutInput, Name,
     PlaceholderContent, PlaceholderKind, PngBytes, Rect, TextStyles, Typeface, SLIDE_NUMBER_NAME,
 };
-use super::master;
-use super::package::{MediaKind, PartWriter};
+use crate::export::measured::media::MediaKind;
+use crate::Result;
 
 pub(super) const GROUP: &str = concat!(
     "<p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>",
@@ -194,7 +193,7 @@ mod sealed {
     impl XmlValue for super::Name {}
     impl XmlValue for super::Typeface {}
     impl XmlValue for super::BulletCharacter {}
-    impl XmlValue for super::super::links::RelationshipTarget {}
+    impl XmlValue for crate::export::measured::links::RelationshipTarget {}
     impl XmlValue for super::super::package::InternalRelationshipPath {}
 }
 
@@ -216,7 +215,7 @@ impl XmlValue for BulletCharacter {
         self.get().to_string().into()
     }
 }
-impl XmlValue for super::links::RelationshipTarget {
+impl XmlValue for crate::export::measured::links::RelationshipTarget {
     fn xml_value(&self) -> std::borrow::Cow<'_, str> {
         self.as_str().into()
     }
@@ -268,6 +267,184 @@ fn escape_xml(value: &str) -> EscapedXml {
     )
 }
 
+pub(super) const NOTES_BODY_INDEX: u32 = 1;
+pub(super) const NOTES_BODY_NAME: &str = "Notes body";
+
+/// A placeholder identity and inheritance defaults, scoped by its `LayoutParts`.
+#[derive(Clone, Debug)]
+pub struct Placeholder {
+    pub(super) name: Name,
+    pub(super) index: u32,
+    pub(super) kind: PlaceholderKind,
+    pub(super) frame: Rect,
+    pub(super) text_styles: Option<TextStyles>,
+    pub(super) wrap: BodyWrap,
+}
+
+impl Placeholder {
+    /// Reference this layout placeholder from a slide with the same type/index
+    /// pairing. Titles use the schema's implicit index zero.
+    pub fn reference_xml(&self) -> String {
+        PlaceholderType::from(self.kind).reference_xml(self.index)
+    }
+
+    pub fn name(&self) -> &Name {
+        &self.name
+    }
+    pub fn index(&self) -> u32 {
+        self.index
+    }
+    pub fn kind(&self) -> PlaceholderKind {
+        self.kind
+    }
+    pub fn frame(&self) -> Rect {
+        self.frame
+    }
+    pub fn text_styles(&self) -> Option<&TextStyles> {
+        self.text_styles.as_ref()
+    }
+}
+
+/// A branded layout handle and its immutable placeholder definitions.
+pub struct LayoutParts<'package> {
+    handle: LayoutHandle<'package>,
+    placeholders: Vec<Placeholder>,
+    page_number: Option<Placeholder>,
+}
+
+impl<'package> LayoutParts<'package> {
+    pub fn handle(&self) -> LayoutHandle<'package> {
+        self.handle
+    }
+    pub fn placeholders(&self) -> &[Placeholder] {
+        &self.placeholders
+    }
+    pub fn page_number(&self) -> Option<&Placeholder> {
+        self.page_number.as_ref()
+    }
+}
+
+/// The design's first and remaining layouts, usable only inside `build`'s scope.
+/// The notes master is implicit in `Package::add_notes`.
+pub struct DesignParts<'package> {
+    first_layout: LayoutParts<'package>,
+    remaining_layouts: Vec<LayoutParts<'package>>,
+}
+
+impl<'package> DesignParts<'package> {
+    /// Reference the notes master's body placeholder from a notes slide.
+    pub fn notes_body_reference_xml(&self) -> String {
+        PlaceholderType::Body.reference_xml(NOTES_BODY_INDEX)
+    }
+
+    pub(crate) fn layout(&self, id: LayoutId) -> &LayoutParts<'package> {
+        match id.index() {
+            0 => &self.first_layout,
+            index => &self.remaining_layouts[index - 1],
+        }
+    }
+
+    pub fn first_layout(&self) -> &LayoutParts<'package> {
+        &self.first_layout
+    }
+    pub fn remaining_layouts(&self) -> &[LayoutParts<'package>] {
+        &self.remaining_layouts
+    }
+    pub fn layouts(&self) -> impl Iterator<Item = &LayoutParts<'package>> {
+        std::iter::once(&self.first_layout).chain(&self.remaining_layouts)
+    }
+}
+
+/// Register the entire design before calling a scope that adds slides or simply
+/// calls `finish()`. The package is owned, because `finish(self)` consumes it.
+///
+/// Branded design parts cannot escape their package scope:
+///
+/// ```compile_fail
+/// use peitho_core::{export::measured::design::DesignInput, pptx::test_support::build_design};
+/// fn escape(input: &DesignInput) {
+///     let _ = build_design(input, |_, parts| Ok(parts));
+/// }
+/// ```
+///
+/// ```no_run
+/// use peitho_core::{export::measured::design::DesignInput, pptx::test_support::build_design};
+/// fn escape(input: &DesignInput) {
+///     let _ = build_design(input, |_, parts| Ok(()));
+/// }
+/// ```
+///
+/// Nor can a layout from one design own a slide in another package:
+///
+/// ```compile_fail
+/// use peitho_core::{export::measured::design::DesignInput, pptx::test_support::build_design};
+/// fn foreign_layout(input: &DesignInput) {
+///     build_design(input, |_, first| {
+///         build_design(input, |mut second, second_parts| {
+///             second.add_slide(first.first_layout().handle(), |_| "<p:cSld/>");
+///             Ok(())
+///         })
+///     }).unwrap();
+/// }
+/// ```
+///
+/// ```no_run
+/// use peitho_core::{export::measured::design::DesignInput, pptx::test_support::build_design};
+/// fn foreign_layout(input: &DesignInput) {
+///     build_design(input, |_, first| {
+///         build_design(input, |mut second, second_parts| {
+///             second.add_slide(second_parts.first_layout().handle(), |_| "<p:cSld/>");
+///             Ok(())
+///         })
+///     }).unwrap();
+/// }
+/// ```
+pub(crate) fn build<T>(
+    input: &DesignInput,
+    build: impl for<'package> FnOnce(Package<'package>, DesignParts<'package>) -> Result<T>,
+) -> Result<T> {
+    let xml = DesignXml {
+        presentation_body: master::presentation(input),
+        slide_theme_body: master::theme(input.theme()),
+        notes_theme_body: master::theme(input.theme()),
+    };
+    let slide_master = master::slide_master(input);
+    let notes_master = master::notes_master(input);
+    let first = prepare(input.first_layout());
+    let remaining: Vec<_> = input.remaining_layouts().iter().map(prepare).collect();
+    let design = DesignBodies::new(
+        xml,
+        move |_| slide_master,
+        move |writer: &mut super::package::PartWriter<'_, '_>| first.body.write(writer),
+        move |_| notes_master,
+    );
+    Package::build(design, |mut package, master, first_handle| {
+        let first_layout = LayoutParts {
+            handle: first_handle,
+            placeholders: first.placeholders,
+            page_number: first.page_number,
+        };
+        let remaining_layouts = remaining
+            .into_iter()
+            .map(|layout| {
+                let handle = package.add_layout(master, |writer| layout.body.write(writer));
+                LayoutParts {
+                    handle,
+                    placeholders: layout.placeholders,
+                    page_number: layout.page_number,
+                }
+            })
+            .collect();
+        build(
+            package,
+            DesignParts {
+                first_layout,
+                remaining_layouts,
+            },
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -286,7 +463,7 @@ mod tests {
         assert_eq!(escaped.to_string(), "&lt;&amp;&quot;'&#9;&#10;&#13;&gt;");
         assert_eq!(removed, ['\u{b}', '\u{c}', '\u{fffe}', '\u{ffff}']);
         assert!(Name::new("bad\u{b}").is_err());
-        assert!(super::super::design::Typeface::new("bad\u{fffe}").is_err());
-        assert!(super::super::design::BulletCharacter::new('\u{c}').is_err());
+        assert!(crate::export::measured::design::Typeface::new("bad\u{fffe}").is_err());
+        assert!(crate::export::measured::design::BulletCharacter::new('\u{c}').is_err());
     }
 }

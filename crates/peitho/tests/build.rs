@@ -33,22 +33,22 @@ fn build_warns_for_missing_and_outside_stylesheet_imports_with_one_help_line() {
         .assert()
         .success()
         .stderr(predicate::str::contains(
-            "warning: 00-missing.css imports \"fonts/missing/index.css\", which is not a file in the output; browsers ignore it and PPTX export skips it",
+            "warning: 00-missing.css imports \"fonts/missing/index.css\", which is not a file in the output; browsers ignore it and the PowerPoint and Keynote exports skip it",
         ).count(1))
         .stderr(predicate::str::contains(
-            "warning: 00-missing.css imports \"fonts/other-missing.css\", which is not a file in the output; browsers ignore it and PPTX export skips it",
+            "warning: 00-missing.css imports \"fonts/other-missing.css\", which is not a file in the output; browsers ignore it and the PowerPoint and Keynote exports skip it",
         ).count(1))
         .stderr(predicate::str::contains(
-            "warning: 00-missing.css imports \"fonts/\", which is not a file in the output; browsers ignore it and PPTX export skips it",
+            "warning: 00-missing.css imports \"fonts/\", which is not a file in the output; browsers ignore it and the PowerPoint and Keynote exports skip it",
         ).count(1))
         .stderr(predicate::str::contains(
-            "warning: 00-x.css imports \"../shared.css\", which points outside the output; it loads only where that path is served, and PPTX export skips it",
+            "warning: 00-x.css imports \"../shared.css\", which points outside the output; it loads only where that path is served, and the PowerPoint and Keynote exports skip it",
         ).count(1))
         .stderr(predicate::str::contains(
             "help: relative @import URLs resolve against the output root, where fonts: assets are copied to fonts/",
         ).count(1))
         .stderr(predicate::str::contains(concat!(
-            "warning: 00-x.css imports \"../shared.css\", which points outside the output; it loads only where that path is served, and PPTX export skips it\n",
+            "warning: 00-x.css imports \"../shared.css\", which points outside the output; it loads only where that path is served, and the PowerPoint and Keynote exports skip it\n",
             "help: relative @import URLs resolve against the output root, where fonts: assets are copied to fonts/\n",
         )));
     let css = fs::read_to_string(dir.path().join("dist/peitho.css")).unwrap();

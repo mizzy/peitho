@@ -14,7 +14,7 @@ mod keyx_package;
 #[path = "util/keyx_schema.rs"]
 mod schema;
 #[allow(clippy::result_large_err)]
-#[path = "../../peitho-core/tests/support/pptx_measure.rs"]
+#[path = "../../peitho-core/tests/support/export_measure.rs"]
 mod source_support;
 
 use keyx_package::KeyxPackage;
@@ -239,9 +239,8 @@ fn export_keyx_import_warnings_use_the_shared_seam_and_preserve_pptx_bytes() {
             let stderr = String::from_utf8_lossy(&result.stderr);
             util::remove_retained_workspace_if_failed(&result);
             assert!(!result.status.success());
-            let label = if format == "keyx" { "Keynote" } else { "PPTX" };
             let expected = format!(
-                "warning: theme.css imports {url:?}, {explanation} {label} export skips it"
+                "warning: theme.css imports {url:?}, {explanation} the PowerPoint and Keynote exports skip it"
             );
             assert_eq!(
                 stderr
@@ -266,7 +265,7 @@ mod cli_fixtures;
 #[test]
 fn keyx_checker_uses_layout_picture_slot_and_rejects_other_slot_tags() -> Result<(), Box<dyn Error>>
 {
-    use peitho_core::pptx::{
+    use peitho_core::export::measured::{
         capture::CapturePlan, design::Typeface, measure::validate_measurement,
         test_support::CapturePlanTestExt, ImageBytes,
     };
@@ -430,9 +429,78 @@ fn keyx_schema_export_fixture_matrix() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+#[ignore = "requires real Chrome and the authenticated Apple schema cache"]
+fn export_keyx_hides_empty_clip_path_heading() -> Result<(), Box<dyn Error>> {
+    use assert_cmd::Command;
+    use predicates::prelude::*;
+    let chrome = util::test_chrome_path().expect("Chrome is required for clip-path heading test");
+    let dir = util::clip_path_heading_deck();
+    Command::cargo_bin("peitho")?
+        .current_dir(dir.path())
+        .env("PEITHO_CHROME_PATH", chrome)
+        .env("NO_COLOR", "1")
+        .args(["export", "keyx"])
+        .assert()
+        .success()
+        .stdout("exported 1 slide(s) to deck.keyx\n")
+        .stderr(predicate::str::contains(
+            "note: slide 'hidden-section-title' step 0, slot 'title', fragment 'title:0' at source line 1: content is hidden by the layout's CSS and was not exported",
+        ).count(1));
+    let package = KeyxPackage::read(&std::fs::read(dir.path().join("deck.keyx"))?)?;
+    package.validate_emitted_with_picture_slot(&schema::load_pinned()?, None)?;
+    assert_eq!(package.slide_count(), 1);
+    assert_eq!(package.plain_text()?, ["Visible body."]);
+    let layout = package.layout_named("title-body-code")?;
+    for owner in [&package.main["slides"][0], layout] {
+        assert!(owner["contents"].as_array().unwrap().iter().all(|item| {
+            let info = &item["placeholder_info"];
+            info["defined"]["kind"] != "title" && info["tagged"] != "title"
+        }));
+    }
+    assert!(!package.main.to_string().contains("Hidden section title"));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires real Chrome and the authenticated Apple schema cache"]
+fn export_keyx_rasterizes_non_stacked_paragraphs() -> Result<(), Box<dyn Error>> {
+    use assert_cmd::Command;
+    use predicates::prelude::*;
+    use std::fs;
+    let chrome = util::test_chrome_path().expect("Chrome is required for paragraph fallback test");
+    let dir = util::non_stacked_paragraph_deck();
+    Command::cargo_bin("peitho")?
+        .current_dir(dir.path())
+        .env("PEITHO_CHROME_PATH", chrome)
+        .env("NO_COLOR", "1")
+        .args(["export", "keyx"])
+        .assert()
+        .success()
+        .stdout("exported 1 slide(s) to deck.keyx\n")
+        .stderr(predicate::str::contains(
+            "note: slide 'two-column-list' step 0, slot 'body', fragment 'body:0' at source line 3: content was exported as an image because its paragraphs are not vertically stacked in source order",
+        ).count(1));
+    let package = KeyxPackage::read(&fs::read(dir.path().join("deck.keyx"))?)?;
+    package.validate_emitted_with_picture_slot(&schema::load_pinned()?, None)?;
+    assert_eq!(package.slide_count(), 1);
+    let pictures: Vec<_> = package.main["slides"][0]["contents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["object"].get("image"))
+        .collect();
+    assert_eq!(pictures.len(), 1);
+    assert_eq!(pictures[0]["description"], "one\ntwo\nthree\nfour");
+    assert_eq!(package.plain_text()?, ["Two-column list"]);
+    Ok(())
+}
+
+#[test]
 fn keyx_totality_and_diagnostics() -> Result<(), Box<dyn Error>> {
+    use peitho_core::export::measured::{
+        capture::DiagnosticSeverity, measure::MeasurementLocation,
+    };
     use peitho_core::keyx::{AutomaticNumberingLostReason, KeynoteDiagnosticKind, KeyxDiagnostic};
-    use peitho_core::pptx::{capture::DiagnosticSeverity, measure::MeasurementLocation};
     let fixture = fixtures::totality_fixture()?;
     let output = peitho_core::keyx::build(&fixture.images)?;
     let package = KeyxPackage::read(&output.bytes)?;
@@ -750,8 +818,8 @@ fn keyx_accounting_detects_dropped_fragments_independently() -> Result<(), Box<d
         !matches!(
             fact,
             peitho_core::keyx::KeyxDiagnostic::Shared(
-                peitho_core::pptx::capture::CaptureDiagnostic {
-                    kind: peitho_core::pptx::capture::DiagnosticKind::HiddenFragment,
+                peitho_core::export::measured::capture::CaptureDiagnostic {
+                    kind: peitho_core::export::measured::capture::DiagnosticKind::HiddenFragment,
                     ..
                 }
             )
@@ -776,7 +844,7 @@ fn keyx_accounting_detects_dropped_fragments_independently() -> Result<(), Box<d
 
 #[test]
 fn keyx_reveal_pages() -> Result<(), Box<dyn Error>> {
-    use peitho_core::pptx::layout::{PageNumberContent, SlotGeometry};
+    use peitho_core::export::measured::layout::{PageNumberContent, SlotGeometry};
     use serde_json::Value;
 
     fn texts(slide: &Value) -> Vec<String> {
@@ -894,7 +962,7 @@ fn keyx_reveal_pages() -> Result<(), Box<dyn Error>> {
         let records: Value = serde_json::from_str(
             fixture
                 .document
-                .split_once("id=\"peitho-pptx-pages\">")
+                .split_once("id=\"peitho-export-pages\">")
                 .unwrap()
                 .1
                 .split_once("</script>")
@@ -1399,7 +1467,7 @@ fn keyx_number_override_probes_preserve_slides_1_through_222() -> Result<(), Box
 #[test]
 fn keyx_page_numbers() -> Result<(), Box<dyn Error>> {
     use fixtures::NumberForm;
-    use peitho_core::pptx::layout::PageNumberContent;
+    use peitho_core::export::measured::layout::PageNumberContent;
     let schemas = schema::load_pinned()?;
     for (form, expected) in [
         (NumberForm::Current, [Some("1"), None, Some("3")]),
@@ -1750,7 +1818,7 @@ fn keyx_number_separator_split_is_total_and_keeps_all_empty_paragraphs(
 #[test]
 fn keyx_page_numbers_keep_missing_measurement_warning_and_background() -> Result<(), Box<dyn Error>>
 {
-    use peitho_core::pptx::{capture::DiagnosticKind, measure::MeasurementLocation};
+    use peitho_core::export::measured::{capture::DiagnosticKind, measure::MeasurementLocation};
     for (form, pages) in [
         (fixtures::NumberForm::Missing, 1),
         (fixtures::NumberForm::AllMissing, 2),
@@ -1858,8 +1926,8 @@ fn keyx_automatic_number_merges_run_and_paragraph_overrides_into_its_preset(
 fn keyx_page_number_diagnostics_are_located_and_only_describe_new_losses(
 ) -> Result<(), Box<dyn Error>> {
     use peitho_core::{
+        export::measured::measure::MeasurementLocation,
         keyx::test_support::{AutomaticNumberingLostReason, KeynoteDiagnosticKind},
-        pptx::measure::MeasurementLocation,
     };
     for steps in [false, true] {
         for form in [
@@ -1902,7 +1970,7 @@ fn keyx_page_number_diagnostics_are_located_and_only_describe_new_losses(
                     assert_eq!(fact.location(), &MeasurementLocation::Deck);
                     assert_eq!(
                         fact.severity(),
-                        peitho_core::pptx::capture::DiagnosticSeverity::Note
+                        peitho_core::export::measured::capture::DiagnosticSeverity::Note
                     );
                     assert_eq!(
                         fact.kind(),
@@ -2402,7 +2470,7 @@ fn keyx_backgrounds() -> Result<(), Box<dyn Error>> {
     assert!(derived[2].background().is_some());
     assert!(derived[3].background().is_none());
     for (index, page) in derived.iter().enumerate() {
-        use peitho_core::pptx::measure::DecorationOwnership;
+        use peitho_core::export::measured::measure::DecorationOwnership;
 
         let native_fill = page.slots()[1].text_fragments().next().unwrap();
         assert_eq!(
@@ -3329,10 +3397,10 @@ fn keyx_asymmetric_crop_has_literal_geometry() -> Result<(), Box<dyn Error>> {
 
 fn assert_derived_pictures(
     package: &KeyxPackage,
-    derived: &peitho_core::pptx::layout::DerivedLayouts,
+    derived: &peitho_core::export::measured::layout::DerivedLayouts,
 ) -> Result<(), Box<dyn Error>> {
     assert_eq!(package.slide_count(), derived.pages().len());
-    use peitho_core::pptx::{
+    use peitho_core::export::measured::{
         design::Rect,
         layout::{ContentOverrides, PicturePlacement},
     };
@@ -5197,8 +5265,8 @@ fn keyx_task9_table_right_indent_probe() -> Result<(), Box<dyn Error>> {
 fn keyx_table_padding_is_reported_once_per_cell_across_reveal_steps() -> Result<(), Box<dyn Error>>
 {
     use peitho_core::{
+        export::measured::measure::MeasurementLocation,
         keyx::test_support::{CellSide, KeynoteDiagnosticKind},
-        pptx::measure::MeasurementLocation,
     };
 
     let output = fixtures::table_steps_package()?;
@@ -5251,8 +5319,8 @@ fn keyx_table_padding_is_reported_once_per_cell_across_reveal_steps() -> Result<
 #[test]
 fn keyx_table_padding_emits_keynote_only_facts() -> Result<(), Box<dyn Error>> {
     use peitho_core::{
+        export::measured::{capture::DiagnosticSeverity, measure::MeasurementLocation},
         keyx::test_support::{CellSide, KeynoteDiagnosticKind},
-        pptx::{capture::DiagnosticSeverity, measure::MeasurementLocation},
     };
     let output = fixtures::tables_package()?;
     assert_eq!(output.keynote_diagnostics.len(), 8);
@@ -5615,9 +5683,9 @@ fn keyx_tables_reject_inexpressible_cell_text_and_preserve_raster_classification
             .diagnostics
             .iter()
             .filter_map(|d| match d.kind {
-                peitho_core::pptx::capture::DiagnosticKind::RasterizedTable { reason } => {
-                    Some(reason)
-                }
+                peitho_core::export::measured::capture::DiagnosticKind::RasterizedTable {
+                    reason,
+                } => Some(reason),
                 _ => None,
             })
             .collect::<Vec<_>>();
@@ -5969,7 +6037,7 @@ fn keyx_table_checker_rejects_mutations() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn keyx_links() -> Result<(), Box<dyn Error>> {
-    use peitho_core::pptx::{
+    use peitho_core::export::measured::{
         capture::{DiagnosticKind, DiagnosticSeverity},
         links::PlainTextReason,
         measure::MeasurementLocation,
@@ -6103,7 +6171,7 @@ fn keyx_links_reject_malformed_absolute_urls() -> Result<(), Box<dyn Error>> {
                 .expect_err("malformed URL passed the checked measurement boundary");
             assert!(
                 error
-                    .downcast_ref::<peitho_core::pptx::measure::InvalidMeasurement>()
+                    .downcast_ref::<peitho_core::export::measured::measure::InvalidMeasurement>()
                     .is_some(),
                 "{error}"
             );
@@ -6119,7 +6187,7 @@ fn keyx_links_reject_malformed_absolute_urls() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn keyx_list_plain_text_links_keep_shared_notes() -> Result<(), Box<dyn Error>> {
-    use peitho_core::pptx::{
+    use peitho_core::export::measured::{
         capture::{DiagnosticKind, DiagnosticSeverity},
         links::PlainTextReason,
         measure::MeasurementLocation,
@@ -6427,7 +6495,7 @@ fn keyx_lists_only_write_starts_that_keynote_cannot_count() -> Result<(), Box<dy
 #[test]
 fn keyx_lists() -> Result<(), Box<dyn Error>> {
     use keyx_package::ListLabel::{Bullet, NoLabel, Number};
-    use peitho_core::pptx::capture::DiagnosticKind;
+    use peitho_core::export::measured::capture::DiagnosticKind;
     let output = fixtures::lists_package()?;
     let package = KeyxPackage::read(&output.bytes)?;
     package.validate_emitted(&schema::load_pinned()?)?;
@@ -9276,7 +9344,7 @@ fn keyx_round1_measurement_probes() -> Result<(), Box<dyn Error>> {
 #[test]
 fn keyx_layout_binding() -> Result<(), Box<dyn Error>> {
     use keyx_package::PlaceholderKind::{DefinedBody, DefinedTitle, Tagged};
-    use peitho_core::pptx::capture::DiagnosticKind;
+    use peitho_core::export::measured::capture::DiagnosticKind;
 
     let images = fixtures::layout_binding_images()?;
     let output = fixtures::layout_binding_package_from(&images)?;

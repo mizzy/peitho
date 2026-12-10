@@ -1,0 +1,7 @@
+{
+  "sourceFile": "pptxMeasure.ts",
+  "entryPoint": "measurePptx",
+  "pagesId": "peitho-pptx-pages",
+  "context": "PPTX",
+  "measuredAttribute": "data-peitho-pptx-measured"
+}

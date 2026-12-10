@@ -75,7 +75,7 @@ impl LabelStyle {
 /// This function performs no I/O and always obtains severity labels from the
 /// same style as the CLI's other diagnostics.
 pub fn render_pptx_diagnostic(
-    diagnostic: &peitho_core::pptx::capture::CaptureDiagnostic,
+    diagnostic: &peitho_core::export::measured::capture::CaptureDiagnostic,
     style: LabelStyle,
 ) -> String {
     render_shared_diagnostic(diagnostic, ExportFormat::PowerPoint, style)
@@ -102,11 +102,11 @@ pub fn render_keyx_diagnostic(
     diagnostic: &peitho_core::keyx::KeyxDiagnostic,
     style: LabelStyle,
 ) -> String {
+    use peitho_core::export::measured::capture::DiagnosticSeverity;
     use peitho_core::keyx::{
         format_diagnostic_points, AutomaticNumberingLostReason, CellSide, KeynoteDiagnosticKind,
         KeyxDiagnostic,
     };
-    use peitho_core::pptx::capture::DiagnosticSeverity;
     match diagnostic {
         KeyxDiagnostic::Shared(fact) => {
             render_shared_diagnostic(fact, ExportFormat::Keynote, style)
@@ -163,13 +163,13 @@ pub fn render_keyx_diagnostic(
 }
 
 fn render_shared_diagnostic(
-    diagnostic: &peitho_core::pptx::capture::CaptureDiagnostic,
+    diagnostic: &peitho_core::export::measured::capture::CaptureDiagnostic,
     format: ExportFormat,
     style: LabelStyle,
 ) -> String {
-    use peitho_core::pptx::capture::{DiagnosticKind, DiagnosticSeverity, FontScript};
-    use peitho_core::pptx::links::PlainTextReason;
-    use peitho_core::pptx::measure::{FragmentRasterReason, TableRasterReason};
+    use peitho_core::export::measured::capture::{DiagnosticKind, DiagnosticSeverity, FontScript};
+    use peitho_core::export::measured::links::PlainTextReason;
+    use peitho_core::export::measured::measure::{FragmentRasterReason, TableRasterReason};
     let label = match diagnostic.severity() {
         DiagnosticSeverity::Note => style.note(),
         DiagnosticSeverity::Warning => style.warning(),
@@ -226,8 +226,8 @@ fn render_shared_diagnostic(
         },
         DiagnosticKind::HiddenFragment => "content is hidden by the layout's CSS and was not exported".into(),
         DiagnosticKind::Decoration { kind, detail } => {
-            use peitho_core::pptx::capture::PptxDecorationKind;
-            let mut message = if *kind == PptxDecorationKind::ClipText {
+            use peitho_core::export::measured::capture::ExportDecorationKind;
+            let mut message = if *kind == ExportDecorationKind::ClipText {
                 match format {
                     ExportFormat::PowerPoint => "gradient text remains in the background; editing the text in PowerPoint will not change its visible ink",
                     ExportFormat::Keynote => "gradient text ink was written into the captured background image",
@@ -290,34 +290,36 @@ fn render_shared_diagnostic(
     format!("{label}{}: {message}", diagnostic.location)
 }
 
-fn decoration_name(kind: peitho_core::pptx::capture::PptxDecorationKind) -> &'static str {
-    use peitho_core::pptx::capture::PptxDecorationKind;
+fn decoration_name(
+    kind: peitho_core::export::measured::capture::ExportDecorationKind,
+) -> &'static str {
+    use peitho_core::export::measured::capture::ExportDecorationKind;
     match kind {
-        PptxDecorationKind::Gradient => "in-content gradient",
-        PptxDecorationKind::Shadow => "in-content shadow",
-        PptxDecorationKind::Image => "in-content background image",
-        PptxDecorationKind::Border => "in-content border",
-        PptxDecorationKind::Radius => "in-content corner radius",
-        PptxDecorationKind::Fill => "in-content fill",
-        PptxDecorationKind::Generated => "generated content",
-        PptxDecorationKind::Outline => "in-content outline",
-        PptxDecorationKind::Filter => "in-content filter",
-        PptxDecorationKind::BackdropFilter => "in-content backdrop filter",
-        PptxDecorationKind::MixBlendMode => "in-content blend mode",
-        PptxDecorationKind::ListImage => "list marker image",
-        PptxDecorationKind::PageNumberDecoration => "page-number decoration",
-        PptxDecorationKind::ClipText => "gradient text",
-        PptxDecorationKind::GeneratedDecoration => "generated decoration",
-        PptxDecorationKind::JoiningDecoration => "joined-fragment decoration",
-        PptxDecorationKind::BorderImage => "in-content border image",
+        ExportDecorationKind::Gradient => "in-content gradient",
+        ExportDecorationKind::Shadow => "in-content shadow",
+        ExportDecorationKind::Image => "in-content background image",
+        ExportDecorationKind::Border => "in-content border",
+        ExportDecorationKind::Radius => "in-content corner radius",
+        ExportDecorationKind::Fill => "in-content fill",
+        ExportDecorationKind::Generated => "generated content",
+        ExportDecorationKind::Outline => "in-content outline",
+        ExportDecorationKind::Filter => "in-content filter",
+        ExportDecorationKind::BackdropFilter => "in-content backdrop filter",
+        ExportDecorationKind::MixBlendMode => "in-content blend mode",
+        ExportDecorationKind::ListImage => "list marker image",
+        ExportDecorationKind::PageNumberDecoration => "page-number decoration",
+        ExportDecorationKind::ClipText => "gradient text",
+        ExportDecorationKind::GeneratedDecoration => "generated decoration",
+        ExportDecorationKind::JoiningDecoration => "joined-fragment decoration",
+        ExportDecorationKind::BorderImage => "in-content border image",
     }
 }
 
 fn fragment_raster_reason(
-    reason: &peitho_core::pptx::measure::FragmentRasterReason,
+    reason: &peitho_core::export::measured::measure::FragmentRasterReason,
     format: ExportFormat,
 ) -> String {
-    use peitho_core::pptx::measure::FragmentRasterReason;
+    use peitho_core::export::measured::measure::FragmentRasterReason;
     match reason {
         FragmentRasterReason::EmbeddedElement { tag } => {
             format!("it contains an embedded <{tag}> element")
@@ -346,6 +348,9 @@ fn fragment_raster_reason(
             "its text is directly inside a flex or grid container".into()
         }
         FragmentRasterReason::MultiColumn => "its text uses multiple CSS columns".into(),
+        FragmentRasterReason::NonStackedParagraphs => {
+            "its paragraphs are not vertically stacked in source order".into()
+        }
         FragmentRasterReason::InlineMidLineWrap => {
             "an inline fragment starts mid-line and wraps".into()
         }
@@ -398,9 +403,9 @@ mod tests {
 
     #[test]
     fn shared_diagnostic_strings_pin_every_variant_for_both_formats() {
-        use peitho_core::pptx::{
+        use peitho_core::export::measured::{
             capture::{
-                CaptureDiagnostic, DiagnosticKind, FontScript, FontVariant, PptxDecorationKind,
+                CaptureDiagnostic, DiagnosticKind, ExportDecorationKind, FontScript, FontVariant,
             },
             design::Typeface,
             links::PlainTextReason,
@@ -534,6 +539,15 @@ mod tests {
                     "the whole slot was exported as one image because fragment 'body:1': its text uses multiple CSS columns",
                 ),
             )],
+            FragmentRasterReason::NonStackedParagraphs => vec![(
+                FragmentRasterReason::NonStackedParagraphs,
+                (
+                    "content was exported as an image because its paragraphs are not vertically stacked in source order",
+                    "content was exported as an image because its paragraphs are not vertically stacked in source order",
+                    "the whole slot was exported as one image because fragment 'body:1': its paragraphs are not vertically stacked in source order",
+                    "the whole slot was exported as one image because fragment 'body:1': its paragraphs are not vertically stacked in source order",
+                ),
+            )],
             FragmentRasterReason::InlineMidLineWrap => vec![(
                 FragmentRasterReason::InlineMidLineWrap,
                 (
@@ -652,9 +666,9 @@ mod tests {
                 ),
             )],
         };
-        let decorations = exhaustive! { PptxDecorationKind;
-            PptxDecorationKind::Gradient => vec![(
-                PptxDecorationKind::Gradient,
+        let decorations = exhaustive! { ExportDecorationKind;
+            ExportDecorationKind::Gradient => vec![(
+                ExportDecorationKind::Gradient,
                 (
                     "in-content gradient remains in the background",
                     "in-content gradient remains in the background",
@@ -662,8 +676,8 @@ mod tests {
                     "in-content gradient remains in the background: paint detail",
                 ),
             )],
-            PptxDecorationKind::Shadow => vec![(
-                PptxDecorationKind::Shadow,
+            ExportDecorationKind::Shadow => vec![(
+                ExportDecorationKind::Shadow,
                 (
                     "in-content shadow remains in the background",
                     "in-content shadow remains in the background",
@@ -671,8 +685,8 @@ mod tests {
                     "in-content shadow remains in the background: paint detail",
                 ),
             )],
-            PptxDecorationKind::Image => vec![(
-                PptxDecorationKind::Image,
+            ExportDecorationKind::Image => vec![(
+                ExportDecorationKind::Image,
                 (
                     "in-content background image remains in the background",
                     "in-content background image remains in the background",
@@ -680,8 +694,8 @@ mod tests {
                     "in-content background image remains in the background: paint detail",
                 ),
             )],
-            PptxDecorationKind::Border => vec![(
-                PptxDecorationKind::Border,
+            ExportDecorationKind::Border => vec![(
+                ExportDecorationKind::Border,
                 (
                     "in-content border remains in the background",
                     "in-content border remains in the background",
@@ -689,8 +703,8 @@ mod tests {
                     "in-content border remains in the background: paint detail",
                 ),
             )],
-            PptxDecorationKind::Radius => vec![(
-                PptxDecorationKind::Radius,
+            ExportDecorationKind::Radius => vec![(
+                ExportDecorationKind::Radius,
                 (
                     "in-content corner radius remains in the background",
                     "in-content corner radius remains in the background",
@@ -698,8 +712,8 @@ mod tests {
                     "in-content corner radius remains in the background: paint detail",
                 ),
             )],
-            PptxDecorationKind::Fill => vec![(
-                PptxDecorationKind::Fill,
+            ExportDecorationKind::Fill => vec![(
+                ExportDecorationKind::Fill,
                 (
                     "in-content fill remains in the background",
                     "in-content fill remains in the background",
@@ -707,8 +721,8 @@ mod tests {
                     "in-content fill remains in the background: paint detail",
                 ),
             )],
-            PptxDecorationKind::Generated => vec![(
-                PptxDecorationKind::Generated,
+            ExportDecorationKind::Generated => vec![(
+                ExportDecorationKind::Generated,
                 (
                     "generated content remains in the background",
                     "generated content remains in the background",
@@ -716,8 +730,8 @@ mod tests {
                     "generated content remains in the background: paint detail",
                 ),
             )],
-            PptxDecorationKind::Outline => vec![(
-                PptxDecorationKind::Outline,
+            ExportDecorationKind::Outline => vec![(
+                ExportDecorationKind::Outline,
                 (
                     "in-content outline remains in the background",
                     "in-content outline remains in the background",
@@ -725,8 +739,8 @@ mod tests {
                     "in-content outline remains in the background: paint detail",
                 ),
             )],
-            PptxDecorationKind::Filter => vec![(
-                PptxDecorationKind::Filter,
+            ExportDecorationKind::Filter => vec![(
+                ExportDecorationKind::Filter,
                 (
                     "in-content filter remains in the background",
                     "in-content filter remains in the background",
@@ -734,8 +748,8 @@ mod tests {
                     "in-content filter remains in the background: paint detail",
                 ),
             )],
-            PptxDecorationKind::BackdropFilter => vec![(
-                PptxDecorationKind::BackdropFilter,
+            ExportDecorationKind::BackdropFilter => vec![(
+                ExportDecorationKind::BackdropFilter,
                 (
                     "in-content backdrop filter remains in the background",
                     "in-content backdrop filter remains in the background",
@@ -743,8 +757,8 @@ mod tests {
                     "in-content backdrop filter remains in the background: paint detail",
                 ),
             )],
-            PptxDecorationKind::MixBlendMode => vec![(
-                PptxDecorationKind::MixBlendMode,
+            ExportDecorationKind::MixBlendMode => vec![(
+                ExportDecorationKind::MixBlendMode,
                 (
                     "in-content blend mode remains in the background",
                     "in-content blend mode remains in the background",
@@ -752,8 +766,8 @@ mod tests {
                     "in-content blend mode remains in the background: paint detail",
                 ),
             )],
-            PptxDecorationKind::ListImage => vec![(
-                PptxDecorationKind::ListImage,
+            ExportDecorationKind::ListImage => vec![(
+                ExportDecorationKind::ListImage,
                 (
                     "list marker image remains in the background",
                     "list marker image remains in the background",
@@ -761,8 +775,8 @@ mod tests {
                     "list marker image remains in the background: paint detail",
                 ),
             )],
-            PptxDecorationKind::PageNumberDecoration => vec![(
-                PptxDecorationKind::PageNumberDecoration,
+            ExportDecorationKind::PageNumberDecoration => vec![(
+                ExportDecorationKind::PageNumberDecoration,
                 (
                     "page-number decoration remains in the background",
                     "page-number decoration remains in the background",
@@ -770,8 +784,8 @@ mod tests {
                     "page-number decoration remains in the background: paint detail",
                 ),
             )],
-            PptxDecorationKind::ClipText => vec![(
-                PptxDecorationKind::ClipText,
+            ExportDecorationKind::ClipText => vec![(
+                ExportDecorationKind::ClipText,
                 (
                     "gradient text remains in the background; editing the text in PowerPoint will not change its visible ink",
                     "gradient text ink was written into the captured background image",
@@ -779,8 +793,8 @@ mod tests {
                     "gradient text ink was written into the captured background image: paint detail",
                 ),
             )],
-            PptxDecorationKind::GeneratedDecoration => vec![(
-                PptxDecorationKind::GeneratedDecoration,
+            ExportDecorationKind::GeneratedDecoration => vec![(
+                ExportDecorationKind::GeneratedDecoration,
                 (
                     "generated decoration remains in the background",
                     "generated decoration remains in the background",
@@ -788,8 +802,8 @@ mod tests {
                     "generated decoration remains in the background: paint detail",
                 ),
             )],
-            PptxDecorationKind::JoiningDecoration => vec![(
-                PptxDecorationKind::JoiningDecoration,
+            ExportDecorationKind::JoiningDecoration => vec![(
+                ExportDecorationKind::JoiningDecoration,
                 (
                     "joined-fragment decoration remains in the background",
                     "joined-fragment decoration remains in the background",
@@ -797,8 +811,8 @@ mod tests {
                     "joined-fragment decoration remains in the background: paint detail",
                 ),
             )],
-            PptxDecorationKind::BorderImage => vec![(
-                PptxDecorationKind::BorderImage,
+            ExportDecorationKind::BorderImage => vec![(
+                ExportDecorationKind::BorderImage,
                 (
                     "in-content border image remains in the background",
                     "in-content border image remains in the background",
@@ -989,11 +1003,11 @@ mod tests {
 
     #[test]
     fn legacy_css_clipped_picture_keeps_main_terminal_note() {
-        let diagnostic = peitho_core::pptx::capture::CaptureDiagnostic {
-            location: peitho_core::pptx::measure::MeasurementLocation::Deck,
-            kind: peitho_core::pptx::capture::DiagnosticKind::RasterizedFragment {
+        let diagnostic = peitho_core::export::measured::capture::CaptureDiagnostic {
+            location: peitho_core::export::measured::measure::MeasurementLocation::Deck,
+            kind: peitho_core::export::measured::capture::DiagnosticKind::RasterizedFragment {
                 reason: Some(
-                    peitho_core::pptx::measure::FragmentRasterReason::UnsupportedPicturePainting,
+                    peitho_core::export::measured::measure::FragmentRasterReason::UnsupportedPicturePainting,
                 ),
             },
         };
@@ -1005,7 +1019,7 @@ mod tests {
 
     #[test]
     fn rasterized_table_notes_report_the_typed_cause_once() {
-        use peitho_core::pptx::{
+        use peitho_core::export::measured::{
             capture::{CaptureDiagnostic, DiagnosticKind},
             measure::{MeasurementLocation, TableRasterReason},
         };
@@ -1046,7 +1060,7 @@ mod tests {
 
     #[test]
     fn pptx_unfilled_slot_note_names_the_layout_and_slot() {
-        use peitho_core::pptx::{
+        use peitho_core::export::measured::{
             capture::{CaptureDiagnostic, DiagnosticKind},
             measure::MeasurementLocation,
         };
@@ -1065,14 +1079,14 @@ mod tests {
 
     #[test]
     fn pptx_decoration_details_escape_terminal_controls() {
-        use peitho_core::pptx::{
-            capture::{CaptureDiagnostic, DiagnosticKind, PptxDecorationKind},
+        use peitho_core::export::measured::{
+            capture::{CaptureDiagnostic, DiagnosticKind, ExportDecorationKind},
             measure::MeasurementLocation,
         };
         let diagnostic = CaptureDiagnostic {
             location: MeasurementLocation::Deck,
             kind: DiagnosticKind::Decoration {
-                kind: PptxDecorationKind::Gradient,
+                kind: ExportDecorationKind::Gradient,
                 detail: Some("page\n\r\t\0\x1b[31m\u{7f}\u{85}".into()),
             },
         };
@@ -1086,7 +1100,7 @@ mod tests {
 
     #[test]
     fn pptx_missing_page_number_warning_describes_all_affected_pages() {
-        use peitho_core::pptx::{
+        use peitho_core::export::measured::{
             capture::{CaptureDiagnostic, DiagnosticKind},
             measure::MeasurementLocation,
         };
@@ -1109,9 +1123,9 @@ mod tests {
 
     #[test]
     fn pptx_renderer_covers_every_diagnostic_kind() {
-        use peitho_core::pptx::{
+        use peitho_core::export::measured::{
             capture::{
-                CaptureDiagnostic, DiagnosticKind, FontScript, FontVariant, PptxDecorationKind,
+                CaptureDiagnostic, DiagnosticKind, ExportDecorationKind, FontScript, FontVariant,
             },
             design::Typeface,
             links::PlainTextReason,
@@ -1128,9 +1142,9 @@ mod tests {
         let cases = [
             (DiagnosticKind::NetworkIdleTimeout { budget: std::time::Duration::from_secs(20), in_flight_urls: vec!["https://example.test/pending".into()] }, false, "PPTX network activity did not stop within 20 seconds; in-flight URLs: \"https://example.test/pending\"; continuing with page measurement"),
             (DiagnosticKind::RasterizedFragment { reason: None }, false, "rasterized"),
-            (DiagnosticKind::RasterizedTable { reason: peitho_core::pptx::measure::TableRasterReason::NonTilingCells }, false, "table was exported as an image because its cells do not tile the table box"),
-            (DiagnosticKind::Decoration { kind: PptxDecorationKind::Shadow, detail: Some("paint detail".into()) }, false, "shadow remains in the background: paint detail"),
-            (DiagnosticKind::Decoration { kind: PptxDecorationKind::ClipText, detail: None }, false, "editing the text in PowerPoint"),
+            (DiagnosticKind::RasterizedTable { reason: peitho_core::export::measured::measure::TableRasterReason::NonTilingCells }, false, "table was exported as an image because its cells do not tile the table box"),
+            (DiagnosticKind::Decoration { kind: ExportDecorationKind::Shadow, detail: Some("paint detail".into()) }, false, "shadow remains in the background: paint detail"),
+            (DiagnosticKind::Decoration { kind: ExportDecorationKind::ClipText, detail: None }, false, "editing the text in PowerPoint"),
             (DiagnosticKind::PlainTextLink { href: "#local".into(), reason: PlainTextReason::Relative }, false, "link \"#local\" is kept as plain text"),
             (DiagnosticKind::PlainTextLink { href: "javascript:alert(1)".into(), reason: PlainTextReason::UnsupportedScheme }, false, "link \"javascript:alert(1)\" uses a scheme a pptx hyperlink does not support and is kept as plain text"),
             (DiagnosticKind::FontFallback { css_family: "Brand, serif".into(), script: FontScript::EastAsian, variant: FontVariant::default(), selected: actual.clone(), others: vec![fallback.clone()] }, false, "East Asian font probe normal 400 for \"Brand, serif\" resolves to \"Actual\"; other glyphs use \"Fallback\"; per-glyph fallback fonts are not written to the pptx; PowerPoint will use the written family there"),
@@ -1169,7 +1183,7 @@ mod tests {
 
     #[test]
     fn pptx_diagnostics_render_severity_through_label_style() {
-        use peitho_core::pptx::{
+        use peitho_core::export::measured::{
             capture::{CaptureDiagnostic, DiagnosticKind},
             measure::MeasurementLocation,
         };
@@ -1213,7 +1227,7 @@ mod tests {
 
     #[test]
     fn pptx_emission_notes_use_the_existing_label_renderer() {
-        use peitho_core::pptx::{
+        use peitho_core::export::measured::{
             capture::{CaptureDiagnostic, DiagnosticKind},
             measure::MeasurementLocation,
         };
@@ -1244,7 +1258,7 @@ mod tests {
                 kind,
             };
             let mut diagnostics = vec![diagnostic];
-            peitho_core::pptx::test_support::deduplicate_diagnostics(&mut diagnostics);
+            peitho_core::export::measured::test_support::deduplicate_diagnostics(&mut diagnostics);
             assert_eq!(diagnostics.len(), 1);
             for style in [LabelStyle::PLAIN, LabelStyle::COLORED] {
                 let text = render_pptx_diagnostic(&diagnostics[0], style);
@@ -1257,7 +1271,7 @@ mod tests {
 
     #[test]
     fn pptx_adjacent_ordered_lists_use_a_located_warning() {
-        use peitho_core::pptx::{
+        use peitho_core::export::measured::{
             capture::{CaptureDiagnostic, DiagnosticKind},
             measure::MeasurementLocation,
         };
@@ -1279,7 +1293,7 @@ mod tests {
 
     #[test]
     fn pptx_notes_body_location_cannot_collide_with_a_layout_slot() {
-        use peitho_core::pptx::{
+        use peitho_core::export::measured::{
             capture::{CaptureDiagnostic, DiagnosticKind},
             measure::MeasurementLocation,
         };
@@ -1317,7 +1331,7 @@ mod tests {
 
     #[test]
     fn fragment_fallback_notes_explain_each_typed_reason_and_hidden_state() {
-        use peitho_core::pptx::{
+        use peitho_core::export::measured::{
             capture::{CaptureDiagnostic, DiagnosticKind},
             measure::{FragmentRasterReason, MeasurementLocation},
         };
@@ -1350,6 +1364,7 @@ mod tests {
             FragmentRasterReason::PartiallyHidden => FragmentRasterReason::PartiallyHidden => "CSS hides part",
             FragmentRasterReason::FlexOrGrid => FragmentRasterReason::FlexOrGrid => "flex or grid",
             FragmentRasterReason::MultiColumn => FragmentRasterReason::MultiColumn => "multiple CSS columns",
+            FragmentRasterReason::NonStackedParagraphs => FragmentRasterReason::NonStackedParagraphs => "paragraphs are not vertically stacked in source order",
             FragmentRasterReason::InlineMidLineWrap => FragmentRasterReason::InlineMidLineWrap => "starts mid-line and wraps",
             FragmentRasterReason::AmbiguousInlineStart => FragmentRasterReason::AmbiguousInlineStart => "starting line ambiguous",
             FragmentRasterReason::InlineProbeRewrap => FragmentRasterReason::InlineProbeRewrap => "probes rewrap",

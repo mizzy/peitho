@@ -9,8 +9,10 @@ pub(crate) enum ExifOrientation {
 }
 
 impl ExifOrientation {
-    pub(crate) fn needs_capture(self) -> Option<crate::pptx::measure::FragmentRasterReason> {
-        use crate::pptx::measure::FragmentRasterReason;
+    pub(crate) fn needs_capture(
+        self,
+    ) -> Option<crate::export::measured::measure::FragmentRasterReason> {
+        use crate::export::measured::measure::FragmentRasterReason;
         match self {
             Self::Absent | Self::Normal | Self::Ignored => None,
             Self::Transformed => Some(FragmentRasterReason::ExifOrientation),
@@ -278,8 +280,8 @@ mod tests {
             assert_eq!(jpeg_orientation(&bytes), Normal);
             let path = crate::ResolvedImagePath::from_hashed_asset("one.jpg", &bytes).unwrap();
             assert_eq!(
-                crate::pptx::pptx_kind(&path),
-                Some(crate::pptx::PptxImageKind::Native)
+                crate::export::measured::export_image_kind(&path),
+                Some(crate::export::measured::ExportImageKind::Native)
             );
         }
     }
@@ -435,8 +437,10 @@ mod tests {
     }
 
     #[test]
-    fn measured_image_fixtures_control_pptx_classification() {
-        use crate::pptx::{measure::FragmentRasterReason, pptx_kind, PptxImageKind};
+    fn measured_image_fixtures_control_export_classification() {
+        use crate::export::measured::{
+            export_image_kind, measure::FragmentRasterReason, ExportImageKind,
+        };
         for (name, bytes, expected) in [
             (
                 "rot.jpg",
@@ -487,17 +491,17 @@ mod tests {
             assert_eq!(image_orientation(bytes), expected, "{name}");
             let path = crate::ResolvedImagePath::from_hashed_asset(name, bytes).unwrap();
             assert_eq!(
-                pptx_kind(&path),
+                export_image_kind(&path),
                 Some(if expected == Transformed {
-                    PptxImageKind::NeedsCapture {
+                    ExportImageKind::NeedsCapture {
                         reason: FragmentRasterReason::ExifOrientation,
                     }
                 } else if expected == Uncertain {
-                    PptxImageKind::NeedsCapture {
+                    ExportImageKind::NeedsCapture {
                         reason: FragmentRasterReason::UnreliableImageOrientation,
                     }
                 } else {
-                    PptxImageKind::Native
+                    ExportImageKind::Native
                 }),
                 "{name}"
             );
@@ -506,7 +510,7 @@ mod tests {
 
     #[test]
     fn zero_and_long_are_native_in_both_byte_orders() {
-        use crate::pptx::{pptx_kind, PptxImageKind};
+        use crate::export::measured::{export_image_kind, ExportImageKind};
         for little in [true, false] {
             for long in [false, true] {
                 let mut payload = exif(if long { 6 } else { 0 }, little);
@@ -526,14 +530,16 @@ mod tests {
                 assert_eq!(image_orientation(&bytes), Ignored);
                 let path =
                     crate::ResolvedImagePath::from_hashed_asset("ignored.jpg", &bytes).unwrap();
-                assert_eq!(pptx_kind(&path), Some(PptxImageKind::Native));
+                assert_eq!(export_image_kind(&path), Some(ExportImageKind::Native));
             }
         }
     }
 
     #[test]
     fn undecidable_jpeg_has_its_own_required_capture_reason() {
-        use crate::pptx::{measure::FragmentRasterReason, pptx_kind, PptxImageKind};
+        use crate::export::measured::{
+            export_image_kind, measure::FragmentRasterReason, ExportImageKind,
+        };
         let mut count_zero = exif(6, true);
         count_zero[20..24].copy_from_slice(&0u32.to_le_bytes());
         let mut count_two = exif(6, true);
@@ -547,8 +553,8 @@ mod tests {
             let path =
                 crate::ResolvedImagePath::from_hashed_asset("undecidable.jpg", &bytes).unwrap();
             assert_eq!(
-                pptx_kind(&path),
-                Some(PptxImageKind::NeedsCapture {
+                export_image_kind(&path),
+                Some(ExportImageKind::NeedsCapture {
                     reason: FragmentRasterReason::UnreliableImageOrientation,
                 })
             );
@@ -585,8 +591,8 @@ mod tests {
         assert_eq!(image_orientation(bytes), Absent);
         let path = crate::ResolvedImagePath::from_hashed_asset("late.png", bytes).unwrap();
         assert_eq!(
-            crate::pptx::pptx_kind(&path),
-            Some(crate::pptx::PptxImageKind::Native)
+            crate::export::measured::export_image_kind(&path),
+            Some(crate::export::measured::ExportImageKind::Native)
         );
     }
 

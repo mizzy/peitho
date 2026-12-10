@@ -28,9 +28,9 @@ ROWS = [
     ("image-showcase", "examples/image-showcase/deck.md"),
     ("footnotes", "examples/footnotes/deck.md"),
     ("incremental-reveal", "examples/incremental-reveal/deck.md"),
-    ("notes", "crates/peitho/tests/fixtures/pptx/notes.md"),
-    ("mixed", "crates/peitho/tests/fixtures/pptx/mixed.md"),
-    ("cards", "crates/peitho/tests/fixtures/pptx/cards.md"),
+    ("notes", "crates/peitho/tests/fixtures/export-measure/notes.md"),
+    ("mixed", "crates/peitho/tests/fixtures/export-measure/mixed.md"),
+    ("cards", "crates/peitho/tests/fixtures/export-measure/cards.md"),
 ]
 
 
@@ -89,7 +89,7 @@ for name, source in ROWS:
             seed_cards(deck_dir)
         failed += export(full, deck_dir) != 0
 
-links = os.path.join(root, "crates/peitho/tests/fixtures/pptx-links-numbers-notes")
+links = os.path.join(root, "crates/peitho/tests/fixtures/export-links-numbers-notes")
 for full, deck in (("links-numbers-notes-final", "deck-final.md"), ("links-numbers-notes-steps", "deck.md")):
     deck_dir = os.path.join(out, full + "-source")
     shutil.copytree(links, deck_dir)

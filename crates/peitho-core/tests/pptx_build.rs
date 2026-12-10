@@ -1,26 +1,29 @@
 #![allow(clippy::result_large_err)]
 
 use m::{fragment_fallback_fixture, inline_slot_raster_fixture};
+use peitho_core::export::measured::layout;
 
-use peitho_core::pptx::test_support::CapturePlanTestExt;
-use peitho_core::pptx::test_support::CaptureResults;
-use peitho_core::pptx::test_support::PlannedCaptureTestExt;
+use peitho_core::export::measured::test_support::CapturePlanTestExt;
+use peitho_core::export::measured::test_support::CaptureResults;
+use peitho_core::export::measured::test_support::PlannedCaptureTestExt;
 
-#[path = "support/pptx_measure.rs"]
+#[path = "support/export_measure.rs"]
 mod m;
 #[path = "support/pptx_package.rs"]
 #[allow(dead_code)]
 mod support;
 
-use peitho_core::pptx::{
-    self,
-    capture::{
-        BackgroundCapture, BackgroundPng, CaptureDiagnostic, CaptureExecutionError,
-        CaptureExecutor, CapturePlan, DiagnosticKind, FontProbe, FontProbeReport, PlannedCapture,
-        PreMeasurementDiagnostic, RasterCapture, RasterPng,
+use peitho_core::{
+    export::measured::{
+        capture::{
+            BackgroundCapture, BackgroundPng, CaptureDiagnostic, CaptureExecutionError,
+            CaptureExecutor, CapturePlan, DiagnosticKind, FontProbe, FontProbeReport,
+            PlannedCapture, PreMeasurementDiagnostic, RasterCapture, RasterPng,
+        },
+        measure::{validate_measurement, ExportMeasurement, MeasuredContent, MeasurementLocation},
+        ImageBytes,
     },
-    measure::{validate_measurement, MeasuredContent, MeasurementLocation, PptxMeasurement},
-    ImageBytes,
+    pptx,
 };
 use serde_json::json;
 use std::io::{Cursor, Read};
@@ -32,7 +35,7 @@ fn part(bytes: &[u8], name: &str) -> String {
     xml
 }
 
-fn mixed_deck() -> (peitho_core::Deck<peitho_core::Rendered>, PptxMeasurement) {
+fn mixed_deck() -> (peitho_core::Deck<peitho_core::Rendered>, ExportMeasurement) {
     let source = format!(
         "---\npublic_reveal: steps\npage_numbers: current_of_total\n---\n<!-- {{\"layout\":\"first\"}} -->\n{}\n::: {{reveal}}\n\nLater.\n\n:::\n\n<!-- Speaker notes. -->\n\n---\n<!-- {{\"layout\":\"second\"}} -->\n# Closing\n\nDone.\n",
         m::MIXED.replace("Before.", "[Before.](../talk.md)")
@@ -74,7 +77,7 @@ fn mixed_deck() -> (peitho_core::Deck<peitho_core::Rendered>, PptxMeasurement) {
     let closing = m::measurement(vec![closing]).pages.remove(0);
     (
         deck,
-        PptxMeasurement {
+        ExportMeasurement {
             canvas: m::mixed().canvas,
             pages: vec![first, last, closing],
         },
@@ -83,9 +86,9 @@ fn mixed_deck() -> (peitho_core::Deck<peitho_core::Rendered>, PptxMeasurement) {
 
 fn captured<'a>(
     deck: &'a peitho_core::Deck<peitho_core::Rendered>,
-    measured: &'a PptxMeasurement,
+    measured: &'a ExportMeasurement,
     mutate: impl FnOnce(&mut CaptureResults),
-) -> Result<PlannedCapture<'a>, peitho_core::pptx::measure::InvalidMeasurement> {
+) -> Result<PlannedCapture<'a>, peitho_core::export::measured::measure::InvalidMeasurement> {
     let plan = CapturePlan::new(validate_measurement(deck, measured)?, 1.0)?;
     let mut results = m::capture_results(&plan);
     mutate(&mut results);
@@ -123,14 +126,14 @@ fn pptx_readiness_note_reaches_the_output_and_uses_the_builders_deduplication() 
 
 fn execute_fixture(
     deck: &peitho_core::Deck<peitho_core::Rendered>,
-    measured: &PptxMeasurement,
+    measured: &ExportMeasurement,
 ) -> pptx::PptxOutput {
     execute_fixture_with_diagnostics(deck, measured, [])
 }
 
 fn execute_fixture_with_diagnostics(
     deck: &peitho_core::Deck<peitho_core::Rendered>,
-    measured: &PptxMeasurement,
+    measured: &ExportMeasurement,
     diagnostics: impl IntoIterator<Item = PreMeasurementDiagnostic>,
 ) -> pptx::PptxOutput {
     let plan = CapturePlan::new(validate_measurement(deck, measured).unwrap(), 1.0).unwrap();
@@ -143,7 +146,9 @@ fn execute_fixture_with_diagnostics(
     };
     for (id, report) in &mut executor.results.fonts {
         if id.css_family == "Diagnostic fonts" {
-            use peitho_core::pptx::{capture::FontUsage, design::Typeface, measure::ResolvedFont};
+            use peitho_core::export::measured::{
+                capture::FontUsage, design::Typeface, measure::ResolvedFont,
+            };
             report.fonts = [
                 (
                     if id.variant.bold { "Variant" } else { ".Brand" },
@@ -215,7 +220,9 @@ fn assert_reveal_only_content_exports(body: &str, content: serde_json::Value) {
     let rasters: Vec<_> = plan
         .operations()
         .filter_map(|operation| match operation {
-            pptx::capture::CaptureOperation::Raster(raster) => Some(raster),
+            peitho_core::export::measured::capture::CaptureOperation::Raster(raster) => {
+                Some(raster)
+            }
             _ => None,
         })
         .collect();
@@ -280,8 +287,8 @@ fn pptx_text_slot_with_an_empty_step_keeps_existing_bytes() {
 
 #[test]
 fn pptx_capture_keys_preserve_each_fragments_pixels_and_clip_across_pages_and_steps() {
-    use peitho_core::pptx::{
-        capture::{PptxCaptureClip, PptxPageIdentity, PptxRasterIdentity},
+    use peitho_core::export::measured::{
+        capture::{ExportCaptureClip, ExportPageIdentity, ExportRasterIdentity},
         design,
         layout::ContentOverrides,
         measure::Rect,
@@ -309,7 +316,7 @@ fn pptx_capture_keys_preserve_each_fragments_pixels_and_clip_across_pages_and_st
             vec![],
         ),
     ]);
-    let clip = |[x, y, width, height]: [f64; 4]| PptxCaptureClip {
+    let clip = |[x, y, width, height]: [f64; 4]| ExportCaptureClip {
         x,
         y,
         width,
@@ -356,7 +363,7 @@ fn pptx_capture_keys_preserve_each_fragments_pixels_and_clip_across_pages_and_st
     .map(|(key, step, fragment, geometry, color)| {
         let clip = clip(geometry);
         (
-            PptxRasterIdentity {
+            ExportRasterIdentity {
                 key: key.into(),
                 step,
                 fragment: fragment.into(),
@@ -376,7 +383,7 @@ fn pptx_capture_keys_preserve_each_fragments_pixels_and_clip_across_pages_and_st
     .into_iter()
     .map(|(key, step, geometry, color)| {
         (
-            PptxPageIdentity {
+            ExportPageIdentity {
                 key: key.into(),
                 step,
             },
@@ -561,119 +568,9 @@ fn pptx_build_is_total_and_repeatable() {
             assert!(["code", "image"].contains(&slot.as_str()));
         }
     }
-
-    for (part, expected) in [
-        (
-            "page",
-            MeasurementLocation::Page {
-                key: "mixed".into(),
-                step: 0,
-            },
-        ),
-        (
-            "slot",
-            MeasurementLocation::Slot {
-                key: "mixed".into(),
-                step: 0,
-                slot: "body".into(),
-            },
-        ),
-        (
-            "fragment",
-            MeasurementLocation::Fragment {
-                key: "mixed".into(),
-                step: 0,
-                slot: "body".into(),
-                fragment: "body:0".into(),
-                line: Some(8),
-            },
-        ),
-    ] {
-        let mut missing = measured.clone();
-        match part {
-            "page" => {
-                missing.pages.remove(0);
-            }
-            "slot" => {
-                missing.pages[0].slots.remove(1);
-            }
-            "fragment" => {
-                missing.pages[0].slots[1].fragments.remove(0);
-            }
-            other => panic!("unknown mutation {other}"),
-        }
-        let error = captured(&deck, &missing, |_| {}).unwrap_err();
-        assert_eq!(error.location, expected, "{part}: {error}");
-        assert_eq!(error.message, format!("missing {part}"));
-    }
-    for part in ["raster", "background", "extra"] {
-        let error = captured(&deck, &measured, |results| match part {
-            "raster" => {
-                results.rasters.retain(|id, _| {
-                    !(id.key == "mixed" && id.step == 0 && id.fragment == "body:3")
-                });
-            }
-            "background" => {
-                results
-                    .backgrounds
-                    .retain(|id, _| !(id.key == "mixed" && id.step == 0));
-            }
-            "extra" => {
-                let (id, image) = results.backgrounds.first_key_value().unwrap();
-                let mut id = id.clone();
-                id.key = "unexpected".into();
-                results.backgrounds.insert(id, image.clone());
-            }
-            other => panic!("unknown mutation {other}"),
-        })
-        .unwrap_err();
-        match part {
-            "raster" => {
-                assert!(
-                    matches!(&error.location, MeasurementLocation::Fragment {key, step:0, slot, fragment, line:Some(16)} if key=="mixed" && slot=="body" && fragment=="body:3")
-                );
-                assert_eq!(error.message, "missing raster PNG");
-            }
-            "background" => {
-                assert_eq!(
-                    error.location,
-                    MeasurementLocation::Page {
-                        key: "mixed".into(),
-                        step: 0
-                    }
-                );
-                assert_eq!(error.message, "missing background PNG");
-            }
-            "extra" => {
-                assert_eq!(
-                    error.location,
-                    MeasurementLocation::Page {
-                        key: "unexpected".into(),
-                        step: 0
-                    }
-                );
-                assert_eq!(error.message, "extra background PNG");
-            }
-            other => panic!("unknown mutation {other}"),
-        }
-    }
-    let error = ImageBytes::load(&capture, |src| {
-        if src.as_str().ends_with("native.jpg") {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "removed native image",
-            ))
-        } else {
-            m::read_image_bytes(src)
-        }
-    })
-    .unwrap_err();
-    assert!(
-        matches!(error, pptx::PackageBuildError::Image(pptx::InvalidImageBytes::Read {location:MeasurementLocation::Fragment {key,step:0,slot,fragment,line:Some(32)},..}) if key=="mixed" && slot=="image" && fragment=="image:1")
-    );
 }
 
-fn emission_diagnostics_fixture() -> (peitho_core::Deck<peitho_core::Rendered>, PptxMeasurement) {
+fn emission_diagnostics_fixture() -> (peitho_core::Deck<peitho_core::Rendered>, ExportMeasurement) {
     let nested = (0..10)
         .map(|level| format!("{}- Deep\n", "    ".repeat(level)))
         .collect::<String>();
@@ -778,7 +675,10 @@ fn inline_slot_raster_has_one_capture_one_picture_and_one_slot_note() {
     let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
     assert_eq!(
         plan.operations()
-            .filter(|op| matches!(op, peitho_core::pptx::capture::CaptureOperation::Raster(_)))
+            .filter(|op| matches!(
+                op,
+                peitho_core::export::measured::capture::CaptureOperation::Raster(_)
+            ))
             .count(),
         1
     );
@@ -805,7 +705,7 @@ fn inline_slot_raster_has_one_capture_one_picture_and_one_slot_note() {
             .diagnostics
             .iter()
             .filter(|diagnostic| diagnostic.severity()
-                == peitho_core::pptx::capture::DiagnosticSeverity::Note)
+                == peitho_core::export::measured::capture::DiagnosticSeverity::Note)
             .count(),
         1,
         "{:?}",
@@ -816,7 +716,9 @@ fn inline_slot_raster_has_one_capture_one_picture_and_one_slot_note() {
 
 #[test]
 fn table_rasters_keep_main_empty_alt_unless_they_have_a_fragment_reason() {
-    use peitho_core::pptx::measure::{FragmentRasterReason, RasterReason, TableRasterReason};
+    use peitho_core::export::measured::measure::{
+        FragmentRasterReason, RasterReason, TableRasterReason,
+    };
     let deck = m::render(m::RICH);
     for (reason, expected) in [
         (
@@ -876,8 +778,8 @@ fn pptx_build_fixture_matrix_covers_every_diagnostic_kind() {
     }
     let mut raster_table = m::rich();
     raster_table.pages[0].slots[1].fragments[2].content = MeasuredContent::Raster {
-        reason: Some(peitho_core::pptx::measure::RasterReason::Table(
-            peitho_core::pptx::measure::TableRasterReason::NonTilingCells,
+        reason: Some(peitho_core::export::measured::measure::RasterReason::Table(
+            peitho_core::export::measured::measure::TableRasterReason::NonTilingCells,
         )),
     };
     raster_table.pages[0].page_number = None;
@@ -899,7 +801,7 @@ fn pptx_build_fixture_matrix_covers_every_diagnostic_kind() {
             .replace("Inter, sans-serif", "Diagnostic fonts"),
     )
     .unwrap();
-    use peitho_core::pptx::measure::FragmentRasterReason;
+    use peitho_core::export::measured::measure::FragmentRasterReason;
     macro_rules! reasons {
         ($($pattern:pat => $value:expr),* $(,)?) => {
             const ALL_REASONS: &[Option<usize>] = &[$($value),*];
@@ -931,6 +833,7 @@ fn pptx_build_fixture_matrix_covers_every_diagnostic_kind() {
         FragmentRasterReason::UnrepresentableInlineContent => Some(19),
         FragmentRasterReason::ExifOrientation => Some(20),
         FragmentRasterReason::UnreliableImageOrientation => Some(21),
+        FragmentRasterReason::NonStackedParagraphs => Some(22),
         FragmentRasterReason::RawHtmlInContainer => None,
         FragmentRasterReason::ThematicBreakInContainer => None,
     }
@@ -948,6 +851,7 @@ fn pptx_build_fixture_matrix_covers_every_diagnostic_kind() {
         FragmentRasterReason::PartiallyHidden,
         FragmentRasterReason::FlexOrGrid,
         FragmentRasterReason::MultiColumn,
+        FragmentRasterReason::NonStackedParagraphs,
         FragmentRasterReason::InlineMidLineWrap,
         FragmentRasterReason::AmbiguousInlineStart,
         FragmentRasterReason::BoxlessRoot,
@@ -984,9 +888,9 @@ fn pptx_build_fixture_matrix_covers_every_diagnostic_kind() {
             );
             let mut measured = m::rich();
             measured.pages[0].slots[3].fragments[0].content = MeasuredContent::Raster {
-                reason: Some(peitho_core::pptx::measure::RasterReason::Fragment(
-                    reason.clone(),
-                )),
+                reason: Some(
+                    peitho_core::export::measured::measure::RasterReason::Fragment(reason.clone()),
+                ),
             };
             return (deck, measured);
         }
@@ -1025,9 +929,9 @@ fn pptx_build_fixture_matrix_covers_every_diagnostic_kind() {
                 &mut page.slots[1].fragments[1]
             };
             fragment.content = MeasuredContent::Raster {
-                reason: Some(peitho_core::pptx::measure::RasterReason::Fragment(
-                    reason.clone(),
-                )),
+                reason: Some(
+                    peitho_core::export::measured::measure::RasterReason::Fragment(reason.clone()),
+                ),
             };
         }
         (deck, measured)
@@ -1119,7 +1023,7 @@ fn pptx_build_fixture_matrix_covers_every_diagnostic_kind() {
 
 #[test]
 fn shape_id_overflow_reaches_shapes_and_page_number_allocations() {
-    use peitho_core::pptx::{slide::SlideEmissionError, test_support};
+    use peitho_core::pptx::slide::SlideEmissionError;
     let source = format!("---\npage_numbers: current_of_total\n---\n{}", m::BASELINE);
     let deck = m::render(&source);
     let mut measured = m::baseline();
@@ -1144,9 +1048,10 @@ fn shape_id_overflow_reaches_shapes_and_page_number_allocations() {
     assert_eq!(shapes, 3);
     let last_shape = u32::MAX - u32::try_from(shapes).unwrap();
     for initial in [u32::MAX, last_shape] {
-        let error = test_support::emit_first_page_with_shape_id(&images, initial)
-            .unwrap()
-            .unwrap_err();
+        let error =
+            peitho_core::pptx::test_support::emit_first_page_with_shape_id(&images, initial)
+                .unwrap()
+                .unwrap_err();
         assert_eq!(
             error,
             SlideEmissionError::ShapeIdOverflow {
@@ -1158,7 +1063,7 @@ fn shape_id_overflow_reaches_shapes_and_page_number_allocations() {
         );
     }
     // With one further ID available, all shapes and the page number emit.
-    test_support::emit_first_page_with_shape_id(&images, last_shape - 1)
+    peitho_core::pptx::test_support::emit_first_page_with_shape_id(&images, last_shape - 1)
         .unwrap()
         .unwrap();
 }
@@ -1169,7 +1074,10 @@ fn pptx_fragment_fallbacks_preserve_native_groups_and_skip_hidden_shapes_and_vot
     let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
     assert_eq!(
         plan.operations()
-            .filter(|op| matches!(op, peitho_core::pptx::capture::CaptureOperation::Raster(_)))
+            .filter(|op| matches!(
+                op,
+                peitho_core::export::measured::capture::CaptureOperation::Raster(_)
+            ))
             .count(),
         2
     );
@@ -1209,7 +1117,7 @@ fn pptx_fragment_fallbacks_preserve_native_groups_and_skip_hidden_shapes_and_vot
     );
     assert!(notes
         .iter()
-        .all(|d| d.severity() == peitho_core::pptx::capture::DiagnosticSeverity::Note));
+        .all(|d| d.severity() == peitho_core::export::measured::capture::DiagnosticSeverity::Note));
 }
 
 #[test]
@@ -1288,9 +1196,253 @@ fn inline_slot_raster_alt_text_excludes_hidden_fragments() {
             .iter()
             .filter(|note| matches!(
                 note.kind,
-                peitho_core::pptx::capture::DiagnosticKind::HiddenFragment
+                peitho_core::export::measured::capture::DiagnosticKind::HiddenFragment
             ))
             .count(),
         1
     );
+}
+
+fn design_xml(derived: &layout::DerivedLayouts, part: &str) -> String {
+    let bytes = peitho_core::pptx::test_support::build_design(derived.design(), |package, _| {
+        Ok(package.finish().unwrap())
+    })
+    .unwrap();
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    let mut xml = String::new();
+    std::io::Read::read_to_string(&mut zip.by_name(part).unwrap(), &mut xml).unwrap();
+    xml
+}
+
+#[test]
+fn pptx_master_defaults_follow_modal_root_and_level_one_title_styles() {
+    let deck = m::render("# One\n\nBody.\n\n---\n\n# Two\n\nBody.\n\n---\n\n# Three\n\nBody.\n");
+    let pages = ["one", "two", "three"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, key)| {
+            let mut page = m::page(
+                key,
+                0,
+                vec![m::fragment("body:0", m::text("Body."))],
+                vec![],
+            );
+            page["rootStyle"]["style"]["sizePx"] = json!(if i == 0 { 20 } else { 32 });
+            page["rootStyle"]["style"]["bold"] = json!(true);
+            page["rootStyle"]["style"]["italic"] = json!(true);
+            page["rootStyle"]["style"]["color"] = m::color(90, 80, 70, 1.0);
+            page["rootStyle"]["align"] = json!("right");
+            page["rootStyle"]["linePitchPx"] = json!(37.5);
+            let style = &mut page["slots"][0]["fragments"][0]["content"]["paragraphs"][0];
+            style["align"] = json!("center");
+            style["linePitchPx"] = json!(50);
+            style["runs"][0]["style"]["sizePx"] = json!(48);
+            style["runs"][0]["style"]["bold"] = json!(false);
+            page
+        })
+        .collect();
+    let measured = m::measurement(pages);
+    let captured = capture(&deck, &measured);
+    let derived = peitho_core::export::measured::test_support::derive(&captured)
+        .unwrap()
+        .0;
+    let master = design_xml(&derived, "ppt/slideMasters/slideMaster1.xml");
+    for tag in ["bodyStyle", "otherStyle"] {
+        let style = master
+            .split(&format!("<p:{tag}>"))
+            .nth(1)
+            .unwrap()
+            .split(&format!("</p:{tag}>"))
+            .next()
+            .unwrap();
+        assert!(style.contains("sz=\"2400\" b=\"1\" i=\"1\""), "{style}");
+        assert!(style.contains("algn=\"r\""), "{style}");
+        assert!(style.contains("<a:spcPts val=\"2813\"/>"), "{style}");
+        assert!(style.contains("<a:srgbClr val=\"5A5046\"/>"), "{style}");
+    }
+    let title = master
+        .split("<p:titleStyle>")
+        .nth(1)
+        .unwrap()
+        .split("</p:titleStyle>")
+        .next()
+        .unwrap();
+    assert!(title.contains("sz=\"3600\" b=\"0\" i=\"0\""), "{title}");
+    assert!(title.contains("algn=\"ctr\""), "{title}");
+    assert!(title.contains("<a:spcPts val=\"3750\"/>"), "{title}");
+    let presentation = design_xml(&derived, "ppt/presentation.xml");
+    assert!(presentation.contains("sz=\"2400\" b=\"1\" i=\"1\""));
+}
+
+#[test]
+fn pptx_image_only_deck_uses_the_resolved_root_style() {
+    let deck = m::render_with_layout_sources(
+        "![Image](native.png)\n",
+        "",
+        &[(
+            "image-only",
+            r#"<section class="slide"><slot name="image" accepts="image" arity="1"></slot></section>"#,
+        )],
+    );
+    let mut root = m::style();
+    root["fontFamily"] = json!("Root Family");
+    let measured = m::measurement(vec![json!({
+        "key":"slide-1", "step":0, "pageNumber":null,
+        "rootStyle":{"style":root,"align":"right","linePitchPx":37.5},
+        "slots":[m::slot("image",vec![m::fragment("image:0",json!({"kind":"picture","crop":null,"cornerRadius":{"px":0},"src":m::image_src("native.png"),"opacity":1.0}))])]
+    })]);
+    let captured = capture(&deck, &measured);
+    let derived = peitho_core::export::measured::test_support::derive(&captured)
+        .unwrap()
+        .0;
+    assert_eq!(
+        derived.design().theme().fonts.minor.latin.as_str(),
+        "Actual custom fallback"
+    );
+    assert_eq!(derived.design().first_layout().placeholders().len(), 1);
+    let master = design_xml(&derived, "ppt/slideMasters/slideMaster1.xml");
+    let title = master
+        .split("<p:titleStyle>")
+        .nth(1)
+        .unwrap()
+        .split("</p:titleStyle>")
+        .next()
+        .unwrap();
+    let body = master
+        .split("<p:bodyStyle>")
+        .nth(1)
+        .unwrap()
+        .split("</p:bodyStyle>")
+        .next()
+        .unwrap();
+    assert_eq!(
+        title, body,
+        "without a title placeholder both use the modal root"
+    );
+}
+
+#[test]
+fn pptx_hidden_fragments_never_vote_for_geometry_fonts_or_styles() {
+    use peitho_core::export::measured::{
+        capture::DiagnosticKind,
+        measure::{MeasuredContent, ValidatedContent},
+    };
+    let deck = m::render("# Visible\n\nNormal.\n\n---\n\n# Hidden\n\nSuppressed.\n");
+    let mut visible = m::page(
+        "visible",
+        0,
+        vec![m::fragment("body:0", m::text("Normal."))],
+        vec![],
+    );
+    visible["slots"][1]["frame"] = json!({"x":20,"y":40,"w":600,"h":100});
+    let mut hidden = m::page(
+        "hidden",
+        0,
+        vec![m::fragment("body:0", json!({"kind":"hidden"}))],
+        vec![],
+    );
+    hidden["slots"][1]["frame"] = json!({"x":900,"y":500,"w":200,"h":100});
+    hidden["slots"][1]["fragments"][0]["rect"] = json!(null);
+    let measured = m::measurement(vec![visible, hidden]);
+    let validated = validate_measurement(&deck, &measured).unwrap();
+    let hidden = validated
+        .pages()
+        .nth(1)
+        .unwrap()
+        .slots()
+        .nth(1)
+        .unwrap()
+        .fragments()
+        .next()
+        .unwrap();
+    assert!(matches!(hidden.content(), ValidatedContent::Hidden));
+    assert_eq!(hidden.runs().count(), 0);
+    assert!(matches!(
+        measured.pages[1].slots[1].fragments[0].content,
+        MeasuredContent::Hidden
+    ));
+    let capture = capture(&deck, &measured);
+    assert!(!capture
+        .measurement()
+        .pages()
+        .flat_map(|p| p.slots())
+        .flat_map(|s| s.fragments())
+        .any(|f| matches!(
+            f.content(),
+            peitho_core::export::measured::measure::FontResolvedContent::Raster { .. }
+        )));
+    let derived = peitho_core::export::measured::test_support::derive(&capture)
+        .unwrap()
+        .0;
+    assert_eq!(
+        derived.pages()[1].slots()[1].geometry(),
+        layout::SlotGeometry::NoFrame
+    );
+    assert_eq!(derived.pages()[1].slots()[1].paragraphs().count(), 0);
+    let xml = design_xml(&derived, "ppt/slideLayouts/slideLayout1.xml");
+    assert!(
+        !xml.contains("x=\"8572500\""),
+        "hidden slot frame voted: {xml}"
+    );
+    assert_eq!(
+        capture
+            .diagnostics()
+            .iter()
+            .filter(|d| matches!(d.kind, DiagnosticKind::HiddenFragment))
+            .count(),
+        1
+    );
+}
+
+fn capture<'a>(
+    deck: &'a peitho_core::Deck<peitho_core::Rendered>,
+    measured: &'a ExportMeasurement,
+) -> PlannedCapture<'a> {
+    let plan = CapturePlan::new(validate_measurement(deck, measured).unwrap(), 1.0).unwrap();
+    let mut results = m::capture_results(&plan);
+    for background in results.backgrounds.values_mut() {
+        background.diagnostics.clear();
+    }
+    plan.complete(results).unwrap()
+}
+
+#[test]
+fn pptx_bullets_inherit_matching_text_colour() {
+    let deck = m::render("# List\n\n- One\n- Two\n");
+    let measured = m::measurement(vec![m::page(
+        "list",
+        0,
+        vec![m::fragment(
+            "body:0",
+            json!({
+                "kind":"text", "paragraphs":[m::item("One",0,false,None),m::item("Two",0,false,None)]
+            }),
+        )],
+        vec![],
+    )]);
+    let captured = capture(&deck, &measured);
+    let derived = peitho_core::export::measured::test_support::derive(&captured)
+        .unwrap()
+        .0;
+    assert_eq!(
+        derived.design().first_layout().placeholders()[1]
+            .content
+            .text_styles()
+            .unwrap()
+            .first()
+            .bullet_color,
+        None
+    );
+    let bytes = peitho_core::pptx::test_support::build_design(derived.design(), |package, _| {
+        Ok(package.finish().unwrap())
+    })
+    .unwrap();
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    let mut xml = String::new();
+    std::io::Read::read_to_string(
+        &mut zip.by_name("ppt/slideLayouts/slideLayout1.xml").unwrap(),
+        &mut xml,
+    )
+    .unwrap();
+    assert!(!xml.contains("<a:buClr>"));
 }

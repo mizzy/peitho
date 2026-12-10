@@ -771,10 +771,13 @@ What becomes a picture or stays in the background:
 - Math, embed cards, Mermaid and other `code_images` output, and SVG or WebP
   images are pictures.
 - A fragment that PowerPoint text cannot represent (right-to-left text,
-  justified text, an embedded element, a table with borders PowerPoint cannot
-  draw, and similar) is exported as a picture by itself. The rest of the slide
-  stays editable.
-- Content the layout's CSS hides is not exported.
+  justified text, paragraphs laid out side by side or overlapping, an embedded
+  element, a table with borders PowerPoint cannot draw, and similar) is exported
+  as a picture by itself. The rest of the slide stays editable.
+- Content the layout's CSS hides is not exported, with a `note:` naming the
+  fragment. This includes a `clip-path` whose resolved region is empty, such
+  as `inset(50%)`, on the content or an ancestor. Undecidable paths stay visible.
+  A 1x1 `overflow:hidden` box alone has a nonempty clip and stays visible.
 
 The layout's own background needs no report. Everything that happens to slot
 content is reported once per slide and fragment as a `note:`, with the reason
@@ -927,6 +930,10 @@ with a `note:`; math, embed cards, `code_images` output, SVG and WebP images,
 and anything Keynote text cannot represent are pictures by themselves; content
 the layout's CSS hides is not exported.
 
+Paragraphs within a list or blockquote must stack vertically in source order to
+stay editable. A fragment whose paragraphs sit side by side or overlap becomes
+one picture with a `note:`, as in the PowerPoint export.
+
 Three things stop the export with an error that names the slide and fragment:
 
 - a border thinner than 0.25 pt or thicker than 100 pt on a box or table cell
@@ -961,9 +968,9 @@ text, because Keynote numbers slides by position. In both modes the total in
 `current_of_total` is literal text. A page number the browser drew on one
 line stays on one line.
 
-Messages from the measuring and capturing steps are shared with the
-PowerPoint export and still name it (`PPTX measurement`, `pptx-measure.html`
-in a kept workspace); they mean the same thing here.
+PowerPoint and Keynote use the same measurement and capture steps. Their
+errors name “export measurement” or “export capture”; a kept workspace
+contains `export-measure.html` and its assets.
 
 `resolution` is PDF-only and does not affect the `.keyx`; the slide size
 follows `aspect_ratio`.

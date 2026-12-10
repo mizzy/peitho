@@ -1,12 +1,15 @@
 //! Compare the shared rule with real PPTX notes parts without changing attested code.
 
-use crate::pptx_measure_test_support as m;
+use crate::export_measure_test_support as m;
 
 use std::io::{Cursor, Read};
 
-use peitho_core::pptx::{
-    self, capture::CapturePlan, measure::validate_measurement, test_support::CapturePlanTestExt,
-    ImageBytes,
+use peitho_core::{
+    export::measured::{
+        capture::CapturePlan, measure::validate_measurement, test_support::CapturePlanTestExt,
+        ImageBytes,
+    },
+    pptx,
 };
 
 const CASES: &[(&str, &[&str])] = &[
@@ -69,7 +72,7 @@ fn shared_note_paragraphs_match_real_powerpoint_emission() -> Result<(), Box<dyn
                 background.diagnostics.clear();
             }
             let captured = plan.complete(results)?;
-            let (derived, _) = pptx::test_support::derive(&captured)?;
+            let (derived, _) = peitho_core::export::measured::test_support::derive(&captured)?;
             let retained = derived.pages()[0].notes();
             let expected = (!expected_body.trim().is_empty()).then(|| expected_body.trim());
             assert_eq!(retained, expected, "parser reachability for {body:?}");

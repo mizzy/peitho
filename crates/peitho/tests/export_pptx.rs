@@ -42,7 +42,7 @@ fn export_pptx_warns_once_for_missing_stylesheet_import_and_succeeds() {
     output.assert()
         .success()
         .stderr(predicate::str::contains(
-            "warning: 00-missing.css imports \"fonts/missing/index.css\", which is not a file in the output; browsers ignore it and PPTX export skips it",
+            "warning: 00-missing.css imports \"fonts/missing/index.css\", which is not a file in the output; browsers ignore it and the PowerPoint and Keynote exports skip it",
         ).count(1));
     assert!(fs::read(dir.path().join("deck.pptx"))
         .unwrap()
@@ -59,7 +59,7 @@ fn pptx_visual_fidelity_and_regression() {
 }
 
 #[allow(clippy::result_large_err)]
-#[path = "../../peitho-core/tests/support/pptx_measure.rs"]
+#[path = "../../peitho-core/tests/support/export_measure.rs"]
 mod measurement_fixtures;
 
 #[allow(dead_code)]
@@ -265,7 +265,7 @@ fn export_pptx_shallow_asset_roots_allow_output_and_failure_preserves_existing_f
             .stderr(predicate::str::contains("fake Chrome failure").not())
             .stderr(predicate::str::contains("stderr:").not())
             .stderr(predicate::str::contains("chrome-stderr.log"))
-            .stderr(predicate::str::contains("pptx-measure.html"))
+            .stderr(predicate::str::contains("export-measure.html"))
             .stderr(predicate::str::contains("workspace kept at"));
         assert!(dir.path().join("chrome-started").is_file());
         fs::remove_file(dir.path().join("chrome-started")).unwrap();
@@ -383,9 +383,18 @@ const MATRIX_ROWS: &[(&str, &str)] = &[
     ("image-showcase", "examples/image-showcase/deck.md"),
     ("footnotes", "examples/footnotes/deck.md"),
     ("incremental-reveal", "examples/incremental-reveal/deck.md"),
-    ("notes", "crates/peitho/tests/fixtures/pptx/notes.md"),
-    ("mixed", "crates/peitho/tests/fixtures/pptx/mixed.md"),
-    ("cards", "crates/peitho/tests/fixtures/pptx/cards.md"),
+    (
+        "notes",
+        "crates/peitho/tests/fixtures/export-measure/notes.md",
+    ),
+    (
+        "mixed",
+        "crates/peitho/tests/fixtures/export-measure/mixed.md",
+    ),
+    (
+        "cards",
+        "crates/peitho/tests/fixtures/export-measure/cards.md",
+    ),
 ];
 
 fn matrix_pages<'a>(manifest: &'a Manifest, mode: &str) -> Vec<(usize, &'a ManifestSlide)> {
@@ -1286,7 +1295,7 @@ fn assert_matrix_mixed(context: &str, bytes: &[u8], parts: &BTreeMap<String, Str
         .unwrap();
     assert_eq!(
         picture_bytes(bytes, parts, native, 1),
-        include_bytes!("fixtures/pptx/native.png"),
+        include_bytes!("fixtures/export-measure/native.png"),
         "{context}: the native image must retain its authored media bytes; part={}",
         picture_part(parts, native, 1)
     );
@@ -1782,8 +1791,8 @@ fn export_pptx_network_timeout_then_ticking_layout_retains_both_help_lines_once(
 }
 
 fn settle_wall_clock_bound(page_budgets: u32) -> Duration {
-    peitho::cdp::PPTX_MEASUREMENT_PAGE_TIMEOUT * page_budgets
-        + peitho::cdp::PPTX_QUIET_PERIOD
+    peitho::cdp::EXPORT_MEASUREMENT_PAGE_TIMEOUT * page_budgets
+        + peitho::cdp::EXPORT_QUIET_PERIOD
         + peitho::cdp::CHROME_STDERR_EOF_TIMEOUT
         + Duration::from_secs(30)
 }
@@ -1868,7 +1877,7 @@ fn assert_mutating_layout_rejected(
         "mutation probe unexpectedly exported\n{report}"
     );
     for expected in [
-        "PptxPageUnsettledError:",
+        "ExportPageUnsettledError:",
         "was still changing when the 20 second readiness budget plus 500ms quiet period ended",
         "slide 'ticking' <p>",
         "the page was still changing when the readiness budget ended",
@@ -1914,7 +1923,7 @@ fn export_pptx_page_errors_never_write_output() {
     // observer fires after node identities and geometry have been recorded.
     const ISOLATED_BODY: &str = "main { position:absolute; left:80px; top:200px; width:1000px; height:60px; } .slot-body { height:60px; } main p { margin:0; }";
     const REMOVE_BODY: &str = r#"const observer = new MutationObserver(records => {
-  if (!records.some(record => Array.from(record.addedNodes).some(node => node.id === 'peitho-pptx-font-probe'))) return;
+  if (!records.some(record => Array.from(record.addedNodes).some(node => node.id === 'peitho-export-font-probe'))) return;
   observer.disconnect();
   document.querySelector('[data-peitho-frag="body:0"]').remove();
 });
@@ -1934,7 +1943,7 @@ observer.observe(document.body, {childList:true});"#;
             "throw new Error('matrix uncaught layout exception');",
             &[
                 "matrix uncaught layout exception",
-                "PPTX initialization failed",
+                "export measurement initialization failed",
             ][..],
         ),
         (
@@ -1948,7 +1957,7 @@ observer.observe(document.body, {childList:true});"#;
             "",
             REMOVE_BODY,
             &[
-                "PptxCaptureDomError: PPTX page removed-fragment step 0 slot body fragment body:0: measured node is missing, replaced, or changed",
+                "ExportCaptureDomError: export measurement page removed-fragment step 0 slot body fragment body:0: measured node is missing, replaced, or changed",
             ][..],
         ),
         // Guards run in fragment order. Moving the earlier title makes its
@@ -1958,7 +1967,7 @@ observer.observe(document.body, {childList:true});"#;
             ".peitho-slide:has([data-peitho-frag=\"body:0\"]) .title { top:124px; }",
             REMOVE_BODY,
             &[
-                "PptxCaptureLayoutError: PPTX page removed-fragment-shifts-title step 0 slot title fragment title:0: capture changed measured layout; recorded=",
+                "ExportCaptureLayoutError: export measurement page removed-fragment-shifts-title step 0 slot title fragment title:0: capture changed measured layout; recorded=",
                 " current=",
             ][..],
         ),
@@ -1982,7 +1991,7 @@ observer.observe(document.body, {childList:true});"#;
         let output = dir.path().join("failure.pptx");
         for previous in [None, Some(PREVIOUS)] {
             eprintln!(
-                "PPTX page error: {kind}; existing output: {}",
+                "export measurement page error: {kind}; existing output: {}",
                 previous.is_some()
             );
             if let Some(previous) = previous {
@@ -2136,9 +2145,9 @@ fn export_pptx_background_probe_is_byte_identical_to_capture_every() {
         let mut command = Command::cargo_bin("peitho").unwrap();
         command.env("PEITHO_CHROME_PATH", &chrome);
         if capture_every {
-            command.env("PEITHO_PPTX_CAPTURE_EVERY_BACKGROUND", "1");
+            command.env("PEITHO_EXPORT_CAPTURE_EVERY_BACKGROUND", "1");
         } else {
-            command.env_remove("PEITHO_PPTX_CAPTURE_EVERY_BACKGROUND");
+            command.env_remove("PEITHO_EXPORT_CAPTURE_EVERY_BACKGROUND");
         }
         command
             .args(["export", "pptx"])
@@ -2299,7 +2308,7 @@ fn export_pptx_waits_for_delayed_fonts_and_images() {
     use base64::Engine;
     const FONT: &[u8] =
         include_bytes!("../../../examples/custom-fonts/fonts/playfair-display-latin.woff2");
-    const IMAGE: &[u8] = include_bytes!("fixtures/pptx/native.png");
+    const IMAGE: &[u8] = include_bytes!("fixtures/export-measure/native.png");
     let chrome = util::test_chrome_path().expect("Chrome is required for delayed resources");
     let font = SettleHttpServer::start(HttpReply::DelayedAsset(
         Duration::from_secs(1),
@@ -2554,7 +2563,7 @@ fn export_pptx_steps_report_each_diagnostic_once_with_page_and_slot() {
         .args(["export", "pptx"])
         .arg(
             util::workspace_root()
-                .join("crates/peitho/tests/fixtures/pptx-links-numbers-notes/deck.md"),
+                .join("crates/peitho/tests/fixtures/export-links-numbers-notes/deck.md"),
         )
         .arg("-o")
         .arg(&output)
@@ -2634,7 +2643,7 @@ fn export_pptx_falls_back_per_fragment_and_reports_each_logical_fragment_once() 
         .args(["export", "pptx"])
         .arg(
             util::workspace_root()
-                .join("crates/peitho/tests/fixtures/pptx-fragment-fallback/deck.md"),
+                .join("crates/peitho/tests/fixtures/export-fragment-fallback/deck.md"),
         )
         .arg("-o")
         .arg(&output)
@@ -2716,6 +2725,89 @@ fn export_pptx_falls_back_per_fragment_and_reports_each_logical_fragment_once() 
             .collect();
         assert_eq!(notes.len(), 1, "{key}: {stderr}");
     }
+}
+
+#[test]
+#[ignore = "requires real Chrome and xmllint"]
+fn export_pptx_hides_empty_clip_path_heading() {
+    let chrome = util::test_chrome_path().expect("Chrome is required for clip-path heading test");
+    let dir = util::clip_path_heading_deck();
+    Command::cargo_bin("peitho")
+        .unwrap()
+        .current_dir(dir.path())
+        .env("PEITHO_CHROME_PATH", chrome)
+        .env("NO_COLOR", "1")
+        .args(["export", "pptx"])
+        .assert()
+        .success()
+        .stdout("exported 1 slide(s) to deck.pptx\n")
+        .stderr(predicate::str::contains(
+            "note: slide 'hidden-section-title' step 0, slot 'title', fragment 'title:0' at source line 1: content is hidden by the layout's CSS and was not exported",
+        ).count(1));
+    let bytes = fs::read(dir.path().join("deck.pptx")).unwrap();
+    pptx_package_support::assert_package_valid_with(&bytes, &pptx_package_support::schema_root())
+        .unwrap();
+    let parts = package_xml(&bytes);
+    for (name, xml) in &parts {
+        if name.starts_with("ppt/slides/") || name.starts_with("ppt/slideLayouts/") {
+            assert!(!xml.contains("Hidden section title"), "{name}: {xml}");
+            let doc = roxmltree::Document::parse(xml).unwrap();
+            assert!(
+                !doc.descendants().any(|node| node.has_tag_name("ph")
+                    && matches!(node.attribute("type"), Some("title" | "ctrTitle"))),
+                "hidden title placeholder in {name}: {xml}"
+            );
+        }
+    }
+    assert!(slides(&parts).any(|slide| slide.contains("Visible body.")));
+}
+
+#[test]
+#[ignore = "requires real Chrome and xmllint"]
+fn export_pptx_rasterizes_non_stacked_paragraphs() {
+    let chrome = util::test_chrome_path().expect("Chrome is required for paragraph fallback test");
+    let dir = util::non_stacked_paragraph_deck();
+    Command::cargo_bin("peitho")
+        .unwrap()
+        .current_dir(dir.path())
+        .env("PEITHO_CHROME_PATH", chrome)
+        .env("NO_COLOR", "1")
+        .args(["export", "pptx"])
+        .assert()
+        .success()
+        .stdout("exported 1 slide(s) to deck.pptx\n")
+        .stderr(predicate::str::contains(
+            "note: slide 'two-column-list' step 0, slot 'body', fragment 'body:0' at source line 3: content was exported as an image because its paragraphs are not vertically stacked in source order",
+        ).count(1));
+    let bytes = fs::read(dir.path().join("deck.pptx")).unwrap();
+    pptx_package_support::assert_package_valid_with(&bytes, &pptx_package_support::schema_root())
+        .unwrap();
+    let parts = package_xml(&bytes);
+    let slides: Vec<_> = slides(&parts).collect();
+    assert_eq!(slides.len(), 1);
+    let doc = roxmltree::Document::parse(slides[0]).unwrap();
+    let pictures: Vec<_> = doc
+        .descendants()
+        .filter(|n| n.has_tag_name("pic"))
+        .collect();
+    assert_eq!(pictures.len(), 1);
+    assert_eq!(
+        pictures[0]
+            .descendants()
+            .find(|n| n.has_tag_name("cNvPr"))
+            .unwrap()
+            .attribute("descr"),
+        Some("one\ntwo\nthree\nfour")
+    );
+    // The title is the only native paragraph; the list belongs to the picture.
+    assert_eq!(doc.descendants().filter(|n| n.has_tag_name("p")).count(), 1);
+    assert_eq!(
+        doc.descendants()
+            .filter(|n| n.has_tag_name("t"))
+            .filter_map(|n| n.text())
+            .collect::<String>(),
+        "Two-column list"
+    );
 }
 
 #[test]
@@ -2862,7 +2954,7 @@ fn decode_pixels(png: &[u8], left: f64, top: f64, width: f64, height: f64) -> Ra
 // capture helpers as export, before any measurement or paint isolation mutates it.
 struct PlainScreenshot {
     pixels: RasterPixels,
-    region: peitho_core::pptx::measure::Rect,
+    region: peitho_core::export::measured::measure::Rect,
 }
 
 fn with_plain_page<T>(
@@ -2886,7 +2978,7 @@ fn with_plain_page<T>(
     let document = dir.path().join("plain.html");
     fs::write(
         &document,
-        peitho_core::render_pptx_measure_document(&deck.check_stylesheet_imports(dir.path()))
+        peitho_core::render_export_measure_document(&deck.check_stylesheet_imports(dir.path()))
             .unwrap(),
     )
     .unwrap();
@@ -2931,7 +3023,7 @@ fn with_plain_page<T>(
             deadline,
         )
         .unwrap();
-    cdp::wait_for_pptx_ready(&mut client, deadline).unwrap();
+    cdp::wait_for_export_measure_ready(&mut client, deadline).unwrap();
     let ready: bool = client.evaluate_json(r#"(async () => {
         await document.fonts.ready;
         await Promise.all([...document.images].map(image => image.complete ? Promise.resolve() : new Promise((resolve, reject) => {
@@ -2947,7 +3039,7 @@ fn with_plain_page<T>(
 #[ignore = "requires real Chrome"]
 fn export_pptx_fast_and_default_captures_have_equal_pixels_and_different_bytes() {
     use peitho::cdp::{PngCaptureRequest, ScreenshotClip};
-    use peitho_core::pptx::capture::PngImage;
+    use peitho_core::export::measured::capture::PngImage;
 
     let chrome = util::test_chrome_path().expect("Chrome is required for PNG encoding test");
     let deck = measurement_fixtures::render_with_css(
@@ -2993,7 +3085,7 @@ h1 { margin:0 0 24px; font:32px/40px sans-serif; }
 #[test]
 fn export_pptx_annotation_fixture_has_exact_fragment_annotations() {
     let dir = tempdir().unwrap();
-    let html = peitho_core::render_pptx_measure_document(
+    let html = peitho_core::render_export_measure_document(
         &annotation_fixture().check_stylesheet_imports(dir.path()),
     )
     .unwrap();
@@ -3052,7 +3144,7 @@ fn export_pptx_annotation_fixture_has_exact_fragment_annotations() {
 #[ignore = "requires real Chrome; checks annotation geometry, off-viewport capture and terminal background preparation"]
 fn export_pptx_annotations_are_neutral_and_background_preparation_is_terminal() {
     use peitho::cdp::{self, PngCaptureRequest, ScreenshotClip};
-    use peitho_core::pptx::measure::{validate_measurement, PptxMeasurement};
+    use peitho_core::export::measured::measure::{validate_measurement, ExportMeasurement};
     let chrome =
         util::test_chrome_path().expect("Chrome is required for annotation/capture geometry");
     let deck = annotation_fixture();
@@ -3117,7 +3209,7 @@ fn export_pptx_annotations_are_neutral_and_background_preparation_is_terminal() 
             facts["measurement"], facts["ordinary"],
             "measurement elements and character ranges must lay out like independently rendered ordinary slide HTML"
         );
-        let json = cdp::measure_pptx(
+        let json = cdp::measure_export(
             client
                 .enable_network_tracking(deadline)
                 .unwrap()
@@ -3126,7 +3218,7 @@ fn export_pptx_annotations_are_neutral_and_background_preparation_is_terminal() 
             deadline,
         )
         .unwrap();
-        let measured: PptxMeasurement = serde_json::from_str(&json).unwrap();
+        let measured: ExportMeasurement = serde_json::from_str(&json).unwrap();
         validate_measurement(&deck, &measured).unwrap();
         assert_eq!(measured.pages.len(), 2);
         for (index, page) in measured.pages.iter().enumerate() {
@@ -3159,7 +3251,7 @@ fn export_pptx_annotations_are_neutral_and_background_preparation_is_terminal() 
             let prepared: String = client
                 .evaluate_json(
                     &format!(
-                        "document[Symbol.for('peitho.pptx.measure')].prepareBackground({identity})"
+                        "document[Symbol.for('peitho.export.measure')].prepareBackground({identity})"
                     ),
                     deadline,
                 )
@@ -3208,7 +3300,7 @@ fn export_pptx_annotations_are_neutral_and_background_preparation_is_terminal() 
         let refused: Vec<String> = client
             .evaluate_json(
                 r#"(async () => {
-  const api = document[Symbol.for('peitho.pptx.measure')];
+  const api = document[Symbol.for('peitho.export.measure')];
   const results = [];
   for (const operation of [
     () => api.isolateRaster({key:'first',step:0,fragment:'body:0'}),
@@ -3226,7 +3318,7 @@ fn export_pptx_annotations_are_neutral_and_background_preparation_is_terminal() 
         assert_eq!(refused.len(), 3);
         for error in refused {
             assert!(
-                error.contains("PptxCaptureStateError")
+                error.contains("ExportCaptureStateError")
                     && error.contains("background preparation is terminal"),
                 "{error}"
             );
@@ -3710,7 +3802,7 @@ fn pixel_diagnostics(
     test_name: &str,
     raster: &RasterPixels,
     plain: Option<&RasterPixels>,
-    region: peitho_core::pptx::measure::Rect,
+    region: peitho_core::export::measured::measure::Rect,
     counts: &str,
 ) -> String {
     let (left, top, right, bottom) = (
@@ -3804,7 +3896,7 @@ fn assert_same_ink(
     test_name: &str,
     raster: &RasterPixels,
     plain: &RasterPixels,
-    region: peitho_core::pptx::measure::Rect,
+    region: peitho_core::export::measured::measure::Rect,
 ) -> String {
     assert_same_ink_with_context(test_name, raster, plain, region, "")
 }
@@ -3813,7 +3905,7 @@ fn assert_same_ink_with_context(
     test_name: &str,
     raster: &RasterPixels,
     plain: &RasterPixels,
-    region: peitho_core::pptx::measure::Rect,
+    region: peitho_core::export::measured::measure::Rect,
     context: &str,
 ) -> String {
     let mut different = 0;
@@ -3909,7 +4001,7 @@ fn export_pptx_zero_height_theme_keeps_main_frame_error() {
         ".peitho-slide { position:relative; width:var(--peitho-canvas-width); height:0; min-height:0; margin:0; padding:0; border:0; } .slot-body { position:absolute; left:80px; top:200px; }",
         &[
             "Chrome PPTX export failed",
-            "PPTX page sized step 0 slot body: Slot has no frame ancestor inside its slide",
+            "export measurement page sized step 0 slot body: Slot has no frame ancestor inside its slide",
         ],
     );
 }
@@ -4457,7 +4549,7 @@ h1 { position:absolute; left:100px; top:100px; width:300px; margin:0; font:20px/
     // their underline/glyph pixels and ensure the background does not duplicate
     // them; the prefix's underline must remain layout-owned on the first line.
     let region = if static_text {
-        peitho_core::pptx::measure::Rect {
+        peitho_core::export::measured::measure::Rect {
             y: plain.region.y + 40.0,
             h: plain.region.h - 40.0,
             ..plain.region
@@ -4478,7 +4570,7 @@ fn export_pptx_raster_list_item_keeps_outside_marker_ink() {
     let dir = tempdir().unwrap();
     let output = dir.path().join("list.pptx");
     let fixture =
-        util::workspace_root().join("crates/peitho/tests/fixtures/pptx-fragment-fallback");
+        util::workspace_root().join("crates/peitho/tests/fixtures/export-fragment-fallback");
     Command::cargo_bin("peitho")
         .unwrap()
         .env("PEITHO_CHROME_PATH", &chrome)
@@ -4511,7 +4603,7 @@ fn export_pptx_raster_list_item_keeps_outside_marker_ink() {
         &[("list", &layout)],
     );
     let plain = plain_screenshot(&chrome, &deck, ".items");
-    let region = peitho_core::pptx::measure::Rect {
+    let region = peitho_core::export::measured::measure::Rect {
         x: plain.region.x - 40.0,
         w: plain.region.w + 40.0,
         ..plain.region
@@ -4547,7 +4639,7 @@ fn export_pptx_raster_list_item_keeps_outside_marker_ink() {
             test_name,
             &raster,
             Some(&plain.pixels),
-            peitho_core::pptx::measure::Rect {
+            peitho_core::export::measured::measure::Rect {
                 x: f64::from(marker_right - 40) / 2.0,
                 y: f64::from(top) / 2.0,
                 w: 20.0,
@@ -4571,7 +4663,7 @@ fn export_pptx_raster_list_item_keeps_outside_marker_ink() {
 fn assert_blank_package_backgrounds(
     test_name: &str,
     bytes: &[u8],
-    region: peitho_core::pptx::measure::Rect,
+    region: peitho_core::export::measured::measure::Rect,
 ) {
     let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
     let mut backgrounds = 0;
@@ -4653,7 +4745,7 @@ fn export_pptx_decimal_leading_zero_markers_are_complete_and_tightly_trimmed() {
     let deck =
         measurement_fixtures::render_with_layout_sources(&markdown, css, &[("main", layout)]);
     let plain = plain_screenshot(&chrome, &deck, ".items");
-    let region = peitho_core::pptx::measure::Rect {
+    let region = peitho_core::export::measured::measure::Rect {
         x: plain.region.x - 80.0,
         w: plain.region.w + 80.0,
         ..plain.region
@@ -4689,7 +4781,7 @@ fn export_pptx_decimal_leading_zero_markers_are_complete_and_tightly_trimmed() {
         test_name,
         &raster,
         Some(&plain.pixels),
-        peitho_core::pptx::measure::Rect {
+        peitho_core::export::measured::measure::Rect {
             x: f64::from(window.0) / 2.0,
             y: f64::from(window.1) / 2.0,
             w: f64::from(window.2 - window.0) / 2.0,

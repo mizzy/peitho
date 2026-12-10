@@ -57,9 +57,24 @@ pub const MATRIX_ROWS: &[(&str, &str, usize, usize)] = &[
         3,
         11,
     ),
-    ("notes", "crates/peitho/tests/fixtures/pptx/notes.md", 3, 4),
-    ("mixed", "crates/peitho/tests/fixtures/pptx/mixed.md", 3, 3),
-    ("cards", "crates/peitho/tests/fixtures/pptx/cards.md", 2, 2),
+    (
+        "notes",
+        "crates/peitho/tests/fixtures/export-measure/notes.md",
+        3,
+        4,
+    ),
+    (
+        "mixed",
+        "crates/peitho/tests/fixtures/export-measure/mixed.md",
+        3,
+        3,
+    ),
+    (
+        "cards",
+        "crates/peitho/tests/fixtures/export-measure/cards.md",
+        2,
+        2,
+    ),
 ];
 
 #[path = "../../../peitho-core/tests/support/embed_card_cache_key.rs"]

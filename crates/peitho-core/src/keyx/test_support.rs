@@ -104,7 +104,7 @@ where
 /// Isolated background controls use the completed typed model and registry.
 /// Their arbitrary PNG sizes are independent of capture's integer device scale.
 pub fn background_property_probe(
-    pngs: [crate::pptx::design::PngBytes; 4],
+    pngs: [crate::export::measured::design::PngBytes; 4],
 ) -> Result<Vec<u8>, PackageError> {
     use super::model::SlideBackground;
     Package::build(SizePt::new(960.0, 540.0)?, |mut package| {
@@ -136,7 +136,7 @@ pub fn background_property_probe(
     })
 }
 
-use crate::pptx::{capture::CaptureDiagnostic, design::TextStyle, ImageBytes};
+use crate::export::measured::{capture::CaptureDiagnostic, design::TextStyle, ImageBytes};
 
 use super::{model::Text, text};
 
@@ -144,7 +144,7 @@ use super::{model::Text, text};
 /// measured marker vocabulary does not currently produce. Probe it explicitly.
 pub fn decimal_paren_right_number_format() -> serde_json::Value {
     serde_json::to_value(text::list_number_format(
-        crate::pptx::design::NumberingScheme::DecimalParenRight,
+        crate::export::measured::design::NumberingScheme::DecimalParenRight,
     ))
     .expect("number format contains only enum and boolean fields")
 }
@@ -238,7 +238,7 @@ pub struct ProbeOutput {
 /// Construct an expected fact from caller-authored half-EMU increases, without
 /// running a content emitter or the cell-padding compensation.
 pub fn cell_padding_diagnostic(
-    location: crate::pptx::measure::MeasurementLocation,
+    location: crate::export::measured::measure::MeasurementLocation,
     row: usize,
     column: usize,
     sides: &[(CellSide, u64)],
@@ -261,7 +261,7 @@ pub fn cell_padding_diagnostic(
 /// Further controls change only schema-supported properties in probe JSON.
 pub fn number_property_probe() -> Result<Vec<u8>, PackageError> {
     use super::model::{Alignment, ParagraphLineSpacing, SlideBackground, SlideNumber};
-    use crate::pptx::design::{BodyWrap, LineSpacing};
+    use crate::export::measured::design::{BodyWrap, LineSpacing};
     Package::build(SizePt::new(960.0, 540.0)?, |mut package| {
         let label_paragraph = package.add_paragraph_preset(ParagraphStyle::new(
             "Helvetica",
@@ -325,7 +325,7 @@ pub fn table_property_probe() -> Result<Vec<u8>, ProbeError> {
         CellText, CharacterFill, Color, Finite, Paragraph, ParagraphFormatting,
         ParagraphLineSpacing, Stroke, Table, TableCell,
     };
-    use crate::pptx::measure::MeasurementLocation;
+    use crate::export::measured::measure::MeasurementLocation;
     use serde_json::{json, Value};
     use std::io::{Cursor, Write};
     use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
@@ -336,7 +336,7 @@ pub fn table_property_probe() -> Result<Vec<u8>, ProbeError> {
         characters.italic = false.into();
         characters.tracking = Finite::hundredths(0).into();
         style.line_spacing = ParagraphLineSpacing::exact(
-            crate::pptx::design::LineSpacing::new(3000).expect("30 pt"),
+            crate::export::measured::design::LineSpacing::new(3000).expect("30 pt"),
         )
         .into();
         style.space_before = Finite::hundredths(0).into();
@@ -445,7 +445,8 @@ pub fn table_property_probe() -> Result<Vec<u8>, ProbeError> {
                                 paragraphs,
                                 ParagraphFormatting::probe_base(paragraph),
                             ),
-                            [crate::pptx::design::CellMargin::new(0).expect("zero margin"); 4],
+                            [crate::export::measured::design::CellMargin::new(0)
+                                .expect("zero margin"); 4],
                             Some(CharacterFill {
                                 color: Color::Rgba(fill),
                             }),
@@ -745,7 +746,7 @@ pub fn text_property_probe() -> Result<Vec<u8>, ProbeError> {
         Wrapping,
         Aligned,
     }
-    use crate::pptx::design::{
+    use crate::export::measured::design::{
         Bullet, FontPair, FontSize, LetterSpacing, LineSpacing, ParagraphIndent, TextAlignment,
         TextSpacing, Typeface,
     };
@@ -1116,7 +1117,7 @@ pub fn text_property_probe() -> Result<Vec<u8>, ProbeError> {
                     fonts,
                     font_size: FontSize::new(2400).expect("24 pt probe"),
                     letter_spacing: LetterSpacing::new(0).expect("zero probe tracking"),
-                    color: crate::pptx::design::RgbColor::new(17, 34, 51),
+                    color: crate::export::measured::design::RgbColor::new(17, 34, 51),
                     bold: case.bold,
                     italic: case.italic,
                     alignment: case.alignment,

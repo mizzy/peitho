@@ -39,9 +39,9 @@ await build({
 
 await build({
   ...shared,
-  entryPoints: ["src/pptxMeasure.ts"],
+  entryPoints: ["src/exportMeasure.ts"],
   format: "iife",
-  globalName: "PeithoPptxMeasure",
-  outfile: "dist/pptx-measure.js",
+  globalName: "PeithoExportMeasure",
+  outfile: "dist/export-measure.js",
   sourcemap: false
 });

@@ -1,4 +1,4 @@
-use peitho_core::pptx::test_support::{self, CapturePlanTestExt};
+use peitho_core::export::measured::test_support::{self, CapturePlanTestExt};
 use std::collections::BTreeSet;
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
@@ -14,14 +14,17 @@ mod fixtures;
 #[path = "support/pptx_package.rs"]
 mod support;
 
-#[path = "support/pptx_measure.rs"]
+#[path = "support/export_measure.rs"]
 // The shared measurement fixtures retain the public BuildError API.
 #[allow(clippy::result_large_err)]
 mod m;
 
 #[test]
 fn pptx_xsd_mixed_shapes_enforce_integer_geometry_cell_order_and_colour() {
-    use peitho_core::pptx::{build, capture::CapturePlan, measure::validate_measurement};
+    use peitho_core::{
+        export::measured::{capture::CapturePlan, measure::validate_measurement},
+        pptx::build,
+    };
     let deck = m::render(m::MIXED);
     let measured = m::mixed();
     let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
@@ -747,7 +750,7 @@ fn pptx_xsd_checksums_reject_changed_missing_and_unlisted_schemas() {
 
 #[test]
 fn pptx_relationship_targets_follow_component_grammar_and_validate_as_any_uri() {
-    use peitho_core::pptx::links::{classify_link, LinkTarget};
+    use peitho_core::export::measured::links::{classify_link, LinkTarget};
 
     let mut probes: Vec<(String, String)> = m::URL_PROBES
         .iter()
@@ -851,7 +854,10 @@ fn pptx_relationship_targets_follow_component_grammar_and_validate_as_any_uri() 
 
 #[test]
 fn pptx_xsd_links_numbers_notes_enforce_field_ids_order_and_text_bodies() {
-    use peitho_core::pptx::{build, capture::CapturePlan, measure::validate_measurement};
+    use peitho_core::{
+        export::measured::{capture::CapturePlan, measure::validate_measurement},
+        pptx::build,
+    };
     let deck = m::render(&m::links_numbers_notes_source(false));
     let measured = m::links_numbers_notes(false);
     let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();

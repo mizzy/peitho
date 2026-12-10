@@ -24,6 +24,10 @@ use crate::{
     embed_card::{generic_embed_card_css, EmbedCardAssets},
     emphasis::{emphasis_code, EmphasisMark, LineEmphasis, LineMark},
     error::{BuildError, ErrorKind, Result},
+    export::measured::measure::{
+        measurement_content_kind, measurement_fragments, measurement_pages, measurement_slots,
+        ContentKind,
+    },
     fence_info::CodeTitle,
     highlight::{render_plain_lines, Highlighter},
     layout::LayoutAssets,
@@ -32,17 +36,14 @@ use crate::{
         Checked, CheckedSlide, CheckedSlot, Deck, DeckLang, PageNumberFormat, PublicReveal,
         Rendered,
     },
-    pptx::measure::{
-        measurement_content_kind, measurement_fragments, measurement_pages, measurement_slots,
-        ContentKind,
-    },
     theme::{build_font_scope_css, ThemeCss},
 };
 
 const PDF_FLATTEN_JS: &str = include_str!("pdf_flatten.js");
 const DISTRIBUTION_VIEWER_JS: &str =
     include_str!("../../../packages/peitho-present/dist/viewer.js");
-const PPTX_MEASURE_JS: &str = include_str!("../../../packages/peitho-present/dist/pptx-measure.js");
+const EXPORT_MEASURE_JS: &str =
+    include_str!("../../../packages/peitho-present/dist/export-measure.js");
 // An identity transform keeps absolute/fixed layout children anchored to the
 // slide even without page-number positioning, just as on the fitted surfaces.
 const UNSCALED_SLIDE_RULE: &str = ".peitho-slide { transform: scale(1); }";
@@ -54,7 +55,7 @@ const UNSCALED_SLIDE_RULE: &str = ".peitho-slide { transform: scale(1); }";
 // layer per canvas-sized wrap starts every slide's tiles at the slide's own
 // origin. It must be the clipping wrap, not the slide: content overflowing the
 // slide to the top or left moves a slide layer's origin (measured).
-const PPTX_SLIDE_LAYER_RULE: &str = ".peitho-slide-wrap { will-change: transform; }";
+const EXPORT_SLIDE_LAYER_RULE: &str = ".peitho-slide-wrap { will-change: transform; }";
 const LINT_MEASURE_JS: &str = include_str!("lint_measure.js");
 const CODE_EMPHASIS_CSS: &str = include_str!("../assets/code-emphasis.css");
 const CODE_TITLE_CSS: &str = include_str!("../assets/code-title.css");
@@ -75,7 +76,7 @@ struct EditCommentPayload<'a> {
     md: &'a str,
 }
 
-/// Private preview or PPTX measurement metadata found in distribution HTML.
+/// Private preview or export measurement metadata found in distribution HTML.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrivateAnnotationHit {
     EditSourceSpanAttribute,
@@ -97,7 +98,7 @@ impl PrivateAnnotationHit {
             Self::MeasureFragmentAttribute => ("attribute", "data-peitho-frag"),
             Self::MeasureSlotAttribute => ("attribute", "data-peitho-slot"),
             Self::MeasureAcceptsAttribute => ("attribute", "data-peitho-accepts"),
-            Self::MeasureRasterAttribute => ("attribute", "data-peitho-pptx-raster"),
+            Self::MeasureRasterAttribute => ("attribute", "data-peitho-export-raster"),
             Self::MeasureMarkerComment => ("comment", "peitho-frag"),
         }
     }
@@ -118,7 +119,7 @@ impl PrivateAnnotationHit {
             | Self::MeasureSlotAttribute
             | Self::MeasureAcceptsAttribute
             | Self::MeasureRasterAttribute
-            | Self::MeasureMarkerComment => "private PPTX measurement",
+            | Self::MeasureMarkerComment => "private export measurement",
         }
     }
 }
@@ -266,15 +267,17 @@ impl MeasureFragment<'_> {
                 ContentKind::Raster {
                     reason: Some(reason),
                 } => format!(
-                    " data-peitho-pptx-raster=\"{}\"",
+                    " data-peitho-export-raster=\"{}\"",
                     encode_double_quoted_attribute(
-                        &serde_json::to_string(&crate::pptx::measure::RasterReason::Fragment(
-                            reason.clone()
-                        ))
+                        &serde_json::to_string(
+                            &crate::export::measured::measure::RasterReason::Fragment(
+                                reason.clone()
+                            )
+                        )
                         .expect("raster reason serializes")
                     )
                 ),
-                ContentKind::Raster { reason: None } => " data-peitho-pptx-raster".into(),
+                ContentKind::Raster { reason: None } => " data-peitho-export-raster".into(),
                 ContentKind::Text | ContentKind::Table | ContentKind::Picture { .. } =>
                     String::new(),
             }
@@ -2900,7 +2903,7 @@ fn pdf_step_pages_script_from_entries<'a>(
     embedded_distribution_viewer_script(&body)
 }
 
-/// Render the private, unscaled PPTX measurement projection of retained checked
+/// Render the private, unscaled export measurement projection of retained checked
 /// IR, using the original syntax set and resolved layout assets. Public render
 /// entry points cannot select measurement annotations.
 ///
@@ -2909,17 +2912,17 @@ fn pdf_step_pages_script_from_entries<'a>(
 /// their import layers, conditions, and all other CSS bytes are preserved.
 ///
 /// ```compile_fail
-/// use peitho_core::{render_pptx_measure_document, Deck, Rendered};
+/// use peitho_core::{render_export_measure_document, Deck, Rendered};
 /// fn unchecked_imports(deck: &Deck<Rendered>) {
-///     render_pptx_measure_document(deck);
+///     render_export_measure_document(deck);
 /// }
 /// ```
 ///
 /// The callable CDP entry point is
-/// `document[Symbol.for("peitho.pptx.measure")]({ timeoutMs, quietPeriodMs })`.
+/// `document[Symbol.for("peitho.export.measure")]({ timeoutMs, quietPeriodMs })`.
 /// The CLI supplies both durations; the quiet period is owned by Rust.
 /// It returns a Promise of the complete measurement JSON string. Poll
-/// `data-peitho-pptx-ready` first and reject terminal `data-peitho-pptx-error`;
+/// `data-peitho-export-ready` first and reject terminal `data-peitho-export-error`;
 /// ready covers parsed-slide announcement and reveal expansion only. The
 /// measurer itself waits for fonts and images. The same callable object exposes
 /// `isolateRaster({key, step, fragment})` / `restoreRaster()` before terminal
@@ -2931,7 +2934,7 @@ fn pdf_step_pages_script_from_entries<'a>(
 /// // Public build/render callers cannot request private measurement annotations.
 /// use peitho_core::render::MeasureAnnotations;
 /// ```
-pub fn render_pptx_measure_document(
+pub fn render_export_measure_document(
     unavailable_imports: &crate::phase::UnavailableStylesheetImports<'_>,
 ) -> Result<String> {
     #[derive(serde::Serialize)]
@@ -2987,11 +2990,11 @@ pub fn render_pptx_measure_document(
         PublicReveal::Final => "",
         PublicReveal::Steps => "        document.head.appendChild(PeithoViewer.createStepStateStyle(document));\n        PeithoViewer.expandRevealStepPages(document, slides);",
     };
-    let bootstrap = include_str!("pptx_measure_bootstrap.js")
+    let bootstrap = include_str!("export_measure_bootstrap.js")
         .replace("__PEITHO_VIEWER_JS__", DISTRIBUTION_VIEWER_JS)
-        .replace("__PEITHO_PPTX_SLIDES__", &slide_json)
-        .replace("__PEITHO_PPTX_EXPAND__", expansion)
-        .replace("__PEITHO_MEASURE_JS__", PPTX_MEASURE_JS);
+        .replace("__PEITHO_EXPORT_SLIDES__", &slide_json)
+        .replace("__PEITHO_EXPORT_EXPAND__", expansion)
+        .replace("__PEITHO_EXPORT_MEASURE_JS__", EXPORT_MEASURE_JS);
     // Inline CSS keeps its CSSOM readable on file:// and resolves relative URLs
     // in the measurement workspace. CSS escapes protect HTML raw-text end tags.
     let css = unavailable_imports.measurement_css();
@@ -3033,20 +3036,24 @@ pub fn render_pptx_measure_document(
 <html lang="{lang}">
 <head>
   <meta charset="utf-8">
-  <script type="application/json" id="peitho-pptx-pages">{pages_json}</script>
+  <script type="application/json" id="peitho-export-pages">{pages_json}</script>
   <script>
 {bootstrap}  </script>
+  <style data-peitho-export-capture>
+    @layer peitho-export-capture {{
+    }}
+  </style>
   <style>
 {theme_css}
   </style>
-  <title>Peitho PPTX Measurement</title>
+  <title>Peitho Export Measurement</title>
   <style>
     :root {{ --peitho-canvas-width: {canvas_width}px; --peitho-canvas-height: {canvas_height}px; --peitho-canvas-aspect: {canvas_aspect}; }}
     html {{ scrollbar-width: none; }}
     html, body {{ margin: 0; padding: 0; }}
     body, .peitho-slide-wrap {{ width: {canvas_width}px; }}
     .peitho-slide-wrap {{ height: {canvas_height}px; overflow: hidden; }}
-    {PPTX_SLIDE_LAYER_RULE}
+    {EXPORT_SLIDE_LAYER_RULE}
     {UNSCALED_SLIDE_RULE}
   </style>
 </head>
@@ -4180,7 +4187,7 @@ mod tests {
     }
 
     #[test]
-    fn pptx_rendered_ir_preserves_slots_and_declaration_order() {
+    fn export_rendered_ir_preserves_slots_and_declaration_order() {
         let layout_html = r#"<section class="slide">
   <h1><slot name="title" accepts="inline" arity="1"></slot></h1>
   <slot name="zeta" accepts="blocks" arity="1..*"></slot>
@@ -6646,7 +6653,7 @@ Second **paragraph**.
             ["fonts/%2F.css", "fonts/present.css"]
         );
         assert!(checked.iter().next().is_none());
-        assert!(render_pptx_measure_document(&checked)
+        assert!(render_export_measure_document(&checked)
             .unwrap()
             .contains(css));
     }
@@ -6721,7 +6728,7 @@ Second **paragraph**.
     }
 
     #[test]
-    fn pptx_measure_document_replaces_missing_and_outside_import_urls_after_builtin_insertion() {
+    fn export_measure_document_replaces_missing_and_outside_import_urls_after_builtin_insertion() {
         use crate::StylesheetImportReason::{Missing, OutsideOutput};
 
         let first = "@import url(\"fonts/missing.css\") layer(fonts);";
@@ -6764,8 +6771,8 @@ Second **paragraph**.
         );
         // `ordinary` already replaces the `..` import because OutsideOutput never consults the predicate.
         let ordinary =
-            render_pptx_measure_document(&deck.check_stylesheet_imports_with(|_| true)).unwrap();
-        let filtered = render_pptx_measure_document(&missing).unwrap();
+            render_export_measure_document(&deck.check_stylesheet_imports_with(|_| true)).unwrap();
+        let filtered = render_export_measure_document(&missing).unwrap();
         assert_eq!(
             filtered,
             ordinary
@@ -9259,7 +9266,7 @@ Paragraph after heading.
         .unwrap()
     }
 
-    fn strip_pptx_measure_annotations(html: &str) -> String {
+    fn strip_export_measure_annotations(html: &str) -> String {
         rewrite_str(
             html,
             RewriteStrSettings {
@@ -9268,7 +9275,7 @@ Paragraph after heading.
                         "data-peitho-slot",
                         "data-peitho-accepts",
                         "data-peitho-frag",
-                        "data-peitho-pptx-raster",
+                        "data-peitho-export-raster",
                         "data-peitho-step",
                     ] {
                         element.remove_attribute(attribute);
@@ -9287,22 +9294,22 @@ Paragraph after heading.
         .unwrap()
     }
 
-    fn assert_pptx_measure_preserves_html(deck: &Deck<Rendered>) {
+    fn assert_export_measure_preserves_html(deck: &Deck<Rendered>) {
         let document =
-            render_pptx_measure_document(&deck.check_stylesheet_imports_with(|_| true)).unwrap();
-        let body = pptx_measure_slide_body(&document);
+            render_export_measure_document(&deck.check_stylesheet_imports_with(|_| true)).unwrap();
+        let body = export_measure_slide_body(&document);
         let measured = body
             .strip_prefix("  <div class=\"peitho-slide-wrap\">")
             .unwrap()
             .strip_suffix("</div>\n")
             .unwrap();
         assert_eq!(
-            strip_pptx_measure_annotations(measured),
+            strip_export_measure_annotations(measured),
             deck.slides()[0].html()
         );
     }
 
-    fn render_pptx_fragment_fixture(
+    fn render_export_fragment_fixture(
         accepts: Accepts,
         fragments: Vec<SourceFragment>,
     ) -> Deck<Rendered> {
@@ -9342,12 +9349,12 @@ Paragraph after heading.
     }
 
     #[test]
-    fn pptx_measure_annotations_preserve_fragment_html() {
+    fn export_measure_annotations_preserve_fragment_html() {
         let inline = render_checked_deck_with_layout(
             "::: {slot=title}\n\n# First\n\n## Second\n\n::: ",
             multi_title_layout(),
         );
-        assert_pptx_measure_preserves_html(&inline);
+        assert_export_measure_preserves_html(&inline);
         for (accepts, fragments) in [
             (
                 Accepts::Text,
@@ -9438,43 +9445,45 @@ Paragraph after heading.
                 )],
             ),
         ] {
-            assert_pptx_measure_preserves_html(&render_pptx_fragment_fixture(accepts, fragments));
+            assert_export_measure_preserves_html(&render_export_fragment_fixture(
+                accepts, fragments,
+            ));
         }
         let breaks = render_checked_deck_with_layout(
             "---\nbreaks: true\n---\n# T\n\nFirst line\nsecond line.\n\n> Quote line\n> next line.",
             title_body_layout(),
         );
         assert!(breaks.slides()[0].html().contains("<br />"));
-        assert_pptx_measure_preserves_html(&breaks);
+        assert_export_measure_preserves_html(&breaks);
     }
 
     #[test]
-    fn pptx_measure_deleted_slots_preserve_structure_and_containing_block() {
+    fn export_measure_deleted_slots_preserve_structure_and_containing_block() {
         let deck = render_checked_deck_with_layout("# T", title_body_layout());
         let document =
-            render_pptx_measure_document(&deck.check_stylesheet_imports_with(|_| true)).unwrap();
+            render_export_measure_document(&deck.check_stylesheet_imports_with(|_| true)).unwrap();
         assert!(document.contains(".peitho-slide { transform: scale(1); }"));
         assert!(document.contains(".peitho-slide-wrap { will-change: transform; }"));
-        let records = pptx_page_records(&document);
+        let records = export_page_records(&document);
         assert_eq!(
             records[0]["slots"],
             serde_json::json!([
                 {"name":"title","empty":false},{"name":"body","empty":true}
             ])
         );
-        assert!(!pptx_measure_slide_body(&document).contains("<slot"));
-        assert_pptx_measure_preserves_html(&deck);
+        assert!(!export_measure_slide_body(&document).contains("<slot"));
+        assert_export_measure_preserves_html(&deck);
     }
 
     #[test]
-    fn pptx_page_records_identify_ir_tables_independently_of_layout_scripts() {
+    fn export_page_records_identify_ir_tables_independently_of_layout_scripts() {
         let deck = render_checked_deck_with_layout(
             "# Table\n\n| Head |\n| --- |\n| Cell |\n",
             title_body_layout(),
         );
         let document =
-            render_pptx_measure_document(&deck.check_stylesheet_imports_with(|_| true)).unwrap();
-        let records = pptx_page_records(&document);
+            render_export_measure_document(&deck.check_stylesheet_imports_with(|_| true)).unwrap();
+        let records = export_page_records(&document);
         assert_eq!(
             records[0]["slots"][1]["tables"],
             serde_json::json!(["body:0"])
@@ -9483,11 +9492,11 @@ Paragraph after heading.
     }
 
     #[test]
-    fn pptx_measure_page_records_distinguish_deleted_and_reveal_hidden_slots() {
+    fn export_measure_page_records_distinguish_deleted_and_reveal_hidden_slots() {
         let deck = render_checked_deck_with_layout("---\npublic_reveal: steps\n---\n# Reveal\n\n::: {reveal}\n\nFuture.\n\n:::\n\n---\n# Plain\n\n---\n# Emphasis\n\n```rust {|1@2|2@1}\nlet a = 1;\nlet b = 2;\n```", title_body_code_layout());
         let document =
-            render_pptx_measure_document(&deck.check_stylesheet_imports_with(|_| true)).unwrap();
-        let records = pptx_page_records(&document);
+            render_export_measure_document(&deck.check_stylesheet_imports_with(|_| true)).unwrap();
+        let records = export_page_records(&document);
         assert_eq!(
             records
                 .as_array()
@@ -9522,8 +9531,8 @@ Paragraph after heading.
     }
 
     #[test]
-    fn pptx_measure_slot_emission_requires_exact_fragment_ids() {
-        let deck = render_pptx_fragment_fixture(
+    fn export_measure_slot_emission_requires_exact_fragment_ids() {
+        let deck = render_export_fragment_fixture(
             Accepts::Blocks,
             vec![SourceFragment::math(7, "<span>math</span>", "x")],
         );
@@ -9556,7 +9565,7 @@ Paragraph after heading.
     }
 
     #[test]
-    fn pptx_measure_table_after_inline_output_preserves_pulldown_bytes() {
+    fn export_measure_table_after_inline_output_preserves_pulldown_bytes() {
         let source = SourceFragment::table(7, "| H |\n| - |\n| C |\n")
             .try_map_image_src::<ResolvedImagePath, (), _>(|_| unreachable!())
             .unwrap();
@@ -9600,10 +9609,10 @@ Paragraph after heading.
             off_body_render_context(false, &BTreeMap::new(), &Highlighter::defaults()),
         )
         .unwrap();
-        assert_eq!(strip_pptx_measure_annotations(&annotated), ordinary);
+        assert_eq!(strip_export_measure_annotations(&annotated), ordinary);
     }
 
-    fn render_pptx_measure_document_fixture() -> String {
+    fn render_export_measure_document_fixture() -> String {
         let layout = parse_layout("fixture", r#"<section><h2><slot name="subtitle" accepts="inline" arity="0..*"></slot></h2><slot name="body" accepts="blocks" arity="0..*"></slot><slot name="code" accepts="code" arity="0..*"></slot><img class="logo" src="assets/broken.png"><script>
 window.layoutRuns = (window.layoutRuns ?? 0) + 1;
 window.hadBacklog = Array.isArray(window.__peithoShadowRoots);
@@ -9624,29 +9633,53 @@ if (window.task7Scenario === "canvas-error") {
 }
 </script></section>"#).unwrap();
         let deck = render_checked_deck_with_layout("---\npublic_reveal: steps\npage_numbers: current\n---\n<!-- {\"key\":\"slide\"} -->\n::: {reveal}\n\nFirst.\n\nSecond.\n\n:::\n", layout);
-        render_pptx_measure_document(&deck.check_stylesheet_imports_with(|_| true)).unwrap()
+        render_export_measure_document(&deck.check_stylesheet_imports_with(|_| true)).unwrap()
     }
 
     #[test]
-    fn pptx_measure_document_fixture_matches_rust_output() {
+    fn export_measure_document_fixture_matches_rust_output() {
         // Keep an independently runnable TS fixture, with Rust as the drift authority.
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../packages/peitho-present/test/fixtures/pptx-measure-document.html");
-        let rendered = render_pptx_measure_document_fixture();
-        if std::env::var_os("UPDATE_PPTX_MEASURE_FIXTURE").is_some() {
+            .join("../../packages/peitho-present/test/fixtures/export-measure-document.html");
+        let rendered = render_export_measure_document_fixture();
+        if std::env::var_os("UPDATE_EXPORT_MEASURE_FIXTURE").is_some() {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, &rendered).unwrap();
         }
-        const REGENERATE: &str = "UPDATE_PPTX_MEASURE_FIXTURE=1 cargo test -p peitho-core --lib render::tests::pptx_measure_document_fixture_matches_rust_output -- --exact";
+        const REGENERATE: &str = "UPDATE_EXPORT_MEASURE_FIXTURE=1 cargo test -p peitho-core --lib render::tests::export_measure_document_fixture_matches_rust_output -- --exact";
         let fixture = std::fs::read_to_string(path).unwrap_or_else(|cause| {
-            panic!("Cannot read the PPTX measurement document fixture: {cause}. Regenerate after rebuilding the bundles:\n{REGENERATE}");
+            panic!("Cannot read the export measurement document fixture: {cause}. Regenerate after rebuilding the bundles:\n{REGENERATE}");
         });
         assert!(fixture == rendered,
-            "PPTX measurement document fixture drifted. Regenerate after rebuilding the bundles:\n{REGENERATE}");
+            "export measurement document fixture drifted. Regenerate after rebuilding the bundles:\n{REGENERATE}");
     }
 
     #[test]
-    fn pptx_measure_document_inlines_css_and_escapes_style_end_tags() {
+    fn export_measure_document_emits_one_static_capture_sheet_as_the_first_layer() {
+        let css = "@layer theme { p { transition: all .3s; animation: fade .4s both; } }";
+        let deck =
+            render_checked_deck_with_layout_and_css("# Title\n\nBody", title_body_layout(), css);
+        let html =
+            render_export_measure_document(&deck.check_stylesheet_imports_with(|_| true)).unwrap();
+        assert_eq!(
+            html.matches("<style data-peitho-export-capture>").count(),
+            1
+        );
+        let first_style = html.split_once("<style").unwrap().1;
+        let (capture, rest) = first_style.split_once("</style>").unwrap();
+        assert!(capture.starts_with(" data-peitho-export-capture>"));
+        assert_eq!(capture.matches("@layer").count(), 1);
+        let (_, layer) = capture
+            .split_once("@layer peitho-export-capture {")
+            .unwrap();
+        assert_eq!(layer.trim(), "}");
+        assert!(rest.contains(css));
+        assert!(rest.contains("<body>"));
+        assert_eq!(deck.css(), css);
+    }
+
+    #[test]
+    fn export_measure_document_inlines_css_and_escapes_style_end_tags() {
         let css = r#"@font-face { font-family: deck; src: url("fonts/deck.woff2"); }
 .peitho-slide { background-image: url("assets/background.png"); }
 p::after { content: "日本語 </style></STYLE></StYlE></stylemore> </styling> </stylé> <\/style>"; }"#;
@@ -9656,15 +9689,15 @@ p::after { content: "日本語 <\/style><\/STYLE><\/StYlE><\/stylemore> </stylin
         let deck =
             render_checked_deck_with_layout_and_css("# Title\n\nBody", title_body_layout(), css);
         let html =
-            render_pptx_measure_document(&deck.check_stylesheet_imports_with(|_| true)).unwrap();
+            render_export_measure_document(&deck.check_stylesheet_imports_with(|_| true)).unwrap();
         assert!(html.contains(&format!(
-            "  <style>\n{expected_css}\n  </style>\n  <title>Peitho PPTX Measurement</title>"
+            "  <style>\n{expected_css}\n  </style>\n  <title>Peitho Export Measurement</title>"
         )));
         assert!(!html.contains(r#"<link rel="stylesheet" href="peitho.css">"#));
         assert_eq!(deck.css(), css);
     }
 
-    fn pptx_measure_slide_body(document: &str) -> &str {
+    fn export_measure_slide_body(document: &str) -> &str {
         document
             .split_once("<body>\n")
             .unwrap()
@@ -9674,9 +9707,9 @@ p::after { content: "日本語 <\/style><\/STYLE><\/StYlE><\/stylemore> </stylin
             .0
     }
 
-    fn pptx_page_records(document: &str) -> serde_json::Value {
+    fn export_page_records(document: &str) -> serde_json::Value {
         let json = document
-            .split_once(r#"id="peitho-pptx-pages">"#)
+            .split_once(r#"id="peitho-export-pages">"#)
             .unwrap()
             .1
             .split_once("</script>")
@@ -9686,7 +9719,7 @@ p::after { content: "日本語 <\/style><\/STYLE><\/StYlE><\/stylemore> </stylin
     }
 
     #[test]
-    fn pptx_measure_document_is_private_and_reuses_public_steps() {
+    fn export_measure_document_is_private_and_reuses_public_steps() {
         let layout = parse_layout("measure", r#"<section><h1><slot name="title" accepts="inline" arity="1..*"></slot></h1><slot name="body" accepts="blocks" arity="0..*"></slot><slot name="code" accepts="code" arity="0..*"></slot><slot name="unused" accepts="text" arity="0..*"></slot></section>"#).unwrap();
         let body = "::: {slot=title}\n\n# First *heading*\n\n## Second **heading**\n\n:::\n\n- one\n\n- two\n\nClaim[^n].\n\n[^n]: Note body.\n\n```rust title=main.rs\nfn main() {}\n```\n\n```text\nplain\n```\n\n::: {reveal}\n\nLater.\n\n:::\n\n<!-- speaker secret -->\n";
         let rendered = render_checked_deck_with_layout(&format!("---\npublic_reveal: steps\npage_numbers: current_of_total\nlang: ja\nresolution: 2560x1440\n---\n{body}"), layout.clone());
@@ -9694,9 +9727,10 @@ p::after { content: "日本語 <\/style><\/STYLE><\/StYlE><\/stylemore> </stylin
         let pdf = render_pdf_document(&rendered);
         let lint = render_lint_document(&rendered);
         let scroll = render_scroll_document(&rendered, Some("Measure"), None);
-        let html = render_pptx_measure_document(&rendered.check_stylesheet_imports_with(|_| true))
-            .unwrap();
-        let slide = pptx_measure_slide_body(&html);
+        let html =
+            render_export_measure_document(&rendered.check_stylesheet_imports_with(|_| true))
+                .unwrap();
+        let slide = export_measure_slide_body(&html);
         assert_eq!(rendered.slides()[0].html(), ordinary);
         assert_eq!(render_pdf_document(&rendered), pdf);
         assert_eq!(render_lint_document(&rendered), lint);
@@ -9725,7 +9759,7 @@ p::after { content: "日本語 <\/style><\/STYLE><\/StYlE><\/stylemore> </stylin
         assert!(slide.contains(r#"data-peitho-page-number="1" data-peitho-page-total="1""#));
         assert!(slide.contains(r#"data-peitho-step="1""#));
         assert_eq!(
-            pptx_page_records(&html),
+            export_page_records(&html),
             serde_json::json!([{"key":"slide-1","step":0,"slots":[{"name":"title","empty":false},{"name":"body","empty":false},{"name":"code","empty":false},{"name":"unused","empty":true}]},
                 {"key":"slide-1","step":1,"slots":[{"name":"title","empty":false},{"name":"body","empty":false},{"name":"code","empty":false},{"name":"unused","empty":true}]}])
         );
@@ -9741,7 +9775,7 @@ p::after { content: "日本語 <\/style><\/STYLE><\/StYlE><\/stylemore> </stylin
         assert_eq!(strip_edit_annotations(&html), html);
         let announce = html.find("PeithoViewer.announceParsedSlides(").unwrap();
         let expand = html.find("PeithoViewer.expandRevealStepPages(").unwrap();
-        let measure = html.find("var PeithoPptxMeasure =").unwrap();
+        let measure = html.find("var PeithoExportMeasure =").unwrap();
         assert!(announce < expand && expand < measure);
         assert!(!html.contains("PeithoViewer.executeInlineScripts("));
         let omitted = render_checked_deck_with_layout(body, layout.clone());
@@ -9750,25 +9784,27 @@ p::after { content: "日本語 <\/style><\/STYLE><\/StYlE><\/stylemore> </stylin
             layout,
         );
         let final_html =
-            render_pptx_measure_document(&final_mode.check_stylesheet_imports_with(|_| true))
+            render_export_measure_document(&final_mode.check_stylesheet_imports_with(|_| true))
                 .unwrap();
         assert_eq!(
-            render_pptx_measure_document(&omitted.check_stylesheet_imports_with(|_| true)).unwrap(),
+            render_export_measure_document(&omitted.check_stylesheet_imports_with(|_| true))
+                .unwrap(),
             final_html
         );
         assert_eq!(
-            pptx_page_records(&final_html),
+            export_page_records(&final_html),
             serde_json::json!([{"key":"slide-1","step":1,"slots":[{"name":"title","empty":false},{"name":"body","empty":false},{"name":"code","empty":false},{"name":"unused","empty":true}]}])
         );
         assert!(!final_html.contains("PeithoViewer.expandRevealStepPages("));
     }
 
     #[test]
-    fn pptx_measure_inline_single_fragment_uses_comments() {
+    fn export_measure_inline_single_fragment_uses_comments() {
         let rendered = render_checked_deck_with_layout("# One *heading*", title_body_layout());
-        let html = render_pptx_measure_document(&rendered.check_stylesheet_imports_with(|_| true))
-            .unwrap();
-        let body = pptx_measure_slide_body(&html);
+        let html =
+            render_export_measure_document(&rendered.check_stylesheet_imports_with(|_| true))
+                .unwrap();
+        let body = export_measure_slide_body(&html);
         assert!(
             body.contains("<!--peitho-frag title:0-->One <em>heading</em><!--peitho-frag-->"),
             "{body}"
@@ -9779,28 +9815,29 @@ p::after { content: "日本語 <\/style><\/STYLE><\/StYlE><\/stylemore> </stylin
     }
 
     #[test]
-    fn pptx_measure_annotations_preserve_ordinary_html_bytes_without_wrappers() {
+    fn export_measure_annotations_preserve_ordinary_html_bytes_without_wrappers() {
         for source in [
             "# Title\n\nParagraph **one**.\n\n> Quote.\n\n- first\n\n- second\n  - nested\n\n| Left | Center |\n| :--- | :---: |\n| a | b |\n\nClaim[^n].\n\n[^n]: Note.\n\n```rust title=main.rs\nlet x = 1;\n```",
             "# T\n\n::: {reveal}\n\n> Quote.\n\n- first\n- second\n\n| H |\n| - |\n| C |\n\n```rust title=main.rs\nlet x = 1;\n```\n\n:::",
             "# T\n\n```rust {|1|2}\nlet a = 1;\nlet b = 2;\n```",
         ] {
             let rendered = render_checked_deck_with_layout(source, title_body_code_layout());
-            let html = render_pptx_measure_document(&rendered.check_stylesheet_imports_with(|_| true)).unwrap();
-            let body = pptx_measure_slide_body(&html).strip_prefix("  <div class=\"peitho-slide-wrap\">").unwrap().strip_suffix("</div>\n").unwrap();
+            let html = render_export_measure_document(&rendered.check_stylesheet_imports_with(|_| true)).unwrap();
+            let body = export_measure_slide_body(&html).strip_prefix("  <div class=\"peitho-slide-wrap\">").unwrap().strip_suffix("</div>\n").unwrap();
             let slide = &rendered.slides()[0];
-            let stripped = strip_pptx_measure_annotations(body);
+            let stripped = strip_export_measure_annotations(body);
             assert_eq!(stripped, slide.html(), "annotation removal must restore exact bytes for {source}");
         }
     }
 
     #[test]
-    fn pptx_measure_joined_lists_footnotes_code_and_table_keep_their_roots() {
+    fn export_measure_joined_lists_footnotes_code_and_table_keep_their_roots() {
         let source = "# T\n\n::: {slot=body}\n\n- first\n\n:::\n\n::: {slot=body}\n\n- second\n  - nested\n\n:::\n\nClaim[^n].\n\n[^n]: Note.\n\n| H |\n| - |\n| C |\n\n```rust title=main.rs\nlet x = 1;\n```\n\n```text\nnext\n```";
         let rendered = render_checked_deck_with_layout(source, title_body_code_layout());
-        let html = render_pptx_measure_document(&rendered.check_stylesheet_imports_with(|_| true))
-            .unwrap();
-        let body = pptx_measure_slide_body(&html);
+        let html =
+            render_export_measure_document(&rendered.check_stylesheet_imports_with(|_| true))
+                .unwrap();
+        let body = export_measure_slide_body(&html);
         assert_eq!(
             body.matches("<ul>").count(),
             rendered.slides()[0].html().matches("<ul>").count()
@@ -9822,11 +9859,12 @@ p::after { content: "日本語 <\/style><\/STYLE><\/StYlE><\/stylemore> </stylin
     }
 
     #[test]
-    fn pptx_measure_bootstrap_is_early_scoped_and_preserves_terminal_errors() {
+    fn export_measure_bootstrap_is_early_scoped_and_preserves_terminal_errors() {
         let layout = parse_layout("script", r#"<section><slot name="body" accepts="blocks" arity="0..*"></slot><script>window.layoutRan = true;</script></section>"#).unwrap();
         let rendered = render_checked_deck_with_layout("Body.", layout);
-        let html = render_pptx_measure_document(&rendered.check_stylesheet_imports_with(|_| true))
-            .unwrap();
+        let html =
+            render_export_measure_document(&rendered.check_stylesheet_imports_with(|_| true))
+                .unwrap();
         let listener = html.find("window.addEventListener(\"error\"").unwrap();
         let rejection = html
             .find("window.addEventListener(\"unhandledrejection\"")
@@ -9837,14 +9875,14 @@ p::after { content: "日本語 <\/style><\/STYLE><\/StYlE><\/stylemore> </stylin
         let layout = html.find("window.layoutRan").unwrap();
         assert!(listener < layout && rejection < layout && backlog < layout);
         assert!(listener < html.find("\n  <style>\n").unwrap());
-        assert!(html.contains("Symbol.for(\"peitho.pptx.measure\")"));
-        assert!(html.contains("PeithoPptxMeasure.measurePptx(document, options)"));
+        assert!(html.contains("Symbol.for(\"peitho.export.measure\")"));
+        assert!(html.contains("PeithoExportMeasure.measureExport(document, options)"));
         assert!(html.contains("if (!root.hasAttribute(ERROR))"));
         assert!(html.contains("(() => {"));
     }
 
     #[test]
-    fn pptx_measure_declares_every_empty_slot_in_declaration_order() {
+    fn export_measure_declares_every_empty_slot_in_declaration_order() {
         let layout = parse_layout("empty", r#"<section><slot name="z" accepts="inline" arity="0..*"></slot><slot name="a" accepts="blocks" arity="0..*"></slot><slot name="t" accepts="text" arity="0..*"></slot><slot name="l" accepts="list" arity="0..*"></slot><slot name="c" accepts="code" arity="0..*"></slot><slot name="i" accepts="image" arity="0..*"></slot></section>"#).unwrap();
         let checked = CheckedSlide::new(
             0,
@@ -9870,13 +9908,14 @@ p::after { content: "日本語 <\/style><\/STYLE><\/StYlE><\/stylemore> </stylin
             rendered.slides()[0].html(),
             r#"<section data-slide-key="empty" data-empty-slots="a c i l t z" class="peitho-slide"></section>"#
         );
-        let html = render_pptx_measure_document(&rendered.check_stylesheet_imports_with(|_| true))
-            .unwrap();
-        let body = pptx_measure_slide_body(&html);
+        let html =
+            render_export_measure_document(&rendered.check_stylesheet_imports_with(|_| true))
+                .unwrap();
+        let body = export_measure_slide_body(&html);
         assert!(!body.contains("<slot"));
         assert!(!body.contains("data-peitho-slot="));
         assert_eq!(
-            pptx_page_records(&html)[0]["slots"],
+            export_page_records(&html)[0]["slots"],
             serde_json::json!([
                 {"name":"z","empty":true},{"name":"a","empty":true},{"name":"t","empty":true},
                 {"name":"l","empty":true},{"name":"c","empty":true},{"name":"i","empty":true}
@@ -9886,7 +9925,7 @@ p::after { content: "日本語 <\/style><\/STYLE><\/StYlE><\/stylemore> </stylin
     }
 
     #[test]
-    fn pptx_measure_raster_classification_matches_validation() {
+    fn export_measure_raster_classification_matches_validation() {
         let image = |extension: &str| {
             SourceFragment::image(
                 9,
@@ -9952,9 +9991,10 @@ p::after { content: "日本語 <\/style><\/STYLE><\/StYlE><\/stylemore> </stylin
             &LayoutAssets::default(),
         )
         .unwrap();
-        let html = render_pptx_measure_document(&rendered.check_stylesheet_imports_with(|_| true))
-            .unwrap();
-        let body = pptx_measure_slide_body(&html);
+        let html =
+            render_export_measure_document(&rendered.check_stylesheet_imports_with(|_| true))
+                .unwrap();
+        let body = export_measure_slide_body(&html);
         for id in ["body:0", "body:1", "body:2", "image:0", "image:1"] {
             let prefix = format!(r#"data-peitho-frag="{id}""#);
             let after = body
@@ -9964,13 +10004,13 @@ p::after { content: "日本語 <\/style><\/STYLE><\/StYlE><\/stylemore> </stylin
                 .split_once('>')
                 .unwrap()
                 .0;
-            assert!(after.contains("data-peitho-pptx-raster"), "{id}: {body}");
+            assert!(after.contains("data-peitho-export-raster"), "{id}: {body}");
         }
-        assert_eq!(body.matches("data-peitho-pptx-raster").count(), 5);
+        assert_eq!(body.matches("data-peitho-export-raster").count(), 5);
     }
 
     #[test]
-    fn pptx_measure_reuses_user_syntax_and_resolved_layout_assets() {
+    fn export_measure_reuses_user_syntax_and_resolved_layout_assets() {
         let _guard = crate::highlight::lock_user_syntax_tests();
         let dir = tempfile::tempdir().unwrap();
         let syntax = dir.path().join("custom.sublime-syntax");
@@ -10001,9 +10041,10 @@ p::after { content: "日本語 <\/style><\/STYLE><\/StYlE><\/stylemore> </stylin
         .unwrap();
         drop(highlighter);
         drop(dir);
-        let html = render_pptx_measure_document(&rendered.check_stylesheet_imports_with(|_| true))
-            .unwrap();
-        let body = pptx_measure_slide_body(&html);
+        let html =
+            render_export_measure_document(&rendered.check_stylesheet_imports_with(|_| true))
+                .unwrap();
+        let body = export_measure_slide_body(&html);
         assert!(body.contains(r#"src="assets/0123456789abcdef-static.svg""#));
         assert_eq!(
             highlight_class_vocabulary(body),
@@ -10014,7 +10055,7 @@ p::after { content: "日本語 <\/style><\/STYLE><\/StYlE><\/stylemore> </stylin
     }
 
     #[test]
-    fn pptx_measure_unannotatable_fragment_is_a_located_render_error() {
+    fn export_measure_unannotatable_fragment_is_a_located_render_error() {
         let layout = parse_layout(
             "broken",
             r#"<section><slot name="body" accepts="list" arity="1"></slot></section>"#,
@@ -10046,8 +10087,9 @@ p::after { content: "日本語 <\/style><\/STYLE><\/StYlE><\/stylemore> </stylin
             &LayoutAssets::default(),
         )
         .unwrap();
-        let error = render_pptx_measure_document(&rendered.check_stylesheet_imports_with(|_| true))
-            .unwrap_err();
+        let error =
+            render_export_measure_document(&rendered.check_stylesheet_imports_with(|_| true))
+                .unwrap_err();
         assert!(error.message.contains("slide 'broken'"), "{error}");
         assert!(error.message.contains("slot 'body'"), "{error}");
         assert!(error.message.contains("fragment 'body:0'"), "{error}");
@@ -10239,9 +10281,9 @@ p::after { content: "日本語 <\/style><\/STYLE><\/StYlE><\/stylemore> </stylin
                 "attribute data-peitho-accepts",
             ),
             (
-                "<img data-peitho-pptx-raster>",
+                "<img data-peitho-export-raster>",
                 PrivateAnnotationHit::MeasureRasterAttribute,
-                "attribute data-peitho-pptx-raster",
+                "attribute data-peitho-export-raster",
             ),
             (
                 "<!--peitho-frag body:0-->",
@@ -10257,7 +10299,7 @@ p::after { content: "日本語 <\/style><\/STYLE><\/StYlE><\/stylemore> </stylin
             let hit = find_private_annotation(html).unwrap().unwrap();
             assert_eq!(hit, expected, "{html}");
             assert_eq!(hit.display_name(), display);
-            assert_eq!(hit.surface(), "private PPTX measurement");
+            assert_eq!(hit.surface(), "private export measurement");
         }
     }
 
@@ -10292,10 +10334,10 @@ p::after { content: "日本語 <\/style><\/STYLE><\/StYlE><\/stylemore> </stylin
     #[test]
     fn find_private_annotation_ignores_measurement_examples_and_step_attributes() {
         let html = concat!(
-            "<p>data-peitho-frag data-peitho-slot data-peitho-accepts data-peitho-pptx-raster</p>",
+            "<p>data-peitho-frag data-peitho-slot data-peitho-accepts data-peitho-export-raster</p>",
             "<pre><code>&lt;p data-peitho-frag=&quot;body:0&quot; ",
             "data-peitho-slot=&quot;body&quot; data-peitho-accepts=&quot;blocks&quot; ",
-            "data-peitho-pptx-raster=&quot;true&quot;&gt;&lt;/p&gt;</code></pre>",
+            "data-peitho-export-raster=&quot;true&quot;&gt;&lt;/p&gt;</code></pre>",
             "<code>&lt;!--peitho-frag body:0--&gt;body&lt;!--peitho-frag--&gt;</code>",
             "<script>const example = '<!--peitho-frag--><p data-peitho-frag=body:0>';</script>",
             "<style>p::after { content: '<!--peitho-frag-->'; }</style>",

@@ -2,11 +2,11 @@
 
 use super::*;
 use crate::source_support as m;
-use peitho_core::keyx::test_support::edit_probe_json;
-use peitho_core::pptx::{
+use peitho_core::export::measured::{
     capture::CapturePlan, design::Typeface, measure::validate_measurement,
     test_support::CapturePlanTestExt, ImageBytes,
 };
+use peitho_core::keyx::test_support::edit_probe_json;
 
 pub use peitho_core::keyx::test_support::NOTE_PROBES;
 
@@ -28,7 +28,7 @@ const LAYOUT: &str = r#"<section><slot name="title" accepts="inline" arity="1"><
 
 pub struct NotesFixture {
     pub images: ImageBytes,
-    pub derived: peitho_core::pptx::layout::DerivedLayouts,
+    pub derived: peitho_core::export::measured::layout::DerivedLayouts,
     pub source: String,
 }
 
@@ -48,7 +48,7 @@ fn capture(source: &str, pages: Vec<Value>) -> Result<NotesFixture> {
         background.diagnostics.clear();
     }
     let captured = plan.complete(results)?;
-    let (derived, _) = peitho_core::pptx::test_support::derive(&captured)?;
+    let (derived, _) = peitho_core::export::measured::test_support::derive(&captured)?;
     Ok(NotesFixture {
         images: ImageBytes::load(&captured, m::read_image_bytes)?,
         derived,

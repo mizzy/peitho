@@ -9,16 +9,17 @@ use std::{
 
 use miette::IntoDiagnostic;
 use peitho_core::{
-    keyx::{self, KeyxDiagnostic, KeyxOutput},
-    pptx::{capture::PreMeasurementDiagnostic, ImageBytes},
+    export::measured::{capture::PreMeasurementDiagnostic, ImageBytes},
+    keyx::{self, KeyxOutput},
 };
 
 use crate::{
-    absolute_path_for_output, build_artifacts, core, diagnostics, file_url,
-    pptx_background_capture_mode_from_env, pptx_package_error, read_pptx_asset,
-    run_chrome_cdp_with_timeout, with_export_workspace, with_pptx_capture_error_handler,
-    write_shared_assets_for_export, BuildArtifacts, CdpExportKind, ExportDiagnostic, KeptWorkspace,
-    LabelStyle, OutputFile, PptxCaptureClient, PptxCaptureOptions, CHROME_ONE_SHOT_TIMEOUT,
+    absolute_path_for_output, build_artifacts, core, diagnostics,
+    export_background_capture_mode_from_env, export_image_error, file_url, read_export_asset,
+    run_chrome_cdp_with_timeout, with_export_capture_error_handler, with_export_workspace,
+    write_shared_assets, BuildArtifacts, ExportCaptureClient, ExportCaptureOptions,
+    ExportDiagnostic, KeptWorkspace, LabelStyle, MeasuredExportKind, OutputFile,
+    CHROME_ONE_SHOT_TIMEOUT,
 };
 
 pub(super) fn export(input: PathBuf, out: Option<PathBuf>) -> miette::Result<()> {
@@ -26,10 +27,9 @@ pub(super) fn export(input: PathBuf, out: Option<PathBuf>) -> miette::Result<()>
         with_export_workspace(
             artifacts,
             |workspace| {
-                let imports =
-                    write_shared_assets_for_export(workspace, artifacts, CdpExportKind::Keyx)?;
-                let html = core(peitho_core::render_pptx_measure_document(&imports))?;
-                std::fs::write(workspace.join("pptx-measure.html"), html).into_diagnostic()
+                let imports = write_shared_assets(workspace, artifacts)?;
+                let html = core(peitho_core::render_export_measure_document(&imports))?;
+                std::fs::write(workspace.join("export-measure.html"), html).into_diagnostic()
             },
             |chrome, workspace| {
                 run_chrome_export_with_timeout(
@@ -70,11 +70,17 @@ fn run_chrome_export_with_timeout(
     timeout: Duration,
 ) -> miette::Result<usize> {
     run_export_with(workspace.path(), artifacts, out, timeout, |capture| {
-        run_chrome_cdp_with_timeout(chrome, workspace, timeout, CdpExportKind::Keyx, capture)
+        run_chrome_cdp_with_timeout(
+            chrome,
+            workspace,
+            timeout,
+            MeasuredExportKind::Keynote.into(),
+            capture,
+        )
     })
 }
 
-fn run_export_with<C: PptxCaptureClient>(
+fn run_export_with<C: ExportCaptureClient>(
     workspace: &Path,
     artifacts: &BuildArtifacts,
     out: &OutputFile,
@@ -83,16 +89,17 @@ fn run_export_with<C: PptxCaptureClient>(
         &mut dyn FnMut(&mut C, Instant) -> miette::Result<CapturedOutput>,
     ) -> miette::Result<CapturedOutput>,
 ) -> miette::Result<usize> {
-    let url = file_url(&workspace.join("pptx-measure.html"))?;
+    let url = file_url(&workspace.join("export-measure.html"))?;
     let ((pages, output), network_diagnostic) = run_capture(&mut |client, deadline| {
-        with_pptx_capture_error_handler(
+        with_export_capture_error_handler(
             client,
             &url,
             artifacts,
-            PptxCaptureOptions {
+            ExportCaptureOptions {
+                kind: MeasuredExportKind::Keynote,
                 readiness_deadline: deadline,
                 operation_timeout: timeout,
-                background_mode: pptx_background_capture_mode_from_env(),
+                background_mode: export_background_capture_mode_from_env(),
             },
             |_| Ok(()),
             |_, captured| {
@@ -100,9 +107,9 @@ fn run_export_with<C: PptxCaptureClient>(
                 // so the shared runner shuts Chrome down before propagating them.
                 let pages = captured.measurement().pages().count();
                 let output = ImageBytes::load(captured, |src| {
-                    read_pptx_asset(workspace, &artifacts.image_assets, src)
+                    read_export_asset(workspace, &artifacts.image_assets, src)
                 })
-                .map_err(pptx_package_error)
+                .map_err(export_image_error)
                 .and_then(|images| {
                     keyx::build(&images)
                         .map_err(|error| miette::Report::new(KeyxBuildDiagnostic(error)))
@@ -180,20 +187,7 @@ fn error_with_network_diagnostic(
     error: miette::Report,
     diagnostic: Option<&PreMeasurementDiagnostic>,
 ) -> miette::Report {
-    let Some(diagnostic) = diagnostic else {
-        return error;
-    };
-    let diagnostic = KeyxDiagnostic::Shared(diagnostic.clone().into());
-    let note = peitho::labels::render_keyx_diagnostic(&diagnostic, LabelStyle::PLAIN);
-    let help = match diagnostics::report_help(&error) {
-        Some(inner) => format!("{inner}\n{note}"),
-        None => note,
-    };
-    miette::Report::new(ExportDiagnostic {
-        message: error.to_string(),
-        source: error,
-        help,
-    })
+    crate::export_error_with_network_diagnostic(error, diagnostic, MeasuredExportKind::Keynote)
 }
 
 #[cfg(test)]

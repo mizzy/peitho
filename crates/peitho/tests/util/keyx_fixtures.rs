@@ -124,13 +124,15 @@ pub fn completed_packages() -> Result<Vec<(Vec<u8>, NumberFontPairs<'static>)>> 
     Ok(packages)
 }
 
-/// Reuse the shared PPTX picture/conversion/math fixture and sealed pipeline.
+/// Reuse the shared picture/conversion/math fixture and sealed pipeline.
 pub fn pictures_package() -> Result<ProbeOutput> {
     Ok(pictures_package_with_derivation()?.0)
 }
 
-pub fn pictures_package_with_derivation(
-) -> Result<(ProbeOutput, peitho_core::pptx::layout::DerivedLayouts)> {
+pub fn pictures_package_with_derivation() -> Result<(
+    ProbeOutput,
+    peitho_core::export::measured::layout::DerivedLayouts,
+)> {
     let measured = serde_json::to_value(crate::source_support::mixed())?;
     let mut pages = measured["pages"].as_array().unwrap().clone();
     let mut source = crate::source_support::MIXED.to_owned();
@@ -226,7 +228,7 @@ pub const LINK_PROBES: [(&str, &str); 7] = [
 pub const ENCODED_UNICODE_URL: &str =
     "https://example.com/%2f/%E2%98%83?q=%E9%9B%AA&encoded=%E2%9C%93";
 
-/// Project the existing PPTX links fixture onto completed Keynote content.
+/// Project the shared links fixture onto completed Keynote content.
 /// Keep its URL probes, classified plain links, list and code links; tables
 /// remain an explicit negative control until Task 9.
 fn links_input(table: bool) -> Result<(String, Vec<Value>)> {
@@ -381,14 +383,14 @@ pub fn links_table_package() -> Result<ProbeOutput> {
     links_package_from(source, pages)
 }
 
-pub fn links_table_frame() -> Result<peitho_core::pptx::design::Rect> {
+pub fn links_table_frame() -> Result<peitho_core::export::measured::design::Rect> {
     let (source, pages) = links_input(true)?;
     derived_table(&source, &[("measurement", LINKS_LAYOUT)], pages).map(|(frame, _)| frame)
 }
 
 pub const TABLES_SOURCE: &str = "<!-- {\"key\":\"tables\"} -->\n| Head | Other |\n| ---- | ----- |\n| [1](https://example.com/cell) | |\n| | |\n| 2026-01-01 | =x |\n";
 
-/// Reuse PPTX's rich grid (unequal columns/heights) and mixed cell styling.
+/// Reuse the shared rich grid (unequal columns/heights) and mixed cell styling.
 /// Only this test input is extended with an empty row and authored strings.
 fn tables_input() -> Result<Vec<Value>> {
     use crate::source_support as m;
@@ -456,7 +458,7 @@ pub fn tables_package() -> Result<ProbeOutput> {
 
 pub fn table_steps_package() -> Result<ProbeOutput> {
     use crate::source_support as m;
-    use peitho_core::pptx::{
+    use peitho_core::export::measured::{
         capture::CapturePlan, measure::validate_measurement, test_support::CapturePlanTestExt,
         ImageBytes,
     };
@@ -518,7 +520,7 @@ pub fn table_all_sides_padding_package() -> Result<ProbeOutput> {
 }
 
 /// Independently inspect the fixture's positioned padding and resolved strokes.
-pub fn tables_derived() -> Result<peitho_core::pptx::layout::TableOverrides> {
+pub fn tables_derived() -> Result<peitho_core::export::measured::layout::TableOverrides> {
     derived_table(
         TABLES_SOURCE,
         &[("tables", LINK_PROBE_LAYOUT)],
@@ -532,11 +534,11 @@ fn derived_table(
     layouts: &[(&str, &str)],
     pages: Vec<Value>,
 ) -> Result<(
-    peitho_core::pptx::design::Rect,
-    peitho_core::pptx::layout::TableOverrides,
+    peitho_core::export::measured::design::Rect,
+    peitho_core::export::measured::layout::TableOverrides,
 )> {
     use crate::source_support as m;
-    use peitho_core::pptx::{
+    use peitho_core::export::measured::{
         capture::CapturePlan,
         layout::ContentOverrides,
         measure::validate_measurement,
@@ -601,7 +603,7 @@ pub fn table_script_fonts_package(override_font: bool) -> Result<ProbeOutput> {
     )
 }
 
-/// The same unsupported-table classifications used by the PPTX build matrix.
+/// The same unsupported-table classifications used by the shared measurement matrix.
 pub fn raster_table_package(reason: &str) -> Result<ProbeOutput> {
     use crate::source_support as m;
     let mut fragment = serde_json::to_value(&m::rich().pages[0].slots[1].fragments[2])?;
@@ -1035,7 +1037,7 @@ pub fn text_differences_package() -> Result<ProbeOutput> {
 
 pub fn code_box_package() -> Result<ProbeOutput> {
     use crate::source_support as m;
-    use peitho_core::pptx::{
+    use peitho_core::export::measured::{
         capture::CapturePlan,
         measure::validate_measurement,
         test_support::{self, CapturePlanTestExt},
@@ -1076,7 +1078,10 @@ fn text_package_with_derivation(
     layouts: &[(&str, &str)],
     pages: Vec<Value>,
     font_case: Option<&str>,
-) -> Result<(ProbeOutput, peitho_core::pptx::layout::DerivedLayouts)> {
+) -> Result<(
+    ProbeOutput,
+    peitho_core::export::measured::layout::DerivedLayouts,
+)> {
     text_package_with_derivation_assets(source, layouts, pages, font_case, &[])
 }
 
@@ -1086,9 +1091,12 @@ fn text_package_with_derivation_assets(
     pages: Vec<Value>,
     font_case: Option<&str>,
     assets: &[(&str, &[u8])],
-) -> Result<(ProbeOutput, peitho_core::pptx::layout::DerivedLayouts)> {
+) -> Result<(
+    ProbeOutput,
+    peitho_core::export::measured::layout::DerivedLayouts,
+)> {
     use crate::source_support as m;
-    use peitho_core::pptx::{
+    use peitho_core::export::measured::{
         capture::CapturePlan,
         design::Typeface,
         measure::validate_measurement,
@@ -1103,8 +1111,8 @@ fn text_package_with_derivation_assets(
     let mut results = m::capture_results_with(
         &plan,
         |raster| m::raster_png(&raster.id, m::raster_clip(), m::capture_png(620, 120, true)),
-        |_| peitho_core::pptx::capture::BackgroundPng {
-            clip: peitho_core::pptx::capture::PptxCaptureClip {
+        |_| peitho_core::export::measured::capture::BackgroundPng {
+            clip: peitho_core::export::measured::capture::ExportCaptureClip {
                 x: 0.0,
                 y: 0.0,
                 width: 1280.0,
@@ -1121,22 +1129,22 @@ fn text_package_with_derivation_assets(
             font.font.family = Typeface::new(
                 if font_case == Some("script-pair")
                     && matches!(id.css_family.as_str(), "Script Asian" | "Script Both")
-                    && id.script == peitho_core::pptx::capture::FontScript::EastAsian
+                    && id.script == peitho_core::export::measured::capture::FontScript::EastAsian
                 {
                     "Hiragino Sans"
                 } else if font_case == Some("script-pair")
                     && matches!(id.css_family.as_str(), "Script Latin" | "Script Both")
-                    && id.script == peitho_core::pptx::capture::FontScript::Latin
+                    && id.script == peitho_core::export::measured::capture::FontScript::Latin
                 {
                     "Courier"
                 } else if font_case == Some("script-pair")
                     && id.css_family != "Script Equal"
-                    && id.script == peitho_core::pptx::capture::FontScript::EastAsian
+                    && id.script == peitho_core::export::measured::capture::FontScript::EastAsian
                 {
                     "Hiragino Mincho ProN"
                 } else if (font_case == Some("font-pair")
                     || (font_case == Some("font-override") && id.css_family == "Cell Run"))
-                    && id.script == peitho_core::pptx::capture::FontScript::EastAsian
+                    && id.script == peitho_core::export::measured::capture::FontScript::EastAsian
                 {
                     "Hiragino Sans"
                 } else if id.css_family == "Courier" {
@@ -1172,7 +1180,7 @@ pub fn root_preset_reuse_package() -> Result<ProbeOutput> {
 
 pub fn unsupported_text_package(kind: &str) -> Result<ProbeOutput> {
     use crate::source_support as m;
-    use peitho_core::pptx::{
+    use peitho_core::export::measured::{
         capture::CapturePlan, design::Typeface, measure::validate_measurement,
         test_support::CapturePlanTestExt, ImageBytes,
     };
@@ -1382,7 +1390,7 @@ pub fn later_text_content_package(kind: &str) -> Result<ProbeOutput> {
 
 pub fn text_geometry_package() -> Result<ProbeOutput> {
     use crate::source_support as m;
-    use peitho_core::pptx::{
+    use peitho_core::export::measured::{
         capture::CapturePlan, design::Typeface, measure::validate_measurement,
         test_support::CapturePlanTestExt, ImageBytes,
     };
@@ -3155,17 +3163,19 @@ pub fn layout_binding_package() -> Result<ProbeOutput> {
     layout_binding_package_from(&images)
 }
 
-pub fn layout_binding_package_from(images: &peitho_core::pptx::ImageBytes) -> Result<ProbeOutput> {
+pub fn layout_binding_package_from(
+    images: &peitho_core::export::measured::ImageBytes,
+) -> Result<ProbeOutput> {
     Ok(peitho_core::keyx::test_support::text_probe(images)?)
 }
 
-fn text_package_from(images: &peitho_core::pptx::ImageBytes) -> Result<ProbeOutput> {
+fn text_package_from(images: &peitho_core::export::measured::ImageBytes) -> Result<ProbeOutput> {
     Ok(peitho_core::keyx::test_support::text_probe(images)?)
 }
 
-pub fn layout_binding_images() -> Result<peitho_core::pptx::ImageBytes> {
+pub fn layout_binding_images() -> Result<peitho_core::export::measured::ImageBytes> {
     use crate::source_support as m;
-    use peitho_core::pptx::{
+    use peitho_core::export::measured::{
         capture::CapturePlan, design::Typeface, measure::validate_measurement,
         test_support::CapturePlanTestExt, ImageBytes,
     };
