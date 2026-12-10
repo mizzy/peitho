@@ -231,7 +231,8 @@ function allowAttribute(page: RecordedPage, element: Element, name: string): voi
 
 function disableTransitions(style: CSSStyleDeclaration): void {
   // Running transitions outrank even inline !important. Disabling the transition
-  // itself makes capture paint changes and probes immediate; animations are untouched.
+  // itself makes capture paint changes and probes immediate. The measurement
+  // document's persistent CSS pauses animations before layout scripts run.
   style.setProperty("transition", "none", "important");
 }
 
@@ -375,7 +376,8 @@ class CaptureSheet {
     this.node = doc.createElement("style");
     this.node.setAttribute("data-peitho-pptx-capture", "");
     // Important declarations in the first layer outrank layout-author important
-    // rules too. Transitions are separately disabled; animations are not changed.
+    // rules too. The measurement document already pins CSS animations at start;
+    // transition suppression also handles capture's inline paint changes.
     this.node.textContent = CAPTURE_SHEET_TEXT;
     this.parent = doc.head;
     this.parent.prepend(this.node);

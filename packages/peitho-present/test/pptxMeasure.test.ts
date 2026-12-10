@@ -1670,7 +1670,7 @@ it.each(["private attribute", "inline style", "stylesheet", "CSSOM", "foreign at
     expect(() => api.restorePptxRaster(document)).toThrow(/PptxCaptureDomError/);
   });
 
-it("capture disables transitions during hiding, isolation and restore, while preserving animation and collapse", async () => {
+it("capture disables transitions during hiding, isolation and restore, preserving authored animation declarations and collapse", async () => {
   const browser = layout();
   const slide = fixture(`<div data-peitho-slot="body" data-peitho-accepts="blocks">
     <div data-peitho-frag="body:0" data-peitho-pptx-raster style="transition: all .3s; animation: pulse 1s">Card</div>

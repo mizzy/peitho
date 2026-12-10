@@ -3037,6 +3037,11 @@ pub fn render_pptx_measure_document(
   <script>
 {bootstrap}  </script>
   <style>
+    @layer peitho-pptx-capture {{
+      *, ::before, ::after, ::marker {{ transition: none !important; animation-play-state: paused !important; }}
+    }}
+  </style>
+  <style>
 {theme_css}
   </style>
   <title>Peitho PPTX Measurement</title>

@@ -431,6 +431,48 @@ fn keyx_schema_export_fixture_matrix() -> Result<(), Box<dyn Error>> {
 
 #[test]
 #[ignore = "requires real Chrome and the authenticated Apple schema cache"]
+fn export_keyx_pins_css_animation_backgrounds() -> Result<(), Box<dyn Error>> {
+    use assert_cmd::Command;
+    let chrome = util::test_chrome_path().expect("Chrome is required for CSS animation test");
+    let dir = util::animated_background_deck();
+    let mut exports = Vec::new();
+    for _ in 0..2 {
+        Command::cargo_bin("peitho")?
+            .current_dir(dir.path())
+            .env("PEITHO_CHROME_PATH", &chrome)
+            .env("NO_COLOR", "1")
+            .args(["export", "keyx"])
+            .assert()
+            .success()
+            .stdout("exported 2 slide(s) to deck.keyx\n");
+        exports.push(std::fs::read(dir.path().join("deck.keyx"))?);
+    }
+    assert!(
+        exports[0] == exports[1],
+        "consecutive animation exports differ"
+    );
+    let package = KeyxPackage::read(&exports[0])?;
+    package.validate_emitted_with_picture_slot(&schema::load_pinned()?, None)?;
+    assert_eq!(package.slide_count(), 2);
+    assert_eq!(package.layout_count(), 1);
+    let background = &package.layout_named("title-body-code")?["background"]["standard"]["image"];
+    assert!(!package.picture_bytes(background)?.is_empty());
+    for slide in package.main["slides"].as_array().unwrap() {
+        assert!(slide.get("background").is_none());
+    }
+    let archive = ZipArchive::new(Cursor::new(&exports[0]))?;
+    assert_eq!(
+        archive
+            .file_names()
+            .filter(|name| name.starts_with("Data/") && name.ends_with(".png"))
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires real Chrome and the authenticated Apple schema cache"]
 fn export_keyx_hides_empty_clip_path_heading() -> Result<(), Box<dyn Error>> {
     use assert_cmd::Command;
     use predicates::prelude::*;

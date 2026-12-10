@@ -114,7 +114,8 @@
  *   slotRaster with null rects and empty boxes. A wrapping inline root's line
  *   boxes and ancestor text-clipped glyph masks paint in that one picture. Restyling is scoped to this page, its containing boxes, and overlapping
  *   outside elements. Every restyled element/pseudo disables transitions with
- *   !important, including restore; authored animation stays unchanged. Restore
+ *   !important, including restore; document CSS keeps animations paused from
+ *   creation with authored delays/fill/direction intact. Restore
  *   restores authored styles except that transitions remain disabled.
  *   The CDP caller captures its clip at scale
  *   factor 2 with a transparent canvas before restoreRaster(). Each page's
@@ -2078,8 +2079,8 @@ class Measurement {
   opacity(element: Element): number {
     let opacity = 1;
     for (let current: Element | null = element; current; current = current.parentElement) {
-      // Computed opacity is measured as-is. An entrance animation sampled at
-      // opacity:0 is therefore hidden on this export; animations get no exception.
+      // Computed opacity is measured as-is. An entrance animation pinned at
+      // opacity:0 in its time-zero state is hidden; animations get no exception.
       opacity *= Number(this.style(current).opacity);
     }
     if (!Number.isFinite(opacity)) throw new Error("Unable to measure effective CSS opacity");

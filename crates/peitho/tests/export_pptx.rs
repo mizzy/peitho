@@ -2720,6 +2720,61 @@ fn export_pptx_falls_back_per_fragment_and_reports_each_logical_fragment_once() 
 
 #[test]
 #[ignore = "requires real Chrome and xmllint"]
+fn export_pptx_pins_css_animation_backgrounds() {
+    let chrome = util::test_chrome_path().expect("Chrome is required for CSS animation test");
+    let dir = util::animated_background_deck();
+    let mut exports = Vec::new();
+    for _ in 0..2 {
+        Command::cargo_bin("peitho")
+            .unwrap()
+            .current_dir(dir.path())
+            .env("PEITHO_CHROME_PATH", &chrome)
+            .env("NO_COLOR", "1")
+            .args(["export", "pptx"])
+            .assert()
+            .success()
+            .stdout("exported 2 slide(s) to deck.pptx\n");
+        exports.push(fs::read(dir.path().join("deck.pptx")).unwrap());
+    }
+    assert!(
+        exports[0] == exports[1],
+        "consecutive animation exports differ: {}",
+        package_differences(&exports[0], &exports[1])
+    );
+    pptx_package_support::assert_package_valid_with(
+        &exports[0],
+        &pptx_package_support::schema_root(),
+    )
+    .unwrap();
+    let parts = package_parts(&exports[0]).unwrap();
+    assert_eq!(
+        parts.keys().filter(|name| name.ends_with(".png")).count(),
+        1
+    );
+    let xml = package_xml(&exports[0]);
+    let slide_xml: Vec<_> = slides(&xml).collect();
+    assert_eq!(slide_xml.len(), 2);
+    for slide in slide_xml {
+        let doc = roxmltree::Document::parse(slide).unwrap();
+        assert!(!doc.descendants().any(|node| node.has_tag_name("bg")));
+    }
+    let layouts: Vec<_> = xml
+        .iter()
+        .filter(|(name, _)| name.starts_with("ppt/slideLayouts/") && name.ends_with(".xml"))
+        .collect();
+    assert_eq!(layouts.len(), 1);
+    let layout = roxmltree::Document::parse(layouts[0].1).unwrap();
+    let background = layout
+        .descendants()
+        .find(|node| node.has_tag_name("bg"))
+        .unwrap();
+    assert!(background
+        .descendants()
+        .any(|node| node.has_tag_name("blip")));
+}
+
+#[test]
+#[ignore = "requires real Chrome and xmllint"]
 fn export_pptx_hides_empty_clip_path_heading() {
     let chrome = util::test_chrome_path().expect("Chrome is required for clip-path heading test");
     let dir = util::clip_path_heading_deck();
