@@ -29,6 +29,7 @@ mod chrome_workspace;
 mod diagnostics;
 mod docs;
 mod doctor;
+mod export_keyx;
 mod lint;
 mod new_cmd;
 mod output_root;
@@ -893,6 +894,13 @@ enum ExportCommand {
         #[arg(short, long, help = "Output path (default: <INPUT stem>.pptx)")]
         out: Option<PathBuf>,
     },
+    /// Export an editable Keynote presentation.
+    Keyx {
+        #[arg(default_value = "deck.md")]
+        input: PathBuf,
+        #[arg(short, long, help = "Output path (default: <INPUT stem>.keyx)")]
+        out: Option<PathBuf>,
+    },
     /// Export one scrollable HTML page with every slide.
     Html {
         #[arg(default_value = "deck.md")]
@@ -1099,6 +1107,7 @@ fn run() -> miette::Result<()> {
         Command::Export { command } => match command {
             ExportCommand::Pdf { input, out } => export_pdf(input, out),
             ExportCommand::Pptx { input, out } => export_pptx(input, out),
+            ExportCommand::Keyx { input, out } => export_keyx::export(input, out),
             ExportCommand::Html {
                 input,
                 out,
@@ -2991,6 +3000,14 @@ fn write_shared_assets<'deck>(
     dir: &OutputRoot,
     artifacts: &'deck BuildArtifacts,
 ) -> miette::Result<peitho_core::UnavailableStylesheetImports<'deck>> {
+    write_shared_assets_for_export(dir, artifacts, "PPTX")
+}
+
+fn write_shared_assets_for_export<'deck>(
+    dir: &OutputRoot,
+    artifacts: &'deck BuildArtifacts,
+    export_label: &str,
+) -> miette::Result<peitho_core::UnavailableStylesheetImports<'deck>> {
     fs::create_dir_all(dir.path()).into_diagnostic()?;
     fs::write(dir.join("peitho.css"), artifacts.rendered.css()).into_diagnostic()?;
     write_image_assets(dir, &artifacts.image_assets)?;
@@ -3002,14 +3019,14 @@ fn write_shared_assets<'deck>(
     for (file_name, url, reason) in unavailable_imports.iter() {
         let explanation = match reason {
             peitho_core::StylesheetImportReason::Missing => {
-                "which is not a file in the output; browsers ignore it and PPTX export skips it"
+                "which is not a file in the output; browsers ignore it"
             }
             peitho_core::StylesheetImportReason::OutsideOutput => {
-                "which points outside the output; it loads only where that path is served, and PPTX export skips it"
+                "which points outside the output; it loads only where that path is served,"
             }
         };
         eprintln!(
-            "{}{} imports {url:?}, {explanation}",
+            "{}{} imports {url:?}, {explanation} and {export_label} export skips it",
             style.warning(),
             file_name.unwrap_or("theme CSS"),
         );
@@ -11859,7 +11876,8 @@ contexts:
                 assert_eq!(out, Some(PathBuf::from("out.pdf")));
             }
             Command::Export {
-                command: ExportCommand::Html { .. } | ExportCommand::Pptx { .. },
+                command:
+                    ExportCommand::Html { .. } | ExportCommand::Pptx { .. } | ExportCommand::Keyx { .. },
             } => panic!("expected export pdf command"),
             Command::Build { .. }
             | Command::Lint { .. }
@@ -16076,7 +16094,8 @@ rehearsal-20260918-120000  (recorded 2026-09-18 12:00)
                 assert_eq!(input, PathBuf::from("deck.md"));
             }
             Command::Export {
-                command: ExportCommand::Html { .. } | ExportCommand::Pptx { .. },
+                command:
+                    ExportCommand::Html { .. } | ExportCommand::Pptx { .. } | ExportCommand::Keyx { .. },
             } => panic!("expected export pdf command"),
             Command::Build { .. }
             | Command::Lint { .. }

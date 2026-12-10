@@ -983,6 +983,14 @@ impl KeyxPackage {
         &self,
         number_fonts: NumberFontPairs<'_>,
     ) -> Result<()> {
+        self.assert_all_references_resolve_with_picture_slot(number_fonts, Some("image"))
+    }
+
+    fn assert_all_references_resolve_with_picture_slot(
+        &self,
+        number_fonts: NumberFontPairs<'_>,
+        image_slot: Option<&str>,
+    ) -> Result<()> {
         for (index, slide) in self.main["slides"]
             .as_array()
             .into_iter()
@@ -995,9 +1003,7 @@ impl KeyxPackage {
         }
         self.assert_backgrounds(false)?;
         self.assert_character_presets()?;
-        // Completed fixtures use an image slot named "image". Derived-page
-        // callers also check each object against its actual source slot below.
-        self.assert_pictures(&self.main, "main.json#", "image")?;
+        self.assert_pictures(&self.main, "main.json#", image_slot)?;
         for (filename, bytes) in &self.entries {
             if filename.starts_with("Data/") && filename != "Data/" {
                 assert_media_magic(filename, bytes, &format!("archive#/{filename}"))?;
@@ -1265,17 +1271,31 @@ impl KeyxPackage {
         Ok(())
     }
 
-    fn assert_pictures(&self, value: &Value, location: &str, image_slot: &str) -> Result<()> {
+    fn assert_pictures(
+        &self,
+        value: &Value,
+        location: &str,
+        image_slot: Option<&str>,
+    ) -> Result<()> {
         match value {
             Value::Object(object) => {
                 if object
                     .get("object")
                     .is_some_and(|v| v.get("image").or_else(|| v.get("movie")).is_some())
                 {
-                    let expected_tag = (object
+                    let expected_tag = if object
                         .get("source_kind")
-                        .is_some_and(|v| v == "placeholder"))
-                    .then_some(image_slot);
+                        .is_some_and(|v| v == "placeholder")
+                    {
+                        Some(image_slot.ok_or_else(|| {
+                            error(
+                                &format!("{location}/placeholder_info"),
+                                "picture placeholder requires an image slot in the source layout",
+                            )
+                        })?)
+                    } else {
+                        None
+                    };
                     self.assert_picture_object(value, expected_tag, location)?;
                 }
                 for (key, child) in object {
@@ -2041,6 +2061,16 @@ impl KeyxPackage {
     /// Product entry: Apple schemas, structure and the measured text policy.
     pub fn validate_emitted(&self, schemas: &crate::schema::Schemas) -> Result<()> {
         self.assert_all_references_resolve()?;
+        schemas.validate(self)
+    }
+
+    /// The expected slot comes from the source fixture, never the emitted tags.
+    pub fn validate_emitted_with_picture_slot(
+        &self,
+        schemas: &crate::schema::Schemas,
+        image_slot: Option<&str>,
+    ) -> Result<()> {
+        self.assert_all_references_resolve_with_picture_slot(&[], image_slot)?;
         schemas.validate(self)
     }
 

@@ -1005,6 +1005,25 @@ cargo test -p peitho --test export_pptx export_pptx_cli_contract -- --exact
 
 Open every matrix artifact in Keynote before reporting this task complete.
 
+**As built** — 2026-12-10.
+
+- `main.rs` declares the module and `ExportCommand::Keyx { input, out }` and dispatches; the driver, its error presentation and its tests are in `export_keyx.rs`. No visibility in `main.rs` changed. `src/cdp/`, the PPTX driver and `OutputFile` are untouched.
+- The one shared seam that needed wording is `write_shared_assets`: the unavailable-stylesheet warning names the export, so it goes through `write_shared_assets_for_export`; the existing callers keep their text, pinned byte for byte.
+- No message of this command contains PowerPoint or pptx (driver tests sweep output, errors and help, case-insensitively).
+- The matrix test runs the real CLI over ten fixture decks in both `public_reveal` modes, validates each package with Apple's schema and the independent checker, takes each picture placeholder's expected tag from the deck's own layout slot names, and compares the printed slide count with `main.json`. The first run found that the checker, not the emitter, had the tag `image` hard-coded.
+
+**Measured** — 2026-12-10, Keynote 16.0 (macOS 27.2.1, Japanese UI), Chrome on the same machine.
+
+| Check | Result |
+|---|---|
+| matrix, two runs | 20 of 20 pass; the 20 packages are byte-identical between the runs |
+| `scripts/keyx-keynote-check.sh open` on each of the 20 | all open; `image-showcase` and `image-showcase-steps` show the no-warnings line; the other 18 list only missing fonts (`Inter` on 18, `JetBrains Mono` on 12), which this machine does not have and which the export had already reported as `warning:` |
+| slide counts | final and steps: `code-emphasis` 8 and 18, `incremental-reveal` 3 and 11, `notes` 3 and 4; the other decks have the same count in both modes |
+| `examples/peitho-tour` through the CLI (26 slides, 49 s) | opens; gradient backgrounds, the table, the blockquote bar, strikethrough and bold, rounded code boxes and inline code highlights are drawn as in the browser, in substitute fonts |
+| `examples/code-emphasis` (18 slides) and `examples/incremental-reveal` (11 slides), both `public_reveal: steps` | one slide per step; the emphasized lines move from step to step and the other lines are dimmed; list items appear one at a time |
+
+This is the first measurement of real captures, real step pages and a real rounded descendant box; Tasks 11, 14 and Issue #886 had only synthetic fixtures. Not measured: a pixel comparison with the browser, and a machine that has the deck's fonts.
+
 ### 17. Document editing behavior and require honest acceptance attestation
 
 **Dependencies:** 16. **Goal:** Ship the guide, invariant, and acceptance gate for the measured implementation.
