@@ -312,3 +312,9 @@ layout does decides how much of the result is editable:
   parsed, not re-executed, and inline scripts are not scope-wrapped. Keep
   top-level declarations inside a block, and let the page come to rest; a
   script that rewrites the DOM at least every half second prevents the export.
+
+`peitho export keyx` uses the same measurement, so everything above about
+what a layout needs holds for Keynote too. Each HTML layout becomes a Keynote
+slide layout; see [Editable Keynote](@/guide/cli.md#editable-keynote) for how
+slots map to Keynote's title, body and tagged placeholders.
+

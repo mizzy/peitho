@@ -843,15 +843,130 @@ that moment.
 `resolution` is PDF-only and does not affect the `.pptx`; the slide size
 follows `aspect_ratio`.
 
-Keynote opens `.pptx` files, so the same export is the way into Keynote:
-open the `.pptx` in Keynote and save it to get a `.key` file. Peitho does not
-write `.key` files. Checked once by hand with Keynote 14.3 and Keynote 16.0
+Keynote opens `.pptx` files too: open the `.pptx` in Keynote and save it to
+get a `.key` file. That is the route for Keynote versions before 16; for
+Keynote 16 use [`peitho export keyx`](#editable-keynote), which is measured
+against real Keynote the way this export is measured against real PowerPoint.
+The `.pptx` route was checked once by hand with Keynote 14.3 and Keynote 16.0
 (not part of the automated tests): the layouts arrive as Keynote slide layouts
 under their names, slot text arrives as title and body placeholders, Markdown
 tables arrive as Keynote tables, and speaker notes arrive as presenter notes.
 In Keynote 14.3 the placeholders followed an edit of their slide layout. The
 only warning was about missing fonts, and the background colour of inline code
 is not shown.
+
+### Editable Keynote
+
+Export a `.keyx` whose text can be edited in Keynote:
+
+```sh
+peitho export keyx
+peitho export keyx slides.md
+peitho export keyx slides.md -o out.keyx
+```
+
+Those are all the forms: an optional deck (default `deck.md`) and an optional
+`-o` / `--out`. Without `-o` the file takes the deck's own path with a `.keyx`
+extension. `.keyx` is the open file format of Keynote 16; earlier Keynote
+versions do not open it (Keynote 14.3 was tried), so for those export a
+`.pptx` and open that. Open the `.keyx` in Keynote 16 and save it to get a
+`.key` file.
+
+The export works like the PowerPoint one and shares its machinery: Peitho
+renders the deck in Chrome, measures where everything landed, and writes
+Keynote objects at those positions. It needs Chrome or Chromium, has the same
+input-overwrite rules, leaves out draft and `present_only` slides, and reports
+with the same `note:` and `warning:` lines. The layout HTML and CSS stay the
+only design source: there is no Keynote theme to maintain.
+
+What you can edit in Keynote:
+
+- Each HTML layout becomes a Keynote slide layout under its name. The first
+  text of a slot is a placeholder of that layout: one slot is the title,
+  the first other text slot is the body, and every further slot is a
+  placeholder tagged with its slot name. An image slot's first picture is an
+  image placeholder.
+- Placeholders follow their slide layout. Measured in Keynote 16: after a
+  layout's items were moved and restyled, the title, body, tagged text and
+  image placeholders of its slides took the new position, font, size and
+  colour, on existing slides and on new ones. A slide that differs from its
+  layout keeps what it carries itself (a slide with its own title position
+  kept that position and still took the new font). Later text groups of a
+  slot, and pictures after the first, are free objects and do not follow.
+- A new slide made from a layout has the layout's placeholders and
+  background. Its title and body are empty; a tagged text placeholder shows
+  its slot name as text, which you replace.
+- Lists are Keynote lists. Numbers follow your edits: an item added in the
+  middle renumbers the items after it, and a list that starts at another
+  number keeps its start. A list nested deeper than nine levels is written at
+  level nine with its numbers intact, with a `note:`.
+- Code blocks are text; their boxes, and other block boxes with solid fills
+  and borders, are separate shapes (rounded ones included).
+- Markdown tables are Keynote tables. Keynote's cell padding cannot go below
+  2 pt on the left and right; when the measured padding is smaller the export
+  raises it and says so in a `note:`.
+- Markdown images are pictures, cropped and rounded as the browser drew them.
+  An animated GIF or PNG is written as a looping movie, because Keynote drops
+  the animation of an animated image. Keynote movies have no mask, so an
+  animated image that the layout crops or rounds cannot be exported: the
+  export stops with an error naming the image.
+- External links are hyperlinks with the colour and underline the browser
+  drew. Relative links, fragment-only links and links with an unsupported
+  scheme stay styled text, with a `note:`.
+- Speaker notes become presenter notes, in Keynote's own note style. They are
+  in the `.keyx` even though `peitho build` and `peitho export pdf` leave them
+  out; delete them in Keynote before handing the file to someone who should
+  not read them.
+
+What becomes a picture or stays in the background is decided by the same
+measurement as for PowerPoint, so the list in
+[Editable PowerPoint](#editable-powerpoint) applies unchanged: everything the
+layout draws that is not slot content is one background image per slide;
+shadows, gradients and generated content on slot content stay in that image
+with a `note:`; math, embed cards, `code_images` output, SVG and WebP images,
+and anything Keynote text cannot represent are pictures by themselves; content
+the layout's CSS hides is not exported.
+
+Three things stop the export with an error that names the slide and fragment:
+
+- a border thinner than 0.25 pt or thicker than 100 pt on a box or table cell
+  (the file format's limits); change the border in the layout CSS;
+- an animated image that is cropped or has rounded corners;
+- text that contains a raw line or paragraph separator character (U+2028,
+  U+2029, U+000B, U+000C, U+0085); remove it from the Markdown. Ordinary line
+  breaks are not affected.
+
+Fonts are not embedded. A Keynote text style has one font, so when the theme
+pairs a Latin font with a different East Asian one, the export writes the
+East Asian font on the East Asian stretches of the text and the Latin font on
+the rest. Punctuation and symbols that are not East Asian characters
+(`…`, `※`, `→`) take the Latin font. Peitho warns for every web font the theme
+loads with `@font-face`:
+
+```text
+warning: slide 'intro' step 0, slot 'title', fragment 'title:0' at source line 1: font "Inter" is not embedded in the .keyx; Keynote shows a substitute font on a computer without it
+```
+
+Keynote lists the same fonts as missing when it opens the file, and draws the
+text in a substitute; widths change, and lines can wrap differently.
+
+Page numbers. With `public_reveal: final` (the default) the number is
+Keynote's own slide number, which follows the slide when you reorder, as long
+as the theme draws the bare number, optionally followed by text (`3`, `3 / 12`).
+Keynote puts its number first, so a theme that draws text before the number
+(`Page 3`) gets literal text instead, with a `note:`; literal numbers do not
+renumber. With `public_reveal: steps`, a slide with N steps becomes N + 1
+Keynote slides that repeat the slide's notes, and every page number is literal
+text, because Keynote numbers slides by position. In both modes the total in
+`current_of_total` is literal text. A page number the browser drew on one
+line stays on one line.
+
+Messages from the measuring and capturing steps are shared with the
+PowerPoint export and still name it (`PPTX measurement`, `pptx-measure.html`
+in a kept workspace); they mean the same thing here.
+
+`resolution` is PDF-only and does not affect the `.keyx`; the slide size
+follows `aspect_ratio`.
 
 ## `peitho publish`
 
