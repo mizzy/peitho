@@ -2219,11 +2219,69 @@ var PeithoPptxMeasure = (() => {
         const establishesContainer = fixedContainer || positioning === "absolute" && hasBox && ["relative", "absolute", "fixed", "sticky"].includes(css.position);
         if (policy === "visibility" && positioning && !establishesContainer && hasBox && css.display !== "inline" && willChange.includes("contain")) uncertainContainer = true;
         if (positioning && establishesContainer) positioning = null;
-        yield { css, clip: uncertainContainer || ownDecoration && ancestor === start ? null : this.effectiveClipRect(ancestor, start, css, positioning === null, policy) };
+        let clip = uncertainContainer || ownDecoration && ancestor === start ? null : this.effectiveClipRect(ancestor, start, css, positioning === null, policy);
+        const path = policy === "visibility" ? this.clipPathRect(ancestor, css) : null;
+        if (path) clip = clip ? {
+          left: Math.max(clip.left, path.left),
+          top: Math.max(clip.top, path.top),
+          right: Math.min(clip.right, path.right),
+          bottom: Math.min(clip.bottom, path.bottom),
+          rounded: false
+        } : path;
+        yield { css, clip };
         if (policy === "visibility" && ancestor.matches(":modal, :popover-open")) break;
         if (positioning === null && hasBox && (css.position === "absolute" || css.position === "fixed")) positioning = css.position;
         if (ancestor === this.slide) break;
       }
+    }
+    /** Only resolve shapes whose empty region can be proved from a single CSS
+     * box. Unknown syntax/geometry stays visible; radii cannot empty an inset. */
+    clipPathRect(element, css) {
+      const raw = css.clipPath;
+      if (!raw || raw === "none" || element.namespaceURI !== "http://www.w3.org/1999/xhtml" || ["none", "contents"].includes(css.display) || element.getClientRects().length !== 1) return null;
+      const shape = raw.match(/^(?:(border-box|padding-box|content-box|margin-box)\s+)?(inset|rect|xywh|circle|ellipse)\((.*)\)(?:\s+(border-box|padding-box|content-box|margin-box))?$/);
+      if (!shape || shape[1] && shape[4]) return null;
+      const reference = shape[1] ?? shape[4] ?? "border-box";
+      const box = this.rect(element);
+      const edge = (side) => {
+        const length2 = (raw2) => /^[+-]?(?:\d*\.)?\d+px$/.test(raw2) ? Number.parseFloat(raw2) : NaN;
+        if (reference === "margin-box") return -length2(css[`margin${side}`]);
+        return (reference === "border-box" ? 0 : length2(css[`border${side}Width`])) + (reference === "content-box" ? length2(css[`padding${side}`]) : 0);
+      };
+      const [left, top, right, bottom] = SIDES.map(edge);
+      const x = box.x + left, y = box.y + top;
+      const w = Math.max(0, box.w - left - right), h = Math.max(0, box.h - top - bottom);
+      if (![x, y, w, h].every(Number.isFinite)) return null;
+      const tokens = (raw2) => raw2.trim().match(/calc\([^()]*\)|[^\s]+/g) ?? [];
+      const args = tokens(shape[3].split(/\s+round\s+/)[0]);
+      const length = (raw2, basis) => this.pictureLength(raw2, basis) ?? NaN;
+      let bounds;
+      if (shape[2] === "circle" || shape[2] === "ellipse") {
+        const radii = tokens(shape[3].split(/\s+at\s+/)[0]);
+        if (radii.length !== (shape[2] === "circle" ? 1 : 2)) return null;
+        const values = radii.map((radius, i) => length(
+          radius,
+          shape[2] === "circle" ? Math.hypot(w, h) / Math.SQRT2 : i === 0 ? w : h
+        ));
+        if (!values.every((value) => Number.isFinite(value) && value >= 0) || !values.includes(0)) return null;
+        bounds = [x, y, x, y];
+      } else if (shape[2] === "inset") {
+        if (args.length < 1 || args.length > 4) return null;
+        const offsets = [args[0], args[1] ?? args[0], args[2] ?? args[0], args[3] ?? args[1] ?? args[0]].map((value, i) => length(value, i % 2 === 0 ? h : w));
+        bounds = [x + offsets[3], y + offsets[0], x + w - offsets[1], y + h - offsets[2]];
+      } else {
+        if (args.length !== 4) return null;
+        if (shape[2] === "rect") {
+          const edges = args.map((value, i) => value === "auto" ? i === 1 ? w : i === 2 ? h : 0 : length(value, i % 2 === 0 ? h : w));
+          bounds = [x + edges[3], y + edges[0], x + edges[1], y + edges[2]];
+        } else {
+          const [dx, dy, width, height] = args.map((value, i) => length(value, i % 2 === 0 ? w : h));
+          if (width < 0 || height < 0) return null;
+          bounds = [x + dx, y + dy, x + dx + width, y + dy + height];
+        }
+      }
+      if (!bounds.every(Number.isFinite)) return null;
+      return { left: bounds[0], top: bounds[1], right: bounds[2], bottom: bounds[3], rounded: false };
     }
     /** An effective per-axis clip, or none when it cannot prove paint is clipped.
      * Overflow applies to block/flex/grid containers, not contents or ordinary
@@ -2268,7 +2326,7 @@ var PeithoPptxMeasure = (() => {
      * nonempty clipper keeps main's classification; uncertain geometry is visible. */
     paintSurvivesEmptyClips(start, ownDecoration) {
       const ancestors = [...this.clipAncestors(start, "visibility", ownDecoration)];
-      if (ancestors.some(({ css }) => this.nonIdentityTransform(css) || css.perspective && css.perspective !== "none" || css.columnCount && !["auto", "1"].includes(css.columnCount) || css.columnWidth && css.columnWidth !== "auto")) return true;
+      if (ancestors.some(({ css }) => this.nonIdentityTransform(css) || css.perspective && css.perspective !== "none" || css.zoom && !["1", "normal", "100%"].includes(css.zoom) || css.columnCount && !["auto", "1"].includes(css.columnCount) || css.columnWidth && css.columnWidth !== "auto")) return true;
       return ancestors.every(({ clip }) => clip === null || clip.right > clip.left && clip.bottom > clip.top);
     }
     /** Identity transforms establish containing blocks without changing clip geometry. */

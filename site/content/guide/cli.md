@@ -774,7 +774,10 @@ What becomes a picture or stays in the background:
   justified text, paragraphs laid out side by side or overlapping, an embedded
   element, a table with borders PowerPoint cannot draw, and similar) is exported
   as a picture by itself. The rest of the slide stays editable.
-- Content the layout's CSS hides is not exported.
+- Content the layout's CSS hides is not exported, with a `note:` naming the
+  fragment. This includes a `clip-path` whose resolved region is empty, such
+  as `inset(50%)`, on the content or an ancestor. Undecidable paths stay visible.
+  A 1x1 `overflow:hidden` box alone has a nonempty clip and stays visible.
 
 The layout's own background needs no report. Everything that happens to slot
 content is reported once per slide and fragment as a `note:`, with the reason

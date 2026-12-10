@@ -7856,3 +7856,111 @@ it("proves clipping with the identity transform installed by the real measuremen
   browser.styles.set(clip, { overflowY: "hidden" });
   expect((await measured()).pages[0].slots[0].fragments[0].content.kind).toBe("hidden");
 });
+
+it.each([
+  ["inset(50%)", "hidden"],
+  ["inset(0px)", "text"],
+  ["inset(15px 0px)", "hidden"],
+  ["inset(0px 100px)", "hidden"],
+  ["inset(10px 20px 20px 30px round 8px)", "hidden"],
+  ["inset(calc(50% - 1px) 0px calc(50% + 1px))", "hidden"],
+  ["inset(49%)", "text"],
+  ["inset(-10px)", "text"],
+  ["circle(0px at 50% 50%)", "hidden"],
+  ["ellipse(0% 10px at center)", "hidden"],
+  ["ellipse(20px 0px)", "hidden"],
+  ["circle(10px)", "text"],
+  ["ellipse(20px 10px)", "text"],
+  ["circle(closest-side)", "text"],
+  ["polygon(0px 0px, 0px 0px, 0px 0px)", "text"],
+  ["path('M 0 0')", "text"],
+  ["url(#empty-clip)", "text"],
+  ["inset(min(50%, 20px))", "text"],
+  ["rect(15px auto 15px 0px)", "hidden"],
+  ["rect(0px 100% 100% 0px round 8px)", "text"],
+  ["xywh(0px 0px 0% 100%)", "hidden"],
+  ["xywh(0px 0px 100% 100%)", "text"],
+])("decides clip-path %s by geometry: %s", async (clipPath, kind) => {
+  const browser = layout();
+  const slide = fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">Clipped text</p>');
+  browser.boxes.set(slide, rect(0, 0, 1280, 720));
+  const p = slide.querySelector("p")!;
+  browser.boxes.set(p, rect(110, 220, 200, 30));
+  browser.styles.set(p, { clipPath });
+  const fragment = (await measured()).pages[0].slots[0].fragments[0];
+  expect(fragment.content.kind).toBe(kind);
+  if (kind === "hidden") expect(fragment).toMatchObject({ rect: null, decorations: [] });
+});
+
+it.each([
+  ["border-box", "text"], ["padding-box", "hidden"], ["content-box", "hidden"],
+  ["margin-box", "text"], ["fill-box", "text"],
+])("resolves clip-path offsets against %s", async (reference, kind) => {
+  const browser = layout();
+  const slide = fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">Reference box</p>');
+  browser.boxes.set(slide, rect(0, 0, 1280, 720));
+  const p = slide.querySelector("p")!;
+  browser.boxes.set(p, rect(110, 220, 200, 30));
+  browser.styles.set(p, { clipPath: `inset(13px 0px) ${reference}`,
+    borderTopWidth: "2px", borderBottomWidth: "2px", paddingTop: "1px", paddingBottom: "1px",
+    marginTop: "2px", marginBottom: "2px" });
+  expect((await measured()).pages[0].slots[0].fragments[0].content.kind).toBe(kind);
+});
+
+it.each(["static", "absolute", "fixed"])("applies an ancestor clip-path to %s descendants without overflow", async position => {
+  const browser = layout();
+  const slide = fixture('<div class="clip"><p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">Descendant</p></div>');
+  browser.boxes.set(slide, rect(0, 0, 1280, 720));
+  const clip = slide.querySelector(".clip")!, p = slide.querySelector("p")!;
+  browser.boxes.set(clip, rect(0, 0, 400, 30));
+  browser.styles.set(clip, { clipPath: "inset(50%)", overflowX: "visible", overflowY: "visible" });
+  browser.styles.set(p, { position });
+  expect((await measured()).pages[0].slots[0].fragments[0]).toMatchObject({ rect: null, content: { kind: "hidden" } });
+});
+
+it.each([true, false])("keeps the inline 1x1 title hidden only with an empty clip-path: %s", async clipped => {
+  const browser = layout();
+  const slide = fixture('<h1 class="section-title"><span data-peitho-slot="title" data-peitho-accepts="inline">'
+    + '<!--peitho-frag title:0-->Hidden title<!--peitho-frag--></span></h1>');
+  browser.boxes.set(slide, rect(0, 0, 1280, 720));
+  const heading = slide.querySelector("h1")!;
+  browser.boxes.set(heading, rect(80, 60, 1, 1));
+  browser.styles.set(heading, { position: "absolute", overflowX: "hidden", overflowY: "hidden",
+    ...(clipped ? { clipPath: "inset(50%)" } : {}) });
+  const slot = (await measured()).pages[0].slots[0];
+  expect(slot.fragments[0].content.kind).toBe(clipped ? "hidden" : "text");
+  expect(slot.raster).toBeUndefined();
+  if (clipped) expect(slot.fragments[0].rect).toBeNull();
+});
+
+it("intersects a clip-path with the same box's overflow clip", async () => {
+  const browser = layout();
+  const slide = fixture('<div class="clip"><p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">Intersection</p></div>');
+  browser.boxes.set(slide, rect(0, 0, 1280, 720));
+  const clip = slide.querySelector(".clip")!;
+  browser.boxes.set(clip, rect(0, 0, 200, 30));
+  // The inset alone leaves the bottom border strip, outside the overflow padding box.
+  browser.styles.set(clip, { clipPath: "inset(26px 0px 0px)", overflowY: "hidden", borderBottomWidth: "4px" });
+  expect((await measured()).pages[0].slots[0].fragments[0].content.kind).toBe("hidden");
+});
+
+it("applies an empty clip-path to a fragment's own box decoration", async () => {
+  const browser = layout();
+  const slide = fixture('<div data-peitho-slot="body" data-peitho-accepts="blocks"><hr data-peitho-frag="body:0"></div>');
+  browser.boxes.set(slide, rect(0, 0, 1280, 720));
+  browser.styles.set(slide.querySelector("hr")!, { clipPath: "inset(50%)",
+    borderTopStyle: "solid", borderTopWidth: "2px" });
+  expect((await measured()).pages[0].slots[0].fragments[0]).toMatchObject({ rect: null, content: { kind: "hidden" } });
+});
+
+it.each(["self", "ancestor"])("keeps clip-path geometry undecidable through CSS zoom on %s", async target => {
+  const browser = layout();
+  const slide = fixture('<div class="zoom"><div class="clip"><p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">Visible under zoom</p></div></div>');
+  browser.boxes.set(slide, rect(0, 0, 1280, 720));
+  const clip = slide.querySelector(".clip")!;
+  browser.boxes.set(clip, rect(0, 0, 200, 15));
+  // The unzoomed reference height is 30px: two 8px insets leave paint.
+  browser.styles.set(clip, { clipPath: "inset(8px 0px)", zoom: target === "self" ? "0.5" : "1" });
+  if (target === "ancestor") browser.styles.set(slide.querySelector(".zoom")!, { zoom: "0.5" });
+  expect((await measured()).pages[0].slots[0].fragments[0].content.kind).toBe("text");
+});

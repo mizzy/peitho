@@ -285,6 +285,10 @@ layout does decides how much of the result is editable:
 
 - Only slot content becomes editable text. Text written in the layout HTML
   itself (a footer, a section label) is part of the slide's background image.
+- CSS-hidden content exports nothing and gets a `note:`. An empty resolved
+  `clip-path`, such as `inset(50%)`, hides the element and its descendants,
+  including positioned descendants. Undecidable paths stay visible. A 1x1
+  `overflow:hidden` box without an empty clip path remains visible.
 - Each HTML layout becomes a PowerPoint layout whose placeholders sit where the
   slots most often land, with the text style most slides share. A slot no slide
   fills gets no placeholder.

@@ -2720,6 +2720,41 @@ fn export_pptx_falls_back_per_fragment_and_reports_each_logical_fragment_once() 
 
 #[test]
 #[ignore = "requires real Chrome and xmllint"]
+fn export_pptx_hides_empty_clip_path_heading() {
+    let chrome = util::test_chrome_path().expect("Chrome is required for clip-path heading test");
+    let dir = util::clip_path_heading_deck();
+    Command::cargo_bin("peitho")
+        .unwrap()
+        .current_dir(dir.path())
+        .env("PEITHO_CHROME_PATH", chrome)
+        .env("NO_COLOR", "1")
+        .args(["export", "pptx"])
+        .assert()
+        .success()
+        .stdout("exported 1 slide(s) to deck.pptx\n")
+        .stderr(predicate::str::contains(
+            "note: slide 'hidden-section-title' step 0, slot 'title', fragment 'title:0' at source line 1: content is hidden by the layout's CSS and was not exported",
+        ).count(1));
+    let bytes = fs::read(dir.path().join("deck.pptx")).unwrap();
+    pptx_package_support::assert_package_valid_with(&bytes, &pptx_package_support::schema_root())
+        .unwrap();
+    let parts = package_xml(&bytes);
+    for (name, xml) in &parts {
+        if name.starts_with("ppt/slides/") || name.starts_with("ppt/slideLayouts/") {
+            assert!(!xml.contains("Hidden section title"), "{name}: {xml}");
+            let doc = roxmltree::Document::parse(xml).unwrap();
+            assert!(
+                !doc.descendants().any(|node| node.has_tag_name("ph")
+                    && matches!(node.attribute("type"), Some("title" | "ctrTitle"))),
+                "hidden title placeholder in {name}: {xml}"
+            );
+        }
+    }
+    assert!(slides(&parts).any(|slide| slide.contains("Visible body.")));
+}
+
+#[test]
+#[ignore = "requires real Chrome and xmllint"]
 fn export_pptx_rasterizes_non_stacked_paragraphs() {
     let chrome = util::test_chrome_path().expect("Chrome is required for paragraph fallback test");
     let dir = util::non_stacked_paragraph_deck();

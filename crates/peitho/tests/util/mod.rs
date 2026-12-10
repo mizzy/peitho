@@ -108,6 +108,37 @@ pub fn non_stacked_paragraph_deck() -> tempfile::TempDir {
 }
 
 #[allow(dead_code)]
+pub fn clip_path_heading_deck() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("deck.md"),
+        "# Hidden section title\n\nVisible body.\n",
+    )
+    .unwrap();
+    let layouts = dir.path().join("layouts");
+    fs::create_dir(&layouts).unwrap();
+    let layout = fs::read_to_string(workspace_root().join("layouts/title-body-code.html")).unwrap();
+    fs::write(
+        layouts.join("title-body-code.html"),
+        layout.replace("<h1>", "<h1 class=\"section-title\">"),
+    )
+    .unwrap();
+    let css = dir.path().join("css");
+    fs::create_dir(&css).unwrap();
+    fs::copy(
+        workspace_root().join("themes/base.css"),
+        css.join("base.css"),
+    )
+    .unwrap();
+    fs::write(
+        css.join("section-title.css"),
+        ".peitho-slide .section-title { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }\n",
+    )
+    .unwrap();
+    dir
+}
+
+#[allow(dead_code)]
 pub fn test_chrome_path() -> Option<PathBuf> {
     if let Some(path) = env::var_os("PEITHO_CHROME_PATH").map(PathBuf::from) {
         if path.is_file() {
