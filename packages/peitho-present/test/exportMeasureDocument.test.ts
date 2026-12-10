@@ -27,82 +27,31 @@ async function documentWith(scenario = "", setup?: (win: JSDOM["window"]) => voi
   return dom;
 }
 
-function animationPin(doc: Document) {
-  for (const sheet of Array.from(doc.styleSheets)) {
-    for (const rule of Array.from(sheet.cssRules)) {
-      const layer = rule as CSSLayerBlockRule;
-      if (layer.name !== "peitho-export-capture" || !layer.cssRules) continue;
-      for (const child of Array.from(layer.cssRules)) {
-        const style = child as CSSStyleRule;
-        if (style.style?.getPropertyValue("animation-play-state") === "paused") return { sheet, layer, rule: style };
-      }
-    }
-  }
-  return undefined;
-}
-
-it("installs the permanent animation pin before layout scripts and step expansion", async () => {
-  let atLayoutScript: string | undefined;
+it("installs the empty static capture layer before layout scripts and step expansion", async () => {
+  let atLayoutScript: HTMLStyleElement | null | undefined;
   const dom = await documentWith("", win => {
     let runs = 0;
     Object.defineProperty(win, "layoutRuns", { configurable: true,
       get: () => runs,
       set(value: number) {
         runs = value;
-        atLayoutScript = animationPin(win.document)?.rule.style.getPropertyValue("animation-play-state");
+        atLayoutScript = win.document.querySelector<HTMLStyleElement>("style[data-peitho-export-capture]");
       }
     });
   });
   try {
-    expect(atLayoutScript).toBe("paused");
-    expect(dom.window.document.querySelectorAll("[data-peitho-step]")).toHaveLength(3);
-    expect(animationPin(dom.window.document)).toBeDefined();
-  } finally { dom.window.close(); }
-});
-
-it("uses the first capture layer to pause elements and pseudos without rewriting delay, fill or direction", async () => {
-  const dom = await documentWith();
-  try {
     const doc = dom.window.document;
-    const pin = animationPin(doc);
-    expect(pin).toBeDefined();
-    expect(pin!.sheet).toBe(doc.styleSheets[0]);
-    const owner = Array.from(doc.head.querySelectorAll("style")).find(node => node.sheet === pin!.sheet)!;
-    expect(Array.from(doc.querySelectorAll("[data-peitho-export-capture]"))).toEqual([owner]);
-    expect(Array.from(owner.attributes, attribute => [attribute.name, attribute.value]))
+    const node = doc.querySelector<HTMLStyleElement>("style[data-peitho-export-capture]")!;
+    expect(atLayoutScript).toBe(node);
+    expect(Array.from(doc.querySelectorAll("[data-peitho-export-capture]"))).toEqual([node]);
+    expect(Array.from(node.attributes, attribute => [attribute.name, attribute.value]))
       .toEqual([["data-peitho-export-capture", ""]]);
-    expect(owner.compareDocumentPosition(doc.head.querySelectorAll("style")[1]) & dom.window.Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(pin!.rule.selectorText.split(/\s*,\s*/)).toEqual(["*", "::before", "::after", "::marker"]);
-    for (const [property, value] of [["animation-play-state", "paused"], ["transition", "none"]]) {
-      expect(pin!.rule.style.getPropertyValue(property)).toBe(value);
-      expect(pin!.rule.style.getPropertyPriority(property)).toBe("important");
-    }
-    for (const property of ["animation-delay", "animation-fill-mode", "animation-direction", "animation-duration", "animation-iteration-count"]) {
-      expect(pin!.rule.style.getPropertyValue(property)).toBe("");
-    }
-  } finally { dom.window.close(); }
-});
-
-it.each([
-  ["2s", "backwards", "normal"], ["2s", "none", "reverse"],
-  ["-15s", "both", "alternate"], ["0s", "none", "alternate-reverse"],
-])("keeps the pin for a late animation with delay %s, fill %s, direction %s", async (delay, fill, direction) => {
-  const dom = await documentWith();
-  try {
-    const doc = dom.window.document;
-    const pin = animationPin(doc);
-    expect(pin).toBeDefined();
-    const element = doc.createElement("div");
-    element.style.cssText = `animation-name: glow; animation-duration: 12s; animation-delay: ${delay}; animation-fill-mode: ${fill}; animation-direction: ${direction};`;
-    doc.querySelector("section")!.append(element);
-    for (const step of ["0", "1", "2"]) {
-      element.setAttribute("data-peitho-step", step);
-      expect(element.matches(pin!.rule.selectorText.split(",")[0])).toBe(true);
-      expect(animationPin(doc)!.rule).toBe(pin!.rule);
-      expect(element.style.animationDelay).toBe(delay);
-      expect(element.style.animationFillMode).toBe(fill);
-      expect(element.style.animationDirection).toBe(direction);
-    }
+    expect(node.sheet).toBe(doc.styleSheets[0]);
+    expect(node.sheet!.cssRules).toHaveLength(1);
+    const layer = node.sheet!.cssRules[0] as CSSLayerBlockRule;
+    expect(layer.name).toBe("peitho-export-capture");
+    expect(layer.cssRules).toHaveLength(0);
+    expect(doc.querySelectorAll("[data-peitho-step]")).toHaveLength(3);
   } finally { dom.window.close(); }
 });
 

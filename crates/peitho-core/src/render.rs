@@ -3041,7 +3041,6 @@ pub fn render_export_measure_document(
 {bootstrap}  </script>
   <style data-peitho-export-capture>
     @layer peitho-export-capture {{
-      *, ::before, ::after, ::marker {{ transition: none !important; animation-play-state: paused !important; }}
     }}
   </style>
   <style>
@@ -9657,7 +9656,7 @@ if (window.task7Scenario === "canvas-error") {
 
     #[test]
     fn export_measure_document_emits_one_static_capture_sheet_as_the_first_layer() {
-        let css = "@layer theme { p { animation-play-state: running !important; } }";
+        let css = "@layer theme { p { transition: all .3s; animation: fade .4s both; } }";
         let deck =
             render_checked_deck_with_layout_and_css("# Title\n\nBody", title_body_layout(), css);
         let html =
@@ -9670,8 +9669,10 @@ if (window.task7Scenario === "canvas-error") {
         let (capture, rest) = first_style.split_once("</style>").unwrap();
         assert!(capture.starts_with(" data-peitho-export-capture>"));
         assert_eq!(capture.matches("@layer").count(), 1);
-        assert!(capture.contains("@layer peitho-export-capture {"));
-        assert!(capture.contains("*, ::before, ::after, ::marker { transition: none !important; animation-play-state: paused !important; }"));
+        let (_, layer) = capture
+            .split_once("@layer peitho-export-capture {")
+            .unwrap();
+        assert_eq!(layer.trim(), "}");
         assert!(rest.contains(css));
         assert!(rest.contains("<body>"));
         assert_eq!(deck.css(), css);

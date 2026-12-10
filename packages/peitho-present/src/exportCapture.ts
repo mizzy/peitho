@@ -238,8 +238,7 @@ function allowAttribute(page: RecordedPage, element: Element, name: string): voi
 
 function disableTransitions(style: CSSStyleDeclaration): void {
   // Running transitions outrank even inline !important. Disabling the transition
-  // itself makes capture paint changes and probes immediate. The measurement
-  // document's persistent CSS pauses animations before layout scripts run.
+  // itself makes capture paint changes and probes immediate; animations are untouched.
   style.setProperty("transition", "none", "important");
 }
 
@@ -378,7 +377,7 @@ class CaptureSheet {
   private readonly text: string | null;
   private readonly sheet: CSSStyleSheet;
   private readonly layer: CSSGroupingRule;
-  private expected: CaptureRule[];
+  private expected: CaptureRule[] = [];
 
   constructor(doc: Document) {
     const nodes = doc.querySelectorAll("[data-peitho-export-capture]");
@@ -394,22 +393,12 @@ class CaptureSheet {
     try {
       const sheet = this.node.sheet;
       const layer = sheet?.cssRules[0] as CSSLayerBlockRule | undefined;
-      const pin = layer?.cssRules?.[0] as CSSStyleRule | undefined;
-      const style = pin?.style;
-      // Browsers may enumerate transition's longhands. Check the shorthand and
-      // priorities and reject properties outside the permanent declarations.
       if (!sheet || sheet.disabled || sheet.cssRules.length !== 1 || layer?.name !== "peitho-export-capture"
-        || layer.cssRules.length !== 1 || pin?.selectorText?.split(/\s*,\s*/).join(",") !== "*,::before,::after,::marker"
-        || !style || style.getPropertyValue("transition") !== "none" || style.getPropertyPriority("transition") !== "important"
-        || style.getPropertyValue("animation-play-state") !== "paused" || style.getPropertyPriority("animation-play-state") !== "important"
-        || Array.from(style).some(property => property !== "animation-play-state" && property !== "transition"
-          && !property.startsWith("transition-"))) throw new Error("invalid static capture layer");
+        || layer.cssRules.length !== 0) throw new Error("invalid static capture layer");
       this.sheet = sheet;
       this.layer = layer;
-      // Permanent members are guarded even when no transient group is active.
-      this.expected = Array.from(layer.cssRules, rule => ({ rule, text: rule.cssText }));
     } catch {
-      fail("ExportCaptureSheetError", "malformed static capture stylesheet: expected the peitho-export-capture layer with its permanent animation pin");
+      fail("ExportCaptureSheetError", "malformed static capture stylesheet: expected an empty peitho-export-capture layer");
     }
   }
 
@@ -420,8 +409,6 @@ class CaptureSheet {
     try {
       // New style nodes used to be prepended, placing newer groups before older
       // ones in document order. Insert at the start, keeping each group's order.
-      // The permanent pin stays last. Transient rules never set animation play
-      // state, and their transition:none agrees with the permanent suppression.
       rules.forEach((text, index) => {
         const rule = layer.cssRules[layer.insertRule(text, index)];
         group.rules.push({ rule, text: rule.cssText });

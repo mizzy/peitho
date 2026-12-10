@@ -12,7 +12,7 @@ const protocol = mainSource ? historicalProtocol : {
   entryPoint: "measureExport", pagesId: "peitho-export-pages", context: "export measurement",
   measuredAttribute: "data-peitho-export-measured"
 };
-// Copy Rust's static CSS, including its permanent pin, into hand-built documents.
+// Copy Rust's empty static capture layer into hand-built documents.
 const staticCaptureTemplate = new DOMParser().parseFromString(
   readFileSync("test/fixtures/export-measure-document.html", "utf8"), "text/html"
 ).head.querySelector<HTMLStyleElement>("style[data-peitho-export-capture]")!;
@@ -343,12 +343,9 @@ function captureLayer(): CSSGroupingRule {
   return rules[0] as CSSGroupingRule;
 }
 
-function expectPermanentCaptureSheet(): void {
+function expectEmptyCaptureSheet(): void {
   expect(captureStyle().textContent).toBe(staticCaptureText);
-  expect(captureLayer().cssRules).toHaveLength(1);
-  const pin = captureLayer().cssRules[0] as CSSStyleRule;
-  expect(pin.style.getPropertyValue("animation-play-state")).toBe("paused");
-  expect(pin.style.getPropertyPriority("animation-play-state")).toBe("important");
+  expect(captureLayer().cssRules).toHaveLength(0);
 }
 
 function pseudoRule(element: Element, selector: string): CSSStyleDeclaration | undefined {
@@ -1075,14 +1072,13 @@ it("static capture sheet adoption creates no DOM elements", async () => {
 
 it.each(["missing element", "duplicate element", "wrong element", "wrong parent", "missing sheet", "disabled sheet",
   "extra attribute", "attribute value", "missing layer", "extra top-level rule", "wrong grouping rule", "wrong layer name",
-  "missing pin", "edited pin", "unimportant pin", "extra pin property", "wrong pin selector", "extra layer rule"])(
+  "extra layer rule"])(
   "static capture sheet rejects %s at measurement start before geometry or resources", async target => {
     layout();
     fixture("");
     const node = captureStyle();
     const sheet = node.sheet!;
     const layer = captureLayer();
-    const pin = layer.cssRules[0] as CSSStyleRule;
     const fonts = vi.fn(() => Promise.resolve());
     Object.defineProperty(document, "fonts", { configurable: true, value: { get ready() { return fonts(); } } });
     if (target === "missing element") node.remove();
@@ -1103,12 +1099,7 @@ it.each(["missing element", "duplicate element", "wrong element", "wrong parent"
       sheet.deleteRule(0);
       sheet.insertRule(target === "wrong grouping rule" ? "@media all {}" : "@layer other {}", 0);
     }
-    if (target === "missing pin") layer.deleteRule(0);
-    if (target === "edited pin") pin.style.setProperty("animation-play-state", "running", "important");
-    if (target === "unimportant pin") pin.style.setProperty("animation-play-state", "paused");
-    if (target === "extra pin property") pin.style.setProperty("color", "red", "important");
-    if (target === "wrong pin selector") pin.selectorText = "p";
-    if (target === "extra layer rule") layer.insertRule("p { color: red; }", 1);
+    if (target === "extra layer rule") layer.insertRule("p { color: red; }", 0);
     const styles = Array.from(document.head.querySelectorAll("style"));
     const api = await captureApi();
     const geometry = vi.spyOn(Element.prototype, "getBoundingClientRect");
@@ -1144,10 +1135,10 @@ it("a dropped inner capture rule is a located error", async () => {
   expect(() => api.prepareExportBackground(document, { key: "intro", step: 3 }))
     .toThrow("ExportCaptureDomError: page intro step 3: capture stylesheet rule count differs; a rule did not parse or was blocked");
   expect(captureStyle()).toBe(node);
-  expectPermanentCaptureSheet();
+  expectEmptyCaptureSheet();
 });
 
-it("persistent capture sheet retains its static node and pin even if rollback throws", async () => {
+it("persistent capture sheet retains its static node and layer even if rollback throws", async () => {
   const browser = layout();
   const slide = fixture(`<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">Text</p>`);
   browser.pseudos.set(slide.querySelector("p")!, {
@@ -1157,7 +1148,6 @@ it("persistent capture sheet retains its static node and pin even if rollback th
   await api.measureExport(document);
   const node = captureStyle();
   const layer = captureLayer();
-  const pin = layer.cssRules[0];
   const rollback = vi.fn(() => { throw new Error("rollback failed"); });
   const insert = layer.insertRule.bind(layer);
   vi.spyOn(layer, "insertRule").mockImplementation((rule, index = 0) =>
@@ -1168,7 +1158,7 @@ it("persistent capture sheet retains its static node and pin even if rollback th
       message: "ExportCaptureDomError: page intro step 3: capture stylesheet rule count differs; a rule did not parse or was blocked" }));
   expect(rollback).toHaveBeenCalledExactlyOnceWith(0);
   expect(captureStyle()).toBe(node);
-  expect(Array.from(layer.cssRules)).toContain(pin);
+  expect(captureLayer()).toBe(layer);
 });
 
 it.each([false, true])("static capture sheet is adopted without any style creation or removal across measurement, probes, raster and background (number probes: %s)", async numberProbes => {
@@ -1187,7 +1177,6 @@ it.each([false, true])("static capture sheet is adopted without any style creati
   document.head.append(theme);
   const node = captureStyle();
   const layer = captureLayer();
-  const pin = layer.cssRules[0];
   const styles = Array.from(document.head.querySelectorAll("style"));
   const expectStyles = (): void => {
     const current = Array.from(document.head.querySelectorAll("style"));
@@ -1195,7 +1184,6 @@ it.each([false, true])("static capture sheet is adopted without any style creati
     current.forEach((style, index) => expect(style).toBe(styles[index]));
     expect(captureStyle()).toBe(node);
     expect(captureLayer()).toBe(layer);
-    expect(layer.cssRules[layer.cssRules.length - 1]).toBe(pin);
   };
   const create = document.createElement.bind(document);
   vi.spyOn(document, "createElement").mockImplementation((tag, options) => {
@@ -1250,13 +1238,13 @@ it("persistent capture sheet is reused by a second successful measurement on the
   expect(captureStyle()).toBe(node);
   expect(captureLayer()).toBe(layer);
   expect(discovery.mock.calls.filter(([selector]) => selector === "[data-peitho-export-capture]")).toHaveLength(1);
-  expectPermanentCaptureSheet();
+  expectEmptyCaptureSheet();
   expect(() => api.prepareExportBackground(document, { key: "intro", step: 3 })).not.toThrow();
 });
 
 it.each(["insert sibling", "remove original sibling"].flatMap(change =>
   ["after measurement", "after raster restore"].map(when => ({ change, when }))))(
-  "persistent capture sheet rejects $change with only the permanent pin $when", async ({ change, when }) => {
+  "persistent capture sheet rejects $change with an empty layer $when", async ({ change, when }) => {
     const browser = layout();
     const slide = fixture(`<div data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0" data-peitho-export-raster>Card</div>`);
     slide.setAttribute("data-peitho-page-number", "3");
@@ -1274,7 +1262,7 @@ it.each(["insert sibling", "remove original sibling"].flatMap(change =>
         api.isolateExportRaster(document, { key: "intro", step: 3, fragment: "body:0" });
         api.restoreExportRaster(document);
       }
-      expectPermanentCaptureSheet();
+      expectEmptyCaptureSheet();
       if (change === "insert sibling") node.after(inserted);
       else original.remove();
       expect(() => api.isolateExportRaster(document, { key: "intro", step: 3, fragment: "body:0" }))
@@ -1314,7 +1302,7 @@ it.each(["disabled sheet", "moved node", "edited text"])(
     browser.pseudos.set(slide, { "::after": numberStyle });
     const api = await captureApi();
     await api.measureExport(document);
-    expectPermanentCaptureSheet();
+    expectEmptyCaptureSheet();
     const node = captureStyle();
     if (target === "disabled sheet") node.sheet!.disabled = true;
     if (target === "moved node") document.body.append(node);
@@ -1328,35 +1316,37 @@ it("static capture sheet is adopted and guarded even when no operation needs tra
   fixture("");
   const api = await captureApi();
   const node = captureStyle();
-  const pin = captureLayer().cssRules[0];
+  const layer = captureLayer();
   await api.measureExport(document);
   api.prepareExportBackground(document, { key: "intro", step: 3 });
   expect(captureStyle()).toBe(node);
-  expect(captureLayer().cssRules[0]).toBe(pin);
-  expectPermanentCaptureSheet();
+  expect(captureLayer()).toBe(layer);
+  expectEmptyCaptureSheet();
 });
 
-it.each(["delete", "replace", "edit"])("static capture sheet guards the permanent pin against a foreign %s before any transient insertion", async target => {
+it.each(["foreign rule", "replaced layer"])("static capture sheet rejects a %s before any transient insertion", async target => {
   layout();
   fixture("");
   const api = await captureApi();
   await api.measureExport(document);
   const layer = captureLayer();
-  const pin = layer.cssRules[0] as CSSStyleRule;
-  if (target === "delete" || target === "replace") layer.deleteRule(0);
-  if (target === "replace") layer.insertRule(pin.cssText, 0);
-  if (target === "edit") pin.style.setProperty("animation-play-state", "running", "important");
+  if (target === "foreign rule") layer.insertRule("p { color: red; }", 0);
+  if (target === "replaced layer") {
+    const sheet = captureStyle().sheet!;
+    sheet.deleteRule(0);
+    sheet.insertRule(layer.cssText, 0);
+  }
   expect(() => api.prepareExportBackground(document, { key: "intro", step: 3 }))
     .toThrow("ExportCaptureDomError: page intro step 3: injected capture stylesheet changed");
 });
 
-it("static capture sheet rejects a pin edit during readiness without publishing a measured signal", async () => {
+it("static capture sheet rejects a foreign rule during readiness without publishing a measured signal", async () => {
   layout();
   fixture("");
-  const pin = captureLayer().cssRules[0] as CSSStyleRule;
+  const layer = captureLayer();
   Object.defineProperty(document, "fonts", { configurable: true, value: {
     get ready() {
-      return Promise.resolve().then(() => pin.style.setProperty("animation-play-state", "running", "important"));
+      return Promise.resolve().then(() => layer.insertRule("p { color: red; }", 0));
     }
   } });
   const api = await captureApi();
@@ -1383,23 +1373,8 @@ it("persistent capture sheet prepends ordered groups and removes their own rules
   api.prepareExportBackground(document, { key: "intro", step: 3 });
   const layer = captureLayer();
   const older = Array.from(layer.cssRules);
-  expect(older).toHaveLength(3);
-  const pin = older.at(-1) as CSSStyleRule;
-  expect(older.slice(0, -1).map(rule => (rule as CSSStyleRule).selectorText.split("::")[1])).toEqual(["before", "after"]);
-  const expectPinPriority = (): void => {
-    expect(layer.cssRules[layer.cssRules.length - 1]).toBe(pin);
-    expect(pin.style.getPropertyValue("animation-play-state")).toBe("paused");
-    expect(pin.style.getPropertyPriority("animation-play-state")).toBe("important");
-    for (const rule of Array.from(layer.cssRules).slice(0, -1) as CSSStyleRule[]) {
-      for (const property of Array.from(rule.style)) {
-        expect(rule.style.getPropertyPriority(property)).toBe("important");
-        expect(property.startsWith("animation")).toBe(false);
-        // Transition suppression is shared and agrees; probes can override width.
-        if (property === "transition") expect(rule.style.getPropertyValue(property)).toBe("none");
-      }
-    }
-    expect(pin.style.getPropertyValue("width")).toBe("");
-  };
+  expect(older).toHaveLength(2);
+  expect(older.map(rule => (rule as CSSStyleRule).selectorText.split("::")[1])).toEqual(["before", "after"]);
   let newer: CSSRule[] = [];
   capture.withoutExportTransitions(page, () => {
     const outer = Array.from(layer.cssRules);
@@ -1411,7 +1386,6 @@ it("persistent capture sheet prepends ordered groups and removes their own rules
       expect(inner.slice(0, 3).map(rule => (rule as CSSStyleRule).selectorText))
         .toEqual([".inner-first", ".inner-second", "*, ::before, ::after, ::marker"]);
       expect(inner.slice(3)).toEqual(outer);
-      expectPinPriority();
       api.prepareExportBackground(document, { key: "intro", step: 4 });
       newer = Array.from(layer.cssRules).slice(0, 2);
       expect(newer.map(rule => (rule as CSSStyleRule).selectorText.split("::")[1])).toEqual(["before", "after"]);
@@ -1420,9 +1394,8 @@ it("persistent capture sheet prepends ordered groups and removes their own rules
     expect(Array.from(layer.cssRules)).toEqual([...newer, ...outer]);
   }, [".outer-first { color: red !important; }", ".outer-second { color: blue !important; }"]);
   const remaining = Array.from(layer.cssRules);
-  expect(remaining).toHaveLength(5);
+  expect(remaining).toHaveLength(4);
   [...newer, ...older].forEach((rule, index) => expect(remaining[index]).toBe(rule));
-  expectPinPriority();
   capture.checkCaptureGeometry(page);
 });
 
@@ -1521,7 +1494,7 @@ it("persistent capture sheet detects rules reinserted after raster restore", asy
   const layer = captureLayer();
   const text = layer.cssRules[0].cssText;
   api.restoreExportRaster(document);
-  expectPermanentCaptureSheet();
+  expectEmptyCaptureSheet();
   layer.insertRule(text, 0);
   expect(() => api.prepareExportBackground(document, { key: "intro", step: 3 }))
     .toThrow("ExportCaptureDomError: page intro step 3: injected capture stylesheet changed");
@@ -1625,7 +1598,7 @@ it("unmeasurable in-flow page numbers keep their attributes, layout and paint", 
   const original = slide.outerHTML;
   api.prepareExportBackground(document, { key: "intro", step: 3 });
   expect(slide.outerHTML).toBe(original);
-  expectPermanentCaptureSheet();
+  expectEmptyCaptureSheet();
 });
 
 it("raster root generated paint stays in the background; descendant generated paint stays in the raster", async () => {
@@ -1653,7 +1626,7 @@ it("raster root generated paint stays in the background; descendant generated pa
   expect(pseudoRule(child, "::before")!.getPropertyValue("visibility")).toBe("visible");
   api.restoreExportRaster(document);
   expect(root.hasAttribute("data-peitho-export-keep")).toBe(false);
-  expectPermanentCaptureSheet();
+  expectEmptyCaptureSheet();
   const background = JSON.parse(api.prepareExportBackground(document, { key: "intro", step: 3 }));
   expect(pseudoRule(root, "::after")!.getPropertyValue("visibility")).toBe("visible");
   expect(pseudoRule(child, "::before")!.getPropertyValue("visibility")).toBe("hidden");
@@ -1806,7 +1779,7 @@ it.each(["private attribute", "inline style", "stylesheet", "CSSOM", "foreign at
     expect(() => api.restoreExportRaster(document)).toThrow(/ExportCaptureDomError/);
   });
 
-it("capture disables transitions during hiding, isolation and restore, preserving authored animation declarations and collapse", async () => {
+it("capture disables transitions during hiding, isolation and restore, while preserving animation and collapse", async () => {
   const browser = layout();
   const slide = fixture(`<div data-peitho-slot="body" data-peitho-accepts="blocks">
     <div data-peitho-frag="body:0" data-peitho-export-raster style="transition: all .3s; animation: pulse 1s">Card</div>
@@ -3255,6 +3228,7 @@ it.each([-0.003125, -0.25, -0.95, -1])("rasterizes the exact negative CSS gap %s
     reason: { kind: "fragment", reason: { kind: "nonStackedParagraphs" } } });
 });
 
+// Issue #905 decides this negative first space-before input; keep its current measurement here.
 it("line probes preserves negative first offsets and left margins", async () => {
   const browser = layout();
   const slide = fixture(`<blockquote data-peitho-slot="body" data-peitho-accepts="blocks" `
@@ -3868,6 +3842,31 @@ it("rasterizes non-stacked nested table paragraphs in a list or blockquote", asy
   const result = await measured();
   for (const fragment of result.pages[0].slots[0].fragments.slice(0, 2)) expect(fragment.content).toEqual({ kind: "raster",
     reason: { kind: "fragment", reason: { kind: "nonStackedParagraphs" } } });
+  expect(paragraphs(result, 2)).toEqual([]);
+});
+
+it("flattens stacked nested table cells, including empty cells, under the owning list or blockquote", async () => {
+  const browser = layout();
+  const slide = fixture(`<div data-peitho-slot="body" data-peitho-accepts="blocks">
+    <ul><li data-peitho-frag="body:0"><p>Lead.</p><table><tr><th>A</th></tr>`
+      + `<tr><th></th></tr><tr><td>C</td></tr><tr><td>D</td></tr></table><p>Tail.</p></li></ul>
+    <blockquote data-peitho-frag="body:1"><p>Lead.</p><table><tr><td>Q</td></tr><tr><td></td></tr></table></blockquote>
+    <blockquote data-peitho-frag="body:2"></blockquote></div>`);
+  stackParagraphs(browser, slide.querySelectorAll("p, th, td"));
+  browser.boxes.set(slide.querySelector("[data-peitho-slot]")!, rect(110, 220, 200, 300));
+  for (const element of slide.querySelectorAll("ul, li")) browser.boxes.set(element, rect(110, 220, 200, 180));
+  const [quote, empty] = slide.querySelectorAll("blockquote");
+  browser.boxes.set(quote, rect(110, 400, 200, 90));
+  browser.boxes.set(empty, rect(110, 490, 200, 30));
+  const result = await measured();
+  expect(paragraphs(result).map(({ runs }) => runs.map(({ text }) => text).join("")))
+    .toEqual(["Lead.", "A", "", "C", "D", "Tail."]);
+  expect(paragraphs(result).map(({ list }) => list?.continuation))
+    .toEqual([false, true, true, true, true, true]);
+  expect(paragraphs(result, 1).map(({ runs }) => runs.map(({ text }) => text).join("")))
+    .toEqual(["Lead.", "Q", ""]);
+  expect(paragraphs(result, 1).every(({ list, level }) => list === null && level === 0)).toBe(true);
+  expect([...paragraphs(result), ...paragraphs(result, 1)].every(({ spaceBeforePx }) => spaceBeforePx >= 0)).toBe(true);
   expect(paragraphs(result, 2)).toEqual([]);
 });
 
@@ -4619,7 +4618,7 @@ it.each([
   expect((await measured()).pages[0].pageNumber).toMatchObject({ softWrapped });
   if (softWrapped) expect(reads).toHaveBeenCalledTimes(1);
   else expect(reads).not.toHaveBeenCalled();
-  expectPermanentCaptureSheet();
+  expectEmptyCaptureSheet();
 });
 
 it.each(["content-box", "border-box"].flatMap(boxSizing => ["::before", "::after"].flatMap(pseudo => [
@@ -4645,7 +4644,7 @@ it.each(["content-box", "border-box"].flatMap(boxSizing => ["::before", "::after
     expect(result).toMatchObject({ softWrapped, text: { prefix: "", number: "3", suffix: " / 12" },
       rect: { x: 1163.25, y: 680.5, w: boxSizing === "border-box" ? 46 : 80, h: 22.5 } });
     expect(reads).toHaveBeenCalledTimes(1);
-    expectPermanentCaptureSheet();
+    expectEmptyCaptureSheet();
     expect(slide.getAttribute("data-peitho-page-number")).toBe("3");
     expect(slide.getAttribute("style")).toBe(originalStyle);
     expect(window.getComputedStyle(slide, pseudo).width).toBe("80px");
@@ -4659,7 +4658,7 @@ it.each(["auto", "max-content", "50%"])("omits a page number with a non-pixel pr
   const reads = pageNumberWidthProbe(slide, "::after", width);
   expect((await measured()).pages[0].pageNumber).toBeNull();
   expect(reads).toHaveBeenCalledTimes(1);
-  expectPermanentCaptureSheet();
+  expectEmptyCaptureSheet();
   expect(slide.getAttribute("data-peitho-page-number")).toBe("3");
 });
 
@@ -4670,7 +4669,7 @@ it("removes the page-number probe rules when a computed-style read throws", asyn
   browser.pseudos.set(slide, { "::after": numberStyle });
   pageNumberWidthProbe(slide, "::after", new Error("probe read failed"));
   await expect(measured()).rejects.toThrow("probe read failed");
-  expectPermanentCaptureSheet();
+  expectEmptyCaptureSheet();
   expect(slide.getAttribute("data-peitho-page-number")).toBe("3");
 });
 
@@ -4752,7 +4751,7 @@ it.each([false, true])("sentinel suppresses transitions across value-specific ru
     expect(slide.getAttribute("style")).toBe(originalStyle);
     mutations.push(...observer.takeRecords());
     expect(mutations.map(record => record.oldValue)).toEqual(["1", expect.stringContaining("peitho-page-number")]);
-    expectPermanentCaptureSheet();
+    expectEmptyCaptureSheet();
     // Guard rects must still match after the suppression rules are gone.
     api.prepareExportBackground(document, { key: "intro", step: 3 });
   } finally {
@@ -4823,7 +4822,7 @@ it("sentinel restores the attribute when the fresh computed-content read throws"
   });
   await expect(measureExport(document)).rejects.toThrow("sentinel read failed");
   expect(slide.getAttribute("data-peitho-page-number")).toBe("3");
-  expectPermanentCaptureSheet();
+  expectEmptyCaptureSheet();
 });
 
 it.each([

@@ -840,13 +840,8 @@ a slide show).
 Layout scripts run before measuring. The export waits for the network and the
 page to become quiet; a page that keeps changing (an animation that rewrites
 the DOM without pause) cannot be exported, and any script error on the page
-fails the export. CSS animations stay paused at their start throughout
-measurement and capture, including animations on pseudo-elements and reveal
-copies. Authored delay, fill mode and direction still apply at time zero:
-positive delays keep their initial fill state, and negative delays advance
-into the animation. Script-created Web Animations (`element.animate()`),
-video, GIF/APNG backgrounds and SVG SMIL are not pinned; their captured still
-can vary between pages or exports.
+fails the export. Video and animated backgrounds are captured as a still at
+that moment.
 
 `resolution` is PDF-only and does not affect the `.pptx`; the slide size
 follows `aspect_ratio`.

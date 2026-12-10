@@ -322,11 +322,6 @@ layout does decides how much of the result is editable:
   parsed, not re-executed, and inline scripts are not scope-wrapped. Keep
   top-level declarations inside a block, and let the page come to rest; a
   script that rewrites the DOM at least every half second prevents the export.
-- CSS animations stay paused at time zero for measurement and capture,
-  including pseudo-elements and reveal copies. Delay, fill mode and direction
-  still apply: positive delays keep their initial fill state; negative delays
-  advance into the animation. Script-created Web Animations (`element.animate()`),
-  video, GIF/APNG backgrounds and SVG SMIL are not pinned, so their stills can vary.
 
 `peitho export keyx` uses the same measurement, so everything above about
 what a layout needs holds for Keynote too. Each HTML layout becomes a Keynote

@@ -559,7 +559,7 @@ var PeithoExportMeasure = (() => {
     text;
     sheet;
     layer;
-    expected;
+    expected = [];
     constructor(doc) {
       const nodes = doc.querySelectorAll("[data-peitho-export-capture]");
       const node = nodes[0];
@@ -573,14 +573,11 @@ var PeithoExportMeasure = (() => {
       try {
         const sheet = this.node.sheet;
         const layer = sheet?.cssRules[0];
-        const pin = layer?.cssRules?.[0];
-        const style = pin?.style;
-        if (!sheet || sheet.disabled || sheet.cssRules.length !== 1 || layer?.name !== "peitho-export-capture" || layer.cssRules.length !== 1 || pin?.selectorText?.split(/\s*,\s*/).join(",") !== "*,::before,::after,::marker" || !style || style.getPropertyValue("transition") !== "none" || style.getPropertyPriority("transition") !== "important" || style.getPropertyValue("animation-play-state") !== "paused" || style.getPropertyPriority("animation-play-state") !== "important" || Array.from(style).some((property) => property !== "animation-play-state" && property !== "transition" && !property.startsWith("transition-"))) throw new Error("invalid static capture layer");
+        if (!sheet || sheet.disabled || sheet.cssRules.length !== 1 || layer?.name !== "peitho-export-capture" || layer.cssRules.length !== 0) throw new Error("invalid static capture layer");
         this.sheet = sheet;
         this.layer = layer;
-        this.expected = Array.from(layer.cssRules, (rule) => ({ rule, text: rule.cssText }));
       } catch {
-        fail("ExportCaptureSheetError", "malformed static capture stylesheet: expected the peitho-export-capture layer with its permanent animation pin");
+        fail("ExportCaptureSheetError", "malformed static capture stylesheet: expected an empty peitho-export-capture layer");
       }
     }
     insert(rules) {

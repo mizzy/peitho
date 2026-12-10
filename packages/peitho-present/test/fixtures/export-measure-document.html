@@ -1300,7 +1300,7 @@ var PeithoExportMeasure = (() => {
     text;
     sheet;
     layer;
-    expected;
+    expected = [];
     constructor(doc) {
       const nodes = doc.querySelectorAll("[data-peitho-export-capture]");
       const node = nodes[0];
@@ -1314,14 +1314,11 @@ var PeithoExportMeasure = (() => {
       try {
         const sheet = this.node.sheet;
         const layer = sheet?.cssRules[0];
-        const pin = layer?.cssRules?.[0];
-        const style = pin?.style;
-        if (!sheet || sheet.disabled || sheet.cssRules.length !== 1 || layer?.name !== "peitho-export-capture" || layer.cssRules.length !== 1 || pin?.selectorText?.split(/\s*,\s*/).join(",") !== "*,::before,::after,::marker" || !style || style.getPropertyValue("transition") !== "none" || style.getPropertyPriority("transition") !== "important" || style.getPropertyValue("animation-play-state") !== "paused" || style.getPropertyPriority("animation-play-state") !== "important" || Array.from(style).some((property) => property !== "animation-play-state" && property !== "transition" && !property.startsWith("transition-"))) throw new Error("invalid static capture layer");
+        if (!sheet || sheet.disabled || sheet.cssRules.length !== 1 || layer?.name !== "peitho-export-capture" || layer.cssRules.length !== 0) throw new Error("invalid static capture layer");
         this.sheet = sheet;
         this.layer = layer;
-        this.expected = Array.from(layer.cssRules, (rule) => ({ rule, text: rule.cssText }));
       } catch {
-        fail("ExportCaptureSheetError", "malformed static capture stylesheet: expected the peitho-export-capture layer with its permanent animation pin");
+        fail("ExportCaptureSheetError", "malformed static capture stylesheet: expected an empty peitho-export-capture layer");
       }
     }
     insert(rules) {
@@ -4154,7 +4151,7 @@ var PeithoExportMeasure = (() => {
         // Raster-root generated content belongs to the background; descendant
         // generated content belongs to the raster. Number attributes remain intact;
         // only a measured page-number pseudo transfers. Transitions stay disabled
-        // after restore; CSS animations stay paused from document creation.
+        // after restore; animations remain unchanged.
         // Diagnostics are per fragment/kind; optional detail explains the note.
         // clip-text keeps background glyph pixels; generated-decoration reports
         // omitted propagated underline/strike segments under retained generated text.
@@ -4197,7 +4194,6 @@ var PeithoExportMeasure = (() => {
   </script>
   <style data-peitho-export-capture>
     @layer peitho-export-capture {
-      *, ::before, ::after, ::marker { transition: none !important; animation-play-state: paused !important; }
     }
   </style>
   <style>

@@ -1,5 +1,9 @@
 # Persistent PPTX capture stylesheet
 
+> **Superseded for sheet creation:** follow the
+> [static capture-sheet design](2026-12-11-export-static-capture-sheet.md)
+> (Issue #859). The `insertRule`/`deleteRule` decision below still stands.
+
 ## Problem
 
 [Issue #869](https://github.com/mizzy/peitho/issues/869) reports that
