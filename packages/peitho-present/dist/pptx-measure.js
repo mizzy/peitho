@@ -289,7 +289,6 @@ var PeithoPptxMeasure = (() => {
     "-webkit-text-emphasis-color": "transparent"
   };
   var states = /* @__PURE__ */ new WeakMap();
-  var captureSheets = /* @__PURE__ */ new WeakMap();
   function fail(name, detail) {
     const error = new Error(`${name}: ${detail}`);
     error.name = name;
@@ -310,12 +309,17 @@ var PeithoPptxMeasure = (() => {
     if (prior?.raster) stateError("restore raster isolation before measurement");
     if (prior?.phase === "measuring") stateError("measurement is already running");
     if (prior?.phase === "failed" && !doc.documentElement.hasAttribute(ERROR)) stateError("this measurement document failed");
-    const state = { phase: "measuring", backgroundStarted: false, pages: [] };
+    if (prior && !prior.sheet.check()) {
+      fail("PptxCaptureDomError", "static capture stylesheet changed before measurement");
+    }
+    const sheet = prior?.sheet ?? new CaptureSheet(doc);
+    const state = { sheet, phase: "measuring", backgroundStarted: false, pages: [] };
     states.set(doc, state);
     return state.pages;
   }
   function completePptxMeasurement(doc) {
     const state = states.get(doc);
+    if (!state.sheet.check()) fail("PptxCaptureDomError", "static capture stylesheet changed during measurement");
     state.phase = "measured";
     for (const page of state.pages) allowAttribute(page, doc.documentElement, "data-peitho-pptx-measured");
   }
@@ -415,7 +419,7 @@ var PeithoPptxMeasure = (() => {
     const root = page.slide.ownerDocument.documentElement;
     const error = root.getAttribute(ERROR) ?? root.getAttribute("data-peitho-pptx-error");
     if (error !== null) stateError(`document failed: ${error}`);
-    if (captureSheets.get(page.slide.ownerDocument)?.check() === false) {
+    if (states.get(page.slide.ownerDocument)?.sheet.check() === false) {
       fail("PptxCaptureDomError", `${pageLabel(page)}: injected capture stylesheet changed`);
     }
     for (const guard of page.guards) {
@@ -547,34 +551,43 @@ var PeithoPptxMeasure = (() => {
     const visibility = pseudo.visibility === "collapse" ? "collapse" : mode === "hide" ? "hidden" : pseudo.visibility;
     return `${mark(page, element)}${pseudo.selector} { transition: none !important; visibility: ${visibility} !important; ` + Object.entries(values).map(([property, value]) => `${property}: ${value} !important;`).join(" ") + " }";
   }
-  var CAPTURE_SHEET_TEXT = "@layer peitho-pptx-capture {\n}";
   var CAPTURE_RULE_COUNT_ERROR = "capture stylesheet rule count differs; a rule did not parse or was blocked";
   var CaptureSheet = class {
     node;
     parent;
-    next = null;
+    next;
+    text;
+    sheet;
     layer;
-    expected = [];
+    expected;
     constructor(doc) {
-      this.node = doc.createElement("style");
-      this.node.setAttribute("data-peitho-pptx-capture", "");
-      this.node.textContent = CAPTURE_SHEET_TEXT;
+      const nodes = doc.querySelectorAll("[data-peitho-pptx-capture]");
+      const node = nodes[0];
+      if (nodes.length !== 1 || node.tagName !== "STYLE" || node.parentNode !== doc.head || node.attributes.length !== 1 || node.getAttribute("data-peitho-pptx-capture") !== "") {
+        fail("PptxCaptureSheetError", "expected one static capture stylesheet in head with data-peitho-pptx-capture");
+      }
+      this.node = node;
       this.parent = doc.head;
-      this.parent.prepend(this.node);
+      this.next = this.node.nextSibling;
+      this.text = this.node.textContent;
+      try {
+        const sheet = this.node.sheet;
+        const layer = sheet?.cssRules[0];
+        const pin = layer?.cssRules?.[0];
+        const style = pin?.style;
+        if (!sheet || sheet.disabled || sheet.cssRules.length !== 1 || layer?.name !== "peitho-pptx-capture" || layer.cssRules.length !== 1 || pin?.selectorText?.split(/\s*,\s*/).join(",") !== "*,::before,::after,::marker" || !style || style.getPropertyValue("transition") !== "none" || style.getPropertyPriority("transition") !== "important" || style.getPropertyValue("animation-play-state") !== "paused" || style.getPropertyPriority("animation-play-state") !== "important" || Array.from(style).some((property) => property !== "animation-play-state" && property !== "transition" && !property.startsWith("transition-"))) throw new Error("invalid static capture layer");
+        this.sheet = sheet;
+        this.layer = layer;
+        this.expected = Array.from(layer.cssRules, (rule) => ({ rule, text: rule.cssText }));
+      } catch {
+        fail("PptxCaptureSheetError", "malformed static capture stylesheet: expected the peitho-pptx-capture layer with its permanent animation pin");
+      }
     }
     insert(rules) {
       const group = { sheet: this, rules: [] };
-      const firstInsert = this.layer === void 0;
-      let before;
+      const layer = this.layer;
+      const before = new Set(Array.from(layer.cssRules));
       try {
-        const parsed = this.node.sheet?.cssRules;
-        const layer = parsed?.[0];
-        if (parsed?.length !== 1 || !layer || !("cssRules" in layer) || layer.name !== "peitho-pptx-capture") {
-          throw new Error(CAPTURE_RULE_COUNT_ERROR);
-        }
-        this.layer ??= layer;
-        before = new Set(Array.from(layer.cssRules));
-        if (!this.expected.length) this.next = this.node.nextSibling;
         rules.forEach((text, index) => {
           const rule = layer.cssRules[layer.insertRule(text, index)];
           group.rules.push({ rule, text: rule.cssText });
@@ -585,14 +598,8 @@ var PeithoPptxMeasure = (() => {
         }
       } catch {
       }
-      try {
-        if (this.layer && before) {
-          for (let index = this.layer.cssRules.length - 1; index >= 0; index--) {
-            if (!before.has(this.layer.cssRules[index])) this.layer.deleteRule(index);
-          }
-        }
-      } finally {
-        if (firstInsert) this.node.remove();
+      for (let index = layer.cssRules.length - 1; index >= 0; index--) {
+        if (!before.has(layer.cssRules[index])) layer.deleteRule(index);
       }
       throw new Error(CAPTURE_RULE_COUNT_ERROR);
     }
@@ -607,7 +614,7 @@ var PeithoPptxMeasure = (() => {
     check() {
       try {
         const sheet = this.node.sheet;
-        if (!this.node.isConnected || this.node.parentNode !== this.parent || this.expected.length > 0 && this.node.nextSibling !== this.next || this.node.textContent !== CAPTURE_SHEET_TEXT || this.node.attributes.length !== 1 || this.node.getAttribute("data-peitho-pptx-capture") !== "" || !sheet || sheet.disabled || sheet.cssRules.length !== 1 || sheet.cssRules[0] !== this.layer) return false;
+        if (!this.node.isConnected || this.node.parentNode !== this.parent || this.node.nextSibling !== this.next || this.node.textContent !== this.text || this.node.attributes.length !== 1 || this.node.getAttribute("data-peitho-pptx-capture") !== "" || sheet !== this.sheet || sheet.disabled || sheet.cssRules.length !== 1 || sheet.cssRules[0] !== this.layer) return false;
         const rules = this.layer.cssRules;
         return rules.length === this.expected.length && this.expected.every(({ rule, text }, index) => rules[index] === rule && rules[index].cssText === text);
       } catch {
@@ -615,17 +622,15 @@ var PeithoPptxMeasure = (() => {
       }
     }
   };
-  function stylesheet(page, rules) {
-    const doc = page.slide.ownerDocument;
-    let sheet = captureSheets.get(doc);
-    if (sheet && !sheet.check()) {
+  function insertCaptureRules(page, rules) {
+    const state = states.get(page.slide.ownerDocument);
+    if (!state) stateError("measurement must adopt the static capture stylesheet first");
+    const sheet = state.sheet;
+    if (!sheet.check()) {
       fail("PptxCaptureDomError", `${pageLabel(page)}: injected capture stylesheet changed`);
     }
-    if (!sheet) sheet = new CaptureSheet(doc);
     try {
-      const group = sheet.insert(rules);
-      captureSheets.set(doc, sheet);
-      return group;
+      return sheet.insert(rules);
     } catch {
       fail("PptxCaptureDomError", `${pageLabel(page)}: ${CAPTURE_RULE_COUNT_ERROR}`);
     }
@@ -634,7 +639,7 @@ var PeithoPptxMeasure = (() => {
     const doc = page.slide.ownerDocument;
     const declaration = doc.createElement("span").style;
     disableTransitions(declaration);
-    const injected = stylesheet(page, [`*, ::before, ::after, ::marker { ${declaration.cssText} }`]);
+    const injected = insertCaptureRules(page, [`*, ::before, ::after, ::marker { ${declaration.cssText} }`]);
     const originals = /* @__PURE__ */ new Map();
     const flush = () => {
       doc.documentElement.getBoundingClientRect();
@@ -647,7 +652,7 @@ var PeithoPptxMeasure = (() => {
         disableTransitions(style);
       }
       flush();
-      const probe2 = rules.length ? stylesheet(page, rules) : null;
+      const probe2 = rules.length ? insertCaptureRules(page, rules) : null;
       try {
         return run();
       } finally {
@@ -715,7 +720,7 @@ var PeithoPptxMeasure = (() => {
         page.pageNumber,
         page.pageNumber.decoration ? "text" : "hide"
       ));
-      if (rules.length) stylesheet(page, rules);
+      if (rules.length) insertCaptureRules(page, rules);
       checkCaptureGeometry(page);
       const result = {
         key: page.key,
@@ -857,7 +862,7 @@ var PeithoPptxMeasure = (() => {
           set(page, root, property, cleared(property));
         }
       }
-      if (rules.length) injected = stylesheet(page, rules);
+      if (rules.length) injected = insertCaptureRules(page, rules);
       checkCaptureGeometry(page);
       const result = { ...identity, clip, rect, overflow: originalOverflow, ...trim ? { trim: true } : {} };
       return JSON.stringify(result);
@@ -974,6 +979,7 @@ var PeithoPptxMeasure = (() => {
       completePptxMeasurement(doc);
       return json;
     } catch (error) {
+      doc.documentElement.removeAttribute(MEASURED);
       failPptxMeasurement(doc);
       if (!doc.documentElement.hasAttribute(ERROR)) doc.documentElement.setAttribute(ERROR, message(error));
       throw error;

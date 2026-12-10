@@ -3036,7 +3036,7 @@ pub fn render_pptx_measure_document(
   <script type="application/json" id="peitho-pptx-pages">{pages_json}</script>
   <script>
 {bootstrap}  </script>
-  <style>
+  <style data-peitho-pptx-capture>
     @layer peitho-pptx-capture {{
       *, ::before, ::after, ::marker {{ transition: none !important; animation-play-state: paused !important; }}
     }}
@@ -9648,6 +9648,25 @@ if (window.task7Scenario === "canvas-error") {
         });
         assert!(fixture == rendered,
             "PPTX measurement document fixture drifted. Regenerate after rebuilding the bundles:\n{REGENERATE}");
+    }
+
+    #[test]
+    fn pptx_measure_document_emits_one_static_capture_sheet_as_the_first_layer() {
+        let css = "@layer theme { p { animation-play-state: running !important; } }";
+        let deck =
+            render_checked_deck_with_layout_and_css("# Title\n\nBody", title_body_layout(), css);
+        let html =
+            render_pptx_measure_document(&deck.check_stylesheet_imports_with(|_| true)).unwrap();
+        assert_eq!(html.matches("<style data-peitho-pptx-capture>").count(), 1);
+        let first_style = html.split_once("<style").unwrap().1;
+        let (capture, rest) = first_style.split_once("</style>").unwrap();
+        assert!(capture.starts_with(" data-peitho-pptx-capture>"));
+        assert_eq!(capture.matches("@layer").count(), 1);
+        assert!(capture.contains("@layer peitho-pptx-capture {"));
+        assert!(capture.contains("*, ::before, ::after, ::marker { transition: none !important; animation-play-state: paused !important; }"));
+        assert!(rest.contains(css));
+        assert!(rest.contains("<body>"));
+        assert_eq!(deck.css(), css);
     }
 
     #[test]

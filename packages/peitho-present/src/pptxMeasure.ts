@@ -430,6 +430,7 @@ export async function measurePptx(
     completePptxMeasurement(doc);
     return json;
   } catch (error) {
+    doc.documentElement.removeAttribute(MEASURED);
     failPptxMeasurement(doc);
     if (!doc.documentElement.hasAttribute(ERROR)) doc.documentElement.setAttribute(ERROR, message(error));
     throw error;

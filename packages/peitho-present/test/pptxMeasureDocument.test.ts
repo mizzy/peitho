@@ -68,6 +68,9 @@ it("uses the first capture layer to pause elements and pseudos without rewriting
     expect(pin).toBeDefined();
     expect(pin!.sheet).toBe(doc.styleSheets[0]);
     const owner = Array.from(doc.head.querySelectorAll("style")).find(node => node.sheet === pin!.sheet)!;
+    expect(Array.from(doc.querySelectorAll("[data-peitho-pptx-capture]"))).toEqual([owner]);
+    expect(Array.from(owner.attributes, attribute => [attribute.name, attribute.value]))
+      .toEqual([["data-peitho-pptx-capture", ""]]);
     expect(owner.compareDocumentPosition(doc.head.querySelectorAll("style")[1]) & dom.window.Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(pin!.rule.selectorText.split(/\s*,\s*/)).toEqual(["*", "::before", "::after", "::marker"]);
     for (const [property, value] of [["animation-play-state", "paused"], ["transition", "none"]]) {
