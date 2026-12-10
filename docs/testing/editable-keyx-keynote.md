@@ -30,7 +30,7 @@ rerunning. The acceptance tooling (`scripts/keyx-acceptance/`) and shared
 files that also affect the export (`render.rs`, `labels.rs`) are deliberately
 outside the hash; use judgement there.
 
-Exporter source hash: `sha256:34e46fd6d09a650481b5c71a9e23ec10fb02bfce62cb3558cb4c9e0556dea0dc`
+Exporter source hash: `sha256:0b3d258d093d9f31830b078b51c6716ca9159315a5b71af1c8c6c4367c568f38`
 
 (When pasting command output into this file, indent it or leave that line out:
 the test requires exactly one such line.)
@@ -137,10 +137,10 @@ rewritten; add to it when the exporter gains something a recipient can see.
 
 - Date: 2026-12-11. Operator: Claude Code through the scripts in
   `scripts/keyx-acceptance/`, with nobody at the machine.
-- **The acceptance is incomplete and the hash above is not the hash of these
-  sources.** The link clicks of check 10 need a person and were not done in
-  this run (see the row of check 10). The hash is replaced only when the
-  author decides so.
+- **The acceptance is incomplete.** The link clicks of check 10 need a
+  person and were not done in this run (see the row of check 10). By the
+  author's instruction (2026-12-11) the hash was written with that item open;
+  Issue #908 tracks it.
 - macOS 27.2.1, Keynote 16.0 (Keynote Creator Studio), Japanese interface.
   The fonts Inter and JetBrains Mono are not installed on this machine.
 - Sources: branch `export-measured` at commit `98ea1d5`: Issue #870 (a
@@ -212,7 +212,7 @@ slot" for layout slots no slide uses.
 | 7 | `pictures`: geometry read, pictures on slides 1–3 replaced, images viewed | each replaced picture kept its frame (302,216 360 × 180; 257,131 450 × 450; 369,249 225 × 113), and slide 1 kept its rounded mask; the new image fills the kept frame. The oriented JPEG and PNG are upright before replacement, as in the browser |
 | 8 | `numbers`: six packages; a slide inserted at 2 and the last slide moved to 1, images viewed | the hidden slide has no number. Final mode, bare number (`incremental-reveal-final`): 1, 2, 3, 4 by position after the move. Decorated number (`links-numbers-notes`): "Day 3 · 3" and "Day 1 · 1" stayed with their slides. Steps decks: every exported slide kept its logical number (`notes-steps` after the move: 3, 1, the new slide, 1, 2). A new slide made from the layout shows Keynote's own number for its position |
 | 9 | `lists`: an item inserted after "Second", a nested item appended, an item appended, an item inserted after "Three", an item appended after "Eight" | 1, 2, 3 (new), nested 1, 2, 3 (new), 4, 5 (new); and 3, 4 (new), 5, a paragraph, 7, 8, 9 (new). Bullets unchanged. This is the check that failed in the first run |
-| 10 | `links`: Keynote's PDF export of five packages; its link annotations compared per page with the targets in `main.json` | equal, string for string: 9, 17, 1, 1 and 0 targets. Relative, fragment and unsupported-scheme links are plain text in Keynote, as their notes say. **Not done in this run: clicking one link of each scheme.** The author did those clicks on 2026-12-10 in a `links-numbers-notes-final` package with the same SHA-256 as this run's and reported that all three behaved as expected (Issue #900) |
+| 10 | `links`: Keynote's PDF export of five packages; its link annotations compared per page with the targets in `main.json` | equal, string for string: 9, 17, 1, 1 and 0 targets. Relative, fragment and unsupported-scheme links are plain text in Keynote, as their notes say. **Not done in this run: clicking one link of each scheme.** The author did those clicks on 2026-12-10 in a `links-numbers-notes-final` package with the same SHA-256 as this run's and reported that all three behaved as expected (Issue #900). Issue #908 tracks the clicks for this run |
 | 11 | `numbers`: presenter notes read for every slide of six packages | notes are present only on the slides that have them, with their paragraphs; both step copies of a slide carry the same notes; slides without notes have none |
 | 13 | `codebox`: shapes read, the titled block's box moved down 120 pt, images viewed | each code slide has one shape for the box (851 × 24), with and without a title; the moved box left its code text and title in place; both boxes have rounded corners |
 | 2 (Issue #889) | a hand-written two-slide deck whose theme hides the title with `position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%)` (`extra-hidden-heading.keyx`, SHA-256 `357c38958f46d27b743916d84e81da711127cfcd549b1820eaa79a2de6c93927`), exported, opened with `scripts/keyx-keynote-check.sh compare`, both comparisons viewed | the export printed "content is hidden by the layout's CSS and was not exported" for both titles. Neither the browser nor Keynote shows a title; the paragraph and the two list items are at the same place in both. Keynote reports the title placeholder as not showing. Keynote's only warning was the missing font Inter; its bullets are smaller (substitute font, as above) |
