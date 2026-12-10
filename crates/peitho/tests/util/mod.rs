@@ -84,6 +84,30 @@ pub fn copy_deck_dir(source: &Path, destination: &Path) {
 }
 
 #[allow(dead_code)]
+pub fn non_stacked_paragraph_deck() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("deck.md"),
+        "# Two-column list\n\n- one\n- two\n- three\n- four\n",
+    )
+    .unwrap();
+    let css = dir.path().join("css");
+    fs::create_dir(&css).unwrap();
+    // A deck-adjacent css/ replaces the built-in theme, so retain its canvas sizing.
+    fs::copy(
+        workspace_root().join("themes/base.css"),
+        css.join("base.css"),
+    )
+    .unwrap();
+    fs::write(
+        css.join("columns.css"),
+        ".slot-body ul { display: flex; flex-wrap: wrap; }\n.slot-body li { width: 50%; }\n",
+    )
+    .unwrap();
+    dir
+}
+
+#[allow(dead_code)]
 pub fn test_chrome_path() -> Option<PathBuf> {
     if let Some(path) = env::var_os("PEITHO_CHROME_PATH").map(PathBuf::from) {
         if path.is_file() {

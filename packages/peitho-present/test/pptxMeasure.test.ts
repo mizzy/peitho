@@ -253,6 +253,12 @@ function textNodes(root: Node): Array<{ node: Text; data: string }> {
   return result;
 }
 
+/** Structure/paint fixtures need distinct lines; jsdom otherwise overlaps every box. */
+function stackParagraphs(browser: ReturnType<typeof layout>, elements: Iterable<Element>): void {
+  Array.from(elements).sort((a, b) => a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1)
+    .forEach((element, index) => browser.boxes.set(element, rect(110, 220 + index * 30, 200, 30)));
+}
+
 /** Check text identity/data while probes exist as well as after their removal. */
 function unchangedProbeText(root: Node): () => void {
   const before = textNodes(root);
@@ -377,6 +383,7 @@ it("wire marker colour uses the same text fill as a retained glyph", async () =>
   const browser = layout();
   const slide = fixture(`<ul data-peitho-slot="body" data-peitho-accepts="blocks">
     <li data-peitho-frag="body:0">Wire</li><li data-peitho-frag="body:0">Retained</li></ul>`);
+  stackParagraphs(browser, slide.querySelectorAll("li"));
   const items = Array.from(slide.querySelectorAll<HTMLElement>("li"));
   items.forEach((item) => browser.styles.set(item, { color: "rgb(51, 51, 51)", webkitTextFillColor: "rgb(204, 0, 0)" }));
   browser.pseudos.set(items[1], { "::marker": { content: '"> "' } });
@@ -403,6 +410,13 @@ it.each(["p", "div", "li"])("a %s list-item outside an ol/ul retains its marker"
   browser.styles.set(item, { display: "list-item", listStyleType: "disc" });
   const api = await captureApi();
   const result: PptxMeasurement = JSON.parse(await api.measurePptx(document));
+  // A bare li also discovers an empty trailing paragraph at the same position.
+  // That formerly invalid measurement now keeps the item and marker together.
+  if (tag === "li") {
+    expect(result.pages[0].slots[0].fragments[0].content).toEqual({ kind: "raster",
+      reason: { kind: "fragment", reason: { kind: "nonStackedParagraphs" } } });
+    return;
+  }
   expect(paragraphs(result).every(({ list }) => list === null)).toBe(true);
   const background = JSON.parse(api.preparePptxBackground(document, { key: "intro", step: 3 }));
   expect(pseudoRule(item, "::marker")!.getPropertyValue("color")).toBe("rgb(17, 34, 51)");
@@ -418,6 +432,7 @@ it.each(["counterReset", "counterIncrement", "counterSet"].flatMap((property) =>
     const slide = fixture(`<ol data-peitho-slot="body" data-peitho-accepts="blocks">
       <li data-peitho-frag="body:0">First</li><li data-peitho-frag="body:0">Second</li>
       <li data-peitho-frag="body:0">Third</li></ol>`);
+    stackParagraphs(browser, slide.querySelectorAll("li"));
     const items = Array.from(slide.querySelectorAll("li"));
     browser.styles.set(target === "list" ? slide.querySelector("ol")! : items[target === "preceding" ? 0 : 1],
       { [property]: "chapter 2 list-item 7" });
@@ -435,6 +450,7 @@ it.each(["none", "chapter 1", "other-list-item 2", "list-item-extra 3"])(
     const browser = layout();
     const slide = fixture(`<ol start="7" data-peitho-slot="body" data-peitho-accepts="blocks">
       <li data-peitho-frag="body:0">First</li><li data-peitho-frag="body:0">Second</li></ol>`);
+    stackParagraphs(browser, slide.querySelectorAll("li"));
     browser.styles.set(slide.querySelector("ol")!, { counterReset: value });
     browser.styles.set(slide.querySelector("li")!, { counterIncrement: value, counterSet: value });
     expect(paragraphs(await measured()).map(({ list }) => list)).toMatchObject([
@@ -455,6 +471,7 @@ it("list-item counter overrides do not affect bullet ownership", async () => {
   const slide = fixture(`<ul data-peitho-slot="body" data-peitho-accepts="blocks">
     <li data-peitho-frag="body:0">Disc</li><li data-peitho-frag="body:0">Circle</li>
     <li data-peitho-frag="body:0">Square</li></ul>`);
+  stackParagraphs(browser, slide.querySelectorAll("li"));
   const types = ["disc", "circle", "square"];
   browser.styles.set(slide.querySelector("ul")!, { counterReset: "list-item 5" });
   slide.querySelectorAll("li").forEach((item, index) => browser.styles.set(item,
@@ -608,6 +625,7 @@ it.each([
   const slide = fixture(`<ol ${attributes} data-peitho-slot="body" data-peitho-accepts="blocks">
     <li data-peitho-frag="body:0"><p>First</p><p>Continued</p></li>
     <li data-peitho-frag="body:0">Second</li><li data-peitho-frag="body:0">Third</li></ol>`);
+  stackParagraphs(browser, slide.querySelectorAll("li > p, li:not(:has(p))"));
   slide.querySelectorAll("li").forEach((item) => browser.styles.set(item, { listStyleType: style }));
   expect(paragraphs(await measured()).map(({ list }) => list)).toMatchObject([
     { marker: markerPaint(expected[0]), start: starts[0], continuation: false },
@@ -628,6 +646,7 @@ it.each(["decimal", "lower-alpha", "upper-alpha", "lower-roman", "upper-roman"].
     const slide = fixture(`<ol ${attributes} data-peitho-slot="body" data-peitho-accepts="blocks">
       ${[0, 1, 2].map((index) => `<li ${index === valueIndex ? 'value="12"' : ""}
         data-peitho-frag="body:0">Item ${index}</li>`).join("")}</ol>`);
+    stackParagraphs(browser, slide.querySelectorAll("li"));
     const items = Array.from(slide.querySelectorAll("li"));
     items.forEach((item) => browser.styles.set(item, { listStyleType: style }));
     const api = await captureApi();
@@ -644,6 +663,7 @@ it.each(["decimal", "lower-alpha", "upper-roman"])("a ul start attribute cannot 
   const browser = layout();
   const slide = fixture(`<ul start="7" data-peitho-slot="body" data-peitho-accepts="blocks">
     <li data-peitho-frag="body:0">First</li><li data-peitho-frag="body:0">Second</li></ul>`);
+  stackParagraphs(browser, slide.querySelectorAll("li"));
   slide.querySelectorAll("li").forEach((item) => browser.styles.set(item, { listStyleType: style }));
   expect(paragraphs(await measured()).map(({ list }) => list)).toMatchObject([
     { marker: markerPaint(style), start: 1 }, { marker: markerPaint(style), start: null }
@@ -654,6 +674,7 @@ it.each(["hiragana", '"→ "', "authored"])("retained %s marker uses allowed col
   const browser = layout();
   const slide = fixture(`<ul data-peitho-slot="body" data-peitho-accepts="blocks"><li data-peitho-frag="body:0">
     Item <strong>child</strong><ul><li>nested</li></ul></li></ul>`);
+  stackParagraphs(browser, slide.querySelectorAll("li"));
   const item = slide.querySelector<HTMLElement>("li")!;
   browser.styles.set(item, { listStyleType: type === "authored" ? "disc" : type,
     backgroundColor: "rgb(255, 255, 0)", outlineStyle: "solid", outlineWidth: "1px", outlineColor: "rgb(17, 34, 51)" });
@@ -790,6 +811,7 @@ it.each([true, false])("classifies markers and retains glyphs with readable CSSO
   try {
     const slide = fixture(`<ol data-peitho-slot="body" data-peitho-accepts="blocks">${types.map((type) =>
       `<li data-peitho-frag="body:0">${type}</li>`).join("")}</ol>`);
+    stackParagraphs(browser, slide.querySelectorAll("li"));
     const items = Array.from(slide.querySelectorAll<HTMLElement>("li"));
     items.forEach((item, index) => { browser.styles.set(item, { listStyleType: types[index] }); });
     const expected = types.map((type) => !readable && /alpha|roman/.test(type) ? "none" : type);
@@ -812,6 +834,7 @@ it("numbering restarts on a computed counter style change, independent of the li
   const browser = layout();
   const slide = fixture(`<ul data-peitho-slot="body" data-peitho-accepts="blocks"><li data-peitho-frag="body:0">First</li>
     <li data-peitho-frag="body:0">Second</li><li data-peitho-frag="body:0">Third</li></ul>`);
+  stackParagraphs(browser, slide.querySelectorAll("li"));
   const items = slide.querySelectorAll("li");
   browser.styles.set(items[0], { listStyleType: "lower-alpha" });
   browser.styles.set(items[1], { listStyleType: "upper-roman" });
@@ -958,6 +981,7 @@ it("ordered numbering starts and restarts after background-owned markers", async
     <li data-peitho-frag="body:0">custom</li><li data-peitho-frag="body:0"><p>native</p><p>continuation</p></li>
     <li data-peitho-frag="body:0">native next</li><li class="custom" data-peitho-frag="body:0">custom again</li>
     <li data-peitho-frag="body:0">native restart</li></ol>`);
+  stackParagraphs(browser, slide.querySelectorAll("li > p, li:not(:has(p))"));
   browser.styles.set(slide.querySelector("li")!, { listStyleType: "none" });
   browser.styles.set(slide.querySelector(".custom")!, { listStyleType: "none" });
   const result = await measured();
@@ -1772,6 +1796,7 @@ it("retains currentColor gradients, outlines and image markers and deduplicates 
   const browser = layout();
   const slide = fixture(`<ul data-peitho-slot="body" data-peitho-accepts="blocks"><li data-peitho-frag="body:0">`
     + `<p>One</p><p>Two</p></li></ul>`);
+  stackParagraphs(browser, slide.querySelectorAll("p"));
   const item = slide.querySelector<HTMLElement>("li")!;
   browser.styles.set(item, { outlineStyle: "solid", outlineWidth: "2px", listStyleImage: 'url("bullet.png")' });
   for (const child of item.querySelectorAll("p")) {
@@ -2024,6 +2049,7 @@ it("background reports retained in-content paint and keeps it visible below tran
   const slide = fixture(`<div data-peitho-slot="body" data-peitho-accepts="blocks"><blockquote
     data-peitho-frag="body:0"><p class="gradient">Gradient</p><p class="shadow">Shadow</p>
     <p class="image">Image</p></blockquote></div>`);
+  stackParagraphs(browser, slide.querySelectorAll("p"));
   browser.styles.set(slide.querySelector(".gradient")!, { backgroundImage: "linear-gradient(red, blue)" });
   browser.styles.set(slide.querySelector(".shadow")!, { backgroundColor: "rgb(255, 255, 0)",
     boxShadow: "rgb(0, 0, 0) 0px 0px 4px 0px" });
@@ -3082,14 +3108,15 @@ it("divides the probed line extent by glyph line count", async () => {
   ]);
 });
 
-it.each([-0.003125, -0.25, -0.95, -1])("line probes preserves the exact negative CSS gap %s", async (gap) => {
+it.each([-0.003125, -0.25, -0.95, -1])("rasterizes the exact negative CSS gap %s", async (gap) => {
   const browser = layout();
   const slide = fixture(`<blockquote data-peitho-slot="body" data-peitho-accepts="blocks" `
     + `data-peitho-frag="body:0"><p>First</p><p>Next</p></blockquote>`);
   const [first, next] = slide.querySelectorAll("p");
   browser.boxes.set(first, rect(110, 220, 200, 30));
   browser.boxes.set(next, rect(110, 250 + gap, 200, 30));
-  expect(paragraphs(await measured())[1].spaceBeforePx).toBeCloseTo(gap, 8);
+  expect((await measured()).pages[0].slots[0].fragments[0].content).toEqual({ kind: "raster",
+    reason: { kind: "fragment", reason: { kind: "nonStackedParagraphs" } } });
 });
 
 it("line probes preserves negative first offsets and left margins", async () => {
@@ -3101,14 +3128,17 @@ it("line probes preserves negative first offsets and left margins", async () => 
     spaceBeforePx: expect.closeTo(-0.4, 8) });
 });
 
-it.each([-0.95, -1, 0.02])("keeps the exact probe gap for anonymous text after a block (%s)", async (gap) => {
+it.each([-0.95, -1, 0.02])("classifies the probe gap for anonymous text after a block (%s)", async (gap) => {
   const browser = layout();
   const slide = fixture(`<ul data-peitho-slot="body" data-peitho-accepts="list"><li `
     + `data-peitho-frag="body:0"><p>Lead</p>After block</li></ul>`);
   const item = slide.querySelector("li")!;
   browser.boxes.set(item.querySelector("p")!, rect(110, 220, 200, 40.5));
   browser.probeBoxes.set(item.lastChild!, { top: 260.5 + gap, bottom: 301 + gap });
-  expect(paragraphs(await measured())[1].spaceBeforePx).toBeCloseTo(gap, 8);
+  const result = await measured();
+  if (gap < 0) expect(result.pages[0].slots[0].fragments[0].content).toEqual({ kind: "raster",
+    reason: { kind: "fragment", reason: { kind: "nonStackedParagraphs" } } });
+  else expect(paragraphs(result)[1].spaceBeforePx).toBeCloseTo(gap, 8);
 });
 
 it("line probes gives a nested-list-only item zero height", async () => {
@@ -3124,14 +3154,15 @@ it("line probes gives a nested-list-only item zero height", async () => {
   ]);
 });
 
-it("line probes preserves an exact negative child margin after a zero-height parent", async () => {
+it("rasterizes an exact negative child margin after a zero-height parent", async () => {
   const browser = layout();
   const slide = fixture(`<ul data-peitho-slot="body" data-peitho-accepts="list"><li `
     + `data-peitho-frag="body:0"><ul><li>Child</li></ul></li></ul>`);
   const [parent, child] = slide.querySelectorAll("li");
   browser.boxes.set(parent, rect(110, 220, 200, 40.5));
   browser.boxes.set(child, rect(150, 219.75, 160, 40.5));
-  expect(paragraphs(await measured())[1].spaceBeforePx).toBe(-0.25);
+  expect((await measured()).pages[0].slots[0].fragments[0].content).toEqual({ kind: "raster",
+    reason: { kind: "fragment", reason: { kind: "nonStackedParagraphs" } } });
 });
 
 it("measurement context identifies page, slot and fragment exactly once", async () => {
@@ -3561,12 +3592,13 @@ it("bounds inline highlight backgrounds at the paragraph block", async () => {
 });
 
 it("groups joined list roots without renumbering identities and retains unsupported ordinals and jumps", async () => {
-  layout();
-  fixture(`<div data-peitho-slot="body" data-peitho-accepts="blocks"><ol start="32768">
+  const browser = layout();
+  const slide = fixture(`<div data-peitho-slot="body" data-peitho-accepts="blocks"><ol start="32768">
     <li data-peitho-frag="body:0"><p>First.</p><p>More.</p><ul><li>Nested.</li></ul><p>After child.</p></li>
     <li data-peitho-frag="body:0">Second.</li>
     <li data-peitho-frag="body:2" value="42">Joined fragment.</li></ol>
     <ul><li data-peitho-frag="body:3"></li></ul></div>`);
+  stackParagraphs(browser, slide.querySelectorAll("li > p, li:not(:has(p, ul, ol))"));
   const result = await measured();
   expect(result.pages[0].slots[0].fragments.map(({ id }) => id)).toEqual(["body:0", "body:2", "body:3"]);
   expect(paragraphs(result).map((paragraph) => ({ level: paragraph.level, list: paragraph.list }))).toEqual([
@@ -3587,7 +3619,7 @@ it.each(["ul", "ol"])("reports the %s marker's hanging room even for a single-le
     <li data-peitho-frag="body:0">First</li><li data-peitho-frag="body:0">Second</li></${tag}></div>`);
   const list = slide.querySelector(tag)!;
   browser.styles.set(list, { paddingLeft: "28.5px", paddingInlineStart: "28.5px" });
-  for (const item of list.children) browser.boxes.set(item, rect(138.5, 220, 200, 30));
+  Array.from(list.children).forEach((item, index) => browser.boxes.set(item, rect(138.5, 220 + index * 30, 200, 30)));
   expect(paragraphs(await measured())).toMatchObject([
     { level: 0, marginLeftPx: 28.5, list: { hangingPx: 28.5, continuation: false } },
     { level: 0, marginLeftPx: 28.5, list: { hangingPx: 28.5, continuation: false } }
@@ -3600,6 +3632,7 @@ it("repeats the owning list's hanging room for continuations before and after a 
     <li data-peitho-frag="body:0"><p>First</p><p>More</p><ul>`
       + `<li><p>Nested</p><p>More nested</p></li></ul><p>After `
       + `child</p></li></ol></div>`);
+  stackParagraphs(browser, slide.querySelectorAll("p"));
   browser.styles.set(slide.querySelector("ol")!, { paddingInlineStart: "24.5px" });
   browser.styles.set(slide.querySelector("ul")!, { paddingLeft: "17.25px", paddingInlineStart: "17.25px" });
   for (const paragraph of slide.querySelectorAll("p")) browser.styles.set(paragraph, { paddingInlineStart: "99px" });
@@ -3618,6 +3651,7 @@ it("reports only shared revealed footnotes, with the first visible rendered ordi
     <li data-reveal-hidden>Future.</li>
     <li><p>Visible.</p><p>Continued.</p></li>
     <li>Next.</li></ol></div></div>`);
+  stackParagraphs(browser, slide.querySelectorAll("li > p, li:not(:has(p))"));
   browser.styles.set(slide.querySelector("ol")!, { paddingInlineStart: "31.25px" });
   const result = await measured();
   expect(paragraphs(result).map(({ list }) => list)).toEqual([
@@ -3636,9 +3670,10 @@ it("bounds inline-slot list ownership at the fragment inside a layout li", async
 });
 
 it("counts joined-list levels from their fragment roots inside a layout list", async () => {
-  layout();
-  fixture(`<ul><li><div data-peitho-slot="body" data-peitho-accepts="blocks"><ol start="4">
+  const browser = layout();
+  const slide = fixture(`<ul><li><div data-peitho-slot="body" data-peitho-accepts="blocks"><ol start="4">
     <li data-peitho-frag="body:0">Outer<ul><li>Inner</li></ul></li></ol></div></li></ul>`);
+  stackParagraphs(browser, slide.querySelectorAll("[data-peitho-frag], [data-peitho-frag] li"));
   expect(paragraphs(await measured()).map(({ level, list }) => ({ level, list }))).toEqual([
     { level: 0, list: { marker: markerPaint("decimal"), start: 4, continuation: false, hangingPx: 0 } },
     { level: 1, list: { marker: markerPaint("disc"), start: null, continuation: false, hangingPx: 0 } }
@@ -3646,9 +3681,10 @@ it("counts joined-list levels from their fragment roots inside a layout list", a
 });
 
 it("does not let a layout li own block fragments or increase their list levels", async () => {
-  layout();
-  fixture(`<ol><li><div data-peitho-slot="body" data-peitho-accepts="blocks">
+  const browser = layout();
+  const slide = fixture(`<ol><li><div data-peitho-slot="body" data-peitho-accepts="blocks">
     <div data-peitho-frag="body:0"><p>Plain</p><ul><li>Item</li></ul></div></div></li></ol>`);
+  stackParagraphs(browser, slide.querySelectorAll("[data-peitho-frag] p, [data-peitho-frag] li"));
   expect(paragraphs(await measured()).map(({ level, list }) => ({ level, list }))).toEqual([
     { level: 0, list: null },
     { level: 0, list: { marker: markerPaint("disc"), start: null, continuation: false, hangingPx: 0 } }
@@ -3672,6 +3708,7 @@ it("keeps one code paragraph, a leading title, blank lines, syntax colors and co
     + `data-peitho-frag="code:0" class="code-block">`
     + `<figcaption class="code-title">Example <em>title</em></figcaption>`
     + `<pre><code><span class="hl-keyword">let</span> x = 1;\n\n\tlast();</code></pre></figure>`);
+  stackParagraphs(browser, slide.querySelectorAll("figcaption, pre"));
   browser.styles.set(slide.querySelector(".hl-keyword")!, { color: "color(display-p3 1 0 0)" });
   browser.styles.set(slide.querySelector("em")!, { fontStyle: "italic" });
   const result = await measured();
@@ -3684,7 +3721,7 @@ it("keeps one code paragraph, a leading title, blank lines, syntax colors and co
   expect(paragraphs(result)[1].runs.every(({ text }) => !/[\r\n]/.test(text))).toBe(true);
 });
 
-it("flattens nested table cells, including empty cells, under the owning list or blockquote", async () => {
+it("rasterizes non-stacked nested table paragraphs in a list or blockquote", async () => {
   layout();
   fixture(`<div data-peitho-slot="body" data-peitho-accepts="blocks">
     <ul><li data-peitho-frag="body:0"><p>Lead.</p><table><tr>`
@@ -3693,11 +3730,8 @@ it("flattens nested table cells, including empty cells, under the owning list or
     <blockquote data-peitho-frag="body:1"><p>Lead.</p><table><tr><td>Q</td><td></td></tr></table></blockquote>
     <blockquote data-peitho-frag="body:2"></blockquote></div>`);
   const result = await measured();
-  expect(paragraphs(result).map(({ runs }) => runs.map(({ text }) => text).join(""))).toEqual(["Lead.", "A", "",
-    "C", "D", "Tail."]);
-  expect(paragraphs(result).map(({ list }) => list?.continuation)).toEqual([false, true, true, true, true, true]);
-  expect(paragraphs(result, 1)).toHaveLength(3);
-  expect(paragraphs(result, 1).every(({ list, level }) => list === null && level === 0)).toBe(true);
+  for (const fragment of result.pages[0].slots[0].fragments.slice(0, 2)) expect(fragment.content).toEqual({ kind: "raster",
+    reason: { kind: "fragment", reason: { kind: "nonStackedParagraphs" } } });
   expect(paragraphs(result, 2)).toEqual([]);
 });
 
@@ -3923,9 +3957,10 @@ it("does not create a line for the terminal pre newline retained inside a syntax
 });
 
 it("ignores comments between blocks instead of inventing an empty paragraph", async () => {
-  layout();
-  fixture(`<div data-peitho-slot="body" data-peitho-accepts="blocks">
+  const browser = layout();
+  const slide = fixture(`<div data-peitho-slot="body" data-peitho-accepts="blocks">
     <blockquote data-peitho-frag="body:0"><p>First</p><!-- editorial note --><p>Next</p></blockquote></div>`);
+  stackParagraphs(browser, slide.querySelectorAll("p"));
   expect(paragraphs(await measured()).map(({ runs }) => runs.map(({ text }) => text).join(""))).toEqual(
     ["First", "Next"]);
 });
@@ -4182,6 +4217,7 @@ it.each<{ name: string; style: Record<string, string>; diagnostic: string }>([
   const browser = layout();
   const slide = fixture('<figure data-peitho-slot="code" data-peitho-accepts="code" data-peitho-frag="code:0">'
     + '<figcaption>Title</figcaption><pre><code>code</code></pre></figure>');
+  stackParagraphs(browser, slide.querySelectorAll("figcaption, pre"));
   const pre = slide.querySelector("pre")!;
   browser.styles.set(pre, { ...roundedDescendantStyle, ...style });
   const api = await captureApi();
@@ -4271,6 +4307,7 @@ it.each(descendantDisplayCases.flatMap(input => [0, 12].map(radius => ({ ...inpu
     if (input.codeLine) paint.classList.add("code-line");
     browser.styles.set(paint, { ...descendantFillStyle(input.radius), display: input.display,
       listStyleType: "none", ...input.style });
+    if (!input.context) browser.boxes.set(slide.querySelector("p")!, rect(110, 250, 200, 30));
     const api = await captureApi();
     const measurement: PptxMeasurement = JSON.parse(await api.measurePptx(document));
     const fragment = measurement.pages[0].slots[0].fragments[0];
@@ -6881,6 +6918,66 @@ it.each<{ css: Record<string, string>; reason: { kind: string; value?: string } 
   expect(fragments[1].content.kind).toBe("text");
 });
 
+it.each([
+  { root: "ul", child: "li", display: "flex", x: 310, y: 220 },
+  { root: "ol", child: "li", display: "grid", x: 310, y: 220 },
+  { root: "blockquote", child: "p", display: "flex", x: 310, y: 220 },
+  { root: "blockquote", child: "p", display: "grid", x: 310, y: 220 },
+  { root: "blockquote", child: "p", display: "block", x: 110, y: 190 },
+  { root: "blockquote", child: "p", display: "block", x: 110, y: 250 - 1 / 64 },
+  { root: "li", child: "p", display: "list-item", x: 310, y: 220 },
+])("rasterizes non-stacked paragraphs in $root ($display, $x, $y)", async ({ root, child, display, x, y }) => {
+  const browser = layout();
+  const slide = fixture(`<div data-peitho-slot="body" data-peitho-accepts="blocks">`
+    + `<${root} data-peitho-frag="body:0"><${child}>One</${child}><${child}>Two</${child}></${root}>`
+    + '<p data-peitho-frag="body:1">Editable</p></div>');
+  browser.styles.set(slide.querySelector(root)!, { display });
+  browser.boxes.set(slide.querySelector(`${root} > ${child}:last-child`)!, rect(x, y, 200, 30));
+  const fragments = (await measured()).pages[0].slots[0].fragments;
+  expect(fragments[0].content).toEqual({ kind: "raster",
+    reason: { kind: "fragment", reason: { kind: "nonStackedParagraphs" } } });
+  expect(fragments[1].content.kind).toBe("text");
+  expect(document.querySelector("[data-peitho-measure-probe]")).toBeNull();
+});
+
+it.each([0, 1 / 64, 30])("keeps vertically stacked flex list paragraphs native with a %spx gap", async gap => {
+  const browser = layout();
+  const slide = fixture('<ul data-peitho-slot="body" data-peitho-accepts="blocks">'
+    + '<li data-peitho-frag="body:0">One</li><li data-peitho-frag="body:0">Two</li></ul>');
+  browser.styles.set(slide.querySelector("ul")!, { display: "flex" });
+  browser.boxes.set(slide.querySelector("li:last-child")!, rect(110, 250 + gap, 200, 30));
+  const content = (await measured()).pages[0].slots[0].fragments[0].content;
+  expect(content.kind).toBe("text");
+  if (content.kind === "text") expect(content.paragraphs.map(p => p.spaceBeforePx)).toEqual([0, gap]);
+});
+
+it("does not compare paragraphs in separate fragments or table cells", async () => {
+  layout();
+  fixture('<div data-peitho-slot="body" data-peitho-accepts="blocks">'
+    + '<p data-peitho-frag="body:0">One</p><p data-peitho-frag="body:1">Two</p>'
+    + '<table data-peitho-frag="body:2"><tr><td>Left</td><td>Right</td></tr></table></div>');
+  expect((await measured()).pages[0].slots[0].fragments.map(f => f.content.kind)).toEqual(["text", "text", "table"]);
+});
+
+it("preserves the CSS-column reason on a multi-paragraph blockquote", async () => {
+  const browser = layout();
+  const slide = fixture('<blockquote data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">'
+    + '<p>One</p><p>Two</p></blockquote>');
+  browser.styles.set(slide.querySelector("blockquote")!, { columnCount: "2" });
+  expect((await measured()).pages[0].slots[0].fragments[0].content).toEqual({ kind: "raster",
+    reason: { kind: "fragment", reason: { kind: "multiColumn" } } });
+});
+
+it("preserves the multiple-cell-paragraph reason for side-by-side cell paragraphs", async () => {
+  const browser = layout();
+  const slide = fixture('<table data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">'
+    + '<tr><td><p>One</p><p>Two</p></td></tr></table>');
+  browser.styles.set(slide.querySelector("td")!, { display: "flex" });
+  browser.boxes.set(slide.querySelector("p:last-child")!, rect(210, 220, 100, 30));
+  expect((await measured()).pages[0].slots[0].fragments[0].content).toEqual({ kind: "raster",
+    reason: { kind: "fragment", reason: { kind: "multipleCellParagraphs" } } });
+});
+
 it.each(["svg", "canvas", "video", "audio", "iframe", "object", "embed", "input", "select",
   "textarea", "button", "progress", "meter", "img", "picture"])(
   "classifies an embedded %s in editable text as raster", async tag => {
@@ -7049,6 +7146,19 @@ it.each(mainMeasurementCases)("matches recorded main measurement: $name", async 
   }
   const expected = structuredClone(mainMeasurements.measurements[input.name]);
   const result = await measured();
+  // These three frozen synthetic cases already emitted negative gaps, so they
+  // never passed Rust validation. Keep the recording intact and pin only this
+  // intentional change to their invalid geometry, including decoration ownership.
+  if (["ordinary-list", "emphasized-code-flex", "emphasized-code-grid"].includes(input.name)) {
+    const fragment = expected.pages[0].slots[0].fragments[0];
+    expect(fragment.content.kind).toBe("text");
+    if (fragment.content.kind === "text") {
+      expect(fragment.content.paragraphs.map(p => p.spaceBeforePx)).toEqual(
+        input.name === "ordinary-list" ? [0, -30, -30] : [0, -30]);
+    }
+    fragment.content = { kind: "raster", reason: { kind: "fragment", reason: { kind: "nonStackedParagraphs" } } };
+    fragment.decorations = [];
+  }
   expect(result).toEqual(expected);
   if (input.name.startsWith("skipped-")) {
     const paragraph = paragraphs(result)[0];

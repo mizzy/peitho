@@ -3008,6 +3008,9 @@ var PeithoPptxMeasure = (() => {
       }
       const inspected = this.measurement.inspectLines(this.pending, this.guards, this.body);
       if (inspected.kind === "raster") return inspected;
+      if (!table && inspected.boxes.some((box, index) => index > 0 && box.top < inspected.boxes[index - 1].bottom)) {
+        return { kind: "raster", reason: { kind: "nonStackedParagraphs" } };
+      }
       for (const [index, entry] of this.pending.entries()) if (entry.cell && entry.body) {
         const { cell, body, paragraph } = entry;
         const gap = cellFirstLineGap(inspected.boxes[index].top, body.y);

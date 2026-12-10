@@ -771,9 +771,9 @@ What becomes a picture or stays in the background:
 - Math, embed cards, Mermaid and other `code_images` output, and SVG or WebP
   images are pictures.
 - A fragment that PowerPoint text cannot represent (right-to-left text,
-  justified text, an embedded element, a table with borders PowerPoint cannot
-  draw, and similar) is exported as a picture by itself. The rest of the slide
-  stays editable.
+  justified text, paragraphs laid out side by side or overlapping, an embedded
+  element, a table with borders PowerPoint cannot draw, and similar) is exported
+  as a picture by itself. The rest of the slide stays editable.
 - Content the layout's CSS hides is not exported.
 
 The layout's own background needs no report. Everything that happens to slot
@@ -926,6 +926,10 @@ shadows, gradients and generated content on slot content stay in that image
 with a `note:`; math, embed cards, `code_images` output, SVG and WebP images,
 and anything Keynote text cannot represent are pictures by themselves; content
 the layout's CSS hides is not exported.
+
+Paragraphs within a list or blockquote must stack vertically in source order to
+stay editable. A fragment whose paragraphs sit side by side or overlap becomes
+one picture with a `note:`, as in the PowerPoint export.
 
 Three things stop the export with an error that names the slide and fragment:
 

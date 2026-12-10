@@ -2619,6 +2619,12 @@ class TextMeasurement {
     }
     const inspected = this.measurement.inspectLines(this.pending, this.guards, this.body);
     if (inspected.kind === "raster") return inspected;
+    // finish() expresses each subsequent paragraph's top as a nonnegative
+    // gap from the preceding line bottom. Classify from these same line boxes;
+    // table cells have separate text bodies and already refuse multiple paragraphs.
+    if (!table && inspected.boxes.some((box, index) => index > 0 && box.top < inspected.boxes[index - 1].bottom)) {
+      return { kind: "raster", reason: { kind: "nonStackedParagraphs" } };
+    }
     // Mirror layout/derivation.rs::position_text and its CellMargin conversion:
     // top must be strictly before the padded body's bottom; margins round to
     // unsigned EMU. Line bottoms are not a limit: a:tr/@h is only a minimum.

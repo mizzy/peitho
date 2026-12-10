@@ -478,6 +478,7 @@ pub enum FragmentRasterReason {
     PartiallyHidden,
     FlexOrGrid,
     MultiColumn,
+    NonStackedParagraphs,
     InlineMidLineWrap,
     AmbiguousInlineStart,
     InlineProbeRewrap,
@@ -2513,6 +2514,7 @@ fn validate_raster_reason(
         FragmentRasterReason::MultipleCellParagraphs | FragmentRasterReason::TextLeavingCell => {
             matches!(kind, ContentKind::Table)
         }
+        FragmentRasterReason::NonStackedParagraphs => matches!(kind, ContentKind::Text),
         FragmentRasterReason::UnseparableMarkerPaint | FragmentRasterReason::NonLeftListMarker => {
             matches!(kind, ContentKind::Text | ContentKind::Table)
         }
@@ -2600,6 +2602,7 @@ fn validate_raster_reason(
         | FragmentRasterReason::FlexOrGrid
         | FragmentRasterReason::MultiColumn
         | FragmentRasterReason::BoxlessRoot
+        | FragmentRasterReason::NonStackedParagraphs
         | FragmentRasterReason::UnrepresentableInlineContent
         | FragmentRasterReason::NoGlyphInk
         | FragmentRasterReason::ZeroLineExtent

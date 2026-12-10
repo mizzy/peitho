@@ -2720,6 +2720,54 @@ fn export_pptx_falls_back_per_fragment_and_reports_each_logical_fragment_once() 
 
 #[test]
 #[ignore = "requires real Chrome and xmllint"]
+fn export_pptx_rasterizes_non_stacked_paragraphs() {
+    let chrome = util::test_chrome_path().expect("Chrome is required for paragraph fallback test");
+    let dir = util::non_stacked_paragraph_deck();
+    Command::cargo_bin("peitho")
+        .unwrap()
+        .current_dir(dir.path())
+        .env("PEITHO_CHROME_PATH", chrome)
+        .env("NO_COLOR", "1")
+        .args(["export", "pptx"])
+        .assert()
+        .success()
+        .stdout("exported 1 slide(s) to deck.pptx\n")
+        .stderr(predicate::str::contains(
+            "note: slide 'two-column-list' step 0, slot 'body', fragment 'body:0' at source line 3: content was exported as an image because its paragraphs are not vertically stacked in source order",
+        ).count(1));
+    let bytes = fs::read(dir.path().join("deck.pptx")).unwrap();
+    pptx_package_support::assert_package_valid_with(&bytes, &pptx_package_support::schema_root())
+        .unwrap();
+    let parts = package_xml(&bytes);
+    let slides: Vec<_> = slides(&parts).collect();
+    assert_eq!(slides.len(), 1);
+    let doc = roxmltree::Document::parse(slides[0]).unwrap();
+    let pictures: Vec<_> = doc
+        .descendants()
+        .filter(|n| n.has_tag_name("pic"))
+        .collect();
+    assert_eq!(pictures.len(), 1);
+    assert_eq!(
+        pictures[0]
+            .descendants()
+            .find(|n| n.has_tag_name("cNvPr"))
+            .unwrap()
+            .attribute("descr"),
+        Some("one\ntwo\nthree\nfour")
+    );
+    // The title is the only native paragraph; the list belongs to the picture.
+    assert_eq!(doc.descendants().filter(|n| n.has_tag_name("p")).count(), 1);
+    assert_eq!(
+        doc.descendants()
+            .filter(|n| n.has_tag_name("t"))
+            .filter_map(|n| n.text())
+            .collect::<String>(),
+        "Two-column list"
+    );
+}
+
+#[test]
+#[ignore = "requires real Chrome and xmllint"]
 fn export_pptx_live_showcase_reports_hidden_code_once_and_keeps_other_slides_editable() {
     let chrome = util::test_chrome_path().expect("Chrome is required for live-showcase test");
     let dir = tempdir().unwrap();

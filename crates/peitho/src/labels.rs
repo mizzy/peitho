@@ -346,6 +346,9 @@ fn fragment_raster_reason(
             "its text is directly inside a flex or grid container".into()
         }
         FragmentRasterReason::MultiColumn => "its text uses multiple CSS columns".into(),
+        FragmentRasterReason::NonStackedParagraphs => {
+            "its paragraphs are not vertically stacked in source order".into()
+        }
         FragmentRasterReason::InlineMidLineWrap => {
             "an inline fragment starts mid-line and wraps".into()
         }
@@ -532,6 +535,15 @@ mod tests {
                     "content was exported as an image because its text uses multiple CSS columns",
                     "the whole slot was exported as one image because fragment 'body:1': its text uses multiple CSS columns",
                     "the whole slot was exported as one image because fragment 'body:1': its text uses multiple CSS columns",
+                ),
+            )],
+            FragmentRasterReason::NonStackedParagraphs => vec![(
+                FragmentRasterReason::NonStackedParagraphs,
+                (
+                    "content was exported as an image because its paragraphs are not vertically stacked in source order",
+                    "content was exported as an image because its paragraphs are not vertically stacked in source order",
+                    "the whole slot was exported as one image because fragment 'body:1': its paragraphs are not vertically stacked in source order",
+                    "the whole slot was exported as one image because fragment 'body:1': its paragraphs are not vertically stacked in source order",
                 ),
             )],
             FragmentRasterReason::InlineMidLineWrap => vec![(
@@ -1350,6 +1362,7 @@ mod tests {
             FragmentRasterReason::PartiallyHidden => FragmentRasterReason::PartiallyHidden => "CSS hides part",
             FragmentRasterReason::FlexOrGrid => FragmentRasterReason::FlexOrGrid => "flex or grid",
             FragmentRasterReason::MultiColumn => FragmentRasterReason::MultiColumn => "multiple CSS columns",
+            FragmentRasterReason::NonStackedParagraphs => FragmentRasterReason::NonStackedParagraphs => "paragraphs are not vertically stacked in source order",
             FragmentRasterReason::InlineMidLineWrap => FragmentRasterReason::InlineMidLineWrap => "starts mid-line and wraps",
             FragmentRasterReason::AmbiguousInlineStart => FragmentRasterReason::AmbiguousInlineStart => "starting line ambiguous",
             FragmentRasterReason::InlineProbeRewrap => FragmentRasterReason::InlineProbeRewrap => "probes rewrap",

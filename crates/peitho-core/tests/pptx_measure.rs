@@ -6235,6 +6235,29 @@ fn pptx_text_raster_reasons_are_checked_against_ir_kind() {
 }
 
 #[test]
+fn pptx_non_stacked_paragraph_reason_requires_text_ir() {
+    let deck = render(RICH);
+    for (slot, index, valid) in [
+        (0, 0, false),
+        (1, 0, true),
+        (1, 2, false),
+        (2, 0, true),
+        (3, 0, false),
+        (3, 1, false),
+    ] {
+        let mut value = serde_json::to_value(rich()).unwrap();
+        value["pages"][0]["slots"][slot]["fragments"][index]["content"] = json!({"kind":"raster",
+            "reason":{"kind":"fragment","reason":{"kind":"nonStackedParagraphs"}}});
+        let measured: PptxMeasurement = serde_json::from_value(value).unwrap();
+        assert_eq!(
+            validate_measurement(&deck, &measured).is_ok(),
+            valid,
+            "{slot}/{index}"
+        );
+    }
+}
+
+#[test]
 fn pptx_embedded_elements_accept_script_replaced_pictures_but_not_table_contract_violations() {
     let deck = render(RICH);
     for (slot, index, tag, valid) in [

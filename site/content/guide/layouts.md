@@ -303,6 +303,11 @@ layout does decides how much of the result is editable:
 - A slot whose content cannot be laid out as PowerPoint text (for example an
   `inline` slot holding something that must be a picture) is exported as one
   picture.
+- Paragraphs within one fragment, such as a list or blockquote, must stack
+  vertically in source order to stay editable. Side-by-side or overlapping
+  paragraphs make that fragment a picture with a `note:`; the rest of the
+  slide stays editable. A flex or grid container can stay native when its
+  paragraphs still stack vertically.
 - Inline code keeps its font and colour, but the padding around it does not
   exist in PowerPoint text, so the words after it sit slightly further left
   than in the browser.
