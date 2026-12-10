@@ -14,6 +14,13 @@ use crate::keyx_package::{KeyxPackage, NumberFontPairs};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+#[path = "keyx_totality_fixtures.rs"]
+mod totality;
+pub use totality::{
+    assert_retained_content_accounted_for, automatic_totality_fixture,
+    expected_keynote_diagnostics, totality_fixture,
+};
+
 #[path = "keyx_script_fixtures.rs"]
 mod scripts;
 pub use scripts::{
@@ -73,6 +80,7 @@ pub fn minimal_title_package() -> Result<Vec<u8>> {
 
 pub fn completed_packages() -> Result<Vec<(Vec<u8>, NumberFontPairs<'static>)>> {
     let mut packages = vec![
+        peitho_core::keyx::build(&totality_fixture()?.images)?.bytes,
         scripts::script_review_package()?.bytes,
         layout_binding_package()?.bytes,
         text_geometry_package()?.bytes,
@@ -488,6 +496,22 @@ pub fn table_comfortable_padding_package() -> Result<ProbeOutput> {
     {
         for cell in row["cells"].as_array_mut().unwrap() {
             cell["padding"] = json!({"l":12.0,"t":12.0,"r":12.0,"b":12.0});
+        }
+    }
+    text_package_from_measurement(TABLES_SOURCE, &[("tables", LINK_PROBE_LAYOUT)], pages)
+}
+
+pub fn table_all_sides_padding_package() -> Result<ProbeOutput> {
+    let mut pages = tables_input()?;
+    for row in pages[0]["slots"][0]["fragments"][0]["content"]["rows"]
+        .as_array_mut()
+        .unwrap()
+    {
+        for cell in row["cells"].as_array_mut().unwrap() {
+            cell["padding"] = json!({"l":0,"t":0,"r":0,"b":0});
+            for paragraph in cell["paragraphs"].as_array_mut().unwrap() {
+                paragraph["spaceBeforePx"] = json!(0);
+            }
         }
     }
     text_package_from_measurement(TABLES_SOURCE, &[("tables", LINK_PROBE_LAYOUT)], pages)
@@ -1127,8 +1151,11 @@ pub fn unsupported_text_package(kind: &str) -> Result<ProbeOutput> {
         "highlight" => run["style"]["highlight"] = m::color(255, 255, 0, 0.5),
         "code" => run["text"] = json!("let x = 1;"),
         "run-newline" => run["text"] = json!("Text.\nnext"),
+        "run-carriage-return" => run["text"] = json!("Text.\rnext"),
+        "run-vertical-tab" => run["text"] = json!("Text.\u{000B}next"),
         "run-form-feed" => run["text"] = json!("Text.\u{000C}next"),
         "run-next-line" => run["text"] = json!("Text.\u{0085}next"),
+        "run-paragraph-separator" => run["text"] = json!("Text.\u{2029}next"),
         "run-line-separator" => {
             run["text"] = json!("Text.\u{2028}next");
             run["style"]["highlight"] = m::color(255, 224, 128, 0.5);

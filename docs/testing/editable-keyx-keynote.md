@@ -448,6 +448,14 @@ On copies of both packages:
 2. Export the slide images and look at every reveal position: content
    appears step by step, and the code emphasis moves with the step.
 
+## Task 15: the total emitter
+
+1. `scripts/keyx-keynote-check.sh open .screenshots/keyx/totality.keyx <new dir>`
+   returns 0 with the no-warnings line.
+2. `structure.txt` lists three slides: slide 1 with nine text items and
+   slide 2 with ten, each with nine images and the note `Speaker note.`;
+   slide 3 with three text items and one image.
+
 ## East Asian typeface (Issue #867)
 
 Slides 231–241 of `text-probe.keyx` pair Helvetica with Hiragino Mincho ProN.
@@ -831,3 +839,13 @@ This build is what the emitter writes; its exported images of slides 231,
   U+E0100 could not be told from the plain glyph at 1 px per point.
 - Reading `font of character` through the scripting interface fails, so the
   faces were judged from the images only.
+
+### Task 15: the total emitter
+
+2026-12-10, macOS 27.2.1, Keynote 16.0, Japanese UI. `totality.keyx` SHA-256
+`7b5b4c255aa20cd11857778e8293cbd62f30bddc73cd0e95c15f4612068767d4`
+(a first build, `9d30a0b7…`, was opened before the fixture grew in review).
+
+- Steps 1 and 2 passed as written. Slide images of a scratch copy were also
+  exported: every object is drawn; the fixture is synthetic, so nothing was
+  judged about appearance.

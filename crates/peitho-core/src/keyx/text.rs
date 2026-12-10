@@ -33,8 +33,9 @@ use super::{
 // LF and vertical tab start paragraphs and reapply space-before.
 const KEYNOTE_LINE_BREAK: &str = "\u{2028}";
 
-// Content runs reserve U+2028 for break_before; FF and NEL remain unmeasured.
-// Unstyled notes split at every separator in this same audit definition.
+// peitho rejects these seven characters inside content runs and reserves U+2028
+// for counted break_before. Only LF, VT and U+2028 have measured break behavior;
+// unstyled notes split at all seven as peitho's own separator policy.
 const UNSUPPORTED_RUN_SEPARATORS: [char; 7] = [
     '\n', '\r', '\u{000B}', '\u{000C}', '\u{0085}', '\u{2028}', '\u{2029}',
 ];
@@ -488,7 +489,7 @@ impl ResolvedList {
             Self::Number {
                 scheme, ordinal, ..
             } => *ordinal = numbering.ordinal(location, paragraph, *scheme, *ordinal)?,
-            _ => numbering.interrupt(paragraph),
+            Self::NoLabel { .. } | Self::Bullet { .. } => numbering.interrupt(paragraph),
         }
         Ok(resolved)
     }
@@ -563,7 +564,7 @@ impl ListPlan {
     pub(super) fn ordinal(&self) -> Option<u32> {
         match self.current() {
             ResolvedList::Number { ordinal, .. } => Some(ordinal.get()),
-            _ => None,
+            ResolvedList::NoLabel { .. } | ResolvedList::Bullet { .. } => None,
         }
     }
 
@@ -660,6 +661,8 @@ impl Numbering {
         scheme: NumberingScheme,
         seed: NonZeroU32,
     ) -> Result<NonZeroU32, &'static str> {
+        // Internal invariant: derivation's measured_bullet and compare_paragraph
+        // retain the list decision for every native numbered paragraph.
         let list = paragraph
             .list()
             .ok_or("native numbering without a derived list decision")?
@@ -669,6 +672,9 @@ impl Numbering {
             .remove(&list)
             .filter(|run| &run.location == location && run.scheme == scheme && run.seed == seed)
         {
+            // Internal invariant: validate_measurement checks every native
+            // ordinal against its marker range (at most 32767), and derivation
+            // checks its counters before retaining the run seed.
             Some(run) => run
                 .ordinal
                 .checked_add(1)
@@ -747,7 +753,7 @@ struct AuditedRuns<'text> {
 
 /// Check the inherited style and every run before granting access to emission.
 /// The sealed types have private fields: list every new text accessor here.
-/// Page-wide fragment paint and code checks belong to audit_page.
+/// Page-wide fragment paint checks belong to audit_page; code uses this run audit.
 fn ensure_supported<'text>(
     runs: &'text [RunOverrides],
     base: &'text TextStyle,
@@ -774,14 +780,25 @@ fn ensure_supported<'text>(
         bullet_color: _,
     } = base;
     for run in runs {
-        audit_string(run.text()).map_err(reject)?;
+        // Accepted located failure: validation retains authored separator
+        // characters in native runs; only counted break_before is representable.
+        if let Some(character) = run
+            .text()
+            .chars()
+            .find(|c| UNSUPPORTED_RUN_SEPARATORS.contains(c))
+        {
+            return Err(reject(&format!(
+                "text contains U+{:04X}, which cannot be written inside Keynote text; remove it from the Markdown",
+                u32::from(character),
+            )));
+        }
         // emit_runs consumes counted breaks, links and both script fonts;
         // run_properties consumes the other supported character properties.
     }
     Ok(AuditedRuns { runs, base })
 }
 
-/// A page whose every fragment passed the paint/code audit, including groups
+/// A page whose every fragment passed the paint audit, including groups
 /// that a content emitter can skip. Only audit_page can construct this wrapper.
 pub(super) struct AuditedPage<'page, I> {
     page: &'page PageOverrides<I>,
@@ -1195,7 +1212,6 @@ pub(super) fn emit_cell<'package>(
     location: &MeasurementLocation,
     diagnostics: &mut Vec<CaptureDiagnostic>,
 ) -> Result<super::model::CellText<'package>, UnsupportedContent> {
-    ensure_supported(&[], presets.defaults.first(), location)?;
     let paragraphs = emit_paragraphs(
         package,
         presets,
@@ -1236,6 +1252,8 @@ fn emit_paragraphs<'text, 'package>(
             });
         }
         let level = presets.level(package, paragraph.level());
+        // Internal invariant: derivation retains native list decisions and
+        // bounded ordinals, as required by Numbering::ordinal above.
         let effective =
             ResolvedList::new(paragraph, level.style, location, &mut numbering).map_err(reject)?;
         let is_list = paragraph.list().is_some() || effective.has_label();
@@ -1250,6 +1268,9 @@ fn emit_paragraphs<'text, 'package>(
                 paragraph_overrides(paragraph.style()),
                 contents,
             )
+            // Internal invariant: position_text extends the frame to include
+            // native label columns; nonnegative measured hanging distances and
+            // checked font sizes make the active list's indents representable.
             .map_err(|e| reject(&e.to_string()))?,
         );
     }
