@@ -137,10 +137,12 @@ rewritten; add to it when the exporter gains something a recipient can see.
 
 - Date: 2026-12-10. Operator: Claude Code through the scripts in
   `scripts/keyx-acceptance/`; every image and log named below was looked at.
-- **Open item:** the link clicks of check 10 were not done. They need a
-  person at the machine and the author was away. By the author's instruction
-  (2026-12-10) the run was recorded and the hash written with this item open;
-  Issue #900 tracks it. Every other check was done.
+- The link clicks of check 10 need a person at the machine and the author
+  was away during the run. By the author's instruction (2026-12-10) the run
+  was recorded and the hash written with that item open (Issue #900). The
+  author did the clicks later the same day, on the `links-numbers-notes-final`
+  package of this run; the result is in the row of check 10. Every check was
+  done.
 - macOS 27.2.1, Keynote 16.0 (Keynote Creator Studio), Japanese interface.
   The fonts Inter and JetBrains Mono are not installed on this machine.
 - Sources: the branch of Issue #851 with `main` at the merge of Issue #898
@@ -211,7 +213,7 @@ slot" for layout slots no slide uses.
 | 7 | `pictures`: geometry read, pictures on slides 1–3 replaced, images viewed | each replaced picture kept its frame (302,216 360 × 180; 257,131 450 × 450; 369,249 225 × 113), and slide 1 kept its rounded mask; the new image fills the kept frame. The oriented JPEG and PNG are upright before replacement, as in the browser |
 | 8 | `numbers`: six packages; a slide inserted at 2 and the last slide moved to 1, images viewed | the hidden slide has no number. Final mode, bare number (`incremental-reveal-final`): 1, 2, 3, 4 by position after the move. Decorated number (`links-numbers-notes`): "Day 3 · 3" and "Day 1 · 1" stayed with their slides. Steps decks: every exported slide kept its logical number (`notes-steps` after the move: 3, 1, the new slide, 1, 2). A new slide made from the layout shows Keynote's own number for its position |
 | 9 | `lists`: an item inserted after "Second", a nested item appended, an item appended, an item inserted after "Three", an item appended after "Eight" | 1, 2, 3 (new), nested 1, 2, 3 (new), 4, 5 (new); and 3, 4 (new), 5, a paragraph, 7, 8, 9 (new). Bullets unchanged. This is the check that failed in the first run |
-| 10 | `links`: Keynote's PDF export of five packages; its link annotations compared per page with the targets in `main.json` | equal, string for string: 9, 17, 1, 1 and 0 targets. Relative, fragment and unsupported-scheme links are plain text in Keynote, as their notes say. Clicking one link of each scheme: **not done** (see the open item above; Issue #900) |
+| 10 | `links`: Keynote's PDF export of five packages; its link annotations compared per page with the targets in `main.json` | equal, string for string: 9, 17, 1, 1 and 0 targets. Relative, fragment and unsupported-scheme links are plain text in Keynote, as their notes say. Clicking one link of each scheme, by the author in Keynote's editing view on slide 1 of `links-numbers-notes-final` (the `https:` link `External`, the `mailto:` link `Mail`, the `tel:` link `Telephone`): the author reported that all three behaved as expected (Issue #900) |
 | 11 | `numbers`: presenter notes read for every slide of six packages | notes are present only on the slides that have them, with their paragraphs; both step copies of a slide carry the same notes; slides without notes have none |
 | 13 | `codebox`: shapes read, the titled block's box moved down 120 pt, images viewed | each code slide has one shape for the box (851 × 24), with and without a title; the moved box left its code text and title in place; both boxes have rounded corners |
 
@@ -227,9 +229,8 @@ Differences from the browser that were seen, with their cause:
 - Keynote exports slide images tagged Display P3; colours are equal after
   conversion to sRGB.
 
-Not done in this run: the link clicks of check 10 (Issue #900). Nothing was
-edited by hand in Keynote's interface; every edit went through Keynote's
-scripting interface. Keynote versions other than 16.0 and machines with the decks'
+Apart from the link clicks of check 10, nothing was done by hand in Keynote's
+interface; every edit went through Keynote's scripting interface. Keynote versions other than 16.0 and machines with the decks'
 fonts installed were not tried.
 
 ## Development measurements
