@@ -1547,15 +1547,15 @@ impl<'package> Paragraph<'package> {
                 value.into()
             };
         }
-        let list = plan.list.as_ref().map(|list| ListFormatting {
+        let list = plan.list().map(|list| ListFormatting {
             list_style: ListAdoption {
-                preset_identifier: list.preset,
+                preset_identifier: list.preset(),
             },
-            list_level: list.level,
-            list_start: list.start.and_then(|start| match start {
-                super::text::ListStart::Explicit(ordinal) => Some(ordinal.get()),
-                super::text::ListStart::CountsOn(_) => None,
-            }),
+            list_level: list.level(),
+            list_start: list
+                .start()
+                .and_then(|start| start.written())
+                .map(NonZeroU32::get),
         });
         let style = (list.is_some() || level.is_level || !properties.is_empty())
             .then(|| ParagraphFormatting::with_level(level, properties));

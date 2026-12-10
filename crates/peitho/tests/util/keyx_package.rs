@@ -19,6 +19,10 @@ pub type NumberFontPairs<'a> = &'a [(usize, (&'a str, &'a str))];
 #[path = "keyx_number_checks.rs"]
 mod numbers;
 
+#[cfg(test)]
+#[path = "keyx_list_checks.rs"]
+mod lists;
+
 // Independent of the emitter: FF and NEL remain unmeasured separators.
 const UNSUPPORTED_RUN_SEPARATORS: [char; 6] =
     ['\n', '\r', '\u{000B}', '\u{000C}', '\u{0085}', '\u{2029}'];
@@ -493,19 +497,32 @@ impl KeyxPackage {
         Ok(self
             .paragraph_groups_named(layout_name)?
             .into_iter()
-            .flatten()
+            .flat_map(|(paragraphs, _)| paragraphs)
             .collect())
     }
 
-    fn paragraph_groups_named(&self, layout_name: &str) -> Result<Vec<&Vec<Value>>> {
+    fn paragraph_groups_named(&self, layout_name: &str) -> Result<Vec<(&Vec<Value>, String)>> {
         let layout = &self.layout_named(layout_name)?["identifier"];
         Ok(self.main["slides"]
             .as_array()
             .ok_or("missing slides")?
             .iter()
-            .filter(|s| &s["layout"] == layout)
-            .flat_map(|s| s["contents"].as_array().into_iter().flatten())
-            .filter_map(|o| o["object"]["textbox"]["text"]["paragraphs"].as_array())
+            .enumerate()
+            .filter(|(_, s)| &s["layout"] == layout)
+            .flat_map(|(slide, s)| {
+                s["contents"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                    .filter_map(move |(object, o)| {
+                        o["object"]["textbox"]["text"]["paragraphs"]
+                            .as_array()
+                            .map(|paragraphs| {
+                                (paragraphs, format!("main.json#/slides/{slide}/contents/{object}/object/textbox/text/paragraphs"))
+                            })
+                    })
+            })
             .collect())
     }
 
@@ -541,8 +558,8 @@ impl KeyxPackage {
 
     pub fn numbered_ordinals(&self, name: &str) -> Result<Vec<u32>> {
         let mut ordinals = Vec::new();
-        for paragraphs in self.paragraph_groups_named(name)? {
-            ordinals.extend(self.numbered_ordinals_in(paragraphs)?);
+        for (paragraphs, at) in self.paragraph_groups_named(name)? {
+            ordinals.extend(self.numbered_ordinals_at(paragraphs, &at)?);
         }
         Ok(ordinals)
     }
@@ -552,34 +569,50 @@ impl KeyxPackage {
         &self,
         paragraphs: impl IntoIterator<Item = &'paragraph Value>,
     ) -> Result<Vec<u32>> {
+        self.numbered_ordinals_at(paragraphs, "main.json#/paragraphs")
+    }
+
+    /// The package gates and visible-number assertions share this wire-only walk.
+    /// Start a fresh counter map for every text box or table cell.
+    fn numbered_ordinals_at<'paragraph>(
+        &self,
+        paragraphs: impl IntoIterator<Item = &'paragraph Value>,
+        location: &str,
+    ) -> Result<Vec<u32>> {
         let mut ordinals = Vec::new();
         let mut counts = BTreeMap::new();
-        for paragraph in paragraphs {
+        for (index, paragraph) in paragraphs.into_iter().enumerate() {
+            let at = format!("{location}/{index}");
+            self.assert_list_paragraph(paragraph, &at)?;
+            // A bare paragraph is level 0. Numbered and unlabelled paragraphs
+            // clear deeper levels; bullets also clear their own level.
             let level = paragraph["list_level"].as_u64().unwrap_or(0);
             counts.retain(|&previous, _| previous <= level);
             if paragraph.get("list_style").is_none() {
                 continue;
             }
-            match self.list_label(paragraph)? {
-                ListLabel::Number => {
-                    let preset = &paragraph["list_style"]["preset_identifier"];
-                    let scheme = &self.list_level_properties(paragraph)?["label"]["number"];
-                    let ordinal = if let Some(start) = paragraph.get("list_start") {
-                        u32::try_from(start.as_u64().ok_or("invalid list_start")?)?
-                    } else {
-                        counts
-                            .get(&level)
-                            .filter(|(id, format, _)| id == &preset && format == &scheme)
-                            .and_then(|(_, _, ordinal): &(_, _, u32)| ordinal.checked_add(1))
-                            .ok_or("numbered paragraph lacks a measured count-on or list_start")?
-                    };
-                    counts.insert(level, (preset, scheme, ordinal));
-                    ordinals.push(ordinal);
-                }
-                ListLabel::Bullet => {
-                    counts.remove(&level);
-                }
-                ListLabel::NoLabel => {}
+            // assert_list_paragraph has checked the preset, level and start.
+            let preset = paragraph["list_style"]["preset_identifier"]
+                .as_str()
+                .unwrap();
+            let levels = self.inherited_property(preset, "/levels")?.unwrap();
+            let label = &levels[level as usize]["label"];
+            if let Some(scheme) = label.get("number") {
+                let ordinal = if let Some(start) = paragraph["list_start"].as_u64() {
+                    start as u32
+                } else {
+                    counts
+                        .get(&level)
+                        .filter(|(id, format, _)| id == &preset && format == &scheme)
+                        .and_then(|(_, _, ordinal): &(_, _, u32)| ordinal.checked_add(1))
+                        .ok_or_else(|| {
+                            error(&at, "numbered paragraph requires list_start without an earlier compatible count")
+                        })?
+                };
+                counts.insert(level, (preset, scheme, ordinal));
+                ordinals.push(ordinal);
+            } else if label.get("string").is_some() {
+                counts.remove(&level);
             }
         }
         Ok(ordinals)
@@ -1870,6 +1903,10 @@ impl KeyxPackage {
             .and_then(Value::as_array)
             .filter(|p| !p.is_empty())
             .ok_or_else(|| fail("cell requires explicit rich text paragraphs"))?;
+        self.numbered_ordinals_at(
+            paragraphs,
+            &format!("{location}/unformatted_value/rich_text/paragraphs"),
+        )?;
         let empty = cell["value"] == ""
             && paragraphs.len() == 1
             && paragraphs[0] == serde_json::json!({"contents":[]});
@@ -2410,6 +2447,13 @@ impl KeyxPackage {
             .or(self.inherited_property(box_id, path)?)
             .and_then(Value::as_str)
             .ok_or_else(|| error(location, "text box must name its paragraph preset"))?;
+        self.numbered_ordinals_at(
+            textbox["text"]["paragraphs"]
+                .as_array()
+                .into_iter()
+                .flatten(),
+            &format!("{location}/text/paragraphs"),
+        )?;
         let mut labeled = false;
         for (index, paragraph) in textbox["text"]["paragraphs"]
             .as_array()

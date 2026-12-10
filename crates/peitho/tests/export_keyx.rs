@@ -6378,6 +6378,12 @@ fn keyx_lists_only_write_starts_that_keynote_cannot_count() -> Result<(), Box<dy
         ),
         ("bullet-gap", vec![1, 2, 3], vec![Some(1), Some(2), None]),
         (
+            "bare-paragraphs",
+            vec![1, 2, 3, 4],
+            vec![Some(1), None, None, None],
+        ),
+        ("deeper-bullet", vec![1, 2, 3], vec![Some(1), None, None]),
+        (
             "containers",
             vec![1, 2, 1, 2],
             vec![Some(1), None, Some(1), None],
@@ -6407,7 +6413,6 @@ fn keyx_lists_only_write_starts_that_keynote_cannot_count() -> Result<(), Box<dy
     let mut ordinals = vec![1; 11];
     ordinals.extend([2, 2, 2]);
     assert_eq!(package.numbered_ordinals("clamped-count-on")?, ordinals);
-    assert_eq!(output.numbered_ordinals["clamped-count-on"], ordinals);
     for paragraph in &clamped[8..] {
         assert_eq!(paragraph["list_level"], 8);
         assert_eq!(paragraph["list_style"], clamped[8]["list_style"]);
@@ -6416,30 +6421,6 @@ fn keyx_lists_only_write_starts_that_keynote_cannot_count() -> Result<(), Box<dy
     assert_eq!(clamped[12]["list_start"], 2);
     assert_eq!(clamped[13]["list_start"], 2);
     package.validate_emitted(&schema::load_pinned()?)?;
-    Ok(())
-}
-
-#[test]
-fn keyx_list_starts_have_independent_cell_and_textbox_scopes() -> Result<(), Box<dyn Error>> {
-    let probe = fixtures::lists_cell_scopes_probe()?;
-    for (column, seed) in [(0, 1), (1, 3)] {
-        let paragraphs = &probe["cells"][column]["paragraphs"];
-        assert_eq!(paragraphs[0]["list_start"], seed);
-        assert!(paragraphs[1].get("list_start").is_none());
-    }
-    let free = &probe["textbox"]["paragraphs"];
-    assert_eq!(free[0]["list_start"], 5);
-    assert!(free[1].get("list_start").is_none());
-    // All three containers use one preset, so consecutive seeds expose a
-    // counter accidentally shared between the cells or with the free textbox.
-    assert_eq!(
-        probe["cells"][0]["paragraphs"][0]["list_style"],
-        probe["cells"][1]["paragraphs"][0]["list_style"]
-    );
-    assert_eq!(
-        probe["cells"][1]["paragraphs"][0]["list_style"],
-        free[0]["list_style"]
-    );
     Ok(())
 }
 
@@ -6455,6 +6436,47 @@ fn keyx_lists() -> Result<(), Box<dyn Error>> {
     assert_eq!(package.list_levels("nested")?, [0, 1, 0]);
     assert_eq!(package.numbered_ordinals("interrupted")?, [1, 2, 1, 2]);
     assert_eq!(package.numbered_ordinals("continuation")?, [3, 4]);
+    assert_eq!(package.numbered_ordinals("bare-paragraphs")?, [1, 2, 3, 4]);
+    assert_eq!(package.numbered_ordinals("deeper-bullet")?, [1, 2, 3]);
+    for (name, texts, starts) in [
+        (
+            "bare-paragraphs",
+            vec!["a", "b", "Para", "Para two", "c", "d"],
+            vec![Some(1), None, None, None, None, None],
+        ),
+        (
+            "deeper-bullet",
+            vec!["a", "x", "y", "b", "c"],
+            vec![Some(1), None, None, None, None],
+        ),
+    ] {
+        let paragraphs = package.paragraphs_named(name)?;
+        assert_eq!(package.text_group_count(name)?, 1, "{name}");
+        assert_eq!(
+            paragraphs
+                .iter()
+                .map(|p| p["contents"][0]["run"]["string"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            texts,
+            "{name}",
+        );
+        assert_eq!(
+            paragraphs
+                .iter()
+                .map(|p| p["list_start"].as_u64())
+                .collect::<Vec<_>>(),
+            starts,
+            "{name}",
+        );
+    }
+    let bare_paragraphs = package.paragraphs_named("bare-paragraphs")?;
+    assert_eq!(package.list_label(bare_paragraphs[2])?, NoLabel);
+    assert!(bare_paragraphs[3].get("list_style").is_none());
+    assert!(bare_paragraphs[3].get("list_level").is_none());
+    let deeper_bullet = package.paragraphs_named("deeper-bullet")?;
+    assert_eq!(package.list_levels("deeper-bullet")?, [0, 1, 1, 0, 0]);
+    assert_eq!(package.list_label(deeper_bullet[1])?, Bullet);
+    assert_eq!(package.list_label(deeper_bullet[2])?, Bullet);
     assert_eq!(package.numbered_ordinals("nested-plain")?, [3, 7, 4]);
     assert_eq!(package.numbered_ordinals("adjacent")?, [1, 2, 1, 2]);
     assert_eq!(package.numbered_ordinals("schemes")?, [1, 2, 3, 4, 5, 6, 7]);
@@ -6479,31 +6501,6 @@ fn keyx_lists() -> Result<(), Box<dyn Error>> {
     );
     assert_eq!(package.list_levels("sibling-nested")?, [0, 1, 1, 0, 1]);
     assert_eq!(package.text_group_count("sibling-nested")?, 1);
-    for name in [
-        "sequence",
-        "nested",
-        "interrupted",
-        "continuation",
-        "nested-plain",
-        "adjacent",
-        "schemes",
-        "clamped",
-        "clamped-return",
-        "containers",
-        "sibling-nested",
-        "root-ended",
-        "flat",
-        "start-three",
-        "nested-run",
-        "separated-seven",
-        "bullet-gap",
-    ] {
-        assert_eq!(
-            output.numbered_ordinals[name],
-            package.numbered_ordinals(name)?,
-            "{name}"
-        );
-    }
     let begins_plain = package.paragraphs_named("begins-plain")?;
     assert_eq!(package.list_label(begins_plain[0])?, NoLabel);
     let ended = package.paragraphs_named("ended")?;
@@ -6714,9 +6711,15 @@ fn keyx_checker_enforces_list_invariants() -> Result<(), Box<dyn Error>> {
         .unwrap()
         .remove("list_start");
     // Apple's schema makes list_start optional, including on the first item.
-    // Production keeps that first item explicit so its count is measured.
+    // The first numbered item of a container at a level is always explicit;
+    // a later list whose first number is previous + 1 with the same preset counts on.
     schema::load_pinned()?.validate(&package)?;
-    package.assert_all_references_resolve()?;
+    let error = package
+        .assert_all_references_resolve()
+        .expect_err("checker accepted a first numbered item without list_start")
+        .to_string();
+    assert!(error.contains(&format!("main.json#{numbered}")), "{error}");
+    assert!(error.contains("list_start"), "{error}");
     package.main = original.clone();
     package.main.pointer_mut(paragraph).unwrap()["style"]["left_indent"] = json!(24.0);
     let error = package
