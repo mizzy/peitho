@@ -490,6 +490,14 @@ fn check_directory(bytes: &[u8], start: u64, indexed_count: usize) -> Result<()>
 
 impl KeyxPackage {
     pub fn paragraphs_named(&self, layout_name: &str) -> Result<Vec<&Value>> {
+        Ok(self
+            .paragraph_groups_named(layout_name)?
+            .into_iter()
+            .flatten()
+            .collect())
+    }
+
+    fn paragraph_groups_named(&self, layout_name: &str) -> Result<Vec<&Vec<Value>>> {
         let layout = &self.layout_named(layout_name)?["identifier"];
         Ok(self.main["slides"]
             .as_array()
@@ -497,12 +505,7 @@ impl KeyxPackage {
             .iter()
             .filter(|s| &s["layout"] == layout)
             .flat_map(|s| s["contents"].as_array().into_iter().flatten())
-            .flat_map(|o| {
-                o["object"]["textbox"]["text"]["paragraphs"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-            })
+            .filter_map(|o| o["object"]["textbox"]["text"]["paragraphs"].as_array())
             .collect())
     }
 
@@ -538,14 +541,45 @@ impl KeyxPackage {
 
     pub fn numbered_ordinals(&self, name: &str) -> Result<Vec<u32>> {
         let mut ordinals = Vec::new();
-        for paragraph in self.paragraphs_named(name)? {
-            if paragraph.get("list_style").is_some()
-                && self.list_label(paragraph)? == ListLabel::Number
-            {
-                let ordinal = paragraph["list_start"]
-                    .as_u64()
-                    .ok_or("numbered paragraph lacks explicit list_start")?;
-                ordinals.push(ordinal.try_into()?);
+        for paragraphs in self.paragraph_groups_named(name)? {
+            ordinals.extend(self.numbered_ordinals_in(paragraphs)?);
+        }
+        Ok(ordinals)
+    }
+
+    /// Interpret the measured Keynote count independently for one text container.
+    pub fn numbered_ordinals_in<'paragraph>(
+        &self,
+        paragraphs: impl IntoIterator<Item = &'paragraph Value>,
+    ) -> Result<Vec<u32>> {
+        let mut ordinals = Vec::new();
+        let mut counts = BTreeMap::new();
+        for paragraph in paragraphs {
+            let level = paragraph["list_level"].as_u64().unwrap_or(0);
+            counts.retain(|&previous, _| previous <= level);
+            if paragraph.get("list_style").is_none() {
+                continue;
+            }
+            match self.list_label(paragraph)? {
+                ListLabel::Number => {
+                    let preset = &paragraph["list_style"]["preset_identifier"];
+                    let scheme = &self.list_level_properties(paragraph)?["label"]["number"];
+                    let ordinal = if let Some(start) = paragraph.get("list_start") {
+                        u32::try_from(start.as_u64().ok_or("invalid list_start")?)?
+                    } else {
+                        counts
+                            .get(&level)
+                            .filter(|(id, format, _)| id == &preset && format == &scheme)
+                            .and_then(|(_, _, ordinal): &(_, _, u32)| ordinal.checked_add(1))
+                            .ok_or("numbered paragraph lacks a measured count-on or list_start")?
+                    };
+                    counts.insert(level, (preset, scheme, ordinal));
+                    ordinals.push(ordinal);
+                }
+                ListLabel::Bullet => {
+                    counts.remove(&level);
+                }
+                ListLabel::NoLabel => {}
             }
         }
         Ok(ordinals)
@@ -2500,11 +2534,6 @@ impl KeyxPackage {
                     "list_start must be an explicit positive u32 ordinal",
                 ));
             }
-        } else if numbered {
-            return Err(error(
-                &format!("{location}/list_start"),
-                "numbered labels require explicit list_start",
-            ));
         }
         if label != "none" && !numbered && label.get("string").is_none() {
             return Err(error(&style_location, "unknown list label"));

@@ -340,7 +340,7 @@ impl<'package> TextPresets<'package> {
         paragraph: &ParagraphOverrides,
         effective: ResolvedList,
         in_list: bool,
-    ) -> ListPlan {
+    ) -> ListStylePlan {
         // Root presets repeat the root default through the active paragraph's
         // level; placeholders retain their complete derived level set.
         let mut levels: Vec<_> = match &self.defaults {
@@ -360,7 +360,7 @@ impl<'package> TextPresets<'package> {
                 || in_list
                 || paragraph.style().bullet() == Some(Bullet::None));
         levels[usize::from(paragraph.level().number() - 1)] = effective;
-        ListPlan {
+        ListStylePlan {
             levels,
             level: paragraph.level(),
             font_color,
@@ -412,8 +412,11 @@ pub(super) fn list_number_format(scheme: NumberingScheme) -> NumberFormat {
 }
 
 /// Task 7 probes 70–72 and 80–82 measured additive paragraph/list indents and
-/// font-relative text gaps. Only no-label items carry paragraph indents; every
-/// numbered item carries its explicit ordinal, including across interruptions.
+/// font-relative text gaps. Only no-label items carry paragraph indents.
+/// Issue #898, measured in Keynote 16.0 on 2026-12-10: omit list_start only
+/// when the same written level, preset and scheme count on to the computed
+/// ordinal, including across deeper items and no-label paragraphs. Unmeasured
+/// continuations keep an explicit start; ordinal computation stays independent.
 #[derive(Clone)]
 enum ResolvedList {
     NoLabel {
@@ -535,16 +538,16 @@ impl ResolvedList {
     }
 }
 
-/// The active level is sealed together with its preset levels. Paragraph's only
-/// styled constructor projects this plan into both style and list formatting.
-pub(super) struct ListPlan {
+/// Resolve the active level together with every level of the written preset
+/// before Numbering decides whether Keynote can count on from its last item.
+struct ListStylePlan {
     levels: Vec<ResolvedList>,
     level: ListLevel,
     font_color: Option<Color>,
     forced_terminator: bool,
 }
 
-impl ListPlan {
+impl ListStylePlan {
     fn current(&self) -> &ResolvedList {
         &self.levels[usize::from(self.level.number() - 1)]
     }
@@ -559,13 +562,6 @@ impl ListPlan {
 
     pub(super) fn selects_list(&self) -> bool {
         self.forced_terminator || self.current().has_label()
-    }
-
-    pub(super) fn ordinal(&self) -> Option<u32> {
-        match self.current() {
-            ResolvedList::Number { ordinal, .. } => Some(ordinal.get()),
-            ResolvedList::NoLabel { .. } | ResolvedList::Bullet { .. } => None,
-        }
     }
 
     pub(super) fn properties(&self) -> Result<ListStyle, ListStyleError> {
@@ -586,6 +582,39 @@ impl ListPlan {
                 })
                 .collect::<Result<_, _>>()?,
             font_color: self.font_color.clone(),
+        })
+    }
+}
+
+/// Retain the computed ordinal in either case so the output decision cannot
+/// be paired with a different number. Only Explicit is written as list_start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ListStart {
+    Explicit(NonZeroU32),
+    CountsOn(NonZeroU32),
+}
+
+pub(super) struct PlannedList<'package> {
+    pub(super) preset: PresetRef<'package, ListPreset>,
+    pub(super) level: u8,
+    pub(super) start: Option<ListStart>,
+}
+
+/// Numbering seals the written preset, start decision and indents together.
+pub(super) struct ListPlan<'package> {
+    indents: (Finite, Finite),
+    pub(super) list: Option<PlannedList<'package>>,
+}
+
+impl ListPlan<'_> {
+    pub(super) fn paragraph_indents(&self) -> (Finite, Finite) {
+        self.indents
+    }
+
+    #[cfg(any(test, feature = "keyx-test-support"))]
+    pub(super) fn ordinal(&self) -> Option<u32> {
+        self.list.as_ref()?.start.map(|start| match start {
+            ListStart::Explicit(ordinal) | ListStart::CountsOn(ordinal) => ordinal.get(),
         })
     }
 }
@@ -632,8 +661,15 @@ fn paragraph_style_font_size(base: &TextStyle) -> FontSize {
 }
 
 #[derive(Default)]
-struct Numbering {
+struct Numbering<'package> {
     lists: BTreeMap<usize, NumberingRun>,
+    written: BTreeMap<u8, WrittenNumber<'package>>,
+}
+
+struct WrittenNumber<'package> {
+    preset: PresetRef<'package, ListPreset>,
+    scheme: NumberingScheme,
+    ordinal: NonZeroU32,
 }
 
 struct NumberingRun {
@@ -643,7 +679,64 @@ struct NumberingRun {
     ordinal: NonZeroU32,
 }
 
-impl Numbering {
+impl<'package> Numbering<'package> {
+    fn plan(
+        &mut self,
+        package: &mut Registrations<'package>,
+        style: ListStylePlan,
+    ) -> Result<ListPlan<'package>, ListStyleError> {
+        let level = style.level();
+        let preset = style
+            .selects_list()
+            .then(|| {
+                style
+                    .properties()
+                    .map(|style| package.add_list_preset(style))
+            })
+            .transpose()?;
+        // Deeper counters after a shallower paragraph have not been measured.
+        self.written
+            .retain(|&written_level, _| written_level <= level);
+        let start = match style.current() {
+            ResolvedList::Number {
+                scheme, ordinal, ..
+            } => {
+                let preset = preset.expect("numbered paragraphs select a list preset");
+                let counts_on = self.written.get(&level).is_some_and(|previous| {
+                    previous.preset == preset
+                        && previous.scheme == *scheme
+                        && previous.ordinal.checked_add(1) == Some(*ordinal)
+                });
+                self.written.insert(
+                    level,
+                    WrittenNumber {
+                        preset,
+                        scheme: *scheme,
+                        ordinal: *ordinal,
+                    },
+                );
+                Some(if counts_on {
+                    ListStart::CountsOn(*ordinal)
+                } else {
+                    ListStart::Explicit(*ordinal)
+                })
+            }
+            ResolvedList::NoLabel { .. } => None,
+            ResolvedList::Bullet { .. } => {
+                self.written.remove(&level);
+                None
+            }
+        };
+        Ok(ListPlan {
+            indents: style.paragraph_indents(),
+            list: preset.map(|preset| PlannedList {
+                preset,
+                level,
+                start,
+            }),
+        })
+    }
+
     fn interrupt(&mut self, paragraph: &ParagraphOverrides) {
         if let Some(list) = paragraph.list() {
             self.lists.remove(&list.id());
@@ -1212,10 +1305,20 @@ pub(super) fn emit_cell<'package>(
     location: &MeasurementLocation,
     diagnostics: &mut Vec<CaptureDiagnostic>,
 ) -> Result<super::model::CellText<'package>, UnsupportedContent> {
+    emit_cell_paragraphs(package, presets, cell.paragraphs(), location, diagnostics)
+}
+
+pub(super) fn emit_cell_paragraphs<'package>(
+    package: &mut Registrations<'package>,
+    presets: &TextPresets<'package>,
+    source: &[ParagraphOverrides],
+    location: &MeasurementLocation,
+    diagnostics: &mut Vec<CaptureDiagnostic>,
+) -> Result<super::model::CellText<'package>, UnsupportedContent> {
     let paragraphs = emit_paragraphs(
         package,
         presets,
-        cell.paragraphs().iter().map(|p| (p, location)),
+        source.iter().map(|p| (p, location)),
         diagnostics,
     )?;
     let level = presets.level(package, ListLevel::One);
@@ -1231,6 +1334,16 @@ fn emit_paragraphs<'text, 'package>(
     presets: &TextPresets<'package>,
     source: impl IntoIterator<Item = (&'text ParagraphOverrides, &'text MeasurementLocation)>,
     diagnostics: &mut Vec<CaptureDiagnostic>,
+) -> Result<Vec<Paragraph<'package>>, UnsupportedContent> {
+    emit_paragraphs_observed(package, presets, source, diagnostics, |_| {})
+}
+
+pub(super) fn emit_paragraphs_observed<'text, 'package>(
+    package: &mut Registrations<'package>,
+    presets: &TextPresets<'package>,
+    source: impl IntoIterator<Item = (&'text ParagraphOverrides, &'text MeasurementLocation)>,
+    diagnostics: &mut Vec<CaptureDiagnostic>,
+    mut observe: impl FnMut(&ListPlan<'package>),
 ) -> Result<Vec<Paragraph<'package>>, UnsupportedContent> {
     let mut numbering = Numbering::default();
     let mut in_list = false;
@@ -1257,22 +1370,18 @@ fn emit_paragraphs<'text, 'package>(
         let effective =
             ResolvedList::new(paragraph, level.style, location, &mut numbering).map_err(reject)?;
         let is_list = paragraph.list().is_some() || effective.has_label();
-        let plan = presets.list_style(paragraph, effective, in_list);
+        let plan = numbering
+            .plan(package, presets.list_style(paragraph, effective, in_list))
+            .map_err(|e| reject(&e.to_string()))?;
+        observe(&plan);
         in_list = is_list;
         let contents = emit_runs(package, audited);
-        paragraphs.push(
-            Paragraph::resolved(
-                package,
-                &level,
-                &plan,
-                paragraph_overrides(paragraph.style()),
-                contents,
-            )
-            // Internal invariant: position_text extends the frame to include
-            // native label columns; nonnegative measured hanging distances and
-            // checked font sizes make the active list's indents representable.
-            .map_err(|e| reject(&e.to_string()))?,
-        );
+        paragraphs.push(Paragraph::resolved(
+            &level,
+            &plan,
+            paragraph_overrides(paragraph.style()),
+            contents,
+        ));
     }
     Ok(paragraphs)
 }
@@ -1627,6 +1736,7 @@ mod tests {
             base.indent = ParagraphIndent::new(18 * 12700, -12 * 12700).unwrap();
             let presets = TextPresets::root(package.registrations(), &base);
             let level = presets.level(package.registrations(), ListLevel::One);
+            let mut numbering = Numbering::default();
             for (bullet, forced_terminator, selects_list, ordinal, indents) in [
                 (Bullet::None, false, false, None, (42.0, 18.0)),
                 (Bullet::None, true, true, None, (42.0, 18.0)),
@@ -1648,7 +1758,7 @@ mod tests {
                     (0.0, 0.0),
                 ),
             ] {
-                let plan = ListPlan {
+                let style = ListStylePlan {
                     levels: vec![ResolvedList::from_properties(
                         bullet,
                         42 * 12700,
@@ -1659,6 +1769,8 @@ mod tests {
                     font_color: None,
                     forced_terminator,
                 };
+                let plan = numbering.plan(package.registrations(), style).unwrap();
+                assert_eq!(plan.ordinal().map(u64::from), ordinal);
                 // Even an unrelated caller-supplied indent cannot leak into a
                 // native-label paragraph: construction replaces the whole pair.
                 let properties = ParagraphStyle {
@@ -1666,14 +1778,8 @@ mod tests {
                     first_line_indent: Finite::emu(99 * 12700).into(),
                     ..ParagraphStyle::default()
                 };
-                let paragraph = Paragraph::resolved(
-                    package.registrations(),
-                    &level,
-                    &plan,
-                    properties,
-                    RunContents::empty(),
-                )
-                .unwrap();
+                let paragraph =
+                    Paragraph::resolved(&level, &plan, properties, RunContents::empty());
                 let wire = serde_json::to_value(paragraph).unwrap();
                 assert_eq!(wire.get("list_style").is_some(), selects_list);
                 assert_eq!(wire["list_level"].as_u64(), selects_list.then_some(0));
@@ -1685,9 +1791,170 @@ mod tests {
     }
 
     #[test]
+    fn keyx_list_plan_keeps_ordinals_when_keynote_counts_on() {
+        use super::super::model::SizePt;
+        use crate::pptx::design::BulletStart;
+        Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut package| {
+            let base = base_style();
+            let presets = TextPresets::root(package.registrations(), &base);
+            let level = presets.level(package.registrations(), ListLevel::One);
+            let mut numbering = Numbering::default();
+            for (ordinal, start) in [
+                (1, Some(1)),
+                (2, None),
+                (3, None),
+                (7, Some(7)),
+                (8, None),
+                (1, Some(1)),
+                (2, None),
+            ] {
+                let style = ListStylePlan {
+                    levels: vec![ResolvedList::from_properties(
+                        Bullet::AutoNumber {
+                            scheme: NumberingScheme::DecimalPeriod,
+                            start_at: BulletStart::new(ordinal).unwrap(),
+                        },
+                        24 * 12700,
+                        -24 * 12700,
+                        base.font_size,
+                    )],
+                    level: ListLevel::One,
+                    font_color: None,
+                    forced_terminator: false,
+                };
+                let plan = numbering.plan(package.registrations(), style).unwrap();
+                assert_eq!(plan.ordinal(), Some(u32::from(ordinal)));
+                let paragraph = Paragraph::resolved(
+                    &level,
+                    &plan,
+                    ParagraphStyle::default(),
+                    RunContents::empty(),
+                );
+                let wire = serde_json::to_value(paragraph).unwrap();
+                assert_eq!(wire["list_start"].as_u64(), start);
+            }
+        });
+    }
+
+    #[test]
+    fn keyx_list_plan_requires_the_same_complete_written_preset() {
+        use super::super::model::SizePt;
+        use crate::pptx::design::BulletStart;
+        use NumberingScheme::{DecimalPeriod, LowerAlphaPeriod};
+        Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut package| {
+            let mut numbering = Numbering::default();
+            for (ordinal, scheme, red, extra_level, explicit) in [
+                (1, DecimalPeriod, false, false, true),
+                (2, DecimalPeriod, false, false, false),
+                (3, DecimalPeriod, false, true, true),
+                (4, DecimalPeriod, false, true, false),
+                (5, DecimalPeriod, true, true, true),
+                (6, DecimalPeriod, true, true, false),
+                (7, LowerAlphaPeriod, true, true, true),
+                (8, LowerAlphaPeriod, true, true, false),
+            ] {
+                let mut levels = vec![ResolvedList::from_properties(
+                    Bullet::AutoNumber {
+                        scheme,
+                        start_at: BulletStart::new(ordinal).unwrap(),
+                    },
+                    24 * 12700,
+                    -24 * 12700,
+                    base_style().font_size,
+                )];
+                if extra_level {
+                    levels.push(ResolvedList::from_style(&base_style()));
+                }
+                let style = ListStylePlan {
+                    levels,
+                    level: ListLevel::One,
+                    font_color: red.then(|| Color::Rgba(RgbColor::new(1.0, 0.0, 0.0).unwrap())),
+                    forced_terminator: false,
+                };
+                let plan = numbering.plan(package.registrations(), style).unwrap();
+                assert_eq!(plan.ordinal(), Some(u32::from(ordinal)));
+                assert_eq!(
+                    matches!(plan.list.unwrap().start, Some(ListStart::Explicit(_))),
+                    explicit,
+                    "ordinal {ordinal}",
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn keyx_list_plan_clears_only_unmeasured_written_counters() {
+        use super::super::model::SizePt;
+        use crate::pptx::design::BulletStart;
+        Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut package| {
+            let number = |ordinal| {
+                ResolvedList::from_properties(
+                    Bullet::AutoNumber {
+                        scheme: NumberingScheme::DecimalPeriod,
+                        start_at: BulletStart::new(ordinal).unwrap(),
+                    },
+                    24 * 12700,
+                    -24 * 12700,
+                    base_style().font_size,
+                )
+            };
+            let none = || ResolvedList::from_style(&base_style());
+            let bullet = || {
+                ResolvedList::from_properties(
+                    Bullet::Character(BulletCharacter::new('•').unwrap()),
+                    24 * 12700,
+                    -24 * 12700,
+                    base_style().font_size,
+                )
+            };
+            let mut numbering = Numbering::default();
+            for (level, current, ordinal, explicit) in [
+                (ListLevel::One, number(1), Some(1), true),
+                (ListLevel::Two, number(1), Some(1), true),
+                (ListLevel::Two, number(2), Some(2), false),
+                // Returning to the parent invalidates the child's next count.
+                (ListLevel::One, number(2), Some(2), false),
+                (ListLevel::Two, number(3), Some(3), true),
+                // No-label paragraphs preserve their own level and parents.
+                (ListLevel::Two, none(), None, false),
+                (ListLevel::Two, number(4), Some(4), false),
+                // A shallower no-label paragraph invalidates deeper counters.
+                (ListLevel::One, none(), None, false),
+                (ListLevel::Two, number(5), Some(5), true),
+                // A bullet at this level invalidates its numbered counter.
+                (ListLevel::Two, bullet(), None, false),
+                (ListLevel::Two, number(6), Some(6), true),
+                // A deeper bullet leaves the parent's count measured.
+                (ListLevel::Two, bullet(), None, false),
+                (ListLevel::One, number(3), Some(3), false),
+            ] {
+                // All numbered paragraphs have identical complete presets.
+                let mut levels = vec![number(1); 2];
+                levels[usize::from(level.number() - 1)] = current;
+                let plan = numbering
+                    .plan(
+                        package.registrations(),
+                        ListStylePlan {
+                            levels,
+                            level,
+                            font_color: None,
+                            forced_terminator: true,
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(plan.ordinal(), ordinal);
+                assert_eq!(
+                    matches!(plan.list.unwrap().start, Some(ListStart::Explicit(_))),
+                    explicit
+                );
+            }
+        });
+    }
+
+    #[test]
     fn keyx_list_placement_errors_identify_the_active_level() {
         for offset in [-12700, 12700] {
-            let plan = ListPlan {
+            let plan = ListStylePlan {
                 levels: vec![
                     ResolvedList::from_style(&base_style()),
                     ResolvedList::from_properties(
@@ -1734,7 +2001,7 @@ mod tests {
                 json!({"label":{"string":{"string":"•"}},"label_indent":1.0,"text_indent":1.0 / 24.0}),
             ),
         ] {
-            let plan = ListPlan {
+            let plan = ListStylePlan {
                 levels: vec![
                     ResolvedList::from_style(&base_style()),
                     ResolvedList::from_properties(

@@ -722,6 +722,62 @@ pub fn lists_package() -> Result<ProbeOutput> {
 
 type ListCase = (&'static str, String, Vec<Vec<Value>>);
 
+pub fn lists_cell_scopes_probe() -> Result<Value> {
+    use crate::source_support as m;
+    let source =
+        "<!-- {\"key\":\"scopes\"} -->\n1. Item\n2. Item\n\n3) Item\n4) Item\n\n5. Item\n6. Item\n";
+    let fragments = [1, 3, 5]
+        .into_iter()
+        .enumerate()
+        .map(|(index, seed)| {
+            let paragraphs: Vec<_> = [Some(seed), None]
+                .into_iter()
+                .map(|start| {
+                    let mut paragraph = m::item("Item", 0, true, start);
+                    paragraph["marginLeftPx"] = json!(32);
+                    paragraph["list"]["hangingPx"] = json!(32);
+                    paragraph
+                })
+                .collect();
+            m::fragment(
+                &format!("body:{index}"),
+                json!({"kind":"text","paragraphs":paragraphs}),
+            )
+        })
+        .collect();
+    let pages = vec![
+        json!({"key":"scopes","step":0,"rootStyle":m::root_style(),"pageNumber":null,
+        "slots":[m::slot("body",fragments)]}),
+    ];
+    let (_, derived) = text_package_with_derivation(
+        source,
+        &[(
+            "scopes",
+            r#"<section><slot name="body" accepts="blocks" arity="1..*"></slot></section>"#,
+        )],
+        pages,
+        None,
+    )?;
+    let styles = derived.design().first_layout().placeholders()[0]
+        .content
+        .text_styles()
+        .ok_or("missing text styles")?;
+    let fragments: Vec<_> = derived.pages()[0].slots()[0]
+        .groups()
+        .iter()
+        .flat_map(|group| group.text_fragments())
+        .collect();
+    Ok(peitho_core::keyx::test_support::list_scope_probe(
+        styles.first(),
+        [
+            fragments[0].content().paragraphs(),
+            fragments[1].content().paragraphs(),
+            fragments[2].content().paragraphs(),
+        ],
+        fragments[0].location(),
+    )?)
+}
+
 fn list_cases() -> Vec<ListCase> {
     use crate::source_support as m;
     let item = |text, level, ordered, start| {
@@ -771,6 +827,19 @@ fn list_cases() -> Vec<ListCase> {
         ("nested-plain", "3. Parent\n\n   7. Child\n\n      Child continuation\n\n4. Parent again\n".into(), vec![vec![
             item("Parent",0,true,Some(3)),item("Child",1,true,Some(7)),continued("Child continuation",1),item("Parent again",0,true,None)]]),
         ("adjacent", "1. A\n2. B\n\n1) C\n2) D\n".into(), vec![vec![item("A",0,true,Some(1)),item("B",0,true,None)],vec![item("C",0,true,Some(1)),item("D",0,true,None)]]),
+        ("flat", "1. One\n2. Two\n3. Three\n".into(), vec![vec![
+            item("One",0,true,Some(1)),item("Two",0,true,None),item("Three",0,true,None)]]),
+        ("start-three", "3. Three\n4. Four\n".into(), vec![vec![
+            item("Three",0,true,Some(3)),item("Four",0,true,None)]]),
+        ("nested-run", "1. One\n2. Two\n   1. Child one\n   2. Child two\n3. Three\n".into(), vec![vec![
+            item("One",0,true,Some(1)),item("Two",0,true,None),item("Child one",1,true,Some(1)),
+            item("Child two",1,true,None),item("Three",0,true,None)]]),
+        ("separated-seven", "3. Three\n4. Four\n\nBreak.\n\n7. Seven\n8. Eight\n".into(), vec![
+            vec![item("Three",0,true,Some(3)),item("Four",0,true,None)],vec![m::paragraph("Break.")],
+            vec![item("Seven",0,true,Some(7)),item("Eight",0,true,None)]]),
+        ("bullet-gap", "1. One\n\n- Bullet\n\n2. Two\n3. Three\n".into(), vec![
+            vec![item("One",0,true,Some(1))],vec![item("Bullet",0,false,None)],
+            vec![item("Two",0,true,Some(2)),item("Three",0,true,None)]]),
     ];
     let schemes = [
         "decimal",
@@ -823,6 +892,30 @@ fn list_cases() -> Vec<ListCase> {
         "clamped-return",
         clamped_return_source,
         vec![clamped_return_items],
+    ));
+    let mut clamped_count_source: String = (0..11)
+        .map(|level| format!("{}1. Deep\n", "    ".repeat(level)))
+        .collect();
+    let mut clamped_count_items: Vec<_> = (0..11)
+        .map(|level| item("Deep", level, true, Some(1)))
+        .collect();
+    for (level, text) in [
+        (10, "Child two"),
+        (9, "Clamped parent two"),
+        (8, "Parent two"),
+    ] {
+        clamped_count_source.push_str(&format!("{}2. {text}\n", "    ".repeat(level)));
+        clamped_count_items.push(item(text, level, true, None));
+    }
+    for paragraph in clamped_count_items.iter_mut().skip(8) {
+        // The clamped parent and child deliberately write the same preset.
+        // Only the ordinal comparison can detect the parent's required start.
+        paragraph["marginLeftPx"] = json!(9 * 32);
+    }
+    cases.push((
+        "clamped-count-on",
+        clamped_count_source,
+        vec![clamped_count_items],
     ));
     cases.push((
         "containers",

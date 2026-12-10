@@ -714,6 +714,31 @@ SHA-256 `87d093df43c33c18c61bf282a23f5ecda8e888efb1633f23275386f95ebc8ec0`,
 - Not done: comparison with Chrome's PDF (synthetic fixture geometry);
   editing a list in Keynote's UI.
 
+Issue #898, 2026-12-10, macOS 27.2.1, Keynote 16.0, Japanese UI. `lists.keyx`
+SHA-256 `f71ab4910406865550aa15948e12287fd849835e53d265b212e29384a5597cae`
+(22 slides).
+
+- The acceptance run of Task 17 edited a numbered list for the first time and
+  found that every item kept its exported number: an item added after
+  `3. Three` gave 3, 4, 4. The exporter wrote a start number on every item.
+- A hand-edited package with a start only on the first item of each run
+  opened with the same numbers and renumbered after edits, so the exporter
+  was changed to write a start only where Keynote's own count would differ
+  or is not measured.
+- `lists.keyx` was exported before and after the change and both were
+  exported from Keynote as slide images: each of the 16 earlier slides has a
+  pixel-identical slide in the new file. The six slides the change added
+  show the numbers their source names.
+- A deck exported with the CLI (`1. 2.` with a nested `1. 2.`, then `3.`;
+  `3. 4.`, a paragraph, `7. 8.`) was edited through Keynote's scripting
+  interface (a paragraph's text replaced by two lines). Before the change:
+  1, 2, 3 (new), nested 1, 2, 3 (new), 3, 4 (new); and 3, 4 (new), 4, 7, 8,
+  9 (new). After it: 1, 2, 3 (new), nested 1, 2, 3 (new), 4, 5 (new); and
+  3, 4 (new), 5, 7, 8, 9 (new).
+- Not done: the same edits typed in Keynote's window; what Keynote does to a
+  deeper level's count after a shallower paragraph, and after a paragraph
+  with another list style at the same level (both stay explicit).
+
 ### Task 8: hyperlinks
 
 2026-12-09, macOS 27.2.1, Keynote 16.0, Japanese UI. `links.keyx` SHA-256

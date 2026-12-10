@@ -233,6 +233,124 @@ pub struct ProbeOutput {
     pub bytes: Vec<u8>,
     pub diagnostics: Vec<CaptureDiagnostic>,
     pub keynote_diagnostics: Vec<KeynoteDiagnostic>,
+    /// Ordinals from the production paragraph planner, before wire formatting.
+    pub numbered_ordinals: std::collections::BTreeMap<String, Vec<u32>>,
+}
+
+/// Exercise the shared cell emitter with sealed list paragraphs. Captured
+/// source table cells currently accept only one plain paragraph.
+pub fn list_scope_probe(
+    style: &TextStyle,
+    sources: [&[crate::pptx::layout::ParagraphOverrides]; 3],
+    location: &crate::pptx::measure::MeasurementLocation,
+) -> Result<serde_json::Value, ProbeError> {
+    Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut package| {
+        let presets = text::TextPresets::cells(package.registrations(), style);
+        let mut diagnostics = Vec::new();
+        let mut cells = Vec::new();
+        for source in &sources[..2] {
+            let cell = text::emit_cell_paragraphs(
+                package.registrations(),
+                &presets,
+                source,
+                location,
+                &mut diagnostics,
+            )?;
+            cells.push(serde_json::to_value(cell).map_err(PackageError::from)?);
+        }
+        let paragraphs = text::emit_paragraphs_observed(
+            package.registrations(),
+            &presets,
+            sources[2].iter().map(|p| (p, location)),
+            &mut diagnostics,
+            |_| {},
+        )?;
+        let textbox = Text::new(presets.textbox(package.registrations()), paragraphs);
+        Ok(serde_json::json!({"cells":cells,"textbox":textbox}))
+    })
+}
+
+fn planned_numbered_ordinals(
+    images: &ImageBytes,
+) -> Result<std::collections::BTreeMap<String, Vec<u32>>, ProbeError> {
+    use crate::pptx::layout::{ContentOverrides, SlotGroup};
+    let input = images.emission_input();
+    let size = input.design().slide_size();
+    Package::build(
+        SizePt::new(
+            text::points_from_emu(size.width()),
+            text::points_from_emu(size.height()),
+        )?,
+        |mut package| {
+            let layouts = super::layout::LayoutBindings::register(
+                &mut package,
+                input.design(),
+                &input.pages().collect::<Vec<_>>(),
+            )?;
+            let root =
+                text::TextPresets::root(package.registrations(), input.design().root_style());
+            let mut ordinals = std::collections::BTreeMap::<String, Vec<u32>>::new();
+            for (layout_id, page) in input.pages() {
+                let numbers = ordinals.entry(page.page().key.clone()).or_default();
+                for slot in page.slots() {
+                    let location = crate::pptx::measure::MeasurementLocation::Slot {
+                        key: page.page().key.clone(),
+                        step: page.page().step,
+                        slot: slot.name().as_str().into(),
+                    };
+                    for group in slot.groups() {
+                        if group.content_fragment().is_none()
+                            && group
+                                .text_fragments()
+                                .iter()
+                                .all(|fragment| fragment.content().paragraphs().is_empty())
+                        {
+                            continue;
+                        }
+                        let presets = if matches!(group, SlotGroup::Placeholder { .. }) {
+                            layouts
+                                .get(layout_id)
+                                .text_placeholder(slot.name(), &location)?
+                                .1
+                        } else {
+                            &root
+                        };
+                        let mut record = |plan: &text::ListPlan<'_>| {
+                            numbers.extend(plan.ordinal());
+                        };
+                        if let Some(fragment) = group.content_fragment() {
+                            if let ContentOverrides::Table { table, .. } = fragment.content() {
+                                for cell in table.rows().iter().flat_map(|row| row.cells()) {
+                                    text::emit_paragraphs_observed(
+                                        package.registrations(),
+                                        presets,
+                                        cell.paragraphs().iter().map(|p| (p, fragment.location())),
+                                        &mut Vec::new(),
+                                        &mut record,
+                                    )?;
+                                }
+                            }
+                        } else {
+                            text::emit_paragraphs_observed(
+                                package.registrations(),
+                                presets,
+                                group.text_fragments().iter().flat_map(|fragment| {
+                                    fragment
+                                        .content()
+                                        .paragraphs()
+                                        .iter()
+                                        .map(|p| (p, fragment.location()))
+                                }),
+                                &mut Vec::new(),
+                                &mut record,
+                            )?;
+                        }
+                    }
+                }
+            }
+            Ok(ordinals)
+        },
+    )
 }
 
 /// Construct an expected fact from caller-authored half-EMU increases, without
@@ -600,6 +718,7 @@ pub fn table_property_probe() -> Result<Vec<u8>, ProbeError> {
 /// Assemble completed text, table and picture emitters over one sealed derivation.
 pub fn text_probe(images: &ImageBytes) -> Result<ProbeOutput, ProbeError> {
     let output = super::build(images)?;
+    let numbered_ordinals = planned_numbered_ordinals(images)?;
     let mut diagnostics = Vec::new();
     let mut keynote_diagnostics = Vec::new();
     for fact in output.diagnostics {
@@ -612,6 +731,7 @@ pub fn text_probe(images: &ImageBytes) -> Result<ProbeOutput, ProbeError> {
         bytes: output.bytes,
         diagnostics,
         keynote_diagnostics,
+        numbered_ordinals,
     })
 }
 

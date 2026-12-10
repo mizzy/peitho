@@ -1527,15 +1527,14 @@ impl<'package> Paragraph<'package> {
             list: None,
         }
     }
-    /// Project the same sealed list plan into the selected preset, explicit
-    /// ordinal and paragraph indents. Callers cannot supply those separately.
+    /// Format the sealed preset, list-start decision and paragraph indents.
+    /// Callers cannot supply an ordinal independently of its start decision.
     pub(super) fn resolved(
-        package: &mut super::package::Registrations<'package>,
         level: &super::text::LevelPresets<'_, 'package>,
-        plan: &super::text::ListPlan,
+        plan: &super::text::ListPlan<'package>,
         mut properties: ParagraphStyle,
         contents: RunContents<'package>,
-    ) -> Result<Self, super::text::ListStyleError> {
+    ) -> Self {
         let (left, first) = plan.paragraph_indents();
         let (base_left, base_first) = level.paragraph_indents();
         for (property, value, inherited) in [
@@ -1548,25 +1547,23 @@ impl<'package> Paragraph<'package> {
                 value.into()
             };
         }
-        let list = plan
-            .selects_list()
-            .then(|| {
-                Ok(ListFormatting {
-                    list_style: ListAdoption {
-                        preset_identifier: package.add_list_preset(plan.properties()?),
-                    },
-                    list_level: plan.level(),
-                    list_start: plan.ordinal(),
-                })
-            })
-            .transpose()?;
+        let list = plan.list.as_ref().map(|list| ListFormatting {
+            list_style: ListAdoption {
+                preset_identifier: list.preset,
+            },
+            list_level: list.level,
+            list_start: list.start.and_then(|start| match start {
+                super::text::ListStart::Explicit(ordinal) => Some(ordinal.get()),
+                super::text::ListStart::CountsOn(_) => None,
+            }),
+        });
         let style = (list.is_some() || level.is_level || !properties.is_empty())
             .then(|| ParagraphFormatting::with_level(level, properties));
-        Ok(Self {
+        Self {
             contents,
             style,
             list,
-        })
+        }
     }
 }
 
