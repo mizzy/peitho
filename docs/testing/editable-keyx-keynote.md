@@ -135,32 +135,31 @@ rewritten; add to it when the exporter gains something a recipient can see.
 
 ## Record of the last run
 
-- Date: 2026-12-10. Operator: Claude Code through the scripts in
-  `scripts/keyx-acceptance/`; every image and log named below was looked at.
-- The link clicks of check 10 need a person at the machine and the author
-  was away during the run. By the author's instruction (2026-12-10) the run
-  was recorded and the hash written with that item open (Issue #900). The
-  author did the clicks later the same day, on the `links-numbers-notes-final`
-  package of this run; the result is in the row of check 10. Every check was
-  done.
+- Date: 2026-12-11. Operator: Claude Code through the scripts in
+  `scripts/keyx-acceptance/`, with nobody at the machine.
+- **The acceptance is incomplete and the hash above is not the hash of these
+  sources.** The link clicks of check 10 need a person and were not done in
+  this run (see the row of check 10). The hash is replaced only when the
+  author decides so.
 - macOS 27.2.1, Keynote 16.0 (Keynote Creator Studio), Japanese interface.
   The fonts Inter and JetBrains Mono are not installed on this machine.
-- Sources: the branch of Issue #851 with `main` at the merge of Issue #898
-  (the list-start fix). Exporter source hash at the run:
-  `34e46fd6d09a650481b5c71a9e23ec10fb02bfce62cb3558cb4c9e0556dea0dc`.
-- This is the second full run. The first one (same day, before Issue #898)
-  found one defect, check 9: numbered items kept their exported numbers when
-  a list was edited. It was fixed in Issue #898 and every check below was
-  repeated on packages exported after the fix.
-- After review of the tooling (the `c1` and `links` stages now check their
-  own results, the `mixed` stage also changes the layout's title font, stage
-  logs got their own names) every stage was run again with the committed
-  scripts. The 25 packages, all 101 comparison images, the 101 Keynote slide
-  images behind them, the other stages' images and the logs of `c5`,
-  `pictures`, `lists`, `codebox`, `numbers` and `links` were identical to the
-  run that had been viewed in full. The `c1` and `mixed` logs, which changed
-  with the scripts, were read again, and the six `mixed` images after the
-  layout edit were viewed again (titles in Courier).
+- Sources: branch `export-measured` at commit `98ea1d5`: Issue #870 (a
+  fragment whose paragraphs are not stacked becomes a picture), Issue #889
+  (content under an empty `clip-path` is hidden), Issue #859 (the capture
+  sheet is a static element of the measurement document) and Issue #852 (the
+  shared pipeline moved to `export::measured`). Exporter source hash at the
+  run: `0b3d258d093d9f31830b078b51c6716ca9159315a5b71af1c8c6c4367c568f38`.
+- How the results below were established. Every stage was run on packages
+  exported from these sources. The 25 packages have the same SHA-256 as the
+  packages of the 2026-12-10 run, in which every image and log was looked
+  at. `cmp` against the files kept from that run found no difference in any
+  of the 101 comparison images, the 101 Keynote slide images behind them,
+  the 291 images the other stages exported, and the eight stage logs; the
+  open status and Keynote's warnings per package are the same. The rows of
+  the table are therefore the results of that viewing, confirmed for this
+  run by byte comparison, not by viewing the same images again. What was
+  viewed in this run is the two decks added for the changed behaviour (last
+  two rows).
 
 Packages (SHA-256; a deck whose final and steps packages are equal has no
 reveal steps):
@@ -213,9 +212,11 @@ slot" for layout slots no slide uses.
 | 7 | `pictures`: geometry read, pictures on slides 1–3 replaced, images viewed | each replaced picture kept its frame (302,216 360 × 180; 257,131 450 × 450; 369,249 225 × 113), and slide 1 kept its rounded mask; the new image fills the kept frame. The oriented JPEG and PNG are upright before replacement, as in the browser |
 | 8 | `numbers`: six packages; a slide inserted at 2 and the last slide moved to 1, images viewed | the hidden slide has no number. Final mode, bare number (`incremental-reveal-final`): 1, 2, 3, 4 by position after the move. Decorated number (`links-numbers-notes`): "Day 3 · 3" and "Day 1 · 1" stayed with their slides. Steps decks: every exported slide kept its logical number (`notes-steps` after the move: 3, 1, the new slide, 1, 2). A new slide made from the layout shows Keynote's own number for its position |
 | 9 | `lists`: an item inserted after "Second", a nested item appended, an item appended, an item inserted after "Three", an item appended after "Eight" | 1, 2, 3 (new), nested 1, 2, 3 (new), 4, 5 (new); and 3, 4 (new), 5, a paragraph, 7, 8, 9 (new). Bullets unchanged. This is the check that failed in the first run |
-| 10 | `links`: Keynote's PDF export of five packages; its link annotations compared per page with the targets in `main.json` | equal, string for string: 9, 17, 1, 1 and 0 targets. Relative, fragment and unsupported-scheme links are plain text in Keynote, as their notes say. Clicking one link of each scheme, by the author in Keynote's editing view on slide 1 of `links-numbers-notes-final` (the `https:` link `External`, the `mailto:` link `Mail`, the `tel:` link `Telephone`): the author reported that all three behaved as expected (Issue #900) |
+| 10 | `links`: Keynote's PDF export of five packages; its link annotations compared per page with the targets in `main.json` | equal, string for string: 9, 17, 1, 1 and 0 targets. Relative, fragment and unsupported-scheme links are plain text in Keynote, as their notes say. **Not done in this run: clicking one link of each scheme.** The author did those clicks on 2026-12-10 in a `links-numbers-notes-final` package with the same SHA-256 as this run's and reported that all three behaved as expected (Issue #900) |
 | 11 | `numbers`: presenter notes read for every slide of six packages | notes are present only on the slides that have them, with their paragraphs; both step copies of a slide carry the same notes; slides without notes have none |
 | 13 | `codebox`: shapes read, the titled block's box moved down 120 pt, images viewed | each code slide has one shape for the box (851 × 24), with and without a title; the moved box left its code text and title in place; both boxes have rounded corners |
+| 2 (Issue #889) | a hand-written two-slide deck whose theme hides the title with `position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%)` (`extra-hidden-heading.keyx`, SHA-256 `357c38958f46d27b743916d84e81da711127cfcd549b1820eaa79a2de6c93927`), exported, opened with `scripts/keyx-keynote-check.sh compare`, both comparisons viewed | the export printed "content is hidden by the layout's CSS and was not exported" for both titles. Neither the browser nor Keynote shows a title; the paragraph and the two list items are at the same place in both. Keynote reports the title placeholder as not showing. Keynote's only warning was the missing font Inter; its bullets are smaller (substitute font, as above) |
+| 2 (Issue #870) | a hand-written deck whose list items are `display: flex` with two paragraphs each (`extra-side-by-side.keyx`, SHA-256 `50bfab4d271bfdf6ff417c09bfe018385ecc6122def2c75bb320195569725482`), same procedure | the export, which failed before the change, printed "content was exported as an image because its paragraphs are not vertically stacked in source order". The list is one picture and looks the same as in the browser: two rows, left and right paragraph side by side |
 
 Differences from the browser that were seen, with their cause:
 
@@ -229,8 +230,8 @@ Differences from the browser that were seen, with their cause:
 - Keynote exports slide images tagged Display P3; colours are equal after
   conversion to sRGB.
 
-Apart from the link clicks of check 10, nothing was done by hand in Keynote's
-interface; every edit went through Keynote's scripting interface. Keynote versions other than 16.0 and machines with the decks'
+Nothing was done by hand in Keynote's interface; every edit went through
+Keynote's scripting interface. Keynote versions other than 16.0 and machines with the decks'
 fonts installed were not tried.
 
 ## Development measurements
