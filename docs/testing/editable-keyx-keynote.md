@@ -1,10 +1,254 @@
-# Editable Keynote acceptance checklist
+# Editable Keynote export: manual Keynote acceptance
 
-This checklist records observations in real Keynote 16 for the
-[Keynote export plan](../plans/2026-12-07-keyx-export.md) and
-[approved design](../specs/2026-12-07-keyx-export-design.md).
+`peitho export keyx` is only correct if real Keynote 16 opens the file and the
+result can be edited the way the guide promises. No automated check can show
+that: Apple's schema and the package checker pass files Keynote changes or
+rejects, and CI has no Keynote. This document is the manual checklist, the
+record of its last run, and (below those) the measurements made while the
+exporter was built.
+
+## When to run it
+
+Run the whole checklist before merging any change to the exporter sources:
+
+- `crates/peitho-core/src/keyx/**`
+- `crates/peitho/src/export_keyx.rs`
+- `scripts/keyx-keynote-check.sh` and `scripts/keyx-keynote-check.swift`
+- the sources of the pipeline shared with the PowerPoint export:
+  `crates/peitho-core/src/pptx/**` except the three files below,
+  `packages/peitho-present/src/pptx*.ts`,
+  `crates/peitho-core/src/pptx_measure_bootstrap.js`,
+  `crates/peitho-core/src/image_orientation.rs` and `crates/peitho/src/cdp/**`
+
+A change to that last group needs this checklist and the PowerPoint one
+(`editable-pptx-powerpoint.md`). Three files of the PowerPoint set only format
+pptx XML or support its tests and cannot change a `.keyx`; they are outside
+this document's hash (author decision 2026-12-10: leave out the files only the
+PowerPoint export uses): `pptx/slide.rs`, `pptx/master.rs` and
+`pptx/test_support.rs`. `pptx/links.rs` stays in: the Keynote export classifies
+and encodes every link through it. `pptx/package.rs`, `pptx/layout.rs` and
+`pptx/mod.rs` are mostly pptx-only too but hold types and the pipeline entry
+the Keynote export uses; they stay in the hash until Issue #852 splits them.
+
+`cargo test -p peitho --test keyx_keynote_attestation` hashes those files and
+compares the result with the line below. A change to any of them fails the
+test until someone reruns this checklist on a Mac with Keynote 16, replaces
+the record, and only then replaces the hash. Never update the hash without
+rerunning. The acceptance tooling (`scripts/keyx-acceptance/`) and shared
+files that also affect the export (`render.rs`, `labels.rs`) are deliberately
+outside the hash; use judgement there.
+
+Exporter source hash: `sha256:34e46fd6d09a650481b5c71a9e23ec10fb02bfce62cb3558cb4c9e0556dea0dc`
+
+(When pasting command output into this file, indent it or leave that line out:
+the test requires exactly one such line.)
+
+## How to run it
+
+The run is scripted; `scripts/keyx-acceptance/README.md` describes every
+stage. It needs macOS with a visible, unlocked desktop, Keynote 16, Chrome,
+and a terminal that is already allowed to control Keynote and has the
+Accessibility permission `scripts/keyx-keynote-check.sh` needs. The scripts
+bring Keynote to the front, open only scratch copies whose names start with
+`peitho-acc`, close them without saving, and never quit Keynote. Do not work
+in Keynote while they run.
+
+1. Build the binary from the sources under test and export the 25 packages
+   (the 20 of the fixture matrix, the links/page-number/notes deck in both
+   modes, and three hand-written decks for pictures, lists and code boxes):
+
+       cargo build -p peitho
+       scripts/keyx-acceptance/build.py /private/tmp/peitho-keyx-acceptance "$PWD/target/debug/peitho"
+
+   Every export must exit 0. Keep the `.log` files: their `note:` and
+   `warning:` lines are compared with what Keynote shows.
+
+2. Run the stages:
+
+       scripts/keyx-acceptance/keynote.sh /private/tmp/peitho-keyx-acceptance "$PWD/target/debug/peitho" \
+         compare c1 c5 mixed pictures lists codebox numbers links
+
+   The command exits 1 when any stage reports a non-zero status. A `compare`
+   status of 3 (Keynote showed warnings) counts, so on a machine without the
+   decks' fonts it exits 1 and `compare-status.txt` says which packages.
+
+3. Look at the results. The scripts operate Keynote and write down what it
+   reports. Every stage fails when Keynote reports an error or a document or package
+   is missing. Two stages also check their own results: `c1` fails when an edited title or a
+   slide count does not read back, `links` fails when the PDF's targets differ from
+   the package's. Every other check is decided by a person:
+
+   - `compare-status.txt` and `check-<name>.txt`: the open result and
+     Keynote's own warnings for every package (status 0, or 3 with only
+     missing-font warnings on a machine without the deck's fonts);
+   - every `check/<name>/compare-NN.png` (browser left, Keynote right) at
+     full size, against that package's `.log`;
+   - the stage logs (`stage-c1.log`, `stage-c5.log`, `stage-mixed.log`,
+     `stage-pictures.log`, `stage-lists.log`, `stage-codebox.log`,
+     `stage-numbers.log`, `stage-links.log`) and the slide images each stage
+     exported under `run/`.
+
+4. Click one HTTP(S) link, one `mailto:` link and the `tel:` link of
+   `links-numbers-notes-final` in Keynote by hand and note what opens. This is
+   the one step the scripts do not do.
+5. Write the record: do every item of "Required checks", give every record
+   row the number of the check it answers, and write what actually happened,
+   including anything unexpected. Do not copy the previous results. An item
+   that could not be done is written as not done, with the reason, and leaves
+   the acceptance incomplete: the hash is then written only if the author
+   decides so, and the record says that and names the issue that tracks the
+   item.
+6. Record the versions (`sw_vers -productVersion`; `defaults read
+   "/Applications/Keynote Creator Studio.app/Contents/Info"
+   CFBundleShortVersionString`), the package hashes (`shasum -a 256 *.keyx`),
+   and the hash the attestation test prints when it fails. PDFs are not
+   hashed: Chrome's reference PDF and Keynote's exported PDF both differ from
+   run to run for the same package.
+
+## Required checks
+
+This list is the checklist itself. It stays when the record below is
+rewritten; add to it when the exporter gains something a recipient can see.
+
+1. Every package opens, is edited, is saved as a `.key`, closes and reopens
+   with the edit in place.
+2. Keynote's warnings and every export diagnostic are reconciled with every
+   slide at full size: each `note:` names something that is visibly a
+   picture, plain text or background, and nothing differs from the browser
+   that no diagnostic or known limit explains.
+3. Title and body geometry and inherited style follow an edit of their slide
+   layout; a slide that carries its own geometry or style keeps it.
+4. Tagged text and image placeholders follow their slide layout.
+5. A new slide from **every layout of every package** has the layout's
+   placeholders, styles and background.
+6. A table cell can be edited, and the table's sizes, strokes and fills match
+   the browser.
+7. A picture can be replaced and keeps its frame, crop and corner radius; an
+   image with an EXIF orientation (JPEG and PNG) is upright.
+8. Page numbers: hidden where the deck hides them; in final mode the bare
+   number follows the slide's position; a decorated number and every number
+   of a steps deck are literal and stay logical after slides are added or
+   moved.
+9. Bullet and numbered lists continue and restart correctly when items are
+   added in Keynote, including after a nested list and in a list that starts
+   at another number.
+10. Link targets are inspected (they equal the package's targets, string for
+    string) and one link of each scheme is clicked.
+11. Speaker notes are present only where authored and repeat on step copies.
+12. Every final and steps comparison is viewed, including pictures of
+    rasterized content; draft and `present_only` slides are absent.
+13. A code block's bordered box is a shape of its own, with and without a
+    `title`: it moves without the code text, and a rounded CSS box has
+    rounded corners.
+
+## Record of the last run
+
+- Date: 2026-12-10. Operator: Claude Code through the scripts in
+  `scripts/keyx-acceptance/`; every image and log named below was looked at.
+- **Open item:** the link clicks of check 10 were not done. They need a
+  person at the machine and the author was away. By the author's instruction
+  (2026-12-10) the run was recorded and the hash written with this item open;
+  Issue #900 tracks it. Every other check was done.
+- macOS 27.2.1, Keynote 16.0 (Keynote Creator Studio), Japanese interface.
+  The fonts Inter and JetBrains Mono are not installed on this machine.
+- Sources: the branch of Issue #851 with `main` at the merge of Issue #898
+  (the list-start fix). Exporter source hash at the run:
+  `34e46fd6d09a650481b5c71a9e23ec10fb02bfce62cb3558cb4c9e0556dea0dc`.
+- This is the second full run. The first one (same day, before Issue #898)
+  found one defect, check 9: numbered items kept their exported numbers when
+  a list was edited. It was fixed in Issue #898 and every check below was
+  repeated on packages exported after the fix.
+- After review of the tooling (the `c1` and `links` stages now check their
+  own results, the `mixed` stage also changes the layout's title font, stage
+  logs got their own names) every stage was run again with the committed
+  scripts. The 25 packages, all 101 comparison images, the 101 Keynote slide
+  images behind them, the other stages' images and the logs of `c5`,
+  `pictures`, `lists`, `codebox`, `numbers` and `links` were identical to the
+  run that had been viewed in full. The `c1` and `mixed` logs, which changed
+  with the scripts, were read again, and the six `mixed` images after the
+  layout edit were viewed again (titles in Courier).
+
+Packages (SHA-256; a deck whose final and steps packages are equal has no
+reveal steps):
+
+| Package | SHA-256 |
+| --- | --- |
+| `cards-final.keyx` | `21b11eb46c4346929780427eb1d9cfd88c9f80f769a616e82dc88e554053a02d` |
+| `cards-steps.keyx` | `21b11eb46c4346929780427eb1d9cfd88c9f80f769a616e82dc88e554053a02d` |
+| `code-box.keyx` | `1fb8ab496cca37850ecaf311d8b379007024f8271ad8b36705658938e39e59ed` |
+| `code-emphasis-final.keyx` | `eeb4f731e781c9ecbb8d26d76ad7b5a4f7484b538557e96d1a416aa7f7602b3d` |
+| `code-emphasis-steps.keyx` | `754085bb973fe36c16d2760ab34f7a8fb2a9f235408a6742e70c155f1fd0b017` |
+| `footnotes-final.keyx` | `b56afc15cadd20fa1e9b09b79875fdffdfde2485ef165dd0a0cd95232d145832` |
+| `footnotes-steps.keyx` | `b56afc15cadd20fa1e9b09b79875fdffdfde2485ef165dd0a0cd95232d145832` |
+| `image-showcase-final.keyx` | `8f07f8f2e2bf1dc2633546c4a0a46d40da68ff15e92e0ea17912460501e48a3b` |
+| `image-showcase-steps.keyx` | `8f07f8f2e2bf1dc2633546c4a0a46d40da68ff15e92e0ea17912460501e48a3b` |
+| `incremental-reveal-final.keyx` | `fe77cc0ee17a84093b53b167fe4114a0f5d1d284dbec495c5bd54638d3fc2149` |
+| `incremental-reveal-steps.keyx` | `4cd713724a2e34bf58953162243fd57b3485c1ea85ca6a5b390057866cbccc22` |
+| `links-numbers-notes-final.keyx` | `3006aa7e43ab3e63e270967c183ae91a29921e567cdbba4c9c3a0167d45049e2` |
+| `links-numbers-notes-steps.keyx` | `413c4ea5deec1ad6dcbb5a0a4464a35adf1b55cb19008744381195dc613e6c31` |
+| `lists.keyx` | `d17ef99264a58fe56645365c0bf7254f6af66a655bb1b25271790c65ab7ebe03` |
+| `math-final.keyx` | `76fd22b9f2097023756606c4d2982979d47035e1fe278fdd8ddd6efff61996ca` |
+| `math-steps.keyx` | `76fd22b9f2097023756606c4d2982979d47035e1fe278fdd8ddd6efff61996ca` |
+| `minimal-final.keyx` | `e947183d6a61c1e22a8607e11c4949791bf453d1d7d75fd1c2e290f56f01f9d6` |
+| `minimal-steps.keyx` | `e947183d6a61c1e22a8607e11c4949791bf453d1d7d75fd1c2e290f56f01f9d6` |
+| `mixed-final.keyx` | `19beb2092b52c74b0d2ea7a698836b952896ec74abe20369c6b7c14337c05710` |
+| `mixed-steps.keyx` | `19beb2092b52c74b0d2ea7a698836b952896ec74abe20369c6b7c14337c05710` |
+| `notes-final.keyx` | `b3b42483554012380d1038a68a752b28f7357574a90f16773b71acdcfbc4da0e` |
+| `notes-steps.keyx` | `839116575d88aa79eeb7fb99367bcfb3d04206af5dcac8ab08c7f5b2d92f1bce` |
+| `pictures.keyx` | `d406dde60aeccf944f44d6b6beb883d1b3f16f027f208d79d3f13be82ceebf99` |
+| `two-column-final.keyx` | `2f18abee1575dba8d2db7d38bcbde1326f540249d14b5e085c33a9c2bb730f12` |
+| `two-column-steps.keyx` | `2f18abee1575dba8d2db7d38bcbde1326f540249d14b5e085c33a9c2bb730f12` |
+
+All 25 exports exited 0. Their diagnostics were: the `@font-face` warning for
+Inter and JetBrains Mono on the decks that use them; "content is rasterized
+as a picture" for the math blocks, both embed cards, the two converted images
+and the mixed deck's math; "generated content remains in the background" for
+the two-column deck's four generated markers; "page-number decoration remains
+in the background" for the decorated number; plain-text notes for the
+relative, fragment and unsupported-scheme links; and "no slide fills this
+slot" for layout slots no slide uses.
+
+| Check | What was done | Result |
+| --- | --- | --- |
+| 1 | `c1`: all 25 packages opened; the title was edited, a slide added, the document saved as `.key`, closed and reopened | the stage's own checks passed for all 25: slide count +1 after the add and after reopening, and the edited title read back before saving and after reopening |
+| 2, 12 | `compare`: all 25 packages; every one of the 101 comparisons (browser PDF left, Keynote right) viewed at full size against the package's log | Keynote's warnings were only "font not found" for Inter (20 packages) and JetBrains Mono (13); the five packages without those fonts opened with status 0. Every `note:` names something that is visibly a picture, plain text or background. Differences seen, all explained below; nothing else differed. Steps decks show one slide per reveal position with emphasis and revealed items as in the PDF. The notes decks' draft and `present_only` slides are absent |
+| 3 | `mixed`: the layout's title was moved, enlarged and recoloured and its font changed to Courier, and its body moved and recoloured | slides 1 and 2 followed (title 60,36 → 100,60, 24 → 30 pt, red; body blue); the title font of all three slides followed (Helvetica, the substitute for Inter, → Courier); slide 3, which carries its own title geometry, size and colour, kept them and took only the body colour it does not override |
+| 4 | `mixed`: the layout's tagged `code` placeholder and its image were moved | the slide's code text (68,289 → 200,350) and image (69,323 → 300,400) followed; the code box shape, a separate object, stayed (see check 13) |
+| 5 | `c5`: a new slide from every layout of all 25 packages (27 layouts), items read and images viewed | every new slide has the layout's title and body placeholders, its tagged placeholders (`code`, `footnotes`, `outro`, the image), its page number where the layout has one, and its background and decoration. Tagged text placeholders show their slot name as text (known limit) |
+| 6 | `mixed`: the table read (2 × 2, widths 243.35 and 205.90, row height 24.75), one cell edited; table compared in check 2 | the cell took the new text and the table kept its size 449 × 50; sizes, strokes, header fill and bold header match the browser (the header looks lighter in the 1× comparison image; at 220 dpi the PDF's header is bold too) |
+| 7 | `pictures`: geometry read, pictures on slides 1–3 replaced, images viewed | each replaced picture kept its frame (302,216 360 × 180; 257,131 450 × 450; 369,249 225 × 113), and slide 1 kept its rounded mask; the new image fills the kept frame. The oriented JPEG and PNG are upright before replacement, as in the browser |
+| 8 | `numbers`: six packages; a slide inserted at 2 and the last slide moved to 1, images viewed | the hidden slide has no number. Final mode, bare number (`incremental-reveal-final`): 1, 2, 3, 4 by position after the move. Decorated number (`links-numbers-notes`): "Day 3 · 3" and "Day 1 · 1" stayed with their slides. Steps decks: every exported slide kept its logical number (`notes-steps` after the move: 3, 1, the new slide, 1, 2). A new slide made from the layout shows Keynote's own number for its position |
+| 9 | `lists`: an item inserted after "Second", a nested item appended, an item appended, an item inserted after "Three", an item appended after "Eight" | 1, 2, 3 (new), nested 1, 2, 3 (new), 4, 5 (new); and 3, 4 (new), 5, a paragraph, 7, 8, 9 (new). Bullets unchanged. This is the check that failed in the first run |
+| 10 | `links`: Keynote's PDF export of five packages; its link annotations compared per page with the targets in `main.json` | equal, string for string: 9, 17, 1, 1 and 0 targets. Relative, fragment and unsupported-scheme links are plain text in Keynote, as their notes say. Clicking one link of each scheme: **not done** (see the open item above; Issue #900) |
+| 11 | `numbers`: presenter notes read for every slide of six packages | notes are present only on the slides that have them, with their paragraphs; both step copies of a slide carry the same notes; slides without notes have none |
+| 13 | `codebox`: shapes read, the titled block's box moved down 120 pt, images viewed | each code slide has one shape for the box (851 × 24), with and without a title; the moved box left its code text and title in place; both boxes have rounded corners |
+
+Differences from the browser that were seen, with their cause:
+
+- Substitute fonts. Without Inter and JetBrains Mono Keynote draws Helvetica;
+  lines break at other places, code is not monospaced, and bullets are
+  smaller. Keynote reports both fonts in its warnings and the export warns
+  about both.
+- Inline-code background boxes are part of the background image, so with a
+  substitute font they no longer sit exactly behind their text (two-column
+  deck). Known limit: background decoration does not follow text.
+- Keynote exports slide images tagged Display P3; colours are equal after
+  conversion to sRGB.
+
+Not done in this run: the link clicks of check 10 (Issue #900). Nothing was
+edited by hand in Keynote's interface; every edit went through Keynote's
+scripting interface. Keynote versions other than 16.0 and machines with the decks'
+fonts installed were not tried.
+
+## Development measurements
+
+The sections below are the procedures and records of the measurements made
+while the exporter was built (plan Tasks 1–16 and Issues #867 and #898). They
+are history: they are not rerun for an acceptance run, and their package
+hashes are of the fixtures of their day.
+
 Package and reference tests do not establish that Keynote opens or renders a
-package correctly. Complete Task 1's manual check before starting Task 2.
+package correctly; each task below was accepted only after its measurement.
 
 ## Task 1: generate and open the minimal package
 

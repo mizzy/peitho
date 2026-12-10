@@ -104,6 +104,7 @@ To use a phone as a persistent remote, run `peitho present --host`. Peitho picks
 ```sh
 peitho export pdf -o deck.pdf                     # print-quality PDF
 peitho export pptx -o deck.pptx                   # PowerPoint file with editable text
+peitho export keyx -o deck.keyx                   # Keynote 16 file with editable text
 peitho export html                                # every slide on one scrollable page, in html/
 peitho publish -- aws s3 sync dist/ s3://bucket/  # inspect dist/, then hand off to your deploy command
 ```
@@ -372,6 +373,9 @@ peitho export pdf -o deck.pdf
 
 # Export an editable PowerPoint file (text, tables, images, and notes stay editable; needs Chrome)
 peitho export pptx -o deck.pptx
+
+# Export an editable Keynote 16 file the same way (needs Chrome)
+peitho export keyx -o deck.keyx
 
 # A deck with a non-default name is passed explicitly
 peitho build slides.md
