@@ -4249,6 +4249,33 @@ fn with_pptx_capture<T, C: PptxCaptureClient>(
     T,
     Option<peitho_core::pptx::capture::PreMeasurementDiagnostic>,
 )> {
+    with_pptx_capture_error_handler(
+        client,
+        url,
+        artifacts,
+        options,
+        measurement_ready,
+        use_capture,
+        pptx_error_with_network_diagnostic,
+    )
+}
+
+// Share the capture flow while each driver renders the typed network fact once.
+fn with_pptx_capture_error_handler<T, C: PptxCaptureClient>(
+    client: &mut C,
+    url: &str,
+    artifacts: &BuildArtifacts,
+    options: PptxCaptureOptions,
+    measurement_ready: impl FnOnce(&str) -> miette::Result<()>,
+    use_capture: impl FnOnce(&str, &peitho_core::pptx::capture::PlannedCapture<'_>) -> miette::Result<T>,
+    capture_error: impl FnOnce(
+        miette::Report,
+        Option<&peitho_core::pptx::capture::PreMeasurementDiagnostic>,
+    ) -> miette::Report,
+) -> miette::Result<(
+    T,
+    Option<peitho_core::pptx::capture::PreMeasurementDiagnostic>,
+)> {
     use peitho_core::pptx::{
         capture::CapturePlan,
         measure::{validate_measurement, PptxMeasurement},
@@ -4275,7 +4302,7 @@ fn with_pptx_capture<T, C: PptxCaptureClient>(
             let captured = client.capture(plan, operation_timeout, background_mode)?;
             use_capture(&json, &captured)
         })
-        .map_err(|error| pptx_error_with_network_diagnostic(error, network_diagnostic.as_ref()))?;
+        .map_err(|error| capture_error(error, network_diagnostic.as_ref()))?;
     Ok((result, network_diagnostic))
 }
 
@@ -4393,6 +4420,7 @@ enum CdpExportKind {
     Pdf,
     Og,
     Pptx,
+    Keyx,
 }
 
 impl CdpExportKind {
@@ -4401,6 +4429,7 @@ impl CdpExportKind {
             Self::Pdf => "PDF",
             Self::Og => "OG PNG",
             Self::Pptx => "PPTX",
+            Self::Keyx => "Keynote",
         }
     }
 
@@ -4409,6 +4438,7 @@ impl CdpExportKind {
             Self::Pdf => "ordered PDF printing",
             Self::Og => "ordered OG PNG capture",
             Self::Pptx => "ordered PPTX capture",
+            Self::Keyx => "ordered Keynote capture",
         }
     }
 
@@ -4417,6 +4447,7 @@ impl CdpExportKind {
             Self::Pdf => "inspect pdf.html in the kept workspace",
             Self::Og => "check the selected slide for layout script errors and fonts or images that failed to load",
             Self::Pptx => "inspect pptx-measure.html and assets in the kept workspace",
+            Self::Keyx => "inspect pptx-measure.html and assets in the kept workspace for Keynote export",
         }
     }
 }

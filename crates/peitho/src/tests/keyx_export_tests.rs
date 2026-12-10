@@ -1,5 +1,7 @@
 use super::*;
-use crate::{render_diagnostic, BuildInput, Cli, Command, ExportCommand, PptxMeasurementReady};
+use crate::{
+    cdp, render_diagnostic, BuildInput, Cli, Command, ExportCommand, PptxMeasurementReady,
+};
 use clap::Parser;
 use peitho_core::{
     keyx::{KeyxDiagnostic, KeyxOutput},
@@ -18,11 +20,11 @@ use std::{cell::Cell, cell::RefCell, fs, io};
 mod measurement_fixture;
 use measurement_fixture as m;
 
-fn assert_keynote(text: &str) {
-    for forbidden in ["powerpoint", "pptx"] {
-        assert!(!text.to_ascii_lowercase().contains(forbidden), "{text}");
-    }
-}
+const IN_FLIGHT_URL: &str = "https://example.test/pptx/PowerPoint-deck.pptx?next=export-to-pptx";
+const CAPTURE_MESSAGE: &str =
+    "PPTX capture sentinel: layout script rejected export-to-pptx.pptx (PowerPoint)";
+const CAPTURE_HELP: &str =
+    "PPTX capture help sentinel: inspect pptx-measure.html; PowerPoint script help";
 
 struct FakeClient {
     measurement: Option<miette::Result<String>>,
@@ -58,7 +60,7 @@ impl PptxCaptureClient for FakeClient {
             measurement: self.measurement.take().unwrap(),
             outcome: cdp::NetworkIdleOutcome::TimedOut {
                 budget: cdp::PPTX_MEASUREMENT_PAGE_TIMEOUT,
-                in_flight_urls: vec!["https://example.test/pending".into()],
+                in_flight_urls: vec![IN_FLIGHT_URL.into()],
             },
         })
     }
@@ -78,10 +80,7 @@ impl PptxCaptureClient for FakeClient {
         assert_eq!(timeout, CHROME_ONE_SHOT_TIMEOUT);
         self.captured_mode = Some(mode);
         if self.capture_fails {
-            return Err(miette::miette!(
-                help = "PPTX capture help sentinel",
-                "PPTX capture sentinel"
-            ));
+            return Err(miette::miette!(help = CAPTURE_HELP, "{CAPTURE_MESSAGE}"));
         }
         let results = m::capture_results_with(
             &plan,
@@ -190,7 +189,6 @@ fn keyx_refuses_input_overlap_and_symlink_aliases_before_emission_or_chrome() {
         let report = render_diagnostic(&error);
         assert!(report.contains("overlaps build input"), "{report}");
         assert!(!report.contains("workspace kept"), "{report}");
-        assert_keynote(&report);
     }
     assert_eq!(fs::read(deck).unwrap(), source);
 }
@@ -204,7 +202,7 @@ fn image_fixture(workspace: &Path) -> (BuildArtifacts, String, peitho_core::Reso
     let artifacts = BuildArtifacts {
         combined_source: String::new(),
         slide_count: 1,
-        rendered: m::render("# intro\n\n![PNG](native.png)\n"),
+        rendered: m::render("# export-to-pptx\n\n![PNG](native.png)\n"),
         manifest_json: String::new(),
         slide_sources_json: String::new(),
         image_assets: vec![peitho_core::ResolvedImageAsset {
@@ -214,7 +212,7 @@ fn image_fixture(workspace: &Path) -> (BuildArtifacts, String, peitho_core::Reso
         fonts_source: None,
         input_paths: vec![],
     };
-    let mut page = m::page("intro", 0, vec![], vec![]);
+    let mut page = m::page("export-to-pptx", 0, vec![], vec![]);
     page["slots"][3] = m::slot(
         "image",
         vec![m::fragment(
@@ -235,13 +233,17 @@ fn image_fixture(workspace: &Path) -> (BuildArtifacts, String, peitho_core::Reso
 fn keyx_network_note_survives_each_failure_once_and_output_is_preserved() {
     for phase in [
         "measurement",
+        "layout-script",
         "validation",
         "capture",
         "build",
         "emission",
         "write",
     ] {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tempfile::Builder::new()
+            .prefix("workspace-pptx-PowerPoint-")
+            .tempdir()
+            .unwrap();
         let path = tmp.path().to_path_buf();
         fs::create_dir(path.join("assets")).unwrap();
         let (artifacts, mut json, image) = image_fixture(&path);
@@ -268,16 +270,44 @@ fn keyx_network_note_survives_each_failure_once_and_output_is_preserved() {
             cdp::decode_pptx_measurement(&serde_json::json!({"exceptionDetails":{"exception":{
                 "className":"PptxPageUnsettledError", "description":"PptxPageUnsettledError: measurement sentinel"
             }}}))
+        } else if phase == "layout-script" {
+            cdp::decode_pptx_measurement(&serde_json::json!({"exceptionDetails":{"exception":{
+                "className":"Error", "description":"Error: PowerPoint layout script rejected export-to-pptx.pptx"
+            }}}))
         } else {
             Ok(json)
         };
+        let shared_error = measurement
+            .as_ref()
+            .err()
+            .map(|error| (error.to_string(), diagnostics::report_help(error)));
         let mut client = FakeClient {
             measurement: Some(measurement),
             capture_fails: phase == "capture",
             captured_mode: None,
         };
-        let out_path = path.join("out.keyx");
-        let out = OutputFile::new(&out_path, &[]).unwrap();
+        let out_path = path.join("out-pptx-PowerPoint.keyx");
+        let cli = Cli::try_parse_from([
+            "peitho",
+            "export",
+            "keyx",
+            "deck-pptx-PowerPoint.md",
+            "-o",
+            out_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        let Command::Export {
+            command:
+                ExportCommand::Keyx {
+                    out: Some(selected),
+                    ..
+                },
+        } = cli.command
+        else {
+            panic!("wrong output arguments")
+        };
+        assert_eq!(selected, out_path);
+        let out = OutputFile::new(&selected, &[]).unwrap();
         if phase == "write" {
             fs::create_dir(&out_path).unwrap();
         } else {
@@ -304,12 +334,11 @@ fn keyx_network_note_survives_each_failure_once_and_output_is_preserved() {
         .unwrap_err();
         assert!(shutdown.get());
         let report = render_diagnostic(&error);
-        assert_keynote(&report);
         let note = peitho::labels::render_keyx_diagnostic(
             &KeyxDiagnostic::Shared(
                 PreMeasurementDiagnostic::NetworkIdleTimeout {
                     budget: cdp::PPTX_MEASUREMENT_PAGE_TIMEOUT,
-                    in_flight_urls: vec!["https://example.test/pending".into()],
+                    in_flight_urls: vec![IN_FLIGHT_URL.into()],
                 }
                 .into(),
             ),
@@ -317,9 +346,37 @@ fn keyx_network_note_survives_each_failure_once_and_output_is_preserved() {
         );
         assert_eq!(report.matches(&note).count(), 1, "{phase}: {report}");
         assert_eq!(report.matches("workspace kept at").count(), 1, "{report}");
+        assert!(
+            report.contains(&format!("workspace kept at {}", path.display())),
+            "{report}"
+        );
+        if let Some((message, help)) = shared_error {
+            assert_eq!(error.to_string(), message);
+            let help = match help {
+                Some(inner) => format!("{inner}\n{note}"),
+                None => note.clone(),
+            };
+            assert_eq!(
+                diagnostics::report_help(&error).unwrap(),
+                format!("{help}\nworkspace kept at {}", path.display())
+            );
+        }
+        if phase == "capture" {
+            assert_eq!(error.to_string(), CAPTURE_MESSAGE);
+            assert_eq!(
+                diagnostics::report_help(&error).unwrap(),
+                format!(
+                    "{CAPTURE_HELP}\n{note}\nworkspace kept at {}",
+                    path.display()
+                )
+            );
+        }
         if phase == "write" {
             assert!(
-                report.contains("failed to write Keynote output"),
+                error.to_string().starts_with(&format!(
+                    "Keynote export failed\ncaused by: failed to write Keynote output at {}: ",
+                    out_path.display()
+                )),
                 "{report}"
             );
         } else {
@@ -333,17 +390,28 @@ fn keyx_network_note_survives_each_failure_once_and_output_is_preserved() {
             );
         }
         if phase == "emission" {
+            let build_error = error
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<KeyxBuildDiagnostic>())
+                .expect("the typed Keynote build error must remain inspectable");
             assert!(
-                error
-                    .chain()
-                    .any(|cause| cause.is::<keyx::KeyxBuildError>()),
-                "{report}"
+                matches!(&build_error.0, keyx::KeyxBuildError::UnsupportedContent {
+                location: MeasurementLocation::Fragment { key, .. }, ..
+            } if key.as_str() == "export-to-pptx"),
+                "{build_error:?}"
+            );
+            assert_eq!(
+                error.to_string(),
+                format!("Keynote export failed\ncaused by: {build_error}")
             );
             assert!(
                 report.contains("border widths from 0.25 pt to 100 pt"),
                 "{report}"
             );
-            assert!(report.contains("fragment 'title:0'"), "{report}");
+            assert!(
+                report.contains("slide 'export-to-pptx' step 0, slot 'title', fragment 'title:0'"),
+                "{report}"
+            );
         }
         if phase == "build" || phase == "emission" {
             assert!(!report.contains("Chrome"), "{report}");
@@ -450,7 +518,9 @@ fn keyx_build_reads_only_emitted_resolved_assets_and_merges_the_network_note() {
         )
         .unwrap_err();
         assert_eq!(fs::read(out.path()).unwrap(), before);
-        assert_keynote(&render_diagnostic(&error));
+        assert!(error
+            .to_string()
+            .starts_with("Keynote export failed\ncaused by: "));
         assert!(error.chain().any(|cause| cause.is::<io::Error>()));
     }
 }
@@ -462,14 +532,14 @@ fn diagnostic_output() -> KeyxOutput {
             KeyxDiagnostic::Shared(
                 PreMeasurementDiagnostic::NetworkIdleTimeout {
                     budget: Duration::from_secs(20),
-                    in_flight_urls: vec![],
+                    in_flight_urls: vec![IN_FLIGHT_URL.into()],
                 }
                 .into(),
             ),
             KeyxDiagnostic::Shared(CaptureDiagnostic {
                 location: MeasurementLocation::Deck,
                 kind: DiagnosticKind::CustomFont {
-                    family: "Example".into(),
+                    family: "Example pptx PowerPoint".into(),
                 },
             }),
         ],
@@ -519,7 +589,17 @@ fn keyx_diagnostics_are_printed_once_and_flushed_before_write() {
         )
         .unwrap();
         assert_eq!(writes.get(), 1);
-        assert_keynote(&expected);
+        // Successful diagnostics use Keynote wording while preserving user data.
+        assert!(expected.contains("Example pptx PowerPoint"), "{expected}");
+        assert!(expected.contains(IN_FLIGHT_URL), "{expected}");
+        for part in expected
+            .split(IN_FLIGHT_URL)
+            .flat_map(|part| part.split("Example pptx PowerPoint"))
+        {
+            for forbidden in ["powerpoint", "pptx"] {
+                assert!(!part.to_ascii_lowercase().contains(forbidden), "{expected}");
+            }
+        }
         assert_eq!(expected.matches("network activity did not stop").count(), 1);
     }
 }
@@ -570,23 +650,60 @@ fn keyx_sink_and_flush_failures_prevent_writing_and_write_errors_propagate() {
 fn keyx_shared_runner_retains_stderr_and_uses_keynote_failure_help() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().to_path_buf();
+    let (artifacts, _, _) = image_fixture(&path);
+    let out = OutputFile::new(&path.join("out.keyx"), &[]).unwrap();
     let error = crate::with_kept_workspace(tmp, |workspace| {
-        crate::run_chrome_cdp_with_timeout(
+        run_chrome_export_with_timeout(
             Path::new("/bin/sh"),
             workspace,
+            &artifacts,
+            &out,
             Duration::from_secs(2),
-            crate::CdpExportKind::Pptx,
-            |_, _| -> miette::Result<()> { panic!("shell is not Chrome") },
         )
-        .map_err(keynote_error)
     })
     .unwrap_err();
     let report = render_diagnostic(&error);
-    assert_keynote(&report);
-    assert!(report.contains("Chrome Keynote export failed"), "{report}");
-    assert!(report.contains("the measurement document"), "{report}");
+    assert!(
+        error
+            .to_string()
+            .starts_with("Chrome Keynote export failed\ncaused by: Chrome exited with status "),
+        "{report}"
+    );
+    assert!(
+        report.contains(
+            "inspect pptx-measure.html and assets in the kept workspace for Keynote export"
+        ),
+        "{report}"
+    );
     assert!(report.contains("chrome-stderr.log"), "{report}");
     assert!(path.join("chrome-stderr.log").is_file());
     assert!(!fs::read(path.join("chrome-stderr.log")).unwrap().is_empty());
     fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn keyx_chrome_spawn_error_uses_keynote_operation_and_preserves_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let chrome = dir.path().join("missing-pptx-PowerPoint-chrome");
+    let (artifacts, _, _) = image_fixture(dir.path());
+    let out = OutputFile::new(&dir.path().join("out.keyx"), &[]).unwrap();
+    let error = run_chrome_export_with_timeout(
+        &chrome,
+        KeptWorkspace::for_test(dir.path()),
+        &artifacts,
+        &out,
+        Duration::from_secs(2),
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().starts_with(&format!(
+            "failed to run Chrome at {} for ordered Keynote capture\ncaused by: ",
+            chrome.display()
+        )),
+        "{error}"
+    );
+    assert_eq!(
+        diagnostics::report_help(&error).as_deref(),
+        Some("install Google Chrome or set PEITHO_CHROME_PATH=<absolute-path>")
+    );
 }

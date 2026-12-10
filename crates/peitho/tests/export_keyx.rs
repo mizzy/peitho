@@ -21,33 +21,25 @@ use keyx_package::KeyxPackage;
 
 mod util;
 
-fn assert_keynote_wording(text: &str) {
-    let lower = text.to_ascii_lowercase();
-    for forbidden in ["powerpoint", "pptx"] {
-        assert!(!lower.contains(forbidden), "{text}");
-    }
-}
-
 #[test]
 fn export_keyx_cli_contract() {
     use assert_cmd::Command;
     use predicates::prelude::*;
 
-    let help = Command::cargo_bin("peitho")
+    Command::cargo_bin("peitho")
         .unwrap()
         .args(["export", "keyx", "--help"])
         .assert()
         .success()
+        .stdout(predicate::str::starts_with(
+            "Export an editable Keynote presentation\n",
+        ))
         .stdout(predicate::str::contains(
             "Usage: peitho export keyx [OPTIONS] [INPUT]",
         ))
         .stdout(predicate::str::contains("[default: deck.md]"))
         .stdout(predicate::str::contains("-o, --out <OUT>"))
-        .stdout(predicate::str::contains("<INPUT stem>.keyx"))
-        .get_output()
-        .stdout
-        .clone();
-    assert_keynote_wording(&String::from_utf8(help).unwrap());
+        .stdout(predicate::str::contains("<INPUT stem>.keyx"));
     for flag in [
         "--scale",
         "--format",
@@ -56,13 +48,12 @@ fn export_keyx_cli_contract() {
         "--og-slide",
         "--base-url",
     ] {
-        let result = Command::cargo_bin("peitho")
+        Command::cargo_bin("peitho")
             .unwrap()
             .args(["export", "keyx", flag, "value"])
             .assert()
             .failure()
             .stderr(predicate::str::contains("unexpected argument"));
-        assert_keynote_wording(&String::from_utf8_lossy(&result.get_output().stderr));
     }
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -70,7 +61,7 @@ fn export_keyx_cli_contract() {
         "---\nkeyx: true\n---\n# Source\n",
     )
     .unwrap();
-    let result = Command::cargo_bin("peitho")
+    Command::cargo_bin("peitho")
         .unwrap()
         .current_dir(dir.path())
         .env("PEITHO_CHROME_PATH", dir.path().join("missing-chrome"))
@@ -78,7 +69,6 @@ fn export_keyx_cli_contract() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("unknown field `keyx`"));
-    assert_keynote_wording(&String::from_utf8_lossy(&result.get_output().stderr));
     assert!(!dir.path().join("deck.keyx").exists());
 
     #[cfg(unix)]
@@ -109,7 +99,7 @@ fn export_keyx_cli_contract() {
             fs::write(dir.path().join(input), "# Source\n").unwrap();
             symlink(dir.path().join(input), dir.path().join(output)).unwrap();
             let fake = util::fake_chrome(dir.path());
-            let result = Command::cargo_bin("peitho")
+            Command::cargo_bin("peitho")
                 .unwrap()
                 .current_dir(dir.path())
                 .env("PEITHO_CHROME_PATH", fake)
@@ -118,7 +108,6 @@ fn export_keyx_cli_contract() {
                 .assert()
                 .failure()
                 .stderr(predicate::str::contains("overlaps build input"));
-            assert_keynote_wording(&String::from_utf8_lossy(&result.get_output().stderr));
             assert!(!dir.path().join("chrome-started").exists());
         }
         let dir = tempfile::tempdir().unwrap();
@@ -128,6 +117,7 @@ fn export_keyx_cli_contract() {
         Command::cargo_bin("peitho")
             .unwrap()
             .current_dir(dir.path())
+            .env("PEITHO_CHROME_PATH", dir.path().join("missing-chrome"))
             .args(["export", "keyx"])
             .arg(&input)
             .assert()
@@ -145,6 +135,73 @@ fn export_keyx_cli_contract() {
         .stdout(predicate::str::contains("<INPUT stem>.pptx"));
 }
 
+#[test]
+fn export_keyx_preserves_user_fields_slide_keys_and_paths() {
+    use assert_cmd::Command;
+    use std::fs;
+
+    let dir = tempfile::Builder::new()
+        .prefix("keyx-pptx-PowerPoint-")
+        .tempdir()
+        .unwrap();
+    let input = dir.path().join("deck-pptx-PowerPoint.md");
+    let output = dir.path().join("out-pptx-PowerPoint.keyx");
+    let run = |input: &std::path::Path, output: &std::path::Path| {
+        let result = Command::cargo_bin("peitho")
+            .unwrap()
+            .current_dir(dir.path())
+            .env("PEITHO_CHROME_PATH", dir.path().join("missing-chrome"))
+            .env("NO_COLOR", "1")
+            .args(["export", "keyx"])
+            .arg(input)
+            .arg("-o")
+            .arg(output)
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert!(result.stdout.is_empty());
+        assert!(!output.exists() || output == input);
+        String::from_utf8(result.stderr).unwrap()
+    };
+
+    fs::write(&input, "---\npptx: true\n---\n# Source\n").unwrap();
+    let error = run(&input, &output);
+    assert!(error.contains("unknown field `pptx`"), "{error}");
+    assert!(
+        error.starts_with(
+            "error: deck-pptx-PowerPoint.md:2: invalid deck frontmatter: unknown field `pptx`,"
+        ),
+        "{error}"
+    );
+
+    fs::write(
+        &input,
+        "<!-- {\"key\":\"export-to-pptx\",\"layout\":\"missing-pptx-layout\"} -->\n# Source\n",
+    )
+    .unwrap();
+    let error = run(&input, &output);
+    assert_eq!(error, "error: slide 1 ('export-to-pptx'), line 1: unknown layout 'missing-pptx-layout'\n help: use one of: title-body-code\n");
+
+    let missing = dir.path().join("missing-pptx-PowerPoint.md");
+    let error = run(&missing, &output);
+    assert!(
+        error.starts_with(&format!("error: failed to read {}\n", missing.display())),
+        "{error}"
+    );
+
+    fs::write(&input, "# Source\n").unwrap();
+    let error = run(&input, &input);
+    assert!(
+        error.starts_with(&format!(
+            "error: output file {} overlaps build input {}\n",
+            input.display(),
+            input.display()
+        )),
+        "{error}"
+    );
+    assert_eq!(fs::read_to_string(&input).unwrap(), "# Source\n");
+}
+
 #[cfg(unix)]
 #[test]
 fn export_keyx_import_warnings_use_the_shared_seam_and_preserve_pptx_bytes() {
@@ -152,26 +209,53 @@ fn export_keyx_import_warnings_use_the_shared_seam_and_preserve_pptx_bytes() {
     use std::fs;
 
     for (url, explanation) in [
-        ("missing.css", "which is not a file in the output; browsers ignore it and PPTX export skips it"),
-        ("../outside.css", "which points outside the output; it loads only where that path is served, and PPTX export skips it"),
+        (
+            "missing.css",
+            "which is not a file in the output; browsers ignore it and",
+        ),
+        (
+            "../outside.css",
+            "which points outside the output; it loads only where that path is served, and",
+        ),
     ] {
         for format in ["keyx", "pptx"] {
             let dir = tempfile::tempdir().unwrap();
             fs::write(dir.path().join("deck.md"), "# Source\n").unwrap();
             fs::create_dir(dir.path().join("css")).unwrap();
-            fs::write(dir.path().join("css/theme.css"), format!("@import url('{url}');\n")).unwrap();
+            fs::write(
+                dir.path().join("css/theme.css"),
+                format!("@import url('{url}');\n"),
+            )
+            .unwrap();
             let chrome = util::fake_chrome(dir.path());
-            let result = Command::cargo_bin("peitho").unwrap().current_dir(dir.path())
-                .env("NO_COLOR", "1").env("PEITHO_CHROME_PATH", chrome)
-                .args(["export", format]).output().unwrap();
+            let result = Command::cargo_bin("peitho")
+                .unwrap()
+                .current_dir(dir.path())
+                .env("NO_COLOR", "1")
+                .env("PEITHO_CHROME_PATH", chrome)
+                .args(["export", format])
+                .output()
+                .unwrap();
             let stderr = String::from_utf8_lossy(&result.stderr);
             util::remove_retained_workspace_if_failed(&result);
             assert!(!result.status.success());
-            let expected = format!("warning: theme.css imports {url:?}, {explanation}");
-            let expected = if format == "keyx" { expected.replace("PPTX", "Keynote") } else { expected };
-            assert_eq!(stderr.lines().filter(|line| line.starts_with("warning:")).collect::<Vec<_>>(), [expected]);
-            assert_eq!(stderr.matches("relative @import URLs resolve against the output root").count(), 1);
-            if format == "keyx" { assert_keynote_wording(&stderr); }
+            let label = if format == "keyx" { "Keynote" } else { "PPTX" };
+            let expected = format!(
+                "warning: theme.css imports {url:?}, {explanation} {label} export skips it"
+            );
+            assert_eq!(
+                stderr
+                    .lines()
+                    .filter(|line| line.starts_with("warning:"))
+                    .collect::<Vec<_>>(),
+                [expected]
+            );
+            assert_eq!(
+                stderr
+                    .matches("relative @import URLs resolve against the output root")
+                    .count(),
+                1
+            );
         }
     }
 }
@@ -314,31 +398,19 @@ fn keyx_schema_export_fixture_matrix() -> Result<(), Box<dyn Error>> {
                 )?;
             }
             util::remove_retained_workspace_if_failed(&result);
-            assert_keynote_wording(&stdout);
-            assert_keynote_wording(&stderr);
             if !result.status.success() {
-                if let Some(message) = cli_fixtures::accepted_located_error(&stderr) {
-                    eprintln!("Keynote matrix: {context}: accepted located error: {message}");
-                } else {
-                    eprintln!("Keynote matrix: {context}: FAILED: {stderr}");
-                    failures.push(format!("{context}: {stderr}"));
-                }
+                eprintln!("Keynote matrix: {context}: FAILED: {stderr}");
+                failures.push(format!("{context}: {stderr}"));
                 continue;
             }
             let bytes = fs::read(dir.path().join(output))?;
             fixtures::retain(&format!("{context}.keyx"), &bytes)?;
             let checked = KeyxPackage::read(&bytes).and_then(|package| {
                 package.validate_emitted_with_picture_slot(&schemas, image_slot.as_deref())?;
-                let printed_counts: Vec<_> = stdout
-                    .lines()
-                    .filter_map(|line| line.strip_prefix("exported "))
-                    .filter_map(|line| line.split_once(" slide(s) to "))
-                    .map(|(count, _)| count.parse::<usize>())
-                    .collect::<Result<_, _>>()?;
                 assert_eq!(
-                    printed_counts,
-                    [package.slide_count()],
-                    "{context}: printed slide count must match main.json"
+                    stdout,
+                    format!("exported {} slide(s) to {output}\n", package.slide_count()),
+                    "{context}"
                 );
                 Ok(())
             });

@@ -119,15 +119,3 @@ fn seed_card_caches(root: &Path) {
         .unwrap();
     }
 }
-
-pub fn accepted_located_error(stderr: &str) -> Option<&str> {
-    stderr.lines().find(|line| {
-        let located = line.contains("slide '") && line.contains("slot '") && line.contains("fragment '");
-        let stroke = line.contains("border cannot be written to Keynote: its file format accepts border widths from 0.25 pt to 100 pt; change the border width in the layout CSS");
-        let animation = line.contains("an animated image that is cropped or has rounded corners cannot be written to Keynote: a Keynote movie has no mask");
-        let separator = ["000A", "000D", "000B", "000C", "0085", "2028", "2029"].iter().any(|code| {
-            line.contains(&format!("text contains U+{code}, which cannot be written inside Keynote text; remove it from the Markdown"))
-        });
-        located && (stroke || animation || separator)
-    })
-}
