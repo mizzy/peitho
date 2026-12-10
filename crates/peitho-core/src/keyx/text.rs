@@ -8,7 +8,7 @@ pub(super) use runs::RunContents;
 use serde::Serialize;
 use std::{cell::RefCell, collections::BTreeMap, fmt, num::NonZeroU32};
 
-use crate::pptx::{
+use crate::export::measured::{
     capture::{CaptureDiagnostic, DiagnosticKind},
     design::{Bullet, FontSize, ListLevel, NumberingScheme, TextAlignment, TextStyle, TextStyles},
     layout::{
@@ -53,7 +53,7 @@ fn alignment(value: TextAlignment) -> Alignment {
     }
 }
 
-fn fill(color: crate::pptx::design::RgbColor) -> CharacterFill {
+fn fill(color: crate::export::measured::design::RgbColor) -> CharacterFill {
     CharacterFill {
         color: Color::Rgba(RgbColor::from_checked(color)),
     }
@@ -855,7 +855,7 @@ fn run_properties(style: &RunStyleOverrides, base: &TextStyle) -> CharacterPrope
 
 #[derive(Debug)]
 pub(super) struct UnsupportedContent {
-    pub location: crate::pptx::measure::MeasurementLocation,
+    pub location: crate::export::measured::measure::MeasurementLocation,
     pub content: String,
 }
 
@@ -1132,7 +1132,7 @@ pub(super) fn emit_number<'package>(
                 color: number.run_style().color().unwrap_or(base.color),
                 bold: number.run_style().bold().unwrap_or(base.bold),
                 italic: number.run_style().italic().unwrap_or(base.italic),
-                fonts: crate::pptx::design::FontPair {
+                fonts: crate::export::measured::design::FontPair {
                     latin: number
                         .run_style()
                         .latin()
@@ -1322,7 +1322,7 @@ pub(super) fn emit<'package, I>(
 pub(super) fn emit_cell<'package>(
     package: &mut Registrations<'package>,
     presets: &TextPresets<'package>,
-    cell: &crate::pptx::layout::CellOverrides,
+    cell: &crate::export::measured::layout::CellOverrides,
     location: &MeasurementLocation,
     diagnostics: &mut Vec<CaptureDiagnostic>,
 ) -> Result<super::model::CellText<'package>, UnsupportedContent> {
@@ -1390,7 +1390,7 @@ fn emit_paragraphs<'text, 'package>(
 mod tests {
     use super::super::package::Package;
     use super::*;
-    use crate::pptx::design::{
+    use crate::export::measured::design::{
         BulletCharacter, FontPair, FontSize, LetterSpacing, LineSpacing, ParagraphIndent,
         TextSpacing, Typeface,
     };
@@ -1580,7 +1580,7 @@ mod tests {
         TextStyle {
             font_size: FontSize::new(2400).unwrap(),
             letter_spacing: LetterSpacing::new(0).unwrap(),
-            color: crate::pptx::design::RgbColor::new(17, 34, 51),
+            color: crate::export::measured::design::RgbColor::new(17, 34, 51),
             bold: false,
             italic: false,
             fonts: FontPair {
@@ -1598,15 +1598,15 @@ mod tests {
 
     #[test]
     fn keyx_list_starts_have_independent_cell_and_textbox_scopes() {
-        use crate::pptx::{
+        use crate::export::measured::{
             capture::{
-                BackgroundPng, CaptureOperation, CapturePlan, FontProbeReport, FontUsage, PngImage,
-                PptxCaptureClip,
+                BackgroundPng, CaptureOperation, CapturePlan, ExportCaptureClip, FontProbeReport,
+                FontUsage, PngImage,
             },
             measure::{validate_measurement, ResolvedFont},
             test_support::{CapturePlanTestExt, CaptureResults},
         };
-        use crate::pptx_measure_test_support as m;
+        use crate::export_measure_test_support as m;
         use serde_json::json;
 
         let source = "<!-- {\"key\":\"scopes\"} -->\n1. Item\n2. Item\n\n3) Item\n4) Item\n\n5. Item\n6. Item\n";
@@ -1679,7 +1679,7 @@ mod tests {
                     results.backgrounds.insert(
                         background.id.clone(),
                         BackgroundPng {
-                            clip: PptxCaptureClip {
+                            clip: ExportCaptureClip {
                                 x: 0.0,
                                 y: 0.0,
                                 width: 1280.0,
@@ -1697,7 +1697,7 @@ mod tests {
             }
         }
         let captured = plan.complete(results).unwrap();
-        let derived = crate::pptx::layout::derive(&captured).unwrap();
+        let derived = crate::export::measured::layout::derive(&captured).unwrap();
         let styles = derived.design().first_layout().placeholders()[0]
             .content
             .text_styles()
@@ -1910,7 +1910,7 @@ mod tests {
     #[test]
     fn keyx_list_plan_owns_paragraph_indents_and_numbered_ordinals() {
         use super::super::model::SizePt;
-        use crate::pptx::design::BulletStart;
+        use crate::export::measured::design::BulletStart;
         Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut package| {
             let mut base = base_style();
             base.indent = ParagraphIndent::new(18 * 12700, -12 * 12700).unwrap();
@@ -1979,7 +1979,7 @@ mod tests {
     #[test]
     fn keyx_list_plan_keeps_ordinals_when_keynote_counts_on() {
         use super::super::model::SizePt;
-        use crate::pptx::design::BulletStart;
+        use crate::export::measured::design::BulletStart;
         Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut package| {
             let base = base_style();
             let presets = TextPresets::root(package.registrations(), &base);
@@ -2030,7 +2030,7 @@ mod tests {
     #[test]
     fn keyx_list_plan_requires_the_same_complete_written_preset() {
         use super::super::model::SizePt;
-        use crate::pptx::design::BulletStart;
+        use crate::export::measured::design::BulletStart;
         use NumberingScheme::{DecimalPeriod, LowerAlphaPeriod};
         Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut package| {
             let mut numbering = Numbering::default();
@@ -2084,7 +2084,7 @@ mod tests {
     #[test]
     fn keyx_list_plan_clears_only_unmeasured_written_counters() {
         use super::super::model::SizePt;
-        use crate::pptx::design::BulletStart;
+        use crate::export::measured::design::BulletStart;
         Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut package| {
             let number = |ordinal| {
                 ResolvedList::from_properties(

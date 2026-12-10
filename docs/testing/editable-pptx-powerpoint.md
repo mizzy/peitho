@@ -6,11 +6,14 @@
 
 Run the whole checklist before merging any change to the exporter sources:
 
-- `crates/peitho-core/src/pptx/**`
-- `packages/peitho-present/src/pptx*.ts`
-- `crates/peitho-core/src/pptx_measure_bootstrap.js`
+- `crates/peitho-core/src/pptx/**` (PowerPoint emission)
+- `crates/peitho-core/src/export/measured/**` (shared values, capture, derivation and script classification)
+- `crates/peitho/src/cdp/**` (shared Chrome lifecycle and capture)
+- `packages/peitho-present/src/exportMeasure.ts`, `exportCapture.ts`, and `exportLineBoxes.ts` in that directory
+- `crates/peitho-core/src/export_measure_bootstrap.js`
 - `crates/peitho-core/src/image_orientation.rs`
-- `crates/peitho/src/cdp/**` (the whole directory: the pptx capture shares its Chrome lifecycle and errors with the other files there)
+
+The shared sources also belong to the Keynote set. Browser sources are an explicit inventory; a test rejects a new `export*.ts` file until the inventory is reviewed.
 
 `cargo test -p peitho --test pptx_powerpoint_attestation` hashes those files and compares the result with the line below. A change to any of them fails the test until someone reruns this checklist on a Mac with PowerPoint, replaces the record, and only then replaces the hash. Never update the hash without rerunning. Shared files that also affect the export (`render.rs`, `imagesReady.ts`, `labels.rs`) and the checker itself (`scripts/pptx-powerpoint-check.*`) are deliberately outside the hash, because hashing them would demand a PowerPoint session for unrelated changes; use judgement there.
 
@@ -27,7 +30,7 @@ Exporter source hash: `sha256:0fef4c908c66c9aa5332b790b1105a25d5bca9c0b176cc58fe
          PPTX_ARTIFACT_DIR=/private/tmp/peitho-pptx-review \
            cargo test -p peitho --test export_pptx export_pptx_fixture_matrix -- --ignored --exact --test-threads=1
 
-   - the links, page-number and notes decks, in both modes: `peitho export pptx crates/peitho/tests/fixtures/pptx-links-numbers-notes/deck-final.md -o /private/tmp/peitho-pptx-review/links-numbers-notes-final.pptx`, and the same for `deck.md` (the steps deck) into `links-numbers-notes-steps.pptx`;
+   - the links, page-number and notes decks, in both modes: `peitho export pptx crates/peitho/tests/fixtures/export-links-numbers-notes/deck-final.md -o /private/tmp/peitho-pptx-review/links-numbers-notes-final.pptx`, and the same for `deck.md` (the steps deck) into `links-numbers-notes-steps.pptx`;
    - the two orientation decks: a one-slide deck holding `crates/peitho-core/tests/fixtures/exif-jpeg/rot.jpg`, and one holding `rot.png`, with a layout that has an image slot (`examples/image-showcase/layouts` and `css`). Give the two decks different titles so the packages differ, and export them into the same directory as `exif-jpeg.pptx` and `exif-png.pptx`. These two decks are written by hand for the run, so their hashes identify the files that were looked at but cannot be reproduced exactly.
 
    Keep the terminal output of every export: the `note:` and `warning:` lines are compared with what PowerPoint shows.

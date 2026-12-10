@@ -5,22 +5,22 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::*;
 use crate::source_support as m;
 use peitho_core::{
-    keyx::{CellSide, KeyxDiagnostic},
-    pptx::{
-        capture::{CaptureDiagnostic, CapturePlan, DiagnosticKind, PptxDecorationKind},
+    export::measured::{
+        capture::{CaptureDiagnostic, CapturePlan, DiagnosticKind, ExportDecorationKind},
         design::Typeface,
         measure::{
-            validate_measurement, DecorationOwnership, MeasuredColor, MeasuredContent,
-            MeasuredParagraph, PptxMeasurement, Rect,
+            validate_measurement, DecorationOwnership, ExportMeasurement, MeasuredColor,
+            MeasuredContent, MeasuredParagraph, Rect,
         },
         test_support::CapturePlanTestExt,
         ImageBytes,
     },
+    keyx::{CellSide, KeyxDiagnostic},
 };
 
 pub struct TotalityFixture {
     pub images: ImageBytes,
-    pub measured: PptxMeasurement,
+    pub measured: ExportMeasurement,
     pub source: String,
     assets: BTreeMap<String, Vec<u8>>,
     rasters: Vec<BTreeMap<String, (Vec<u8>, Value)>>,
@@ -240,7 +240,7 @@ pub fn automatic_totality_fixture() -> Result<TotalityFixture> {
 
 fn complete_fixture(
     deck: &peitho_core::Deck<peitho_core::Rendered>,
-    measured: PptxMeasurement,
+    measured: ExportMeasurement,
     source: String,
     groups: Vec<Vec<Vec<String>>>,
     notes: BTreeMap<String, String>,
@@ -268,16 +268,16 @@ fn complete_fixture(
         );
         background.diagnostics.clear();
         if id.key == "total" {
-            background
-                .diagnostics
-                .push(peitho_core::pptx::capture::PptxDecorationDiagnostic {
+            background.diagnostics.push(
+                peitho_core::export::measured::capture::ExportDecorationDiagnostic {
                     key: id.key.clone(),
                     step: id.step,
                     slot: Some("body".into()),
                     fragment: Some("body:0".into()),
-                    kind: PptxDecorationKind::ClipText,
+                    kind: ExportDecorationKind::ClipText,
                     detail: None,
-                });
+                },
+            );
         }
     }
     // Read expectations from the capture response before any emitter runs.
@@ -392,7 +392,7 @@ pub fn assert_retained_content_accounted_for(
     fixture: &TotalityFixture,
     diagnostics: &[KeyxDiagnostic],
 ) -> Result<()> {
-    use peitho_core::pptx::measure::MeasurementLocation;
+    use peitho_core::export::measured::measure::MeasurementLocation;
     assert_eq!(package.slide_count(), fixture.measured.pages.len());
     assert_eq!(fixture.groups.len(), fixture.measured.pages.len());
     for (index, page) in fixture.measured.pages.iter().enumerate() {
@@ -751,7 +751,9 @@ pub fn assert_retained_content_accounted_for(
 }
 
 pub fn expected_keynote_diagnostics(fixture: &TotalityFixture) -> Vec<KeyxDiagnostic> {
-    use peitho_core::pptx::measure::{FragmentRasterReason, MeasurementLocation, SlotRasterReason};
+    use peitho_core::export::measured::measure::{
+        FragmentRasterReason, MeasurementLocation, SlotRasterReason,
+    };
     let fragment = |slot: &str, id: &str, needle: &str| MeasurementLocation::Fragment {
         key: "total".into(),
         step: 0,
@@ -779,13 +781,14 @@ pub fn expected_keynote_diagnostics(fixture: &TotalityFixture) -> Vec<KeyxDiagno
             location: fragment("body", "body:7", "[External]"),
             kind: DiagnosticKind::PlainTextLink {
                 href: "ftp://example.test/file".into(),
-                reason: peitho_core::pptx::links::PlainTextReason::UnsupportedScheme,
+                reason: peitho_core::export::measured::links::PlainTextReason::UnsupportedScheme,
             },
         },
         CaptureDiagnostic {
             location: fragment("body", "body:10", "| Raster head |"),
             kind: DiagnosticKind::RasterizedTable {
-                reason: peitho_core::pptx::measure::TableRasterReason::ClippedOrTransformed,
+                reason:
+                    peitho_core::export::measured::measure::TableRasterReason::ClippedOrTransformed,
             },
         },
         CaptureDiagnostic {
@@ -818,7 +821,7 @@ pub fn expected_keynote_diagnostics(fixture: &TotalityFixture) -> Vec<KeyxDiagno
         CaptureDiagnostic {
             location: fragment("body", "body:0", "Before."),
             kind: DiagnosticKind::Decoration {
-                kind: PptxDecorationKind::ClipText,
+                kind: ExportDecorationKind::ClipText,
                 detail: None,
             },
         },

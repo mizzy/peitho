@@ -15,7 +15,7 @@ packages/peitho-present/dist/*
 !packages/peitho-present/dist/preview.js
 !packages/peitho-present/dist/remote.js
 !packages/peitho-present/dist/viewer.js
-!packages/peitho-present/dist/pptx-measure.js
+!packages/peitho-present/dist/export-measure.js
 /.demo-site
 /.demo-site/deck-shots/
 /.screenshots

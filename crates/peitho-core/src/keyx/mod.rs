@@ -12,7 +12,7 @@ mod package;
 mod slide;
 mod text;
 
-use crate::pptx::{
+use crate::export::measured::{
     capture::{CaptureDiagnostic, DiagnosticSeverity},
     measure::MeasurementLocation,
     ImageBytes,
@@ -33,7 +33,7 @@ pub enum KeyxDiagnostic {
 
 impl KeyxDiagnostic {
     fn from_shared(fact: CaptureDiagnostic) -> Result<Self, KeyxBuildError> {
-        use crate::pptx::capture::DiagnosticKind;
+        use crate::export::measured::capture::DiagnosticKind;
         // These facts are produced only by the pptx emitter. A new producer
         // must deliberately decide its Keynote meaning before crossing here.
         match &fact.kind {
@@ -99,7 +99,7 @@ pub fn build(images: &ImageBytes) -> Result<KeyxOutput, KeyxBuildError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pptx::capture::DiagnosticKind;
+    use crate::export::measured::capture::DiagnosticKind;
 
     #[test]
     fn keyx_rejects_pptx_emitter_only_facts_at_the_shared_boundary() {

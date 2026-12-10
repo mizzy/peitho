@@ -11,24 +11,16 @@ exporter was built.
 
 Run the whole checklist before merging any change to the exporter sources:
 
-- `crates/peitho-core/src/keyx/**`
+- `crates/peitho-core/src/keyx/**` (Keynote emission)
 - `crates/peitho/src/export_keyx.rs`
 - `scripts/keyx-keynote-check.sh` and `scripts/keyx-keynote-check.swift`
-- the sources of the pipeline shared with the PowerPoint export:
-  `crates/peitho-core/src/pptx/**` except the three files below,
-  `packages/peitho-present/src/pptx*.ts`,
-  `crates/peitho-core/src/pptx_measure_bootstrap.js`,
-  `crates/peitho-core/src/image_orientation.rs` and `crates/peitho/src/cdp/**`
+- the shared source set: `crates/peitho-core/src/export/measured/**`,
+  `crates/peitho/src/cdp/**`, `packages/peitho-present/src/exportMeasure.ts`,
+  `exportCapture.ts` and `exportLineBoxes.ts` in that directory,
+  `crates/peitho-core/src/export_measure_bootstrap.js`, and
+  `crates/peitho-core/src/image_orientation.rs`
 
-A change to that last group needs this checklist and the PowerPoint one
-(`editable-pptx-powerpoint.md`). Three files of the PowerPoint set only format
-pptx XML or support its tests and cannot change a `.keyx`; they are outside
-this document's hash (author decision 2026-12-10: leave out the files only the
-PowerPoint export uses): `pptx/slide.rs`, `pptx/master.rs` and
-`pptx/test_support.rs`. `pptx/links.rs` stays in: the Keynote export classifies
-and encodes every link through it. `pptx/package.rs`, `pptx/layout.rs` and
-`pptx/mod.rs` are mostly pptx-only too but hold types and the pipeline entry
-the Keynote export uses; they stay in the hash until Issue #852 splits them.
+The Keynote and PowerPoint sets are independent positive unions of their own emitter and the shared sources. A change to the shared sources needs both checklists. Browser sources are an explicit inventory; a test rejects a new `export*.ts` file until the inventory is reviewed.
 
 `cargo test -p peitho --test keyx_keynote_attestation` hashes those files and
 compares the result with the line below. A change to any of them fails the

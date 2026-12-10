@@ -2,11 +2,11 @@
 
 use std::{fmt, sync::Arc};
 
-use crate::pptx::{
+use crate::export::measured::{
     design::{DesignInput, LayoutId, Name, PlaceholderContent, Rect},
     layout::{ContentOverrides, PageOverrides, PicturePlacement},
     measure::MeasurementLocation,
-    NativeImage,
+    media::NativeImage,
 };
 
 use super::{
@@ -276,7 +276,7 @@ pub(super) fn frame(rect: Rect) -> Result<FramePt, super::model::InvalidValue> {
 mod tests {
     use super::super::model::SizePt;
     use super::*;
-    use crate::pptx::design::*;
+    use crate::export::measured::design::*;
 
     fn empty_design() -> DesignInput {
         let fonts = FontPair {
@@ -286,7 +286,7 @@ mod tests {
         let style = TextStyle {
             font_size: FontSize::new(2400).unwrap(),
             letter_spacing: LetterSpacing::new(0).unwrap(),
-            color: crate::pptx::design::RgbColor::new(17, 34, 51),
+            color: crate::export::measured::design::RgbColor::new(17, 34, 51),
             bold: false,
             italic: false,
             fonts: fonts.clone(),
@@ -367,7 +367,7 @@ mod tests {
             None,
             vec![PlaceholderInput {
                 name: Name::new("image").unwrap(),
-                frame: Rect::from_px(crate::pptx::measure::Rect {
+                frame: Rect::from_px(crate::export::measured::measure::Rect {
                     x: 10.0,
                     y: 20.0,
                     w: 100.0,
@@ -419,7 +419,7 @@ mod tests {
                         alt: String::new(),
                         transform: None,
                     }),
-                    Rect::from_px(crate::pptx::measure::Rect {
+                    Rect::from_px(crate::export::measured::measure::Rect {
                         x: 0.0,
                         y: 0.0,
                         w: 1.0,

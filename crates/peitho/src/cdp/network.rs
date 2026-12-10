@@ -1,4 +1,4 @@
-//! Optional network settling for the PPTX measurement document.
+//! Optional network settling for the export measurement document.
 
 use std::{
     cell::RefCell,
@@ -11,7 +11,7 @@ use std::{
 use serde_json::Value;
 
 use super::{
-    pptx::{PPTX_MEASUREMENT_PAGE_TIMEOUT, PPTX_QUIET_PERIOD},
+    export_measure::{EXPORT_MEASUREMENT_PAGE_TIMEOUT, EXPORT_QUIET_PERIOD},
     CdpClient, POLL_INTERVAL,
 };
 
@@ -67,7 +67,7 @@ impl NetworkActivity {
 
     fn is_idle(&self, now: Instant) -> bool {
         self.in_flight.is_empty()
-            && now.saturating_duration_since(self.last_event) >= PPTX_QUIET_PERIOD
+            && now.saturating_duration_since(self.last_event) >= EXPORT_QUIET_PERIOD
     }
 
     fn in_flight_urls(&self) -> Vec<String> {
@@ -88,20 +88,20 @@ fn diagnostic_url(raw: &str) -> String {
 
 /// Enabling tracking returns the sole handle that can wait on that client.
 /// The borrow keeps it paired with its connection through navigation/readiness.
-pub struct PptxNetworkTracking<'a> {
+pub struct ExportNetworkTracking<'a> {
     client: &'a mut CdpClient,
     activity: Rc<RefCell<NetworkActivity>>,
 }
 
-impl<'a> PptxNetworkTracking<'a> {
+impl<'a> ExportNetworkTracking<'a> {
     pub(super) fn new(client: &'a mut CdpClient, activity: Rc<RefCell<NetworkActivity>>) -> Self {
         Self { client, activity }
     }
 
-    pub fn wait_for_idle(mut self, deadline: Instant) -> miette::Result<SettledPptx<'a>> {
+    pub fn wait_for_idle(mut self, deadline: Instant) -> miette::Result<SettledExportPage<'a>> {
         let outcome =
-            wait_for_network_idle_with(&mut self, PPTX_MEASUREMENT_PAGE_TIMEOUT, deadline)?;
-        Ok(SettledPptx {
+            wait_for_network_idle_with(&mut self, EXPORT_MEASUREMENT_PAGE_TIMEOUT, deadline)?;
+        Ok(SettledExportPage {
             tracking: self,
             outcome,
         })
@@ -111,35 +111,35 @@ impl<'a> PptxNetworkTracking<'a> {
 /// Proof that this client's network wait completed, including a soft timeout.
 /// Only the idle wait can create it; measurement consumes it before releasing
 /// the client, so another navigation cannot slip between waiting and measuring.
-pub struct SettledPptx<'a> {
-    tracking: PptxNetworkTracking<'a>,
+pub struct SettledExportPage<'a> {
+    tracking: ExportNetworkTracking<'a>,
     outcome: NetworkIdleOutcome,
 }
 
-impl<'a> SettledPptx<'a> {
+impl<'a> SettledExportPage<'a> {
     pub fn outcome(&self) -> &NetworkIdleOutcome {
         &self.outcome
     }
 
-    pub(super) fn into_tracking(self) -> PptxNetworkTracking<'a> {
+    pub(super) fn into_tracking(self) -> ExportNetworkTracking<'a> {
         self.tracking
     }
 }
 
-impl Deref for PptxNetworkTracking<'_> {
+impl Deref for ExportNetworkTracking<'_> {
     type Target = CdpClient;
     fn deref(&self) -> &Self::Target {
         self.client
     }
 }
 
-impl DerefMut for PptxNetworkTracking<'_> {
+impl DerefMut for ExportNetworkTracking<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.client
     }
 }
 
-impl Drop for PptxNetworkTracking<'_> {
+impl Drop for ExportNetworkTracking<'_> {
     fn drop(&mut self) {
         self.client.network = None;
     }
@@ -164,7 +164,7 @@ pub(super) trait NetworkIdleClient {
     }
 }
 
-impl NetworkIdleClient for PptxNetworkTracking<'_> {
+impl NetworkIdleClient for ExportNetworkTracking<'_> {
     fn network_is_idle(&self, now: Instant) -> bool {
         self.activity.borrow().is_idle(now)
     }

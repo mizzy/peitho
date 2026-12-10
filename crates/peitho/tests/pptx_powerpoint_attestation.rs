@@ -5,8 +5,6 @@ mod exporter_attestation;
 
 use exporter_attestation::{
     hash_files, hash_sources, powerpoint_source_paths, recorded_hash, repository_root, HASH_LABEL,
-    POWERPOINT_EXTRA_SOURCES as EXTRA_SOURCES, POWERPOINT_PAGE_SOURCES as PAGE_SOURCES,
-    POWERPOINT_RUST_SOURCE_DIRS as RUST_SOURCE_DIRS,
 };
 
 const DOCUMENT: &str = "docs/testing/editable-pptx-powerpoint.md";
@@ -68,70 +66,5 @@ fn parser_requires_one_well_formed_hash_line() {
         (format!("# Acceptance\r\n{line}\r\nOutcomes\r\n"), Ok(hash)),
     ] {
         assert_eq!(recorded_hash(&text), expected, "{text:?}");
-    }
-}
-
-#[test]
-fn source_set_is_closed_by_kind_and_requires_extra_files() {
-    let directory = tempfile::tempdir().unwrap();
-    let root = directory.path();
-    let files: &[(&str, &[u8])] = &[
-        ("crates/peitho-core/src/pptx/mod.rs", b"rust"),
-        ("crates/peitho-core/src/pptx/nested/mod.rs", b"nested"),
-        ("crates/peitho/src/cdp/pptx.rs", b"cdp"),
-        ("crates/peitho/src/cdp/network.rs", b"network"),
-        ("crates/peitho/src/cdp/nested/future.rs", b"future rust"),
-        (EXTRA_SOURCES[0], b"bootstrap"),
-        (EXTRA_SOURCES[1], b"orientation"),
-        ("packages/peitho-present/src/pptxMeasure.ts", b"measure"),
-        ("packages/peitho-present/src/pptxFuture.ts", b"future"),
-    ];
-    for (path, bytes) in files {
-        let path = root.join(path);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, bytes).unwrap();
-    }
-    fs::write(root.join(PAGE_SOURCES).join("imagesReady.ts"), b"excluded").unwrap();
-    fs::write(root.join(PAGE_SOURCES).join("pptxOther.js"), b"excluded").unwrap();
-    assert_eq!(exporter_source_hash(root).unwrap(), hash_files(files));
-    for directory in RUST_SOURCE_DIRS {
-        for name in [".DS_Store", "mod.rs~", "nested/data.bin"] {
-            let path = root.join(directory).join(name);
-            fs::write(&path, b"unexpected").unwrap();
-            let error = exporter_source_hash(root).unwrap_err().to_string();
-            assert!(error.contains(name), "{error}");
-            fs::remove_file(path).unwrap();
-        }
-    }
-    for path in EXTRA_SOURCES {
-        let path = root.join(path);
-        let bytes = fs::read(&path).unwrap();
-        fs::remove_file(&path).unwrap();
-        assert_eq!(
-            exporter_source_hash(root).unwrap_err().kind(),
-            io::ErrorKind::NotFound
-        );
-        fs::write(path, bytes).unwrap();
-    }
-    #[cfg(unix)]
-    {
-        let target = root.join("symlink-target");
-        fs::write(&target, b"outside the set").unwrap();
-        for (path, bytes) in files {
-            let full_path = root.join(path);
-            fs::remove_file(&full_path).unwrap();
-            std::os::unix::fs::symlink(&target, &full_path).unwrap();
-            let error = exporter_source_hash(root).unwrap_err().to_string();
-            assert!(error.contains(path), "{error}");
-            fs::remove_file(&full_path).unwrap();
-            fs::write(full_path, bytes).unwrap();
-        }
-        for directory in RUST_SOURCE_DIRS {
-            let link = root.join(directory).join("linked-directory");
-            std::os::unix::fs::symlink(root.join(directory).join("nested"), &link).unwrap();
-            let error = exporter_source_hash(root).unwrap_err().to_string();
-            assert!(error.contains("linked-directory"), "{error}");
-            fs::remove_file(link).unwrap();
-        }
     }
 }

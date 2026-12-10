@@ -10,7 +10,7 @@ use std::{
 use serde::{Serialize, Serializer};
 use zip::{write::SimpleFileOptions, CompressionMethod, DateTime, ZipWriter};
 
-use crate::pptx::design::PngBytes;
+use crate::export::measured::design::PngBytes;
 
 use super::media::{AnimationLoop, Media};
 use super::model::{
@@ -76,12 +76,12 @@ impl MediaKind {
     }
 }
 
-impl From<crate::pptx::package::MediaKind> for MediaKind {
-    fn from(kind: crate::pptx::package::MediaKind) -> Self {
+impl From<crate::export::measured::media::MediaKind> for MediaKind {
+    fn from(kind: crate::export::measured::media::MediaKind) -> Self {
         match kind {
-            crate::pptx::package::MediaKind::Png => Self::Png,
-            crate::pptx::package::MediaKind::Jpeg => Self::Jpeg,
-            crate::pptx::package::MediaKind::Gif => Self::Gif,
+            crate::export::measured::media::MediaKind::Png => Self::Png,
+            crate::export::measured::media::MediaKind::Jpeg => Self::Jpeg,
+            crate::export::measured::media::MediaKind::Gif => Self::Gif,
         }
     }
 }
@@ -855,7 +855,7 @@ impl<'package> SlideWriter<'_, 'package> {
     pub(super) fn add_literal_number(
         &mut self,
         frame: FramePt,
-        wrap: crate::pptx::design::BodyWrap,
+        wrap: crate::export::measured::design::BodyWrap,
         number: super::text::LiteralNumber<'package>,
     ) {
         let text = number.into_text();
@@ -1460,7 +1460,7 @@ mod tests {
 
     #[test]
     fn keyx_number_registration_and_fill_keep_layout_ownership() {
-        use crate::pptx::design::BodyWrap;
+        use crate::export::measured::design::BodyWrap;
         Package::build(SizePt::new(960.0, 540.0).unwrap(), |mut package| {
             let paragraph = package.add_paragraph_preset(ParagraphStyle::default());
             let textbox = package.add_textbox_preset(paragraph, TextLayout::measured());

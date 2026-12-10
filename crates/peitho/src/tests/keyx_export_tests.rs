@@ -1,18 +1,18 @@
 use super::*;
 use crate::{
-    cdp, render_diagnostic, BuildInput, Cli, Command, ExportCommand, PptxMeasurementReady,
+    cdp, render_diagnostic, BuildInput, Cli, Command, ExportCommand, ExportMeasurementReady,
 };
 use clap::Parser;
 use peitho_core::{
-    keyx::{KeyxDiagnostic, KeyxOutput},
-    pptx::{
+    export::measured::{
         capture::{CaptureDiagnostic, DiagnosticKind, PreMeasurementDiagnostic},
         measure::MeasurementLocation,
     },
+    keyx::{KeyxDiagnostic, KeyxOutput},
 };
 use std::{cell::Cell, cell::RefCell, fs, io};
 
-#[path = "../../../peitho-core/tests/support/pptx_measure.rs"]
+#[path = "../../../peitho-core/tests/support/export_measure.rs"]
 #[allow(
     clippy::duplicate_mod,
     reason = "reuse capture fixtures without changing the existing export tests' private modules"
@@ -22,9 +22,9 @@ use measurement_fixture as m;
 
 const IN_FLIGHT_URL: &str = "https://example.test/pptx/PowerPoint-deck.pptx?next=export-to-pptx";
 const CAPTURE_MESSAGE: &str =
-    "PPTX capture sentinel: layout script rejected export-to-pptx.pptx (PowerPoint)";
+    "PPTX PptxPageUnsettledError capture sentinel: layout script rejected export-to-pptx.pptx (PowerPoint)";
 const CAPTURE_HELP: &str =
-    "PPTX capture help sentinel: inspect pptx-measure.html; PowerPoint script help";
+    "PPTX capture help sentinel: inspect export-measure.html; PowerPoint script help";
 
 struct FakeClient {
     measurement: Option<miette::Result<String>>,
@@ -37,13 +37,13 @@ struct FakeSettled {
     outcome: cdp::NetworkIdleOutcome,
 }
 
-impl PptxMeasurementReady for FakeSettled {
+impl ExportMeasurementReady for FakeSettled {
     fn outcome(&self) -> &cdp::NetworkIdleOutcome {
         &self.outcome
     }
 }
 
-impl PptxCaptureClient for FakeClient {
+impl ExportCaptureClient for FakeClient {
     type Settled<'a> = FakeSettled;
 
     fn prepare<'a>(
@@ -52,14 +52,16 @@ impl PptxCaptureClient for FakeClient {
         _: &BuildArtifacts,
         deadline: Instant,
         timeout: Duration,
+        kind: MeasuredExportKind,
     ) -> miette::Result<Self::Settled<'a>> {
-        assert!(url.ends_with("pptx-measure.html"));
+        assert!(matches!(kind, MeasuredExportKind::Keynote));
+        assert!(url.ends_with("export-measure.html"));
         assert!(deadline > Instant::now());
         assert_eq!(timeout, CHROME_ONE_SHOT_TIMEOUT);
         Ok(FakeSettled {
             measurement: self.measurement.take().unwrap(),
             outcome: cdp::NetworkIdleOutcome::TimedOut {
-                budget: cdp::PPTX_MEASUREMENT_PAGE_TIMEOUT,
+                budget: cdp::EXPORT_MEASUREMENT_PAGE_TIMEOUT,
                 in_flight_urls: vec![IN_FLIGHT_URL.into()],
             },
         })
@@ -72,11 +74,11 @@ impl PptxCaptureClient for FakeClient {
 
     fn capture<'a>(
         &mut self,
-        plan: peitho_core::pptx::capture::CapturePlan<'a>,
+        plan: peitho_core::export::measured::capture::CapturePlan<'a>,
         timeout: Duration,
         mode: cdp::BackgroundCaptureMode,
-    ) -> miette::Result<peitho_core::pptx::capture::PlannedCapture<'a>> {
-        use peitho_core::pptx::test_support::CapturePlanTestExt;
+    ) -> miette::Result<peitho_core::export::measured::capture::PlannedCapture<'a>> {
+        use peitho_core::export::measured::test_support::CapturePlanTestExt;
         assert_eq!(timeout, CHROME_ONE_SHOT_TIMEOUT);
         self.captured_mode = Some(mode);
         if self.capture_fails {
@@ -85,8 +87,8 @@ impl PptxCaptureClient for FakeClient {
         let results = m::capture_results_with(
             &plan,
             |_| panic!("fixture has no raster fragments"),
-            |_| peitho_core::pptx::capture::BackgroundPng {
-                clip: peitho_core::pptx::capture::PptxCaptureClip {
+            |_| peitho_core::export::measured::capture::BackgroundPng {
+                clip: peitho_core::export::measured::capture::ExportCaptureClip {
                     x: 0.0,
                     y: 0.0,
                     width: 1280.0,
@@ -273,11 +275,11 @@ fn keyx_network_note_survives_each_failure_once_and_output_is_preserved() {
             json = value.to_string();
         }
         let measurement = if phase == "measurement" {
-            cdp::decode_pptx_measurement(&serde_json::json!({"exceptionDetails":{"exception":{
-                "className":"PptxPageUnsettledError", "description":"PptxPageUnsettledError: measurement sentinel"
+            cdp::decode_export_measurement(&serde_json::json!({"exceptionDetails":{"exception":{
+                "className":"ExportPageUnsettledError", "description":"ExportPageUnsettledError: measurement sentinel"
             }}}))
         } else if phase == "layout-script" {
-            cdp::decode_pptx_measurement(&serde_json::json!({"exceptionDetails":{"exception":{
+            cdp::decode_export_measurement(&serde_json::json!({"exceptionDetails":{"exception":{
                 "className":"Error", "description":"Error: PowerPoint layout script rejected export-to-pptx.pptx"
             }}}))
         } else {
@@ -343,7 +345,7 @@ fn keyx_network_note_survives_each_failure_once_and_output_is_preserved() {
         let note = peitho::labels::render_keyx_diagnostic(
             &KeyxDiagnostic::Shared(
                 PreMeasurementDiagnostic::NetworkIdleTimeout {
-                    budget: cdp::PPTX_MEASUREMENT_PAGE_TIMEOUT,
+                    budget: cdp::EXPORT_MEASUREMENT_PAGE_TIMEOUT,
                     in_flight_urls: vec![IN_FLIGHT_URL.into()],
                 }
                 .into(),
@@ -535,7 +537,7 @@ fn keyx_build_reads_only_emitted_resolved_assets_and_merges_the_network_note() {
     assert!(fs::read(out.path()).unwrap().starts_with(b"PK"));
     assert_eq!(
         client.captured_mode,
-        Some(pptx_background_capture_mode_from_env())
+        Some(export_background_capture_mode_from_env())
     );
 
     for escaped in [false, true]
@@ -729,7 +731,7 @@ fn keyx_shared_runner_retains_stderr_and_uses_keynote_failure_help() {
     );
     assert!(
         report.contains(
-            "inspect pptx-measure.html and assets in the kept workspace for Keynote export"
+            "inspect export-measure.html and assets in the kept workspace for Keynote export"
         ),
         "{report}"
     );

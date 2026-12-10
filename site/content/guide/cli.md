@@ -973,9 +973,9 @@ text, because Keynote numbers slides by position. In both modes the total in
 `current_of_total` is literal text. A page number the browser drew on one
 line stays on one line.
 
-Messages from the measuring and capturing steps are shared with the
-PowerPoint export and still name it (`PPTX measurement`, `pptx-measure.html`
-in a kept workspace); they mean the same thing here.
+PowerPoint and Keynote use the same measurement and capture steps. Their
+errors name “export measurement” or “export capture”; a kept workspace
+contains `export-measure.html` and its assets.
 
 `resolution` is PDF-only and does not affect the `.keyx`; the slide size
 follows `aspect_ratio`.

@@ -50,43 +50,7 @@ macro_rules! handles {
 
 handles!(MasterHandle, LayoutHandle, SlideHandle, MediaHandle);
 
-/// The supported image content types and their canonical extensions.
-///
-/// Formats requiring conversion or a fallback belong to the picture emitter:
-///
-/// ```compile_fail
-/// use peitho_core::pptx::package::MediaKind;
-/// let _ = MediaKind::Svg;
-/// ```
-///
-/// ```compile_fail
-/// use peitho_core::pptx::package::MediaKind;
-/// let _ = MediaKind::Webp;
-/// ```
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MediaKind {
-    Png,
-    Jpeg,
-    Gif,
-}
-
-impl MediaKind {
-    fn extension(self) -> &'static str {
-        match self {
-            Self::Png => "png",
-            Self::Jpeg => "jpeg",
-            Self::Gif => "gif",
-        }
-    }
-
-    fn content_type(self) -> &'static str {
-        match self {
-            Self::Png => "image/png",
-            Self::Jpeg => "image/jpeg",
-            Self::Gif => "image/gif",
-        }
-    }
-}
+use crate::export::measured::media::MediaKind;
 
 /// Master child XML surrounding its package-generated layout ID list.
 ///
@@ -237,7 +201,7 @@ impl<'package> PartWriter<'_, 'package> {
     /// ```
     pub fn add_external_hyperlink(
         &mut self,
-        target: &super::links::RelationshipTarget,
+        target: &crate::export::measured::links::RelationshipTarget,
     ) -> RelationshipId {
         self.registry.relate(
             Some(self.owner),
@@ -350,7 +314,7 @@ impl<'package> PartWriter<'_, 'package> {
 /// Nor can an image be attached across package scopes:
 ///
 /// ```compile_fail
-/// use peitho_core::pptx::package::{DesignBodies, DesignXml, MediaKind, Package, SplitXml};
+/// use peitho_core::{pptx::package::{DesignBodies, DesignXml, Package, SplitXml}, export::measured::media::MediaKind};
 /// let design = DesignBodies::new(
 ///     DesignXml::default(), |_| SplitXml::default(), |_| "<p:cSld/>", |_| "",
 /// );
@@ -376,7 +340,7 @@ impl<'package> PartWriter<'_, 'package> {
 ///
 /// ```compile_fail
 /// use std::cell::Cell;
-/// use peitho_core::pptx::package::{DesignBodies, DesignXml, MediaKind, Package, SplitXml};
+/// use peitho_core::{pptx::package::{DesignBodies, DesignXml, Package, SplitXml}, export::measured::media::MediaKind};
 /// let image = Cell::new(None);
 /// let design = DesignBodies::new(DesignXml::default(), |body| {
 ///     image.set(Some(body.add_media(b"master image", MediaKind::Png).0));
@@ -393,7 +357,7 @@ impl<'package> PartWriter<'_, 'package> {
 /// There is no ownerless media creation operation:
 ///
 /// ```compile_fail
-/// use peitho_core::pptx::package::{DesignBodies, DesignXml, MediaKind, Package, SplitXml};
+/// use peitho_core::{pptx::package::{DesignBodies, DesignXml, Package, SplitXml}, export::measured::media::MediaKind};
 /// let design = DesignBodies::new(
 ///     DesignXml::default(), |_| SplitXml::default(), |_| "<p:cSld/>", |_| "",
 /// );
@@ -780,7 +744,7 @@ impl RelationshipKind {
 #[derive(PartialEq, Eq)]
 enum Target {
     Internal(PartId),
-    External(super::links::RelationshipTarget),
+    External(crate::export::measured::links::RelationshipTarget),
 }
 
 struct Relationship {

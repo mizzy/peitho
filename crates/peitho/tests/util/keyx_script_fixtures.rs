@@ -124,8 +124,10 @@ pub fn script_runs_package(equal: bool) -> Result<ProbeOutput> {
 
 /// Shared defaults force independent Latin, East Asian, both-script and equal
 /// pair overrides. The code blocks use root defaults and free text boxes.
-pub fn script_override_fixture() -> Result<(ProbeOutput, peitho_core::pptx::layout::DerivedLayouts)>
-{
+pub fn script_override_fixture() -> Result<(
+    ProbeOutput,
+    peitho_core::export::measured::layout::DerivedLayouts,
+)> {
     let body = "body";
     let layout = format!(
         r#"<section><slot name="{body}" accepts="blocks" arity="1..*"></slot><slot name="code" accepts="code" arity="0..*"></slot></section>"#

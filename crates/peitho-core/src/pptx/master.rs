@@ -1,13 +1,15 @@
 //! Presentation, theme, and master bodies derived solely from the design.
 
-use super::design::Name;
-use super::design::{
-    BodyWrap, Bullet, DesignInput, FontPair, FontSize, LineSpacing, ParagraphIndent, Rect,
-    TextAlignment, TextSpacing, TextStyle, TextStyles, ThemeInput, NOTES_BODY_INDEX,
-    NOTES_BODY_NAME,
-};
 use super::layout::{shape_xml, xml_attribute, PlaceholderType, GROUP};
 use super::package::SplitXml;
+use crate::export::measured::design::Name;
+use {
+    super::layout::{NOTES_BODY_INDEX, NOTES_BODY_NAME},
+    crate::export::measured::design::{
+        BodyWrap, Bullet, DesignInput, FontPair, FontSize, LineSpacing, ParagraphIndent, Rect,
+        TextAlignment, TextSpacing, TextStyle, TextStyles, ThemeInput,
+    },
+};
 
 const COLOR_MAP: &str = "<p:clrMap bg1=\"lt1\" tx1=\"dk1\" bg2=\"lt2\" tx2=\"dk2\" accent1=\"accent1\" accent2=\"accent2\" accent3=\"accent3\" accent4=\"accent4\" accent5=\"accent5\" accent6=\"accent6\" hlink=\"hlink\" folHlink=\"folHlink\"/>";
 
@@ -102,7 +104,8 @@ fn notes_default_style(input: &DesignInput) -> TextStyle {
     const POWERPOINT_NOTES_FONT_SIZE: u32 = 1200;
     TextStyle {
         font_size: FontSize::new(POWERPOINT_NOTES_FONT_SIZE).expect("notes default is in range"),
-        letter_spacing: super::design::LetterSpacing::new(0).expect("notes use normal spacing"),
+        letter_spacing: crate::export::measured::design::LetterSpacing::new(0)
+            .expect("notes use normal spacing"),
         color: input.theme().colors.dark1.into(),
         bold: false,
         italic: false,
@@ -167,7 +170,7 @@ pub(super) fn run_properties(style: &TextStyle, tag: &str) -> String {
     )
 }
 
-pub(super) fn color_xml(color: super::design::RgbColor) -> String {
+pub(super) fn color_xml(color: crate::export::measured::design::RgbColor) -> String {
     if color.alpha().get() == 100000 {
         format!("<a:srgbClr val=\"{}\"/>", color.hex())
     } else {

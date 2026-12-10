@@ -1,4 +1,4 @@
-//! Number inputs reuse the PPTX links/numbers/notes fixture and sealed pipeline.
+//! Number inputs reuse the shared links/numbers/notes fixture and sealed pipeline.
 
 use super::*;
 use crate::source_support as m;
@@ -23,7 +23,7 @@ pub enum NumberForm {
 
 pub struct NumbersFixture {
     pub output: ProbeOutput,
-    pub derived: peitho_core::pptx::layout::DerivedLayouts,
+    pub derived: peitho_core::export::measured::layout::DerivedLayouts,
     pub source: String,
 }
 
@@ -108,7 +108,7 @@ pub fn numbers_fixture(steps: bool, form: NumberForm) -> Result<NumbersFixture> 
 }
 
 pub fn number_emission_report(fixture: &NumbersFixture) -> Result<Value> {
-    use peitho_core::pptx::{capture::CaptureDiagnostic, measure::MeasurementLocation};
+    use peitho_core::export::measured::{capture::CaptureDiagnostic, measure::MeasurementLocation};
     let package = KeyxPackage::read(&fixture.output.bytes)?;
     let belongs = |location: &MeasurementLocation, key: &str, step: usize| match location {
         MeasurementLocation::Deck => false,
@@ -131,7 +131,7 @@ pub fn number_emission_report(fixture: &NumbersFixture) -> Result<Value> {
         let object = slide["contents"].as_array().unwrap().iter().find(|o| o["placeholder_info"]["defined"]["kind"] == "slide_number" || base.is_some_and(|preset| o["source_kind"] == "user" && o["object"]["textbox"]["preset_identifier"] == *preset));
         let form = object.map_or("omitted", |o| if o["placeholder_info"]["defined"]["kind"] == "slide_number" { "automatic" } else { "literal" });
         let measured = page.page_number().map(|n| match n.content() {
-            peitho_core::pptx::layout::PageNumberContent::Field(p) | peitho_core::pptx::layout::PageNumberContent::Literal(p) => p.plain_text(),
+            peitho_core::export::measured::layout::PageNumberContent::Field(p) | peitho_core::export::measured::layout::PageNumberContent::Literal(p) => p.plain_text(),
         });
         json!({"slide_number":index+1,"key":page.page().key,"step":page.page().step,
             "form":form,"measured_text":measured,"number_object":object,

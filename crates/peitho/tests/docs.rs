@@ -1,7 +1,7 @@
 use assert_cmd::Command;
 use peitho::labels::{render_pptx_diagnostic, LabelStyle};
-use peitho_core::pptx::{
-    capture::{CaptureDiagnostic, DiagnosticKind, PptxDecorationKind},
+use peitho_core::export::measured::{
+    capture::{CaptureDiagnostic, DiagnosticKind, ExportDecorationKind},
     links::PlainTextReason,
     measure::{MeasurementLocation, TableRasterReason},
 };
@@ -66,7 +66,7 @@ fn docs_cli_describes_editable_pptx_export() {
             reason: TableRasterReason::ConflictingCellBorders,
         },
         DiagnosticKind::Decoration {
-            kind: PptxDecorationKind::ClipText,
+            kind: ExportDecorationKind::ClipText,
             detail: None,
         },
         DiagnosticKind::PlainTextLink {

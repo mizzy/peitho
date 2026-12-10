@@ -2,7 +2,7 @@
 
 use std::{fmt, sync::Arc};
 
-use crate::pptx::{
+use crate::export::measured::{
     capture::CaptureDiagnostic,
     design::DesignInput,
     layout::{
@@ -10,7 +10,8 @@ use crate::pptx::{
         SlotGeometry, SlotGroup,
     },
     measure::{DecorationOwnership, MeasurementLocation},
-    ImageBytes, NativeImage,
+    media::NativeImage,
+    ImageBytes,
 };
 
 use super::{
@@ -48,7 +49,7 @@ pub enum PageEmissionError {
     },
     PptxEmitterOnlyDiagnostic {
         location: MeasurementLocation,
-        kind: Box<crate::pptx::capture::DiagnosticKind>,
+        kind: Box<crate::export::measured::capture::DiagnosticKind>,
     },
 }
 

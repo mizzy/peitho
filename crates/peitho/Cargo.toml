@@ -32,7 +32,7 @@ html-escape.workspace = true
 insta.workspace = true
 jsonschema.workspace = true
 lol_html.workspace = true
-peitho-core = { path = "../peitho-core", features = ["pptx-test-support", "keyx-test-support"] }
+peitho-core = { path = "../peitho-core", features = ["export-test-support", "keyx-test-support"] }
 png.workspace = true
 predicates.workspace = true
 roxmltree.workspace = true

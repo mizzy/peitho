@@ -18,12 +18,12 @@ pub const BACKGROUND_PROBES: [&str; 10] = [
 
 pub struct BackgroundFixture {
     pub output: ProbeOutput,
-    pub derived: peitho_core::pptx::layout::DerivedLayouts,
+    pub derived: peitho_core::export::measured::layout::DerivedLayouts,
     pub captures: Vec<Vec<u8>>,
 }
 
 pub fn backgrounds_fixture() -> Result<BackgroundFixture> {
-    use peitho_core::pptx::{
+    use peitho_core::export::measured::{
         capture::CapturePlan, design::Typeface, measure::validate_measurement,
         test_support::CapturePlanTestExt, ImageBytes,
     };
@@ -111,11 +111,12 @@ pub fn backgrounds_fixture() -> Result<BackgroundFixture> {
             .find(|(id, _)| id.key == key)
             .unwrap()
             .1;
-        background.png = peitho_core::pptx::capture::PngImage::decode(captures[index].clone())?;
+        background.png =
+            peitho_core::export::measured::capture::PngImage::decode(captures[index].clone())?;
         background.diagnostics.clear();
     }
     let captured = plan.complete(results)?;
-    let (derived, _) = peitho_core::pptx::test_support::derive(&captured)?;
+    let (derived, _) = peitho_core::export::measured::test_support::derive(&captured)?;
     let images = ImageBytes::load(&captured, m::read_image_bytes)?;
     Ok(BackgroundFixture {
         output: text_package_from(&images)?,
@@ -125,7 +126,7 @@ pub fn backgrounds_fixture() -> Result<BackgroundFixture> {
 }
 
 pub fn step_backgrounds_fixture() -> Result<BackgroundFixture> {
-    use peitho_core::pptx::{
+    use peitho_core::export::measured::{
         capture::{CapturePlan, PngImage},
         design::Typeface,
         measure::validate_measurement,
@@ -168,7 +169,7 @@ pub fn step_backgrounds_fixture() -> Result<BackgroundFixture> {
         background.diagnostics.clear();
     }
     let captured = plan.complete(results)?;
-    let (derived, _) = peitho_core::pptx::test_support::derive(&captured)?;
+    let (derived, _) = peitho_core::export::measured::test_support::derive(&captured)?;
     let images = ImageBytes::load(&captured, m::read_image_bytes)?;
     Ok(BackgroundFixture {
         output: text_package_from(&images)?,
@@ -268,7 +269,7 @@ fn background_grid_png(width: u32, height: u32, alternate: bool) -> Result<Vec<u
 }
 
 pub fn background_probe_package() -> Result<Vec<u8>> {
-    use peitho_core::pptx::design::PngBytes;
+    use peitho_core::export::measured::design::PngBytes;
 
     Ok(peitho_core::keyx::test_support::background_property_probe(
         [

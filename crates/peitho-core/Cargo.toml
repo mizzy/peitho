@@ -7,7 +7,7 @@ license.workspace = true
 [features]
 ts-bindings = ["dep:ts-rs"]
 # Raw capture mutations and independent package halves are only for tests.
-pptx-test-support = []
+export-test-support = []
 # Raw Keynote package construction is only for probes and tests.
 keyx-test-support = []
 
@@ -33,7 +33,7 @@ walkdir.workspace = true
 zip.workspace = true
 
 [dev-dependencies]
-peitho-core = { path = ".", features = ["pptx-test-support"] }
+peitho-core = { path = ".", features = ["export-test-support"] }
 roxmltree.workspace = true
 tempfile.workspace = true
 ts-rs.workspace = true

@@ -1,26 +1,28 @@
 #![allow(clippy::result_large_err)]
 
-use peitho_core::pptx::test_support::PlannedCaptureTestExt;
-use peitho_core::pptx::test_support::{self, CapturePlanTestExt};
+use peitho_core::export::measured::test_support::PlannedCaptureTestExt;
+use peitho_core::export::measured::test_support::{self, CapturePlanTestExt};
 
-#[path = "support/pptx_measure.rs"]
+#[path = "support/export_measure.rs"]
 mod m;
 #[path = "support/pptx_package.rs"]
 mod support;
 
 use std::io::{Cursor, Read, Write};
 
-use peitho_core::pptx::{
-    build,
-    capture::{CaptureDiagnostic, CapturePlan, DiagnosticKind},
-    design::{self, ListLevel},
-    layout::{self, DerivedLayouts},
-    measure::{validate_measurement, MeasurementLocation, PptxMeasurement},
+use peitho_core::{
+    export::measured::{
+        capture::{CaptureDiagnostic, CapturePlan, DiagnosticKind},
+        design::{self, ListLevel},
+        layout::{self, DerivedLayouts},
+        measure::{validate_measurement, ExportMeasurement, MeasurementLocation},
+    },
+    pptx::build,
 };
 use roxmltree::{Document, Node};
 use serde_json::{json, Value};
 
-fn derive(source: &str, measured: &PptxMeasurement) -> DerivedLayouts {
+fn derive(source: &str, measured: &ExportMeasurement) -> DerivedLayouts {
     let deck = m::render(source);
     let plan = CapturePlan::new(validate_measurement(&deck, measured).unwrap(), 1.0).unwrap();
     let mut captures = m::capture_results(&plan);
@@ -803,7 +805,7 @@ fn assert_marker_variants() {
 
 #[test]
 fn pptx_mixed_slot_keeps_every_group_and_editable_table() {
-    let edge_frame = |rect: peitho_core::pptx::measure::Rect| {
+    let edge_frame = |rect: peitho_core::export::measured::measure::Rect| {
         let emu = |px| design::EmuOffset::from_px(px).unwrap().get();
         design::Rect {
             x: emu(rect.x),
@@ -847,7 +849,8 @@ fn pptx_mixed_slot_keeps_every_group_and_editable_table() {
                 continue;
             };
             assert_eq!(*frame, edge_frame(wire.rect.unwrap()));
-            let peitho_core::pptx::measure::MeasuredContent::Table { rows, .. } = &wire.content
+            let peitho_core::export::measured::measure::MeasuredContent::Table { rows, .. } =
+                &wire.content
             else {
                 unreachable!()
             };
@@ -1066,7 +1069,7 @@ fn pptx_empty_table_cell_emits_one_empty_paragraph() {
 
 #[test]
 fn pptx_padding_only_empty_rows_and_columns_keep_the_table_frame() {
-    use peitho_core::pptx::measure::MeasuredContent;
+    use peitho_core::export::measured::measure::MeasuredContent;
     for empty_row in [true, false] {
         let mut measured = m::mixed();
         let fragment = &mut measured.pages[0].slots[1].fragments[1];
@@ -1112,7 +1115,7 @@ fn pptx_padding_only_empty_rows_and_columns_keep_the_table_frame() {
 
 #[test]
 fn pptx_table_grid_and_frame_share_rounded_edges() {
-    use peitho_core::pptx::measure::MeasuredContent;
+    use peitho_core::export::measured::measure::MeasuredContent;
     for (x, y) in [(0.0, 0.0), (20.125, 120.375), (-0.125, -0.125)] {
         let mut measured = m::mixed();
         let fragment = &mut measured.pages[0].slots[1].fragments[1];
@@ -1120,7 +1123,7 @@ fn pptx_table_grid_and_frame_share_rounded_edges() {
             panic!("table fixture")
         };
         *columns = vec![285.25, 285.25];
-        fragment.rect = Some(peitho_core::pptx::measure::Rect {
+        fragment.rect = Some(peitho_core::export::measured::measure::Rect {
             x,
             y,
             w: 570.5,
@@ -1129,7 +1132,7 @@ fn pptx_table_grid_and_frame_share_rounded_edges() {
         for (r, row) in rows.iter_mut().enumerate() {
             row.height_px = 36.25;
             for (c, cell) in row.cells.iter_mut().enumerate() {
-                cell.rect = peitho_core::pptx::measure::Rect {
+                cell.rect = peitho_core::export::measured::measure::Rect {
                     x: x + c as f64 * 285.25,
                     y: y + r as f64 * 36.25,
                     w: 285.25,
@@ -1173,7 +1176,7 @@ fn pptx_table_grid_and_frame_share_rounded_edges() {
 #[test]
 fn pptx_cell_margins_use_the_positioned_text_frame_on_every_side() {
     let mut measured = m::mixed();
-    let peitho_core::pptx::measure::MeasuredContent::Table { rows, .. } =
+    let peitho_core::export::measured::measure::MeasuredContent::Table { rows, .. } =
         &mut measured.pages[0].slots[1].fragments[1].content
     else {
         panic!("table")
@@ -1225,7 +1228,7 @@ fn pptx_cell_borders_keep_four_distinct_sides() {
         "| Head |\n| ---- |",
     );
     let mut measured = m::mixed();
-    let peitho_core::pptx::measure::MeasuredContent::Table { columns, rows } =
+    let peitho_core::export::measured::measure::MeasuredContent::Table { columns, rows } =
         &mut measured.pages[0].slots[1].fragments[1].content
     else {
         panic!("table")
@@ -1284,7 +1287,7 @@ fn pptx_shared_cell_edges_emit_the_same_resolved_line_on_both_sides() {
         (false, false, true),
     ] {
         let mut measured = m::mixed();
-        let peitho_core::pptx::measure::MeasuredContent::Table { rows, .. } =
+        let peitho_core::export::measured::measure::MeasuredContent::Table { rows, .. } =
             &mut measured.pages[0].slots[1].fragments[1].content
         else {
             panic!("table")
@@ -1348,7 +1351,7 @@ fn pptx_shared_cell_edges_emit_the_same_resolved_line_on_both_sides() {
 #[test]
 fn pptx_table_cell_padding_uses_its_wire_body_origin() {
     let mut measured = m::mixed();
-    let peitho_core::pptx::measure::MeasuredContent::Table { rows, .. } =
+    let peitho_core::export::measured::measure::MeasuredContent::Table { rows, .. } =
         &mut measured.pages[0].slots[1].fragments[1].content
     else {
         unreachable!()
@@ -1401,12 +1404,12 @@ fn pptx_later_groups_and_cells_use_master_defaults_and_never_vote_into_the_place
     let mut measured = m::mixed();
     for index in [0, 2, 4] {
         let paragraph = match &mut measured.pages[0].slots[1].fragments[index].content {
-            peitho_core::pptx::measure::MeasuredContent::Text { paragraphs, .. } => {
-                &mut paragraphs[0]
-            }
+            peitho_core::export::measured::measure::MeasuredContent::Text {
+                paragraphs, ..
+            } => &mut paragraphs[0],
             _ => unreachable!(),
         };
-        paragraph.align = peitho_core::pptx::measure::TextAlign::Center;
+        paragraph.align = peitho_core::export::measured::measure::TextAlign::Center;
         paragraph.runs[0].style.size_px = 40.25;
         paragraph.runs[0].style.bold = true;
         paragraph.runs[0].style.letter_spacing_px = 0.125;
@@ -1470,7 +1473,7 @@ fn pptx_later_groups_and_cells_use_master_defaults_and_never_vote_into_the_place
 
 #[test]
 fn pptx_converted_image_slots_require_every_planned_capture_and_report_notes() {
-    use peitho_core::pptx::capture::CaptureOperation;
+    use peitho_core::export::measured::capture::CaptureOperation;
     let deck = m::render(m::MIXED);
     let measured = m::mixed();
     for missing in ["image:3", "image:4"] {
@@ -1509,7 +1512,7 @@ fn pptx_converted_image_slots_require_every_planned_capture_and_report_notes() {
     assert_eq!(notes.len(), 3);
     assert!(notes
         .iter()
-        .all(|d| d.severity() == peitho_core::pptx::capture::DiagnosticSeverity::Note));
+        .all(|d| d.severity() == peitho_core::export::measured::capture::DiagnosticSeverity::Note));
     let derived = test_support::derive(&captured).unwrap().0;
     package(&derived);
 }
@@ -1624,7 +1627,7 @@ fn pptx_package_pairs_each_page_with_its_derived_layout() {
 
 fn derive_result(
     source: &str,
-    measured: &PptxMeasurement,
+    measured: &ExportMeasurement,
 ) -> Result<DerivedLayouts, layout::LayoutDerivationError> {
     let deck = m::render(source);
     let plan = CapturePlan::new(validate_measurement(&deck, measured).unwrap(), 1.0).unwrap();
@@ -3248,7 +3251,7 @@ fn pptx_native_runs_break_on_same_level_markerless_paragraphs_and_ignore_deeper_
 
 #[test]
 fn pptx_adjacent_identical_ordered_lists_warn_once_per_logical_slide() {
-    use peitho_core::pptx::capture::DiagnosticSeverity;
+    use peitho_core::export::measured::capture::DiagnosticSeverity;
     let mut pages = Vec::new();
     for step in 0..=1 {
         let mut fragments = vec![
@@ -3396,7 +3399,7 @@ fn pptx_picture_placement_distinguishes_free_geometry_from_inheritance() {
 #[test]
 fn pptx_cell_text_that_leaves_the_cell_has_a_located_margin_error() {
     let mut measured = m::mixed();
-    let peitho_core::pptx::measure::MeasuredContent::Table { rows, .. } =
+    let peitho_core::export::measured::measure::MeasuredContent::Table { rows, .. } =
         &mut measured.pages[0].slots[1].fragments[1].content
     else {
         panic!("table")
@@ -3466,12 +3469,12 @@ fn pptx_two_image_slot_votes_only_its_first_captured_picture() {
 #[test]
 fn pptx_crop_that_rounds_away_the_source_is_a_located_conversion_error() {
     let mut measured = m::mixed();
-    let peitho_core::pptx::measure::MeasuredContent::Picture { crop, .. } =
+    let peitho_core::export::measured::measure::MeasuredContent::Picture { crop, .. } =
         &mut measured.pages[0].slots[3].fragments[0].content
     else {
         panic!("picture")
     };
-    *crop = Some(peitho_core::pptx::measure::MeasuredSourceCrop {
+    *crop = Some(peitho_core::export::measured::measure::MeasuredSourceCrop {
         l: 0.499999,
         t: 0.0,
         r: 0.499999,
@@ -3496,15 +3499,15 @@ fn pptx_crop_that_rounds_away_the_source_is_a_located_conversion_error() {
 fn pptx_image_set_reads_only_derived_native_fragments_and_deduplicates_sources() {
     let source = m::MIXED.replace("same.png", "native.png");
     let mut measured = m::mixed();
-    if let peitho_core::pptx::measure::MeasuredContent::Picture { src, .. } =
+    if let peitho_core::export::measured::measure::MeasuredContent::Picture { src, .. } =
         &mut measured.pages[0].slots[3].fragments[5].content
     {
         *src = m::image_src("native.png");
     }
     measured.pages[0].slots[3].fragments[1].content =
-        peitho_core::pptx::measure::MeasuredContent::Raster {
-            reason: Some(peitho_core::pptx::measure::RasterReason::Fragment(
-                peitho_core::pptx::measure::FragmentRasterReason::UnsupportedPicturePainting,
+        peitho_core::export::measured::measure::MeasuredContent::Raster {
+            reason: Some(peitho_core::export::measured::measure::RasterReason::Fragment(
+                peitho_core::export::measured::measure::FragmentRasterReason::UnsupportedPicturePainting,
             )),
         };
     let derived = derive(&source, &measured);
@@ -3527,7 +3530,7 @@ fn pptx_image_set_reads_only_derived_native_fragments_and_deduplicates_sources()
 
 #[test]
 fn pptx_image_set_attaches_the_native_fragment_to_read_and_magic_errors() {
-    use peitho_core::pptx::InvalidImageBytes;
+    use peitho_core::export::measured::InvalidImageBytes;
     let derived = derive(m::MIXED, &m::mixed());
     let error = test_support::load_images(&derived, |_| {
         Err(std::io::Error::new(
@@ -3616,13 +3619,13 @@ fn pptx_native_image_bytes_determine_media_names_and_content_types() {
 fn pptx_picture_corner_over_range_remains_a_located_conversion_error() {
     let mut measured = m::mixed();
     let image = &mut measured.pages[0].slots[3].fragments[0];
-    image.rect = Some(peitho_core::pptx::measure::Rect {
+    image.rect = Some(peitho_core::export::measured::measure::Rect {
         x: 0.0,
         y: 0.0,
         w: 9.0,
         h: 9.0,
     });
-    let peitho_core::pptx::measure::MeasuredContent::Picture { corner_radius, .. } =
+    let peitho_core::export::measured::measure::MeasuredContent::Picture { corner_radius, .. } =
         &mut image.content
     else {
         panic!("picture")
@@ -3676,7 +3679,7 @@ fn pptx_raw_inline_html_href_is_encoded_at_the_relationship_boundary() {
         )],
     );
     let output = tempfile::tempdir().unwrap();
-    assert!(peitho_core::render_pptx_measure_document(
+    assert!(peitho_core::render_export_measure_document(
         &deck.check_stylesheet_imports(output.path())
     )
     .unwrap()
@@ -3967,7 +3970,7 @@ fn pptx_character_removals_cover_body_code_cells_and_notes_once_per_logical_frag
         }
         for slot in &mut page.slots {
             for fragment in &mut slot.fragments {
-                use peitho_core::pptx::measure::MeasuredContent;
+                use peitho_core::export::measured::measure::MeasuredContent;
                 match &mut fragment.content {
                     MeasuredContent::Text { paragraphs, .. } => {
                         for p in paragraphs {
@@ -4238,7 +4241,7 @@ fn pptx_plain_links_are_reported_once_per_logical_fragment() {
         );
         assert_eq!(
             link.severity(),
-            peitho_core::pptx::capture::DiagnosticSeverity::Note
+            peitho_core::export::measured::capture::DiagnosticSeverity::Note
         );
     }
 }

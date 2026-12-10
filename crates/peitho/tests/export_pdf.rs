@@ -35,7 +35,7 @@ fn export_pdf_warns_once_for_missing_stylesheet_import_and_succeeds() {
     output.assert()
         .success()
         .stderr(predicate::str::contains(
-            "warning: 00-missing.css imports \"fonts/missing/index.css\", which is not a file in the output; browsers ignore it and PPTX export skips it",
+            "warning: 00-missing.css imports \"fonts/missing/index.css\", which is not a file in the output; browsers ignore it and the PowerPoint and Keynote exports skip it",
         ).count(1));
     assert!(fs::read(dir.path().join("deck.pdf"))
         .unwrap()

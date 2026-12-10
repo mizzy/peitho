@@ -280,7 +280,8 @@ key rather than printing a slide whose script never found its root.
 ## Layouts and PowerPoint export
 
 `peitho export pptx` measures the rendered slide and rebuilds it from
-PowerPoint shapes, so a layout needs nothing PowerPoint-specific. What the
+PowerPoint shapes, so a layout needs nothing PowerPoint-specific. Keynote uses
+the same measurements and captures with its own package writer. What the
 layout does decides how much of the result is editable:
 
 - Only slot content becomes editable text. Text written in the layout HTML

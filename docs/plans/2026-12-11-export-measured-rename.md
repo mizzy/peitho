@@ -1,6 +1,6 @@
 # Issue #852: name the shared measured export pipeline
 
-Implementation plan only. Applies the author's 2026-12-10 decisions supplied with the issue. The shared front half becomes `peitho_core::export::measured`: exports built from measured values. PDF and HTML keep their existing pipelines. No compatibility exports remain under `pptx`.
+Implementation plan with the binding reviewer amendments. Re-read `pptxCapture.ts`, `pptxMeasure.ts` and `render.rs` after #859: the static capture sheet is emitted by Rust and adopted before geometry; retain that behavior and rename its `PptxCaptureSheetError` too. Applies the author's 2026-12-10 decisions supplied with the issue. The shared front half becomes `peitho_core::export::measured`: exports built from measured values. PDF and HTML keep their existing pipelines. No compatibility exports remain under `pptx`.
 
 The contract is **identical `.pptx` and `.keyx` package bytes for every deck**. Preserve geometry, validation decisions, capture order/encoding, diagnostics order, serialization, ZIP order and metadata. Production terminal changes are limited to the shared-stage messages below. Renamed private HTML, generated bindings and their document fixture necessarily change; package goldens do not.
 
@@ -31,7 +31,7 @@ Path abbreviations in the inventories: **C** = `crates/peitho-core/src`, **CT** 
 | `pptx/slide.rs` | Stay: slide/notes/text/table/picture XML only. Import measured captures, links and layout values directly. |
 | `pptx/test_support.rs` | Split: `CaptureResults`, both capture extension traits, `load_images`, `derive`, `deduplicate_diagnostics` go to `export/measured/test_support.rs`; `build_design` and `emit_first_page_with_shape_id` stay. |
 
-Add `C/export/mod.rs` and `C/export/measured/mod.rs`, exposed by `C/lib.rs`. Move `C/script.rs` and `C/script_tests.rs` to `export/measured/script.rs` and `export/measured/script_tests.rs`; both emitters and capture use that single script authority. `image_orientation.rs` stays at C and imports measured classification. `render.rs` stays at C: rename its measurement renderer/annotations and import measured contracts; do not relocate ordinary rendering, PDF or HTML.
+Add `C/export/mod.rs` and `C/export/measured/mod.rs`, exposed by `C/lib.rs`. Move `C/script.rs` and `C/script_tests.rs` to `export/measured/script.rs` and `export/measured/script_tests.rs`; both emitters and capture use that single script authority. `image_orientation.rs` stays at C and imports measured classification. `render.rs` stays at C: rename its measurement renderer and private protocol; keep `MeasureAnnotations` and import measured contracts; do not relocate ordinary rendering, PDF or HTML.
 
 `ImageBytes::load` must return a shared `ImageLoadError::{Derivation,Image}`, rather than a PowerPoint error. `pptx::PackageBuildError` retains only `Design`, `Slide`, `Package`. Keep concrete sources/help and sealed capture-to-image ownership. Both emitters use the existing read-only `EmissionInput` view; do not expose writable fields to make the move compile. Replace ancestor-specific visibility with narrowly scoped crate access/getters where necessary, including `LayoutId` access; no measured production module imports either emitter.
 
@@ -41,30 +41,30 @@ These rows also supply the file old → new names. PowerPoint integration tests 
 
 | Current item | Decision / new item |
 | --- | --- |
-| `C/pptx_measure_bootstrap.js` | Move to `C/measured_export_bootstrap.js`. |
-| `P/src/pptxMeasure.ts` | Move to `P/src/measuredExport.ts`. |
-| `P/src/pptxCapture.ts` | Move to `P/src/measuredExportCapture.ts`. |
-| `P/src/pptxLineBoxes.ts` | Move to `P/src/measuredExportLineBoxes.ts`. |
-| `P/dist/pptx-measure.js` | Replace with generated `P/dist/measured-export.js`. |
-| `P/test/pptxMeasure.test.ts` | Move to `P/test/measuredExport.test.ts`. |
-| `P/test/pptxMeasureDocument.test.ts` | Move to `P/test/measuredExportDocument.test.ts`. |
-| `P/test/pptxContentRects.test.ts` | Move to `P/test/measuredExportContentRects.test.ts`. |
-| `P/test/pptxMainCases.ts` | Move to `P/test/measuredExportMainCases.ts`. |
-| `P/test/recordPptxMain.mjs` | Move to `P/test/recordMeasuredExportMain.mjs`; preserve its pinned historical source protocol, described below. |
-| `P/test/fixtures/pptx-main-measurements.json` | Move byte-for-byte to `measured-export-main-measurements.json`; retain revision and measurement values. |
-| `P/test/fixtures/pptx-measure-document.html` | Move/regenerate as `measured-export-document.html` from Rust and rebuilt bundles. |
-| `CT/pptx_measure.rs` | Move to `CT/measured_export_measure.rs`. |
-| `CT/pptx_layout_derivation.rs` | Split: measured assertions → `CT/measured_export_layout_derivation.rs`; PowerPoint `design_xml`/package read-back assertions → `CT/pptx_build.rs`. |
-| `CT/pptx_build.rs` | Split: shared sealed capture/loading/error assertions → `CT/measured_export_pipeline.rs`; PowerPoint build/part assertions stay. |
+| `C/pptx_measure_bootstrap.js` | Move to `C/export_measure_bootstrap.js`. |
+| `P/src/pptxMeasure.ts` | Move to `P/src/exportMeasure.ts`. |
+| `P/src/pptxCapture.ts` | Move to `P/src/exportCapture.ts`. |
+| `P/src/pptxLineBoxes.ts` | Move to `P/src/exportLineBoxes.ts`. |
+| `P/dist/pptx-measure.js` | Replace with generated `P/dist/export-measure.js`. |
+| `P/test/pptxMeasure.test.ts` | Move to `P/test/exportMeasure.test.ts`. |
+| `P/test/pptxMeasureDocument.test.ts` | Move to `P/test/exportMeasureDocument.test.ts`. |
+| `P/test/pptxContentRects.test.ts` | Move to `P/test/exportContentRects.test.ts`. |
+| `P/test/pptxMainCases.ts` | Move to `P/test/exportMainCases.ts`. |
+| `P/test/recordPptxMain.mjs` | Move to `P/test/recordExportMain.mjs`; preserve its pinned historical source protocol, described below. |
+| `P/test/fixtures/pptx-main-measurements.json` | Move byte-for-byte to `export-main-measurements.json`; retain revision and measurement values. |
+| `P/test/fixtures/pptx-measure-document.html` | Move/regenerate as `export-measure-document.html` from Rust and rebuilt bundles. |
+| `CT/pptx_measure.rs` | Move to `CT/export_measure.rs`. |
+| `CT/pptx_layout_derivation.rs` | Split: measured assertions → `CT/export_layout_derivation.rs`; PowerPoint `design_xml`/package read-back assertions → `CT/pptx_build.rs`. |
+| `CT/pptx_build.rs` | Split: shared sealed capture/loading/error assertions → `CT/export_pipeline.rs`; PowerPoint build/part assertions stay. |
 | `CT/pptx_package.rs` | Stay: OPC/package tests. Import shared media/design types at their new paths. |
 | `CT/pptx_slide.rs` | Stay: PowerPoint slide XML tests. |
 | `CT/pptx_xsd.rs` | Stay: PowerPoint/OPC XSD tests, including encoded-target validation as `xs:anyURI`. |
-| `CT/support/pptx_measure.rs` | Move to `CT/support/measured_export_measure.rs`; update every `#[path]` consumer and the lib's `pptx_measure_test_support` module. |
+| `CT/support/pptx_measure.rs` | Move to `CT/support/export_measure.rs`; update every `#[path]` consumer and the lib's `pptx_measure_test_support` module. |
 | `CT/support/pptx_fixtures.rs` | Stay: sample PowerPoint packages for package/XSD/visual tests, despite using shared design values. |
 | `CT/support/pptx_package.rs` | Stay: independent OPC checker with literal format contracts. |
-| `B/cdp/pptx.rs` | Move to `B/cdp/measured_export.rs`; update `cdp.rs` module/imports and `network.rs` settled types/constants. |
-| `B/tests/pptx_capture_tests.rs` | Split: shared capture/pixel/plan tests and utilities → `measured_export_capture_tests.rs`; PowerPoint XML/anchor read-back cases → `pptx_export_tests.rs`. Remove the old capture file. |
-| `B/tests/pptx_export_tests.rs` | Split: shared lifecycle/readiness/capture-mode/asset-reader/error tests → `measured_export_tests.rs`; PowerPoint command/output/emission/error-format assertions stay. |
+| `B/cdp/pptx.rs` | Move to `B/cdp/export_measure.rs`; update `cdp.rs` module/imports and `network.rs` settled types/constants. |
+| `B/tests/pptx_capture_tests.rs` | Split: shared capture/pixel/plan tests and utilities → `export_capture_tests.rs`; PowerPoint XML/anchor read-back cases → `pptx_export_tests.rs`. Remove the old capture file. |
+| `B/tests/pptx_export_tests.rs` | Split: shared lifecycle/readiness/capture-mode/asset-reader/error tests → `export_measure_tests.rs`; PowerPoint command/output/emission/error-format assertions stay. |
 | `B/main.rs` | Split by responsibility in place: rename shared capture helpers/tests; retain `export_pptx`, `build_pptx_output`, `write_pptx_output`, `run_chrome_pptx_with_timeout`, `run_pptx_export_with`, `PptxCapturedOutput`, `pptx_export_error`. Pass the closed export kind into shared preparation. |
 | `B/export_keyx.rs`, `B/tests/keyx_export_tests.rs` | Stay; consume measured types/helpers/document and typed errors directly. |
 | `B/labels.rs` | Stay; imports change to measured. Keep `render_pptx_diagnostic` and existing `ExportFormat` dispatch and output strings. |
@@ -73,12 +73,12 @@ These rows also supply the file old → new names. PowerPoint integration tests 
 | `BT/pptx_powerpoint_attestation.rs` | Stay: PowerPoint acceptance gate; update discovery/tests. |
 | `BT/keyx_keynote_attestation.rs`, `BT/util/exporter_attestation.rs` | Stay; replace subtraction/exclusions with the two set unions below. |
 | `BT/util/pptx_visual.rs` | Stay: LibreOffice-rendered PowerPoint comparisons; update moved deck/support paths, not renderer identity or goldens. |
-| `BT/fixtures/pptx-capture/**` | Move whole to `BT/fixtures/measured-export-capture/**` (deck, CSS, capture layout, SVG). |
-| `BT/fixtures/pptx-fragment-fallback/**` | Move whole to `BT/fixtures/measured-export-fragment-fallback/**` (both decks and both layouts). |
-| `BT/fixtures/pptx-links-numbers-notes/**` | Move whole to `BT/fixtures/measured-export-links-numbers-notes/**` (final/steps decks, layout, theme). |
-| `BT/fixtures/pptx-mixed-slots/**` | Move whole to `BT/fixtures/measured-export-mixed-slots/**` (deck, layout, theme, three PNGs and SVG). |
-| `BT/fixtures/pptx-paragraph-columns/**` | Move whole to `BT/fixtures/measured-export-paragraph-columns/**` (deck, CSS, all layouts). |
-| `BT/fixtures/pptx/` deck/assets | Split: `cards.md`, `mixed.md`, `notes.md`, `layout.html`, `mixed.css`, `theme.css`, `native.png`, `converted.svg`, `converted.webp` → `BT/fixtures/measured-export/` with basenames/bytes unchanged. |
+| `BT/fixtures/pptx-capture/**` | Move whole to `BT/fixtures/export-capture/**` (deck, CSS, capture layout, SVG). |
+| `BT/fixtures/pptx-fragment-fallback/**` | Move whole to `BT/fixtures/export-fragment-fallback/**` (both decks and both layouts). |
+| `BT/fixtures/pptx-links-numbers-notes/**` | Move whole to `BT/fixtures/export-links-numbers-notes/**` (final/steps decks, layout, theme). |
+| `BT/fixtures/pptx-mixed-slots/**` | Move whole to `BT/fixtures/export-mixed-slots/**` (deck, layout, theme, three PNGs and SVG). |
+| `BT/fixtures/pptx-paragraph-columns/**` | Move whole to `BT/fixtures/export-paragraph-columns/**` (deck, CSS, all layouts). |
+| `BT/fixtures/pptx/` deck/assets | Split: `cards.md`, `mixed.md`, `notes.md`, `layout.html`, `mixed.css`, `theme.css`, `native.png`, `converted.svg`, `converted.webp` → `BT/fixtures/export-measure/` with basenames/bytes unchanged. |
 | `BT/fixtures/pptx/Dockerfile` | Stay byte-for-byte: PowerPoint pinned-renderer recipe. |
 | `BT/fixtures/pptx/entrypoint.sh` | Stay byte-for-byte, including internal PowerPoint renderer names. |
 | `BT/fixtures/pptx/render-image.txt` | Stay byte-for-byte: pinned base/snapshot. |
@@ -92,8 +92,8 @@ These rows also supply the file old → new names. PowerPoint integration tests 
 | `scripts/keyx-acceptance/**` other files | Stay: inspected scripts reference orientation assets/examples, not moved Rust sources. Preserve Keynote tooling and deck bytes. |
 | `.github/workflows/ci.yml`: `export_pptx` shard/filter | Stay: `export_pptx_` denotes actual PowerPoint exports. Ensure renamed shared ignored tests run in the other shard exactly once. |
 | `.github/workflows/ci.yml`: `pptx-visual`, `pptx-visual-diagnostics` | Stay: PowerPoint-only job/artifact; preserve runner command and artifact paths. |
-| `.github/workflows/ci.yml`: `dist/pptx-measure.js`, feature comment | Rename drift path → `dist/measured-export.js`; comment → `measured-export-test-support`. Other workflows have no matching names. |
-| `.gitignore`: `!P/dist/pptx-measure.js` | Rename allowlist entry → `!packages/peitho-present/dist/measured-export.js`. |
+| `.github/workflows/ci.yml`: `dist/pptx-measure.js`, feature comment | Rename drift path → `dist/export-measure.js`; comment → `export-test-support`. Other workflows have no matching names. |
+| `.gitignore`: `!P/dist/pptx-measure.js` | Rename allowlist entry → `!packages/peitho-present/dist/export-measure.js`. |
 | `P/esbuild.config.mjs` | Change entry, IIFE global and output per name table. |
 | `P/package.json`: `build` | Keep `node esbuild.config.mjs`; it already delegates to that config. No independent bundle path exists here. |
 | `Makefile` | No current PPTX path/name to rename; verify its delegated builds still work, and update only if implementation introduces a stale reference. |
@@ -101,29 +101,29 @@ These rows also supply the file old → new names. PowerPoint integration tests 
 | `CLAUDE.md` | Update every active old-path/name bullet, structure description, exporter/stylesheet invariants and Gates. Keep issue numbers, historical design-record filenames and PowerPoint-specific names. |
 | `site/content/guide/cli.md` | Replace the Keynote paragraph explaining obsolete PPTX measurement messages with the shared document name and current messages. |
 | `site/content/guide/frontmatter.md`, `layouts.md`, other guide files | Update stylesheet/shared-measurement wording and any moved filename references; retain genuine `export pptx` command/format descriptions. |
-| `docs/testing/editable-pptx-powerpoint.md` | Keep filename; update current source lists and reproducible fixture commands, leaving record/hashes untouched. |
-| `docs/testing/editable-keyx-keynote.md` | Keep filename; replace current mixed-source/exclusion description with measured set, leaving record/hashes untouched. |
+| `docs/testing/editable-pptx-powerpoint.md` | Keep filename; update current source-set descriptions only, leaving records/hashes untouched; edit source-set descriptions only. |
+| `docs/testing/editable-keyx-keynote.md` | Keep filename; replace current mixed-source/exclusion description with measured set, leaving records/hashes untouched; edit source-set descriptions only. |
 | Existing `docs/plans/*pptx*`, `docs/specs/*pptx*` | Stay untouched: history, including their old paths/names and links from active guidance. |
 
-Also update non-PPTX-named consumers found by imports: the `keyx/**` modules above, `image_orientation.rs`, `script_tests.rs`, `render.rs`, `lib.rs`, `cdp.rs`, `cdp/network.rs`, and `BT/util/keyx_fixtures.rs` plus `keyx_{background,cli,note,number,picture,reveal,script,totality}_fixtures.rs`. No export command, extension, schema/cache directory, example title or authored deck text is renamed.
+Also update non-PPTX-named consumers found by imports: the `keyx/**` modules above, `image_orientation.rs`, `script_tests.rs`, `render.rs`, `lib.rs`, `cdp.rs`, `cdp/network.rs`, and `BT/util/keyx_fixtures.rs` plus `keyx_{background,cli,note,number,picture,reveal,script,totality}_fixtures.rs`. No export command, extension, schema/cache directory, example title or authored deck text is renamed. Matrix fixtures are copied into temporary decks with explicit row/output names; verify these before moving any fixture. If a move can change package bytes through a path, leave that fixture in place and report why.
 
 ## Identifier and protocol names
 
-Use `MeasuredExport…` for shared named types, `measured_export…` for Rust/helpers, `measuredExport…` for TS modules, and `measured-export…` for files/protocol tokens. Existing neutral value names remain neutral. The following wire rows also mean `bindings/<old>.ts` → `bindings/<new>.ts`, with all generated imports updated.
+Use `Export…` for shared crate/binding types that carried `Pptx`; keep natural unambiguous nouns within `export::measured`. Use the exact Rust, TS and protocol names below; keep `measure` or `capture` where `export` alone could imply PDF/HTML. Check every destination for collisions before renaming; if one collides, use `measured_export_*` for that name and report it. Existing neutral value names remain neutral. The following wire rows also mean `bindings/<old>.ts` → `bindings/<new>.ts`, with all generated imports updated.
 
 | Old type / generated binding stem | New type / binding stem |
 | --- | --- |
-| `PptxMeasurement` | `MeasuredExportMeasurement` |
-| `PptxCanvas` | `MeasuredExportCanvas` |
-| `PptxPageIdentity` | `MeasuredExportPageIdentity` |
-| `PptxRasterIdentity` | `MeasuredExportRasterIdentity` |
-| `PptxCaptureClip` | `MeasuredExportCaptureClip` |
-| `PptxDecorationKind` | `MeasuredExportDecorationKind` |
-| `PptxDecorationDiagnostic` | `MeasuredExportDecorationDiagnostic` |
-| `PptxBackgroundPreparation` | `MeasuredExportBackgroundPreparation` |
-| `PptxRasterPreparation` | `MeasuredExportRasterPreparation` |
-| `PptxRasterOverflow` | `MeasuredExportRasterOverflow` |
-| `PptxTextGeometry` (hand-written binding writer) | `MeasuredExportTextGeometry` |
+| `PptxMeasurement` | `ExportMeasurement` |
+| `PptxCanvas` | `ExportCanvas` |
+| `PptxPageIdentity` | `ExportPageIdentity` |
+| `PptxRasterIdentity` | `ExportRasterIdentity` |
+| `PptxCaptureClip` | `ExportCaptureClip` |
+| `PptxDecorationKind` | `ExportDecorationKind` |
+| `PptxDecorationDiagnostic` | `ExportDecorationDiagnostic` |
+| `PptxBackgroundPreparation` | `ExportBackgroundPreparation` |
+| `PptxRasterPreparation` | `ExportRasterPreparation` |
+| `PptxRasterOverflow` | `ExportRasterOverflow` |
+| `PptxTextGeometry` (hand-written binding writer) | `ExportTextGeometry` |
 
 | Other old name | New name / disposition |
 | --- | --- |
@@ -136,169 +136,172 @@ Use `MeasuredExport…` for shared named types, `measured_export…` for Rust/he
 | `pptx::PackageBuildError::{Derivation,Image}` | `export::measured::ImageLoadError::{Derivation,Image}` |
 | Shared `pptx::test_support` items | `export::measured::test_support` (only the items enumerated above) |
 | `crate::script::script_neutral`, `pptx::capture::east_asian` | `crate::export::measured::script::{script_neutral,east_asian}` |
-| `PptxImageKind` | `MeasuredExportImageKind` |
-| `pptx_kind` | `measured_export_image_kind` |
-| `MeasureAnnotations` | `MeasuredExportAnnotations` (still private to rendering) |
-| `render_pptx_measure_document` | `render_measured_export_document` (including root export and test shim) |
-| `pptx_measure_test_support` | `measured_export_measure_test_support` |
-| `export_bindings_pptxtextgeometry` | `export_bindings_measuredexporttextgeometry` |
-| `PptxCaptureClient` | `MeasuredExportCaptureClient` |
-| `PptxMeasurementReady` | `MeasuredExportMeasurementReady` |
-| `PptxCaptureOptions` | `MeasuredExportCaptureOptions` |
-| `PptxNetworkTracking` | `MeasuredExportNetworkTracking` |
-| `SettledPptx` | `SettledMeasuredExport` |
-| `PptxCaptureSource` | `MeasuredExportCaptureSource` |
-| `PptxMeasurementDiagnostic` | `MeasuredExportMeasurementDiagnostic` |
-| `PptxPageUnsettledDiagnostic` | `MeasuredExportPageUnsettledDiagnostic` |
-| `PptxPackageDiagnostic` / `pptx_package_error` | Keep for emission errors; shared loading failures use new `MeasuredExportImageDiagnostic` / `measured_export_image_error`, preserving sources/help. Keynote no longer imports a PowerPoint error adapter. |
-| `prepare_pptx_measurement` | `prepare_measured_export_measurement` |
-| `with_pptx_capture` | `with_measured_export_capture` |
-| `with_pptx_capture_error_handler` | `with_measured_export_capture_error_handler` |
-| `read_pptx_asset` | `read_measured_export_asset` |
-| `pptx_network_diagnostic` | `measured_export_network_diagnostic` |
-| `pptx_error_with_network_diagnostic` | `measured_export_error_with_network_diagnostic`; keep typed format selection so existing PPTX/Keynote diagnostic wording is preserved. |
-| `pptx_background_capture_mode` | `measured_export_background_capture_mode` |
-| `pptx_background_capture_mode_from_env` | `measured_export_background_capture_mode_from_env` |
-| `cdp::measure_pptx` | `cdp::measure_measured_export` |
-| `decode_pptx_measurement` | `decode_measured_export_measurement` |
-| `execute_pptx_capture` | `execute_measured_export_capture` |
-| `wait_for_pptx_ready` | `wait_for_measured_export_ready` |
-| `pptx_operation_deadline` | `measured_export_operation_deadline` |
+| `PptxImageKind` | `ExportImageKind` |
+| `pptx_kind` | `export_image_kind` |
+| `MeasureAnnotations` | `MeasureAnnotations` (still private to rendering) |
+| `render_pptx_measure_document` | `render_export_measure_document` (including root export and test shim) |
+| `pptx_measure_test_support` | `export_measure_test_support` |
+| `export_bindings_pptxtextgeometry` | `export_bindings_exporttextgeometry` |
+| `PptxCaptureClient` | `ExportCaptureClient` |
+| `PptxMeasurementReady` | `ExportMeasurementReady` |
+| `PptxCaptureOptions` | `ExportCaptureOptions` |
+| `PptxNetworkTracking` | `ExportNetworkTracking` |
+| `SettledPptx` | `SettledExportPage` |
+| `PptxCaptureSource` | `ExportCaptureSource` |
+| `PptxMeasurementDiagnostic` | `ExportMeasurementDiagnostic` |
+| `PptxPageUnsettledDiagnostic` | `ExportPageUnsettledDiagnostic` |
+| `PptxPackageDiagnostic` / `pptx_package_error` | Keep for emission errors; shared loading failures use new `ExportImageDiagnostic` / `export_image_error`, preserving sources/help. Keynote no longer imports a PowerPoint error adapter. |
+| `prepare_pptx_measurement` | `prepare_export_measurement` |
+| `with_pptx_capture` | `with_export_capture` |
+| `with_pptx_capture_error_handler` | `with_export_capture_error_handler` |
+| `read_pptx_asset` | `read_export_asset` |
+| `pptx_network_diagnostic` | `export_network_diagnostic` |
+| `pptx_error_with_network_diagnostic` | `export_error_with_network_diagnostic`; keep typed format selection so existing PPTX/Keynote diagnostic wording is preserved. |
+| `pptx_background_capture_mode` | `export_background_capture_mode` |
+| `pptx_background_capture_mode_from_env` | `export_background_capture_mode_from_env` |
+| `cdp::measure_pptx` | `cdp::measure_export` |
+| `decode_pptx_measurement` | `decode_export_measurement` |
+| `execute_pptx_capture` | `execute_export_capture` |
+| `wait_for_pptx_ready` | `wait_for_export_measure_ready` |
+| `pptx_operation_deadline` | `export_operation_deadline` |
 | `write_shared_assets_for_export(.., kind)` | Fold into `write_shared_assets(..)`; the warning becomes neutral for every caller instead of defaulting unrelated commands to `Pptx`. |
-| `PeithoPptxMeasure` | `PeithoMeasuredExport` (scoped IIFE global) |
-| `MeasurePptxOptions` | `MeasuredExportOptions` |
-| `measurePptx` | `measureMeasuredExport` |
-| `beginPptxMeasurement` | `beginMeasuredExportMeasurement` |
-| `completePptxMeasurement` | `completeMeasuredExportMeasurement` |
-| `failPptxMeasurement` | `failMeasuredExportMeasurement` |
-| `waitForPptxDocument` | `waitForMeasuredExportDocument` |
-| `waitForPptxFonts` | `waitForMeasuredExportFonts` |
-| `waitForPptxSettle` | `waitForMeasuredExportSettle` |
-| `withoutPptxTransitions` | `withoutMeasuredExportTransitions` |
-| `preparePptxBackground` | `prepareMeasuredExportBackground` |
-| `isolatePptxRaster` | `isolateMeasuredExportRaster` |
-| `restorePptxRaster` | `restoreMeasuredExportRaster` |
-| `PptxPageUnsettledError` | `MeasuredExportPageUnsettledError` |
-| `PptxUnsupportedContentError` | `MeasuredExportUnsupportedContentError` |
-| `PptxCaptureStateError` | `MeasuredExportCaptureStateError` |
-| `PptxCaptureDomError` | `MeasuredExportCaptureDomError` |
-| `PptxCaptureLayoutError` | `MeasuredExportCaptureLayoutError` |
-| `PptxCaptureOwnershipError` | `MeasuredExportCaptureOwnershipError` |
-| `PptxCaptureClipError` | `MeasuredExportCaptureClipError` |
-| `PptxTestClip`, `PptxTestPixels` | `MeasuredExportTestClip`, `MeasuredExportTestPixels` |
-| `FakePptxClient`, `FakeSettledPptx` | `FakeMeasuredExportClient`, `FakeSettledMeasuredExport` |
-| `pptxProbeStyles` | `measuredExportProbeStyles` (test window property) |
-| Shared test/helper `pptx_*` identifiers in moved measurement/derivation/capture tests, `render.rs`, `cdp.rs`, orientation/script tests | `measured_export_*`, keeping suffixes; same rule for `assert_pptx_*`, `render_pptx_fragment_fixture`, `strip_pptx_measure_annotations`, `capture_pptx_background` → `assert_measured_export_*`, `render_measured_export_fragment_fixture`, `strip_measured_export_annotations`, `capture_measured_export_background`. Retained format-specific tests keep `pptx_*`. |
-| `pptx_{measure_dump,measure_validate,background_dump,plan_dump}` | `measured_export_{measure_dump,measure_validate,background_dump,plan_dump}`; update ignored-test instructions and filters. |
-| `PPTX_MEASURE_JS`, `PPTX_SLIDE_LAYER_RULE` | `MEASURED_EXPORT_JS`, `MEASURED_EXPORT_SLIDE_LAYER_RULE` |
-| `PPTX_MEASUREMENT_PAGE_TIMEOUT`, `PPTX_QUIET_PERIOD` | `MEASURED_EXPORT_MEASUREMENT_PAGE_TIMEOUT`, `MEASURED_EXPORT_QUIET_PERIOD` |
-| `__PEITHO_PPTX_SLIDES__`, `__PEITHO_PPTX_EXPAND__`, `__PEITHO_MEASURE_JS__` | `__PEITHO_MEASURED_EXPORT_SLIDES__`, `__PEITHO_MEASURED_EXPORT_EXPAND__`, `__PEITHO_MEASURED_EXPORT_JS__` |
-| `pptx-measure.html` (both exporters) | `measured-export.html` |
-| `Peitho PPTX Measurement` (HTML title) | `Peitho Measured Export` |
-| `Symbol.for("peitho.pptx.measure")` | `Symbol.for("peitho.measured-export")` |
-| `peitho-pptx-pages` | `peitho-measured-export-pages` |
-| `peitho-pptx-font-probe` | `peitho-measured-export-font-probe` |
-| `data-peitho-pptx-ready` | `data-peitho-measured-export-ready` |
-| `data-peitho-pptx-error` | `data-peitho-measured-export-error` |
-| `data-peitho-pptx-measure-error` | `data-peitho-measured-export-measure-error` |
-| `data-peitho-pptx-measured` | `data-peitho-measured-export-measured` |
-| `data-peitho-pptx-raster` | `data-peitho-measured-export-raster` (legacy rejection exception below) |
-| `data-peitho-pptx-keep` | `data-peitho-measured-export-keep` |
-| `data-peitho-pptx-capture` | `data-peitho-measured-export-capture` |
-| `@layer peitho-pptx-capture` | `@layer peitho-measured-export-capture` (including CSSOM name checks) |
-| `PEITHO_PPTX_CAPTURE_EVERY_BACKGROUND` | `PEITHO_MEASURED_EXPORT_CAPTURE_EVERY_BACKGROUND`; retain exactly the `1`-only selection semantics. |
-| `PEITHO_PPTX_MEASURE_DECK` | `PEITHO_MEASURED_EXPORT_MEASURE_DECK` |
-| `PEITHO_PPTX_MEASURE_OUT` | `PEITHO_MEASURED_EXPORT_MEASURE_OUT` |
-| `PEITHO_PPTX_MEASURE_PAGE` | `PEITHO_MEASURED_EXPORT_MEASURE_PAGE` |
-| `PEITHO_PPTX_MEASURE_JSON` | `PEITHO_MEASURED_EXPORT_MEASURE_JSON` |
-| `UPDATE_PPTX_MEASURE_FIXTURE` | `UPDATE_MEASURED_EXPORT_FIXTURE` |
-| `PPTX_MAIN_MEASURE_SOURCE` | `MEASURED_EXPORT_MAIN_SOURCE` |
-| Recorder temp prefix `test/.pptx-main-` | `test/.measured-export-main-` |
-| `pptx-test-support` | `measured-export-test-support`; gates both shared mutation helpers and retained PowerPoint test-only helpers. Keep `keyx-test-support` separate. |
+| `PeithoPptxMeasure` | `PeithoExportMeasure` (scoped IIFE global) |
+| `MeasurePptxOptions` | `MeasureExportOptions` |
+| `measurePptx` | `measureExport` |
+| `beginPptxMeasurement` | `beginExportMeasurement` |
+| `completePptxMeasurement` | `completeExportMeasurement` |
+| `failPptxMeasurement` | `failExportMeasurement` |
+| `waitForPptxDocument` | `waitForExportDocument` |
+| `waitForPptxFonts` | `waitForExportFonts` |
+| `waitForPptxSettle` | `waitForExportSettle` |
+| `withoutPptxTransitions` | `withoutExportTransitions` |
+| `preparePptxBackground` | `prepareExportBackground` |
+| `isolatePptxRaster` | `isolateExportRaster` |
+| `restorePptxRaster` | `restoreExportRaster` |
+| `PptxPageUnsettledError` | `ExportPageUnsettledError` |
+| `PptxUnsupportedContentError` | `ExportUnsupportedContentError` |
+| `PptxCaptureStateError` | `ExportCaptureStateError` |
+| `PptxCaptureDomError` | `ExportCaptureDomError` |
+| `PptxCaptureLayoutError` | `ExportCaptureLayoutError` |
+| `PptxCaptureOwnershipError` | `ExportCaptureOwnershipError` |
+| `PptxCaptureClipError` | `ExportCaptureClipError` |
+| `PptxCaptureSheetError` | `ExportCaptureSheetError` (static capture sheet adopted by the page) |
+| `PptxTestClip`, `PptxTestPixels` | `ExportTestClip`, `ExportTestPixels` |
+| `FakePptxClient`, `FakeSettledPptx` | `FakeExportClient`, `FakeSettledExportPage` |
+| `pptxProbeStyles` | `exportProbeStyles` (test window property) |
+| Shared test/helper `pptx_*` identifiers in moved measurement/derivation/capture tests, `render.rs`, `cdp.rs`, orientation/script tests | `export_*`, keeping suffixes; same rule for `assert_pptx_*`, `render_pptx_fragment_fixture`, `strip_pptx_measure_annotations`, `capture_pptx_background` → `assert_export_*`, `render_export_fragment_fixture`, `strip_export_annotations`, `capture_export_background`. Retained format-specific tests keep `pptx_*`. |
+| `pptx_{measure_dump,measure_validate,background_dump,plan_dump}` | `export_{measure_dump,measure_validate,background_dump,plan_dump}`; update ignored-test instructions and filters. |
+| `PPTX_MEASURE_JS`, `PPTX_SLIDE_LAYER_RULE` | `EXPORT_MEASURE_JS`, `EXPORT_SLIDE_LAYER_RULE` |
+| `PPTX_MEASUREMENT_PAGE_TIMEOUT`, `PPTX_QUIET_PERIOD` | `EXPORT_MEASUREMENT_PAGE_TIMEOUT`, `EXPORT_QUIET_PERIOD` |
+| `__PEITHO_PPTX_SLIDES__`, `__PEITHO_PPTX_EXPAND__`, `__PEITHO_MEASURE_JS__` | `__PEITHO_EXPORT_SLIDES__`, `__PEITHO_EXPORT_EXPAND__`, `__PEITHO_EXPORT_MEASURE_JS__` |
+| `pptx-measure.html` (both exporters) | `export-measure.html` |
+| `Peitho PPTX Measurement` (HTML title) | `Peitho Export Measurement` |
+| `Symbol.for("peitho.pptx.measure")` | `Symbol.for("peitho.export.measure")` |
+| `peitho-pptx-pages` | `peitho-export-pages` |
+| `peitho-pptx-font-probe` | `peitho-export-font-probe` |
+| `data-peitho-pptx-ready` | `data-peitho-export-ready` |
+| `data-peitho-pptx-error` | `data-peitho-export-error` |
+| `data-peitho-pptx-measure-error` | `data-peitho-export-measure-error` |
+| `data-peitho-pptx-measured` | `data-peitho-export-measured` |
+| `data-peitho-pptx-raster` | `data-peitho-export-raster` |
+| `data-peitho-pptx-keep` | `data-peitho-export-keep` |
+| `data-peitho-pptx-capture` | `data-peitho-export-capture` |
+| `@layer peitho-pptx-capture` | `@layer peitho-export-capture` (including CSSOM name checks) |
+| `PEITHO_PPTX_CAPTURE_EVERY_BACKGROUND` | `PEITHO_EXPORT_CAPTURE_EVERY_BACKGROUND`; retain exactly the `1`-only selection semantics. |
+| `PEITHO_PPTX_MEASURE_DECK` | `PEITHO_EXPORT_MEASURE_DECK` |
+| `PEITHO_PPTX_MEASURE_OUT` | `PEITHO_EXPORT_MEASURE_OUT` |
+| `PEITHO_PPTX_MEASURE_PAGE` | `PEITHO_EXPORT_MEASURE_PAGE` |
+| `PEITHO_PPTX_MEASURE_JSON` | `PEITHO_EXPORT_MEASURE_JSON` |
+| `UPDATE_PPTX_MEASURE_FIXTURE` | `UPDATE_EXPORT_MEASURE_FIXTURE` |
+| `PPTX_MAIN_MEASURE_SOURCE` | `EXPORT_MAIN_MEASURE_SOURCE` |
+| Recorder temp prefix `test/.pptx-main-` | `test/.export-main-` |
+| `pptx-test-support` | `export-test-support`; gates both shared mutation helpers and retained PowerPoint test-only helpers. Keep `keyx-test-support` separate. |
 
 Retained names have explicit reasons:
+
+- The publish surface label is `private export measurement`, matching the shared private annotation names.
 
 - `PptxOutput`, `PptxCapturedOutput`, `PptxPackageDiagnostic`, `ExportCommand::Pptx`, `CdpExportKind::Pptx`, PowerPoint functions/tests listed above, `.pptx`, `PPTX_ARTIFACT_DIR`, `PPTX_ANCHOR_TOLERANCE_EMU`, `PPTX_POWERPOINT_TIMEOUT`, `PEITHO_PPTX_RENDER_IMAGE`, `PEITHO_PPTX_USER_READY`, Docker image/volume/entrypoint names and visual artifacts are PowerPoint-specific. `keyx/diagnostic`'s `PptxEmitterOnlyDiagnostic` and “pptx-emitter-only” internal error remain accurate.
 - `Measured*` values already lacking `Pptx`, `EMU_PER_CSS_PX`, `CELL_PADDING_ROUNDING_PX`, `TEXT_END_TOLERANCE_PX`, `data-peitho-{frag,slot,accepts,measure-probe,step,page-number,page-total}`, `peitho-frag` comments and API members `isolateRaster`/`restoreRaster`/`prepareBackground` are already neutral; keep their wire values. No measured payload key/tag, cache key or package part name changes.
 - The recorder pins revision `80eb2118e61fc8d60184e31d78142997ffce1013`. Retain its archived `src/pptxMeasure.ts`, `measurePptx`, and old protocol literals in an **isolated test-only historical protocol descriptor**. Select that descriptor before constructing test DOM/expected errors when recording the archived source; never rewrite a returned error. Rename current recorder/test paths and environment variable, but do not rebase the revision or refresh frozen values to hide drift.
-- Keep `data-peitho-pptx-raster` **only as a reject-only legacy token** in the publish contamination detector (and historical tests), alongside the new raster token. It detects stale saved HTML; it is not a supported runtime alias. Preserve the exact offending attribute in its typed diagnostic.
+- The publish contamination detector recognizes only the new private attributes. Drop the reject-only `data-peitho-pptx-raster` case: measurement HTML never enters `dist/`, and `dist/` is rebuilt, so the legacy token has no reachable producer.
 
 ## Shared-stage messages
 
-Construct text at the owning site. `MeasuredExportCaptureOptions` carries the existing closed `CdpExportKind` through CLI preparation where a message names an export; `Keyx` supplies “Keynote”, `Pptx` supplies “PPTX”. CDP/TS/core stages use neutral text. Never use substring replacement on a finished message, help, URL or user content. Keep existing source chains, location-once behavior and Chrome stderr help.
+Construct text at the owning site. `ExportCaptureOptions` carries the existing closed `CdpExportKind` through CLI preparation where a message names an export; `Keyx` supplies “Keynote”, `Pptx` supplies “PPTX”. CDP/TS/core stages use neutral text. Never use substring replacement on a finished message, help, URL or user content. Keep existing source chains, location-once behavior and Chrome stderr help.
 
 | Site | Current text / label | New text or typed mechanism |
 | --- | --- | --- |
 | `B/main.rs`, navigation | `PPTX workspace` | `format!("{} workspace", kind.label())`; Keynote reaches this with `Keyx`. |
 | `CdpExportKind::operation` | `ordered PPTX capture` | Retain exhaustive typed selection: PPTX for `Pptx`, existing `ordered Keynote capture` for `Keyx`; never hard-code the PowerPoint branch in shared setup. |
-| `CdpExportKind::help`, PowerPoint | `inspect pptx-measure.html and assets in the kept workspace` | `inspect measured-export.html and assets in the kept workspace`. |
-| `CdpExportKind::help`, Keynote | `inspect pptx-measure.html and assets in the kept workspace for Keynote export` | `inspect measured-export.html and assets in the kept workspace for Keynote export`. |
-| `B/cdp/pptx.rs`, JS probe | `PPTX font probe id already exists` | `measured export font probe id already exists`. |
-| Same, JS probe | `PPTX font probe rejected the font shorthand` | `measured export font probe rejected the font shorthand`. |
-| Same, probe creation | `Chrome did not create the PPTX font probe` | `Chrome did not create the measured export font probe`. |
-| Same, cleanup | `removing the PPTX font probe` | `removing the measured export font probe`. |
-| Same, readiness | `PPTX measurement` | `measured export measurement`; readiness help names `data-peitho-measured-export-ready`. |
-| Same, initialization | `PPTX initialization` | `measured export initialization`. |
-| Same, both cleanup/navigation uses | `discarding the PPTX measurement document` | `discarding the measured export document`. |
-| Same, disposal polling | `PPTX document disposal` | `measured export document disposal`. |
-| Same, both status checks | `PPTX capture document` | `measured export capture document`. |
-| Same, JSON decoding | `invalid PPTX capture JSON: {error}` | `invalid measured export capture JSON: {error}`. |
-| `C/pptx/measure.rs`, rect help | `Change the layout's CSS so visible content has a positive-size box, or use a layout supported by PPTX export` | Same sentence ending `supported by measured exports`. |
-| Same, list/blockquote validation | `raw HTML inside a list or blockquote cannot be exported to pptx; replace the raw HTML with Markdown inside the list or blockquote` | `raw HTML inside a list or blockquote cannot be used in a measured export; replace the raw HTML with Markdown inside the list or blockquote`. |
-| TS, timeout option | `Invalid PPTX timeoutMs: expected a finite number greater than 0` | `Invalid measured export timeoutMs: expected a finite number greater than 0`. |
-| TS/bootstrap, quiet-period option | `Invalid PPTX quietPeriodMs: expected a finite number greater than 0` | `Invalid measured export quietPeriodMs: expected a finite number greater than 0`. |
-| TS, document requirement | `PPTX measurement requires a document with a defaultView` | `measured export measurement requires a document with a defaultView`. |
-| TS, font requirement | `PPTX measurement requires document.fonts` | `measured export measurement requires document.fonts`. |
-| TS, document wait | `PPTX measurement timed out waiting for the document to finish loading` | `measured export measurement timed out waiting for the document to finish loading`. |
-| Bootstrap | `PPTX measurement document is not ready` | `measured export document is not ready`. |
-| TS, initial context | `PPTX` | `measured export`. |
-| TS, Rust page record parsing | `Unable to parse Rust PPTX page records: {detail}` | `Unable to parse Rust measured export page records: {detail}`. |
-| TS, Rust page record validation | `Invalid Rust PPTX page records: expected an array of {key: string, step: non-negative safe integer, slots: [{name: string, empty: boolean}]}` | Construct the same field description after `Invalid Rust measured export page records: expected an array of `. |
-| TS, missing records | `Missing Rust page records: script#peitho-pptx-pages` | `Missing Rust page records: script#peitho-measured-export-pages`. |
-| TS, section count | `PPTX slide section count: expected {records.length}, found {sections.length}` | `measured export slide section count: expected {records.length}, found {sections.length}`. |
-| TS, unmatched section | `PPTX slide section {JSON-quoted key} step {step} matches no Rust page record` | `measured export slide section {JSON-quoted key} step {step} matches no Rust page record`. |
-| TS, geometry/slot/capture labels (all sites) | `PPTX page {key} step {step}` plus optional `slot {name}` | `measured export page {key} step {step}` with the same location fields. |
-| TS, structured error names | `PptxPageUnsettledError`, `PptxUnsupportedContentError`, five `PptxCapture…Error` labels | Use the exact renamed labels in the name table in class `.name`, message prefix and `fail` calls. CDP checks only the renamed exception `className`, never message text. |
-| TS, raster annotation invariant | `data-peitho-pptx-raster must be on the element carrying data-peitho-frag` | `data-peitho-measured-export-raster must be on the element carrying data-peitho-frag`. |
-| `write_shared_assets[_for_export]` | `{warning}{file} imports {url:?}, {explanation} and {export_label} export skips it` (the default is PPTX for every command) | `{warning}{file} imports {url:?}, {explanation} and measured exports skip it`. Preserve missing/outside explanations and the following help line. |
+| `CdpExportKind::help`, PowerPoint | `inspect pptx-measure.html and assets in the kept workspace` | `inspect export-measure.html and assets in the kept workspace`. |
+| `CdpExportKind::help`, Keynote | `inspect pptx-measure.html and assets in the kept workspace for Keynote export` | `inspect export-measure.html and assets in the kept workspace for Keynote export`. |
+| `B/cdp/pptx.rs`, JS probe | `PPTX font probe id already exists` | `export measurement font probe id already exists`. |
+| Same, JS probe | `PPTX font probe rejected the font shorthand` | `export measurement font probe rejected the font shorthand`. |
+| Same, probe creation | `Chrome did not create the PPTX font probe` | `Chrome did not create the export measurement font probe`. |
+| Same, cleanup | `removing the PPTX font probe` | `removing the export measurement font probe`. |
+| Same, readiness | `PPTX measurement` | `export measurement`; readiness help names `data-peitho-export-ready`. |
+| Same, initialization | `PPTX initialization` | `export measurement initialization`. |
+| Same, both cleanup/navigation uses | `discarding the PPTX measurement document` | `discarding the export measurement document`. |
+| Same, disposal polling | `PPTX document disposal` | `export measurement document disposal`. |
+| Same, both status checks | `PPTX capture document` | `export capture document`. |
+| Same, JSON decoding | `invalid PPTX capture JSON: {error}` | `invalid export capture JSON: {error}`. |
+| `C/pptx/measure.rs`, rect help | `Change the layout's CSS so visible content has a positive-size box, or use a layout supported by PPTX export` | Same sentence ending `supported by the PowerPoint and Keynote exports`. |
+| Same, list/blockquote validation | `raw HTML inside a list or blockquote cannot be exported to pptx; replace the raw HTML with Markdown inside the list or blockquote` | `raw HTML inside a list or blockquote cannot be exported to PowerPoint or Keynote; replace the raw HTML with Markdown inside the list or blockquote`. |
+| TS, timeout option | `Invalid PPTX timeoutMs: expected a finite number greater than 0` | `Invalid export measurement timeoutMs: expected a finite number greater than 0`. |
+| TS/bootstrap, quiet-period option | `Invalid PPTX quietPeriodMs: expected a finite number greater than 0` | `Invalid export measurement quietPeriodMs: expected a finite number greater than 0`. |
+| TS, document requirement | `PPTX measurement requires a document with a defaultView` | `export measurement requires a document with a defaultView`. |
+| TS, font requirement | `PPTX measurement requires document.fonts` | `export measurement requires document.fonts`. |
+| TS, document wait | `PPTX measurement timed out waiting for the document to finish loading` | `export measurement timed out waiting for the document to finish loading`. |
+| Bootstrap | `PPTX measurement document is not ready` | `export measurement document is not ready`. |
+| TS, initial context | `PPTX` | `export measurement`. |
+| TS, Rust page record parsing | `Unable to parse Rust PPTX page records: {detail}` | `Unable to parse Rust export measurement page records: {detail}`. |
+| TS, Rust page record validation | `Invalid Rust PPTX page records: expected an array of {key: string, step: non-negative safe integer, slots: [{name: string, empty: boolean}]}` | Construct the same field description after `Invalid Rust export measurement page records: expected an array of `. |
+| TS, missing records | `Missing Rust page records: script#peitho-pptx-pages` | `Missing Rust page records: script#peitho-export-pages`. |
+| TS, section count | `PPTX slide section count: expected {records.length}, found {sections.length}` | `export measurement slide section count: expected {records.length}, found {sections.length}`. |
+| TS, unmatched section | `PPTX slide section {JSON-quoted key} step {step} matches no Rust page record` | `export measurement slide section {JSON-quoted key} step {step} matches no Rust page record`. |
+| TS, geometry/slot/capture labels (all sites) | `PPTX page {key} step {step}` plus optional `slot {name}` | `export measurement page {key} step {step}` with the same location fields. |
+| TS, structured error names | `PptxPageUnsettledError`, `PptxUnsupportedContentError`, six `PptxCapture…Error` labels | Use the exact renamed labels in the name table in class `.name`, message prefix and `fail` calls. CDP checks only the renamed exception `className`, never message text. |
+| TS, raster annotation invariant | `data-peitho-pptx-raster must be on the element carrying data-peitho-frag` | `data-peitho-export-raster must be on the element carrying data-peitho-frag`. |
+| `write_shared_assets[_for_export]` | `{warning}{file} imports {url:?}, {explanation} and {export_label} export skips it` (the default is PPTX for every command) | `{warning}{file} imports {url:?}, {explanation} and the PowerPoint and Keynote exports skip it`. Preserve missing/outside explanations and the following help line. |
 
-Actual PowerPoint emission/failure labels, existing typed `labels.rs` diagnostics, Keynote emitter errors and non-measured PDF/OG messages stay byte-identical. Manual dump test names/environment instructions follow the name table; their debug-only background-clip label becomes `measured export background clip changed`. Test both kinds through readiness, probe, capture, derivation and cleanup failures; include user text containing “PPTX” and the old class name to prove it survives verbatim. For the stylesheet warning exercise build, present/preview workspace emission, PDF, HTML, PPTX and Keynote paths: none may claim an unrelated command is PPTX.
+Actual PowerPoint emission/failure labels, existing typed `labels.rs` diagnostics, Keynote emitter errors and non-measured PDF/OG messages stay byte-identical. Manual dump test names/environment instructions follow the name table; their debug-only background-clip label becomes `export capture background clip changed`. Test both kinds through readiness, probe, capture, derivation and cleanup failures; include user text containing “PPTX” and the old class name to prove it survives verbatim. For the stylesheet warning exercise build, present/preview workspace emission, PDF, HTML, PPTX and Keynote paths: none may claim an unrelated command is PPTX.
 
 ## Attestation sets
 
 Define discovery once in `BT/util/exporter_attestation.rs`:
 
-- **Shared S** = recursive Rust sources in `C/export/measured/**` and `B/cdp/**`, `P/src/measuredExport*.ts`, `C/measured_export_bootstrap.js`, and `C/image_orientation.rs`.
+- **Shared S** = recursive Rust sources in `C/export/measured/**` and `B/cdp/**`, `P/src/exportMeasure.ts`, `P/src/exportCapture.ts`, `P/src/exportLineBoxes.ts`, `C/export_measure_bootstrap.js`, and `C/image_orientation.rs`.
 - **PowerPoint** = S + recursive `C/pptx/**`.
 - **Keynote** = S + recursive `C/keyx/**` + `B/export_keyx.rs` + `scripts/keyx-keynote-check.sh` + `scripts/keyx-keynote-check.swift`.
 
 Use a shared discovery function and independent positive unions. Delete `KEYNOTE_EXCLUDED_POWERPOINT_SOURCES` and `exclude_powerpoint_only_sources`; no per-file emitter exclusions remain. Preserve intentional existing omissions (`render.rs`, `labels.rs`, `imagesReady.ts`, acceptance tooling, records, generated bundles/bindings); the listed set scope is unchanged except for the clean ownership split, including script classification now inside S.
 
-Update tests for recursive discovery, future `measuredExport*.ts` additions, content/add/remove/rename sensitivity, stable ordering/length-prefixed hashes, required extras, and symlink/unexpected-entry rejection. Assert a change to each shared category affects both hashes; arbitrary nested PowerPoint sources affect only PowerPoint and Keynote sources only Keynote. Deleting/renaming an entire unselected emitter directory must not break discovery for the other kind. There must be no test that maintains a list of three excluded PowerPoint files.
+Update tests for recursive discovery, future `export*.ts` additions (an explicit inventory test fails if any new matching file is unlisted), content/add/remove/rename sensitivity, stable ordering/length-prefixed hashes, required extras, and symlink/unexpected-entry rejection. Assert a change to each shared category affects both hashes; arbitrary nested PowerPoint sources affect only PowerPoint and Keynote sources only Keynote. Deleting/renaming an entire unselected emitter directory must not break discovery for the other kind. There must be no test that maintains a list of three excluded PowerPoint files.
 
 Update discovery literals/tests alongside each move so no missing old bootstrap or directory causes a false failure. **Leave both recorded hashes and acceptance records unchanged.** At the end all attestation infrastructure tests pass; only `pptx_powerpoint_attestation_matches_exporter_sources` and `keyx_keynote_attestation_matches_exporter_sources` fail, specifically on recorded/current hash mismatch. A later human-run PowerPoint/Keynote checklist replaces the hashes and records, outside this implementation.
 
 ## Mechanical task order and checks
 
-Each row is a compiling checkpoint; move with `git mv` and adjust direct imports, doctests and exact test expectations rather than adding compatibility re-exports. Keep path-dependent consumers/discovery tests in the same checkpoint as their move. Focused tests below must pass; the two expected attestation mismatches are the sole final-suite exception.
+Use `CARGO_TARGET_DIR=/private/tmp/peitho-keyx-target` and the author-provided warm schema cache for every Cargo command. Do not run Chrome or Docker here. Each row is a compiling checkpoint; move with `git mv` and adjust direct imports, doctests and exact test expectations rather than adding compatibility re-exports. Keep path-dependent consumers/discovery tests in the same checkpoint as their move. Focused tests below must pass; the two expected attestation mismatches and sandbox-denied socket/Chrome cases are the only local final-suite exceptions.
 
 | Step | Files and action | Verification command(s) |
 | --- | --- | --- |
-| 0. Freeze evidence | Before implementation build/copy the binary, save exact acceptance sources, renderer identity and baseline packages/logs as described below. Do not depend on historical acceptance hashes. | `cargo build -p peitho`; run both matrix commands and `scripts/keyx-acceptance/build.py` below with the original binary. |
+| 0. Freeze evidence | Build/copy the original binary and save source/renderer hashes before implementation. The author already holds baseline packages. Chrome and Docker cannot run in this environment: leave matrix/package-byte, shared Chrome, and pinned visual comparisons for the host. Do not depend on historical acceptance hashes. | `cargo build -p peitho`; preserve the binary and protected-file hashes; inspect matrix source/output naming before fixture moves. |
 | 1. Separate mixed foundations | Add `export/mod.rs`, measured `mod.rs`/`design.rs`/`media.rs`; split `pptx/design.rs`, `layout.rs`, `package.rs`. Migrate all value-type imports directly. Registration stays in `pptx/layout.rs`; temporary direct references from moved values to the still-unmoved measurement module are allowed only until step 2. Update positive shared discovery for the new files. | `cargo check -p peitho`; `cargo test -p peitho-core --test pptx_package --test pptx_slide --test pptx_xsd --test pptx_build`; `cargo test -p peitho --test export_keyx`. |
 | 2. Move the Rust front half | Move capture/pixels, measure, links, derivation, script/tests and shared test support; split `mod.rs`/`ImageLoadError` and the CLI's loading-error adapter. Use read-only emission input for `pptx::build`. Update lib/render/keyx/orientation/CDP imports and shared Rust test/support filenames. Establish both final attestation unions now, including their tests; remove all old `pptx` shared exports/dependencies. | `cargo test -p peitho-core`; `cargo test -p peitho --test export_keyx`; `cargo test -p peitho --test pptx_powerpoint_attestation --test keyx_keynote_attestation -- --skip attestation_matches_exporter_sources`. |
 | 3. Rename shared Rust types/features | Apply type table everywhere, feature/cfg/dev-dependency changes, binding writer/header/test. Generate all bindings, delete the eleven obsolete `Pptx*.ts` files, update TS type imports and rebuild the still-current bundle. Update the Rust-produced document fixture if embedded binding changes alter it. | `cargo test -p peitho-core export_bindings`; `cargo check -p peitho`; `cargo test -p peitho-core --doc`; in P: `npm run build && npm test && npm run typecheck`. |
-| 4. Rename the browser protocol atomically | Move TS/test/recorder/bundle/bootstrap/document names; update render constants/annotations, bootstrap placeholders, CDP expressions/selectors/class-name decoder, both CLI document writers/readers, `.gitignore`, esbuild and current fixture gate. Apply TS/CDP neutral messages and the reject-only legacy attribute case. Update the historical recorder descriptor without altering recorded measurements. | In P: `npm run build && npm test && npm run typecheck`; `UPDATE_MEASURED_EXPORT_FIXTURE=1 cargo test -p peitho-core --lib render::tests::measured_export_measure_document_fixture_matches_rust_output -- --exact`; rerun that test without update; `cargo test -p peitho --lib`; publish/private-annotation tests. |
-| 5. Rename CLI/CDP ownership | `git mv B/cdp/pptx.rs B/cdp/measured_export.rs`; rename remaining helper/test identifiers and split shared CLI test modules; thread `CdpExportKind` through preparation and its fakes. Apply typed workspace/help messages and neutral stylesheet warning; preserve per-format diagnostics and error sources. | `cargo test -p peitho --bin peitho`; `cargo test -p peitho --test export_pptx --test export_keyx --test export_html --test export_pdf`; host ignored shared-capture tests with `PEITHO_CHROME_PATH` set. |
+| 4. Rename the browser protocol atomically | Move TS/test/recorder/bundle/bootstrap/document names; update render constants/annotations, bootstrap placeholders, CDP expressions/selectors/class-name decoder, both CLI document writers/readers, `.gitignore`, esbuild and current fixture gate. Apply TS/CDP neutral messages and remove the legacy attribute rejection. Update the historical recorder descriptor without altering recorded measurements. | In P: `npm run build && npm test && npm run typecheck`; `UPDATE_EXPORT_MEASURE_FIXTURE=1 cargo test -p peitho-core --lib render::tests::export_measure_document_fixture_matches_rust_output -- --exact`; rerun that test without update; `cargo test -p peitho --lib`; publish/private-annotation tests. |
+| 5. Rename CLI/CDP ownership | `git mv B/cdp/pptx.rs B/cdp/export_measure.rs`; rename remaining helper/test identifiers and split shared CLI test modules; thread `CdpExportKind` through preparation and its fakes. Apply typed workspace/help messages and neutral stylesheet warning; preserve per-format diagnostics and error sources. | `cargo test -p peitho --bin peitho`; `cargo test -p peitho --test export_pptx --test export_keyx --test export_html --test export_pdf`; list host ignored shared-capture tests with `PEITHO_CHROME_PATH` set. |
 | 6. Use the script helper | In moved `capture.rs`, replace only the inline variation-selector/joiner filter predicate with `!script::script_neutral(*ch)`. Update the helper's now-obsolete “wire this next time” comment. No character range/order change. | `cargo test -p peitho-core script_neutrals_match_real_powerpoint_font_probes`; `cargo test -p peitho-core native_bullets_are_not_east_asian`; `cargo test -p peitho --test export_keyx keyx_script_`. |
-| 7. Move integration fixtures and update active guidance | Apply fixture directory splits and update `BT/util/keyx_*`, `pptx_visual.rs`, matrix paths and `scripts/keyx-acceptance/build.py`. Update CLAUDE active bullets/Gates, guide, current testing path lists, CI bundle drift/filter references. Inspect Makefile/package scripts/delegating workflows; retain their format-specific items. | Both host matrix commands below; `for file in scripts/pptx-e2e.sh scripts/pptx-powerpoint-check.sh scripts/keyx-keynote-check.sh; do bash -n "$file"; done`; compare `scripts/pptx-e2e.sh --renderer-identity` with baseline; audit old-name occurrences excluding history and enumerated keep cases. |
-| 8. Prove completion | Perform package/log comparisons, pinned visual run and full gates below; check regenerated artifacts for drift after establishing the intended diff. Report exactly the two hash-gate failures, with current hashes for later human acceptance, without changing either document's hash/record. | Commands below, plus `git diff --check`; inspect final scope/imports and generated diff. |
+| 7. Move integration fixtures and update active guidance | Apply fixture directory splits and update `BT/util/keyx_*`, `pptx_visual.rs`, matrix paths and `scripts/keyx-acceptance/build.py`. Update CLAUDE active bullets/Gates, guide, current testing path lists, CI bundle drift/filter references. Inspect Makefile/package scripts/delegating workflows; retain their format-specific items. | Inspect both host matrix commands below; `for file in scripts/pptx-e2e.sh scripts/pptx-powerpoint-check.sh scripts/keyx-keynote-check.sh; do bash -n "$file"; done`; compare `scripts/pptx-e2e.sh --renderer-identity` with baseline; audit old-name occurrences excluding history and enumerated keep cases. |
+| 8. Prove completion | Run all local gates below and supply exact host commands for package/log comparisons, ignored shared Chrome tests and pinned visual checks; check regenerated artifacts for drift after establishing the intended diff. Report exactly the two hash-gate failures, with current hashes for later human acceptance, without changing either document's hash/record. | Commands below, plus `git diff --check`; inspect final scope/imports and generated diff. |
 
 During step 3 the old fixture-update command still applies until step 4 renames it. Use the real names at each checkpoint. Regeneration commands are implementation work, not instructions to run while writing this plan.
 
 ## Evidence for no output change
 
-Use a fresh `/private/tmp/peitho-852/` evidence directory, with original/revised binaries in separate subdirectories and identical Chrome path/version, installed fonts, environment, caches and sources. Copy the baseline binary before editing so later builds cannot replace it. Run the original twice first to detect environmental nondeterminism. Seed offline card caches exactly as the existing fixture helpers do.
+On the host, use a fresh `/private/tmp/peitho-852/` evidence directory, with original/revised binaries in separate subdirectories and identical Chrome path/version, installed fonts, environment, caches and sources. Copy the baseline binary before editing so later builds cannot replace it. Run the original twice first to detect environmental nondeterminism. Seed offline card caches exactly as the existing fixture helpers do.
 
 Run these for `before` and `after`, using their corresponding test builds/binaries and separate artifact directories:
 
@@ -324,17 +327,17 @@ cargo test -p peitho --test pptx_powerpoint_attestation
 cargo test -p peitho --test keyx_keynote_attestation
 ```
 
-Repeat the non-attestation workspace suite three times per CLAUDE Gates. The last two commands must fail **only** their recorded/current hash assertions, with discovery/infrastructure tests green; do not ignore/disable the tests or refresh attestations. Run both host ignored matrices/shared Chrome cases separately, skipping `pptx_visual_fidelity_and_regression` on the host and excluding only manual dump utilities that require explicit inputs. Keynote schema checks need their pinned warm cache; never turn an unavailable dependency into a skipped success. Real PowerPoint/Keynote acceptance and attestation renewal remain the later human-run work.
+Run `cargo test --workspace` through every test binary, allowing only sandbox-denied socket/Chrome tests and exactly the two attestation hash mismatches. Repeat eligible workspace checks per CLAUDE Gates when useful; report sandbox limitations explicitly. The last two commands must fail **only** their recorded/current hash assertions, with discovery/infrastructure tests green; do not ignore/disable the tests or refresh attestations. Provide commands to run both host ignored matrices/shared Chrome cases separately, skipping `pptx_visual_fidelity_and_regression` on the host and excluding only manual dump utilities that require explicit inputs. Keynote schema checks need their pinned warm cache; never turn an unavailable dependency into a skipped success. Real PowerPoint/Keynote acceptance and attestation renewal remain the later human-run work.
 
-Finally rebuild TS, regenerate bindings and the renamed HTML fixture a second time and require no further changes from the intended generated versions. CLAUDE/CI drift targets become `bindings/`, `P/dist/measured-export.js`, and `P/test/fixtures/measured-export-document.html`; unrelated embedded bundles must remain unchanged. Verify the actual diff is established before using `git diff --exit-code` as a regeneration gate.
+Finally rebuild TS, regenerate bindings and the renamed HTML fixture a second time and require no further changes from the intended generated versions. CLAUDE/CI drift targets become `bindings/`, `P/dist/export-measure.js`, and `P/test/fixtures/export-measure-document.html`; unrelated embedded bundles must remain unchanged. Verify the actual diff is established before using `git diff --exit-code` as a regeneration gate.
 
 ## Risks and reviewer decisions
 
 - **User-visible names:** the background environment knob is documented in CLAUDE and used in tests; dump knobs/feature are developer interfaces, and `pptx-measure.html` is visible in retained-workspace help and the Keynote guide. Rename them deliberately without runtime aliases. No discovered measurement symbol/type name is persisted in package data or a cache; saved failed workspaces and private HTML can outlive the process.
 - **Generated paths:** ts-rs exports use `../../bindings/` with `TS_RS_EXPORT_DIR` from `.cargo/config.toml`; moving a module must not change that output root. Explicitly remove stale generated files. Fix relative `include_str!`/`include_bytes!` and `#[path]` uses in moved modules/tests, including tolerance-source inclusion, EXIF fixtures, bootstrap, bundle and support files; move emission doctests with the emitter. Compile tests/doctests in both test-feature and production configurations.
-- **Private protocol:** update producer/consumer literals together, persistent CSS sheet/layer identity checks, font probe cleanup, bootstrap terminal errors and exception `className` dispatch. Update `PrivateAnnotationHit`'s closed list in the same change as raster annotation output; cover new/legacy attributes, fragment comments, escaped examples and the existing `data-peitho-step` exception. Keep the single parser pass.
+- **Private protocol:** update producer/consumer literals together, persistent CSS sheet/layer identity checks, font probe cleanup, bootstrap terminal errors and exception `className` dispatch. Update `PrivateAnnotationHit`'s closed list in the same change as raster annotation output; cover new private attributes, fragment comments, escaped examples and the existing `data-peitho-step` exception. Keep the single parser pass.
 - **Renderer identity:** moving deck/assets out of `fixtures/pptx/` must leave its Dockerfile, entrypoint, pins, thresholds and waivers in place. `scripts/pptx-e2e.sh` and `pptx_visual.rs` hash recipe bytes plus WOFF2s, so gratuitous recipe/comment edits would invalidate identity despite unchanged packages. Keep those bytes and image/volume/environment names.
 - **Path consumers:** `scripts/keyx-acceptance/build.py`, both format matrices, capture tests and visual helpers name the moved fixtures; update all four families together. Inspect scripts/Makefile/workflows/config and active docs with case-sensitive searches for `pptx`, `Pptx`, `PPTX`; classify survivors, rather than bulk-renaming genuine PowerPoint operations or rewriting history.
 - **API/visibility:** the neutral Rust path, shared error split, feature and TS imports are source-level renames. Do not retain compatibility re-exports or weaken constructor/brand/capture ownership guarantees. Keep XML-safe value validation, shared integer geometry and exact script/link/media decisions even where their historical names mention the format.
 
-No blocking boundary question remains. Reviewer decision: retain the old raster attribute as a **publish rejection only**? **Recommendation: yes**, so stale private HTML is still rejected; no live producer/consumer accepts the old name. Reviewer decision: retain the pinned recorder's historical vocabulary in a test-only descriptor? **Recommendation: yes**, preserving its independent baseline without a production compatibility layer. Neither exception changes package output.
+No blocking boundary question remains. The reviewer requires only new private attributes in the publish detector and retains the pinned recorder's historical vocabulary in a minimal test-only descriptor. Neither decision changes package output.

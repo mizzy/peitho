@@ -1,6 +1,6 @@
 //! Keynote-only facts observed while emitting the checked derivation.
 
-use crate::pptx::{
+use crate::export::measured::{
     capture::{DiagnosticSeverity, LogicalLocation},
     measure::MeasurementLocation,
 };
