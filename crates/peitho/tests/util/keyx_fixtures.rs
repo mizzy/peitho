@@ -770,7 +770,31 @@ fn list_cases() -> Vec<ListCase> {
             item("First",0,true,Some(3)),continued("Continued",0),item("Second",0,true,None)]]),
         ("nested-plain", "3. Parent\n\n   7. Child\n\n      Child continuation\n\n4. Parent again\n".into(), vec![vec![
             item("Parent",0,true,Some(3)),item("Child",1,true,Some(7)),continued("Child continuation",1),item("Parent again",0,true,None)]]),
+        ("nested-continuation", "1. P\n   1. a\n\n      cont\n\n   2. b\n   3. c\n      1. deep\n      2. deeper\n   4. d\n2. Q\n".into(), vec![vec![
+            item("P",0,true,Some(1)),item("a",1,true,Some(1)),continued("cont",1),
+            item("b",1,true,None),item("c",1,true,None),item("deep",2,true,Some(1)),
+            item("deeper",2,true,None),item("d",1,true,None),item("Q",0,true,None)]]),
         ("adjacent", "1. A\n2. B\n\n1) C\n2) D\n".into(), vec![vec![item("A",0,true,Some(1)),item("B",0,true,None)],vec![item("C",0,true,Some(1)),item("D",0,true,None)]]),
+        ("flat", "1. One\n2. Two\n3. Three\n".into(), vec![vec![
+            item("One",0,true,Some(1)),item("Two",0,true,None),item("Three",0,true,None)]]),
+        ("start-three", "3. Three\n4. Four\n".into(), vec![vec![
+            item("Three",0,true,Some(3)),item("Four",0,true,None)]]),
+        ("nested-run", "1. One\n2. Two\n   1. Child one\n   2. Child two\n3. Three\n".into(), vec![vec![
+            item("One",0,true,Some(1)),item("Two",0,true,None),item("Child one",1,true,Some(1)),
+            item("Child two",1,true,None),item("Three",0,true,None)]]),
+        ("separated-seven", "3. Three\n4. Four\n\nBreak.\n\n7. Seven\n8. Eight\n".into(), vec![
+            vec![item("Three",0,true,Some(3)),item("Four",0,true,None)],vec![m::paragraph("Break.")],
+            vec![item("Seven",0,true,Some(7)),item("Eight",0,true,None)]]),
+        ("bullet-gap", "1. One\n\n- Bullet\n\n2. Two\n3. Three\n".into(), vec![
+            vec![item("One",0,true,Some(1))],vec![item("Bullet",0,false,None)],
+            vec![item("Two",0,true,Some(2)),item("Three",0,true,None)]]),
+        ("bare-paragraphs", "1. a\n2. b\n\nPara\n\nPara two\n\n3. c\n4. d\n".into(), vec![
+            vec![item("a",0,true,Some(1)),item("b",0,true,None)],
+            vec![m::paragraph("Para")],vec![m::paragraph("Para two")],
+            vec![item("c",0,true,Some(3)),item("d",0,true,None)]]),
+        ("deeper-bullet", "1. a\n   - x\n   - y\n2. b\n3. c\n".into(), vec![vec![
+            item("a",0,true,Some(1)),item("x",1,false,None),item("y",1,false,None),
+            item("b",0,true,None),item("c",0,true,None)]]),
     ];
     let schemes = [
         "decimal",
@@ -823,6 +847,30 @@ fn list_cases() -> Vec<ListCase> {
         "clamped-return",
         clamped_return_source,
         vec![clamped_return_items],
+    ));
+    let mut clamped_count_source: String = (0..11)
+        .map(|level| format!("{}1. Deep\n", "    ".repeat(level)))
+        .collect();
+    let mut clamped_count_items: Vec<_> = (0..11)
+        .map(|level| item("Deep", level, true, Some(1)))
+        .collect();
+    for (level, text) in [
+        (10, "Child two"),
+        (9, "Clamped parent two"),
+        (8, "Parent two"),
+    ] {
+        clamped_count_source.push_str(&format!("{}2. {text}\n", "    ".repeat(level)));
+        clamped_count_items.push(item(text, level, true, None));
+    }
+    for paragraph in clamped_count_items.iter_mut().skip(8) {
+        // The clamped parent and child deliberately write the same preset.
+        // Only the ordinal comparison can detect the parent's required start.
+        paragraph["marginLeftPx"] = json!(9 * 32);
+    }
+    cases.push((
+        "clamped-count-on",
+        clamped_count_source,
+        vec![clamped_count_items],
     ));
     cases.push((
         "containers",

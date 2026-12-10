@@ -6349,6 +6349,82 @@ fn keyx_schema_checks_hyperlink_fields() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn keyx_lists_only_write_starts_that_keynote_cannot_count() -> Result<(), Box<dyn Error>> {
+    let output = fixtures::lists_package()?;
+    let package = KeyxPackage::read(&output.bytes)?;
+    for (name, ordinals, starts) in [
+        ("flat", vec![1, 2, 3], vec![Some(1), None, None]),
+        ("start-three", vec![3, 4], vec![Some(3), None]),
+        (
+            "nested-run",
+            vec![1, 2, 1, 2, 3],
+            vec![Some(1), None, Some(1), None, None],
+        ),
+        ("continuation", vec![3, 4], vec![Some(3), None]),
+        (
+            "separated-seven",
+            vec![3, 4, 7, 8],
+            vec![Some(3), None, Some(7), None],
+        ),
+        (
+            "adjacent",
+            vec![1, 2, 1, 2],
+            vec![Some(1), None, Some(1), None],
+        ),
+        (
+            "sibling-nested",
+            vec![1, 1, 2, 2, 1],
+            vec![Some(1), Some(1), None, None, Some(1)],
+        ),
+        ("bullet-gap", vec![1, 2, 3], vec![Some(1), Some(2), None]),
+        (
+            "bare-paragraphs",
+            vec![1, 2, 3, 4],
+            vec![Some(1), None, None, None],
+        ),
+        ("deeper-bullet", vec![1, 2, 3], vec![Some(1), None, None]),
+        (
+            "containers",
+            vec![1, 2, 1, 2],
+            vec![Some(1), None, Some(1), None],
+        ),
+        (
+            "schemes",
+            vec![1, 2, 3, 4, 5, 6, 7],
+            vec![Some(1), Some(2), None, Some(4), Some(5), Some(6), Some(7)],
+        ),
+    ] {
+        assert_eq!(package.numbered_ordinals(name)?, ordinals, "{name}");
+        let actual = package
+            .paragraphs_named(name)?
+            .into_iter()
+            .filter(|p| {
+                p.get("list_style").is_some()
+                    && package.list_label(p).unwrap() == keyx_package::ListLabel::Number
+            })
+            .map(|p| p["list_start"].as_u64())
+            .collect::<Vec<_>>();
+        assert_eq!(actual, starts, "{name}");
+    }
+    let clamped = package.paragraphs_named("clamped-return")?;
+    assert_eq!(clamped[11]["list_start"], 2);
+    assert_eq!(clamped[12]["list_start"], 2);
+    let clamped = package.paragraphs_named("clamped-count-on")?;
+    let mut ordinals = vec![1; 11];
+    ordinals.extend([2, 2, 2]);
+    assert_eq!(package.numbered_ordinals("clamped-count-on")?, ordinals);
+    for paragraph in &clamped[8..] {
+        assert_eq!(paragraph["list_level"], 8);
+        assert_eq!(paragraph["list_style"], clamped[8]["list_style"]);
+    }
+    assert!(clamped[11].get("list_start").is_none());
+    assert_eq!(clamped[12]["list_start"], 2);
+    assert_eq!(clamped[13]["list_start"], 2);
+    package.validate_emitted(&schema::load_pinned()?)?;
+    Ok(())
+}
+
+#[test]
 fn keyx_lists() -> Result<(), Box<dyn Error>> {
     use keyx_package::ListLabel::{Bullet, NoLabel, Number};
     use peitho_core::pptx::capture::DiagnosticKind;
@@ -6360,6 +6436,72 @@ fn keyx_lists() -> Result<(), Box<dyn Error>> {
     assert_eq!(package.list_levels("nested")?, [0, 1, 0]);
     assert_eq!(package.numbered_ordinals("interrupted")?, [1, 2, 1, 2]);
     assert_eq!(package.numbered_ordinals("continuation")?, [3, 4]);
+    assert_eq!(package.numbered_ordinals("bare-paragraphs")?, [1, 2, 3, 4]);
+    assert_eq!(package.numbered_ordinals("deeper-bullet")?, [1, 2, 3]);
+    assert_eq!(
+        package.numbered_ordinals("nested-continuation")?,
+        [1, 1, 2, 3, 1, 2, 4, 2]
+    );
+    for (name, texts, starts) in [
+        (
+            "bare-paragraphs",
+            vec!["a", "b", "Para", "Para two", "c", "d"],
+            vec![Some(1), None, None, None, None, None],
+        ),
+        (
+            "deeper-bullet",
+            vec!["a", "x", "y", "b", "c"],
+            vec![Some(1), None, None, None, None],
+        ),
+        (
+            "nested-continuation",
+            vec!["P", "a", "cont", "b", "c", "deep", "deeper", "d", "Q"],
+            vec![
+                Some(1),
+                Some(1),
+                None,
+                None,
+                None,
+                Some(1),
+                None,
+                None,
+                None,
+            ],
+        ),
+    ] {
+        let paragraphs = package.paragraphs_named(name)?;
+        assert_eq!(package.text_group_count(name)?, 1, "{name}");
+        assert_eq!(
+            paragraphs
+                .iter()
+                .map(|p| p["contents"][0]["run"]["string"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            texts,
+            "{name}",
+        );
+        assert_eq!(
+            paragraphs
+                .iter()
+                .map(|p| p["list_start"].as_u64())
+                .collect::<Vec<_>>(),
+            starts,
+            "{name}",
+        );
+    }
+    let bare_paragraphs = package.paragraphs_named("bare-paragraphs")?;
+    assert_eq!(package.list_label(bare_paragraphs[2])?, NoLabel);
+    assert!(bare_paragraphs[3].get("list_style").is_none());
+    assert!(bare_paragraphs[3].get("list_level").is_none());
+    let deeper_bullet = package.paragraphs_named("deeper-bullet")?;
+    assert_eq!(package.list_levels("deeper-bullet")?, [0, 1, 1, 0, 0]);
+    assert_eq!(package.list_label(deeper_bullet[1])?, Bullet);
+    assert_eq!(package.list_label(deeper_bullet[2])?, Bullet);
+    let nested_continuation = package.paragraphs_named("nested-continuation")?;
+    assert_eq!(
+        package.list_levels("nested-continuation")?,
+        [0, 1, 1, 1, 1, 2, 2, 1, 0]
+    );
+    assert_eq!(package.list_label(nested_continuation[2])?, NoLabel);
     assert_eq!(package.numbered_ordinals("nested-plain")?, [3, 7, 4]);
     assert_eq!(package.numbered_ordinals("adjacent")?, [1, 2, 1, 2]);
     assert_eq!(package.numbered_ordinals("schemes")?, [1, 2, 3, 4, 5, 6, 7]);
@@ -6395,7 +6537,7 @@ fn keyx_lists() -> Result<(), Box<dyn Error>> {
             .iter()
             .filter(|d| matches!(d.kind, DiagnosticKind::ListLevelClamped { .. }))
             .count(),
-        4
+        6
     );
     assert!(!output
         .diagnostics
@@ -6505,6 +6647,36 @@ fn keyx_lists() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn keyx_checker_rejects_redundant_list_starts() -> Result<(), Box<dyn Error>> {
+    let mut package = KeyxPackage::read(&fixtures::lists_package()?.bytes)?;
+    let schemas = schema::load_pinned()?;
+    package.validate_emitted(&schemas)?;
+    let layout_id = package.layout_named("flat")?["identifier"].clone();
+    let slide = package.main["slides"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|slide| slide["layout"] == layout_id)
+        .unwrap();
+    let paragraph = format!("/slides/{slide}/contents/0/object/textbox/text/paragraphs/1");
+    let counted = package.main.pointer_mut(&paragraph).unwrap();
+    assert!(counted.get("list_start").is_none());
+    counted["list_start"] = json!(2);
+    schemas.validate(&package)?;
+    package.validate_probe(&schemas)?;
+    let error = package
+        .validate_emitted(&schemas)
+        .expect_err("checker accepted a redundant list_start")
+        .to_string();
+    assert!(error.contains(&format!("main.json#{paragraph}")), "{error}");
+    assert!(
+        error.contains("list_start repeats the number Keynote would count itself; Keynote keeps a written start after edits"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
 fn keyx_checker_enforces_list_invariants() -> Result<(), Box<dyn Error>> {
     let mut package = KeyxPackage::read(&fixtures::lists_package()?.bytes)?;
     package.assert_all_references_resolve()?;
@@ -6593,10 +6765,15 @@ fn keyx_checker_enforces_list_invariants() -> Result<(), Box<dyn Error>> {
         .as_object_mut()
         .unwrap()
         .remove("list_start");
+    // Apple's schema makes list_start optional, including on the first item.
+    // The first numbered item of a container at a level is always explicit;
+    // a later list whose first number is previous + 1 with the same preset counts on.
+    schema::load_pinned()?.validate(&package)?;
     let error = package
         .assert_all_references_resolve()
-        .expect_err("checker accepted an implicit ordinal")
+        .expect_err("checker accepted a first numbered item without list_start")
         .to_string();
+    assert!(error.contains(&format!("main.json#{numbered}")), "{error}");
     assert!(error.contains("list_start"), "{error}");
     package.main = original.clone();
     package.main.pointer_mut(paragraph).unwrap()["style"]["left_indent"] = json!(24.0);
@@ -6781,22 +6958,28 @@ fn keyx_task7_list_probes() -> Result<(), Box<dyn Error>> {
             );
         }
     }
-    let starts = package.paragraphs_named("list-number-starts")?;
     assert_eq!(
-        starts
-            .iter()
-            .map(|p| p["list_start"].as_u64().unwrap())
-            .collect::<Vec<_>>(),
+        package.probe_numbered_ordinals_in(package.paragraphs_named("list-number-starts")?)?,
         [3, 4, 5, 1, 7, 8]
     );
     assert_eq!(
         package.list_levels("list-number-starts")?,
         [0, 0, 0, 1, 0, 0]
     );
-    assert!(package
-        .paragraphs_named("list-number-no-start")?
-        .iter()
-        .all(|p| p.get("list_start").is_none()));
+    let no_start = package.paragraphs_named("list-number-no-start")?;
+    assert!(no_start.iter().all(|p| p.get("list_start").is_none()));
+    for result in [
+        package.numbered_ordinals("list-number-no-start"),
+        package.probe_numbered_ordinals_in(no_start.iter().copied()),
+    ] {
+        let error = result
+            .expect_err("reader accepted indeterminate probe numbering")
+            .to_string();
+        assert!(
+            error.contains("requires list_start without an earlier compatible count"),
+            "{error}"
+        );
+    }
     assert_eq!(package.list_levels("list-nested")?, [0, 1, 2, 1, 0]);
     for (name, label_indent) in [
         ("list-bullet-basic", 0.0),
@@ -6828,10 +7011,7 @@ fn keyx_task7_list_probes() -> Result<(), Box<dyn Error>> {
     let interrupted = package.paragraphs_named("list-interrupted")?;
     assert_eq!(interrupted.len(), 10);
     assert_eq!(
-        interrupted[..5]
-            .iter()
-            .filter_map(|p| p["list_start"].as_u64())
-            .collect::<Vec<_>>(),
+        package.probe_numbered_ordinals_in(interrupted[..5].iter().copied())?,
         [1, 2, 1, 2]
     );
     assert!(interrupted[5..]
@@ -6934,9 +7114,18 @@ fn keyx_task7_list_probes() -> Result<(), Box<dyn Error>> {
     let paragraphs = package.paragraphs_named("list-decimal-paren-right")?;
     assert_eq!(paragraphs.len(), 3);
     assert_eq!(
-        package.numbered_ordinals("list-decimal-paren-right")?,
+        package.probe_numbered_ordinals_in(paragraphs.iter().copied())?,
         [1, 2, 3]
     );
+    for result in [
+        package.numbered_ordinals("list-decimal-paren-right"),
+        package.numbered_ordinals_in(paragraphs.iter().copied()),
+    ] {
+        let error = result
+            .expect_err("product reader accepted a redundant probe start")
+            .to_string();
+        assert!(error.contains("list_start repeats"), "{error}");
+    }
     for paragraph in paragraphs {
         let properties =
             package.preset_properties(paragraph["style"]["preset_identifier"].as_str().unwrap())?;

@@ -714,6 +714,43 @@ SHA-256 `87d093df43c33c18c61bf282a23f5ecda8e888efb1633f23275386f95ebc8ec0`,
 - Not done: comparison with Chrome's PDF (synthetic fixture geometry);
   editing a list in Keynote's UI.
 
+Issue #898, 2026-12-10, macOS 27.2.1, Keynote 16.0, Japanese UI. `lists.keyx`
+SHA-256 `90073ac020059c21645dc7376f44948f0319c41fc1c6232f6d22fc92487519fc`
+(25 slides).
+
+- The acceptance run of Task 17 edited a numbered list for the first time and
+  found that every item kept its exported number: an item added after
+  `3. Three` gave 3, 4, 4. The exporter wrote a start number on every item.
+- A hand-edited package with a start only on the first item of each run
+  opened with the same numbers and renumbered after edits, so the exporter
+  was changed to write a start only where Keynote's own count would differ
+  or is not measured.
+- `lists.keyx` was exported before and after the change and both were
+  exported from Keynote as slide images: each of the 16 earlier slides has a
+  pixel-identical slide in the new file. The nine slides the change added
+  show the numbers their source names. Three of them were added after review
+  asked whether Keynote also counts on across plain paragraphs (one written
+  with a `none` label, one with no list formatting), across deeper bullets,
+  and at a nested level across an unlabelled paragraph and deeper items: it
+  does (1, 2, two paragraphs, 3, 4; 1, two bullets, 2, 3; and nested 1, a
+  second paragraph, 2, 3, deeper 1, 2, then 4).
+  This was measured at the first two list levels; the exporter applies the
+  same rule at deeper levels without a separate measurement.
+- A deck exported with the CLI (`1. 2.` with a nested `1. 2.`, then `3.`;
+  `3. 4.`, a paragraph, `7. 8.`) was edited through Keynote's scripting
+  interface (a paragraph's text replaced by two lines). Before the change:
+  1, 2, 3 (new), nested 1, 2, 3 (new), 3, 4 (new); and 3, 4 (new), 4, 7, 8,
+  9 (new). After it: 1, 2, 3 (new), nested 1, 2, 3 (new), 4, 5 (new); and
+  3, 4 (new), 5, 7, 8, 9 (new).
+- An item whose list style differs from its predecessor's keeps an explicit
+  start (the label colour falls back to the first run's colour, so this
+  includes an item after one that starts with differently coloured text);
+  such an item still keeps its number when the list is edited.
+- Not done: the same edits typed in Keynote's window; what Keynote does to a
+  deeper level's count after a shallower paragraph, and to a level's count
+  after a bullet or a numbered paragraph with another list style at that
+  level (all of these keep an explicit start).
+
 ### Task 8: hyperlinks
 
 2026-12-09, macOS 27.2.1, Keynote 16.0, Japanese UI. `links.keyx` SHA-256
