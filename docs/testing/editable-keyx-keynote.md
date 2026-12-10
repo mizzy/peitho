@@ -734,6 +734,8 @@ SHA-256 `90073ac020059c21645dc7376f44948f0319c41fc1c6232f6d22fc92487519fc`
   and at a nested level across an unlabelled paragraph and deeper items: it
   does (1, 2, two paragraphs, 3, 4; 1, two bullets, 2, 3; and nested 1, a
   second paragraph, 2, 3, deeper 1, 2, then 4).
+  This was measured at the first two list levels; the exporter applies the
+  same rule at deeper levels without a separate measurement.
 - A deck exported with the CLI (`1. 2.` with a nested `1. 2.`, then `3.`;
   `3. 4.`, a paragraph, `7. 8.`) was edited through Keynote's scripting
   interface (a paragraph's text replaced by two lines). Before the change:

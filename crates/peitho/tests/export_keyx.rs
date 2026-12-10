@@ -6647,6 +6647,36 @@ fn keyx_lists() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn keyx_checker_rejects_redundant_list_starts() -> Result<(), Box<dyn Error>> {
+    let mut package = KeyxPackage::read(&fixtures::lists_package()?.bytes)?;
+    let schemas = schema::load_pinned()?;
+    package.validate_emitted(&schemas)?;
+    let layout_id = package.layout_named("flat")?["identifier"].clone();
+    let slide = package.main["slides"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|slide| slide["layout"] == layout_id)
+        .unwrap();
+    let paragraph = format!("/slides/{slide}/contents/0/object/textbox/text/paragraphs/1");
+    let counted = package.main.pointer_mut(&paragraph).unwrap();
+    assert!(counted.get("list_start").is_none());
+    counted["list_start"] = json!(2);
+    schemas.validate(&package)?;
+    package.validate_probe(&schemas)?;
+    let error = package
+        .validate_emitted(&schemas)
+        .expect_err("checker accepted a redundant list_start")
+        .to_string();
+    assert!(error.contains(&format!("main.json#{paragraph}")), "{error}");
+    assert!(
+        error.contains("list_start repeats the number Keynote would count itself; Keynote keeps a written start after edits"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
 fn keyx_checker_enforces_list_invariants() -> Result<(), Box<dyn Error>> {
     let mut package = KeyxPackage::read(&fixtures::lists_package()?.bytes)?;
     package.assert_all_references_resolve()?;
@@ -6929,17 +6959,27 @@ fn keyx_task7_list_probes() -> Result<(), Box<dyn Error>> {
         }
     }
     assert_eq!(
-        package.numbered_ordinals("list-number-starts")?,
+        package.probe_numbered_ordinals_in(package.paragraphs_named("list-number-starts")?)?,
         [3, 4, 5, 1, 7, 8]
     );
     assert_eq!(
         package.list_levels("list-number-starts")?,
         [0, 0, 0, 1, 0, 0]
     );
-    assert!(package
-        .paragraphs_named("list-number-no-start")?
-        .iter()
-        .all(|p| p.get("list_start").is_none()));
+    let no_start = package.paragraphs_named("list-number-no-start")?;
+    assert!(no_start.iter().all(|p| p.get("list_start").is_none()));
+    for result in [
+        package.numbered_ordinals("list-number-no-start"),
+        package.probe_numbered_ordinals_in(no_start.iter().copied()),
+    ] {
+        let error = result
+            .expect_err("reader accepted indeterminate probe numbering")
+            .to_string();
+        assert!(
+            error.contains("requires list_start without an earlier compatible count"),
+            "{error}"
+        );
+    }
     assert_eq!(package.list_levels("list-nested")?, [0, 1, 2, 1, 0]);
     for (name, label_indent) in [
         ("list-bullet-basic", 0.0),
@@ -6971,7 +7011,7 @@ fn keyx_task7_list_probes() -> Result<(), Box<dyn Error>> {
     let interrupted = package.paragraphs_named("list-interrupted")?;
     assert_eq!(interrupted.len(), 10);
     assert_eq!(
-        package.numbered_ordinals_in(interrupted[..5].iter().copied())?,
+        package.probe_numbered_ordinals_in(interrupted[..5].iter().copied())?,
         [1, 2, 1, 2]
     );
     assert!(interrupted[5..]
@@ -7074,9 +7114,18 @@ fn keyx_task7_list_probes() -> Result<(), Box<dyn Error>> {
     let paragraphs = package.paragraphs_named("list-decimal-paren-right")?;
     assert_eq!(paragraphs.len(), 3);
     assert_eq!(
-        package.numbered_ordinals("list-decimal-paren-right")?,
+        package.probe_numbered_ordinals_in(paragraphs.iter().copied())?,
         [1, 2, 3]
     );
+    for result in [
+        package.numbered_ordinals("list-decimal-paren-right"),
+        package.numbered_ordinals_in(paragraphs.iter().copied()),
+    ] {
+        let error = result
+            .expect_err("product reader accepted a redundant probe start")
+            .to_string();
+        assert!(error.contains("list_start repeats"), "{error}");
+    }
     for paragraph in paragraphs {
         let properties =
             package.preset_properties(paragraph["style"]["preset_identifier"].as_str().unwrap())?;

@@ -42,6 +42,12 @@ pub enum ListLabel {
     Number,
 }
 
+#[derive(PartialEq, Eq)]
+enum StartPolicy {
+    Product,
+    Probe,
+}
+
 struct References {
     presets: Targets,
     layout_ids: Targets,
@@ -559,7 +565,7 @@ impl KeyxPackage {
     pub fn numbered_ordinals(&self, name: &str) -> Result<Vec<u32>> {
         let mut ordinals = Vec::new();
         for (paragraphs, at) in self.paragraph_groups_named(name)? {
-            ordinals.extend(self.numbered_ordinals_at(paragraphs, &at)?);
+            ordinals.extend(self.numbered_ordinals_at(paragraphs, &at, StartPolicy::Product)?);
         }
         Ok(ordinals)
     }
@@ -569,7 +575,15 @@ impl KeyxPackage {
         &self,
         paragraphs: impl IntoIterator<Item = &'paragraph Value>,
     ) -> Result<Vec<u32>> {
-        self.numbered_ordinals_at(paragraphs, "main.json#/paragraphs")
+        self.numbered_ordinals_at(paragraphs, "main.json#/paragraphs", StartPolicy::Product)
+    }
+
+    /// Read hand-built measurement controls, preserving even redundant starts.
+    pub fn probe_numbered_ordinals_in<'paragraph>(
+        &self,
+        paragraphs: impl IntoIterator<Item = &'paragraph Value>,
+    ) -> Result<Vec<u32>> {
+        self.numbered_ordinals_at(paragraphs, "main.json#/paragraphs", StartPolicy::Probe)
     }
 
     /// The package gates and visible-number assertions share this wire-only walk.
@@ -578,6 +592,7 @@ impl KeyxPackage {
         &self,
         paragraphs: impl IntoIterator<Item = &'paragraph Value>,
         location: &str,
+        start_policy: StartPolicy,
     ) -> Result<Vec<u32>> {
         let mut ordinals = Vec::new();
         let mut counts = BTreeMap::new();
@@ -598,16 +613,23 @@ impl KeyxPackage {
             let levels = self.inherited_property(preset, "/levels")?.unwrap();
             let label = &levels[level as usize]["label"];
             if let Some(scheme) = label.get("number") {
+                let determined = counts
+                    .get(&level)
+                    .filter(|(id, format, _)| id == &preset && format == &scheme)
+                    .and_then(|(_, _, ordinal): &(_, _, u32)| ordinal.checked_add(1));
                 let ordinal = if let Some(start) = paragraph["list_start"].as_u64() {
-                    start as u32
+                    let start = start as u32;
+                    if start_policy == StartPolicy::Product && Some(start) == determined {
+                        return Err(error(
+                            &at,
+                            "list_start repeats the number Keynote would count itself; Keynote keeps a written start after edits",
+                        ));
+                    }
+                    start
                 } else {
-                    counts
-                        .get(&level)
-                        .filter(|(id, format, _)| id == &preset && format == &scheme)
-                        .and_then(|(_, _, ordinal): &(_, _, u32)| ordinal.checked_add(1))
-                        .ok_or_else(|| {
-                            error(&at, "numbered paragraph requires list_start without an earlier compatible count")
-                        })?
+                    determined.ok_or_else(|| {
+                        error(&at, "numbered paragraph requires list_start without an earlier compatible count")
+                    })?
                 };
                 counts.insert(level, (preset, scheme, ordinal));
                 ordinals.push(ordinal);
@@ -1906,6 +1928,7 @@ impl KeyxPackage {
         self.numbered_ordinals_at(
             paragraphs,
             &format!("{location}/unformatted_value/rich_text/paragraphs"),
+            StartPolicy::Product,
         )?;
         let empty = cell["value"] == ""
             && paragraphs.len() == 1
@@ -2453,6 +2476,7 @@ impl KeyxPackage {
                 .into_iter()
                 .flatten(),
             &format!("{location}/text/paragraphs"),
+            StartPolicy::Product,
         )?;
         let mut labeled = false;
         for (index, paragraph) in textbox["text"]["paragraphs"]
