@@ -48,17 +48,17 @@ fn fallback_fixture(
     trim: bool,
 ) -> Result<FallbackFixture> {
     use peitho_core::export::measured::{
-        capture::{CapturePlan, RasterPng},
-        design::Typeface,
-        measure::validate_measurement,
-        test_support::CapturePlanTestExt,
+        capture::RasterPng, measure::validate_measurement, test_support::CapturePlanTestExt,
         ImageBytes,
     };
-    let plan = CapturePlan::new(validate_measurement(deck, measurement)?, 1.0)?;
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(deck, measurement)?,
+        1.0,
+    )?;
     let mut results = m::capture_results(&plan);
     for report in results.fonts.values_mut() {
         for font in &mut report.fonts {
-            font.font.family = Typeface::new("Helvetica")?;
+            font.font.family = ("Helvetica").into();
             font.font.custom = false;
         }
     }
@@ -338,8 +338,7 @@ fn image_emission_package_with_effects(
     radius_px: f64,
 ) -> Result<ProbeOutput> {
     use peitho_core::export::measured::{
-        capture::CapturePlan, design::Typeface, measure::validate_measurement,
-        test_support::CapturePlanTestExt, ImageBytes,
+        measure::validate_measurement, test_support::CapturePlanTestExt, ImageBytes,
     };
     let source = format!(
         "<!-- {{\"key\":\"{extension}-picture\"}} -->\n# {label}\n\n{}![{label}](probe.{extension})\n",
@@ -366,11 +365,14 @@ fn image_emission_package_with_effects(
     let mut page = m::page(&format!("{extension}-picture"), 0, vec![], vec![]);
     page["slots"][3] = m::slot("image", fragments);
     let measurement = m::measurement(vec![page]);
-    let plan = CapturePlan::new(validate_measurement(&deck, &measurement)?, 1.0)?;
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measurement)?,
+        1.0,
+    )?;
     let mut results = m::capture_results(&plan);
     for report in results.fonts.values_mut() {
         for font in &mut report.fonts {
-            font.font.family = Typeface::new("Helvetica")?;
+            font.font.family = ("Helvetica").into();
             font.font.custom = false;
         }
     }
@@ -397,8 +399,7 @@ fn rect_pt(x: f64, y: f64, w: f64, h: f64) -> Value {
 
 fn production_probes() -> Result<Vec<u8>> {
     use peitho_core::export::measured::{
-        capture::CapturePlan, design::Typeface, measure::validate_measurement,
-        test_support::CapturePlanTestExt, ImageBytes,
+        measure::validate_measurement, test_support::CapturePlanTestExt, ImageBytes,
     };
     let png = picture_grid_png(false)?;
     let alpha = picture_grid_png(true)?;
@@ -490,11 +491,14 @@ fn production_probes() -> Result<Vec<u8>> {
     }
     let deck = m::render_with_images(&source, &assets);
     let measurement = m::measurement(pages);
-    let plan = CapturePlan::new(validate_measurement(&deck, &measurement)?, 1.0)?;
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measurement)?,
+        1.0,
+    )?;
     let mut results = m::capture_results(&plan);
     for report in results.fonts.values_mut() {
         for font in &mut report.fonts {
-            font.font.family = Typeface::new("Helvetica")?;
+            font.font.family = ("Helvetica").into();
             font.font.custom = false;
         }
     }

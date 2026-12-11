@@ -12,7 +12,7 @@ use std::io::{Cursor, Read, Write};
 
 use peitho_core::{
     export::measured::{
-        capture::{CaptureDiagnostic, CapturePlan, DiagnosticKind},
+        capture::{CaptureDiagnostic, DiagnosticKind},
         design::{self, ListLevel},
         layout::{self, DerivedLayouts},
         measure::{validate_measurement, ExportMeasurement, MeasurementLocation},
@@ -24,11 +24,15 @@ use serde_json::{json, Value};
 
 fn derive(source: &str, measured: &ExportMeasurement) -> DerivedLayouts {
     let deck = m::render(source);
-    let plan = CapturePlan::new(validate_measurement(&deck, measured).unwrap(), 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     let mut captures = m::capture_results(&plan);
     for (probe, report) in &mut captures.fonts {
         if ["Osaka", "Osaka-Mono"].contains(&probe.css_family.as_str()) {
-            report.fonts[0].font.family = design::Typeface::new(&probe.css_family).unwrap();
+            report.fonts[0].font.family = (&probe.css_family).into();
         }
     }
     for (id, background) in &mut captures.backgrounds {
@@ -1477,7 +1481,11 @@ fn pptx_converted_image_slots_require_every_planned_capture_and_report_notes() {
     let deck = m::render(m::MIXED);
     let measured = m::mixed();
     for missing in ["image:3", "image:4"] {
-        let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+        let plan = peitho_core::export::measured::test_support::capture_plan(
+            validate_measurement(&deck, &measured).unwrap(),
+            1.0,
+        )
+        .unwrap();
         assert_eq!(
             plan.operations()
                 .filter_map(|op| match op {
@@ -1501,7 +1509,11 @@ fn pptx_converted_image_slots_require_every_planned_capture_and_report_notes() {
         );
         assert!(error.message.contains("missing raster PNG"));
     }
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     let results = m::capture_results(&plan);
     let captured = plan.complete(results).unwrap();
     let notes: Vec<_> = captured
@@ -1607,7 +1619,11 @@ fn pptx_package_pairs_each_page_with_its_derived_layout() {
         m::page("one", 0, vec![], vec![]),
         m::page("two", 0, vec![], vec![]),
     ]);
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     let mut results = m::capture_results(&plan);
     for background in results.backgrounds.values_mut() {
         background.diagnostics.clear();
@@ -1630,7 +1646,11 @@ fn derive_result(
     measured: &ExportMeasurement,
 ) -> Result<DerivedLayouts, layout::LayoutDerivationError> {
     let deck = m::render(source);
-    let plan = CapturePlan::new(validate_measurement(&deck, measured).unwrap(), 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     let mut captures = m::capture_results(&plan);
     for background in captures.backgrounds.values_mut() {
         background.diagnostics.clear();
@@ -3406,7 +3426,11 @@ fn pptx_cell_text_that_leaves_the_cell_has_a_located_margin_error() {
     };
     rows[0].cells[0].paragraphs[0].margin_left_px = -10.0;
     let deck = m::render(m::MIXED);
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     let results = m::capture_results(&plan);
     let captured = plan.complete(results).unwrap();
     let error = test_support::derive(&captured).unwrap_err();
@@ -3481,7 +3505,11 @@ fn pptx_crop_that_rounds_away_the_source_is_a_located_conversion_error() {
         b: 0.0,
     });
     let deck = m::render(m::MIXED);
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     let results = m::capture_results(&plan);
     let error = test_support::derive(&plan.complete(results).unwrap()).unwrap_err();
     assert!(
@@ -3684,7 +3712,11 @@ fn pptx_raw_inline_html_href_is_encoded_at_the_relationship_boundary() {
     )
     .unwrap()
     .contains("href=\"https://x/?a|b\""));
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     let results = m::capture_results(&plan);
     let captured = plan.complete(results).unwrap();
     let derived = test_support::derive(&captured).unwrap().0;
@@ -3919,7 +3951,11 @@ fn pptx_steps_without_copies_keep_number_fields_and_absent_measurements_stay_abs
     one["pageNumber"] = json!({"rect":m::rect(),"text":{"prefix":"","number":"1","suffix":""},"style":m::style(),"align":"right","softWrapped":false,"linePitchPx":23.25});
     let measured = m::measurement(vec![one, m::page("two", 0, vec![], vec![])]);
     let deck = m::render(source);
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     let mut captures = m::capture_results(&plan);
     for background in captures.backgrounds.values_mut() {
         background.diagnostics.clear();
@@ -4226,7 +4262,11 @@ fn pptx_styled_runs_of_one_link_share_one_relationship() {
 fn pptx_plain_links_are_reported_once_per_logical_fragment() {
     let deck = m::render(&m::links_numbers_notes_source(true));
     let measured = m::links_numbers_notes(true);
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     let results = m::capture_results(&plan);
     let captured = plan.complete(results).unwrap();
     let links: Vec<_> = captured

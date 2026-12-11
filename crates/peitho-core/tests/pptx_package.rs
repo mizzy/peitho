@@ -30,8 +30,12 @@ fn planned_capture<'a>(
     deck: &'a peitho_core::Deck<peitho_core::Rendered>,
     measured: &'a peitho_core::export::measured::measure::ExportMeasurement,
 ) -> peitho_core::export::measured::capture::PlannedCapture<'a> {
-    use peitho_core::export::measured::{capture::CapturePlan, measure::validate_measurement};
-    let plan = CapturePlan::new(validate_measurement(deck, measured).unwrap(), 1.0).unwrap();
+    use peitho_core::export::measured::measure::validate_measurement;
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(deck, measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     let mut results = measurement_fixtures::capture_results(&plan);
     for background in results.backgrounds.values_mut() {
         background.diagnostics.clear();
@@ -42,9 +46,7 @@ fn planned_capture<'a>(
 #[test]
 fn pptx_layout_modes_inherit_and_override_deterministically() {
     use measurement_fixtures as m;
-    use peitho_core::export::measured::{
-        capture::CapturePlan, design::*, layout, measure::validate_measurement,
-    };
+    use peitho_core::export::measured::{design::*, layout, measure::validate_measurement};
     use serde_json::json;
 
     let source = concat!(
@@ -113,16 +115,20 @@ fn pptx_layout_modes_inherit_and_override_deterministically() {
         page["pageNumber"] = json!({"rect": {"x":1100.5,"y":680,"w":40,"h":20 + i}, "text":{"prefix":"","number":(i+1).to_string(),"suffix":""},"style":m::style(),"align":"right","softWrapped":false,"linePitchPx":23.25});
     }
     let measured = m::measurement(pages);
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     let mut results = m::capture_results(&plan);
     for report in results.fonts.values_mut() {
-        report.fonts[0].font.family = Typeface::new("Resolved first").unwrap();
+        report.fonts[0].font.family = ("Resolved first").into();
     }
     for (id, report) in &mut results.fonts {
         if id.script == peitho_core::export::measured::capture::FontScript::EastAsian {
-            report.fonts[0].font.family = Typeface::new("Resolved East Asian").unwrap();
+            report.fonts[0].font.family = ("Resolved East Asian").into();
         } else if id.css_family == "Other CSS" {
-            report.fonts[0].font.family = Typeface::new("Resolved second").unwrap();
+            report.fonts[0].font.family = ("Resolved second").into();
         }
     }
     for background in results.backgrounds.values_mut() {

@@ -1151,8 +1151,10 @@ fn export_pdf(input: PathBuf, out: Option<PathBuf>) -> miette::Result<()> {
     let out = OutputFile::new(&out, &artifacts.input_paths)?;
     with_export_workspace(
         &artifacts,
+        CdpExportKind::Pdf,
         |workspace| emit_pdf_workspace(workspace, &artifacts),
-        |chrome, workspace| run_chrome_print(chrome, workspace, &out),
+        locate_chrome,
+        |chrome, workspace, _| run_chrome_print(chrome, workspace, &out),
     )?;
     println!(
         "exported {} slide(s) to {}",
@@ -1168,18 +1170,21 @@ fn export_pptx(input: PathBuf, out: Option<PathBuf>) -> miette::Result<()> {
     let out = OutputFile::new(&out, &artifacts.input_paths)?;
     let pages = with_export_workspace(
         &artifacts,
+        CdpExportKind::Pptx,
         |workspace| {
             write_export_workspace(workspace, &artifacts, "export-measure.html", |imports| {
                 core(peitho_core::render_export_measure_document(imports))
             })
         },
-        |chrome, workspace| {
+        locate_chrome,
+        |chrome, workspace, font_files| {
             run_chrome_pptx_with_timeout(
                 chrome,
                 workspace,
                 &artifacts,
                 &out,
                 CHROME_ONE_SHOT_TIMEOUT,
+                font_files,
             )
         },
     )?;
@@ -1187,17 +1192,25 @@ fn export_pptx(input: PathBuf, out: Option<PathBuf>) -> miette::Result<()> {
     Ok(())
 }
 
-/// Retain export workspaces only for a Chrome run or a later export failure.
+type ExportFontFiles = Vec<(PathBuf, Vec<u8>)>;
+
+/// Snapshot measured-export fonts before Chrome lookup; retain only run failures.
 fn with_export_workspace<T>(
     artifacts: &BuildArtifacts,
+    kind: CdpExportKind,
     emit: impl FnOnce(&OutputRoot) -> miette::Result<()>,
-    export: impl FnOnce(&Path, KeptWorkspace<'_>) -> miette::Result<T>,
+    find_chrome: impl FnOnce() -> miette::Result<PathBuf>,
+    export: impl FnOnce(&Path, KeptWorkspace<'_>, ExportFontFiles) -> miette::Result<T>,
 ) -> miette::Result<T> {
     let tmp = tempfile::tempdir().into_diagnostic()?;
     let workspace = OutputRoot::new(tmp.path(), &artifacts.input_paths)?;
     emit(&workspace)?;
-    let chrome = locate_chrome()?;
-    with_kept_workspace(tmp, |workspace| export(&chrome, workspace))
+    let font_files = match kind {
+        CdpExportKind::Pptx | CdpExportKind::Keyx => read_export_fonts(tmp.path()),
+        _ => vec![],
+    };
+    let chrome = find_chrome()?;
+    with_kept_workspace(tmp, |workspace| export(&chrome, workspace, font_files))
 }
 
 /// Render the builder's sole diagnostics stream completely before publishing bytes.
@@ -1263,6 +1276,56 @@ fn export_error_with_network_diagnostic(
         source: error,
         help,
     })
+}
+
+fn read_font_candidate(reader: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
+    let mut prefix = [0; 4];
+    match reader.read_exact(&mut prefix) {
+        Ok(()) => (),
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    if !peitho_core::export::measured::font_names::is_font_magic(&prefix) {
+        return Ok(None);
+    }
+    let mut bytes = prefix.to_vec();
+    reader.read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
+// Export workspaces are fresh and owned by this process. File types come from
+// directory entries, so neither file nor directory symlinks are followed.
+fn read_export_fonts(workspace: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    fn visit(root: &Path, directory: &Path, fonts: &mut Vec<(PathBuf, Vec<u8>)>) {
+        let Ok(entries) = fs::read_dir(directory) else {
+            return;
+        };
+        let mut entries = entries.filter_map(Result::ok).collect::<Vec<_>>();
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if kind.is_dir() {
+                visit(root, &path, fonts);
+            } else if kind.is_file() {
+                let bytes =
+                    fs::File::open(&path).and_then(|mut file| read_font_candidate(&mut file));
+                if let Ok(Some(bytes)) = bytes {
+                    fonts.push((
+                        path.strip_prefix(root)
+                            .expect("walk stays under root")
+                            .into(),
+                        bytes,
+                    ));
+                }
+            }
+        }
+    }
+    let mut fonts = Vec::new();
+    visit(workspace, workspace, &mut fonts);
+    fonts
 }
 
 fn read_export_asset(
@@ -4260,6 +4323,7 @@ impl ExportCaptureClient for cdp::CdpClient {
 }
 
 struct ExportCaptureOptions {
+    font_files: ExportFontFiles,
     kind: MeasuredExportKind,
     readiness_deadline: Instant,
     operation_timeout: Duration,
@@ -4317,6 +4381,7 @@ fn with_export_capture_error_handler<T, C: ExportCaptureClient>(
         measure::{validate_measurement, ExportMeasurement},
     };
     let ExportCaptureOptions {
+        font_files,
         kind,
         readiness_deadline,
         operation_timeout,
@@ -4333,7 +4398,7 @@ fn with_export_capture_error_handler<T, C: ExportCaptureClient>(
             let measurement: ExportMeasurement = serde_json::from_str(&json).into_diagnostic()?;
             let validated = validate_measurement(&artifacts.rendered, &measurement)
                 .map_err(cdp::measurement_error)?;
-            let plan = CapturePlan::new(validated, 2.0)
+            let plan = CapturePlan::new(validated, 2.0, || font_files)
                 .map_err(cdp::measurement_error)?
                 .with_pre_measurement_diagnostic(network_diagnostic.clone());
             let captured = client.capture(plan, operation_timeout, background_mode)?;
@@ -4359,16 +4424,24 @@ fn run_chrome_pptx_with_timeout(
     artifacts: &BuildArtifacts,
     out: &OutputFile,
     timeout: Duration,
+    font_files: ExportFontFiles,
 ) -> miette::Result<usize> {
-    run_pptx_export_with(workspace.path(), artifacts, out, timeout, |capture| {
-        run_chrome_cdp_with_timeout(
-            chrome,
-            workspace,
-            timeout,
-            MeasuredExportKind::PowerPoint.into(),
-            capture,
-        )
-    })
+    run_pptx_export_with(
+        workspace.path(),
+        artifacts,
+        out,
+        timeout,
+        font_files,
+        |capture| {
+            run_chrome_cdp_with_timeout(
+                chrome,
+                workspace,
+                timeout,
+                MeasuredExportKind::PowerPoint.into(),
+                capture,
+            )
+        },
+    )
 }
 
 type PptxCapturedOutput = (
@@ -4381,10 +4454,12 @@ fn run_pptx_export_with<C: ExportCaptureClient>(
     artifacts: &BuildArtifacts,
     out: &OutputFile,
     timeout: Duration,
+    font_files: ExportFontFiles,
     run_capture: impl FnOnce(
         &mut dyn FnMut(&mut C, Instant) -> miette::Result<PptxCapturedOutput>,
     ) -> miette::Result<PptxCapturedOutput>,
 ) -> miette::Result<usize> {
+    let mut font_files = Some(font_files);
     let url = file_url(&workspace.join("export-measure.html"))?;
     let ((pages, output), network_diagnostic) = run_capture(&mut |client, deadline| {
         with_export_capture(
@@ -4392,6 +4467,7 @@ fn run_pptx_export_with<C: ExportCaptureClient>(
             &url,
             artifacts,
             ExportCaptureOptions {
+                font_files: font_files.take().expect("one export capture per workspace"),
                 kind: MeasuredExportKind::PowerPoint,
                 readiness_deadline: deadline,
                 operation_timeout: timeout,
@@ -6713,6 +6789,7 @@ mod tests {
     #[cfg(unix)]
     mod chrome_stderr_tests;
     mod export_measure_tests;
+    pub(crate) use export_measure_tests::assert_profile_font_is_not_read;
     mod pptx_export_tests;
     use base64::Engine as _;
     use chrono::TimeZone;

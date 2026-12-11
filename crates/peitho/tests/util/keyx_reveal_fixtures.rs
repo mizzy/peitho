@@ -4,8 +4,7 @@
 use super::*;
 use crate::source_support as m;
 use peitho_core::export::measured::{
-    capture::{CapturePlan, PngImage},
-    design::Typeface,
+    capture::PngImage,
     layout::DerivedLayouts,
     measure::{validate_measurement, ExportMeasurement},
     test_support::CapturePlanTestExt,
@@ -187,12 +186,15 @@ pub fn reveal_fixture(steps: bool) -> Result<RevealFixture> {
         ));
     }
     let measured = m::measurement(pages);
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured)?, 1.0)?;
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured)?,
+        1.0,
+    )?;
     let backgrounds = [background(0)?, background(1)?, background(2)?];
     let mut results = m::capture_results(&plan);
     for report in results.fonts.values_mut() {
         for font in &mut report.fonts {
-            font.font.family = Typeface::new("Helvetica")?;
+            font.font.family = ("Helvetica").into();
             font.font.custom = false;
         }
     }

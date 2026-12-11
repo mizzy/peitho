@@ -3,8 +3,7 @@
 use super::*;
 use crate::source_support as m;
 use peitho_core::export::measured::{
-    capture::CapturePlan, design::Typeface, measure::validate_measurement,
-    test_support::CapturePlanTestExt, ImageBytes,
+    measure::validate_measurement, test_support::CapturePlanTestExt, ImageBytes,
 };
 use peitho_core::keyx::test_support::edit_probe_json;
 
@@ -35,11 +34,14 @@ pub struct NotesFixture {
 fn capture(source: &str, pages: Vec<Value>) -> Result<NotesFixture> {
     let deck = m::render_with_layout_sources(source, "", &[("notes", LAYOUT)]);
     let measurement = m::measurement(pages);
-    let plan = CapturePlan::new(validate_measurement(&deck, &measurement)?, 1.0)?;
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measurement)?,
+        1.0,
+    )?;
     let mut results = m::capture_results(&plan);
     for report in results.fonts.values_mut() {
         for font in &mut report.fonts {
-            font.font.family = Typeface::new("Helvetica")?;
+            font.font.family = ("Helvetica").into();
             font.font.custom = false;
         }
     }

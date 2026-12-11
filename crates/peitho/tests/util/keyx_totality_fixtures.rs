@@ -6,8 +6,7 @@ use super::*;
 use crate::source_support as m;
 use peitho_core::{
     export::measured::{
-        capture::{CaptureDiagnostic, CapturePlan, DiagnosticKind, ExportDecorationKind},
-        design::Typeface,
+        capture::{CaptureDiagnostic, DiagnosticKind, ExportDecorationKind},
         measure::{
             validate_measurement, DecorationOwnership, ExportMeasurement, MeasuredColor,
             MeasuredContent, MeasuredParagraph, Rect,
@@ -247,11 +246,14 @@ fn complete_fixture(
     automatic_numbers: bool,
     hidden_lines: BTreeMap<(String, String), usize>,
 ) -> Result<TotalityFixture> {
-    let plan = CapturePlan::new(validate_measurement(deck, &measured)?, 1.0)?;
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(deck, &measured)?,
+        1.0,
+    )?;
     let mut results = m::capture_results(&plan);
     for report in results.fonts.values_mut() {
         for font in &mut report.fonts {
-            font.font.family = Typeface::new("Helvetica")?;
+            font.font.family = ("Helvetica").into();
             font.font.custom = false;
         }
     }

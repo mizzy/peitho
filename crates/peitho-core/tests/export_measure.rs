@@ -18,7 +18,7 @@ mod measurement_fixtures;
 use measurement_fixtures::*;
 
 use peitho_core::export::measured::capture::{
-    CaptureOperation, CapturePlan, DiagnosticKind, DiagnosticSeverity, ExportDecorationDiagnostic,
+    CaptureOperation, DiagnosticKind, DiagnosticSeverity, ExportDecorationDiagnostic,
     ExportDecorationKind, FontScript, FontUsage, FontVariant,
 };
 use peitho_core::export::measured::links::{LinkTarget, PlainTextReason};
@@ -915,7 +915,8 @@ fn export_dom_emptied_text_is_hidden_but_ir_empty_text_stays_frameless() {
         if hidden {
             assert!(title.frame().is_none());
         }
-        let plan = CapturePlan::new(validated, 1.0).unwrap();
+        let plan =
+            peitho_core::export::measured::test_support::capture_plan(validated, 1.0).unwrap();
         assert!(!plan
             .operations()
             .any(|op| matches!(op, CaptureOperation::Raster(_))));
@@ -1140,7 +1141,11 @@ fn export_root_family_without_text_gets_a_latin_probe() {
     root["fontFamily"] = json!("Root only");
     value["rootStyle"] = json!({"style":root,"align":"left","linePitchPx":31});
     let measured = measurement(vec![value]);
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     let root = plan
         .operations()
         .find_map(|op| match op {
@@ -2133,13 +2138,10 @@ fn export_validated_pairing_keeps_page_slot_and_ir_order() {
 }
 
 fn font(css: &str, family: &str) -> peitho_core::export::measured::measure::FontResolution {
-    use peitho_core::export::measured::measure::{FontResolution, ResolvedFont};
+    use peitho_core::export::measured::measure::FontResolution;
     FontResolution {
         css_family: css.into(),
-        latin: ResolvedFont {
-            family: peitho_core::export::measured::design::Typeface::new(family).unwrap(),
-            custom: true,
-        },
+        latin: peitho_core::export::measured::test_support::resolved_font(family, true),
         east_asian: None,
     }
 }
@@ -2167,15 +2169,33 @@ fn export_exporter_fonts_bind_to_each_run_after_capture() {
         .map(|css| font(css, &format!("Resolved {css}")))
         .collect();
 
-    let plan = CapturePlan::new(validated, 1.0).unwrap();
+    let plan = peitho_core::export::measured::capture::CapturePlan::new(validated, 1.0, || {
+        fonts
+            .iter()
+            .enumerate()
+            .map(|(index, font)| {
+                (
+                    format!("fonts/fixture-{index}").into(),
+                    peitho_core::export::measured::test_support::font_file(&[(
+                        1,
+                        font.latin.family().as_str(),
+                    )]),
+                )
+            })
+            .collect()
+    })
+    .unwrap();
     let mut results = capture_results(&plan);
     for (id, report) in &mut results.fonts {
-        report.fonts[0].font = fonts
+        let font = &fonts
             .iter()
             .find(|font| font.css_family == id.css_family)
             .unwrap()
-            .latin
-            .clone();
+            .latin;
+        report.fonts[0].font = peitho_core::export::measured::font_names::ReportedFont::new(
+            font.family().as_str(),
+            font.is_custom(),
+        );
     }
     let completed = plan.complete(results).unwrap();
     let resolved = completed.measurement();
@@ -2800,7 +2820,7 @@ fn export_content_pairing_preserves_empty_structure_and_picture_policy() {
         ValidatedContent::Raster { .. }
     ));
 
-    let plan = CapturePlan::new(paired, 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(paired, 1.0).unwrap();
     let results = capture_results(&plan);
     let completed = plan.complete(results).unwrap();
     let resolved = completed.measurement();
@@ -2823,7 +2843,7 @@ fn export_content_pairing_preserves_empty_structure_and_picture_policy() {
             .unwrap()
             .font()
             .latin
-            .family
+            .family()
             .as_str(),
         "Actual custom fallback"
     );
@@ -3198,7 +3218,7 @@ fn export_pairs_expose_the_ir_slots_without_lookup() {
             deck.slides()[0].slots().get(slot.name()).unwrap()
         ));
     }
-    let plan = CapturePlan::new(paired, 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(paired, 1.0).unwrap();
     let results = capture_results(&plan);
     let completed = plan.complete(results).unwrap();
     let resolved = completed.measurement();
@@ -3351,12 +3371,9 @@ fn export_table_cell_levels_and_code_line_shape_are_validated() {
 
 #[test]
 fn export_resolved_font_family_is_validated_at_the_exporter_boundary() {
-    use peitho_core::export::measured::{design::Typeface, measure::ResolvedFont};
-    let resolved = ResolvedFont {
-        family: Typeface::new("Inter").unwrap(),
-        custom: false,
-    };
-    assert_eq!(resolved.family.as_str(), "Inter");
+    use peitho_core::export::measured::design::Typeface;
+    let resolved = peitho_core::export::measured::test_support::resolved_font("Inter", false);
+    assert_eq!(resolved.family().as_str(), "Inter");
     for (family, reason) in [
         ("", "must be non-empty XML text"),
         (" ", "must be non-empty XML text"),
@@ -3765,7 +3782,11 @@ fn export_capture_plan_accounts_for_backgrounds_rasters_and_diagnostics() {
     ]);
     value["pages"][0]["pageNumber"] = Value::Null;
     let measured: ExportMeasurement = serde_json::from_value(value).unwrap();
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     let mut phases = Vec::new();
     let mut rasters = Vec::new();
     for operation in plan.operations() {
@@ -3835,13 +3856,13 @@ fn export_capture_plan_accounts_for_backgrounds_rasters_and_diagnostics() {
         .next()
         .unwrap()
         .font();
-    assert_eq!(font.latin.family.as_str(), "Actual custom fallback");
-    assert!(font.latin.custom);
+    assert_eq!(font.latin.family().as_str(), "Actual custom fallback");
+    assert!(font.latin.is_custom());
     assert_eq!(
-        font.east_asian.as_ref().unwrap().family.as_str(),
+        font.east_asian.as_ref().unwrap().family().as_str(),
         "Actual Japanese"
     );
-    assert!(!font.east_asian.as_ref().unwrap().custom);
+    assert!(!font.east_asian.as_ref().unwrap().is_custom());
     let count = |predicate: fn(&DiagnosticKind) -> bool| {
         completed
             .diagnostics()
@@ -3912,8 +3933,11 @@ fn export_capture_coverage_is_total_and_located_before_font_resolution() {
     let measured = rich();
     for category in ["font", "raster", "background"] {
         for extra in [false, true] {
-            let plan =
-                CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+            let plan = peitho_core::export::measured::test_support::capture_plan(
+                validate_measurement(&deck, &measured).unwrap(),
+                1.0,
+            )
+            .unwrap();
             let mut results = capture_results(&plan);
             let (expected_location, label) = match category {
                 "font" => {
@@ -3975,7 +3999,11 @@ fn export_font_reports_choose_majority_deterministically_and_warn_only_for_writt
     } else {
         panic!("paragraph")
     }
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     let mut results = capture_results(&plan);
     for (id, report) in &mut results.fonts {
         report.fonts = if id.script == FontScript::Latin {
@@ -3990,10 +4018,7 @@ fn export_font_reports_choose_majority_deterministically_and_warn_only_for_writt
         }
         .into_iter()
         .map(|(family, custom, glyph_count)| FontUsage {
-            font: peitho_core::export::measured::measure::ResolvedFont {
-                family: peitho_core::export::measured::design::Typeface::new(family).unwrap(),
-                custom,
-            },
+            font: peitho_core::export::measured::font_names::ReportedFont::new(family, custom),
             glyph_count,
         })
         .collect();
@@ -4024,12 +4049,12 @@ fn export_font_reports_choose_majority_deterministically_and_warn_only_for_writt
             _ => None,
         })
         .unwrap();
-    assert_eq!(fallback.0.family.as_str(), "A family");
+    assert_eq!(fallback.0.family().as_str(), "A family");
     assert_eq!(
         fallback
             .1
             .iter()
-            .map(|f| f.family.as_str())
+            .map(|f| f.family().as_str())
             .collect::<Vec<_>>(),
         ["Z family", ".SF NS", "Custom fallback"]
     );
@@ -4062,7 +4087,11 @@ fn export_capture_backgrounds_follow_all_pages_rasters_and_translate_ink_clips()
         canvas: rich().canvas,
         pages,
     };
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     let phases = plan
         .operations()
         .map(|operation| match operation {
@@ -4117,7 +4146,11 @@ fn export_capture_rejects_invalid_geometry_and_foreign_decoration_diagnostics() 
         "unknown fragment",
         "foreign page",
     ] {
-        let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+        let plan = peitho_core::export::measured::test_support::capture_plan(
+            validate_measurement(&deck, &measured).unwrap(),
+            1.0,
+        )
+        .unwrap();
         let mut results = capture_results(&plan);
         let expected = match case {
             "outside" => {
@@ -4202,7 +4235,11 @@ fn export_capture_preserves_distinct_decoration_details_and_locates_relative_lin
     } else {
         panic!("text fixture")
     }
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     let mut results = capture_results(&plan);
     for background in results.backgrounds.values_mut() {
         let mut repeated = background.diagnostics[0].clone();
@@ -4328,7 +4365,11 @@ fn export_table_plain_links_are_located_once_per_logical_fragment() {
         pages.push(page("links", 1, revealed, vec![]));
         let deck = render(&source);
         let measured = measurement(pages);
-        let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+        let plan = peitho_core::export::measured::test_support::capture_plan(
+            validate_measurement(&deck, &measured).unwrap(),
+            1.0,
+        )
+        .unwrap();
         let results = capture_results(&plan);
         let captured = plan.complete(results).unwrap();
         let links: Vec<_> = captured
@@ -4451,7 +4492,8 @@ fn export_run_validation_retains_classified_links_for_text_and_table_writers() {
                 run.link().cloned()
             })
         };
-        let plan = CapturePlan::new(validated, 1.0).unwrap();
+        let plan =
+            peitho_core::export::measured::test_support::capture_plan(validated, 1.0).unwrap();
         let results = capture_results(&plan);
         let completed = plan.complete(results).unwrap();
         let body = completed
@@ -4594,7 +4636,11 @@ fn export_capture_locates_unsupported_scheme_links_as_plain_text() {
             panic!("text fixture")
         };
         paragraphs[0].runs[0].href = Some(href.into());
-        let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+        let plan = peitho_core::export::measured::test_support::capture_plan(
+            validate_measurement(&deck, &measured).unwrap(),
+            1.0,
+        )
+        .unwrap();
         let results = capture_results(&plan);
         let completed = plan.complete(results).unwrap();
         let notes = completed.diagnostics().iter().filter(|diagnostic| matches!(
@@ -4617,7 +4663,11 @@ fn export_capture_probes_latin_a_for_cjk_only_families() {
             slot("title",vec![fragment("title:0",text("日本語"))]), slot("body",vec![]), slot("code",vec![]),slot("image",vec![])
         ]}),
     ]);
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     let probes = plan
         .operations()
         .filter_map(|op| {
@@ -4663,9 +4713,9 @@ fn export_capture_probes_latin_a_for_cjk_only_families() {
         .next()
         .unwrap()
         .font();
-    assert_eq!(font.latin.family.as_str(), "Actual custom fallback");
+    assert_eq!(font.latin.family().as_str(), "Actual custom fallback");
     assert_eq!(
-        font.east_asian.as_ref().unwrap().family.as_str(),
+        font.east_asian.as_ref().unwrap().family().as_str(),
         "Actual Japanese"
     );
 }
@@ -4684,7 +4734,11 @@ fn export_capture_synthetic_latin_probes_never_outvote_deck_characters() {
         )],
         vec![],
     )]);
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     let probe = plan
         .operations()
         .find_map(|op| match op {
@@ -4701,19 +4755,16 @@ fn export_capture_synthetic_latin_probes_never_outvote_deck_characters() {
     let mut results = capture_results(&plan);
     for (id, report) in &mut results.fonts {
         if id.script == FontScript::Latin {
-            report.fonts[0].font.family =
-                peitho_core::export::measured::design::Typeface::new(if id.variant.bold {
-                    "A synthetic"
-                } else {
-                    "Z actual"
-                })
-                .unwrap();
+            report.fonts[0].font.family = (if id.variant.bold {
+                "A synthetic"
+            } else {
+                "Z actual"
+            })
+            .into();
             report.fonts[0].glyph_count = if id.variant.bold { 100 } else { 1 };
             if id.variant.bold {
                 let mut fallback = report.fonts[0].clone();
-                fallback.font.family =
-                    peitho_core::export::measured::design::Typeface::new("Synthetic fallback")
-                        .unwrap();
+                fallback.font.family = ("Synthetic fallback").into();
                 fallback.glyph_count = 1;
                 report.fonts.push(fallback);
             }
@@ -4748,7 +4799,7 @@ fn export_capture_synthetic_latin_probes_never_outvote_deck_characters() {
             .unwrap()
             .font()
             .latin
-            .family
+            .family()
             .as_str(),
         "Z actual"
     );
@@ -4803,7 +4854,11 @@ fn export_capture_synthetic_latin_probes_prefer_the_least_styled_variant() {
             ["fontFamily"] = json!("Title, serif");
         page["rootStyle"]["style"]["fontFamily"] = json!("Title, serif");
         let measured = measurement(vec![page]);
-        let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+        let plan = peitho_core::export::measured::test_support::capture_plan(
+            validate_measurement(&deck, &measured).unwrap(),
+            1.0,
+        )
+        .unwrap();
         for operation in plan.operations() {
             if let CaptureOperation::Probe(probe) = operation {
                 if probe.id.css_family == "Inter, sans-serif"
@@ -4823,8 +4878,7 @@ fn export_capture_synthetic_latin_probes_prefer_the_least_styled_variant() {
                         *bold == id.variant.bold && *italic == id.variant.italic
                     })
                     .unwrap();
-                report.fonts[0].font.family =
-                    peitho_core::export::measured::design::Typeface::new(*family).unwrap();
+                report.fonts[0].font.family = (*family).into();
             }
         }
         let completed = plan.complete(results).unwrap();
@@ -4852,7 +4906,7 @@ fn export_capture_synthetic_latin_probes_prefer_the_least_styled_variant() {
                 .unwrap()
                 .font()
                 .latin
-                .family
+                .family()
                 .as_str(),
             variants[first].2
         );
@@ -4873,7 +4927,11 @@ fn export_capture_synthetic_latin_probes_prefer_the_least_styled_variant() {
 fn export_capture_locates_extra_native_picture_and_probes_empty_family_for_line_sizing() {
     let deck = render(RICH);
     let measured = rich();
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     let mut results = capture_results(&plan);
     let mut id = results.rasters.first_key_value().unwrap().0.clone();
     id.fragment = "image:0".into();
@@ -4891,7 +4949,11 @@ fn export_capture_locates_extra_native_picture_and_probes_empty_family_for_line_
     empty["slots"][2]["fragments"][0]["content"]["paragraphs"][0]["runs"][0]["style"]
         ["fontFamily"] = json!("Empty only family");
     let measured = measurement(vec![empty]);
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     let probe = plan
         .operations()
         .find_map(|operation| match operation {
@@ -4924,7 +4986,11 @@ fn export_probe_character_sets_classify_halfwidth_punctuation_and_ignore_format_
         vec![fragment("body:0", text(content))],
         vec![],
     )]);
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     for operation in plan.operations() {
         if let CaptureOperation::Probe(probe) = operation {
             let expected = match probe.id.script {
@@ -4962,7 +5028,11 @@ fn export_capture_probes_every_drawn_font_variant() {
         vec![fragment("body:0", json!({"kind":"text", "paragraphs":[p]}))],
         vec![],
     )]);
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     let variants = plan
         .operations()
         .filter_map(|operation| match operation {
@@ -4993,19 +5063,22 @@ fn export_family_resolution_prefers_variant_covering_most_deck_characters_and_re
         vec![fragment("body:0", json!({"kind":"text", "paragraphs":[p]}))],
         vec![],
     )]);
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     let mut results = capture_results(&plan);
     for (id, report) in &mut results.fonts {
         report.fonts = vec![FontUsage {
-            font: peitho_core::export::measured::measure::ResolvedFont {
-                family: peitho_core::export::measured::design::Typeface::new(if id.variant.bold {
+            font: peitho_core::export::measured::font_names::ReportedFont::new(
+                if id.variant.bold {
                     "Majority"
                 } else {
                     ".Private Variant"
-                })
-                .unwrap(),
-                custom: !id.variant.bold,
-            },
+                },
+                !id.variant.bold,
+            ),
             glyph_count: if id.variant.bold { 1 } else { 9 },
         }];
     }
@@ -5033,10 +5106,10 @@ fn export_family_resolution_prefers_variant_covering_most_deck_characters_and_re
         .next()
         .unwrap()
         .font();
-    assert_eq!(font.latin.family.as_str(), "Majority");
+    assert_eq!(font.latin.family().as_str(), "Majority");
     assert!(!completed.diagnostics().iter().any(|diagnostic| matches!(&diagnostic.kind, DiagnosticKind::CustomFont { family } if family == ".Private Variant")));
     assert!(!completed.diagnostics().iter().any(|diagnostic| matches!(&diagnostic.kind, DiagnosticKind::PrivateSystemFont { family } if family == ".Private Variant")));
-    let notes = completed.diagnostics().iter().filter(|diagnostic| matches!(&diagnostic.kind, DiagnosticKind::FontVariant { css_family, script: FontScript::Latin, variant, actual, selected } if css_family == "Inter, sans-serif" && *variant == FontVariant::default() && actual.family.as_str() == ".Private Variant" && selected.family.as_str() == "Majority")).collect::<Vec<_>>();
+    let notes = completed.diagnostics().iter().filter(|diagnostic| matches!(&diagnostic.kind, DiagnosticKind::FontVariant { css_family, script: FontScript::Latin, variant, actual, selected } if css_family == "Inter, sans-serif" && *variant == FontVariant::default() && actual.family().as_str() == ".Private Variant" && selected.family().as_str() == "Majority")).collect::<Vec<_>>();
     assert_eq!(
         notes.len(),
         1,
@@ -5067,12 +5140,15 @@ fn export_planning_diagnostics_keep_first_reveal_location() {
         page("once", 0, body, vec![]),
         page("once", 1, revealed, vec![]),
     ]);
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     let mut results = capture_results(&plan);
     for (id, report) in &mut results.fonts {
         if id.variant.italic {
-            report.fonts[0].font.family =
-                peitho_core::export::measured::design::Typeface::new("Italic face").unwrap();
+            report.fonts[0].font.family = ("Italic face").into();
         }
     }
     let completed = plan.complete(results).unwrap();
@@ -5123,7 +5199,11 @@ fn export_planning_diagnostics_keep_first_reveal_location() {
 fn export_capture_warns_about_missing_page_numbers_once_per_deck() {
     let deck = render(&format!("---\npage_numbers: current\n---\n{BASELINE}"));
     let measured = baseline();
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     let results = capture_results(&plan);
     let completed = plan.complete(results).unwrap();
     let warnings = completed
@@ -5171,7 +5251,11 @@ fn export_capture_counts_only_enabled_pages_without_measured_numbers() {
             number.text.number = (index + 1).to_string();
             measured.pages[index].page_number = Some(number);
         }
-        let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+        let plan = peitho_core::export::measured::test_support::capture_plan(
+            validate_measurement(&deck, &measured).unwrap(),
+            1.0,
+        )
+        .unwrap();
         let results = capture_results(&plan);
         let completed = plan.complete(results).unwrap();
         let warnings = completed
@@ -5202,7 +5286,11 @@ fn export_capture_counts_only_enabled_pages_without_measured_numbers() {
 fn export_background_png_must_match_the_requested_scale_on_every_page() {
     let deck = render(BASELINE);
     let measured = baseline();
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     let mut results = capture_results(&plan);
     results
         .backgrounds
@@ -5223,18 +5311,28 @@ fn export_capture_uses_one_validated_device_scale_for_the_export() {
     let deck = render(BASELINE);
     let measured = baseline();
     for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-        let error =
-            CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), invalid).unwrap_err();
+        let error = peitho_core::export::measured::test_support::capture_plan(
+            validate_measurement(&deck, &measured).unwrap(),
+            invalid,
+        )
+        .unwrap_err();
         assert_eq!(error.location, MeasurementLocation::Deck);
         assert!(error.message.contains("scale"));
     }
     for fractional in [0.5, 1.5, 2.5] {
-        let error = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), fractional)
-            .expect_err("whole CSS-pixel clips require an integer capture scale");
+        let error = peitho_core::export::measured::test_support::capture_plan(
+            validate_measurement(&deck, &measured).unwrap(),
+            fractional,
+        )
+        .expect_err("whole CSS-pixel clips require an integer capture scale");
         assert_eq!(error.location, MeasurementLocation::Deck);
         assert!(error.message.contains("positive integer"), "{error}");
     }
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 2.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured).unwrap(),
+        2.0,
+    )
+    .unwrap();
     assert_eq!(plan.device_scale(), 2.0);
     let mut results = capture_results(&plan);
     for background in results.backgrounds.values_mut() {
@@ -5266,7 +5364,11 @@ fn export_capture_font_probes_include_table_and_page_number_characters_per_famil
     value["pages"][0]["slots"][1]["fragments"][2]["content"]["rows"][0]["cells"][0]["paragraphs"]
         [0]["runs"][0]["style"]["bold"] = json!(true);
     let measured = serde_json::from_value(value).unwrap();
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     let probes = plan
         .operations()
         .filter_map(|op| {
@@ -5355,7 +5457,11 @@ fn export_capture_never_guesses_a_font_for_empty_or_zero_glyph_reports() {
     let deck = render(BASELINE);
     let measured = baseline();
     for zero_count in [false, true] {
-        let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+        let plan = peitho_core::export::measured::test_support::capture_plan(
+            validate_measurement(&deck, &measured).unwrap(),
+            1.0,
+        )
+        .unwrap();
         let mut results = capture_results(&plan);
         for report in results.fonts.values_mut() {
             if zero_count {
@@ -5379,14 +5485,15 @@ fn export_capture_never_guesses_a_font_for_empty_or_zero_glyph_reports() {
 fn export_font_resolution_uses_the_largest_reported_platform_font() {
     let deck = render(BASELINE);
     let measured = baseline();
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     let mut results = capture_results(&plan);
     let report = results.fonts.values_mut().next().unwrap();
     let reported_font = |family, custom, glyph_count| FontUsage {
-        font: peitho_core::export::measured::measure::ResolvedFont {
-            family: peitho_core::export::measured::design::Typeface::new(family).unwrap(),
-            custom,
-        },
+        font: peitho_core::export::measured::font_names::ReportedFont::new(family, custom),
         glyph_count,
     };
     report.fonts = vec![
@@ -5409,8 +5516,8 @@ fn export_font_resolution_uses_the_largest_reported_platform_font() {
             }
         })
         .unwrap();
-    assert_eq!(primary.0.family.as_str(), "Majority font");
-    assert!(!primary.0.custom);
+    assert_eq!(primary.0.family().as_str(), "Majority font");
+    assert!(!primary.0.is_custom());
     assert_eq!(primary.1.len(), 2);
     assert!(!completed.diagnostics().iter().any(
         |d| matches!(&d.kind,DiagnosticKind::CustomFont{family} if family == "Repeated family")
@@ -5439,7 +5546,11 @@ fn export_family_resolution_sums_deck_occurrences_across_variants_per_script() {
     page["slots"][0]["fragments"][0]["content"]["paragraphs"][0]["runs"][0]["style"]
         ["fontFamily"] = json!("Title, serif");
     let measured = measurement(vec![page]);
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     let mut results = capture_results(&plan);
     for (id, report) in &mut results.fonts {
         if id.css_family == "Title, serif" {
@@ -5452,10 +5563,10 @@ fn export_family_resolution_sums_deck_occurrences_across_variants_per_script() {
             FontScript::EastAsian => "CJK majority",
         };
         report.fonts = vec![FontUsage {
-            font: peitho_core::export::measured::measure::ResolvedFont {
-                family: peitho_core::export::measured::design::Typeface::new(family).unwrap(),
-                custom: id.variant.italic,
-            },
+            font: peitho_core::export::measured::font_names::ReportedFont::new(
+                family,
+                id.variant.italic,
+            ),
             glyph_count: if id.variant.bold { 100 } else { 1 },
         }];
     }
@@ -5483,13 +5594,13 @@ fn export_family_resolution_sums_deck_occurrences_across_variants_per_script() {
         .next()
         .unwrap()
         .font();
-    assert_eq!(font.latin.family.as_str(), "Combined family");
+    assert_eq!(font.latin.family().as_str(), "Combined family");
     assert!(
-        font.latin.custom,
+        font.latin.is_custom(),
         "custom provenance survives family aggregation"
     );
     assert_eq!(
-        font.east_asian.as_ref().unwrap().family.as_str(),
+        font.east_asian.as_ref().unwrap().family().as_str(),
         "CJK majority"
     );
     let differences = completed
@@ -5515,16 +5626,19 @@ fn export_family_resolution_breaks_equal_deck_coverage_by_actual_family_name() {
     page["slots"][0]["fragments"][0]["content"]["paragraphs"][0]["runs"][0]["style"]
         ["fontFamily"] = json!("Title, serif");
     let measured = measurement(vec![page]);
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     let mut results = capture_results(&plan);
     for (id, report) in &mut results.fonts {
-        report.fonts[0].font.family =
-            peitho_core::export::measured::design::Typeface::new(if id.variant.bold {
-                "A family"
-            } else {
-                "Z family"
-            })
-            .unwrap();
+        report.fonts[0].font.family = (if id.variant.bold {
+            "A family"
+        } else {
+            "Z family"
+        })
+        .into();
     }
     let completed = plan.complete(results).unwrap();
     let peitho_core::export::measured::measure::FontResolvedContent::Text(body) = completed
@@ -5550,9 +5664,9 @@ fn export_family_resolution_breaks_equal_deck_coverage_by_actual_family_name() {
         .next()
         .unwrap()
         .font();
-    assert_eq!(font.latin.family.as_str(), "A family");
+    assert_eq!(font.latin.family().as_str(), "A family");
     assert_eq!(
-        font.east_asian.as_ref().unwrap().family.as_str(),
+        font.east_asian.as_ref().unwrap().family().as_str(),
         "A family"
     );
 }
@@ -5576,7 +5690,11 @@ fn export_font_notes_report_each_variant_once_at_its_first_location() {
         ),
         page("again", 0, vec![fragment("body:0", content)], vec![]),
     ]);
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     let mut results = capture_results(&plan);
     for (id, report) in &mut results.fonts {
         report.fonts = [
@@ -5592,10 +5710,7 @@ fn export_font_notes_report_each_variant_once_at_its_first_location() {
         ]
         .into_iter()
         .map(|(family, glyph_count)| FontUsage {
-            font: peitho_core::export::measured::measure::ResolvedFont {
-                family: peitho_core::export::measured::design::Typeface::new(family).unwrap(),
-                custom: false,
-            },
+            font: peitho_core::export::measured::font_names::ReportedFont::new(family, false),
             glyph_count,
         })
         .collect();
@@ -5965,7 +6080,11 @@ fn export_table_raster_notes_keep_each_typed_reason_once_per_logical_fragment() 
         let revealed = serde_json::from_value(revealed).unwrap();
         final_page.slots[1].fragments.insert(0, revealed);
         measured.pages = vec![first, final_page];
-        let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+        let plan = peitho_core::export::measured::test_support::capture_plan(
+            validate_measurement(&deck, &measured).unwrap(),
+            1.0,
+        )
+        .unwrap();
         let mut results = capture_results(&plan);
         for background in results.backgrounds.values_mut() {
             background.diagnostics.clear();
@@ -6303,7 +6422,7 @@ fn export_conservative_raster_is_trimmed_before_placement_and_transparency_is_lo
     let deck = render(RICH);
     let measured = rich();
     for (trim, scale) in [(false, 1), (true, 1), (true, 2)] {
-        let plan = CapturePlan::new(
+        let plan = peitho_core::export::measured::test_support::capture_plan(
             validate_measurement(&deck, &measured).unwrap(),
             f64::from(scale),
         )
@@ -6372,7 +6491,11 @@ fn export_conservative_raster_is_trimmed_before_placement_and_transparency_is_lo
             assert_eq!(image.clip(), clip);
         }
     }
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     let mut results = capture_results(&plan);
     let (id, raster) = results.rasters.first_key_value().unwrap();
     let id = id.clone();
@@ -6601,7 +6724,7 @@ fn inline_slot_raster_validation_is_total_and_all_or_none() {
     let validated_slot = validated.pages().next().unwrap().slots().next().unwrap();
     assert_eq!(validated_slot.fragments().len(), 0);
     assert_eq!(validated_slot.raster().unwrap().fragments.len(), 2);
-    let plan = CapturePlan::new(validated, 2.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(validated, 2.0).unwrap();
     let rasters: Vec<_> = plan
         .operations()
         .filter_map(|operation| {
@@ -6731,7 +6854,11 @@ fn raster_preparation_owns_decoding_and_has_one_default_false_wire_flag() {
     let raster = RasterPng::from_capture(&preparation, bytes).unwrap();
     let deck = render(RICH);
     let measured = rich();
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     let mut results = capture_results(&plan);
     let id = results.rasters.keys().next().unwrap().clone();
     results.rasters.insert(id, raster);
@@ -6750,7 +6877,11 @@ fn measured_theme_canvas_mismatch_remains_located_and_has_help() {
     let deck = render(RICH);
     let measured = rich();
     for (width, height) in [(960.0, 540.0), (1280.0, 0.0)] {
-        let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+        let plan = peitho_core::export::measured::test_support::capture_plan(
+            validate_measurement(&deck, &measured).unwrap(),
+            1.0,
+        )
+        .unwrap();
         let mut results = capture_results(&plan);
         let background = results.backgrounds.values_mut().next().unwrap();
         background.clip.x = 160.0;

@@ -3,7 +3,6 @@
 use crate::export_measure_test_support as m;
 
 use peitho_core::export::measured::{
-    capture::CapturePlan,
     measure::validate_measurement,
     test_support::{CapturePlanTestExt, PlannedCaptureTestExt},
 };
@@ -54,7 +53,10 @@ fn native_bullets_are_not_east_asian() -> Result<(), Box<dyn std::error::Error>>
             )],
             vec![],
         )]);
-        let plan = CapturePlan::new(validate_measurement(&deck, &measured)?, 1.0)?;
+        let plan = peitho_core::export::measured::test_support::capture_plan(
+            validate_measurement(&deck, &measured)?,
+            1.0,
+        )?;
         let results = m::capture_results(&plan);
         let captured = plan.complete(results)?;
         let (derived, _) = derive(&captured)?;
@@ -107,7 +109,10 @@ fn script_neutrals_match_real_powerpoint_font_probes() -> Result<(), Box<dyn std
         vec![m::fragment("body:0", m::text(&text))],
         vec![],
     )]);
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured)?, 1.0)?;
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured)?,
+        1.0,
+    )?;
     let results = m::capture_results(&plan);
     let captured = plan.complete(results)?;
     let characters: String = captured

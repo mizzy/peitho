@@ -317,7 +317,14 @@ layout does decides how much of the result is editable:
   exist in PowerPoint text, so the words after it sit slightly further left
   than in the browser.
 - Name real font families. On macOS `system-ui` resolves to a private system
-  font that PowerPoint cannot use.
+  font that PowerPoint cannot use. Put webfont files in the deck's `fonts:`
+  assets so both editable exports can read their family names. A variable webfont's own
+  metadata can correct a default-instance name such as `Noto Sans JP Thin`
+  to `Noto Sans JP`; an unconfirmed name stays as Chrome reported with a
+  `note:`. Matching static webfonts keep Chrome's reported name without a note,
+  preserving weight-specific families such as `Inter SemiBold`.
+  Fonts loaded only through a data or network URL may lack that
+  evidence. Fonts are still not embedded; recipients need the named family.
 - The measurement page runs layout scripts as PDF export does: slides are
   parsed, not re-executed, and inline scripts are not scope-wrapped. Keep
   top-level declarations inside a block, and let the page come to rest; a

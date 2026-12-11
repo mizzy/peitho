@@ -459,8 +459,7 @@ pub fn tables_package() -> Result<ProbeOutput> {
 pub fn table_steps_package() -> Result<ProbeOutput> {
     use crate::source_support as m;
     use peitho_core::export::measured::{
-        capture::CapturePlan, measure::validate_measurement, test_support::CapturePlanTestExt,
-        ImageBytes,
+        measure::validate_measurement, test_support::CapturePlanTestExt, ImageBytes,
     };
 
     let source = format!(
@@ -483,7 +482,10 @@ pub fn table_steps_package() -> Result<ProbeOutput> {
         })
         .collect();
     let measured = m::measurement(pages);
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured)?, 1.0)?;
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured)?,
+        1.0,
+    )?;
     let results = m::capture_results(&plan);
     let captured = plan.complete(results)?;
     let images = ImageBytes::load(&captured, m::read_image_bytes)?;
@@ -539,14 +541,16 @@ fn derived_table(
 )> {
     use crate::source_support as m;
     use peitho_core::export::measured::{
-        capture::CapturePlan,
         layout::ContentOverrides,
         measure::validate_measurement,
         test_support::{derive, CapturePlanTestExt},
     };
     let deck = m::render_with_layout_sources(source, "", layouts);
     let measured = m::measurement(pages);
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured)?, 1.0)?;
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured)?,
+        1.0,
+    )?;
     let results = m::capture_results(&plan);
     let captured = plan.complete(results)?;
     let (derived, _) = derive(&captured)?;
@@ -1038,13 +1042,15 @@ pub fn text_differences_package() -> Result<ProbeOutput> {
 pub fn code_box_package() -> Result<ProbeOutput> {
     use crate::source_support as m;
     use peitho_core::export::measured::{
-        capture::CapturePlan,
         measure::validate_measurement,
         test_support::{self, CapturePlanTestExt},
     };
     let (source, measured) = m::code_box_pairs();
     let deck = m::render(&source);
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured)?, 1.0)?;
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured)?,
+        1.0,
+    )?;
     let mut results = m::capture_results(&plan);
     for background in results.backgrounds.values_mut() {
         background.diagnostics.clear();
@@ -1097,14 +1103,15 @@ fn text_package_with_derivation_assets(
 )> {
     use crate::source_support as m;
     use peitho_core::export::measured::{
-        capture::CapturePlan,
-        design::Typeface,
         measure::validate_measurement,
         test_support::{self, CapturePlanTestExt},
     };
     let deck = m::render_with_image_bytes(source, "", layouts, assets);
     let measured = m::measurement(pages);
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured)?, 1.0)?;
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured)?,
+        1.0,
+    )?;
     // Many-page number probes reuse identical checked white pixels. Encode and
     // decode them once, retaining exactly the same bytes as the small fixtures.
     let mut white = None;
@@ -1126,33 +1133,32 @@ fn text_package_with_derivation_assets(
     );
     for (id, report) in &mut results.fonts {
         for font in &mut report.fonts {
-            font.font.family = Typeface::new(
-                if font_case == Some("script-pair")
-                    && matches!(id.css_family.as_str(), "Script Asian" | "Script Both")
-                    && id.script == peitho_core::export::measured::capture::FontScript::EastAsian
-                {
-                    "Hiragino Sans"
-                } else if font_case == Some("script-pair")
-                    && matches!(id.css_family.as_str(), "Script Latin" | "Script Both")
-                    && id.script == peitho_core::export::measured::capture::FontScript::Latin
-                {
-                    "Courier"
-                } else if font_case == Some("script-pair")
-                    && id.css_family != "Script Equal"
-                    && id.script == peitho_core::export::measured::capture::FontScript::EastAsian
-                {
-                    "Hiragino Mincho ProN"
-                } else if (font_case == Some("font-pair")
-                    || (font_case == Some("font-override") && id.css_family == "Cell Run"))
-                    && id.script == peitho_core::export::measured::capture::FontScript::EastAsian
-                {
-                    "Hiragino Sans"
-                } else if id.css_family == "Courier" {
-                    "Courier"
-                } else {
-                    "Helvetica"
-                },
-            )?;
+            font.font.family = (if font_case == Some("script-pair")
+                && matches!(id.css_family.as_str(), "Script Asian" | "Script Both")
+                && id.script == peitho_core::export::measured::capture::FontScript::EastAsian
+            {
+                "Hiragino Sans"
+            } else if font_case == Some("script-pair")
+                && matches!(id.css_family.as_str(), "Script Latin" | "Script Both")
+                && id.script == peitho_core::export::measured::capture::FontScript::Latin
+            {
+                "Courier"
+            } else if font_case == Some("script-pair")
+                && id.css_family != "Script Equal"
+                && id.script == peitho_core::export::measured::capture::FontScript::EastAsian
+            {
+                "Hiragino Mincho ProN"
+            } else if (font_case == Some("font-pair")
+                || (font_case == Some("font-override") && id.css_family == "Cell Run"))
+                && id.script == peitho_core::export::measured::capture::FontScript::EastAsian
+            {
+                "Hiragino Sans"
+            } else if id.css_family == "Courier" {
+                "Courier"
+            } else {
+                "Helvetica"
+            })
+            .into();
             font.font.custom = false;
         }
     }
@@ -1181,8 +1187,7 @@ pub fn root_preset_reuse_package() -> Result<ProbeOutput> {
 pub fn unsupported_text_package(kind: &str) -> Result<ProbeOutput> {
     use crate::source_support as m;
     use peitho_core::export::measured::{
-        capture::CapturePlan, design::Typeface, measure::validate_measurement,
-        test_support::CapturePlanTestExt, ImageBytes,
+        measure::validate_measurement, test_support::CapturePlanTestExt, ImageBytes,
     };
     let source = match kind {
         "list" | "bullet-color" => "# Test\n\n- Text.\n",
@@ -1313,11 +1318,14 @@ pub fn unsupported_text_package(kind: &str) -> Result<ProbeOutput> {
     }
     let deck = m::render(source);
     let measured = m::measurement(vec![page]);
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured)?, 1.0)?;
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured)?,
+        1.0,
+    )?;
     let mut results = m::capture_results(&plan);
     for report in results.fonts.values_mut() {
         for font in &mut report.fonts {
-            font.font.family = Typeface::new("Helvetica")?;
+            font.font.family = ("Helvetica").into();
             font.font.custom = false;
         }
     }
@@ -1391,8 +1399,7 @@ pub fn later_text_content_package(kind: &str) -> Result<ProbeOutput> {
 pub fn text_geometry_package() -> Result<ProbeOutput> {
     use crate::source_support as m;
     use peitho_core::export::measured::{
-        capture::CapturePlan, design::Typeface, measure::validate_measurement,
-        test_support::CapturePlanTestExt, ImageBytes,
+        measure::validate_measurement, test_support::CapturePlanTestExt, ImageBytes,
     };
 
     let layout = r#"<section>
@@ -1513,15 +1520,19 @@ pub fn text_geometry_package() -> Result<ProbeOutput> {
     }
     let deck = m::render_with_layout_sources(&source, "", &[("text-geometry", layout)]);
     let measured = m::measurement(pages);
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured)?, 1.0)?;
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured)?,
+        1.0,
+    )?;
     let mut results = m::capture_results(&plan);
     for (id, report) in &mut results.fonts {
         for font in &mut report.fonts {
-            font.font.family = Typeface::new(if id.css_family == "Hiragino Sans" {
+            font.font.family = (if id.css_family == "Hiragino Sans" {
                 "Hiragino Sans"
             } else {
                 "Helvetica"
-            })?;
+            })
+            .into();
             font.font.custom = false;
         }
     }
@@ -3176,8 +3187,7 @@ fn text_package_from(images: &peitho_core::export::measured::ImageBytes) -> Resu
 pub fn layout_binding_images() -> Result<peitho_core::export::measured::ImageBytes> {
     use crate::source_support as m;
     use peitho_core::export::measured::{
-        capture::CapturePlan, design::Typeface, measure::validate_measurement,
-        test_support::CapturePlanTestExt, ImageBytes,
+        measure::validate_measurement, test_support::CapturePlanTestExt, ImageBytes,
     };
 
     let ordered = r#"<section>
@@ -3300,11 +3310,14 @@ pub fn layout_binding_images() -> Result<peitho_core::export::measured::ImageByt
         ],
     );
     let measured = m::measurement(pages);
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured)?, 1.0)?;
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured)?,
+        1.0,
+    )?;
     let mut results = m::capture_results(&plan);
     for report in results.fonts.values_mut() {
         for font in &mut report.fonts {
-            font.font.family = Typeface::new("Helvetica")?;
+            font.font.family = ("Helvetica").into();
             font.font.custom = false;
         }
     }

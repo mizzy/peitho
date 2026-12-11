@@ -1600,10 +1600,10 @@ mod tests {
     fn keyx_list_starts_have_independent_cell_and_textbox_scopes() {
         use crate::export::measured::{
             capture::{
-                BackgroundPng, CaptureOperation, CapturePlan, ExportCaptureClip, FontProbeReport,
-                FontUsage, PngImage,
+                BackgroundPng, CaptureOperation, ExportCaptureClip, FontProbeReport, FontUsage,
+                PngImage,
             },
-            measure::{validate_measurement, ResolvedFont},
+            measure::validate_measurement,
             test_support::{CapturePlanTestExt, CaptureResults},
         };
         use crate::export_measure_test_support as m;
@@ -1657,7 +1657,11 @@ mod tests {
             "slots":[m::slot("body",fragments)]}),
         ]);
         let measured = serde_json::from_value(serde_json::to_value(measured).unwrap()).unwrap();
-        let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+        let plan = crate::export::measured::test_support::capture_plan(
+            validate_measurement(&deck, &measured).unwrap(),
+            1.0,
+        )
+        .unwrap();
         let mut results = CaptureResults::default();
         for operation in plan.operations() {
             match operation {
@@ -1666,10 +1670,10 @@ mod tests {
                         probe.id.clone(),
                         FontProbeReport {
                             fonts: vec![FontUsage {
-                                font: ResolvedFont {
-                                    family: Typeface::new("Helvetica").unwrap(),
-                                    custom: false,
-                                },
+                                font: crate::export::measured::font_names::ReportedFont::new(
+                                    "Helvetica",
+                                    false,
+                                ),
                                 glyph_count: 12,
                             }],
                         },

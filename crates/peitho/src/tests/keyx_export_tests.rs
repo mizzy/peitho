@@ -26,6 +26,23 @@ const CAPTURE_MESSAGE: &str =
 const CAPTURE_HELP: &str =
     "PPTX capture help sentinel: inspect export-measure.html; PowerPoint script help";
 
+#[test]
+fn keyx_font_snapshot_precedes_chrome_profile_and_cache() {
+    crate::tests::assert_profile_font_is_not_read(
+        MeasuredExportKind::Keynote,
+        |workspace, font_files, artifacts, out, client| {
+            run_export_with(
+                workspace,
+                artifacts,
+                out,
+                CHROME_ONE_SHOT_TIMEOUT,
+                font_files,
+                |capture| capture(client, Instant::now() + CHROME_ONE_SHOT_TIMEOUT),
+            )
+        },
+    );
+}
+
 struct FakeClient {
     measurement: Option<miette::Result<String>>,
     capture_fails: bool,
@@ -328,6 +345,7 @@ fn keyx_network_note_survives_each_failure_once_and_output_is_preserved() {
                 &artifacts,
                 &out,
                 CHROME_ONE_SHOT_TIMEOUT,
+                vec![],
                 |capture| {
                     let result = capture(&mut client, Instant::now() + CHROME_ONE_SHOT_TIMEOUT);
                     // Rust build errors are values until the runner has shut down.
@@ -459,6 +477,7 @@ fn keyx_masked_animated_image_failure_exposes_its_typed_source() {
         &artifacts,
         &out,
         CHROME_ONE_SHOT_TIMEOUT,
+        vec![],
         |capture| capture(&mut client, Instant::now() + CHROME_ONE_SHOT_TIMEOUT),
     )
     .unwrap_err();
@@ -504,6 +523,7 @@ fn keyx_build_reads_only_emitted_resolved_assets_and_merges_the_network_note() {
             &artifacts,
             &out,
             CHROME_ONE_SHOT_TIMEOUT,
+            vec![],
             |capture| {
                 let captured = capture(&mut client, Instant::now() + CHROME_ONE_SHOT_TIMEOUT)?;
                 let stream = &captured.0 .1.as_ref().unwrap().diagnostics;
@@ -574,6 +594,7 @@ fn keyx_build_reads_only_emitted_resolved_assets_and_merges_the_network_note() {
             &artifacts,
             &out,
             CHROME_ONE_SHOT_TIMEOUT,
+            vec![],
             |capture| capture(&mut client, Instant::now() + CHROME_ONE_SHOT_TIMEOUT),
         )
         .unwrap_err();
@@ -719,6 +740,7 @@ fn keyx_shared_runner_retains_stderr_and_uses_keynote_failure_help() {
             &artifacts,
             &out,
             Duration::from_secs(2),
+            vec![],
         )
     })
     .unwrap_err();
@@ -753,6 +775,7 @@ fn keyx_chrome_spawn_error_uses_keynote_operation_and_preserves_path() {
         &artifacts,
         &out,
         Duration::from_secs(2),
+        vec![],
     )
     .unwrap_err();
     assert!(

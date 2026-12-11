@@ -175,6 +175,15 @@ fn render_shared_diagnostic(
         DiagnosticSeverity::Warning => style.warning(),
     };
     let message = match &diagnostic.kind {
+        DiagnosticKind::UnconfirmedWebfontFamily { family, reason } => {
+            use peitho_core::export::measured::font_names::FontNameReason;
+            let reason = match reason {
+                FontNameReason::NoReadableMatch => "no readable deck font file matches it",
+                FontNameReason::InapplicableNames => "its name records do not establish a family using the export rule",
+                FontNameReason::ConflictingResults => "matching deck font files disagree on its family",
+            };
+            format!("font {family:?} keeps Chrome's reported family name because {reason}")
+        }
         DiagnosticKind::NetworkIdleTimeout { budget, in_flight_urls } => {
             let pending = if in_flight_urls.is_empty() {
                 "no requests currently in flight".to_owned()
@@ -259,19 +268,19 @@ fn render_shared_diagnostic(
         }
         DiagnosticKind::FontFallback { css_family, script, variant, selected, others } => {
             let script = match script { FontScript::Latin => "Latin", FontScript::EastAsian => "East Asian" };
-            let others = others.iter().map(|font| format!("{:?}", font.family.as_str())).collect::<Vec<_>>().join(", ");
+            let others = others.iter().map(|font| format!("{:?}", font.family().as_str())).collect::<Vec<_>>().join(", ");
             match format {
-                ExportFormat::PowerPoint => format!("{script} font probe {variant} for {css_family:?} resolves to {:?}; other glyphs use {others}; per-glyph fallback fonts are not written to the pptx; PowerPoint will use the written family there", selected.family.as_str()),
+                ExportFormat::PowerPoint => format!("{script} font probe {variant} for {css_family:?} resolves to {:?}; other glyphs use {others}; per-glyph fallback fonts are not written to the pptx; PowerPoint will use the written family there", selected.family().as_str()),
                 // This probe's winner can differ from the aggregate family
                 // selected for emission, which this fact does not carry.
-                ExportFormat::Keynote => format!("{script} font probe {variant} for {css_family:?} resolves to {:?}; other glyphs use {others}; per-glyph fallback fonts are not written to the {}", selected.family.as_str(), format.extension()),
+                ExportFormat::Keynote => format!("{script} font probe {variant} for {css_family:?} resolves to {:?}; other glyphs use {others}; per-glyph fallback fonts are not written to the {}", selected.family().as_str(), format.extension()),
             }
         }
         DiagnosticKind::FontVariant { css_family, script, variant, actual, selected } => {
             let script = match script { FontScript::Latin => "Latin", FontScript::EastAsian => "East Asian" };
             match format {
-                ExportFormat::PowerPoint => format!("{script} font variant {variant} for {css_family:?} draws {:?}; this drawn font is not written to the pptx for this variant; PowerPoint will use the written family {:?} there", actual.family.as_str(), selected.family.as_str()),
-                ExportFormat::Keynote => format!("{script} font variant {variant} for {css_family:?} draws {:?}; this drawn font is not written to the {} for this variant; peitho wrote family {:?} with the measured bold and italic flags", actual.family.as_str(), format.extension(), selected.family.as_str()),
+                ExportFormat::PowerPoint => format!("{script} font variant {variant} for {css_family:?} draws {:?}; this drawn font is not written to the pptx for this variant; PowerPoint will use the written family {:?} there", actual.family().as_str(), selected.family().as_str()),
+                ExportFormat::Keynote => format!("{script} font variant {variant} for {css_family:?} draws {:?}; this drawn font is not written to the {} for this variant; peitho wrote family {:?} with the measured bold and italic flags", actual.family().as_str(), format.extension(), selected.family().as_str()),
             }
         }
         DiagnosticKind::CustomFont { family } => match format {
@@ -407,11 +416,9 @@ mod tests {
             capture::{
                 CaptureDiagnostic, DiagnosticKind, ExportDecorationKind, FontScript, FontVariant,
             },
-            design::Typeface,
             links::PlainTextReason,
             measure::{
-                FragmentRasterReason, MeasurementLocation, ResolvedFont, SlotRasterReason,
-                TableRasterReason,
+                FragmentRasterReason, MeasurementLocation, SlotRasterReason, TableRasterReason,
             },
         };
         // Each exhaustive match and its fixtures come from the same entries.
@@ -426,9 +433,8 @@ mod tests {
                 cases
             }};
         }
-        let font = |family: &str| ResolvedFont {
-            family: Typeface::new(family).unwrap(),
-            custom: false,
+        let font = |family: &str| {
+            peitho_core::export::measured::test_support::resolved_font(family, false)
         };
         // PowerPoint literals below are transcribed from main's labels.rs.
         // Neither formatter supplies any expected text.
@@ -840,6 +846,11 @@ mod tests {
             )],
         };
         let cases = exhaustive! { DiagnosticKind;
+            DiagnosticKind::UnconfirmedWebfontFamily { .. } => [
+                (peitho_core::export::measured::font_names::FontNameReason::NoReadableMatch, "font \"Custom\" keeps Chrome's reported family name because no readable deck font file matches it"),
+                (peitho_core::export::measured::font_names::FontNameReason::InapplicableNames, "font \"Custom\" keeps Chrome's reported family name because its name records do not establish a family using the export rule"),
+                (peitho_core::export::measured::font_names::FontNameReason::ConflictingResults, "font \"Custom\" keeps Chrome's reported family name because matching deck font files disagree on its family"),
+            ].into_iter().map(|(reason,message)| (DiagnosticKind::UnconfirmedWebfontFamily {family:"Custom".into(),reason},(message,message,false))).collect::<Vec<_>>(),
             DiagnosticKind::NetworkIdleTimeout { .. } => vec![
                 (DiagnosticKind::NetworkIdleTimeout { budget: std::time::Duration::from_secs(20), in_flight_urls: vec!["https://example.test/pending".into()] },
                     (
@@ -1127,18 +1138,11 @@ mod tests {
             capture::{
                 CaptureDiagnostic, DiagnosticKind, ExportDecorationKind, FontScript, FontVariant,
             },
-            design::Typeface,
             links::PlainTextReason,
-            measure::{MeasurementLocation, ResolvedFont},
+            measure::MeasurementLocation,
         };
-        let actual = ResolvedFont {
-            family: Typeface::new("Actual").unwrap(),
-            custom: false,
-        };
-        let fallback = ResolvedFont {
-            family: Typeface::new("Fallback").unwrap(),
-            custom: true,
-        };
+        let actual = peitho_core::export::measured::test_support::resolved_font("Actual", false);
+        let fallback = peitho_core::export::measured::test_support::resolved_font("Fallback", true);
         let cases = [
             (DiagnosticKind::NetworkIdleTimeout { budget: std::time::Duration::from_secs(20), in_flight_urls: vec!["https://example.test/pending".into()] }, false, "PPTX network activity did not stop within 20 seconds; in-flight URLs: \"https://example.test/pending\"; continuing with page measurement"),
             (DiagnosticKind::RasterizedFragment { reason: None }, false, "rasterized"),
