@@ -3127,14 +3127,14 @@ var PeithoExportMeasure = (() => {
       }
       if (this.pending.some((entry) => {
         const { glyphs, textGlyphs, retainedBoxes } = entry.slotParagraph ?? entry;
-        const ink = textGlyphs.filter((rect) => rect.width > GEOMETRY_TOLERANCE_PX && rect.height > 0);
+        const ink = textGlyphs.filter((rect2) => rect2.width > GEOMETRY_TOLERANCE_PX && rect2.height > 0);
         const first = glyphs.indexOf(ink[0]), last = glyphs.indexOf(ink.at(-1));
         return first >= 0 && retainedBoxes.some((box) => {
           if (box.position <= first || box.position > last) return false;
           if (!box.rects) return true;
           if (["absolute", "fixed"].includes(this.measurement.style(box.element).position)) return false;
           if (box.element.matches(NON_TEXT) && this.source.inlineRanges?.some((range) => range.intersectsNode(box.element))) return false;
-          return box.rects.some((rect) => overlapsLineInk(rect, ink));
+          return box.rects.some((rect2) => overlapsLineInk(rect2, ink));
         });
       })) return { kind: "raster", reason: { kind: "unrepresentableInlineContent" } };
       const plan = this.plan = {
