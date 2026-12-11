@@ -898,6 +898,7 @@ var PeithoExportMeasure = (() => {
   }
   var GEOMETRY_TOLERANCE_PX = 1 / 64;
   var SIDES = ["Left", "Top", "Right", "Bottom"];
+  var overlapsLineInk = (rect, ink) => ink.some((glyph) => Math.min(rect.bottom, glyph.bottom) > Math.max(rect.top, glyph.top));
   var PICTURE_ROOT = "img";
   function isContentSized(container, actual, probeWidth, contentBox, cache) {
     let contentSized = cache.get(container);
@@ -1759,6 +1760,11 @@ var PeithoExportMeasure = (() => {
       const style = this.pseudoStyle(element, selector);
       if (!style.content || ["none", "normal"].includes(style.content) || style.display === "none" || ["absolute", "fixed"].includes(style.position) || !this.painted(element, style)) return false;
       return style.display === "contents" || style.display.startsWith("inline") || !!style.cssFloat && style.cssFloat !== "none";
+    }
+    /** Rect-less pseudos are retained unless computed values prove no space or paint. */
+    emptyInlinePseudo(element, selector) {
+      const style = this.pseudoStyle(element, selector);
+      return ['""', "''"].includes(style.content) && (style.display === "inline" || style.display === "inline-block" && [style.width, style.height, style.minWidth, style.minHeight].every((value) => value === "0px")) && SIDES.every((side) => [style[`margin${side}`], style[`padding${side}`], style[`border${side}Width`]].every((value) => value === "0px")) && this.color(style.backgroundColor).a === 0 && style.backgroundImage === "none" && style.borderImageSource === "none" && style.boxShadow === "none" && style.filter === "none" && style.backdropFilter === "none" && ["none", "hidden"].includes(style.outlineStyle);
     }
     retainedBoxRects(node) {
       const owner = node instanceof Element ? node : node.parentElement;
@@ -2805,9 +2811,10 @@ var PeithoExportMeasure = (() => {
         right: Math.max(...line.map((rect) => rect.right)) - this.origin.left
       }));
       const edgeBoxes = occupied.map(() => false);
-      const inGap = (box, line, left, right) => right - left > GEOMETRY_TOLERANCE_PX && (box.rects === void 0 || box.rects.some((rect) => Math.min(rect.right, right) > Math.max(rect.left, left) && line.some((glyph) => Math.min(rect.bottom, glyph.bottom) > Math.max(rect.top, glyph.top))));
+      const inGap = (box, line, left, right) => right - left > GEOMETRY_TOLERANCE_PX && (box.rects === void 0 || box.rects.some((rect) => Math.min(rect.right, right) > Math.max(rect.left, left) && overlapsLineInk(rect, line)));
       for (const box of retainedBoxes) {
         const { position } = box;
+        if (box.pseudo && position > geometry.glyphs.indexOf(ink[0]) && position <= geometry.glyphs.indexOf(ink.at(-1))) continue;
         const nonempty = (rect) => rect.width > GEOMETRY_TOLERANCE_PX && rect.height > 0 && lineOf(rect) >= 0;
         const before = geometry.glyphs.slice(0, position).reverse().find(nonempty);
         const after = geometry.glyphs.slice(position).find(nonempty);
@@ -3081,6 +3088,18 @@ var PeithoExportMeasure = (() => {
           return { kind: "raster", reason: { kind: "textLeavingCell" } };
         }
       }
+      if (this.pending.some((entry) => {
+        const { glyphs, textGlyphs, retainedBoxes } = entry.slotParagraph ?? entry;
+        const ink = textGlyphs.filter((rect) => rect.width > GEOMETRY_TOLERANCE_PX && rect.height > 0);
+        const first = glyphs.indexOf(ink[0]), last = glyphs.indexOf(ink.at(-1));
+        return first >= 0 && retainedBoxes.some((box) => {
+          if (box.position <= first || box.position > last) return false;
+          if (!box.rects) return true;
+          if (["absolute", "fixed"].includes(this.measurement.style(box.element).position)) return false;
+          if (box.element.matches(NON_TEXT) && this.source.inlineRanges?.some((range) => range.intersectsNode(box.element))) return false;
+          return box.rects.some((rect) => overlapsLineInk(rect, ink));
+        });
+      })) return { kind: "raster", reason: { kind: "unrepresentableInlineContent" } };
       const plan = this.plan = {
         paragraphs: this.paragraphs,
         pending: this.pending,
@@ -3205,7 +3224,11 @@ var PeithoExportMeasure = (() => {
         const boxes = node instanceof Element ? [node, ...node.querySelectorAll("*")] : [node];
         for (const candidate of boxes) {
           const rects2 = this.measurement.retainedBoxRects(candidate);
-          if (rects2.length) retainedBoxes.push({ position, rects: rects2 });
+          if (rects2.length) retainedBoxes.push({
+            position,
+            rects: rects2,
+            element: candidate instanceof Element ? candidate : candidate.parentElement
+          });
         }
       };
       const retainSiblings = (element, side, position) => {
@@ -3247,7 +3270,7 @@ var PeithoExportMeasure = (() => {
           for (const child of element.childNodes) visit(child);
           if (!element.textContent && !element.matches("br")) {
             const rects2 = this.measurement.retainedBoxRects(element);
-            if (rects2.length) retainedBoxes.push({ position: glyphs.length, rects: rects2 });
+            if (rects2.length) retainedBoxes.push({ position: glyphs.length, rects: rects2, element });
           }
           generated(element, "::after");
         } else if (node.nodeType === Node.TEXT_NODE) {
@@ -3295,7 +3318,7 @@ var PeithoExportMeasure = (() => {
           const { element, selector } = box.pseudo;
           if (box.position <= first) return selector === "::before" && !!firstTextElement && element.contains(firstTextElement);
           if (box.position > last) return selector === "::after" && !!lastTextElement && element.contains(lastTextElement);
-          return false;
+          return !this.measurement.emptyInlinePseudo(element, selector);
         }),
         revealSkipped
       };

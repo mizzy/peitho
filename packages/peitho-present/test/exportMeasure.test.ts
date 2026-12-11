@@ -5997,7 +5997,7 @@ it("exports a superscript whose midpoint equals the ordinary line anchor's botto
     .toMatchObject({ count: 1, ambiguous: false });
 });
 
-it.each(["::before", "::after"])("ignores a mid-line %s between exported text runs", async selector => {
+it.each(["::before", "::after"])("#904 rasterizes a mid-line %s between exported text runs", async selector => {
   const browser = layout();
   const slide = fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">'
     + 'First <em>second</em> last</p>');
@@ -6005,12 +6005,12 @@ it.each(["::before", "::after"])("ignores a mid-line %s between exported text ru
   browser.lines.set(paragraph.firstChild!, [rect(110, 223, 50, 24)]);
   browser.lines.set(slide.querySelector("em")!.firstChild!, [rect(190, 223, 50, 24)]);
   browser.lines.set(paragraph.lastChild!, [rect(240, 223, 50, 24)]);
-  const before = await measured();
   browser.pseudos.set(slide.querySelector("em")!, { [selector]: { content: '"// "', display: "inline" } });
-  expect(await measured()).toEqual(before);
+  expect((await measured()).pages[0].slots[0].fragments[0].content).toEqual({ kind: "raster",
+    reason: { kind: "fragment", reason: { kind: "unrepresentableInlineContent" } } });
 });
 
-it("keeps a mid-line empty sized span native with main's measurement", async () => {
+it("#904 rasterizes a mid-line empty sized span with the one updated recording", async () => {
   const browser = layout();
   const slide = fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">Text <span class="icon"></span> more</p>');
   const p = slide.querySelector("p")!, icon = slide.querySelector(".icon")!;
@@ -6020,7 +6020,8 @@ it("keeps a mid-line empty sized span native with main's measurement", async () 
   browser.lines.set(p.lastChild!, [rect(190, 223, 50, 24)]);
   const result = await measured();
   expect(result).toEqual(mainMeasurements.measurements["mid-line-empty-sized-span"]);
-  expect(paragraphs(result)[0]).not.toHaveProperty("displacement");
+  expect(result.pages[0].slots[0].fragments[0].content).toEqual({ kind: "raster",
+    reason: { kind: "fragment", reason: { kind: "unrepresentableInlineContent" } } });
 });
 
 it.each([
@@ -6186,7 +6187,7 @@ it.each(["center", "right"])("keeps main's wrapped %s result for spacing without
   expect(p).not.toHaveProperty("displacement");
 });
 
-it.each(["text", "painted box", "empty unpainted box", "spacing", "zero advance"])("keeps a mid-line pseudo out of boundary decisions: %s", async kind => {
+it.each(["text", "painted box", "empty unpainted box", "spacing", "zero advance"])("#904 rasterizes a mid-line pseudo with space, paint or unresolved height: %s", async kind => {
   const browser = layout();
   const slide = fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">'
     + '<span>First</span><em>second</em></p>');
@@ -6199,11 +6200,11 @@ it.each(["text", "painted box", "empty unpainted box", "spacing", "zero advance"
   browser.lines.set(slide.querySelector("span")!.firstChild!, [rect(110, 223, 50, 24)]);
   browser.lines.set(second.firstChild!, [rect(kind === "zero advance" ? 160 : 190, 223, 50, 24)]);
   const content = (await measured()).pages[0].slots[0].fragments[0].content;
-  expect(content.kind).toBe("text");
-  if (content.kind === "text") expect(content.paragraphs[0]).not.toHaveProperty("displacement");
+  expect(content).toEqual({ kind: "raster",
+    reason: { kind: "fragment", reason: { kind: "unrepresentableInlineContent" } } });
 });
 
-it.each([false, true])("does not rasterize retained ink that measurably advances no exported run (space: %s)", async space => {
+it.each([false, true])("#904 rasterizes mid-line retained ink even with zero measured advance (space: %s)", async space => {
   const browser = layout();
   const slide = fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">'
     + `<span>First</span>${space ? " " : ""}<em>second</em></p>`);
@@ -6211,7 +6212,8 @@ it.each([false, true])("does not rasterize retained ink that measurably advances
   browser.lines.set(slide.querySelector("span")!.firstChild!, [rect(110, 223, 50, 24)]);
   if (space) browser.lines.set(slide.querySelector("p")!.childNodes[1], [rect(160, 223, 6, 24)]);
   browser.lines.set(slide.querySelector("em")!.firstChild!, [rect(space ? 166 : 160, 223, 50, 24)]);
-  expect(paragraphs(await measured())[0]).not.toHaveProperty("displacement");
+  expect((await measured()).pages[0].slots[0].fragments[0].content).toEqual({ kind: "raster",
+    reason: { kind: "fragment", reason: { kind: "unrepresentableInlineContent" } } });
 });
 
 it.each(["left", "center", "right"])("does not attribute a later spacing displacement to zero-advance leading ink: %s", async align => {
@@ -6392,7 +6394,7 @@ it.each(["font-size-zero", "empty clip"])("reuses the #808 hidden decision for a
   expect(paragraphs(await measured())[0]).toMatchObject({ softWrapped: true });
 });
 
-it("keeps multi-fragment inline text native around mid-line retained layout ink", async () => {
+it("#904 rasterizes the whole multi-fragment inline slot around retained layout ink", async () => {
   const browser = layout();
   const slide = fixture('<h1><span data-peitho-slot="title" data-peitho-accepts="inline">'
     + '<!--peitho-frag title:0-->First<!--peitho-frag--> <span class="layout">// </span>'
@@ -6401,8 +6403,190 @@ it("keeps multi-fragment inline text native around mid-line retained layout ink"
   browser.lines.set(slot.childNodes[1], [rect(110, 223, 50, 24)]);
   browser.lines.set(slot.childNodes[6], [rect(190, 223, 70, 24)]);
   const measuredSlot = (await measured()).pages[0].slots[0];
-  expect(measuredSlot).not.toHaveProperty("raster");
-  expect(measuredSlot.fragments.map(fragment => fragment.content.kind)).toEqual(["text", "text"]);
+  expect(measuredSlot.raster?.reasons[0].reason).toEqual({ kind: "unrepresentableInlineContent" });
+  expect(measuredSlot.fragments.map(fragment => fragment.content.kind)).toEqual(["slotRaster", "slotRaster"]);
+});
+
+it.each([false, true])("#904 rasterizes a comma pseudo between raised footnote marks across a wrap: %s", async wrapped => {
+  const browser = layout();
+  const slide = fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">'
+    + 'Claim<sup>1</sup><sup>2</sup></p>');
+  const p = slide.querySelector("p")!, [first, second] = slide.querySelectorAll("sup");
+  browser.boxes.set(p, rect(110, 220, 200, wrapped ? 60 : 30));
+  browser.lines.set(p.firstChild!, [rect(110, 223, 100, 24)]);
+  for (const mark of [first, second]) browser.styles.set(mark, { verticalAlign: "super", fontSize: "12px" });
+  browser.lines.set(first.firstChild!, [rect(210, 211, 10, 12)]);
+  browser.lines.set(second.firstChild!, [rect(wrapped ? 110 : 225, wrapped ? 241 : 211, 10, 12)]);
+  browser.pseudos.set(second, { "::before": { content: '\",\"', display: "inline" } });
+  const result = await measured();
+  expect(result.pages[0].slots[0].fragments[0].content).toEqual({ kind: "raster",
+    reason: { kind: "fragment", reason: { kind: "unrepresentableInlineContent" } } });
+  const api = await import("../src/exportMeasure");
+  api.isolateExportRaster(document, { key: "intro", step: 3, fragment: "body:0" });
+  api.restoreExportRaster(document);
+  expect(JSON.parse(api.prepareExportBackground(document, { key: "intro", step: 3 })).diagnostics).toEqual([]);
+});
+
+function linkIcon(pseudo: Record<string, string>, leading = false) {
+  const browser = layout();
+  const slide = fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">'
+    + (leading ? '' : 'Before ') + '<a href="https://example.com">Link</a></p>');
+  const p = slide.querySelector("p")!, link = slide.querySelector("a")!;
+  if (!leading) browser.lines.set(p.firstChild!, [rect(110, 223, 60, 24)]);
+  browser.lines.set(link.firstChild!, [rect(leading ? 146 : 206, 223, 50, 24)]);
+  browser.pseudos.set(link, { "::before": { content: '\"\"', display: "inline-block",
+    width: "26px", height: "26px", minWidth: "0px", minHeight: "0px", marginRight: "10px", ...pseudo } });
+  return { browser, slide, p, link };
+}
+
+it.each(["::before", "::after"] as const)("#904 rasterizes a sized empty mid-line %s pseudo", async selector => {
+  const { browser, p, link } = linkIcon({});
+  if (selector === "::after") {
+    browser.pseudos.set(link, { "::after": browser.pseudos.get(link)!["::before"] });
+    p.append(" after");
+    browser.lines.set(p.lastChild!, [rect(292, 223, 50, 24)]);
+  }
+  expect((await measured()).pages[0].slots[0].fragments[0].content).toEqual({ kind: "raster",
+    reason: { kind: "fragment", reason: { kind: "unrepresentableInlineContent" } } });
+});
+
+it("#904 preserves #810 first-line indentation for the same icon only at the start", async () => {
+  linkIcon({}, true);
+  expect(paragraphs(await measured())[0]).toMatchObject({ displacement: { kind: "firstLineIndent", px: 36 } });
+});
+
+it.each(["inline", "inline-block"])("#904 keeps an empty unpainted zero-size %s pseudo native", async display => {
+  const { browser, link } = linkIcon({ display, width: "0px", height: "0px", marginRight: "0px" });
+  browser.lines.set(link.firstChild!, [rect(170, 223, 50, 24)]);
+  expect((await measured()).pages[0].slots[0].fragments[0].content.kind).toBe("text");
+});
+
+it.each<Record<string, string>>([
+  { width: "auto" }, { minWidth: "2px" }, { paddingLeft: "2px" }, { marginRight: "2px" },
+  { borderLeftWidth: "2px", borderLeftStyle: "solid" }, { backgroundImage: "linear-gradient(red, blue)" },
+  { backgroundColor: "rgb(255, 0, 0)" }, { boxShadow: "0 0 2px red" }, { outlineStyle: "solid", outlineWidth: "1px" },
+  { filter: "url(#paint)" }, { backdropFilter: "blur(2px)" },
+])("#904 retains an empty pseudo with space, paint or unresolved size: %j", async extra => {
+  linkIcon({ width: "0px", height: "0px", marginRight: "0px", ...extra });
+  expect((await measured()).pages[0].slots[0].fragments[0].content).toMatchObject({ kind: "raster",
+    reason: { kind: "fragment", reason: { kind: "unrepresentableInlineContent" } } });
+});
+
+it("#904 rasterizes a retained element between exported glyphs", async () => {
+  const browser = layout();
+  const slide = fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">'
+    + 'Before<span class="icon"></span>After</p>');
+  const p = slide.querySelector("p")!, icon = slide.querySelector(".icon")!;
+  browser.styles.set(icon, { display: "inline-block" });
+  browser.boxes.set(icon, rect(170, 223, 26, 26));
+  browser.lines.set(p.firstChild!, [rect(110, 223, 60, 24)]);
+  browser.lines.set(p.lastChild!, [rect(196, 223, 50, 24)]);
+  expect((await measured()).pages[0].slots[0].fragments[0].content).toMatchObject({ kind: "raster",
+    reason: { kind: "fragment", reason: { kind: "unrepresentableInlineContent" } } });
+});
+
+it("#904 review keeps a sized blank code line native on its own line", async () => {
+  const browser = layout();
+  const slide = fixture('<pre data-peitho-slot="body" data-peitho-accepts="code" data-peitho-frag="body:0"><code>'
+    + '<span class="code-line">First</span>\n<span class="code-line"></span>\n'
+    + '<span class="code-line code-emphasized">Third</span></code></pre>');
+  const pre = slide.querySelector("pre")!, code = slide.querySelector("code")!;
+  browser.boxes.set(pre, rect(110, 220, 200, 90));
+  browser.styles.set(pre, { whiteSpace: "pre", whiteSpaceCollapse: "preserve" });
+  browser.styles.set(code, { whiteSpace: "pre", whiteSpaceCollapse: "preserve" });
+  const lines = slide.querySelectorAll(".code-line");
+  for (const [index, line] of lines.entries()) {
+    browser.styles.set(line, { display: "inline-block", width: "200px", minHeight: "30px" });
+    browser.boxes.set(line, rect(110, 220 + index * 30, 200, 30));
+  }
+  browser.styles.set(lines[2], { display: "inline-block", fontWeight: "700" });
+  browser.lines.set(lines[0].firstChild!, [rect(110, 223, 60, 24)]);
+  browser.lines.set(code.childNodes[1], [rect(170, 223, 0, 24)]);
+  browser.lines.set(code.childNodes[3], [rect(110, 253, 0, 24)]);
+  browser.lines.set(lines[2].firstChild!, [rect(110, 283, 60, 24)]);
+  const paragraph = paragraphs(await measured())[0];
+  expect(paragraph.runs.map(run => [run.text, run.breakBefore])).toEqual([["First", 0], ["Third", 2]]);
+  expect(paragraph.softWrapped).toBe(false);
+});
+
+it("#904 review rasterizes a sized box at the inked end of a wrapped line", async () => {
+  const browser = layout();
+  const slide = fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">'
+    + 'Before<span class="icon"></span><em>After</em></p>');
+  const p = slide.querySelector("p")!, icon = slide.querySelector(".icon")!;
+  browser.boxes.set(p, rect(110, 220, 200, 60));
+  browser.styles.set(icon, { display: "inline-block" });
+  browser.boxes.set(icon, rect(170, 223, 26, 24));
+  browser.lines.set(p.firstChild!, [rect(110, 223, 60, 24)]);
+  browser.lines.set(slide.querySelector("em")!.firstChild!, [rect(110, 253, 50, 24)]);
+  expect((await measured()).pages[0].slots[0].fragments[0].content).toEqual({ kind: "raster",
+    reason: { kind: "fragment", reason: { kind: "unrepresentableInlineContent" } } });
+});
+
+it.each(["absolute", "fixed"])("#904 review keeps an out-of-flow %s element native", async position => {
+  const browser = layout();
+  const slide = fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">'
+    + 'Before<span class="badge"></span>After</p>');
+  const p = slide.querySelector("p")!, badge = slide.querySelector(".badge")!;
+  browser.styles.set(badge, { position, width: "20px", height: "20px", backgroundColor: "rgb(255, 0, 0)" });
+  browser.boxes.set(badge, rect(170, 223, 20, 20));
+  browser.lines.set(p.firstChild!, [rect(110, 223, 60, 24)]);
+  browser.lines.set(p.lastChild!, [rect(170, 223, 50, 24)]);
+  expect((await measured()).pages[0].slots[0].fragments[0].content.kind).toBe("text");
+});
+
+it.each(["img", "svg"])("#904 review preserves main's #810 reasons for a sibling %s at a displaced line start", async tag => {
+  const browser = layout();
+  const slide = fixture('<h1><span data-peitho-slot="title" data-peitho-accepts="inline">'
+    + '<!--peitho-frag title:0-->First<!--peitho-frag--> '
+    + `<!--peitho-frag title:1--><${tag}></${tag}>Second<!--peitho-frag--></span></h1>`);
+  const heading = slide.querySelector("h1")!, slot = slide.querySelector("span")!;
+  const image = slide.querySelector(tag)!;
+  browser.boxes.set(heading, rect(110, 220, 200, 60));
+  browser.styles.set(image, { display: "inline" });
+  browser.boxes.set(image, rect(110, 250, 40, 30));
+  if (image instanceof HTMLImageElement) browser.image(image, true);
+  browser.lines.set(slot.childNodes[1], [rect(110, 223, 50, 24)]);
+  browser.lines.set(image.nextSibling!, [rect(150, 253, 70, 24)]);
+  // Main kept the shared walk's image box for #810, even though its own
+  // fragment already had the embedded-element reason.
+  const measuredSlot = (await measured()).pages[0].slots[0];
+  expect(measuredSlot.raster?.reasons).toEqual([
+    { fragment: "title:0", reason: { kind: "unrepresentableInlineContent" } },
+    { fragment: "title:1", reason: { kind: "embeddedElement", tag } },
+  ]);
+  expect(measuredSlot.fragments.map(fragment => fragment.content.kind)).toEqual(["slotRaster", "slotRaster"]);
+});
+
+it("#904 keeps sibling inline fragments and their joining space native", async () => {
+  const browser = layout();
+  const slide = fixture('<h1><span data-peitho-slot="title" data-peitho-accepts="inline">'
+    + '<!--peitho-frag title:0--><em>First</em><!--peitho-frag--> '
+    + '<!--peitho-frag title:1--><strong>Second</strong><!--peitho-frag--></span></h1>');
+  browser.lines.set(slide.querySelector("em")!.firstChild!, [rect(110, 223, 50, 24)]);
+  browser.lines.set(slide.querySelector("strong")!.firstChild!, [rect(166, 223, 70, 24)]);
+  const slot = (await measured()).pages[0].slots[0];
+  expect(slot).not.toHaveProperty("raster");
+  expect(slot.fragments.map(fragment => fragment.content.kind)).toEqual(["text", "text"]);
+});
+
+it("#904 keeps the existing non-stacked paragraph reason before mid-line retained content", async () => {
+  const { browser, p, slide } = linkIcon({});
+  const quote = document.createElement("blockquote");
+  quote.setAttribute("data-peitho-slot", "body");
+  quote.setAttribute("data-peitho-accepts", "blocks");
+  quote.setAttribute("data-peitho-frag", "body:0");
+  for (const name of ["data-peitho-slot", "data-peitho-accepts", "data-peitho-frag"]) p.removeAttribute(name);
+  p.replaceWith(quote);
+  const other = document.createElement("p");
+  other.textContent = "Overlapping paragraph";
+  quote.append(p, other);
+  browser.boxes.set(quote, rect(110, 220, 600, 30));
+  browser.boxes.set(other, rect(300, 220, 200, 30));
+  browser.lines.set(other.firstChild!, [rect(300, 223, 180, 24)]);
+  expect(slide.querySelectorAll("[data-peitho-slot]")).toHaveLength(1);
+  expect((await measured()).pages[0].slots[0].fragments[0].content).toMatchObject({ kind: "raster",
+    reason: { kind: "fragment", reason: { kind: "nonStackedParagraphs" } } });
 });
 
 it.each([{ x: 110, w: 600, left: 32, right: 32 }, { x: 90, w: 600, left: -20, right: 20 },
