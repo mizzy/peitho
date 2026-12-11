@@ -432,6 +432,121 @@ fn keyx_schema_export_fixture_matrix() -> Result<(), Box<dyn Error>> {
 
 #[test]
 #[ignore = "requires real Chrome and the authenticated Apple schema cache"]
+fn export_keyx_pins_infinite_css_animation_backgrounds() -> Result<(), Box<dyn Error>> {
+    use assert_cmd::Command;
+    let chrome = util::test_chrome_path().expect("Chrome is required for CSS animation test");
+    let dir = util::animated_background_deck();
+    let css_path = dir.path().join("css/glow.css");
+    let animated_css = std::fs::read_to_string(&css_path)?;
+    assert_eq!(animated_css.matches(util::GLOW_ANIMATION).count(), 1);
+    let unanimated_css = animated_css.replace(util::GLOW_ANIMATION, "");
+    let delayed_css = format!("{animated_css}\n.peitho-slide {{ animation-delay: -6s; }}\n");
+    let export_background =
+        |variant: &'static str, css: &str, repeat: usize| -> Result<Vec<u8>, Box<dyn Error>> {
+            std::fs::write(&css_path, css)?;
+            let mut exports = Vec::new();
+            for _ in 0..repeat {
+                Command::cargo_bin("peitho")?
+                    .current_dir(dir.path())
+                    .env("PEITHO_CHROME_PATH", &chrome)
+                    .env("NO_COLOR", "1")
+                    .args(["export", "keyx"])
+                    .assert()
+                    .append_context("animation variant", variant)
+                    .success()
+                    .stdout("exported 2 slide(s) to deck.keyx\n");
+                exports.push(std::fs::read(dir.path().join("deck.keyx"))?);
+            }
+            if repeat > 1 {
+                assert!(
+                    exports[0] == exports[1],
+                    "{variant}: consecutive package bytes differ"
+                );
+            }
+            let package = KeyxPackage::read(&exports[0])?;
+            package.validate_emitted_with_picture_slot(&schema::load_pinned()?, None)?;
+            assert_eq!(package.slide_count(), 2, "{variant}: expected two slides");
+            assert_eq!(
+                package.layout_count(),
+                1,
+                "{variant}: expected one shared layout"
+            );
+            let background =
+                &package.layout_named("title-body-code")?["background"]["standard"]["image"];
+            let png = package.picture_bytes(background)?;
+            assert!(
+                !png.is_empty(),
+                "{variant}: layout must have a background picture"
+            );
+            for slide in package.main["slides"].as_array().unwrap() {
+                assert!(
+                    slide.get("background").is_none(),
+                    "{variant}: slide must not override its layout background"
+                );
+            }
+            let archive = ZipArchive::new(Cursor::new(&exports[0]))?;
+            assert_eq!(
+                archive
+                    .file_names()
+                    .filter(|name| name.starts_with("Data/") && name.ends_with(".png"))
+                    .count(),
+                1,
+                "{variant}: expected one shared background PNG"
+            );
+            Ok(png.to_vec())
+        };
+    let zero = export_background("zero delay", &animated_css, 2)?;
+    let unanimated = export_background("animation removed", &unanimated_css, 1)?;
+    assert!(
+        zero == unanimated,
+        "time-zero background differs from the unanimated style matching the from keyframe"
+    );
+    let delayed = export_background("delay -6s", &delayed_css, 2)?;
+    assert!(
+        delayed != zero,
+        "delay -6s background equals zero-delay background; authored delay was not preserved"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires real Chrome and the authenticated Apple schema cache"]
+fn export_keyx_preserves_finite_entrance_animation_text() -> Result<(), Box<dyn Error>> {
+    use assert_cmd::Command;
+    use predicates::prelude::*;
+    let chrome = util::test_chrome_path().expect("Chrome is required for entrance animation test");
+    let dir = util::entrance_animation_deck();
+    let mut diagnostics = Vec::new();
+    for animated in [true, false] {
+        if !animated {
+            std::fs::remove_file(dir.path().join("css/fade.css"))?;
+        }
+        let output = Command::cargo_bin("peitho")?
+            .current_dir(dir.path())
+            .env("PEITHO_CHROME_PATH", &chrome)
+            .env("NO_COLOR", "1")
+            .args(["export", "keyx"])
+            .assert()
+            .success()
+            .stdout("exported 1 slide(s) to deck.keyx\n")
+            .stderr(predicate::str::contains("hidden by the layout's CSS").not())
+            .get_output()
+            .clone();
+        diagnostics.push(output.stderr);
+        let package = KeyxPackage::read(&std::fs::read(dir.path().join("deck.keyx"))?)?;
+        package.validate_emitted_with_picture_slot(&schema::load_pinned()?, None)?;
+        assert_eq!(package.slide_count(), 1);
+        assert_eq!(
+            package.plain_text()?,
+            ["Entrance animation", "Editable entrance body."]
+        );
+    }
+    assert_eq!(diagnostics[0], diagnostics[1]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires real Chrome and the authenticated Apple schema cache"]
 fn export_keyx_hides_empty_clip_path_heading() -> Result<(), Box<dyn Error>> {
     use assert_cmd::Command;
     use predicates::prelude::*;

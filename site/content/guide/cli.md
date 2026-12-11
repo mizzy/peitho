@@ -851,7 +851,30 @@ Layout scripts run before measuring. The export waits for the network and the
 page to become quiet; a page that keeps changing (an animation that rewrites
 the DOM without pause) cannot be exported, and any script error on the page
 fails the export. Video and animated backgrounds are captured as a still at
-that moment.
+that moment, except for the CSS animations covered by the pinning rule below.
+
+PowerPoint and Keynote exports pin only CSS animations with
+`animation-iteration-count: infinite` on the document's default timeline at
+animation time zero, including pseudo-elements and reveal-step copies.
+Authored delays are preserved: a positive delay stays before the active interval
+(fill mode decides what is visible), and a negative delay starts that far into
+the animation.
+Finite animations are unchanged: they run and usually finish during the settle
+wait, so entrance animations can leave editable text.
+
+Slot content whose pinned state has zero opacity exports nothing and gets a
+`note:`. Layout decoration, including logos, glow elements and pseudo-elements,
+is captured in the background as it appears, even if invisible or displaced,
+without a hidden-content note. Moving slot content with `transform` or cutting
+it with `clip-path` does not trigger the zero-opacity rule; the usual geometry
+and clipping checks still apply. Make the animation's first keyframe the state
+you want exported, or use a negative `animation-delay`.
+
+Animations on scroll/view or other non-default timelines, animations without a
+timeline, and animations inside shadow roots (including roots created by custom
+elements or layout scripts) are not pinned. Script-created Web Animations, video and
+animated images are not pinned either. Transition suppression during measurement
+probes and capture is unchanged.
 
 `resolution` is PDF-only and does not affect the `.pptx`; the slide size
 follows `aspect_ratio`.

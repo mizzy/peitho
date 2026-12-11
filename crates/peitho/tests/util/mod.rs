@@ -139,6 +139,64 @@ pub fn clip_path_heading_deck() -> tempfile::TempDir {
 }
 
 #[allow(dead_code)]
+pub const GLOW_ANIMATION: &str = "animation: glow 12s ease-in-out infinite alternate;";
+
+#[allow(dead_code)]
+pub fn animated_background_deck() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("deck.md"),
+        "# First animated slide\n\nBody.\n\n---\n\n# Second animated slide\n\nBody.\n",
+    )
+    .unwrap();
+    let layouts = dir.path().join("layouts");
+    fs::create_dir(&layouts).unwrap();
+    fs::copy(
+        workspace_root().join("layouts/title-body-code.html"),
+        layouts.join("title-body-code.html"),
+    )
+    .unwrap();
+    let css = dir.path().join("css");
+    fs::create_dir(&css).unwrap();
+    fs::copy(
+        workspace_root().join("themes/base.css"),
+        css.join("base.css"),
+    )
+    .unwrap();
+    fs::write(
+        css.join("glow.css"),
+        format!(
+            ".peitho-slide {{ background-image: radial-gradient(circle at 25% 30%, rgb(8,142,175), rgb(15,23,42)); background-size: 180% 180%; background-position: 0% 0%; {GLOW_ANIMATION} }}\n@keyframes glow {{ from {{ background-position: 0% 0%; }} to {{ background-position: 100% 100%; }} }}\n"
+        ),
+    )
+    .unwrap();
+    dir
+}
+
+#[allow(dead_code)]
+pub fn entrance_animation_deck() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("deck.md"),
+        "# Entrance animation\n\nEditable entrance body.\n",
+    )
+    .unwrap();
+    let css = dir.path().join("css");
+    fs::create_dir(&css).unwrap();
+    fs::copy(
+        workspace_root().join("themes/base.css"),
+        css.join("base.css"),
+    )
+    .unwrap();
+    fs::write(
+        css.join("fade.css"),
+        ".slot-body > * { animation: fade .4s both; }\n@keyframes fade { from { opacity: 0; } }\n",
+    )
+    .unwrap();
+    dir
+}
+
+#[allow(dead_code)]
 pub fn test_chrome_path() -> Option<PathBuf> {
     if let Some(path) = env::var_os("PEITHO_CHROME_PATH").map(PathBuf::from) {
         if path.is_file() {
