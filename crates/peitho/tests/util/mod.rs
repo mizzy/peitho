@@ -84,6 +84,41 @@ pub fn copy_deck_dir(source: &Path, destination: &Path) {
 }
 
 #[allow(dead_code)]
+pub fn first_paragraph_above_box_decks() -> [tempfile::TempDir; 3] {
+    [
+        (
+            "> First paragraph.\n>\n> Second paragraph.\n",
+            "blockquote { padding-top: 1px; } blockquote p:first-child { margin-top: -10px; }\n",
+        ),
+        (
+            "> First paragraph.\n>\n> Second paragraph.\n",
+            "blockquote p:first-child { position: relative; top: -10px; }\n",
+        ),
+        (
+            "- First paragraph.\n\n  Second paragraph.\n",
+            "li { padding-top: 1px; } li > p:first-child { margin-top: -10px; }\n",
+        ),
+    ]
+    .map(|(body, extra_css)| {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("deck.md"),
+            format!("# First paragraph above box\n\n{body}\nEditable body.\n"),
+        )
+        .unwrap();
+        let css = dir.path().join("css");
+        fs::create_dir(&css).unwrap();
+        fs::copy(
+            workspace_root().join("themes/base.css"),
+            css.join("base.css"),
+        )
+        .unwrap();
+        fs::write(css.join("first-paragraph.css"), extra_css).unwrap();
+        dir
+    })
+}
+
+#[allow(dead_code)]
 pub fn non_stacked_paragraph_deck() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     fs::write(

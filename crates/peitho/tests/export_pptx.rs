@@ -2764,6 +2764,57 @@ fn export_pptx_hides_empty_clip_path_heading() {
 
 #[test]
 #[ignore = "requires real Chrome and xmllint"]
+fn export_pptx_rasterizes_first_paragraph_above_box() {
+    let chrome = util::test_chrome_path().expect("Chrome is required for paragraph fallback test");
+    for dir in util::first_paragraph_above_box_decks() {
+        Command::cargo_bin("peitho")
+            .unwrap()
+            .current_dir(dir.path())
+            .env("PEITHO_CHROME_PATH", &chrome)
+            .env("NO_COLOR", "1")
+            .args(["export", "pptx"])
+            .assert()
+            .success()
+            .stdout("exported 1 slide(s) to deck.pptx\n")
+            .stderr(predicate::str::contains(
+                "note: slide 'first-paragraph-above-box' step 0, slot 'body', fragment 'body:0' at source line 3: content was exported as an image because its text starts above its own box",
+            ).count(1));
+        let bytes = fs::read(dir.path().join("deck.pptx")).unwrap();
+        pptx_package_support::assert_package_valid_with(
+            &bytes,
+            &pptx_package_support::schema_root(),
+        )
+        .unwrap();
+        let parts = package_xml(&bytes);
+        let slides: Vec<_> = slides(&parts).collect();
+        assert_eq!(slides.len(), 1);
+        let doc = roxmltree::Document::parse(slides[0]).unwrap();
+        let pictures: Vec<_> = doc
+            .descendants()
+            .filter(|n| n.has_tag_name("pic"))
+            .collect();
+        assert_eq!(pictures.len(), 1);
+        assert_eq!(
+            pictures[0]
+                .descendants()
+                .find(|n| n.has_tag_name("cNvPr"))
+                .unwrap()
+                .attribute("descr"),
+            Some("First paragraph.\nSecond paragraph.")
+        );
+        assert_eq!(doc.descendants().filter(|n| n.has_tag_name("p")).count(), 2);
+        assert_eq!(
+            doc.descendants()
+                .filter(|n| n.has_tag_name("t"))
+                .filter_map(|n| n.text())
+                .collect::<Vec<_>>(),
+            ["First paragraph above box", "Editable body."]
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires real Chrome and xmllint"]
 fn export_pptx_rasterizes_non_stacked_paragraphs() {
     let chrome = util::test_chrome_path().expect("Chrome is required for paragraph fallback test");
     let dir = util::non_stacked_paragraph_deck();

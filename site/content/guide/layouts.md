@@ -313,6 +313,9 @@ layout does decides how much of the result is editable:
   paragraphs make that fragment a picture with a `note:`; the rest of the
   slide stays editable. A flex or grid container can stay native when its
   paragraphs still stack vertically.
+- A fragment whose first paragraph starts above its own box becomes a picture
+  with a `note:`, including when a negative margin or relative positioning
+  moves the text upward. Other fragments stay editable.
 - Inline code keeps its font and colour, but the padding around it does not
   exist in PowerPoint text, so the words after it sit slightly further left
   than in the browser.

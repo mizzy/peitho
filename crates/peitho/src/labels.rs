@@ -360,6 +360,7 @@ fn fragment_raster_reason(
         FragmentRasterReason::NonStackedParagraphs => {
             "its paragraphs are not vertically stacked in source order".into()
         }
+        FragmentRasterReason::FirstParagraphAboveBox => "its text starts above its own box".into(),
         FragmentRasterReason::InlineMidLineWrap => {
             "an inline fragment starts mid-line and wraps".into()
         }
@@ -552,6 +553,15 @@ mod tests {
                     "content was exported as an image because its paragraphs are not vertically stacked in source order",
                     "the whole slot was exported as one image because fragment 'body:1': its paragraphs are not vertically stacked in source order",
                     "the whole slot was exported as one image because fragment 'body:1': its paragraphs are not vertically stacked in source order",
+                ),
+            )],
+            FragmentRasterReason::FirstParagraphAboveBox => vec![(
+                FragmentRasterReason::FirstParagraphAboveBox,
+                (
+                    "content was exported as an image because its text starts above its own box",
+                    "content was exported as an image because its text starts above its own box",
+                    "the whole slot was exported as one image because fragment 'body:1': its text starts above its own box",
+                    "the whole slot was exported as one image because fragment 'body:1': its text starts above its own box",
                 ),
             )],
             FragmentRasterReason::InlineMidLineWrap => vec![(
@@ -1369,6 +1379,7 @@ mod tests {
             FragmentRasterReason::FlexOrGrid => FragmentRasterReason::FlexOrGrid => "flex or grid",
             FragmentRasterReason::MultiColumn => FragmentRasterReason::MultiColumn => "multiple CSS columns",
             FragmentRasterReason::NonStackedParagraphs => FragmentRasterReason::NonStackedParagraphs => "paragraphs are not vertically stacked in source order",
+            FragmentRasterReason::FirstParagraphAboveBox => FragmentRasterReason::FirstParagraphAboveBox => "its text starts above its own box",
             FragmentRasterReason::InlineMidLineWrap => FragmentRasterReason::InlineMidLineWrap => "starts mid-line and wraps",
             FragmentRasterReason::AmbiguousInlineStart => FragmentRasterReason::AmbiguousInlineStart => "starting line ambiguous",
             FragmentRasterReason::InlineProbeRewrap => FragmentRasterReason::InlineProbeRewrap => "probes rewrap",

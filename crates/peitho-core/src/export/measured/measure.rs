@@ -482,6 +482,7 @@ pub enum FragmentRasterReason {
     FlexOrGrid,
     MultiColumn,
     NonStackedParagraphs,
+    FirstParagraphAboveBox,
     InlineMidLineWrap,
     AmbiguousInlineStart,
     InlineProbeRewrap,
@@ -630,6 +631,8 @@ pub struct MeasuredParagraph {
     /// zero-height list parent described above. Only when subtracting a cell's
     /// padding-inset origin, offsets in (-1/32, 0) px are reported as zero:
     /// Chrome 158 rounds computed padding to 8.8px for layout using 8.796875px.
+    /// Outside cells, a first line above the fragment rect rasterizes the fragment
+    /// with FirstParagraphAboveBox; subsequent negative gaps use NonStackedParagraphs.
     /// All other gaps pass through unchanged; negative wire values fail validation.
     pub space_before_px: f64,
     /// Finite and strictly positive for every paragraph. Exact line-box extent
@@ -2512,7 +2515,8 @@ fn validate_raster_reason(
         FragmentRasterReason::MultipleCellParagraphs | FragmentRasterReason::TextLeavingCell => {
             matches!(kind, ContentKind::Table)
         }
-        FragmentRasterReason::NonStackedParagraphs => matches!(kind, ContentKind::Text),
+        FragmentRasterReason::NonStackedParagraphs
+        | FragmentRasterReason::FirstParagraphAboveBox => matches!(kind, ContentKind::Text),
         FragmentRasterReason::UnseparableMarkerPaint | FragmentRasterReason::NonLeftListMarker => {
             matches!(kind, ContentKind::Text | ContentKind::Table)
         }
@@ -2601,6 +2605,7 @@ fn validate_raster_reason(
         | FragmentRasterReason::MultiColumn
         | FragmentRasterReason::BoxlessRoot
         | FragmentRasterReason::NonStackedParagraphs
+        | FragmentRasterReason::FirstParagraphAboveBox
         | FragmentRasterReason::UnrepresentableInlineContent
         | FragmentRasterReason::NoGlyphInk
         | FragmentRasterReason::ZeroLineExtent

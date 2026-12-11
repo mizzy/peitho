@@ -465,6 +465,47 @@ fn export_keyx_hides_empty_clip_path_heading() -> Result<(), Box<dyn Error>> {
 
 #[test]
 #[ignore = "requires real Chrome and the authenticated Apple schema cache"]
+fn export_keyx_rasterizes_first_paragraph_above_box() -> Result<(), Box<dyn Error>> {
+    use assert_cmd::Command;
+    use predicates::prelude::*;
+    use std::fs;
+    let chrome = util::test_chrome_path().expect("Chrome is required for paragraph fallback test");
+    for dir in util::first_paragraph_above_box_decks() {
+        Command::cargo_bin("peitho")?
+            .current_dir(dir.path())
+            .env("PEITHO_CHROME_PATH", &chrome)
+            .env("NO_COLOR", "1")
+            .args(["export", "keyx"])
+            .assert()
+            .success()
+            .stdout("exported 1 slide(s) to deck.keyx\n")
+            .stderr(predicate::str::contains(
+                "note: slide 'first-paragraph-above-box' step 0, slot 'body', fragment 'body:0' at source line 3: content was exported as an image because its text starts above its own box",
+            ).count(1));
+        let package = KeyxPackage::read(&fs::read(dir.path().join("deck.keyx"))?)?;
+        package.validate_emitted_with_picture_slot(&schema::load_pinned()?, None)?;
+        assert_eq!(package.slide_count(), 1);
+        let pictures: Vec<_> = package.main["slides"][0]["contents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["object"].get("image"))
+            .collect();
+        assert_eq!(pictures.len(), 1);
+        assert_eq!(
+            pictures[0]["description"],
+            "First paragraph.\nSecond paragraph."
+        );
+        assert_eq!(
+            package.plain_text()?,
+            ["First paragraph above box", "Editable body."]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires real Chrome and the authenticated Apple schema cache"]
 fn export_keyx_rasterizes_non_stacked_paragraphs() -> Result<(), Box<dyn Error>> {
     use assert_cmd::Command;
     use predicates::prelude::*;
