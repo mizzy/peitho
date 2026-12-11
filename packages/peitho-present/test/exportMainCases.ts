@@ -101,6 +101,8 @@ export const mainMeasurementCases: MainMeasurementCase[] = [
     probeBoxes: [["h1", { top: 220, bottom: 280 }]],
   } as MainMeasurementCase)),
   {
+    // Main's uncovered #814 behavior; Issue #904 changes this one recording to
+    // a fragment raster (author decision, 2026-12-11).
     name: "mid-line-empty-sized-span",
     html: '<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">Text <span class="icon"></span> more</p>',
     styles: [[".icon", { display: "inline-block", width: "30px", height: "24px" }]],

@@ -764,10 +764,10 @@ What becomes a picture or stays in the background:
 - On slot content, shadows, gradients, non-solid borders, non-uniform radii,
   rounded boxes with non-uniform borders, rounded or filled boxes that are not
   block-level (`inline-block`, `inline-flex`, table parts), bordered inline boxes,
-  `::before` / `::after` content and image bullets stay in the background image
-  with a `note:` and do not follow edited text. Keep decoration that must track
-  text simple (a plain colour and size are carried as text formatting), or
-  accept that it is fixed.
+  `::before` / `::after` content and image bullets on native text stay in the
+  background image with a `note:` and do not follow edited text. Keep decoration
+  that must track text simple (a plain colour and size are carried as text
+  formatting), or accept that it is fixed.
 - Math, embed cards, Mermaid and other `code_images` output, and SVG or WebP
   images are pictures.
 - A fragment that PowerPoint text cannot represent (right-to-left text,
@@ -775,6 +775,18 @@ What becomes a picture or stays in the background:
   paragraph starting above the fragment's box, an embedded element, a table with
   borders PowerPoint cannot draw, and similar) is exported as a picture by
   itself. The rest of the slide stays editable.
+- In-flow content that is not exported as text between a paragraph's exported
+  glyphs also makes that fragment a picture with a `note:` when it shares a
+  line with exported ink. Boxes on their own line and absolutely or
+  fixed-positioned boxes do not trigger this fallback. Inline generated pseudos
+  count even across a line wrap, because their line cannot be measured separately.
+  This includes generated footnote separators and icons before later links in
+  a row. A multi-fragment `inline` slot becomes one whole-slot picture. Empty
+  pseudos proven to occupy no inline space and paint nothing do not count;
+  a leading icon alone keeps its measured first-line indent. Known uncovered
+  cases can still mismatch native text: floats owned by a block ancestor outside
+  the paragraph's inline context, mid-paragraph `display: block` pseudos that
+  force a line break, and `visibility: hidden` spacer pseudos.
 - Content the layout's CSS hides is not exported, with a `note:` naming the
   fragment. This includes a `clip-path` whose resolved region is empty, such
   as `inset(50%)`, on the content or an ancestor. Undecidable paths stay visible.
@@ -936,7 +948,7 @@ What becomes a picture or stays in the background is decided by the same
 measurement as for PowerPoint, so the list in
 [Editable PowerPoint](#editable-powerpoint) applies unchanged: everything the
 layout draws that is not slot content is one background image per slide;
-shadows, gradients and generated content on slot content stay in that image
+shadows, gradients and generated content on native slot text stay in that image
 with a `note:`; math, embed cards, `code_images` output, SVG and WebP images,
 and anything Keynote text cannot represent are pictures by themselves; content
 the layout's CSS hides is not exported.
@@ -946,6 +958,11 @@ stay editable. A fragment whose paragraphs sit side by side or overlap becomes
 one picture with a `note:`, as in the PowerPoint export. A fragment whose
 first paragraph starts above the fragment's box also becomes a picture with a `note:`;
 other fragments stay editable.
+Generated separators or icons between exported glyphs likewise make the
+fragment a picture; a multi-fragment `inline` slot becomes one whole-slot
+picture. The same known uncovered cases apply: floats owned by a block ancestor
+outside the paragraph's inline context, mid-paragraph `display: block` pseudos
+that force a line break, and `visibility: hidden` spacer pseudos.
 
 Three things stop the export with an error that names the slide and fragment:
 

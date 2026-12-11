@@ -506,6 +506,120 @@ fn export_keyx_rasterizes_first_paragraph_above_box() -> Result<(), Box<dyn Erro
 
 #[test]
 #[ignore = "requires real Chrome and the authenticated Apple schema cache"]
+fn export_keyx_rasterizes_mid_line_footnote_separator() -> Result<(), Box<dyn Error>> {
+    assert_mid_line_retained_content(
+        util::footnote_separator_deck(),
+        "footnote-separators",
+        "A claim with two sources.",
+        &["Footnote separators", "Source A.", "Source B."],
+    )
+}
+
+#[test]
+#[ignore = "requires real Chrome and the authenticated Apple schema cache"]
+fn export_keyx_rasterizes_mid_line_link_icons() -> Result<(), Box<dyn Error>> {
+    assert_mid_line_retained_content(
+        util::link_icon_row_deck(),
+        "link-icons",
+        "First Second Third",
+        &["Link icons"],
+    )
+}
+
+#[test]
+#[ignore = "requires real Chrome and the authenticated Apple schema cache"]
+fn export_keyx_keeps_empty_mid_line_code_pseudos_native() -> Result<(), Box<dyn Error>> {
+    use assert_cmd::Command;
+    use std::fs;
+    let chrome = util::test_chrome_path().expect("Chrome is required for empty inline pseudos");
+    for inline_block in [false, true] {
+        let dir = util::empty_inline_code_pseudo_deck(inline_block);
+        let result = Command::cargo_bin("peitho")?
+            .current_dir(dir.path())
+            .env("PEITHO_CHROME_PATH", &chrome)
+            .env("NO_COLOR", "1")
+            .args(["export", "keyx"])
+            .output()?;
+        util::remove_retained_workspace_if_failed(&result);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            result.status.success(),
+            "inline-block={inline_block}: {stderr}"
+        );
+        assert!(!stderr.contains("exported as an image"), "{stderr}");
+        let package = KeyxPackage::read(&fs::read(dir.path().join("deck.keyx"))?)?;
+        package.validate_emitted_with_picture_slot(&schema::load_pinned()?, None)?;
+        assert!(package.main["slides"][0]["contents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["object"].get("image").is_none()));
+        let text = package.plain_text()?;
+        assert!(text.iter().any(|value| value == "Before code after."));
+        assert!(text.iter().any(|value| value == "Empty inline pseudo"));
+    }
+    Ok(())
+}
+
+fn assert_mid_line_retained_content(
+    dir: tempfile::TempDir,
+    key: &str,
+    description: &str,
+    native_text: &[&str],
+) -> Result<(), Box<dyn Error>> {
+    use assert_cmd::Command;
+    use std::fs;
+    let chrome = util::test_chrome_path().expect("Chrome is required for retained inline content");
+    let result = Command::cargo_bin("peitho")?
+        .current_dir(dir.path())
+        .env("PEITHO_CHROME_PATH", chrome)
+        .env("NO_COLOR", "1")
+        .args(["export", "keyx"])
+        .output()?;
+    util::remove_retained_workspace_if_failed(&result);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(result.stdout, b"exported 1 slide(s) to deck.keyx\n");
+    let stderr = String::from_utf8(result.stderr)?;
+    let note = format!("note: slide '{key}' step 0, slot 'body', fragment 'body:0' at source line 3: content was exported as an image because in-flow content cannot share its native text geometry");
+    assert_eq!(stderr.matches(&note).count(), 1, "{stderr}");
+    assert_eq!(
+        stderr.matches("content was exported as an image").count(),
+        1,
+        "{stderr}"
+    );
+    // Capture owns the comma and all three icons inside the paragraph picture.
+    assert!(
+        !stderr.contains("generated content remains in the background"),
+        "{stderr}"
+    );
+    let package = KeyxPackage::read(&fs::read(dir.path().join("deck.keyx"))?)?;
+    package.validate_emitted_with_picture_slot(&schema::load_pinned()?, None)?;
+    assert_eq!(package.slide_count(), 1);
+    let pictures: Vec<_> = package.main["slides"][0]["contents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["object"].get("image"))
+        .collect();
+    assert_eq!(pictures.len(), 1);
+    assert_eq!(pictures[0]["description"], description);
+    let text = package.plain_text()?.join("\n");
+    assert!(!text.contains(description), "{text}");
+    for expected in native_text {
+        assert!(
+            text.contains(expected),
+            "missing native {expected:?}: {text}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires real Chrome and the authenticated Apple schema cache"]
 fn export_keyx_rasterizes_non_stacked_paragraphs() -> Result<(), Box<dyn Error>> {
     use assert_cmd::Command;
     use predicates::prelude::*;

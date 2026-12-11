@@ -143,6 +143,52 @@ pub fn non_stacked_paragraph_deck() -> tempfile::TempDir {
 }
 
 #[allow(dead_code)]
+pub fn footnote_separator_deck() -> tempfile::TempDir {
+    mid_line_retained_content_deck(
+        "# Footnote separators\n\nA claim with two sources.[^a][^b]\n\n[^a]: Source A.\n[^b]: Source B.\n",
+        ".peitho-footnote-ref + .peitho-footnote-ref::before { content: \",\"; }\n",
+    )
+}
+
+#[allow(dead_code)]
+pub fn link_icon_row_deck() -> tempfile::TempDir {
+    mid_line_retained_content_deck(
+        "# Link icons\n\n[First](https://example.com/first) [Second](https://example.com/second) [Third](https://example.com/third)\n",
+        r#".slot-body a::before {
+  content: ""; display: inline-block; width: 26px; height: 26px; margin-right: 10px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='26' height='26'%3E%3Ccircle cx='13' cy='13' r='12' fill='teal'/%3E%3C/svg%3E");
+}
+"#,
+    )
+}
+
+#[allow(dead_code)]
+pub fn empty_inline_code_pseudo_deck(inline_block: bool) -> tempfile::TempDir {
+    mid_line_retained_content_deck(
+        "# Empty inline pseudo\n\nBefore `code` after.\n",
+        if inline_block {
+            "code::before { content: \"\"; display: inline-block; width: 0; height: 0; }\n"
+        } else {
+            "code::before { content: \"\"; }\n"
+        },
+    )
+}
+
+#[allow(dead_code)]
+fn mid_line_retained_content_deck(markdown: &str, rule: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("deck.md"), markdown).unwrap();
+    fs::create_dir(dir.path().join("css")).unwrap();
+    fs::copy(
+        workspace_root().join("themes/base.css"),
+        dir.path().join("css/base.css"),
+    )
+    .unwrap();
+    fs::write(dir.path().join("css/retained-content.css"), rule).unwrap();
+    dir
+}
+
+#[allow(dead_code)]
 pub fn clip_path_heading_deck() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     fs::write(

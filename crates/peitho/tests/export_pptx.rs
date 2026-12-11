@@ -2815,6 +2815,133 @@ fn export_pptx_rasterizes_first_paragraph_above_box() {
 
 #[test]
 #[ignore = "requires real Chrome and xmllint"]
+fn export_pptx_rasterizes_mid_line_footnote_separator() {
+    assert_mid_line_retained_content(
+        util::footnote_separator_deck(),
+        "footnote-separators",
+        "A claim with two sources.",
+        &["Footnote separators", "Source A.", "Source B."],
+    );
+}
+
+#[test]
+#[ignore = "requires real Chrome and xmllint"]
+fn export_pptx_rasterizes_mid_line_link_icons() {
+    assert_mid_line_retained_content(
+        util::link_icon_row_deck(),
+        "link-icons",
+        "First Second Third",
+        &["Link icons"],
+    );
+}
+
+#[test]
+#[ignore = "requires real Chrome and xmllint"]
+fn export_pptx_keeps_empty_mid_line_code_pseudos_native() {
+    let chrome = util::test_chrome_path().expect("Chrome is required for empty inline pseudos");
+    for inline_block in [false, true] {
+        let dir = util::empty_inline_code_pseudo_deck(inline_block);
+        let result = Command::cargo_bin("peitho")
+            .unwrap()
+            .current_dir(dir.path())
+            .env("PEITHO_CHROME_PATH", &chrome)
+            .env("NO_COLOR", "1")
+            .args(["export", "pptx"])
+            .output()
+            .unwrap();
+        util::remove_retained_workspace_if_failed(&result);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            result.status.success(),
+            "inline-block={inline_block}: {stderr}"
+        );
+        assert!(!stderr.contains("exported as an image"), "{stderr}");
+        let bytes = fs::read(dir.path().join("deck.pptx")).unwrap();
+        pptx_package_support::assert_package_valid_with(
+            &bytes,
+            &pptx_package_support::schema_root(),
+        )
+        .unwrap();
+        let parts = package_xml(&bytes);
+        let doc = roxmltree::Document::parse(&parts["ppt/slides/slide1.xml"]).unwrap();
+        assert!(!doc.descendants().any(|node| node.has_tag_name("pic")));
+        assert_eq!(drawing_text(text_shape(&doc, "body")), "Before code after.");
+        assert_eq!(
+            drawing_text(text_shape(&doc, "title")),
+            "Empty inline pseudo"
+        );
+    }
+}
+
+fn assert_mid_line_retained_content(
+    dir: tempfile::TempDir,
+    key: &str,
+    description: &str,
+    native_text: &[&str],
+) {
+    let chrome = util::test_chrome_path().expect("Chrome is required for retained inline content");
+    let result = Command::cargo_bin("peitho")
+        .unwrap()
+        .current_dir(dir.path())
+        .env("PEITHO_CHROME_PATH", chrome)
+        .env("NO_COLOR", "1")
+        .args(["export", "pptx"])
+        .output()
+        .unwrap();
+    util::remove_retained_workspace_if_failed(&result);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(result.stdout, b"exported 1 slide(s) to deck.pptx\n");
+    let stderr = String::from_utf8(result.stderr).unwrap();
+    let note = format!("note: slide '{key}' step 0, slot 'body', fragment 'body:0' at source line 3: content was exported as an image because in-flow content cannot share its native text geometry");
+    assert_eq!(stderr.matches(&note).count(), 1, "{stderr}");
+    assert_eq!(
+        stderr.matches("content was exported as an image").count(),
+        1,
+        "{stderr}"
+    );
+    // Generated pseudos are owned by the fragment raster, not by the background.
+    assert!(
+        !stderr.contains("generated content remains in the background"),
+        "{stderr}"
+    );
+    let bytes = fs::read(dir.path().join("deck.pptx")).unwrap();
+    pptx_package_support::assert_package_valid_with(&bytes, &pptx_package_support::schema_root())
+        .unwrap();
+    let parts = package_xml(&bytes);
+    let doc = roxmltree::Document::parse(&parts["ppt/slides/slide1.xml"]).unwrap();
+    let pictures: Vec<_> = doc
+        .descendants()
+        .filter(|node| node.has_tag_name("pic"))
+        .collect();
+    assert_eq!(pictures.len(), 1);
+    assert_eq!(
+        pictures[0]
+            .descendants()
+            .find(|node| node.has_tag_name("cNvPr"))
+            .unwrap()
+            .attribute("descr"),
+        Some(description)
+    );
+    let text = doc
+        .descendants()
+        .filter(|node| node.has_tag_name("t"))
+        .filter_map(|node| node.text())
+        .collect::<String>();
+    assert!(!text.contains(description), "{text}");
+    for expected in native_text {
+        assert!(
+            text.contains(expected),
+            "missing native {expected:?}: {text}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires real Chrome and xmllint"]
 fn export_pptx_rasterizes_non_stacked_paragraphs() {
     let chrome = util::test_chrome_path().expect("Chrome is required for paragraph fallback test");
     let dir = util::non_stacked_paragraph_deck();

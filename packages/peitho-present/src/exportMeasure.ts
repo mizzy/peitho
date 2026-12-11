@@ -202,7 +202,12 @@
  *   displacement rasterizes when a retained box occupies the displaced gap;
  *   spacing of exported content keeps main's native geometry. Multi-fragment
  *   inline slots inspect gaps against the shared paragraph's exported glyphs;
- *   their joining whitespace and sibling fragments never become retained boxes.
+ *   their joining whitespace and sibling fragments do not count for #904.
+ *   A retained box between the DOM-first and DOM-last exported glyph rasterizes
+ *   the fragment when it shares a line with exported ink. Out-of-flow boxes do
+ *   not count. Rect-less pseudos use DOM position regardless of wrapping, except
+ *   provably empty, unpainted inline pseudos. Existing reasons take precedence;
+ *   #810 still sees the same boxes, including sibling embedded elements.
  *   An unrepresentable gap makes the whole slot one picture. Generated content
  *   participates only in inline flow (including display:contents) or as a float. Before
  *   pseudos can occupy the first line's start; after pseudos can occupy the last
@@ -328,8 +333,12 @@ type PendingParagraph = ParagraphGeometry & {
 };
 // Generated inline boxes are located by their adjoining pre-probe glyphs;
 // element/text boxes also retain their measured rects to exclude other lines.
-type RetainedInlineBox = { position: number; rects?: DOMRect[];
-  pseudo?: { element: Element; selector: "::before" | "::after" } };
+type RetainedInlineBox = { position: number } & (
+  { rects: DOMRect[]; element: Element; pseudo?: undefined }
+  | { rects?: undefined; element?: undefined; pseudo: { element: Element; selector: "::before" | "::after" } });
+// #810 and #904 share this strict vertical intersection; touching edges are not overlap.
+const overlapsLineInk = (rect: DOMRect, ink: DOMRect[]): boolean =>
+  ink.some(glyph => Math.min(rect.bottom, glyph.bottom) > Math.max(rect.top, glyph.top));
 type NativePicture = { rect: Rect; crop: { l: number; t: number; r: number; b: number } | null; radius: number };
 type FragmentDecision = { kind: "hidden" } | { kind: "raster"; reason?: RasterReason }
   | { kind: "native"; grid?: Rect; picture?: NativePicture; frameless?: boolean };
@@ -1281,6 +1290,20 @@ class Measurement {
     // Pseudos have no DOM rects, so #808's fragment paint/clip inspection cannot
     // prove them hidden. After the shared CSS visibility check, err toward raster.
     return style.display === "contents" || style.display.startsWith("inline") || (!!style.cssFloat && style.cssFloat !== "none");
+  }
+
+  /** Rect-less pseudos are retained unless computed values prove no space or paint. */
+  emptyInlinePseudo(element: Element, selector: "::before" | "::after"): boolean {
+    const style = this.pseudoStyle(element, selector);
+    return ['""', "''"].includes(style.content)
+      && (style.display === "inline" || (style.display === "inline-block"
+        && [style.width, style.height, style.minWidth, style.minHeight].every(value => value === "0px")))
+      && SIDES.every(side => [style[`margin${side}`], style[`padding${side}`], style[`border${side}Width`]]
+        .every(value => value === "0px"))
+      && this.color(style.backgroundColor).a === 0 && style.backgroundImage === "none"
+      && style.borderImageSource === "none" && style.boxShadow === "none"
+      && style.filter === "none" && style.backdropFilter === "none"
+      && ["none", "hidden"].includes(style.outlineStyle);
   }
 
   retainedBoxRects(node: Node): DOMRect[] {
@@ -2410,16 +2433,20 @@ class Measurement {
     const inGap = (box: RetainedInlineBox, line: DOMRect[], left: number, right: number): boolean =>
       right - left > GEOMETRY_TOLERANCE_PX && (box.rects === undefined || box.rects.some(rect =>
         Math.min(rect.right, right) > Math.max(rect.left, left)
-        && line.some(glyph => Math.min(rect.bottom, glyph.bottom) > Math.max(rect.top, glyph.top))));
+        && overlapsLineInk(rect, line)));
     for (const box of retainedBoxes) {
       const { position } = box;
+      // Mid-paragraph pseudos were excluded from #810. Decide them only after
+      // all existing raster reasons, rather than assigning them to a line edge.
+      if (box.pseudo && position > geometry.glyphs.indexOf(ink[0])
+        && position <= geometry.glyphs.indexOf(ink.at(-1)!)) continue;
       // Include the exported spaces adjoining this boundary. Their advance is
       // already in native runs and must not be mistaken for retained content.
       const nonempty = (rect: DOMRect): boolean => rect.width > GEOMETRY_TOLERANCE_PX && rect.height > 0 && lineOf(rect) >= 0;
       const before = geometry.glyphs.slice(0, position).reverse().find(nonempty);
       const after = geometry.glyphs.slice(position).find(nonempty);
       const beforeLine = lineOf(before), afterLine = lineOf(after);
-      // Content between exported glyphs on one line retains main's geometry.
+      // Boundary geometry retains #810's line-edge rule. #904 is checked later.
       if (beforeLine !== afterLine) {
         if ((paragraph.align === "center" || paragraph.align === "right") && beforeLine >= 0
           && (!box.pseudo || (box.pseudo.selector === "::after" && beforeLine === lastLine))) {
@@ -2725,6 +2752,23 @@ class TextMeasurement {
         return { kind: "raster", reason: { kind: "textLeavingCell" } };
       }
     }
+    // #904 uses DOM position, including raised glyphs and wraps. Keep every
+    // existing reason above; do not infer a rect-less pseudo's visual line.
+    if (this.pending.some(entry => {
+      const { glyphs, textGlyphs, retainedBoxes } = entry.slotParagraph ?? entry;
+      const ink = textGlyphs.filter(rect => rect.width > GEOMETRY_TOLERANCE_PX && rect.height > 0);
+      const first = glyphs.indexOf(ink[0]), last = glyphs.indexOf(ink.at(-1)!);
+      return first >= 0 && retainedBoxes.some(box => {
+        if (box.position <= first || box.position > last) return false;
+        if (!box.rects) return true;
+        if (["absolute", "fixed"].includes(this.measurement.style(box.element).position)) return false;
+        // Keep sibling embedded boxes in #810's collection and line-edge rule,
+        // but their own fragment already decides how they export.
+        if (box.element.matches(NON_TEXT)
+          && this.source.inlineRanges?.some(range => range.intersectsNode(box.element))) return false;
+        return box.rects.some(rect => overlapsLineInk(rect, ink));
+      });
+    })) return { kind: "raster", reason: { kind: "unrepresentableInlineContent" } };
     const plan = this.plan = { paragraphs: this.paragraphs, pending: this.pending, styles: this.styles,
       cells: this.cells, elements: this.elements, lines: inspected, rect };
     return { kind: "native", plan };
@@ -2858,7 +2902,8 @@ class TextMeasurement {
       const boxes = node instanceof Element ? [node, ...node.querySelectorAll("*")] : [node];
       for (const candidate of boxes) {
         const rects = this.measurement.retainedBoxRects(candidate);
-        if (rects.length) retainedBoxes.push({ position, rects });
+        if (rects.length) retainedBoxes.push({ position, rects,
+          element: candidate instanceof Element ? candidate : candidate.parentElement! });
       }
     };
     const retainSiblings = (element: Node, side: "previousSibling" | "nextSibling", position: number): void => {
@@ -2898,7 +2943,7 @@ class TextMeasurement {
         for (const child of element.childNodes) visit(child);
         if (!element.textContent && !element.matches("br")) {
           const rects = this.measurement.retainedBoxRects(element);
-          if (rects.length) retainedBoxes.push({ position: glyphs.length, rects });
+          if (rects.length) retainedBoxes.push({ position: glyphs.length, rects, element });
         }
         generated(element, "::after");
       } else if (node.nodeType === Node.TEXT_NODE) {
@@ -2935,7 +2980,7 @@ class TextMeasurement {
         const { element, selector } = box.pseudo;
         if (box.position <= first) return selector === "::before" && !!firstTextElement && element.contains(firstTextElement);
         if (box.position > last) return selector === "::after" && !!lastTextElement && element.contains(lastTextElement);
-        return false;
+        return !this.measurement.emptyInlinePseudo(element, selector);
       }), revealSkipped };
   }
 

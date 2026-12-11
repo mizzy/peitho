@@ -301,13 +301,25 @@ layout does decides how much of the result is editable:
   radii, rounded boxes with non-uniform borders, rounded or filled boxes that
   are not block-level (`inline-block`, `inline-flex`, table parts), bordered
   inline boxes,
-  `::before` / `::after` content and image bullets stay in the background with a
-  `note:` and do not follow edited text. Keep decoration that must track text
-  simple (a plain colour and size are carried as text formatting), or accept
-  that it is fixed.
+  `::before` / `::after` content and image bullets on native text stay in the
+  background with a `note:` and do not follow edited text. Keep decoration that
+  must track text simple (a plain colour and size are carried as text formatting),
+  or accept that it is fixed.
 - A slot whose content cannot be laid out as PowerPoint text (for example an
   `inline` slot holding something that must be a picture) is exported as one
   picture.
+- In-flow content that is not exported as text between a paragraph's exported
+  glyphs makes that fragment a picture with a `note:` when it shares a line
+  with exported ink. Boxes on their own line and absolutely or fixed-positioned
+  boxes do not trigger this fallback. Inline generated pseudos count even
+  across a line wrap, because their line cannot be measured separately.
+  Examples include generated footnote separators and icons before later links
+  in a row. A multi-fragment `inline` slot becomes one whole-slot picture.
+  Empty pseudos proven to occupy no inline space and paint nothing do not count.
+  A leading icon alone keeps the measured first-line indent.
+  Known uncovered cases can still mismatch native text: floats owned by a block
+  ancestor outside the paragraph's inline context, mid-paragraph `display: block`
+  pseudos that force a line break, and `visibility: hidden` spacer pseudos.
 - Paragraphs within one fragment, such as a list or blockquote, must stack
   vertically in source order to stay editable. Side-by-side or overlapping
   paragraphs make that fragment a picture with a `note:`; the rest of the
