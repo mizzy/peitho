@@ -1,6 +1,85 @@
 use super::*;
 
 #[test]
+fn webfont_workspace_scan_is_sorted_complete_and_does_not_follow_symlinks() {
+    let temp = tempfile::tempdir().unwrap();
+    for (name, bytes) in [
+        ("fonts/nested/font.bin", b"OTTOname".as_slice()),
+        ("theme-fonts/theme.woff2", b"wOF2theme".as_slice()),
+        ("katex-fonts/math.woff", b"wOFFmath".as_slice()),
+        ("assets/layout-font.ttf", b"\0\x01\0\0layout".as_slice()),
+        ("fonts/not-a-font.woff2", b"body {color:red}".as_slice()),
+        ("short", b"wOF".as_slice()),
+    ] {
+        let path = temp.path().join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(
+            temp.path().join("fonts/nested/font.bin"),
+            temp.path().join("link.ttf"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(temp.path().join("fonts"), temp.path().join("linked-dir"))
+            .unwrap();
+    }
+    let files = read_export_fonts(temp.path());
+    let paths = files
+        .iter()
+        .map(|(path, _)| path.to_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        paths,
+        [
+            "assets/layout-font.ttf",
+            "fonts/nested/font.bin",
+            "katex-fonts/math.woff",
+            "theme-fonts/theme.woff2"
+        ]
+    );
+    assert_eq!(files[1].1, b"OTTOname");
+    assert!(read_export_fonts(&temp.path().join("missing")).is_empty());
+}
+
+#[test]
+fn webfont_workspace_sniffs_only_four_video_bytes_and_handles_read_errors() {
+    struct Counted<R> {
+        inner: R,
+        bytes: usize,
+    }
+    impl<R: Read> Read for Counted<R> {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            let n = self.inner.read(bytes)?;
+            self.bytes += n;
+            Ok(n)
+        }
+    }
+    let mut video = Counted {
+        inner: io::Cursor::new(b"RIFF").chain(io::repeat(0).take(1_000_000_000)),
+        bytes: 0,
+    };
+    assert!(read_font_candidate(&mut video).unwrap().is_none());
+    assert_eq!(video.bytes, 4);
+    let mut font = io::Cursor::new(b"wOF2font");
+    assert_eq!(
+        read_font_candidate(&mut font).unwrap().unwrap(),
+        b"wOF2font"
+    );
+    struct Broken;
+    impl Read for Broken {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::PermissionDenied.into())
+        }
+    }
+    assert_eq!(
+        read_font_candidate(&mut Broken).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+}
+
+#[test]
 fn export_background_capture_mode_only_accepts_one() {
     use cdp::BackgroundCaptureMode::{CaptureEvery, ProbeThenCapture};
     for (value, expected) in [
@@ -224,14 +303,106 @@ fn export_unsettled_page_error_keeps_location_and_explains_layout_mutations() {
 #[path = "../../../peitho-core/tests/support/export_measure.rs"]
 pub(super) mod measurement_fixture;
 
-pub(super) struct FakeExportClient {
+pub(crate) struct FakeExportClient {
     pub(super) measurement: Option<miette::Result<String>>,
     pub(super) capture_fails: bool,
     pub(super) captured_mode: Option<cdp::BackgroundCaptureMode>,
     pub(super) prepared_kind: Option<MeasuredExportKind>,
 }
 
-pub(super) struct FakeSettledExportPage {
+pub(crate) fn assert_profile_font_is_not_read(
+    kind: MeasuredExportKind,
+    run: impl FnOnce(
+        &Path,
+        ExportFontFiles,
+        &BuildArtifacts,
+        &OutputFile,
+        &mut FakeExportClient,
+    ) -> miette::Result<usize>,
+) {
+    use measurement_fixture as m;
+    use peitho_core::export::measured::test_support::font_file;
+    let root = std::cell::RefCell::new(PathBuf::new());
+    let artifacts = BuildArtifacts {
+        combined_source: String::new(),
+        slide_count: 1,
+        rendered: m::render("# intro\n"),
+        manifest_json: String::new(),
+        slide_sources_json: String::new(),
+        image_assets: vec![],
+        fonts_source: None,
+        input_paths: vec![],
+    };
+    let mut client = FakeExportClient {
+        measurement: Some(Ok(serde_json::to_string(&m::measurement(vec![m::page(
+            "intro",
+            0,
+            vec![],
+            vec![],
+        )]))
+        .unwrap())),
+        capture_fails: false,
+        captured_mode: None,
+        prepared_kind: None,
+    };
+    let pages = with_export_workspace(
+        &artifacts,
+        kind.into(),
+        |workspace| {
+            root.replace(workspace.join(""));
+            fs::create_dir(workspace.join("fonts")).unwrap();
+            fs::write(
+                workspace.join("fonts/deck.bin"),
+                font_file(&[(1, "Actual custom fallback"), (16, "Deck family")]),
+            )
+            .unwrap();
+            Ok(())
+        },
+        || {
+            // Simulate profile/cache creation at the first possible Chrome step.
+            let profile = root.borrow().join("chrome-profile");
+            assert!(!profile.exists());
+            fs::create_dir_all(profile.join("Default/Cache")).unwrap();
+            fs::write(
+                profile.join("Default/Cache/network-font.bin"),
+                font_file(&[(1, "Actual custom fallback"), (16, "Cache family")]),
+            )
+            .unwrap();
+            Ok(PathBuf::from("unused-chrome"))
+        },
+        |_, workspace, font_files| {
+            assert_eq!(
+                font_files
+                    .iter()
+                    .map(|(path, _)| path.as_path())
+                    .collect::<Vec<_>>(),
+                [Path::new("fonts/deck.bin")]
+            );
+            let out = OutputFile::new(&workspace.path().join("output.zip"), &[]).unwrap();
+            let pages = run(workspace.path(), font_files, &artifacts, &out, &mut client)?;
+            let mut zip =
+                zip::ZipArchive::new(io::Cursor::new(fs::read(out.path()).unwrap())).unwrap();
+            let mut text = String::new();
+            for index in 0..zip.len() {
+                let mut part = zip.by_index(index).unwrap();
+                if part.name().ends_with(".xml") || part.name().ends_with(".json") {
+                    part.read_to_string(&mut text).unwrap();
+                }
+            }
+            assert!(
+                text.contains("Deck family"),
+                "only the shared seam's emitted-font snapshot may determine output"
+            );
+            assert!(!text.contains("Cache family"));
+            assert!(!text.contains("Actual custom fallback"));
+            Ok(pages)
+        },
+    )
+    .unwrap();
+    assert_eq!(pages, 1);
+}
+
+pub(crate) struct FakeSettledExportPage {
     outcome: cdp::NetworkIdleOutcome,
     pub(super) measurement: miette::Result<String>,
 }
@@ -337,6 +508,7 @@ fn with_export_capture_passes_background_mode_to_client() {
             "file:///export-measure.html",
             &artifacts,
             ExportCaptureOptions {
+                font_files: vec![],
                 kind,
                 readiness_deadline: Instant::now() + CHROME_ONE_SHOT_TIMEOUT,
                 operation_timeout: CHROME_ONE_SHOT_TIMEOUT,

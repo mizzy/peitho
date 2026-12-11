@@ -12,6 +12,8 @@ export-test-support = []
 keyx-test-support = []
 
 [dependencies]
+brotli-decompressor.workspace = true
+flate2.workspace = true
 html-escape.workspace = true
 katex-rs.workspace = true
 lol_html.workspace = true

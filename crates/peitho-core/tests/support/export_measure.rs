@@ -502,11 +502,10 @@ pub fn capture_results_with(
                     probe.id.clone(),
                     FontProbeReport {
                         fonts: vec![FontUsage {
-                            font: peitho_core::export::measured::measure::ResolvedFont {
-                                family: peitho_core::export::measured::design::Typeface::new(name)
-                                    .unwrap(),
-                                custom: probe.id.script == FontScript::Latin,
-                            },
+                            font: peitho_core::export::measured::font_names::ReportedFont::new(
+                                name,
+                                probe.id.script == FontScript::Latin,
+                            ),
                             glyph_count: 12,
                         }],
                     },

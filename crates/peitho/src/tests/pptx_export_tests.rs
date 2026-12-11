@@ -13,6 +13,23 @@ use peitho_core::{
     pptx::{PackageBuildError, PptxOutput},
 };
 
+#[test]
+fn pptx_font_snapshot_precedes_chrome_profile_and_cache() {
+    super::export_measure_tests::assert_profile_font_is_not_read(
+        MeasuredExportKind::PowerPoint,
+        |workspace, font_files, artifacts, out, client| {
+            run_pptx_export_with(
+                workspace,
+                artifacts,
+                out,
+                CHROME_ONE_SHOT_TIMEOUT,
+                font_files,
+                |capture| capture(client, Instant::now() + CHROME_ONE_SHOT_TIMEOUT),
+            )
+        },
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn pptx_network_note_survives_measurement_capture_build_and_write_errors_as_one_help_line() {
@@ -83,6 +100,7 @@ fn pptx_network_note_survives_measurement_capture_build_and_write_errors_as_one_
             &artifacts,
             &output,
             CHROME_ONE_SHOT_TIMEOUT,
+            vec![],
             |capture| {
                 capture(&mut client, Instant::now() + CHROME_ONE_SHOT_TIMEOUT)
                     .map_err(|error| export_error_report(error, CdpExportKind::Pptx))
@@ -533,11 +551,8 @@ fn xml_paragraph_anchors(slide: &str, layout: &str, master: &str) -> Vec<(String
 #[ignore = "requires real Chrome; verifies paragraph anchors in intrinsic flex/grid containers"]
 fn pptx_paragraph_columns_preserve_chrome_anchors() {
     // Rounding bounds: right <= 1.5 EMU, centre <= 1.25 EMU plus integer division.
-    use peitho_core::export::measured::{
-        capture::CapturePlan,
-        measure::{
-            validate_measurement, ExportMeasurement, ListMarkerKind, MeasuredContent, TextAlign,
-        },
+    use peitho_core::export::measured::measure::{
+        validate_measurement, ExportMeasurement, ListMarkerKind, MeasuredContent, TextAlign,
     };
     use std::io::Read;
 
@@ -634,7 +649,7 @@ fn pptx_paragraph_columns_preserve_chrome_anchors() {
                     "content length changed slot frames for {pair:?}"
                 );
             }
-            let plan = CapturePlan::new(
+            let plan = peitho_core::export::measured::test_support::capture_plan(
                 validate_measurement(&artifacts.rendered, &measured)
                     .map_err(cdp::measurement_error)?,
                 1.0,
@@ -830,10 +845,7 @@ fn assert_emu_near(actual: i64, expected: i64, context: &str) {
 #[ignore = "requires real Chrome; verifies native tables, pictures and mixed-slot anchors"]
 fn pptx_mixed_slots_preserve_chrome_frames_anchors_and_source_order() {
     use peitho_core::domain::FragmentKind;
-    use peitho_core::export::measured::{
-        capture::CapturePlan,
-        measure::{validate_measurement, ExportMeasurement},
-    };
+    use peitho_core::export::measured::measure::{validate_measurement, ExportMeasurement};
     use std::io::Read;
     let chrome =
         chrome_test_util::test_chrome_path().expect("Chrome is required for the mixed-slot test");
@@ -944,7 +956,7 @@ fn pptx_mixed_slots_preserve_chrome_frames_anchors_and_source_order() {
                 facts[11].anchor.as_ref().unwrap().2,
                 "column fragments must overlap vertically"
             );
-            let plan = CapturePlan::new(
+            let plan = peitho_core::export::measured::test_support::capture_plan(
                 validate_measurement(&artifacts.rendered, &measured)
                     .map_err(cdp::measurement_error)?,
                 1.0,
@@ -1233,9 +1245,8 @@ fn pptx_mixed_slots_preserve_chrome_frames_anchors_and_source_order() {
 #[test]
 #[ignore = "requires real Chrome; verifies the tour's collapsed header rule"]
 fn pptx_tour_collapsed_header_rule_stays_native_on_both_facing_sides() {
-    use peitho_core::export::measured::{
-        capture::CapturePlan,
-        measure::{validate_measurement, ExportMeasurement, MeasuredContent},
+    use peitho_core::export::measured::measure::{
+        validate_measurement, ExportMeasurement, MeasuredContent,
     };
     let chrome =
         chrome_test_util::test_chrome_path().expect("Chrome is required for the tour test");
@@ -1294,7 +1305,7 @@ fn pptx_tour_collapsed_header_rule_stays_native_on_both_facing_sides() {
                 rows[1].cells[0].borders[1].is_none(),
                 "the next row has no authored top rule"
             );
-            let plan = CapturePlan::new(
+            let plan = peitho_core::export::measured::test_support::capture_plan(
                 validate_measurement(&artifacts.rendered, &measured)
                     .map_err(cdp::measurement_error)?,
                 1.0,
@@ -1365,7 +1376,7 @@ struct ChromeTableGrid {
 #[ignore = "requires real Chrome; verifies links, page-number geometry, and IR notes in steps and final modes"]
 fn pptx_links_numbers_notes_preserve_chrome_facts_in_both_modes() {
     use peitho_core::export::measured::{
-        capture::{CapturePlan, DiagnosticKind},
+        capture::DiagnosticKind,
         measure::{validate_measurement, ExportMeasurement, MeasurementLocation},
     };
     use std::io::Read;
@@ -1465,7 +1476,7 @@ fn pptx_links_numbers_notes_preserve_chrome_facts_in_both_modes() {
                     }
                 }
             }
-            let plan = CapturePlan::new(validate_measurement(&artifacts.rendered,&measured).map_err(cdp::measurement_error)?,1.0).map_err(cdp::measurement_error)?;
+            let plan = peitho_core::export::measured::test_support::capture_plan(validate_measurement(&artifacts.rendered,&measured).map_err(cdp::measurement_error)?,1.0).map_err(cdp::measurement_error)?;
             let captured = cdp::execute_export_capture(client, plan, CHROME_ONE_SHOT_TIMEOUT, cdp::BackgroundCaptureMode::ProbeThenCapture)?;
             for fact in &table_facts {
                 let (_,background) = captured.images().backgrounds().iter().find(|(id,_)| id.key==fact.key && id.step==fact.step).unwrap();

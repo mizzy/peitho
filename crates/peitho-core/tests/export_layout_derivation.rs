@@ -8,7 +8,7 @@ mod fixtures;
 
 use fixtures as m;
 use peitho_core::export::measured::{
-    capture::{CaptureOperation, CapturePlan, PlannedCapture},
+    capture::{CaptureOperation, PlannedCapture},
     design::{self, OpaqueColor, Rect},
     layout,
     measure::{validate_measurement, ExportMeasurement},
@@ -427,7 +427,11 @@ fn export_only_the_selected_background_requires_an_opaque_dominant_pixel() {
             .map(|key| m::page(key, 0, vec![], vec![]))
             .collect(),
     );
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     let mut results = m::capture_results(&plan);
     for (id, background) in &mut results.backgrounds {
         background.diagnostics.clear();
@@ -453,7 +457,11 @@ fn export_only_the_selected_background_requires_an_opaque_dominant_pixel() {
             .light1,
         OpaqueColor::new(3, 4, 5)
     );
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     let mut results = m::capture_results(&plan);
     for background in results.backgrounds.values_mut() {
         background.diagnostics.clear();
@@ -468,7 +476,7 @@ fn export_only_the_selected_background_requires_an_opaque_dominant_pixel() {
 
 #[test]
 fn export_root_only_font_warnings_are_deferred_until_the_family_reaches_the_design() {
-    use peitho_core::export::measured::{capture::DiagnosticKind, design::Typeface};
+    use peitho_core::export::measured::capture::DiagnosticKind;
     let deck = m::render("# One\n\n---\n\n# Two\n\n---\n\n# Three\n");
     let pages = ["one", "two", "three"]
         .into_iter()
@@ -484,11 +492,15 @@ fn export_root_only_font_warnings_are_deferred_until_the_family_reaches_the_desi
         })
         .collect();
     let measured = m::measurement(pages);
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     let mut results = m::capture_results(&plan);
     for (id, report) in &mut results.fonts {
         if id.css_family.ends_with("Root") {
-            report.fonts[0].font.family = Typeface::new(format!(".{}", id.css_family)).unwrap();
+            report.fonts[0].font.family = format!(".{}", id.css_family);
             report.fonts[0].font.custom = true;
         }
     }
@@ -513,7 +525,11 @@ fn capture<'a>(
     deck: &'a peitho_core::Deck<peitho_core::Rendered>,
     measured: &'a ExportMeasurement,
 ) -> PlannedCapture<'a> {
-    let plan = CapturePlan::new(validate_measurement(deck, measured).unwrap(), 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(deck, measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     let mut results = m::capture_results(&plan);
     for background in results.backgrounds.values_mut() {
         background.diagnostics.clear();
@@ -523,9 +539,7 @@ fn capture<'a>(
 
 #[test]
 fn export_root_family_used_later_in_content_keeps_its_content_warning() {
-    use peitho_core::export::measured::{
-        capture::DiagnosticKind, design::Typeface, measure::MeasurementLocation,
-    };
+    use peitho_core::export::measured::{capture::DiagnosticKind, measure::MeasurementLocation};
     let deck = m::render("# One\n\n---\n\n# Two\n\n---\n\n# Three\n");
     let mut pages: Vec<_> = ["one", "two", "three"]
         .into_iter()
@@ -542,11 +556,15 @@ fn export_root_family_used_later_in_content_keeps_its_content_warning() {
     pages[1]["slots"][0]["fragments"][0]["content"]["paragraphs"][0]["runs"][0]["style"]
         ["fontFamily"] = json!("Shared Root");
     let measured = m::measurement(pages);
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     let mut results = m::capture_results(&plan);
     for (id, report) in &mut results.fonts {
         if id.css_family.ends_with("Root") {
-            report.fonts[0].font.family = Typeface::new(format!(".{}", id.css_family)).unwrap();
+            report.fonts[0].font.family = format!(".{}", id.css_family);
             report.fonts[0].font.custom = true;
         }
     }
@@ -684,13 +702,15 @@ fn export_layout_modes_count_fully_revealed_slides_once_despite_nine_steps() {
         pages.push(page);
     }
     let measured = m::measurement(pages);
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     let mut results = m::capture_results(&plan);
     for (id, report) in &mut results.fonts {
         if id.css_family == "Plain Root" {
-            report.fonts[0].font.family =
-                peitho_core::export::measured::design::Typeface::new("Resolved Plain Root")
-                    .unwrap();
+            report.fonts[0].font.family = ("Resolved Plain Root").into();
         }
     }
     for (id, background) in &mut results.backgrounds {
@@ -786,7 +806,11 @@ fn export_theme_colours_come_from_runs_and_the_most_used_layout_background() {
             json!("T");
     }
     let measured = m::measurement(pages);
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     let mut results = m::capture_results(&plan);
     for op in plan.operations() {
         if let CaptureOperation::Background(bg) = op {
@@ -985,10 +1009,7 @@ fn export_page_number_metrics_use_checked_values_and_allow_independent_overrides
 
 #[test]
 fn export_absent_placeholder_style_uses_modal_root_metrics_and_font() {
-    use peitho_core::export::measured::{
-        capture::FontScript,
-        design::{TextAlignment, Typeface},
-    };
+    use peitho_core::export::measured::{capture::FontScript, design::TextAlignment};
     let deck = m::render("# Empty code\n\n```rust\n\n```\n");
     let mut page = m::page(
         "empty-code",
@@ -1007,11 +1028,15 @@ fn export_absent_placeholder_style_uses_modal_root_metrics_and_font() {
     page["rootStyle"]["align"] = json!("right");
     page["rootStyle"]["linePitchPx"] = json!(37.5);
     let measured = m::measurement(vec![page]);
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     let mut results = m::capture_results(&plan);
     for (id, report) in &mut results.fonts {
         if id.css_family == "Root Family" && id.script == FontScript::Latin {
-            report.fonts[0].font.family = Typeface::new("Resolved Root").unwrap();
+            report.fonts[0].font.family = ("Resolved Root").into();
         }
     }
     for background in results.backgrounds.values_mut() {
@@ -1049,7 +1074,11 @@ fn export_missing_background_is_rejected_at_capture_completion() {
     use peitho_core::export::measured::measure::MeasurementLocation;
     let deck = m::render("# Two\n");
     let measured = m::measurement(vec![m::page("two", 0, vec![], vec![])]);
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     let mut results = m::capture_results(&plan);
     results.backgrounds.clear();
     let error = plan.complete(results).unwrap_err();

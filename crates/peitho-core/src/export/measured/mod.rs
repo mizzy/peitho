@@ -2,6 +2,7 @@
 
 pub mod capture;
 pub mod design;
+pub mod font_names;
 pub mod layout;
 pub mod links;
 pub mod measure;

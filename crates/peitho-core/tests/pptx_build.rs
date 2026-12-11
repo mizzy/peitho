@@ -89,7 +89,10 @@ fn captured<'a>(
     measured: &'a ExportMeasurement,
     mutate: impl FnOnce(&mut CaptureResults),
 ) -> Result<PlannedCapture<'a>, peitho_core::export::measured::measure::InvalidMeasurement> {
-    let plan = CapturePlan::new(validate_measurement(deck, measured)?, 1.0)?;
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(deck, measured)?,
+        1.0,
+    )?;
     let mut results = m::capture_results(&plan);
     mutate(&mut results);
     plan.complete(results)
@@ -136,7 +139,11 @@ fn execute_fixture_with_diagnostics(
     measured: &ExportMeasurement,
     diagnostics: impl IntoIterator<Item = PreMeasurementDiagnostic>,
 ) -> pptx::PptxOutput {
-    let plan = CapturePlan::new(validate_measurement(deck, measured).unwrap(), 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(deck, measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     let plan = diagnostics.into_iter().fold(plan, |plan, diagnostic| {
         plan.with_pre_measurement_diagnostic(Some(diagnostic))
     });
@@ -146,9 +153,7 @@ fn execute_fixture_with_diagnostics(
     };
     for (id, report) in &mut executor.results.fonts {
         if id.css_family == "Diagnostic fonts" {
-            use peitho_core::export::measured::{
-                capture::FontUsage, design::Typeface, measure::ResolvedFont,
-            };
+            use peitho_core::export::measured::capture::FontUsage;
             report.fonts = [
                 (
                     if id.variant.bold { "Variant" } else { ".Brand" },
@@ -159,10 +164,7 @@ fn execute_fixture_with_diagnostics(
             ]
             .into_iter()
             .map(|(family, custom, glyph_count)| FontUsage {
-                font: ResolvedFont {
-                    family: Typeface::new(family).unwrap(),
-                    custom,
-                },
+                font: peitho_core::export::measured::font_names::ReportedFont::new(family, custom),
                 glyph_count,
             })
             .collect();
@@ -216,7 +218,11 @@ fn pptx_math_only_slot_with_an_empty_step_exports_only_visible_content() {
 
 fn assert_reveal_only_content_exports(body: &str, content: serde_json::Value) {
     let (deck, measured) = m::reveal_only_body(body, content);
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     let rasters: Vec<_> = plan
         .operations()
         .filter_map(|operation| match operation {
@@ -395,7 +401,11 @@ fn pptx_capture_keys_preserve_each_fragments_pixels_and_clip_across_pages_and_st
         )
     })
     .collect();
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     let mut executor = FixtureCapture {
         results: m::capture_results_with(
             &plan,
@@ -470,7 +480,11 @@ fn pptx_capture_keys_preserve_each_fragments_pixels_and_clip_across_pages_and_st
 #[test]
 fn pptx_public_pipeline_owns_capture_order_and_locates_executor_failures() {
     let (deck, measured) = mixed_deck();
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     let mut executor = FixtureCapture {
         results: m::capture_results(&plan),
         phases: vec![],
@@ -482,7 +496,11 @@ fn pptx_public_pipeline_owns_capture_order_and_locates_executor_failures() {
     let output = assemble(&captured);
     support::assert_package_valid(&output.bytes).unwrap();
 
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     let mut executor = FixtureCapture {
         results: m::capture_results(&plan),
         phases: vec![],
@@ -672,7 +690,11 @@ fn pptx_build_reports_every_emission_kind_once_with_logical_locations() {
 #[test]
 fn inline_slot_raster_has_one_capture_one_picture_and_one_slot_note() {
     let (deck, measured) = inline_slot_raster_fixture();
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     assert_eq!(
         plan.operations()
             .filter(|op| matches!(
@@ -759,6 +781,7 @@ fn pptx_build_fixture_matrix_covers_every_diagnostic_kind() {
         };
     }
     diagnostic_kinds! {
+        DiagnosticKind::UnconfirmedWebfontFamily { .. } => "UnconfirmedWebfontFamily",
         DiagnosticKind::NetworkIdleTimeout { .. } => "NetworkIdleTimeout",
         DiagnosticKind::AdjacentOrderedLists => "AdjacentOrderedLists",
         DiagnosticKind::ListLevelClamped { .. } => "ListLevelClamped",
@@ -1014,6 +1037,26 @@ fn pptx_build_fixture_matrix_covers_every_diagnostic_kind() {
         seen_reasons,
         ALL_REASONS.iter().copied().flatten().collect()
     );
+    let deck = m::render(m::BASELINE);
+    let measured = m::baseline();
+    let plan = CapturePlan::new(
+        validate_measurement(&deck, &measured).unwrap(),
+        1.0,
+        Vec::new,
+    )
+    .unwrap();
+    let mut executor = FixtureCapture {
+        results: m::capture_results(&plan),
+        phases: vec![],
+    };
+    let capture = plan.execute(&mut executor).unwrap();
+    let output = assemble(&capture);
+    seen.extend(
+        output
+            .diagnostics
+            .iter()
+            .map(|diagnostic| kind_name(&diagnostic.kind)),
+    );
     let expected = ALL_KINDS.iter().copied().collect();
     assert_eq!(
         seen, expected,
@@ -1071,7 +1114,11 @@ fn shape_id_overflow_reaches_shapes_and_page_number_allocations() {
 #[test]
 fn pptx_fragment_fallbacks_preserve_native_groups_and_skip_hidden_shapes_and_votes() {
     let (deck, measured) = fragment_fallback_fixture();
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     assert_eq!(
         plan.operations()
             .filter(|op| matches!(
@@ -1398,7 +1445,11 @@ fn capture<'a>(
     deck: &'a peitho_core::Deck<peitho_core::Rendered>,
     measured: &'a ExportMeasurement,
 ) -> PlannedCapture<'a> {
-    let plan = CapturePlan::new(validate_measurement(deck, measured).unwrap(), 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(deck, measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     let mut results = m::capture_results(&plan);
     for background in results.backgrounds.values_mut() {
         background.diagnostics.clear();

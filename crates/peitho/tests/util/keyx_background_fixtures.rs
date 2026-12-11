@@ -24,8 +24,7 @@ pub struct BackgroundFixture {
 
 pub fn backgrounds_fixture() -> Result<BackgroundFixture> {
     use peitho_core::export::measured::{
-        capture::CapturePlan, design::Typeface, measure::validate_measurement,
-        test_support::CapturePlanTestExt, ImageBytes,
+        measure::validate_measurement, test_support::CapturePlanTestExt, ImageBytes,
     };
 
     const LAYOUT: &str = r#"<section>
@@ -88,11 +87,14 @@ pub fn backgrounds_fixture() -> Result<BackgroundFixture> {
         ".static { position: absolute; top: 20px; } img { border: 4px solid black; box-shadow: 8px 8px 4px #777; }",
         &[("captured", LAYOUT), ("other", LAYOUT)]);
     let measurement = m::measurement(pages);
-    let plan = CapturePlan::new(validate_measurement(&deck, &measurement)?, 1.0)?;
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measurement)?,
+        1.0,
+    )?;
     let mut results = m::capture_results(&plan);
     for report in results.fonts.values_mut() {
         for font in &mut report.fonts {
-            font.font.family = Typeface::new("Helvetica")?;
+            font.font.family = ("Helvetica").into();
             font.font.custom = false;
         }
     }
@@ -127,10 +129,7 @@ pub fn backgrounds_fixture() -> Result<BackgroundFixture> {
 
 pub fn step_backgrounds_fixture() -> Result<BackgroundFixture> {
     use peitho_core::export::measured::{
-        capture::{CapturePlan, PngImage},
-        design::Typeface,
-        measure::validate_measurement,
-        test_support::CapturePlanTestExt,
+        capture::PngImage, measure::validate_measurement, test_support::CapturePlanTestExt,
         ImageBytes,
     };
 
@@ -156,11 +155,14 @@ pub fn step_backgrounds_fixture() -> Result<BackgroundFixture> {
             .to_vec(),
     ];
     let measurement = m::measurement(pages);
-    let plan = CapturePlan::new(validate_measurement(&deck, &measurement)?, 1.0)?;
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measurement)?,
+        1.0,
+    )?;
     let mut results = m::capture_results(&plan);
     for report in results.fonts.values_mut() {
         for font in &mut report.fonts {
-            font.font.family = Typeface::new("Helvetica")?;
+            font.font.family = ("Helvetica").into();
             font.font.custom = false;
         }
     }

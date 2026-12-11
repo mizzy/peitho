@@ -1310,7 +1310,7 @@ mod tests {
     #[test]
     fn export_font_probes_query_exact_text_subtrees_and_preserve_custom() {
         use peitho_core::export::measured::{
-            capture::{CaptureOperation, CapturePlan, FontScript},
+            capture::{CaptureOperation, FontScript},
             measure::{validate_measurement, FontResolvedContent, MeasuredContent},
         };
         let deck = export_executor_test_deck_from(
@@ -1327,7 +1327,11 @@ mod tests {
         };
         paragraphs[0].runs[0].text = "Abz日本語".into();
         paragraphs[0].runs[0].style.font_family = "Missing, Custom, sans-serif".into();
-        let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+        let plan = peitho_core::export::measured::test_support::capture_plan(
+            validate_measurement(&deck, &measured).unwrap(),
+            1.0,
+        )
+        .unwrap();
         let mut steps = export_executor_start_steps();
         let mut scripts = Vec::new();
         for operation in plan.operations() {
@@ -1406,18 +1410,18 @@ mod tests {
                 .next()
                 .unwrap()
                 .font();
-            assert_eq!(resolution.latin.family.as_str(), "Actual Latin");
-            assert!(resolution.latin.custom);
+            assert_eq!(resolution.latin.family().as_str(), "Actual Latin");
+            assert!(resolution.latin.is_custom());
             let east_asian = resolution.east_asian.as_ref().unwrap();
-            assert_eq!(east_asian.family.as_str(), "Actual Japanese");
-            assert!(!east_asian.custom);
+            assert_eq!(east_asian.family().as_str(), "Actual Japanese");
+            assert!(!east_asian.is_custom());
         });
     }
 
     #[test]
     fn export_font_probe_failure_always_uses_one_rust_cleanup() {
         use peitho_core::export::measured::{
-            capture::{CaptureOperation, CapturePlan},
+            capture::CaptureOperation,
             measure::{validate_measurement, MeasuredContent},
         };
         let deck = export_executor_test_deck_from(
@@ -1444,9 +1448,14 @@ mod tests {
                 }
             }
         }
-        for failure in ["creation", "platform fonts", "typeface"] {
-            let plan =
-                CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 2.0).unwrap();
+        // Raw typeface validation belongs to core when the plan completes.
+        // Exercise failures owned by the probe's CDP transport here instead.
+        for failure in ["creation", "platform fonts", "malformed report"] {
+            let plan = peitho_core::export::measured::test_support::capture_plan(
+                validate_measurement(&deck, &measured).unwrap(),
+                2.0,
+            )
+            .unwrap();
             let probe = plan
                 .operations()
                 .find_map(|operation| match operation {
@@ -1474,8 +1483,8 @@ mod tests {
                     CdpStep::result(
                         "CSS.getPlatformFontsForNode",
                         json!({"nodeId":2}),
-                        if failure == "typeface" {
-                            json!({"fonts":[{"familyName":"+theme","isCustomFont":false,"glyphCount":4}]})
+                        if failure == "malformed report" {
+                            json!({"fonts":[{"familyName":"Actual","isCustomFont":false}]})
                         } else {
                             json!({"fonts":[]})
                         },
@@ -1494,6 +1503,17 @@ mod tests {
                 1
             );
             steps.extend(export_executor_discard_steps());
+            assert_eq!(
+                steps
+                    .iter()
+                    .filter(|step| step.method == "Page.navigate"
+                        && step.params["url"] == "about:blank")
+                    .count(),
+                1
+            );
+            assert!(!steps
+                .iter()
+                .any(|step| step.method == "Page.captureScreenshot"));
             with_cdp_peer(steps, |client, _| {
                 let error = execute_export_capture(
                     client,
@@ -1506,7 +1526,7 @@ mod tests {
                 assert!(
                     message.contains(match failure {
                         "creation" => "probe creation failed",
-                        "typeface" => "invalid actual font family",
+                        "malformed report" => "invalid font report: missing field `glyphCount`",
                         _ => "no platform fonts",
                     }),
                     "{message}"
@@ -1524,11 +1544,6 @@ mod tests {
                     1,
                     "{message}"
                 );
-                if failure == "typeface" {
-                    assert!(error.chain().any(|source| {
-                        source.is::<peitho_core::export::measured::design::InvalidDesignValue>()
-                    }));
-                }
             });
         }
     }
@@ -1801,9 +1816,13 @@ mod tests {
 
     #[test]
     fn export_executor_refreshes_timeout_for_each_operation() {
-        use peitho_core::export::measured::{capture::CapturePlan, measure::validate_measurement};
+        use peitho_core::export::measured::measure::validate_measurement;
         let (deck, measured) = export_executor_raster_fixture();
-        let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+        let plan = peitho_core::export::measured::test_support::capture_plan(
+            validate_measurement(&deck, &measured).unwrap(),
+            1.0,
+        )
+        .unwrap();
         let timeout = Duration::from_secs(3);
         let mut steps = export_executor_start_steps();
         assert_eq!(plan.operations().count(), 3);
@@ -1834,10 +1853,14 @@ mod tests {
 
     #[test]
     fn export_executor_refreshes_timeout_for_successful_discard() {
-        use peitho_core::export::measured::{capture::CapturePlan, measure::validate_measurement};
+        use peitho_core::export::measured::measure::validate_measurement;
         let deck = export_executor_test_deck();
         let measured = export_executor_test_measurement();
-        let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+        let plan = peitho_core::export::measured::test_support::capture_plan(
+            validate_measurement(&deck, &measured).unwrap(),
+            1.0,
+        )
+        .unwrap();
         let timeout = Duration::from_secs(10);
         let mut steps = export_executor_start_steps();
         for operation in plan.operations() {
@@ -1865,8 +1888,7 @@ mod tests {
     #[test]
     fn export_executor_operation_timeout_keeps_its_location_once() {
         use peitho_core::export::measured::{
-            capture::{CaptureOperation, CapturePlan},
-            measure::validate_measurement,
+            capture::CaptureOperation, measure::validate_measurement,
         };
         // A pending pre/post check or restore must share the operation's
         // deadline, just like the font probe and screenshot themselves.
@@ -1883,8 +1905,11 @@ mod tests {
             (2, 3), // Default background capture never answers after the probe.
         ] {
             let (deck, measured) = export_executor_raster_fixture();
-            let plan =
-                CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+            let plan = peitho_core::export::measured::test_support::capture_plan(
+                validate_measurement(&deck, &measured).unwrap(),
+                1.0,
+            )
+            .unwrap();
             let mut steps = export_executor_start_steps();
             let mut expected = None;
             for (index, operation) in plan.operations().enumerate() {
@@ -1938,14 +1963,17 @@ mod tests {
     #[test]
     fn export_executor_empty_background_reports_canvas_error_before_screenshot() {
         use peitho_core::export::measured::{
-            capture::{CaptureOperation, CapturePlan},
+            capture::CaptureOperation,
             measure::{validate_measurement, InvalidMeasurement},
         };
         for (width, height) in [(960, 540), (1280, 0)] {
             let deck = export_executor_test_deck();
             let measured = export_executor_test_measurement();
-            let plan =
-                CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+            let plan = peitho_core::export::measured::test_support::capture_plan(
+                validate_measurement(&deck, &measured).unwrap(),
+                1.0,
+            )
+            .unwrap();
             let mut steps = export_executor_start_steps();
             for operation in plan.operations() {
                 if let CaptureOperation::Background(background) = operation {
@@ -1991,12 +2019,15 @@ mod tests {
     #[test]
     fn export_executor_fixture_has_one_probe_and_one_background() {
         use peitho_core::export::measured::{
-            capture::{CaptureOperation, CapturePlan},
-            measure::validate_measurement,
+            capture::CaptureOperation, measure::validate_measurement,
         };
         let deck = export_executor_test_deck();
         let measured = export_executor_test_measurement();
-        let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 2.0).unwrap();
+        let plan = peitho_core::export::measured::test_support::capture_plan(
+            validate_measurement(&deck, &measured).unwrap(),
+            2.0,
+        )
+        .unwrap();
         let phases = plan
             .operations()
             .map(|operation| match operation {
@@ -2007,7 +2038,11 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(phases, ["probe", "background"]);
         let (deck, measured) = export_executor_raster_fixture();
-        let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 2.0).unwrap();
+        let plan = peitho_core::export::measured::test_support::capture_plan(
+            validate_measurement(&deck, &measured).unwrap(),
+            2.0,
+        )
+        .unwrap();
         let phases = plan
             .operations()
             .map(|operation| match operation {
@@ -2032,7 +2067,7 @@ mod tests {
     #[test]
     fn export_executor_prefixes_locations_once_and_keeps_plan_error_sources() {
         use peitho_core::export::measured::{
-            capture::{CaptureOperation, CapturePlan},
+            capture::CaptureOperation,
             measure::{validate_measurement, InvalidMeasurement, MeasurementLocation},
         };
         for failure in [
@@ -2055,8 +2090,11 @@ mod tests {
                     export_executor_test_measurement(),
                 )
             };
-            let plan =
-                CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 2.0).unwrap();
+            let plan = peitho_core::export::measured::test_support::capture_plan(
+                validate_measurement(&deck, &measured).unwrap(),
+                2.0,
+            )
+            .unwrap();
             let mut steps = export_executor_start_steps();
             for operation in plan.operations() {
                 steps.push(export_status_step(

@@ -44,7 +44,8 @@ impl KeyxDiagnostic {
                     kind: Box::new(fact.kind),
                 })
             }
-            DiagnosticKind::NetworkIdleTimeout { .. }
+            DiagnosticKind::UnconfirmedWebfontFamily { .. }
+            | DiagnosticKind::NetworkIdleTimeout { .. }
             | DiagnosticKind::ListLevelClamped { .. }
             | DiagnosticKind::UnfilledSlot { .. }
             | DiagnosticKind::RasterizedFragment { .. }

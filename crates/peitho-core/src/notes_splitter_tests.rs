@@ -6,8 +6,7 @@ use std::io::{Cursor, Read};
 
 use peitho_core::{
     export::measured::{
-        capture::CapturePlan, measure::validate_measurement, test_support::CapturePlanTestExt,
-        ImageBytes,
+        measure::validate_measurement, test_support::CapturePlanTestExt, ImageBytes,
     },
     pptx,
 };
@@ -66,7 +65,10 @@ fn shared_note_paragraphs_match_real_powerpoint_emission() -> Result<(), Box<dyn
             let source = format!("# splitter\n\n<!--{body}-->\n");
             let deck = m::render(&source);
             let measurement = m::measurement(vec![m::page("splitter", 0, vec![], vec![])]);
-            let plan = CapturePlan::new(validate_measurement(&deck, &measurement)?, 1.0)?;
+            let plan = peitho_core::export::measured::test_support::capture_plan(
+                validate_measurement(&deck, &measurement)?,
+                1.0,
+            )?;
             let mut results = m::capture_results(&plan);
             for background in results.backgrounds.values_mut() {
                 background.diagnostics.clear();

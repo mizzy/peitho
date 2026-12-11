@@ -188,6 +188,7 @@ fn export_plan_dump() {
         |imports| core(peitho_core::render_export_measure_document(imports)),
     )
     .unwrap();
+    let font_files = read_export_fonts(&out);
     let profile = tempfile::tempdir().unwrap();
     let url = file_url(&out.join("index.html")).unwrap();
     run_chrome_cdp_with_timeout(
@@ -201,6 +202,7 @@ fn export_plan_dump() {
                 &url,
                 &artifacts,
                 ExportCaptureOptions {
+                    font_files,
                     kind: MeasuredExportKind::PowerPoint,
                     readiness_deadline: deadline,
                     operation_timeout: CHROME_ONE_SHOT_TIMEOUT,
@@ -209,7 +211,7 @@ fn export_plan_dump() {
                 |json| fs::write(out.join("measurement.json"), json).into_diagnostic(),
                 |_, captured| {
                     let font_json = |font: &ResolvedFont| {
-                        serde_json::json!({"family": font.family.as_str(), "custom": font.custom})
+                        serde_json::json!({"family": font.family().as_str(), "custom": font.is_custom()})
                     };
                     let mut fonts = BTreeMap::new();
                     let mut record_font = |font: &FontResolution| {
@@ -904,6 +906,165 @@ fn assert_region(
     );
 }
 
+fn webfont_family_fixture() -> tempfile::TempDir {
+    let source = tempfile::tempdir().unwrap();
+    fs::create_dir(source.path().join("fonts")).unwrap();
+    let bytes = peitho_core::export::measured::test_support::tiny_true_type_font();
+    assert!(bytes.len() < 2048, "the A-and-space fixture stays small");
+    fs::write(source.path().join("fonts/fixture.bin"), bytes).unwrap();
+    fs::write(source.path().join("layout.html"),r#"<section class="slide"><h1><slot name="title" accepts="inline" arity="1"></slot></h1><div><slot name="body" accepts="blocks" arity="1..*"></slot></div></section>"#).unwrap();
+    fs::write(source.path().join("theme.css"),r#"@font-face { font-family:'Peitho Export Fixture';src:url('fonts/fixture.bin') format('truetype');font-weight:400 700; } .peitho-slide {width:1280px;height:720px;box-sizing:border-box;padding:80px;background:white;color:black;font:400 32px/1.5 'Peitho Export Fixture';} h1 {font-weight:400;}"#).unwrap();
+    fs::write(
+        source.path().join("deck.md"),
+        "---\nlayouts: layout.html\ncss: theme.css\n---\n<!-- {\"key\":\"font-first\"} -->\n# A\n\nA **A**\n\n---\n<!-- {\"key\":\"font-second\"} -->\n# A\n\nA **A**\n",
+    )
+    .unwrap();
+    source
+}
+
+#[test]
+fn webfont_family_fixture_builds_with_distinct_slide_keys() {
+    let source = webfont_family_fixture();
+    let artifacts = build_artifacts(&source.path().join("deck.md")).unwrap();
+    assert_eq!(
+        artifacts
+            .rendered
+            .slides()
+            .iter()
+            .map(|slide| slide.key().as_str())
+            .collect::<Vec<_>>(),
+        ["font-first", "font-second"]
+    );
+}
+
+#[test]
+#[ignore = "requires real Chrome; verifies font-file family correction in both editable exports"]
+fn webfont_family_real_chrome_both_emitters() {
+    use peitho_core::export::measured::{
+        capture::DiagnosticKind, test_support::PlannedCaptureTestExt, ImageBytes,
+    };
+    let chrome = chrome_test_util::test_chrome_path().expect("real Chrome is required");
+    let source = webfont_family_fixture();
+    let artifacts = build_artifacts(&source.path().join("deck.md")).unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    write_export_workspace(
+        &test_output_root(workspace.path(), &artifacts),
+        &artifacts,
+        "export-measure.html",
+        |imports| core(peitho_core::render_export_measure_document(imports)),
+    )
+    .unwrap();
+    let font_files = read_export_fonts(workspace.path());
+    let url = file_url(&workspace.path().join("export-measure.html")).unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    run_chrome_cdp_with_timeout(
+        &chrome,
+        KeptWorkspace::for_test(profile.path()),
+        CHROME_ONE_SHOT_TIMEOUT,
+        MeasuredExportKind::PowerPoint.into(),
+        |client, deadline| {
+            with_export_capture(
+                client,
+                &url,
+                &artifacts,
+                ExportCaptureOptions {
+                    font_files,
+                    kind: MeasuredExportKind::PowerPoint,
+                    readiness_deadline: deadline,
+                    operation_timeout: CHROME_ONE_SHOT_TIMEOUT,
+                    background_mode: cdp::BackgroundCaptureMode::ProbeThenCapture,
+                },
+                |_| Ok(()),
+                |_, captured| {
+                    let is_fixture_family = |family: &str| {
+                        family.trim_matches(['\'', '"']) == "Peitho Export Fixture"
+                    };
+                    let mut variants = std::collections::BTreeSet::new();
+                    for (probe, report) in captured.probe_reports() {
+                        if !is_fixture_family(&probe.id.css_family) {
+                            continue;
+                        }
+                        let font = report
+                            .fonts
+                            .iter()
+                            .find(|usage| usage.font.family == "Peitho Export Fixture Thin"
+                                && usage.glyph_count > 0)
+                            .expect("the fixture family must draw this probe");
+                        assert!(font.font.custom, "Chrome must accept the synthesized font");
+                        assert!(
+                            report.fonts.iter().filter(|usage| usage.font.family != font.font.family)
+                                .all(|usage| usage.glyph_count < font.glyph_count),
+                            "the fixture must win every fixture-family probe without a glyph-count tie: {probe:?} {report:?}"
+                        );
+                        variants.insert(probe.id.variant.bold);
+                    }
+                    assert_eq!(variants, std::collections::BTreeSet::from([false, true]));
+                    assert!(!captured.diagnostics().iter().any(|diagnostic| matches!(
+                        &diagnostic.kind,
+                        DiagnosticKind::FontFallback { css_family, .. }
+                            | DiagnosticKind::FontVariant { css_family, .. }
+                            if is_fixture_family(css_family)
+                    )), "every fixture-family probe must select the fixture");
+                    let images = ImageBytes::load(captured, |src| {
+                        read_export_asset(workspace.path(), &artifacts.image_assets, src)
+                    })
+                    .unwrap();
+                    let pptx = peitho_core::pptx::build(&images).unwrap();
+                    let keyx = peitho_core::keyx::build(&images).unwrap();
+                    assert!(!pptx.diagnostics.iter().any(|d| matches!(
+                        &d.kind,
+                        DiagnosticKind::UnconfirmedWebfontFamily { family, .. }
+                            if matches!(family.as_str(), "Peitho Export Fixture" | "Peitho Export Fixture Thin")
+                    )));
+                    let plain = LabelStyle::PLAIN;
+                    let pptx_lines = pptx
+                        .diagnostics
+                        .iter()
+                        .map(|d| peitho::labels::render_pptx_diagnostic(d, plain))
+                        .collect::<Vec<_>>();
+                    let keyx_lines = keyx
+                        .diagnostics
+                        .iter()
+                        .map(|d| peitho::labels::render_keyx_diagnostic(d, plain))
+                        .collect::<Vec<_>>();
+                    for lines in [&pptx_lines, &keyx_lines] {
+                        assert_eq!(
+                            lines
+                                .iter()
+                                .filter(|line| line
+                                    .contains("font \"Peitho Export Fixture\" is not embedded"))
+                                .count(),
+                            1
+                        );
+                        assert!(!lines.iter().any(|line| line.contains("Peitho Export Fixture")
+                            && line.contains("keeps Chrome's")));
+                    }
+                    for bytes in [&pptx.bytes, &keyx.bytes] {
+                        let mut zip = zip::ZipArchive::new(io::Cursor::new(bytes)).unwrap();
+                        let mut text = String::new();
+                        for i in 0..zip.len() {
+                            let mut part = zip.by_index(i).unwrap();
+                            if part.name().ends_with(".xml") || part.name().ends_with(".json") {
+                                part.read_to_string(&mut text).unwrap();
+                            }
+                        }
+                        assert!(text.contains("Peitho Export Fixture"));
+                        assert!(!text.contains("Peitho Export Fixture Thin"));
+                        assert!(
+                            text.contains("b=\"1\"")
+                                || text.contains("\"bold\":true")
+                                || text.contains("\"bold\": true")
+                        );
+                    }
+                    Ok(())
+                },
+            )
+            .map(|_| ())
+        },
+    )
+    .unwrap();
+}
+
 #[derive(serde::Deserialize)]
 struct GeometryClip {
     clip: ExportTestClip,
@@ -911,7 +1072,7 @@ struct GeometryClip {
 
 pub(super) fn run_capture_plan() {
     use peitho_core::export::measured::{
-        capture::{CapturePlan, DiagnosticKind},
+        capture::DiagnosticKind,
         measure::{validate_measurement, ExportMeasurement, FontResolvedContent},
     };
     let Some(chrome) = chrome_test_util::test_chrome_path() else {
@@ -958,7 +1119,7 @@ pub(super) fn run_capture_plan() {
         for (actual,expected) in [(number.rect.x,1109.0),(number.rect.y,657.0),(number.rect.w,58.0),(number.rect.h,28.0)] {
             assert!((actual-expected).abs()<0.02,"page-number content geometry: {actual} vs {expected}");
         }
-        let plan = CapturePlan::new(validate_measurement(&artifacts.rendered, &measured).map_err(cdp::measurement_error)?, device_scale).map_err(cdp::measurement_error)?;
+        let plan = peitho_core::export::measured::test_support::capture_plan(validate_measurement(&artifacts.rendered, &measured).map_err(cdp::measurement_error)?, device_scale).map_err(cdp::measurement_error)?;
         let captured = cdp::execute_export_capture(client, plan, CHROME_ONE_SHOT_TIMEOUT, cdp::BackgroundCaptureMode::ProbeThenCapture)?;
         assert_eq!(captured.images().backgrounds().len(), measured.pages.len());
         assert_eq!(captured.images().rasters().len(), 1);
@@ -971,11 +1132,11 @@ pub(super) fn run_capture_plan() {
         let title = captured.measurement().pages().next().unwrap().slots().next().unwrap().fragments().next().unwrap();
         let FontResolvedContent::Text(text) = title.content() else { panic!("title is text") };
         let font = text.paragraphs().next().unwrap().runs().next().unwrap().font();
-        assert_eq!(font.latin.family.as_str(), "Playfair Display");
-        assert!(font.latin.custom, "font used through fallback preserves custom");
+        assert_eq!(font.latin.family().as_str(), "Playfair Display");
+        assert!(font.latin.is_custom(), "font used through fallback preserves custom");
         let japanese = font.east_asian.as_ref().expect("Japanese uses a separate probe");
-        assert_ne!(japanese.family, font.latin.family);
-        assert!(!japanese.custom);
+        assert_ne!(japanese.family(), font.latin.family());
+        assert!(!japanese.is_custom());
         assert!(captured.diagnostics().iter().any(|d| matches!(d.kind, DiagnosticKind::RasterizedFragment { .. })));
         assert!(captured.diagnostics().iter().any(|d| matches!(d.kind, DiagnosticKind::Decoration {..})));
         assert!(captured.diagnostics().iter().any(|d| matches!(&d.kind, DiagnosticKind::CustomFont {family} if family == "Playfair Display")));
@@ -989,7 +1150,7 @@ pub(super) fn run_capture_plan() {
 // missing file is intentional and needs neither a server nor network access.
 pub(super) fn run_unloadable_font_probe() {
     use peitho_core::export::measured::{
-        capture::{CapturePlan, FontScript},
+        capture::FontScript,
         measure::{validate_measurement, ExportMeasurement, FontResolvedContent},
     };
     let Some(chrome) = chrome_test_util::test_chrome_path() else {
@@ -1063,7 +1224,7 @@ pub(super) fn run_unloadable_font_probe() {
             assert_ne!(setup["locale"], "auto", "{setup}");
             let json: String = cdp::measure_export(tracking.wait_for_idle(cdp::export_operation_deadline(CHROME_ONE_SHOT_TIMEOUT))?, cdp::export_operation_deadline(CHROME_ONE_SHOT_TIMEOUT))?;
             let measured: ExportMeasurement = serde_json::from_str(&json).into_diagnostic()?;
-            let plan = CapturePlan::new(validate_measurement(&artifacts.rendered, &measured).map_err(cdp::measurement_error)?, device_scale).map_err(cdp::measurement_error)?;
+            let plan = peitho_core::export::measured::test_support::capture_plan(validate_measurement(&artifacts.rendered, &measured).map_err(cdp::measurement_error)?, device_scale).map_err(cdp::measurement_error)?;
             client.dom_enable(deadline)?;
             client.css_enable(deadline)?;
             let root = client.dom_document(deadline)?;
@@ -1096,8 +1257,8 @@ pub(super) fn run_unloadable_font_probe() {
             let FontResolvedContent::Text(text) = title.content() else { panic!("title is text") };
             let resolution = text.paragraphs().next().unwrap().runs().next().unwrap().font();
             for actual in std::iter::once(&resolution.latin).chain(resolution.east_asian.iter()) {
-                assert!(!actual.custom, "the failed face must resolve to a system fallback");
-                assert_ne!(actual.family.as_str(), "Unloadable Probe");
+                assert!(!actual.is_custom(), "the failed face must resolve to a system fallback");
+                assert_ne!(actual.family().as_str(), "Unloadable Probe");
             }
         }
         Ok(())

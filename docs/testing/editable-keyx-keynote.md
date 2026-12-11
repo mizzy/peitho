@@ -30,7 +30,7 @@ rerunning. The acceptance tooling (`scripts/keyx-acceptance/`) and shared
 files that also affect the export (`render.rs`, `labels.rs`) are deliberately
 outside the hash; use judgement there.
 
-Exporter source hash: `sha256:0b3d258d093d9f31830b078b51c6716ca9159315a5b71af1c8c6c4367c568f38`
+Exporter source hash: `sha256:ea290defc63a6e372a21946e08690885632fb3d2808b3735b029189f2145b156`
 
 (When pasting command output into this file, indent it or leave that line out:
 the test requires exactly one such line.)
@@ -135,31 +135,41 @@ rewritten; add to it when the exporter gains something a recipient can see.
 
 ## Record of the last run
 
-- Date: 2026-12-11. Operator: Claude Code through the scripts in
+- Date: 2026-12-11 (a second run on that day, for Issue #910). Operator: Claude Code through the scripts in
   `scripts/keyx-acceptance/`, with nobody at the machine.
 - **The acceptance is incomplete.** The link clicks of check 10 need a
   person and were not done in this run (see the row of check 10). By the
-  author's instruction (2026-12-11) the hash was written with that item open;
+  author's instruction for this run (2026-12-11) the hash was written with
+  that item open;
   Issue #908 tracks it.
 - macOS 27.2.1, Keynote 16.0 (Keynote Creator Studio), Japanese interface.
   The fonts Inter and JetBrains Mono are not installed on this machine.
-- Sources: branch `export-measured` at commit `98ea1d5`: Issue #870 (a
-  fragment whose paragraphs are not stacked becomes a picture), Issue #889
-  (content under an empty `clip-path` is hidden), Issue #859 (the capture
-  sheet is a static element of the measurement document) and Issue #852 (the
-  shared pipeline moved to `export::measured`). Exporter source hash at the
-  run: `0b3d258d093d9f31830b078b51c6716ca9159315a5b71af1c8c6c4367c568f38`.
+  Google's variable Noto Sans JP (`NotoSansJP[wght].ttf`) was installed for
+  the variable-font check in the last row, before the stages ran; no
+  checklist deck uses it.
+- Sources: branch `issue-910-font-family-name` at commit `61aeab1`: Issue
+  #910 (a variable webfont is written under the family name of its `name`
+  table instead of the instance name Chrome reports; static webfonts and
+  installed fonts keep Chrome's name). Exporter source hash at the run:
+  `ea290defc63a6e372a21946e08690885632fb3d2808b3735b029189f2145b156`.
 - How the results below were established. Every stage was run on packages
   exported from these sources. The 25 packages have the same SHA-256 as the
   packages of the 2026-12-10 run, in which every image and log was looked
-  at. `cmp` against the files kept from that run found no difference in any
-  of the 101 comparison images, the 101 Keynote slide images behind them,
-  the 291 images the other stages exported, and the eight stage logs; the
-  open status and Keynote's warnings per package are the same. The rows of
-  the table are therefore the results of that viewing, confirmed for this
-  run by byte comparison, not by viewing the same images again. What was
-  viewed in this run is the two decks added for the changed behaviour (last
-  two rows).
+  at. `cmp` against the files kept from the previous run (the first run of
+  2026-12-11, itself confirmed against the 2026-12-10 files in the same
+  way) found no difference in any of the 101 comparison images, the 101
+  Keynote slide images behind them, the images the other stages exported,
+  and the eight stage logs; the open status and Keynote's warnings per
+  package are the same. (`compare` for `code-box` exited 4 once because
+  Keynote was not the active application; run again alone it exited 3 as
+  before.) The per-package check logs differ from the previous run's only
+  by one added line, "note: the empty Warnings panel that was showing
+  before the run could not be reopened without a document". The rows of
+  the table are therefore the results of the 2026-12-10 viewing, confirmed
+  for this run by byte comparison, not by viewing the same images again.
+  The two hand-written decks of the previous run were exported and compared
+  again: same package hashes, same images. What was viewed in this run is
+  the variable-font check (last row).
 
 Packages (SHA-256; a deck whose final and steps packages are equal has no
 reveal steps):
@@ -217,6 +227,7 @@ slot" for layout slots no slide uses.
 | 13 | `codebox`: shapes read, the titled block's box moved down 120 pt, images viewed | each code slide has one shape for the box (851 × 24), with and without a title; the moved box left its code text and title in place; both boxes have rounded corners |
 | 2 (Issue #889) | a hand-written two-slide deck whose theme hides the title with `position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%)` (`extra-hidden-heading.keyx`, SHA-256 `357c38958f46d27b743916d84e81da711127cfcd549b1820eaa79a2de6c93927`), exported, opened with `scripts/keyx-keynote-check.sh compare`, both comparisons viewed | the export printed "content is hidden by the layout's CSS and was not exported" for both titles. Neither the browser nor Keynote shows a title; the paragraph and the two list items are at the same place in both. Keynote reports the title placeholder as not showing. Keynote's only warning was the missing font Inter; its bullets are smaller (substitute font, as above) |
 | 2 (Issue #870) | a hand-written deck whose list items are `display: flex` with two paragraphs each (`extra-side-by-side.keyx`, SHA-256 `50bfab4d271bfdf6ff417c09bfe018385ecc6122def2c75bb320195569725482`), same procedure | the export, which failed before the change, printed "content was exported as an image because its paragraphs are not vertically stacked in source order". The list is one picture and looks the same as in the browser: two rows, left and right paragraph side by side |
+| 2 (Issue #910) | a 126-slide Japanese deck that is not in this repository, whose theme loads Google's variable Noto Sans JP as a webfont; exported with the released 1.53.1 and from these sources, both packages opened in Keynote with the font installed, slide images compared | 1.53.1 named the font "Noto Sans JP Thin"; from these sources all 27 presets name "Noto Sans JP". With the package from these sources Keynote drew headings in the bold and body text in the regular weight of Noto Sans JP. Keynote also resolved the old name to those weights with this font file: 4 of the 126 slide images differ between the two packages. A document opened immediately after the font was installed still showed a substitute; one opened about a minute later drew the font |
 
 Differences from the browser that were seen, with their cause:
 
@@ -231,8 +242,8 @@ Differences from the browser that were seen, with their cause:
   conversion to sRGB.
 
 Nothing was done by hand in Keynote's interface; every edit went through
-Keynote's scripting interface. Keynote versions other than 16.0 and machines with the decks'
-fonts installed were not tried.
+Keynote's scripting interface. Keynote versions other than 16.0 and a machine with Inter and
+JetBrains Mono installed were not tried.
 
 ## Development measurements
 

@@ -21,7 +21,7 @@ use {
         links::{classify_link, LinkTarget},
         ExportImageKind, TEXT_END_TOLERANCE_PX,
     },
-    crate::export::measured::design::{BulletStart, Typeface},
+    crate::export::measured::design::BulletStart,
 };
 
 /// The sole page-position authority for the private document and its validator.
@@ -1010,12 +1010,7 @@ pub struct FontResolution {
     pub east_asian: Option<ResolvedFont>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct ResolvedFont {
-    /// Non-empty XML-safe actual family name, never a leading `+` theme reference.
-    pub family: Typeface,
-    pub custom: bool,
-}
+pub use super::font_names::ResolvedFont;
 
 /// Only fragment locations have an IR source line; unknown fragment ids have none.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -3693,10 +3688,10 @@ mod tests {
         };
         let resolution = |css: &str| FontResolution {
             css_family: css.into(),
-            latin: ResolvedFont {
-                family: Typeface::new(format!("Resolved {css}")).unwrap(),
-                custom: false,
-            },
+            latin: crate::export::measured::test_support::resolved_font(
+                &format!("Resolved {css}"),
+                false,
+            ),
             east_asian: None,
         };
         let title = resolution("Title, serif");

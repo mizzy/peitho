@@ -1353,12 +1353,12 @@ fn modal_style<'a>(
 
 fn font_pair(font: &FontResolution) -> FontPair {
     FontPair {
-        latin: font.latin.family.clone(),
+        latin: font.latin.family().clone(),
         east_asian: font
             .east_asian
             .as_ref()
             .unwrap_or(&font.latin)
-            .family
+            .family()
             .clone(),
     }
 }
@@ -2817,12 +2817,12 @@ fn root_font_diagnostics(
     for page in capture.measurement().pages() {
         let font = page.root_style().font();
         for font in std::iter::once(&font.latin).chain(&font.east_asian) {
-            if font.family != root.fonts.latin && font.family != root.fonts.east_asian {
+            if *font.family() != root.fonts.latin && *font.family() != root.fonts.east_asian {
                 continue;
             }
-            let family = font.family.as_str();
+            let family = font.family().as_str();
             let location = || MeasurementLocation::page(page.slide().key().as_str(), page.step());
-            if font.custom {
+            if font.is_custom() {
                 diagnostics.push(CaptureDiagnostic {
                     location: location(),
                     kind: DiagnosticKind::CustomFont {

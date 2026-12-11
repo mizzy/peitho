@@ -793,8 +793,18 @@ note: slide 'links' step 0, slot 'body', fragment 'body:0' at source line 12: li
 Relative links, fragment-only links, and links with a scheme PowerPoint does
 not support stay styled text without a hyperlink.
 
-Fonts are not embedded. Peitho writes the family Chrome actually drew, and
-warns for every web font the theme loads with `@font-face`:
+Fonts are not embedded. Peitho starts with the font Chrome actually drew and
+checks webfonts against the deck's copied font files. Only a **variable webfont**
+can have its family corrected from the file's own metadata, removing a default
+instance name such as `Noto Sans JP Thin` to write `Noto Sans JP`.
+Matching static webfonts keep Chrome's name without a note: `Inter SemiBold`
+names a weight and must stay `Inter SemiBold`.
+If no readable file matches, a variable font cannot establish a family, or
+matching files disagree, Peitho keeps Chrome's name and prints a `note:` once
+for that family. This includes fonts loaded only from a data or network URL
+with no matching readable file in the output. Confirmed unchanged names add no note.
+Installed fonts keep their reported names. Peitho still warns for every web
+font the theme loads with `@font-face`, using the corrected family:
 
 ```text
 warning: slide 'intro' step 0, slot 'title', fragment 'title:0' at source line 1: font "Inter" is not embedded; recipients without it will see substitution and different line breaks
@@ -943,7 +953,13 @@ Three things stop the export with an error that names the slide and fragment:
   U+2029, U+000B, U+000C, U+0085); remove it from the Markdown. Ordinary line
   breaks are not affected.
 
-Fonts are not embedded. A Keynote text style has one font, so when the theme
+Fonts are not embedded. Keynote uses the same variable webfont family correction
+as [PowerPoint](#editable-powerpoint): names are confirmed from the deck's
+copied fonts, and an unconfirmed family keeps Chrome's name with a `note:`.
+Matching static webfonts keep their reported names, including weight-specific
+families such as `Inter SemiBold`, without a note. Confirmed unchanged variable
+fonts add no note, and installed fonts are untouched.
+A Keynote text style has one font, so when the theme
 pairs a Latin font with a different East Asian one, the export writes the
 East Asian font on the East Asian stretches of the text and the Latin font on
 the rest. Punctuation and symbols that are not East Asian characters

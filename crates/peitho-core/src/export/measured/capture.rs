@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use super::{
+    font_names::{FontNameFacts, FontNameReason, ReportedFont},
     links::PlainTextReason,
     measure::{
         fragment_location, ExportCanvas, FontResolution, FontResolvedMeasurement,
@@ -287,7 +288,7 @@ pub struct FontProbe {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FontUsage {
-    pub font: ResolvedFont,
+    pub font: ReportedFont,
     pub glyph_count: u64,
 }
 
@@ -349,6 +350,10 @@ impl From<PreMeasurementDiagnostic> for CaptureDiagnostic {
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DiagnosticKind {
+    UnconfirmedWebfontFamily {
+        family: String,
+        reason: FontNameReason,
+    },
     NetworkIdleTimeout {
         budget: std::time::Duration,
         in_flight_urls: Vec<String>,
@@ -417,7 +422,8 @@ pub struct CaptureDiagnostic {
 impl CaptureDiagnostic {
     pub fn severity(&self) -> DiagnosticSeverity {
         match self.kind {
-            DiagnosticKind::NetworkIdleTimeout { .. }
+            DiagnosticKind::UnconfirmedWebfontFamily { .. }
+            | DiagnosticKind::NetworkIdleTimeout { .. }
             | DiagnosticKind::RasterizedFragment { .. }
             | DiagnosticKind::RasterizedSlot { .. }
             | DiagnosticKind::HiddenFragment
@@ -666,6 +672,7 @@ impl<E: std::error::Error + 'static> std::error::Error for CaptureExecutionError
 /// ```
 #[derive(Debug)]
 pub struct CapturePlan<'a> {
+    font_names: FontNameFacts,
     measurement: ValidatedMeasurement<'a, RasterKey, BackgroundKey>,
     probes: Vec<FontProbe>,
     rasters: Vec<RasterCapture>,
@@ -689,6 +696,7 @@ impl<'a> CapturePlan<'a> {
     pub fn new(
         measurement: ValidatedMeasurement<'a>,
         device_scale: f64,
+        read_fonts: impl FnOnce() -> Vec<(std::path::PathBuf, Vec<u8>)>,
     ) -> Result<Self, InvalidMeasurement> {
         if !device_scale.is_finite() || device_scale <= 0.0 || device_scale.fract() != 0.0 {
             return Err(MeasurementLocation::Deck
@@ -846,6 +854,7 @@ impl<'a> CapturePlan<'a> {
             }
         }
         Ok(Self {
+            font_names: FontNameFacts::from_files(read_fonts()),
             measurement,
             probes,
             rasters,
@@ -924,6 +933,7 @@ impl<'a> CapturePlan<'a> {
             &self.measurement,
             &self.probes,
             &results.fonts,
+            &self.font_names,
             &mut diagnostics,
         )?;
         let canvas = self.measurement.canvas();
@@ -1157,32 +1167,59 @@ fn resolve_fonts(
     measurement: &ValidatedMeasurement<'_, RasterKey, BackgroundKey>,
     probes: &[FontProbe],
     reports: &FontProbeResults,
+    facts: &FontNameFacts,
     diagnostics: &mut Vec<CaptureDiagnostic>,
 ) -> Result<Vec<FontResolution>, InvalidMeasurement> {
     let mut coverage = BTreeMap::<(&str, FontScript), BTreeMap<String, FontCoverage>>::new();
     let mut resolved = Vec::new();
     for probe in probes {
         let location = &probe.id.location;
-        let mut usage = reports[&probe.id]
+        let usage = reports[&probe.id]
             .fonts
             .iter()
             .filter(|usage| usage.glyph_count > 0)
-            .collect::<Vec<_>>();
-        // Counts describe platform fonts, not combined families. Keep every
-        // reported font (and its custom flag) when listing fallback glyphs.
+            .map(|usage| {
+                let (font, reason) = facts.resolve(&usage.font).map_err(|error| {
+                    location.error(format!("invalid actual font family: {error}"))
+                })?;
+                if let Some(reason) = reason {
+                    diagnostics.push(CaptureDiagnostic {
+                        location: location.clone(),
+                        kind: DiagnosticKind::UnconfirmedWebfontFamily {
+                            family: font.family().as_str().into(),
+                            reason,
+                        },
+                    });
+                }
+                Ok((font, usage.glyph_count))
+            })
+            .collect::<Result<Vec<_>, InvalidMeasurement>>()?;
+        // Corrected custom aliases can collapse to one family. Installed and
+        // custom reports retain their distinct platform-font identities.
+        let mut families = BTreeMap::<(String, bool), (ResolvedFont, u64)>::new();
+        for (font, count) in usage {
+            match families.entry((font.family().as_str().to_owned(), font.is_custom())) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert((font, count));
+                }
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    let (_, glyphs) = entry.get_mut();
+                    *glyphs = glyphs
+                        .checked_add(count)
+                        .ok_or_else(|| location.error("resolved font glyph count exceeds u64"))?;
+                }
+            }
+        }
+        let mut usage = families.into_values().collect::<Vec<_>>();
         // Within a probe, Chrome's glyph counts are all we have: it does not
         // map fonts to characters, so we cannot reweight this distinct probe
         // text by each character's occurrences in the deck.
         usage.sort_by(|a, b| {
-            b.glyph_count
-                .cmp(&a.glyph_count)
-                .then_with(|| a.font.family.as_str().cmp(b.font.family.as_str()))
-                .then_with(|| b.font.custom.cmp(&a.font.custom))
+            b.1.cmp(&a.1)
+                .then_with(|| a.0.family().as_str().cmp(b.0.family().as_str()))
+                .then_with(|| b.0.is_custom().cmp(&a.0.is_custom()))
         });
-        let fonts = usage
-            .into_iter()
-            .map(|usage| usage.font.clone())
-            .collect::<Vec<_>>();
+        let fonts = usage.into_iter().map(|(font, _)| font).collect::<Vec<_>>();
         let Some(font) = fonts.first() else {
             return Err(location.error(format!(
                 "font probe {:?} {:?} {} reported no drawn glyphs",
@@ -1206,7 +1243,7 @@ fn resolve_fonts(
         let family = coverage
             .entry((probe.id.css_family.as_str(), probe.id.script))
             .or_default()
-            .entry(font.family.as_str().to_owned())
+            .entry(font.family().as_str().to_owned())
             .or_insert_with(|| FontCoverage {
                 character_count: 0,
                 least_styled: style,
@@ -1216,7 +1253,7 @@ fn resolve_fonts(
         // Count deck occurrences, rather than distinct probe characters.
         family.character_count += probe.character_count;
         family.least_styled = family.least_styled.min(style);
-        family.font.custom |= font.custom;
+        family.font.merge_provenance(font);
         resolved.push((probe, font.clone()));
     }
     let selected = coverage
@@ -1236,7 +1273,7 @@ fn resolve_fonts(
                                 std::cmp::Ordering::Equal
                             }
                         })
-                        .then_with(|| b.font.family.as_str().cmp(a.font.family.as_str()))
+                        .then_with(|| b.font.family().as_str().cmp(a.font.family().as_str()))
                 })
                 .expect("each script has a resolved probe");
             (key, family.font)
@@ -1244,7 +1281,7 @@ fn resolve_fonts(
         .collect::<BTreeMap<_, _>>();
     for (probe, actual) in resolved {
         let chosen = &selected[&(probe.id.css_family.as_str(), probe.id.script)];
-        if probe.character_count > 0 && actual.family != chosen.family {
+        if probe.character_count > 0 && actual.family() != chosen.family() {
             diagnostics.push(CaptureDiagnostic {
                 location: probe.id.location.clone(),
                 kind: DiagnosticKind::FontVariant {
@@ -1279,8 +1316,8 @@ fn resolve_fonts(
                 if matches!(location, MeasurementLocation::Page { .. }) {
                     continue;
                 }
-                let family = font.family.as_str();
-                if font.custom {
+                let family = font.family().as_str();
+                if font.is_custom() {
                     diagnostics.push(CaptureDiagnostic {
                         location: location.clone(),
                         kind: DiagnosticKind::CustomFont {
@@ -1339,6 +1376,7 @@ pub(super) fn deduplicate_diagnostics(diagnostics: &mut Vec<CaptureDiagnostic>) 
     // of a logical location; the retained diagnostic keeps its original context.
     #[derive(PartialEq, Eq, PartialOrd, Ord)]
     enum Key<'a> {
+        UnconfirmedWebfontFamily(&'a str),
         CustomFont(&'a str),
         PrivateSystemFont(&'a str),
         UnfilledSlot(&'a str, &'a str),
@@ -1354,6 +1392,9 @@ pub(super) fn deduplicate_diagnostics(diagnostics: &mut Vec<CaptureDiagnostic>) 
             .map(|(index, diagnostic)| {
                 let location = || LogicalLocation::from(&diagnostic.location);
                 let key = match &diagnostic.kind {
+                    DiagnosticKind::UnconfirmedWebfontFamily { family, .. } => {
+                        Key::UnconfirmedWebfontFamily(family)
+                    }
                     DiagnosticKind::CustomFont { family } => Key::CustomFont(family),
                     DiagnosticKind::PrivateSystemFont { family } => Key::PrivateSystemFont(family),
                     DiagnosticKind::UnfilledSlot { layout, slot } => {
@@ -1468,10 +1509,7 @@ mod tests {
 
     #[test]
     fn font_and_missing_number_duplicates_keep_first_occurrence_and_stream_order() {
-        let font = |name| ResolvedFont {
-            family: crate::export::measured::design::Typeface::new(name).unwrap(),
-            custom: false,
-        };
+        let font = |name| crate::export::measured::test_support::resolved_font(name, false);
         let kinds = [
             DiagnosticKind::FontFallback {
                 css_family: "Brand, sans-serif".into(),
@@ -1780,7 +1818,7 @@ mod tests {
                     "content":{"kind":"raster","reason":{"kind":"fragment","reason":reason_json}}}]}]}]
             })).unwrap();
             let validated = validate_measurement(&deck, &measurement).unwrap();
-            let plan = super::super::capture::CapturePlan::new(validated, 2.0).unwrap();
+            let plan = crate::export::measured::test_support::capture_plan(validated, 2.0).unwrap();
             let notes = &plan.diagnostics;
             assert_eq!(notes.len(), 1, "{notes:?}");
             assert_eq!(

@@ -266,8 +266,7 @@ mod cli_fixtures;
 fn keyx_checker_uses_layout_picture_slot_and_rejects_other_slot_tags() -> Result<(), Box<dyn Error>>
 {
     use peitho_core::export::measured::{
-        capture::CapturePlan, design::Typeface, measure::validate_measurement,
-        test_support::CapturePlanTestExt, ImageBytes,
+        measure::validate_measurement, test_support::CapturePlanTestExt, ImageBytes,
     };
     use source_support as m;
 
@@ -293,11 +292,14 @@ fn keyx_checker_uses_layout_picture_slot_and_rejects_other_slot_tags() -> Result
         ),
     ]);
     let measured = m::measurement(vec![page]);
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured)?, 1.0)?;
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured)?,
+        1.0,
+    )?;
     let mut results = m::capture_results(&plan);
     for report in results.fonts.values_mut() {
         for font in &mut report.fonts {
-            font.font.family = Typeface::new("Helvetica")?;
+            font.font.family = ("Helvetica").into();
             font.font.custom = false;
         }
     }

@@ -15,29 +15,32 @@ use peitho_core::{
 
 use crate::{
     absolute_path_for_output, build_artifacts, core, diagnostics,
-    export_background_capture_mode_from_env, export_image_error, file_url, read_export_asset,
-    run_chrome_cdp_with_timeout, with_export_capture_error_handler, with_export_workspace,
-    write_shared_assets, BuildArtifacts, ExportCaptureClient, ExportCaptureOptions,
-    ExportDiagnostic, KeptWorkspace, LabelStyle, MeasuredExportKind, OutputFile,
-    CHROME_ONE_SHOT_TIMEOUT,
+    export_background_capture_mode_from_env, export_image_error, file_url, locate_chrome,
+    read_export_asset, run_chrome_cdp_with_timeout, with_export_capture_error_handler,
+    with_export_workspace, write_shared_assets, BuildArtifacts, CdpExportKind, ExportCaptureClient,
+    ExportCaptureOptions, ExportDiagnostic, ExportFontFiles, KeptWorkspace, LabelStyle,
+    MeasuredExportKind, OutputFile, CHROME_ONE_SHOT_TIMEOUT,
 };
 
 pub(super) fn export(input: PathBuf, out: Option<PathBuf>) -> miette::Result<()> {
     export_with(input, out, |artifacts, out| {
         with_export_workspace(
             artifacts,
+            CdpExportKind::Keyx,
             |workspace| {
                 let imports = write_shared_assets(workspace, artifacts)?;
                 let html = core(peitho_core::render_export_measure_document(&imports))?;
                 std::fs::write(workspace.join("export-measure.html"), html).into_diagnostic()
             },
-            |chrome, workspace| {
+            locate_chrome,
+            |chrome, workspace, font_files| {
                 run_chrome_export_with_timeout(
                     chrome,
                     workspace,
                     artifacts,
                     out,
                     CHROME_ONE_SHOT_TIMEOUT,
+                    font_files,
                 )
             },
         )
@@ -68,16 +71,24 @@ fn run_chrome_export_with_timeout(
     artifacts: &BuildArtifacts,
     out: &OutputFile,
     timeout: Duration,
+    font_files: ExportFontFiles,
 ) -> miette::Result<usize> {
-    run_export_with(workspace.path(), artifacts, out, timeout, |capture| {
-        run_chrome_cdp_with_timeout(
-            chrome,
-            workspace,
-            timeout,
-            MeasuredExportKind::Keynote.into(),
-            capture,
-        )
-    })
+    run_export_with(
+        workspace.path(),
+        artifacts,
+        out,
+        timeout,
+        font_files,
+        |capture| {
+            run_chrome_cdp_with_timeout(
+                chrome,
+                workspace,
+                timeout,
+                MeasuredExportKind::Keynote.into(),
+                capture,
+            )
+        },
+    )
 }
 
 fn run_export_with<C: ExportCaptureClient>(
@@ -85,10 +96,12 @@ fn run_export_with<C: ExportCaptureClient>(
     artifacts: &BuildArtifacts,
     out: &OutputFile,
     timeout: Duration,
+    font_files: ExportFontFiles,
     run_capture: impl FnOnce(
         &mut dyn FnMut(&mut C, Instant) -> miette::Result<CapturedOutput>,
     ) -> miette::Result<CapturedOutput>,
 ) -> miette::Result<usize> {
+    let mut font_files = Some(font_files);
     let url = file_url(&workspace.join("export-measure.html"))?;
     let ((pages, output), network_diagnostic) = run_capture(&mut |client, deadline| {
         with_export_capture_error_handler(
@@ -96,6 +109,7 @@ fn run_export_with<C: ExportCaptureClient>(
             &url,
             artifacts,
             ExportCaptureOptions {
+                font_files: font_files.take().expect("one export capture per workspace"),
                 kind: MeasuredExportKind::Keynote,
                 readiness_deadline: deadline,
                 operation_timeout: timeout,

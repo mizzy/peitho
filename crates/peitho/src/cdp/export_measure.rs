@@ -12,8 +12,8 @@ use peitho_core::export::measured::{
         FontProbe, FontProbeReport, FontUsage, PixelHash, PlannedCapture, PngImage, RasterCapture,
         RasterPng,
     },
-    design::Typeface,
-    measure::{ExportCanvas, InvalidMeasurement, MeasurementLocation, ResolvedFont},
+    font_names::ReportedFont,
+    measure::{ExportCanvas, InvalidMeasurement, MeasurementLocation},
 };
 use serde::de::DeserializeOwned;
 
@@ -164,19 +164,14 @@ fn probe_font(
         let fonts = report
             .fonts()
             .iter()
-            .map(|font| {
-                Ok(FontUsage {
-                    font: ResolvedFont {
-                        family: Typeface::new(&font.family_name).map_err(|error| {
-                            let message = format!("invalid actual font family: {error}");
-                            capture_error(error).wrap_err(message)
-                        })?,
-                        custom: font.is_custom_font,
-                    },
-                    glyph_count: font.glyph_count,
-                })
+            .map(|font| FontUsage {
+                font: ReportedFont {
+                    family: font.family_name.clone(),
+                    custom: font.is_custom_font,
+                },
+                glyph_count: font.glyph_count,
             })
-            .collect::<miette::Result<Vec<_>>>()?;
+            .collect();
         Ok(FontProbeReport { fonts })
     })();
     cleanup_before_deadline(

@@ -5,8 +5,8 @@ mod m;
 
 use peitho_core::export::measured::{
     capture::{
-        BackgroundCapture, BackgroundPng, CaptureExecutionError, CaptureExecutor, CapturePlan,
-        FontProbe, FontProbeReport, PlannedCapture, RasterCapture, RasterPng,
+        BackgroundCapture, BackgroundPng, CaptureExecutionError, CaptureExecutor, FontProbe,
+        FontProbeReport, PlannedCapture, RasterCapture, RasterPng,
     },
     measure::{validate_measurement, ExportMeasurement, MeasuredContent, MeasurementLocation},
     test_support::{CapturePlanTestExt, CaptureResults},
@@ -68,7 +68,10 @@ fn captured<'a>(
     measured: &'a ExportMeasurement,
     mutate: impl FnOnce(&mut CaptureResults),
 ) -> Result<PlannedCapture<'a>, peitho_core::export::measured::measure::InvalidMeasurement> {
-    let plan = CapturePlan::new(validate_measurement(deck, measured)?, 1.0)?;
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(deck, measured)?,
+        1.0,
+    )?;
     let mut results = m::capture_results(&plan);
     mutate(&mut results);
     plan.complete(results)
@@ -213,7 +216,11 @@ fn export_capture_keys_preserve_each_fragments_pixels_and_clip_across_pages_and_
         )
     })
     .collect();
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     let mut executor = FixtureCapture {
         results: m::capture_results_with(
             &plan,
@@ -287,7 +294,11 @@ fn export_capture_keys_preserve_each_fragments_pixels_and_clip_across_pages_and_
 #[test]
 fn export_public_pipeline_owns_capture_order_and_locates_executor_failures() {
     let (deck, measured) = mixed_deck();
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     let mut executor = FixtureCapture {
         results: m::capture_results(&plan),
         phases: vec![],
@@ -298,7 +309,11 @@ fn export_public_pipeline_owns_capture_order_and_locates_executor_failures() {
     assert_eq!(executor.phases.iter().filter(|&&p| p == 2).count(), 3);
     let _ = ImageBytes::load(&captured, m::read_image_bytes).unwrap();
 
-    let plan = CapturePlan::new(validate_measurement(&deck, &measured).unwrap(), 1.0).unwrap();
+    let plan = peitho_core::export::measured::test_support::capture_plan(
+        validate_measurement(&deck, &measured).unwrap(),
+        1.0,
+    )
+    .unwrap();
     let mut executor = FixtureCapture {
         results: m::capture_results(&plan),
         phases: vec![],
