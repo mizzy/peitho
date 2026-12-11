@@ -281,8 +281,32 @@ key rather than printing a slide whose script never found its root.
 
 `peitho export pptx` measures the rendered slide and rebuilds it from
 PowerPoint shapes, so a layout needs nothing PowerPoint-specific. Keynote uses
-the same measurements and captures with its own package writer. What the
-layout does decides how much of the result is editable:
+the same measurements and captures with its own package writer.
+
+PowerPoint and Keynote exports pin never-ending CSS animations
+(`animation-iteration-count: infinite`) on the document's default timeline at
+animation time zero, including pseudo-elements and reveal-step copies.
+Delays keep their authored meaning: positive delays stay before the active
+interval with the authored fill mode;
+negative delays start that far into the animation. Finite animations are
+unchanged and usually finish during the settle wait; an entrance animation such
+as `animation: fade .4s both` can still export editable text.
+
+Slot content whose pinned state has zero opacity exports nothing and gets a
+`note:`. Layout decoration, including logos, glow elements and pseudo-elements,
+is captured in the background as it appears, even if invisible or displaced,
+without a hidden-content note. Moving slot content with `transform` or cutting
+it with `clip-path` does not trigger the zero-opacity rule; the usual geometry
+and clipping checks still apply. Make the animation's first keyframe the state
+you want exported, or use a negative `animation-delay`.
+
+Animations on scroll/view or other non-default timelines, animations without a
+timeline, and animations inside shadow roots (including roots created by custom
+elements or layout scripts) are not pinned. Script-created Web Animations, video and
+animated images are not pinned either. Transitions keep their existing
+suppression during probes and capture.
+
+What the layout does decides how much of the result is editable:
 
 - Only slot content becomes editable text. Text written in the layout HTML
   itself (a footer, a section label) is part of the slide's background image.

@@ -54,6 +54,8 @@ function withMeasurementTimers(measure: typeof import("../src/exportMeasure")["m
 }
 
 const fontsDescriptor = Object.getOwnPropertyDescriptor(document, "fonts");
+const animationsDescriptor = Object.getOwnPropertyDescriptor(document, "getAnimations");
+const timelineDescriptor = Object.getOwnPropertyDescriptor(document, "timeline");
 const rangeDescriptor = Object.getOwnPropertyDescriptor(Range.prototype, "getClientRects");
 
 afterEach(() => {
@@ -68,6 +70,10 @@ afterEach(() => {
   }
   if (fontsDescriptor) Object.defineProperty(document, "fonts", fontsDescriptor);
   else Reflect.deleteProperty(document, "fonts");
+  if (animationsDescriptor) Object.defineProperty(document, "getAnimations", animationsDescriptor);
+  else Reflect.deleteProperty(document, "getAnimations");
+  if (timelineDescriptor) Object.defineProperty(document, "timeline", timelineDescriptor);
+  else Reflect.deleteProperty(document, "timeline");
   if (rangeDescriptor) Object.defineProperty(Range.prototype, "getClientRects", rangeDescriptor);
   else Reflect.deleteProperty(Range.prototype, "getClientRects");
 });
@@ -1055,6 +1061,268 @@ it.each(["root", "decoration", "cell"])("border images never transfer a %s borde
   if (scenario === "cell") expect(result.diagnostics).toEqual([]);
   else expect(result.diagnostics).toContainEqual({ key: "intro", step: 3, slot: "body", fragment: "body:0", kind: "border-image" });
   expect(element.style.borderLeftColor).toBe(scenario === "cell" ? "transparent" : "rgb(0, 0, 0)");
+});
+
+// jsdom has no animation engine. These objects model the browser API boundary;
+// real Chrome tests own keyframe sampling and finite entrance-animation behavior.
+const defaultAnimationTimeline = { currentTime: 0 };
+class ResolvedAnimation {
+  private time: number | null = 250;
+  timeline: object | null = defaultAnimationTimeline;
+  playbackRate = 1;
+  playState: AnimationPlayState = "running";
+  pending = false;
+  readonly seek = vi.fn((value: number) => { this.time = value; this.pending = false; });
+  readonly pause = vi.fn(() => { this.playState = "paused"; this.pending = true; });
+  readonly effect;
+
+  constructor(iterations: number, target: Element | null = null, pseudoElement: string | null = null, delay = 0) {
+    const timing = Object.freeze({ iterations, delay, duration: 12000, direction: "alternate", fill: "both" });
+    this.effect = { target, pseudoElement, getComputedTiming: vi.fn(() => timing), updateTiming: vi.fn() };
+  }
+  get currentTime(): number | null { return this.time; }
+  set currentTime(value: number) { this.seek(value); }
+}
+class ResolvedCSSAnimation extends ResolvedAnimation {}
+
+function resolvedAnimations(animations: ResolvedAnimation[]) {
+  vi.stubGlobal("CSSAnimation", ResolvedCSSAnimation);
+  Object.defineProperty(document, "timeline", { configurable: true, value: defaultAnimationTimeline });
+  const enumerate = vi.fn(() => animations);
+  Object.defineProperty(document, "getAnimations", { configurable: true, value: enumerate });
+  return enumerate;
+}
+
+it.each([-3000, 0, 3000])("capture document pins infinite CSS animations before the first geometry read, preserving delay %s", async delay => {
+  const animation = new ResolvedCSSAnimation(Infinity, document.body, null, delay);
+  resolvedAnimations([animation]);
+  layout();
+  fixture("");
+  const geometry = vi.mocked(Element.prototype.getBoundingClientRect);
+  const read = geometry.getMockImplementation()!;
+  geometry.mockImplementation(function (this: Element) {
+    expect(animation.playState).toBe("paused");
+    expect(animation.currentTime).toBe(0);
+    expect(animation.pending).toBe(false);
+    return read.call(this);
+  });
+  const styles = Array.from(document.querySelectorAll("style"));
+  await measureExport(document);
+  expect(geometry).toHaveBeenCalled();
+  expect(animation.pause).toHaveBeenCalledTimes(1);
+  expect(animation.seek).toHaveBeenCalledExactlyOnceWith(0);
+  expect(animation.effect.getComputedTiming()).toMatchObject({ iterations: Infinity, delay });
+  expect(animation.effect.updateTiming).not.toHaveBeenCalled();
+  expect(Array.from(document.querySelectorAll("style"))).toEqual(styles);
+  expect(captureLayer().cssRules).toHaveLength(0);
+});
+
+it.each([0, 0.5, 1, 3])("capture document leaves finite CSS animations with %s iterations untouched", async iterations => {
+  const animation = new ResolvedCSSAnimation(iterations);
+  resolvedAnimations([animation]);
+  const capture = await import("../src/exportCapture");
+  capture.beginExportMeasurement(document);
+  capture.completeExportMeasurement(document);
+  expect(animation.pause).not.toHaveBeenCalled();
+  expect(animation.seek).not.toHaveBeenCalled();
+  expect(animation.effect.updateTiming).not.toHaveBeenCalled();
+  expect(animation.currentTime).toBe(250);
+  expect(animation.playState).toBe("running");
+});
+
+it.each(["scroll", "view", "null", "other document"])("capture document leaves an infinite CSS animation with timeline %s untouched without throwing", async kind => {
+  const animation = new ResolvedCSSAnimation(Infinity);
+  animation.timeline = kind === "null" ? null : { currentTime: kind === "other document" ? 250 : "50%" };
+  // A numeric seek is invalid on progress-based timelines. Excluded timelines
+  // must never reach either mutation, even in an otherwise unexpected state.
+  animation.seek.mockImplementation(() => { throw new TypeError("currentTime requires a percentage"); });
+  animation.pause.mockImplementation(() => { throw new Error("excluded animation must not be paused"); });
+  resolvedAnimations([animation]);
+  const capture = await import("../src/exportCapture");
+  expect(() => capture.beginExportMeasurement(document)).not.toThrow();
+  expect(() => capture.completeExportMeasurement(document)).not.toThrow();
+  expect(animation.effect.getComputedTiming).not.toHaveBeenCalled();
+  expect(animation.pause).not.toHaveBeenCalled();
+  expect(animation.seek).not.toHaveBeenCalled();
+  expect(animation.currentTime).toBe(250);
+  expect(animation.playState).toBe("running");
+});
+
+it.each(["missing effect", "unresolved time"])("capture document skips an infinite CSS animation with %s without throwing", async kind => {
+  const animation = new ResolvedCSSAnimation(Infinity);
+  if (kind === "missing effect") Object.defineProperty(animation, "effect", { value: null });
+  else {
+    Object.defineProperty(animation, "currentTime", { get: () => null });
+    animation.playbackRate = -1;
+  }
+  // Pausing an unresolved, reverse-playing infinite effect can throw.
+  animation.pause.mockImplementation(() => { throw new DOMException("unresolved infinite animation", "InvalidStateError"); });
+  resolvedAnimations([animation]);
+  const capture = await import("../src/exportCapture");
+  expect(() => capture.beginExportMeasurement(document)).not.toThrow();
+  expect(() => capture.completeExportMeasurement(document)).not.toThrow();
+  expect(animation.pause).not.toHaveBeenCalled();
+  expect(animation.seek).not.toHaveBeenCalled();
+});
+
+it("capture document pins only the infinite CSS animation on a mixed element, excluding Web Animations and transitions", async () => {
+  const infinite = new ResolvedCSSAnimation(Infinity, document.body);
+  const finite = new ResolvedCSSAnimation(1, document.body);
+  const webAnimation = new ResolvedAnimation(Infinity, document.body);
+  const transition = new ResolvedAnimation(Infinity, document.body);
+  resolvedAnimations([infinite, finite, webAnimation, transition]);
+  const capture = await import("../src/exportCapture");
+  capture.beginExportMeasurement(document);
+  capture.completeExportMeasurement(document);
+  expect(infinite.pause).toHaveBeenCalledTimes(1);
+  expect(infinite.currentTime).toBe(0);
+  for (const animation of [finite, webAnimation, transition]) {
+    expect(animation.pause).not.toHaveBeenCalled();
+    expect(animation.seek).not.toHaveBeenCalled();
+    expect(animation.currentTime).toBe(250);
+  }
+  expect(webAnimation.effect.getComputedTiming).not.toHaveBeenCalled();
+  expect(transition.effect.getComputedTiming).not.toHaveBeenCalled();
+});
+
+it.each(["::before", "::after", "::marker"])("capture document includes infinite %s animations and reveal-step copies", async pseudo => {
+  const slide = fixture("", [{ key: "intro", step: 3 }, { key: "intro", step: 4 }]);
+  const copy = slide.cloneNode(true) as HTMLElement;
+  copy.setAttribute("data-peitho-step", "4");
+  slide.after(copy);
+  const animations = [slide, copy].map(target => new ResolvedCSSAnimation(Infinity, target, pseudo));
+  resolvedAnimations(animations);
+  const capture = await import("../src/exportCapture");
+  capture.beginExportMeasurement(document);
+  capture.completeExportMeasurement(document);
+  for (const animation of animations) {
+    expect(animation.pause).toHaveBeenCalledTimes(1);
+    expect(animation.currentTime).toBe(0);
+  }
+});
+
+it("capture document discovers an animation created during asynchronous readiness before subsequent geometry", async () => {
+  layout();
+  fixture("");
+  const animations: ResolvedAnimation[] = [];
+  resolvedAnimations(animations);
+  const late = new ResolvedCSSAnimation(Infinity);
+  let created = false;
+  Object.defineProperty(document, "fonts", { configurable: true, value: {
+    get ready() {
+      if (!created) {
+        created = true;
+        return Promise.resolve().then(() => { animations.push(late); });
+      }
+      return Promise.resolve();
+    }
+  } });
+  const geometry = vi.mocked(Element.prototype.getBoundingClientRect);
+  const read = geometry.getMockImplementation()!;
+  geometry.mockImplementation(function (this: Element) {
+    if (animations.length) expect(late.currentTime).toBe(0);
+    return read.call(this);
+  });
+  await measureExport(document);
+  expect(late.pause).toHaveBeenCalledTimes(1);
+  expect(late.currentTime).toBe(0);
+});
+
+it("capture document re-pins late, resumed and restarted animations across raster and background capture", async () => {
+  layout();
+  fixture(`<div data-peitho-slot="body" data-peitho-accepts="blocks">
+    <div data-peitho-frag="body:0" data-peitho-export-raster>Card</div></div>`);
+  const animations: ResolvedAnimation[] = [];
+  const enumerate = resolvedAnimations(animations);
+  const api = await captureApi();
+  await api.measureExport(document);
+  const late = new ResolvedCSSAnimation(Infinity);
+  animations.push(late);
+  api.isolateExportRaster(document, { key: "intro", step: 3, fragment: "body:0" });
+  expect(late.pause).toHaveBeenCalledTimes(1);
+  expect(late.currentTime).toBe(0);
+  // A play() at zero can be pending even before time advances.
+  late.playState = "running";
+  late.pending = true;
+  api.restoreExportRaster(document);
+  expect(late.pause).toHaveBeenCalledTimes(2);
+  const restarted = new ResolvedCSSAnimation(Infinity);
+  animations.splice(0, 1, restarted);
+  api.prepareExportBackground(document, { key: "intro", step: 3 });
+  expect(restarted.pause).toHaveBeenCalledTimes(1);
+  expect(restarted.currentTime).toBe(0);
+  expect(enumerate.mock.calls.length).toBeGreaterThan(3);
+});
+
+it("capture document re-pins an already paused animation sought away from zero", async () => {
+  const animation = new ResolvedCSSAnimation(Infinity);
+  resolvedAnimations([animation]);
+  const capture = await import("../src/exportCapture");
+  capture.beginExportMeasurement(document);
+  animation.currentTime = 900;
+  capture.completeExportMeasurement(document);
+  expect(animation.playState).toBe("paused");
+  expect(animation.currentTime).toBe(0);
+  expect(animation.pause).toHaveBeenCalledTimes(2);
+});
+
+it("capture document pins animations restarted by capture's own paint mutations before checking geometry", async () => {
+  layout();
+  const slide = fixture(`<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">Text</p>`);
+  const animations: ResolvedAnimation[] = [];
+  resolvedAnimations(animations);
+  const api = await captureApi();
+  await api.measureExport(document);
+  const element = slide.querySelector("p")!;
+  const set = element.style.setProperty.bind(element.style);
+  vi.spyOn(element.style, "setProperty").mockImplementation((property, value, priority) => {
+    set(property, value, priority);
+    // Model an authored [style] selector restarting its CSS animation.
+    animations.splice(0, animations.length, new ResolvedCSSAnimation(Infinity, element));
+  });
+  const geometry = vi.mocked(Element.prototype.getBoundingClientRect);
+  const read = geometry.getMockImplementation()!;
+  geometry.mockImplementation(function (this: Element) {
+    for (const animation of animations) expect(animation.currentTime).toBe(0);
+    return read.call(this);
+  });
+  api.prepareExportBackground(document, { key: "intro", step: 3 });
+  expect(animations).toHaveLength(1);
+  expect(animations[0].pause).toHaveBeenCalledTimes(1);
+});
+
+it("capture document pins animations created by probe rules and their restoration", async () => {
+  layout();
+  fixture(`<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">Text</p>`);
+  const animations: ResolvedAnimation[] = [];
+  const enumerate = resolvedAnimations(animations);
+  const api = await captureApi();
+  const capture = await import("../src/exportCapture");
+  const guards = vi.spyOn(capture, "recordCaptureGuard");
+  await api.measureExport(document);
+  const page = guards.mock.calls[0][0];
+  let previousRules = captureLayer().cssRules.length;
+  enumerate.mockImplementation(() => {
+    const rules = captureLayer().cssRules.length;
+    if (rules !== previousRules) {
+      previousRules = rules;
+      animations.push(new ResolvedCSSAnimation(Infinity));
+    }
+    return animations;
+  });
+  const geometry = vi.mocked(Element.prototype.getBoundingClientRect);
+  const read = geometry.getMockImplementation()!;
+  geometry.mockImplementation(function (this: Element) {
+    for (const animation of animations) expect(animation.currentTime).toBe(0);
+    return read.call(this);
+  });
+  capture.withoutExportTransitions(page, () => {
+    expect(animations).toHaveLength(2);
+    for (const animation of animations) expect(animation.currentTime).toBe(0);
+  }, ["p { color: red !important; }"]);
+  expect(animations).toHaveLength(4);
+  for (const animation of animations) expect(animation.pause).toHaveBeenCalledTimes(1);
+  expect(captureLayer().cssRules).toHaveLength(0);
 });
 
 it("static capture sheet adoption creates no DOM elements", async () => {

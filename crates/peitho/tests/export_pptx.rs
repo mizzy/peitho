@@ -2729,6 +2729,138 @@ fn export_pptx_falls_back_per_fragment_and_reports_each_logical_fragment_once() 
 
 #[test]
 #[ignore = "requires real Chrome and xmllint"]
+fn export_pptx_pins_infinite_css_animation_backgrounds() {
+    let chrome = util::test_chrome_path().expect("Chrome is required for CSS animation test");
+    let dir = util::animated_background_deck();
+    let css_path = dir.path().join("css/glow.css");
+    let animated_css = fs::read_to_string(&css_path).unwrap();
+    assert_eq!(animated_css.matches(util::GLOW_ANIMATION).count(), 1);
+    let unanimated_css = animated_css.replace(util::GLOW_ANIMATION, "");
+    let delayed_css = format!("{animated_css}\n.peitho-slide {{ animation-delay: -6s; }}\n");
+    let export_background = |variant: &'static str, css: &str, repeat: usize| {
+        fs::write(&css_path, css).unwrap();
+        let mut exports = Vec::new();
+        for _ in 0..repeat {
+            Command::cargo_bin("peitho")
+                .unwrap()
+                .current_dir(dir.path())
+                .env("PEITHO_CHROME_PATH", &chrome)
+                .env("NO_COLOR", "1")
+                .args(["export", "pptx"])
+                .assert()
+                .append_context("animation variant", variant)
+                .success()
+                .stdout("exported 2 slide(s) to deck.pptx\n");
+            exports.push(fs::read(dir.path().join("deck.pptx")).unwrap());
+        }
+        if repeat > 1 {
+            assert!(
+                exports[0] == exports[1],
+                "{variant}: consecutive package bytes differ: {}",
+                package_differences(&exports[0], &exports[1])
+            );
+        }
+        pptx_package_support::assert_package_valid_with(
+            &exports[0],
+            &pptx_package_support::schema_root(),
+        )
+        .unwrap();
+        let parts = package_parts(&exports[0]).unwrap();
+        let pngs: Vec<_> = parts
+            .iter()
+            .filter(|(name, _)| name.ends_with(".png"))
+            .collect();
+        assert_eq!(
+            pngs.len(),
+            1,
+            "{variant}: expected one shared background PNG"
+        );
+        let xml = package_xml(&exports[0]);
+        let slide_xml: Vec<_> = slides(&xml).collect();
+        assert_eq!(slide_xml.len(), 2, "{variant}: expected two slides");
+        for slide in slide_xml {
+            let doc = roxmltree::Document::parse(slide).unwrap();
+            assert!(
+                !doc.descendants().any(|node| node.has_tag_name("bg")),
+                "{variant}: slide must not override its layout background"
+            );
+        }
+        let layouts: Vec<_> = xml
+            .iter()
+            .filter(|(name, _)| name.starts_with("ppt/slideLayouts/") && name.ends_with(".xml"))
+            .collect();
+        assert_eq!(layouts.len(), 1, "{variant}: expected one shared layout");
+        let layout = roxmltree::Document::parse(layouts[0].1).unwrap();
+        let background = layout
+            .descendants()
+            .find(|node| node.has_tag_name("bg"))
+            .unwrap();
+        assert!(
+            background
+                .descendants()
+                .any(|node| node.has_tag_name("blip")),
+            "{variant}: layout must have a background picture"
+        );
+        // The fixture has no content pictures: its only PNG is the validated
+        // layout background. Compare the media bytes, not its package path.
+        pngs[0].1.to_vec()
+    };
+    let zero = export_background("zero delay", &animated_css, 2);
+    let unanimated = export_background("animation removed", &unanimated_css, 1);
+    assert!(
+        zero == unanimated,
+        "time-zero background differs from the unanimated style matching the from keyframe"
+    );
+    let delayed = export_background("delay -6s", &delayed_css, 2);
+    assert!(
+        delayed != zero,
+        "delay -6s background equals zero-delay background; authored delay was not preserved"
+    );
+}
+
+#[test]
+#[ignore = "requires real Chrome and xmllint"]
+fn export_pptx_preserves_finite_entrance_animation_text() {
+    let chrome = util::test_chrome_path().expect("Chrome is required for entrance animation test");
+    let dir = util::entrance_animation_deck();
+    let mut diagnostics = Vec::new();
+    for animated in [true, false] {
+        if !animated {
+            fs::remove_file(dir.path().join("css/fade.css")).unwrap();
+        }
+        let output = Command::cargo_bin("peitho")
+            .unwrap()
+            .current_dir(dir.path())
+            .env("PEITHO_CHROME_PATH", &chrome)
+            .env("NO_COLOR", "1")
+            .args(["export", "pptx"])
+            .assert()
+            .success()
+            .stdout("exported 1 slide(s) to deck.pptx\n")
+            .stderr(predicate::str::contains("hidden by the layout's CSS").not())
+            .get_output()
+            .clone();
+        diagnostics.push(output.stderr);
+        let bytes = fs::read(dir.path().join("deck.pptx")).unwrap();
+        pptx_package_support::assert_package_valid_with(
+            &bytes,
+            &pptx_package_support::schema_root(),
+        )
+        .unwrap();
+        let xml = package_xml(&bytes);
+        let slide = roxmltree::Document::parse(slides(&xml).next().unwrap()).unwrap();
+        assert!(
+            slide
+                .descendants()
+                .any(|node| node.has_tag_name("sp")
+                    && drawing_text(node) == "Editable entrance body.")
+        );
+    }
+    assert_eq!(diagnostics[0], diagnostics[1]);
+}
+
+#[test]
+#[ignore = "requires real Chrome and xmllint"]
 fn export_pptx_hides_empty_clip_path_heading() {
     let chrome = util::test_chrome_path().expect("Chrome is required for clip-path heading test");
     let dir = util::clip_path_heading_deck();

@@ -114,7 +114,9 @@
  *   slotRaster with null rects and empty boxes. A wrapping inline root's line
  *   boxes and ancestor text-clipped glyph masks paint in that one picture. Restyling is scoped to this page, its containing boxes, and overlapping
  *   outside elements. Every restyled element/pseudo disables transitions with
- *   !important, including restore; authored animation stays unchanged. Restore
+ *   !important, including restore. The shared document guard pins only infinite
+ *   CSS animations on the default document timeline at local time zero;
+ *   finite animations stay unchanged. Restore
  *   restores authored styles except that transitions remain disabled.
  *   The CDP caller captures its clip at scale
  *   factor 2 with a transparent canvas before restoreRaster(). Each page's
@@ -296,7 +298,7 @@ import type { Rect } from "../../../bindings/Rect";
 import { waitForImages } from "./imagesReady";
 import { guardMeasurementProbes, inspectLineBoxes, measureLineBoxes, hasDisplacedInlineAncestor, textLineGeometry, containsGlyphMidpoint, NON_TEXT } from "./exportLineBoxes";
 import type { InspectedLines, LineBox, ParagraphSource } from "./exportLineBoxes";
-import { beginExportMeasurement, completeExportMeasurement, failExportMeasurement, recordCaptureGuard, withoutExportTransitions,
+import { beginExportMeasurement, checkExportMeasurementDocument, completeExportMeasurement, failExportMeasurement, recordCaptureGuard, withoutExportTransitions,
   ERROR, REVEAL_HIDDEN, CAPTURE_KEEP, BOX_PAINT } from "./exportCapture";
 import type { RecordedPage, RecordedElement, RecordedPaint, RecordedPseudo, RecordedFragment, PaintProperty, ExportDecorationDiagnostic } from "./exportCapture";
 export { prepareExportBackground, isolateExportRaster, restoreExportRaster } from "./exportCapture";
@@ -492,6 +494,7 @@ async function waitForExportSettle(
       }
       observer.takeRecords();
       // Parsed content (including a late mount) may initiate fonts only on layout.
+      checkExportMeasurementDocument(doc);
       doc.documentElement.getBoundingClientRect();
       const version = changes;
       const newWork = doc.fonts?.status === "loading" || images.some(image =>
@@ -680,6 +683,7 @@ class Measurement {
   }
 
   read(): ExportMeasurement {
+    checkExportMeasurementDocument(this.doc);
     const node = this.doc.getElementById("peitho-export-pages");
     if (!node) throw new Error("Missing Rust page records: script#peitho-export-pages");
     let records: unknown;
@@ -2113,8 +2117,8 @@ class Measurement {
   opacity(element: Element): number {
     let opacity = 1;
     for (let current: Element | null = element; current; current = current.parentElement) {
-      // Computed opacity is measured as-is. An entrance animation sampled at
-      // opacity:0 is therefore hidden on this export; animations get no exception.
+      // Computed opacity is measured as-is, including the time-zero frame of a
+      // pinned infinite CSS animation. Finite animations keep their elapsed time.
       opacity *= Number(this.style(current).opacity);
     }
     if (!Number.isFinite(opacity)) throw new Error("Unable to measure effective CSS opacity");

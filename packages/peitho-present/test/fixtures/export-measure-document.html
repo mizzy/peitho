@@ -1050,17 +1050,20 @@ var PeithoExportMeasure = (() => {
     if (prior?.raster) stateError("restore raster isolation before measurement");
     if (prior?.phase === "measuring") stateError("measurement is already running");
     if (prior?.phase === "failed" && !doc.documentElement.hasAttribute(ERROR)) stateError("this measurement document failed");
-    if (prior && !prior.sheet.check()) {
+    const sheet = prior?.sheet ?? new CaptureSheet(doc);
+    if (!sheet.check()) {
       fail("ExportCaptureDomError", "static capture stylesheet changed before measurement");
     }
-    const sheet = prior?.sheet ?? new CaptureSheet(doc);
     const state = { sheet, phase: "measuring", backgroundStarted: false, pages: [] };
     states.set(doc, state);
     return state.pages;
   }
+  function checkExportMeasurementDocument(doc) {
+    if (!states.get(doc).sheet.check()) fail("ExportCaptureDomError", "static capture stylesheet changed during measurement");
+  }
   function completeExportMeasurement(doc) {
+    checkExportMeasurementDocument(doc);
     const state = states.get(doc);
-    if (!state.sheet.check()) fail("ExportCaptureDomError", "static capture stylesheet changed during measurement");
     state.phase = "measured";
     for (const page of state.pages) allowAttribute(page, doc.documentElement, "data-peitho-export-measured");
   }
@@ -1294,14 +1297,8 @@ var PeithoExportMeasure = (() => {
   }
   var CAPTURE_RULE_COUNT_ERROR = "capture stylesheet rule count differs; a rule did not parse or was blocked";
   var CaptureSheet = class {
-    node;
-    parent;
-    next;
-    text;
-    sheet;
-    layer;
-    expected = [];
     constructor(doc) {
+      this.doc = doc;
       const nodes = doc.querySelectorAll("[data-peitho-export-capture]");
       const node = nodes[0];
       if (nodes.length !== 1 || node.tagName !== "STYLE" || node.parentNode !== doc.head || node.attributes.length !== 1 || node.getAttribute("data-peitho-export-capture") !== "") {
@@ -1321,6 +1318,14 @@ var PeithoExportMeasure = (() => {
         fail("ExportCaptureSheetError", "malformed static capture stylesheet: expected an empty peitho-export-capture layer");
       }
     }
+    doc;
+    node;
+    parent;
+    next;
+    text;
+    sheet;
+    layer;
+    expected = [];
     insert(rules) {
       const group = { sheet: this, rules: [] };
       const layer = this.layer;
@@ -1354,10 +1359,20 @@ var PeithoExportMeasure = (() => {
         const sheet = this.node.sheet;
         if (!this.node.isConnected || this.node.parentNode !== this.parent || this.node.nextSibling !== this.next || this.node.textContent !== this.text || this.node.attributes.length !== 1 || this.node.getAttribute("data-peitho-export-capture") !== "" || sheet !== this.sheet || sheet.disabled || sheet.cssRules.length !== 1 || sheet.cssRules[0] !== this.layer) return false;
         const rules = this.layer.cssRules;
-        return rules.length === this.expected.length && this.expected.every(({ rule, text }, index) => rules[index] === rule && rules[index].cssText === text);
+        if (rules.length !== this.expected.length || !this.expected.every(({ rule, text }, index) => rules[index] === rule && rules[index].cssText === text)) return false;
       } catch {
         return false;
       }
+      const CSSAnimation = this.doc.defaultView?.CSSAnimation;
+      if (CSSAnimation) {
+        for (const animation of this.doc.getAnimations()) {
+          if (animation instanceof CSSAnimation && animation.timeline === this.doc.timeline && animation.effect?.getComputedTiming().iterations === Infinity && animation.currentTime !== null && (animation.playState !== "paused" || animation.currentTime !== 0 || animation.pending)) {
+            animation.pause();
+            animation.currentTime = 0;
+          }
+        }
+      }
+      return true;
     }
   };
   function insertCaptureRules(page, rules) {
@@ -1367,11 +1382,14 @@ var PeithoExportMeasure = (() => {
     if (!sheet.check()) {
       fail("ExportCaptureDomError", `${pageLabel(page)}: injected capture stylesheet changed`);
     }
+    let group;
     try {
-      return sheet.insert(rules);
+      group = sheet.insert(rules);
     } catch {
       fail("ExportCaptureDomError", `${pageLabel(page)}: ${CAPTURE_RULE_COUNT_ERROR}`);
     }
+    if (!sheet.check()) fail("ExportCaptureDomError", `${pageLabel(page)}: injected capture stylesheet changed`);
+    return group;
   }
   function withoutExportTransitions(page, run, rules = []) {
     const doc = page.slide.ownerDocument;
@@ -1380,6 +1398,7 @@ var PeithoExportMeasure = (() => {
     const injected = insertCaptureRules(page, [`*, ::before, ::after, ::marker { ${declaration.cssText} }`]);
     const originals = /* @__PURE__ */ new Map();
     const flush = () => {
+      checkExportMeasurementDocument(doc);
       doc.documentElement.getBoundingClientRect();
     };
     try {
@@ -1760,6 +1779,7 @@ var PeithoExportMeasure = (() => {
           if (image.getAttribute("loading") !== "eager") image.setAttribute("loading", "eager");
         }
         observer.takeRecords();
+        checkExportMeasurementDocument(doc);
         doc.documentElement.getBoundingClientRect();
         const version = changes;
         const newWork = doc.fonts?.status === "loading" || images.some((image) => !image.complete && (image.hasAttribute("src") || image.currentSrc));
@@ -1937,6 +1957,7 @@ var PeithoExportMeasure = (() => {
       return boxes;
     }
     read() {
+      checkExportMeasurementDocument(this.doc);
       const node = this.doc.getElementById("peitho-export-pages");
       if (!node) throw new Error("Missing Rust page records: script#peitho-export-pages");
       let records;
@@ -4190,7 +4211,8 @@ var PeithoExportMeasure = (() => {
         // Raster-root generated content belongs to the background; descendant
         // generated content belongs to the raster. Number attributes remain intact;
         // only a measured page-number pseudo transfers. Transitions stay disabled
-        // after restore; animations remain unchanged.
+        // after restore. Infinite CSS animations on the default document timeline
+        // are pinned at local time zero; finite animations and authored delays remain.
         // Diagnostics are per fragment/kind; optional detail explains the note.
         // clip-text keeps background glyph pixels; generated-decoration reports
         // omitted propagated underline/strike segments under retained generated text.
