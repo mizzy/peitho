@@ -771,9 +771,10 @@ What becomes a picture or stays in the background:
 - Math, embed cards, Mermaid and other `code_images` output, and SVG or WebP
   images are pictures.
 - A fragment that PowerPoint text cannot represent (right-to-left text,
-  justified text, paragraphs laid out side by side or overlapping, an embedded
-  element, a table with borders PowerPoint cannot draw, and similar) is exported
-  as a picture by itself. The rest of the slide stays editable.
+  justified text, paragraphs laid out side by side or overlapping, a first
+  paragraph starting above the fragment's box, an embedded element, a table with
+  borders PowerPoint cannot draw, and similar) is exported as a picture by
+  itself. The rest of the slide stays editable.
 - Content the layout's CSS hides is not exported, with a `note:` naming the
   fragment. This includes a `clip-path` whose resolved region is empty, such
   as `inset(50%)`, on the content or an ancestor. Undecidable paths stay visible.
@@ -942,7 +943,9 @@ the layout's CSS hides is not exported.
 
 Paragraphs within a list or blockquote must stack vertically in source order to
 stay editable. A fragment whose paragraphs sit side by side or overlap becomes
-one picture with a `note:`, as in the PowerPoint export.
+one picture with a `note:`, as in the PowerPoint export. A fragment whose
+first paragraph starts above the fragment's box also becomes a picture with a `note:`;
+other fragments stay editable.
 
 Three things stop the export with an error that names the slide and fragment:
 

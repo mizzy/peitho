@@ -3228,14 +3228,78 @@ it.each([-0.003125, -0.25, -0.95, -1])("rasterizes the exact negative CSS gap %s
     reason: { kind: "fragment", reason: { kind: "nonStackedParagraphs" } } });
 });
 
-// Issue #905 decides this negative first space-before input; keep its current measurement here.
-it("line probes preserves negative first offsets and left margins", async () => {
+it.each([-0.003125, -0.4, -10])("rasterizes the exact negative first offset %s", async gap => {
   const browser = layout();
   const slide = fixture(`<blockquote data-peitho-slot="body" data-peitho-accepts="blocks" `
     + `data-peitho-frag="body:0"><p>Text</p></blockquote>`);
-  browser.boxes.set(slide.querySelector("p")!, rect(109.6, 219.6, 200, 30));
+  browser.boxes.set(slide.querySelector("p")!, rect(109.6, 220 + gap, 200, 30));
+  expect((await measured()).pages[0].slots[0].fragments[0].content).toEqual({ kind: "raster",
+    reason: { kind: "fragment", reason: { kind: "firstParagraphAboveBox" } } });
+});
+
+it.each([0, 0.003125, 7])("preserves negative left margins with a nonnegative first offset %s", async gap => {
+  const browser = layout();
+  const slide = fixture(`<blockquote data-peitho-slot="body" data-peitho-accepts="blocks" `
+    + `data-peitho-frag="body:0"><p>Text</p></blockquote>`);
+  browser.boxes.set(slide.querySelector("p")!, rect(109.6, 220 + gap, 200, 30));
   expect(paragraphs(await measured())[0]).toMatchObject({ marginLeftPx: expect.closeTo(-0.4, 8),
-    spaceBeforePx: expect.closeTo(-0.4, 8) });
+    spaceBeforePx: expect.closeTo(gap, 8) });
+});
+
+it.each(["blockquote", "li"])("rasterizes only the %s whose first paragraph starts above its box", async root => {
+  const browser = layout();
+  const slide = fixture('<div data-peitho-slot="body" data-peitho-accepts="blocks">'
+    + (root === "li" ? "<ul>" : "")
+    + `<${root} data-peitho-frag="body:0"><p>First</p><p>Next</p></${root}>`
+    + (root === "li" ? "</ul>" : "")
+    + '<p data-peitho-frag="body:1">Editable</p></div>');
+  const [first, next] = slide.querySelectorAll(`${root} > p`);
+  browser.boxes.set(first, rect(110, 210, 200, 30));
+  browser.boxes.set(next, rect(110, 250, 200, 30));
+  const fragments = (await measured()).pages[0].slots[0].fragments;
+  expect(fragments[0].content).toEqual({ kind: "raster",
+    reason: { kind: "fragment", reason: { kind: "firstParagraphAboveBox" } } });
+  expect(fragments[1].content.kind).toBe("text");
+  expect(document.querySelector("[data-peitho-measure-probe]")).toBeNull();
+});
+
+it("compares the first line with the union of its fragment's roots", async () => {
+  const browser = layout();
+  const slide = fixture('<div data-peitho-slot="body" data-peitho-accepts="blocks"><ul>'
+    + '<li data-peitho-frag="body:0"><p>First</p></li><li data-peitho-frag="body:0">Next</li></ul></div>');
+  const [first, next] = slide.querySelectorAll("li");
+  browser.boxes.set(first, rect(110, 230, 200, 30));
+  browser.boxes.set(first.querySelector("p")!, rect(110, 220, 200, 30));
+  browser.boxes.set(next, rect(110, 215, 200, 65));
+  browser.probeBoxes.set(next.firstChild!, { top: 260, bottom: 280 });
+  const fragment = (await measured()).pages[0].slots[0].fragments[0];
+  expect(fragment.rect?.y).toBe(215 - slide.getBoundingClientRect().top);
+  expect(fragment.content).toMatchObject({ kind: "text", paragraphs: [{ spaceBeforePx: 5 }, { spaceBeforePx: 10 }] });
+});
+
+it("rasterizes an inline slot when a fragment's first line starts above its reported range box", async () => {
+  const browser = layout();
+  const slide = fixture('<h1><span data-peitho-slot="title" data-peitho-accepts="inline">'
+    + '<!--peitho-frag title:0-->First<!--peitho-frag title:1-->Second<!--peitho-frag--></span></h1>');
+  const slot = slide.querySelector("span")!;
+  // A zero-height range retains its own top instead of adopting the probed extent.
+  browser.lines.set(slot.childNodes[0], [rect(110, 221, 100, 0), rect(110, 222, 100, 0)]);
+  browser.lines.set(slot.childNodes[1], [rect(110, 220, 100, 30)]);
+  const result = (await measured()).pages[0].slots[0];
+  expect(result.raster?.reasons).toEqual([{ fragment: "title:0", reason: { kind: "firstParagraphAboveBox" } }]);
+  expect(result.fragments.map(fragment => fragment.content.kind)).toEqual(["slotRaster", "slotRaster"]);
+});
+
+it("compares inline text with its final line-box rect instead of its glyph rect", async () => {
+  const browser = layout();
+  const slide = fixture('<h1><span data-peitho-slot="title" data-peitho-accepts="inline">'
+    + '<!--peitho-frag title:0-->First<!--peitho-frag title:1-->Second<!--peitho-frag--></span></h1>');
+  const slot = slide.querySelector("span")!;
+  browser.lines.set(slot.childNodes[0], [rect(110, 221, 100, 28)]);
+  const fragments = (await measured()).pages[0].slots[0].fragments;
+  expect(fragments.map(fragment => fragment.content.kind)).toEqual(["text", "text"]);
+  expect(fragments[0].content).toMatchObject({ paragraphs: [{ spaceBeforePx: 0 }] });
+  expect(fragments[0].rect?.y).toBe(220 - slide.getBoundingClientRect().top);
 });
 
 it.each([-0.95, -1, 0.02])("classifies the probe gap for anonymous text after a block (%s)", async (gap) => {

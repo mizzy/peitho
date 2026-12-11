@@ -6371,6 +6371,29 @@ fn export_text_raster_reasons_are_checked_against_ir_kind() {
 }
 
 #[test]
+fn export_first_paragraph_above_box_reason_requires_text_ir() {
+    let deck = render(RICH);
+    for (slot, index, valid) in [
+        (0, 0, false),
+        (1, 0, true),
+        (1, 2, false),
+        (2, 0, true),
+        (3, 0, false),
+        (3, 1, false),
+    ] {
+        let mut value = serde_json::to_value(rich()).unwrap();
+        value["pages"][0]["slots"][slot]["fragments"][index]["content"] = json!({"kind":"raster",
+            "reason":{"kind":"fragment","reason":{"kind":"firstParagraphAboveBox"}}});
+        let measured: ExportMeasurement = serde_json::from_value(value).unwrap();
+        assert_eq!(
+            validate_measurement(&deck, &measured).is_ok(),
+            valid,
+            "{slot}/{index}"
+        );
+    }
+}
+
+#[test]
 fn export_non_stacked_paragraph_reason_requires_text_ir() {
     let deck = render(RICH);
     for (slot, index, valid) in [

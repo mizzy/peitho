@@ -857,6 +857,7 @@ fn pptx_build_fixture_matrix_covers_every_diagnostic_kind() {
         FragmentRasterReason::ExifOrientation => Some(20),
         FragmentRasterReason::UnreliableImageOrientation => Some(21),
         FragmentRasterReason::NonStackedParagraphs => Some(22),
+        FragmentRasterReason::FirstParagraphAboveBox => Some(23),
         FragmentRasterReason::RawHtmlInContainer => None,
         FragmentRasterReason::ThematicBreakInContainer => None,
     }
@@ -875,6 +876,7 @@ fn pptx_build_fixture_matrix_covers_every_diagnostic_kind() {
         FragmentRasterReason::FlexOrGrid,
         FragmentRasterReason::MultiColumn,
         FragmentRasterReason::NonStackedParagraphs,
+        FragmentRasterReason::FirstParagraphAboveBox,
         FragmentRasterReason::InlineMidLineWrap,
         FragmentRasterReason::AmbiguousInlineStart,
         FragmentRasterReason::BoxlessRoot,

@@ -337,6 +337,7 @@ type TextPlan = {
   paragraphs: MeasuredParagraph[]; pending: PendingParagraph[]; styles: MeasuredRunStyle[];
   cells: Map<Element, MeasuredParagraph[]>; elements: Set<Element>;
   lines: Extract<InspectedLines, { kind: "native" }>;
+  rect: Rect | null;
 };
 type InspectedText = { kind: "native"; plan: TextPlan } | { kind: "raster"; reason: FragmentRasterReason };
 const PICTURE_ROOT = "img";
@@ -1013,7 +1014,7 @@ class Measurement {
       const paint = this.fragmentPaint(source);
       let decision: FragmentDecision = slotRaster ? { kind: "raster" } : this.classifyFragment(source, imageSlot, images, bounds, paint);
       let content: MeasuredContent;
-      let nativeRect: Rect | undefined;
+      let nativeRect: Rect | null | undefined;
       if (decision.kind === "hidden") content = { kind: "hidden" };
       else if (decision.kind === "raster") content = { ...decision };
       else if (decision.frameless) content = { kind: "text", paragraphs: [], textEndPx: 0 };
@@ -1026,33 +1027,23 @@ class Measurement {
           cornerRadius: { px: picture.radius } };
       } else {
         const table = source.roots.length === 1 && element.matches("table") ? element as HTMLTableElement : null;
-        const inspected = walker.inspect(table);
+        const inspected = walker.inspect(table, rootRects);
         if (inspected.kind === "raster") {
           decision = { kind: "raster", reason: { kind: "fragment", reason: inspected.reason } };
           content = decision;
         } else if (table) {
           content = this.table(table, walker, inspected.plan);
           nativeRect = decision.grid;
-        } else content = { kind: "text", paragraphs: walker.read(inspected.plan), textEndPx: 0 };
-      }
-      const rects = [...rootRects];
-      for (const range of source.ranges) {
-        const geometry = decision.kind === "native" ? walker.rangeGeometry.get(range) : undefined;
-        if (!geometry) {
-          rects.push(...Array.from(range.getClientRects()).map(rect => this.relative(rect)));
-          continue;
+        } else {
+          nativeRect = inspected.plan.rect;
+          content = { kind: "text", paragraphs: walker.read(inspected.plan), textEndPx: 0 };
         }
-        const boxes = geometry.rects;
-        const bounds = union(boxes.map((rect) => this.relative(rect)));
-        if (bounds === null) continue;
-        rects.push(boxes.some((rect) => rect.height > 0)
-          ? { ...bounds, y: geometry.top, h: geometry.bottom - geometry.top }
-          : bounds);
       }
       // A boxless/overflowing root cannot supply native shape geometry. Its
       // fallback still owns all visible descendant ink, rather than disappearing.
-      const painted = nativeRect ?? (decision.kind === "raster" && (!bounds || bounds.w <= 0 || bounds.h <= 0)
-        ? paint.bounds : union(rects));
+      const painted = nativeRect !== undefined ? nativeRect
+        : decision.kind === "raster" && (!bounds || bounds.w <= 0 || bounds.h <= 0)
+          ? paint.bounds : this.fragmentRect(source, rootRects);
       const rect = decision.kind === "hidden" || (decision.kind === "native" && decision.frameless) || painted === null || painted.w <= 0 || painted.h <= 0 ? null : painted;
       if (content.kind === "text") {
         if (rect === null) {
@@ -1086,6 +1077,26 @@ class Measurement {
       this.pendingCaptures.push({ source, measured, slot: this.captureSlot });
       return measured;
     });
+  }
+
+  /** Native text uses the inspected line extents for ranges, while fallback
+   * geometry retains the DOM boxes. The inspected rect also owns placement. */
+  fragmentRect(source: FragmentSource, rootRects: Rect[], ranges?: ReadonlyMap<Range, RangeGeometry>): Rect | null {
+    const rects = [...rootRects];
+    for (const range of source.ranges) {
+      const geometry = ranges?.get(range);
+      if (!geometry) {
+        rects.push(...Array.from(range.getClientRects()).map(rect => this.relative(rect)));
+        continue;
+      }
+      const boxes = geometry.rects;
+      const bounds = union(boxes.map(rect => this.relative(rect)));
+      if (bounds === null) continue;
+      rects.push(boxes.some(rect => rect.height > 0)
+        ? { ...bounds, y: geometry.top, h: geometry.bottom - geometry.top }
+        : bounds);
+    }
+    return union(rects);
   }
 
   /** Paint visibility is independent of the root's formatting box. Paragraph
@@ -2634,7 +2645,7 @@ class RunBuilder {
 
 /** Structural traversal captures paragraph content before inserting any probes. */
 class TextMeasurement {
-  readonly rangeGeometry = new Map<Range, RangeGeometry>();
+  private readonly rangeGeometry = new Map<Range, RangeGeometry>();
   private readonly paragraphs: MeasuredParagraph[] = [];
   private textBottom: number | undefined;
   private readonly itemCounts = new Map<Element, number>();
@@ -2651,7 +2662,7 @@ class TextMeasurement {
 
   /** The only paragraph discovery/run-rect walk. Unsupported native facts are
    * values here; the accepted plan is consumed without rediscovering sources. */
-  inspect(table: HTMLTableElement | null): InspectedText {
+  inspect(table: HTMLTableElement | null, rootRects: Rect[]): InspectedText {
     if (table) {
       for (const row of table.rows) for (const cell of row.cells) this.discoverCell(cell);
     } else {
@@ -2687,6 +2698,16 @@ class TextMeasurement {
     if (!table && inspected.boxes.some((box, index) => index > 0 && box.top < inspected.boxes[index - 1].bottom)) {
       return { kind: "raster", reason: { kind: "nonStackedParagraphs" } };
     }
+    for (const [index, entry] of this.pending.entries()) if (entry.source.range) {
+      const { top, bottom } = inspected.boxes[index];
+      Object.assign(this.rangeGeometry.get(entry.source.range)!, { top, bottom });
+    }
+    const rect = table ? null : this.measurement.fragmentRect(this.source, rootRects, this.rangeGeometry);
+    // This exact rect is returned on the wire and subtracted by place(). Use
+    // the same inspected first line as finish(), with no tolerance or clamp.
+    if (rect && inspected.boxes[0] && inspected.boxes[0].top < rect.y) {
+      return { kind: "raster", reason: { kind: "firstParagraphAboveBox" } };
+    }
     // Mirror layout/derivation.rs::position_text and its CellMargin conversion:
     // top must be strictly before the padded body's bottom; margins round to
     // unsigned EMU. Line bottoms are not a limit: a:tr/@h is only a minimum.
@@ -2705,7 +2726,7 @@ class TextMeasurement {
       }
     }
     const plan = this.plan = { paragraphs: this.paragraphs, pending: this.pending, styles: this.styles,
-      cells: this.cells, elements: this.elements, lines: inspected };
+      cells: this.cells, elements: this.elements, lines: inspected, rect };
     return { kind: "native", plan };
   }
 
@@ -2751,14 +2772,13 @@ class TextMeasurement {
   private finish(boxes: LineBox[]): void {
     let previous: number | undefined;
     for (const [index, entry] of this.pending.entries()) {
-      const { paragraph, cellTop, source } = entry;
+      const { paragraph, cellTop } = entry;
       const { top, bottom, linePitchPx } = boxes[index];
       paragraph.linePitchPx = linePitchPx;
       const gap = top - (cellTop ?? previous ?? 0);
       paragraph.spaceBeforePx = cellTop === undefined ? gap : cellFirstLineGap(top, cellTop);
       previous = bottom;
       this.textBottom = bottom;
-      if (source.range) Object.assign(this.rangeGeometry.get(source.range)!, { top, bottom });
     }
   }
 

@@ -2295,28 +2295,19 @@ var PeithoExportMeasure = (() => {
           };
         } else {
           const table = source.roots.length === 1 && element.matches("table") ? element : null;
-          const inspected = walker.inspect(table);
+          const inspected = walker.inspect(table, rootRects);
           if (inspected.kind === "raster") {
             decision = { kind: "raster", reason: { kind: "fragment", reason: inspected.reason } };
             content = decision;
           } else if (table) {
             content = this.table(table, walker, inspected.plan);
             nativeRect = decision.grid;
-          } else content = { kind: "text", paragraphs: walker.read(inspected.plan), textEndPx: 0 };
-        }
-        const rects = [...rootRects];
-        for (const range of source.ranges) {
-          const geometry = decision.kind === "native" ? walker.rangeGeometry.get(range) : void 0;
-          if (!geometry) {
-            rects.push(...Array.from(range.getClientRects()).map((rect2) => this.relative(rect2)));
-            continue;
+          } else {
+            nativeRect = inspected.plan.rect;
+            content = { kind: "text", paragraphs: walker.read(inspected.plan), textEndPx: 0 };
           }
-          const boxes = geometry.rects;
-          const bounds2 = union(boxes.map((rect2) => this.relative(rect2)));
-          if (bounds2 === null) continue;
-          rects.push(boxes.some((rect2) => rect2.height > 0) ? { ...bounds2, y: geometry.top, h: geometry.bottom - geometry.top } : bounds2);
         }
-        const painted = nativeRect ?? (decision.kind === "raster" && (!bounds || bounds.w <= 0 || bounds.h <= 0) ? paint.bounds : union(rects));
+        const painted = nativeRect !== void 0 ? nativeRect : decision.kind === "raster" && (!bounds || bounds.w <= 0 || bounds.h <= 0) ? paint.bounds : this.fragmentRect(source, rootRects);
         const rect = decision.kind === "hidden" || decision.kind === "native" && decision.frameless || painted === null || painted.w <= 0 || painted.h <= 0 ? null : painted;
         if (content.kind === "text") {
           if (rect === null) {
@@ -2345,6 +2336,23 @@ var PeithoExportMeasure = (() => {
         this.pendingCaptures.push({ source, measured, slot: this.captureSlot });
         return measured;
       });
+    }
+    /** Native text uses the inspected line extents for ranges, while fallback
+     * geometry retains the DOM boxes. The inspected rect also owns placement. */
+    fragmentRect(source, rootRects, ranges) {
+      const rects = [...rootRects];
+      for (const range of source.ranges) {
+        const geometry = ranges?.get(range);
+        if (!geometry) {
+          rects.push(...Array.from(range.getClientRects()).map((rect) => this.relative(rect)));
+          continue;
+        }
+        const boxes = geometry.rects;
+        const bounds = union(boxes.map((rect) => this.relative(rect)));
+        if (bounds === null) continue;
+        rects.push(boxes.some((rect) => rect.height > 0) ? { ...bounds, y: geometry.top, h: geometry.bottom - geometry.top } : bounds);
+      }
+      return union(rects);
     }
     /** Paint visibility is independent of the root's formatting box. Paragraph
      * capabilities are inspected only by TextMeasurement's native source walk. */
@@ -3784,7 +3792,7 @@ var PeithoExportMeasure = (() => {
     root;
     /** The only paragraph discovery/run-rect walk. Unsupported native facts are
      * values here; the accepted plan is consumed without rediscovering sources. */
-    inspect(table) {
+    inspect(table, rootRects) {
       if (table) {
         for (const row of table.rows) for (const cell of row.cells) this.discoverCell(cell);
       } else {
@@ -3805,13 +3813,21 @@ var PeithoExportMeasure = (() => {
         entry.retainedBoxes = entry.retainedBoxes.filter((box) => {
           if (!box.pseudo) return true;
           const { element, selector } = box.pseudo;
-          return !this.pending.some((other, otherIndex) => (selector === "::before" ? otherIndex < index : otherIndex > index) && other.textGlyphs.some((rect) => rect.width > GEOMETRY_TOLERANCE_PX && rect.height > 0) && other.source.nodes.some((node) => element.contains(node)));
+          return !this.pending.some((other, otherIndex) => (selector === "::before" ? otherIndex < index : otherIndex > index) && other.textGlyphs.some((rect2) => rect2.width > GEOMETRY_TOLERANCE_PX && rect2.height > 0) && other.source.nodes.some((node) => element.contains(node)));
         });
       }
       const inspected = this.measurement.inspectLines(this.pending, this.guards, this.body);
       if (inspected.kind === "raster") return inspected;
       if (!table && inspected.boxes.some((box, index) => index > 0 && box.top < inspected.boxes[index - 1].bottom)) {
         return { kind: "raster", reason: { kind: "nonStackedParagraphs" } };
+      }
+      for (const [index, entry] of this.pending.entries()) if (entry.source.range) {
+        const { top, bottom } = inspected.boxes[index];
+        Object.assign(this.rangeGeometry.get(entry.source.range), { top, bottom });
+      }
+      const rect = table ? null : this.measurement.fragmentRect(this.source, rootRects, this.rangeGeometry);
+      if (rect && inspected.boxes[0] && inspected.boxes[0].top < rect.y) {
+        return { kind: "raster", reason: { kind: "firstParagraphAboveBox" } };
       }
       for (const [index, entry] of this.pending.entries()) if (entry.cell && entry.body) {
         const { cell, body, paragraph } = entry;
@@ -3828,7 +3844,8 @@ var PeithoExportMeasure = (() => {
         styles: this.styles,
         cells: this.cells,
         elements: this.elements,
-        lines: inspected
+        lines: inspected,
+        rect
       };
       return { kind: "native", plan };
     }
@@ -3869,14 +3886,13 @@ var PeithoExportMeasure = (() => {
     finish(boxes) {
       let previous;
       for (const [index, entry] of this.pending.entries()) {
-        const { paragraph, cellTop, source } = entry;
+        const { paragraph, cellTop } = entry;
         const { top, bottom, linePitchPx } = boxes[index];
         paragraph.linePitchPx = linePitchPx;
         const gap = top - (cellTop ?? previous ?? 0);
         paragraph.spaceBeforePx = cellTop === void 0 ? gap : cellFirstLineGap(top, cellTop);
         previous = bottom;
         this.textBottom = bottom;
-        if (source.range) Object.assign(this.rangeGeometry.get(source.range), { top, bottom });
       }
     }
     /** Vertical offsets use the fragment union; columns already use the body box. */
