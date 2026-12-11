@@ -30,7 +30,7 @@ rerunning. The acceptance tooling (`scripts/keyx-acceptance/`) and shared
 files that also affect the export (`render.rs`, `labels.rs`) are deliberately
 outside the hash; use judgement there.
 
-Exporter source hash: `sha256:ea290defc63a6e372a21946e08690885632fb3d2808b3735b029189f2145b156`
+Exporter source hash: `sha256:5f017f2b28ea9c86e8aec80fdbc5ff740955677a8df9c224857635e5653f0db5`
 
 (When pasting command output into this file, indent it or leave that line out:
 the test requires exactly one such line.)
@@ -132,44 +132,64 @@ rewritten; add to it when the exporter gains something a recipient can see.
 13. A code block's bordered box is a shape of its own, with and without a
     `title`: it moves without the code text, and a rounded CSS box has
     rounded corners.
+14. A fragment whose first paragraph starts above the fragment's own box is a
+    picture that looks like the browser's, and the export says so; other
+    content of the slide stays text. Use a hand-written deck whose theme
+    gives a blockquote's first paragraph a negative top margin.
+15. A fragment with content the export does not write as text in the middle
+    of a line (a generated separator between two footnote references,
+    generated icons before links) is a picture that looks like the
+    browser's, and the export says so. Use a hand-written deck.
+16. A never-ending CSS animation is exported at its start: every slide of the
+    layout has the same background and no note is printed for it. An
+    animation that ends (a fade-in) leaves its text native and visible. Use
+    two hand-written decks.
 
 ## Record of the last run
 
-- Date: 2026-12-11 (a second run on that day, for Issue #910). Operator: Claude Code through the scripts in
-  `scripts/keyx-acceptance/`, with nobody at the machine.
+- Date: 2026-12-12 (for Issues #887, #904 and #905). Operator: Claude Code
+  through the scripts in `scripts/keyx-acceptance/`, with nobody at the
+  machine.
 - **The acceptance is incomplete.** The link clicks of check 10 need a
   person and were not done in this run (see the row of check 10). By the
   author's instruction for this run (2026-12-11) the hash was written with
-  that item open;
-  Issue #908 tracks it.
+  that item open; Issue #908 tracks it.
 - macOS 27.2.1, Keynote 16.0 (Keynote Creator Studio), Japanese interface.
   The fonts Inter and JetBrains Mono are not installed on this machine.
-  Google's variable Noto Sans JP (`NotoSansJP[wght].ttf`) was installed for
-  the variable-font check in the last row, before the stages ran; no
-  checklist deck uses it.
-- Sources: branch `issue-910-font-family-name` at commit `61aeab1`: Issue
-  #910 (a variable webfont is written under the family name of its `name`
-  table instead of the instance name Chrome reports; static webfonts and
-  installed fonts keep Chrome's name). Exporter source hash at the run:
-  `ea290defc63a6e372a21946e08690885632fb3d2808b3735b029189f2145b156`.
+- Sources: branch `export-fixes-887-904-905` at commit `06bef9f`, which
+  joins three changes. Issue #887: a CSS animation that never ends is held
+  at its start while the page is measured and captured; an animation that
+  ends runs to its end as before. Issue #904: a fragment with content the
+  export does not write as text between its first and last exported glyph
+  on a line becomes a picture with a note. Issue #905: a fragment whose
+  first paragraph starts above the fragment's box becomes a picture with a
+  note; before the change that export failed.
 - How the results below were established. Every stage was run on packages
   exported from these sources. The 25 packages have the same SHA-256 as the
   packages of the 2026-12-10 run, in which every image and log was looked
-  at. `cmp` against the files kept from the previous run (the first run of
+  at. `cmp` against the files kept from the previous run (the second run of
   2026-12-11, itself confirmed against the 2026-12-10 files in the same
-  way) found no difference in any of the 101 comparison images, the 101
-  Keynote slide images behind them, the images the other stages exported,
-  and the eight stage logs; the open status and Keynote's warnings per
-  package are the same. (`compare` for `code-box` exited 4 once because
-  Keynote was not the active application; run again alone it exited 3 as
-  before.) The per-package check logs differ from the previous run's only
-  by one added line, "note: the empty Warnings panel that was showing
-  before the run could not be reopened without a document". The rows of
-  the table are therefore the results of the 2026-12-10 viewing, confirmed
-  for this run by byte comparison, not by viewing the same images again.
-  The two hand-written decks of the previous run were exported and compared
-  again: same package hashes, same images. What was viewed in this run is
-  the variable-font check (last row).
+  way) found no difference in any of the 101 comparison images, the Keynote
+  slide images behind them and the images the other stages exported (493
+  image files in all), or in the eight stage logs; the open status and
+  Keynote's warnings per package are the same, and the per-package check
+  logs differ only in the name of the scratch document. Every `compare`
+  exited 3 or 0 at the first attempt. Rows 1 to 13 of the table are
+  therefore the results of the 2026-12-10 viewing, confirmed for this run
+  by byte comparison, not by viewing the same images again. What was viewed
+  in this run are the comparisons of the four new hand-written decks (the
+  last four rows); the two hand-written decks of the previous runs were
+  exported and compared again: same package hashes, same images.
+- **One export had to be repeated.** The first export of `pictures.keyx`
+  had another hash: the backgrounds of its slides 3 and 4 had a white
+  rectangle over their lower part, with no diagnostic. The second export
+  gave the package with the hash below, and the stages were run on that
+  one. Measured afterwards with the same deck: a debug build of `main`
+  produced a damaged package in 8 of 12 exports, debug builds of the three
+  branches alone did so too, and the released optimized 1.53.1 in none of
+  20. So the defect is older than these sources and is not caused by them.
+  It was reported to the author and had no issue number when this record
+  was written.
 
 Packages (SHA-256; a deck whose final and steps packages are equal has no
 reveal steps):
@@ -211,6 +231,16 @@ in the background" for the decorated number; plain-text notes for the
 relative, fragment and unsupported-scheme links; and "no slide fills this
 slot" for layout slots no slide uses.
 
+All 25 exports exited 0. Their diagnostics are the same as in the previous
+run (the logs differ only in the output path): the `@font-face` warning for
+Inter and JetBrains Mono on the decks that use them; "content is rasterized
+as a picture" for the math blocks, both embed cards, the two converted images
+and the mixed deck's math; "generated content remains in the background" for
+the two-column deck's four generated markers; "page-number decoration remains
+in the background" for the decorated number; plain-text notes for the
+relative, fragment and unsupported-scheme links; and "no slide fills this
+slot" for layout slots no slide uses.
+
 | Check | What was done | Result |
 | --- | --- | --- |
 | 1 | `c1`: all 25 packages opened; the title was edited, a slide added, the document saved as `.key`, closed and reopened | the stage's own checks passed for all 25: slide count +1 after the add and after reopening, and the edited title read back before saving and after reopening |
@@ -225,9 +255,19 @@ slot" for layout slots no slide uses.
 | 10 | `links`: Keynote's PDF export of five packages; its link annotations compared per page with the targets in `main.json` | equal, string for string: 9, 17, 1, 1 and 0 targets. Relative, fragment and unsupported-scheme links are plain text in Keynote, as their notes say. **Not done in this run: clicking one link of each scheme.** The author did those clicks on 2026-12-10 in a `links-numbers-notes-final` package with the same SHA-256 as this run's and reported that all three behaved as expected (Issue #900). Issue #908 tracks the clicks for this run |
 | 11 | `numbers`: presenter notes read for every slide of six packages | notes are present only on the slides that have them, with their paragraphs; both step copies of a slide carry the same notes; slides without notes have none |
 | 13 | `codebox`: shapes read, the titled block's box moved down 120 pt, images viewed | each code slide has one shape for the box (851 × 24), with and without a title; the moved box left its code text and title in place; both boxes have rounded corners |
-| 2 (Issue #889) | a hand-written two-slide deck whose theme hides the title with `position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%)` (`extra-hidden-heading.keyx`, SHA-256 `357c38958f46d27b743916d84e81da711127cfcd549b1820eaa79a2de6c93927`), exported, opened with `scripts/keyx-keynote-check.sh compare`, both comparisons viewed | the export printed "content is hidden by the layout's CSS and was not exported" for both titles. Neither the browser nor Keynote shows a title; the paragraph and the two list items are at the same place in both. Keynote reports the title placeholder as not showing. Keynote's only warning was the missing font Inter; its bullets are smaller (substitute font, as above) |
-| 2 (Issue #870) | a hand-written deck whose list items are `display: flex` with two paragraphs each (`extra-side-by-side.keyx`, SHA-256 `50bfab4d271bfdf6ff417c09bfe018385ecc6122def2c75bb320195569725482`), same procedure | the export, which failed before the change, printed "content was exported as an image because its paragraphs are not vertically stacked in source order". The list is one picture and looks the same as in the browser: two rows, left and right paragraph side by side |
-| 2 (Issue #910) | a 126-slide Japanese deck that is not in this repository, whose theme loads Google's variable Noto Sans JP as a webfont; exported with the released 1.53.1 and from these sources, both packages opened in Keynote with the font installed, slide images compared | 1.53.1 named the font "Noto Sans JP Thin"; from these sources all 27 presets name "Noto Sans JP". With the package from these sources Keynote drew headings in the bold and body text in the regular weight of Noto Sans JP. Keynote also resolved the old name to those weights with this font file: 4 of the 126 slide images differ between the two packages. A document opened immediately after the font was installed still showed a substitute; one opened about a minute later drew the font |
+| 2 (Issue #889) | the hand-written two-slide deck of the previous runs whose theme hides the title with `position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%)` (`extra-hidden-heading.keyx`, SHA-256 `357c38958f46d27b743916d84e81da711127cfcd549b1820eaa79a2de6c93927`), exported and opened with `scripts/keyx-keynote-check.sh compare` | same package hash and the same two comparison images as in the previous run, in which they were viewed: no title in the browser or in Keynote, the paragraph and the two list items at the same place. The images were not viewed again |
+| 2 (Issue #870) | the hand-written deck of the previous runs whose list items are `display: flex` with two paragraphs each (`extra-side-by-side.keyx`, SHA-256 `50bfab4d271bfdf6ff417c09bfe018385ecc6122def2c75bb320195569725482`), same procedure | same package hash and the same comparison image as in the previous run, in which it was viewed: the list is one picture, two rows with the left and right paragraph side by side. The image was not viewed again |
+| 14 (Issue #905) | a hand-written one-slide deck: a blockquote of two paragraphs and a paragraph, the default theme plus `blockquote { padding-top: 1px; } blockquote p:first-child { margin-top: -10px; }` (`extra-above-box.keyx`, SHA-256 `946b880fc53877fe9acbf94dfc434af4c431e6c840821efe1aff91bc58c97aaa`), exported, opened with `scripts/keyx-keynote-check.sh compare`, the comparison viewed | the export, which failed before the change, printed "content was exported as an image because its text starts above its own box" and "in-content border remains in the background". Browser and Keynote look the same: the quote bar, the two grey paragraphs beside it, and "Editable body." below. Keynote reports "Editable body." as a text item at 54,206 and no text item for the blockquote. Keynote's only warning was the missing font Inter |
+| 15 (Issue #904) | a hand-written two-slide deck: the default theme plus a generated "," between adjacent footnote references and a generated 26 px icon before every body link (`extra-mid-line.keyx`, SHA-256 `776f1bbe8be64e265e3a96adb8649d17bd296ca0e33335654bce9bfebc67b50f`), same procedure, both comparisons viewed | the export printed "content was exported as an image because in-flow content cannot share its native text geometry" once per slide. Slide 1: "A claim with two sources." with "1,2" raised after it looks the same in both, comma included; Keynote reports no text item for that paragraph and the two footnotes as text. Slide 2: three teal circles, each before its underlined link, look the same in both; "Editable paragraph." below is text. Being a picture, the three links are not links in Keynote. Only warning: the missing font Inter |
+| 16 (Issue #887) | a hand-written two-slide deck: the default theme plus a radial gradient on `.peitho-slide` whose position is animated with `animation: glow 12s ease-in-out infinite alternate` (`extra-glow.keyx`, SHA-256 `906bc4b13912e197c4a4c77343eefad25556e08c4c1857f225bf2cb278c56be3`), same procedure, both comparisons viewed | the export printed no note about the animation; the package holds one background image. Both slides have the same background in Keynote, with the bright centre of the gradient at the place it has in the browser's PDF, and their title and body are text. Keynote's slide image shows faint concentric bands in the gradient that the package's PNG does not have. Only warning: the missing font Inter |
+| 16 | a hand-written one-slide deck: the default theme plus `.slot-body > * { animation: fade .4s both; }` fading in from `opacity: 0` (`extra-entrance.keyx`, SHA-256 `78c5fa76b454ae06d6d8fd504e5da72591f0338f67445eaeda0e3c763a524a26`), same procedure, the comparison viewed | the export printed only the font warning and the unfilled-slot notes. In Keynote the body paragraph is fully visible and is a text item ("Editable entrance body." at 54,116). The browser's reference PDF of the comparison shows that paragraph very faint: the PDF was printed while the fade was running, which is not this exporter. Only warning: the missing font Inter |
+
+Not done in this run: the variable-webfont check of the previous record
+(Issue #910) was not repeated, because no source of that change is touched
+and no checklist deck uses a variable webfont. A deck in which pinned slot
+content is invisible at the start of a never-ending animation (it exports
+nothing, with the hidden-content note) was not opened in Keynote; automated
+tests cover that path.
 
 Differences from the browser that were seen, with their cause:
 
