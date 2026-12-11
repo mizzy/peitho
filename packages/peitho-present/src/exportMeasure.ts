@@ -114,7 +114,9 @@
  *   slotRaster with null rects and empty boxes. A wrapping inline root's line
  *   boxes and ancestor text-clipped glyph masks paint in that one picture. Restyling is scoped to this page, its containing boxes, and overlapping
  *   outside elements. Every restyled element/pseudo disables transitions with
- *   !important, including restore; authored animation stays unchanged. Restore
+ *   !important, including restore. The shared document guard pins only infinite
+ *   CSS animations on the default document timeline at local time zero;
+ *   finite animations stay unchanged. Restore
  *   restores authored styles except that transitions remain disabled.
  *   The CDP caller captures its clip at scale
  *   factor 2 with a transparent canvas before restoreRaster(). Each page's
@@ -202,7 +204,12 @@
  *   displacement rasterizes when a retained box occupies the displaced gap;
  *   spacing of exported content keeps main's native geometry. Multi-fragment
  *   inline slots inspect gaps against the shared paragraph's exported glyphs;
- *   their joining whitespace and sibling fragments never become retained boxes.
+ *   their joining whitespace and sibling fragments do not count for #904.
+ *   A retained box between the DOM-first and DOM-last exported glyph rasterizes
+ *   the fragment when it shares a line with exported ink. Out-of-flow boxes do
+ *   not count. Rect-less pseudos use DOM position regardless of wrapping, except
+ *   provably empty, unpainted inline pseudos. Existing reasons take precedence;
+ *   #810 still sees the same boxes, including sibling embedded elements.
  *   An unrepresentable gap makes the whole slot one picture. Generated content
  *   participates only in inline flow (including display:contents) or as a float. Before
  *   pseudos can occupy the first line's start; after pseudos can occupy the last
@@ -291,7 +298,7 @@ import type { Rect } from "../../../bindings/Rect";
 import { waitForImages } from "./imagesReady";
 import { guardMeasurementProbes, inspectLineBoxes, measureLineBoxes, hasDisplacedInlineAncestor, textLineGeometry, containsGlyphMidpoint, NON_TEXT } from "./exportLineBoxes";
 import type { InspectedLines, LineBox, ParagraphSource } from "./exportLineBoxes";
-import { beginExportMeasurement, completeExportMeasurement, failExportMeasurement, recordCaptureGuard, withoutExportTransitions,
+import { beginExportMeasurement, checkExportMeasurementDocument, completeExportMeasurement, failExportMeasurement, recordCaptureGuard, withoutExportTransitions,
   ERROR, REVEAL_HIDDEN, CAPTURE_KEEP, BOX_PAINT } from "./exportCapture";
 import type { RecordedPage, RecordedElement, RecordedPaint, RecordedPseudo, RecordedFragment, PaintProperty, ExportDecorationDiagnostic } from "./exportCapture";
 export { prepareExportBackground, isolateExportRaster, restoreExportRaster } from "./exportCapture";
@@ -328,8 +335,12 @@ type PendingParagraph = ParagraphGeometry & {
 };
 // Generated inline boxes are located by their adjoining pre-probe glyphs;
 // element/text boxes also retain their measured rects to exclude other lines.
-type RetainedInlineBox = { position: number; rects?: DOMRect[];
-  pseudo?: { element: Element; selector: "::before" | "::after" } };
+type RetainedInlineBox = { position: number } & (
+  { rects: DOMRect[]; element: Element; pseudo?: undefined }
+  | { rects?: undefined; element?: undefined; pseudo: { element: Element; selector: "::before" | "::after" } });
+// #810 and #904 share this strict vertical intersection; touching edges are not overlap.
+const overlapsLineInk = (rect: DOMRect, ink: DOMRect[]): boolean =>
+  ink.some(glyph => Math.min(rect.bottom, glyph.bottom) > Math.max(rect.top, glyph.top));
 type NativePicture = { rect: Rect; crop: { l: number; t: number; r: number; b: number } | null; radius: number };
 type FragmentDecision = { kind: "hidden" } | { kind: "raster"; reason?: RasterReason }
   | { kind: "native"; grid?: Rect; picture?: NativePicture; frameless?: boolean };
@@ -337,6 +348,7 @@ type TextPlan = {
   paragraphs: MeasuredParagraph[]; pending: PendingParagraph[]; styles: MeasuredRunStyle[];
   cells: Map<Element, MeasuredParagraph[]>; elements: Set<Element>;
   lines: Extract<InspectedLines, { kind: "native" }>;
+  rect: Rect | null;
 };
 type InspectedText = { kind: "native"; plan: TextPlan } | { kind: "raster"; reason: FragmentRasterReason };
 const PICTURE_ROOT = "img";
@@ -482,6 +494,7 @@ async function waitForExportSettle(
       }
       observer.takeRecords();
       // Parsed content (including a late mount) may initiate fonts only on layout.
+      checkExportMeasurementDocument(doc);
       doc.documentElement.getBoundingClientRect();
       const version = changes;
       const newWork = doc.fonts?.status === "loading" || images.some(image =>
@@ -670,6 +683,7 @@ class Measurement {
   }
 
   read(): ExportMeasurement {
+    checkExportMeasurementDocument(this.doc);
     const node = this.doc.getElementById("peitho-export-pages");
     if (!node) throw new Error("Missing Rust page records: script#peitho-export-pages");
     let records: unknown;
@@ -1013,7 +1027,7 @@ class Measurement {
       const paint = this.fragmentPaint(source);
       let decision: FragmentDecision = slotRaster ? { kind: "raster" } : this.classifyFragment(source, imageSlot, images, bounds, paint);
       let content: MeasuredContent;
-      let nativeRect: Rect | undefined;
+      let nativeRect: Rect | null | undefined;
       if (decision.kind === "hidden") content = { kind: "hidden" };
       else if (decision.kind === "raster") content = { ...decision };
       else if (decision.frameless) content = { kind: "text", paragraphs: [], textEndPx: 0 };
@@ -1026,33 +1040,23 @@ class Measurement {
           cornerRadius: { px: picture.radius } };
       } else {
         const table = source.roots.length === 1 && element.matches("table") ? element as HTMLTableElement : null;
-        const inspected = walker.inspect(table);
+        const inspected = walker.inspect(table, rootRects);
         if (inspected.kind === "raster") {
           decision = { kind: "raster", reason: { kind: "fragment", reason: inspected.reason } };
           content = decision;
         } else if (table) {
           content = this.table(table, walker, inspected.plan);
           nativeRect = decision.grid;
-        } else content = { kind: "text", paragraphs: walker.read(inspected.plan), textEndPx: 0 };
-      }
-      const rects = [...rootRects];
-      for (const range of source.ranges) {
-        const geometry = decision.kind === "native" ? walker.rangeGeometry.get(range) : undefined;
-        if (!geometry) {
-          rects.push(...Array.from(range.getClientRects()).map(rect => this.relative(rect)));
-          continue;
+        } else {
+          nativeRect = inspected.plan.rect;
+          content = { kind: "text", paragraphs: walker.read(inspected.plan), textEndPx: 0 };
         }
-        const boxes = geometry.rects;
-        const bounds = union(boxes.map((rect) => this.relative(rect)));
-        if (bounds === null) continue;
-        rects.push(boxes.some((rect) => rect.height > 0)
-          ? { ...bounds, y: geometry.top, h: geometry.bottom - geometry.top }
-          : bounds);
       }
       // A boxless/overflowing root cannot supply native shape geometry. Its
       // fallback still owns all visible descendant ink, rather than disappearing.
-      const painted = nativeRect ?? (decision.kind === "raster" && (!bounds || bounds.w <= 0 || bounds.h <= 0)
-        ? paint.bounds : union(rects));
+      const painted = nativeRect !== undefined ? nativeRect
+        : decision.kind === "raster" && (!bounds || bounds.w <= 0 || bounds.h <= 0)
+          ? paint.bounds : this.fragmentRect(source, rootRects);
       const rect = decision.kind === "hidden" || (decision.kind === "native" && decision.frameless) || painted === null || painted.w <= 0 || painted.h <= 0 ? null : painted;
       if (content.kind === "text") {
         if (rect === null) {
@@ -1086,6 +1090,26 @@ class Measurement {
       this.pendingCaptures.push({ source, measured, slot: this.captureSlot });
       return measured;
     });
+  }
+
+  /** Native text uses the inspected line extents for ranges, while fallback
+   * geometry retains the DOM boxes. The inspected rect also owns placement. */
+  fragmentRect(source: FragmentSource, rootRects: Rect[], ranges?: ReadonlyMap<Range, RangeGeometry>): Rect | null {
+    const rects = [...rootRects];
+    for (const range of source.ranges) {
+      const geometry = ranges?.get(range);
+      if (!geometry) {
+        rects.push(...Array.from(range.getClientRects()).map(rect => this.relative(rect)));
+        continue;
+      }
+      const boxes = geometry.rects;
+      const bounds = union(boxes.map(rect => this.relative(rect)));
+      if (bounds === null) continue;
+      rects.push(boxes.some(rect => rect.height > 0)
+        ? { ...bounds, y: geometry.top, h: geometry.bottom - geometry.top }
+        : bounds);
+    }
+    return union(rects);
   }
 
   /** Paint visibility is independent of the root's formatting box. Paragraph
@@ -1270,6 +1294,20 @@ class Measurement {
     // Pseudos have no DOM rects, so #808's fragment paint/clip inspection cannot
     // prove them hidden. After the shared CSS visibility check, err toward raster.
     return style.display === "contents" || style.display.startsWith("inline") || (!!style.cssFloat && style.cssFloat !== "none");
+  }
+
+  /** Rect-less pseudos are retained unless computed values prove no space or paint. */
+  emptyInlinePseudo(element: Element, selector: "::before" | "::after"): boolean {
+    const style = this.pseudoStyle(element, selector);
+    return ['""', "''"].includes(style.content)
+      && (style.display === "inline" || (style.display === "inline-block"
+        && [style.width, style.height, style.minWidth, style.minHeight].every(value => value === "0px")))
+      && SIDES.every(side => [style[`margin${side}`], style[`padding${side}`], style[`border${side}Width`]]
+        .every(value => value === "0px"))
+      && this.color(style.backgroundColor).a === 0 && style.backgroundImage === "none"
+      && style.borderImageSource === "none" && style.boxShadow === "none"
+      && style.filter === "none" && style.backdropFilter === "none"
+      && ["none", "hidden"].includes(style.outlineStyle);
   }
 
   retainedBoxRects(node: Node): DOMRect[] {
@@ -2079,8 +2117,8 @@ class Measurement {
   opacity(element: Element): number {
     let opacity = 1;
     for (let current: Element | null = element; current; current = current.parentElement) {
-      // Computed opacity is measured as-is. An entrance animation sampled at
-      // opacity:0 is therefore hidden on this export; animations get no exception.
+      // Computed opacity is measured as-is, including the time-zero frame of a
+      // pinned infinite CSS animation. Finite animations keep their elapsed time.
       opacity *= Number(this.style(current).opacity);
     }
     if (!Number.isFinite(opacity)) throw new Error("Unable to measure effective CSS opacity");
@@ -2399,16 +2437,20 @@ class Measurement {
     const inGap = (box: RetainedInlineBox, line: DOMRect[], left: number, right: number): boolean =>
       right - left > GEOMETRY_TOLERANCE_PX && (box.rects === undefined || box.rects.some(rect =>
         Math.min(rect.right, right) > Math.max(rect.left, left)
-        && line.some(glyph => Math.min(rect.bottom, glyph.bottom) > Math.max(rect.top, glyph.top))));
+        && overlapsLineInk(rect, line)));
     for (const box of retainedBoxes) {
       const { position } = box;
+      // Mid-paragraph pseudos were excluded from #810. Decide them only after
+      // all existing raster reasons, rather than assigning them to a line edge.
+      if (box.pseudo && position > geometry.glyphs.indexOf(ink[0])
+        && position <= geometry.glyphs.indexOf(ink.at(-1)!)) continue;
       // Include the exported spaces adjoining this boundary. Their advance is
       // already in native runs and must not be mistaken for retained content.
       const nonempty = (rect: DOMRect): boolean => rect.width > GEOMETRY_TOLERANCE_PX && rect.height > 0 && lineOf(rect) >= 0;
       const before = geometry.glyphs.slice(0, position).reverse().find(nonempty);
       const after = geometry.glyphs.slice(position).find(nonempty);
       const beforeLine = lineOf(before), afterLine = lineOf(after);
-      // Content between exported glyphs on one line retains main's geometry.
+      // Boundary geometry retains #810's line-edge rule. #904 is checked later.
       if (beforeLine !== afterLine) {
         if ((paragraph.align === "center" || paragraph.align === "right") && beforeLine >= 0
           && (!box.pseudo || (box.pseudo.selector === "::after" && beforeLine === lastLine))) {
@@ -2634,7 +2676,7 @@ class RunBuilder {
 
 /** Structural traversal captures paragraph content before inserting any probes. */
 class TextMeasurement {
-  readonly rangeGeometry = new Map<Range, RangeGeometry>();
+  private readonly rangeGeometry = new Map<Range, RangeGeometry>();
   private readonly paragraphs: MeasuredParagraph[] = [];
   private textBottom: number | undefined;
   private readonly itemCounts = new Map<Element, number>();
@@ -2651,7 +2693,7 @@ class TextMeasurement {
 
   /** The only paragraph discovery/run-rect walk. Unsupported native facts are
    * values here; the accepted plan is consumed without rediscovering sources. */
-  inspect(table: HTMLTableElement | null): InspectedText {
+  inspect(table: HTMLTableElement | null, rootRects: Rect[]): InspectedText {
     if (table) {
       for (const row of table.rows) for (const cell of row.cells) this.discoverCell(cell);
     } else {
@@ -2687,6 +2729,16 @@ class TextMeasurement {
     if (!table && inspected.boxes.some((box, index) => index > 0 && box.top < inspected.boxes[index - 1].bottom)) {
       return { kind: "raster", reason: { kind: "nonStackedParagraphs" } };
     }
+    for (const [index, entry] of this.pending.entries()) if (entry.source.range) {
+      const { top, bottom } = inspected.boxes[index];
+      Object.assign(this.rangeGeometry.get(entry.source.range)!, { top, bottom });
+    }
+    const rect = table ? null : this.measurement.fragmentRect(this.source, rootRects, this.rangeGeometry);
+    // This exact rect is returned on the wire and subtracted by place(). Use
+    // the same inspected first line as finish(), with no tolerance or clamp.
+    if (rect && inspected.boxes[0] && inspected.boxes[0].top < rect.y) {
+      return { kind: "raster", reason: { kind: "firstParagraphAboveBox" } };
+    }
     // Mirror layout/derivation.rs::position_text and its CellMargin conversion:
     // top must be strictly before the padded body's bottom; margins round to
     // unsigned EMU. Line bottoms are not a limit: a:tr/@h is only a minimum.
@@ -2704,8 +2756,25 @@ class TextMeasurement {
         return { kind: "raster", reason: { kind: "textLeavingCell" } };
       }
     }
+    // #904 uses DOM position, including raised glyphs and wraps. Keep every
+    // existing reason above; do not infer a rect-less pseudo's visual line.
+    if (this.pending.some(entry => {
+      const { glyphs, textGlyphs, retainedBoxes } = entry.slotParagraph ?? entry;
+      const ink = textGlyphs.filter(rect => rect.width > GEOMETRY_TOLERANCE_PX && rect.height > 0);
+      const first = glyphs.indexOf(ink[0]), last = glyphs.indexOf(ink.at(-1)!);
+      return first >= 0 && retainedBoxes.some(box => {
+        if (box.position <= first || box.position > last) return false;
+        if (!box.rects) return true;
+        if (["absolute", "fixed"].includes(this.measurement.style(box.element).position)) return false;
+        // Keep sibling embedded boxes in #810's collection and line-edge rule,
+        // but their own fragment already decides how they export.
+        if (box.element.matches(NON_TEXT)
+          && this.source.inlineRanges?.some(range => range.intersectsNode(box.element))) return false;
+        return box.rects.some(rect => overlapsLineInk(rect, ink));
+      });
+    })) return { kind: "raster", reason: { kind: "unrepresentableInlineContent" } };
     const plan = this.plan = { paragraphs: this.paragraphs, pending: this.pending, styles: this.styles,
-      cells: this.cells, elements: this.elements, lines: inspected };
+      cells: this.cells, elements: this.elements, lines: inspected, rect };
     return { kind: "native", plan };
   }
 
@@ -2751,14 +2820,13 @@ class TextMeasurement {
   private finish(boxes: LineBox[]): void {
     let previous: number | undefined;
     for (const [index, entry] of this.pending.entries()) {
-      const { paragraph, cellTop, source } = entry;
+      const { paragraph, cellTop } = entry;
       const { top, bottom, linePitchPx } = boxes[index];
       paragraph.linePitchPx = linePitchPx;
       const gap = top - (cellTop ?? previous ?? 0);
       paragraph.spaceBeforePx = cellTop === undefined ? gap : cellFirstLineGap(top, cellTop);
       previous = bottom;
       this.textBottom = bottom;
-      if (source.range) Object.assign(this.rangeGeometry.get(source.range)!, { top, bottom });
     }
   }
 
@@ -2838,7 +2906,8 @@ class TextMeasurement {
       const boxes = node instanceof Element ? [node, ...node.querySelectorAll("*")] : [node];
       for (const candidate of boxes) {
         const rects = this.measurement.retainedBoxRects(candidate);
-        if (rects.length) retainedBoxes.push({ position, rects });
+        if (rects.length) retainedBoxes.push({ position, rects,
+          element: candidate instanceof Element ? candidate : candidate.parentElement! });
       }
     };
     const retainSiblings = (element: Node, side: "previousSibling" | "nextSibling", position: number): void => {
@@ -2878,7 +2947,7 @@ class TextMeasurement {
         for (const child of element.childNodes) visit(child);
         if (!element.textContent && !element.matches("br")) {
           const rects = this.measurement.retainedBoxRects(element);
-          if (rects.length) retainedBoxes.push({ position: glyphs.length, rects });
+          if (rects.length) retainedBoxes.push({ position: glyphs.length, rects, element });
         }
         generated(element, "::after");
       } else if (node.nodeType === Node.TEXT_NODE) {
@@ -2915,7 +2984,7 @@ class TextMeasurement {
         const { element, selector } = box.pseudo;
         if (box.position <= first) return selector === "::before" && !!firstTextElement && element.contains(firstTextElement);
         if (box.position > last) return selector === "::after" && !!lastTextElement && element.contains(lastTextElement);
-        return false;
+        return !this.measurement.emptyInlinePseudo(element, selector);
       }), revealSkipped };
   }
 

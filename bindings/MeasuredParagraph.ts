@@ -88,6 +88,8 @@ displacement?: ParagraphDisplacement,
  * zero-height list parent described above. Only when subtracting a cell's
  * padding-inset origin, offsets in (-1/32, 0) px are reported as zero:
  * Chrome 158 rounds computed padding to 8.8px for layout using 8.796875px.
+ * Outside cells, a first line above the fragment rect rasterizes the fragment
+ * with FirstParagraphAboveBox; subsequent negative gaps use NonStackedParagraphs.
  * All other gaps pass through unchanged; negative wire values fail validation.
  */
 spaceBeforePx: number, 

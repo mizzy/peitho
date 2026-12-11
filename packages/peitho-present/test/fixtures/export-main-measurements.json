@@ -1786,44 +1786,13 @@
                     "ownership": "shape"
                   },
                   "content": {
-                    "kind": "text",
-                    "paragraphs": [
-                      {
-                        "align": "left",
-                        "level": 0,
-                        "list": null,
-                        "softWrapped": false,
-                        "marginLeftPx": 0,
-                        "marginRightPx": 0,
-                        "spaceBeforePx": 0,
-                        "linePitchPx": 30,
-                        "runs": [
-                          {
-                            "text": "Text more",
-                            "style": {
-                              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
-                              "sizePx": 24,
-                              "color": {
-                                "r": 17,
-                                "g": 34,
-                                "b": 51,
-                                "a": 1
-                              },
-                              "bold": false,
-                              "italic": false,
-                              "underline": false,
-                              "strike": false,
-                              "letterSpacingPx": 0,
-                              "baselineShift": "none",
-                              "highlight": null
-                            },
-                            "href": null,
-                            "breakBefore": 0
-                          }
-                        ]
+                    "kind": "raster",
+                    "reason": {
+                      "kind": "fragment",
+                      "reason": {
+                        "kind": "unrepresentableInlineContent"
                       }
-                    ],
-                    "textEndPx": 30
+                    }
                   },
                   "decorations": []
                 }

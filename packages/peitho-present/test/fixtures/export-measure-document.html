@@ -1050,17 +1050,20 @@ var PeithoExportMeasure = (() => {
     if (prior?.raster) stateError("restore raster isolation before measurement");
     if (prior?.phase === "measuring") stateError("measurement is already running");
     if (prior?.phase === "failed" && !doc.documentElement.hasAttribute(ERROR)) stateError("this measurement document failed");
-    if (prior && !prior.sheet.check()) {
+    const sheet = prior?.sheet ?? new CaptureSheet(doc);
+    if (!sheet.check()) {
       fail("ExportCaptureDomError", "static capture stylesheet changed before measurement");
     }
-    const sheet = prior?.sheet ?? new CaptureSheet(doc);
     const state = { sheet, phase: "measuring", backgroundStarted: false, pages: [] };
     states.set(doc, state);
     return state.pages;
   }
+  function checkExportMeasurementDocument(doc) {
+    if (!states.get(doc).sheet.check()) fail("ExportCaptureDomError", "static capture stylesheet changed during measurement");
+  }
   function completeExportMeasurement(doc) {
+    checkExportMeasurementDocument(doc);
     const state = states.get(doc);
-    if (!state.sheet.check()) fail("ExportCaptureDomError", "static capture stylesheet changed during measurement");
     state.phase = "measured";
     for (const page of state.pages) allowAttribute(page, doc.documentElement, "data-peitho-export-measured");
   }
@@ -1294,14 +1297,8 @@ var PeithoExportMeasure = (() => {
   }
   var CAPTURE_RULE_COUNT_ERROR = "capture stylesheet rule count differs; a rule did not parse or was blocked";
   var CaptureSheet = class {
-    node;
-    parent;
-    next;
-    text;
-    sheet;
-    layer;
-    expected = [];
     constructor(doc) {
+      this.doc = doc;
       const nodes = doc.querySelectorAll("[data-peitho-export-capture]");
       const node = nodes[0];
       if (nodes.length !== 1 || node.tagName !== "STYLE" || node.parentNode !== doc.head || node.attributes.length !== 1 || node.getAttribute("data-peitho-export-capture") !== "") {
@@ -1321,6 +1318,14 @@ var PeithoExportMeasure = (() => {
         fail("ExportCaptureSheetError", "malformed static capture stylesheet: expected an empty peitho-export-capture layer");
       }
     }
+    doc;
+    node;
+    parent;
+    next;
+    text;
+    sheet;
+    layer;
+    expected = [];
     insert(rules) {
       const group = { sheet: this, rules: [] };
       const layer = this.layer;
@@ -1354,10 +1359,20 @@ var PeithoExportMeasure = (() => {
         const sheet = this.node.sheet;
         if (!this.node.isConnected || this.node.parentNode !== this.parent || this.node.nextSibling !== this.next || this.node.textContent !== this.text || this.node.attributes.length !== 1 || this.node.getAttribute("data-peitho-export-capture") !== "" || sheet !== this.sheet || sheet.disabled || sheet.cssRules.length !== 1 || sheet.cssRules[0] !== this.layer) return false;
         const rules = this.layer.cssRules;
-        return rules.length === this.expected.length && this.expected.every(({ rule, text }, index) => rules[index] === rule && rules[index].cssText === text);
+        if (rules.length !== this.expected.length || !this.expected.every(({ rule, text }, index) => rules[index] === rule && rules[index].cssText === text)) return false;
       } catch {
         return false;
       }
+      const CSSAnimation = this.doc.defaultView?.CSSAnimation;
+      if (CSSAnimation) {
+        for (const animation of this.doc.getAnimations()) {
+          if (animation instanceof CSSAnimation && animation.timeline === this.doc.timeline && animation.effect?.getComputedTiming().iterations === Infinity && animation.currentTime !== null && (animation.playState !== "paused" || animation.currentTime !== 0 || animation.pending)) {
+            animation.pause();
+            animation.currentTime = 0;
+          }
+        }
+      }
+      return true;
     }
   };
   function insertCaptureRules(page, rules) {
@@ -1367,11 +1382,14 @@ var PeithoExportMeasure = (() => {
     if (!sheet.check()) {
       fail("ExportCaptureDomError", `${pageLabel(page)}: injected capture stylesheet changed`);
     }
+    let group;
     try {
-      return sheet.insert(rules);
+      group = sheet.insert(rules);
     } catch {
       fail("ExportCaptureDomError", `${pageLabel(page)}: ${CAPTURE_RULE_COUNT_ERROR}`);
     }
+    if (!sheet.check()) fail("ExportCaptureDomError", `${pageLabel(page)}: injected capture stylesheet changed`);
+    return group;
   }
   function withoutExportTransitions(page, run, rules = []) {
     const doc = page.slide.ownerDocument;
@@ -1380,6 +1398,7 @@ var PeithoExportMeasure = (() => {
     const injected = insertCaptureRules(page, [`*, ::before, ::after, ::marker { ${declaration.cssText} }`]);
     const originals = /* @__PURE__ */ new Map();
     const flush = () => {
+      checkExportMeasurementDocument(doc);
       doc.documentElement.getBoundingClientRect();
     };
     try {
@@ -1639,6 +1658,7 @@ var PeithoExportMeasure = (() => {
   }
   var GEOMETRY_TOLERANCE_PX = 1 / 64;
   var SIDES = ["Left", "Top", "Right", "Bottom"];
+  var overlapsLineInk = (rect, ink) => ink.some((glyph) => Math.min(rect.bottom, glyph.bottom) > Math.max(rect.top, glyph.top));
   var PICTURE_ROOT = "img";
   function isContentSized(container, actual, probeWidth, contentBox, cache) {
     let contentSized = cache.get(container);
@@ -1759,6 +1779,7 @@ var PeithoExportMeasure = (() => {
           if (image.getAttribute("loading") !== "eager") image.setAttribute("loading", "eager");
         }
         observer.takeRecords();
+        checkExportMeasurementDocument(doc);
         doc.documentElement.getBoundingClientRect();
         const version = changes;
         const newWork = doc.fonts?.status === "loading" || images.some((image) => !image.complete && (image.hasAttribute("src") || image.currentSrc));
@@ -1936,6 +1957,7 @@ var PeithoExportMeasure = (() => {
       return boxes;
     }
     read() {
+      checkExportMeasurementDocument(this.doc);
       const node = this.doc.getElementById("peitho-export-pages");
       if (!node) throw new Error("Missing Rust page records: script#peitho-export-pages");
       let records;
@@ -2295,28 +2317,19 @@ var PeithoExportMeasure = (() => {
           };
         } else {
           const table = source.roots.length === 1 && element.matches("table") ? element : null;
-          const inspected = walker.inspect(table);
+          const inspected = walker.inspect(table, rootRects);
           if (inspected.kind === "raster") {
             decision = { kind: "raster", reason: { kind: "fragment", reason: inspected.reason } };
             content = decision;
           } else if (table) {
             content = this.table(table, walker, inspected.plan);
             nativeRect = decision.grid;
-          } else content = { kind: "text", paragraphs: walker.read(inspected.plan), textEndPx: 0 };
-        }
-        const rects = [...rootRects];
-        for (const range of source.ranges) {
-          const geometry = decision.kind === "native" ? walker.rangeGeometry.get(range) : void 0;
-          if (!geometry) {
-            rects.push(...Array.from(range.getClientRects()).map((rect2) => this.relative(rect2)));
-            continue;
+          } else {
+            nativeRect = inspected.plan.rect;
+            content = { kind: "text", paragraphs: walker.read(inspected.plan), textEndPx: 0 };
           }
-          const boxes = geometry.rects;
-          const bounds2 = union(boxes.map((rect2) => this.relative(rect2)));
-          if (bounds2 === null) continue;
-          rects.push(boxes.some((rect2) => rect2.height > 0) ? { ...bounds2, y: geometry.top, h: geometry.bottom - geometry.top } : bounds2);
         }
-        const painted = nativeRect ?? (decision.kind === "raster" && (!bounds || bounds.w <= 0 || bounds.h <= 0) ? paint.bounds : union(rects));
+        const painted = nativeRect !== void 0 ? nativeRect : decision.kind === "raster" && (!bounds || bounds.w <= 0 || bounds.h <= 0) ? paint.bounds : this.fragmentRect(source, rootRects);
         const rect = decision.kind === "hidden" || decision.kind === "native" && decision.frameless || painted === null || painted.w <= 0 || painted.h <= 0 ? null : painted;
         if (content.kind === "text") {
           if (rect === null) {
@@ -2345,6 +2358,23 @@ var PeithoExportMeasure = (() => {
         this.pendingCaptures.push({ source, measured, slot: this.captureSlot });
         return measured;
       });
+    }
+    /** Native text uses the inspected line extents for ranges, while fallback
+     * geometry retains the DOM boxes. The inspected rect also owns placement. */
+    fragmentRect(source, rootRects, ranges) {
+      const rects = [...rootRects];
+      for (const range of source.ranges) {
+        const geometry = ranges?.get(range);
+        if (!geometry) {
+          rects.push(...Array.from(range.getClientRects()).map((rect) => this.relative(rect)));
+          continue;
+        }
+        const boxes = geometry.rects;
+        const bounds = union(boxes.map((rect) => this.relative(rect)));
+        if (bounds === null) continue;
+        rects.push(boxes.some((rect) => rect.height > 0) ? { ...bounds, y: geometry.top, h: geometry.bottom - geometry.top } : bounds);
+      }
+      return union(rects);
     }
     /** Paint visibility is independent of the root's formatting box. Paragraph
      * capabilities are inspected only by TextMeasurement's native source walk. */
@@ -2500,6 +2530,11 @@ var PeithoExportMeasure = (() => {
       const style = this.pseudoStyle(element, selector);
       if (!style.content || ["none", "normal"].includes(style.content) || style.display === "none" || ["absolute", "fixed"].includes(style.position) || !this.painted(element, style)) return false;
       return style.display === "contents" || style.display.startsWith("inline") || !!style.cssFloat && style.cssFloat !== "none";
+    }
+    /** Rect-less pseudos are retained unless computed values prove no space or paint. */
+    emptyInlinePseudo(element, selector) {
+      const style = this.pseudoStyle(element, selector);
+      return ['""', "''"].includes(style.content) && (style.display === "inline" || style.display === "inline-block" && [style.width, style.height, style.minWidth, style.minHeight].every((value) => value === "0px")) && SIDES.every((side) => [style[`margin${side}`], style[`padding${side}`], style[`border${side}Width`]].every((value) => value === "0px")) && this.color(style.backgroundColor).a === 0 && style.backgroundImage === "none" && style.borderImageSource === "none" && style.boxShadow === "none" && style.filter === "none" && style.backdropFilter === "none" && ["none", "hidden"].includes(style.outlineStyle);
     }
     retainedBoxRects(node) {
       const owner = node instanceof Element ? node : node.parentElement;
@@ -3546,9 +3581,10 @@ var PeithoExportMeasure = (() => {
         right: Math.max(...line.map((rect) => rect.right)) - this.origin.left
       }));
       const edgeBoxes = occupied.map(() => false);
-      const inGap = (box, line, left, right) => right - left > GEOMETRY_TOLERANCE_PX && (box.rects === void 0 || box.rects.some((rect) => Math.min(rect.right, right) > Math.max(rect.left, left) && line.some((glyph) => Math.min(rect.bottom, glyph.bottom) > Math.max(rect.top, glyph.top))));
+      const inGap = (box, line, left, right) => right - left > GEOMETRY_TOLERANCE_PX && (box.rects === void 0 || box.rects.some((rect) => Math.min(rect.right, right) > Math.max(rect.left, left) && overlapsLineInk(rect, line)));
       for (const box of retainedBoxes) {
         const { position } = box;
+        if (box.pseudo && position > geometry.glyphs.indexOf(ink[0]) && position <= geometry.glyphs.indexOf(ink.at(-1))) continue;
         const nonempty = (rect) => rect.width > GEOMETRY_TOLERANCE_PX && rect.height > 0 && lineOf(rect) >= 0;
         const before = geometry.glyphs.slice(0, position).reverse().find(nonempty);
         const after = geometry.glyphs.slice(position).find(nonempty);
@@ -3784,7 +3820,7 @@ var PeithoExportMeasure = (() => {
     root;
     /** The only paragraph discovery/run-rect walk. Unsupported native facts are
      * values here; the accepted plan is consumed without rediscovering sources. */
-    inspect(table) {
+    inspect(table, rootRects) {
       if (table) {
         for (const row of table.rows) for (const cell of row.cells) this.discoverCell(cell);
       } else {
@@ -3805,13 +3841,21 @@ var PeithoExportMeasure = (() => {
         entry.retainedBoxes = entry.retainedBoxes.filter((box) => {
           if (!box.pseudo) return true;
           const { element, selector } = box.pseudo;
-          return !this.pending.some((other, otherIndex) => (selector === "::before" ? otherIndex < index : otherIndex > index) && other.textGlyphs.some((rect) => rect.width > GEOMETRY_TOLERANCE_PX && rect.height > 0) && other.source.nodes.some((node) => element.contains(node)));
+          return !this.pending.some((other, otherIndex) => (selector === "::before" ? otherIndex < index : otherIndex > index) && other.textGlyphs.some((rect2) => rect2.width > GEOMETRY_TOLERANCE_PX && rect2.height > 0) && other.source.nodes.some((node) => element.contains(node)));
         });
       }
       const inspected = this.measurement.inspectLines(this.pending, this.guards, this.body);
       if (inspected.kind === "raster") return inspected;
       if (!table && inspected.boxes.some((box, index) => index > 0 && box.top < inspected.boxes[index - 1].bottom)) {
         return { kind: "raster", reason: { kind: "nonStackedParagraphs" } };
+      }
+      for (const [index, entry] of this.pending.entries()) if (entry.source.range) {
+        const { top, bottom } = inspected.boxes[index];
+        Object.assign(this.rangeGeometry.get(entry.source.range), { top, bottom });
+      }
+      const rect = table ? null : this.measurement.fragmentRect(this.source, rootRects, this.rangeGeometry);
+      if (rect && inspected.boxes[0] && inspected.boxes[0].top < rect.y) {
+        return { kind: "raster", reason: { kind: "firstParagraphAboveBox" } };
       }
       for (const [index, entry] of this.pending.entries()) if (entry.cell && entry.body) {
         const { cell, body, paragraph } = entry;
@@ -3822,13 +3866,26 @@ var PeithoExportMeasure = (() => {
           return { kind: "raster", reason: { kind: "textLeavingCell" } };
         }
       }
+      if (this.pending.some((entry) => {
+        const { glyphs, textGlyphs, retainedBoxes } = entry.slotParagraph ?? entry;
+        const ink = textGlyphs.filter((rect2) => rect2.width > GEOMETRY_TOLERANCE_PX && rect2.height > 0);
+        const first = glyphs.indexOf(ink[0]), last = glyphs.indexOf(ink.at(-1));
+        return first >= 0 && retainedBoxes.some((box) => {
+          if (box.position <= first || box.position > last) return false;
+          if (!box.rects) return true;
+          if (["absolute", "fixed"].includes(this.measurement.style(box.element).position)) return false;
+          if (box.element.matches(NON_TEXT) && this.source.inlineRanges?.some((range) => range.intersectsNode(box.element))) return false;
+          return box.rects.some((rect2) => overlapsLineInk(rect2, ink));
+        });
+      })) return { kind: "raster", reason: { kind: "unrepresentableInlineContent" } };
       const plan = this.plan = {
         paragraphs: this.paragraphs,
         pending: this.pending,
         styles: this.styles,
         cells: this.cells,
         elements: this.elements,
-        lines: inspected
+        lines: inspected,
+        rect
       };
       return { kind: "native", plan };
     }
@@ -3869,14 +3926,13 @@ var PeithoExportMeasure = (() => {
     finish(boxes) {
       let previous;
       for (const [index, entry] of this.pending.entries()) {
-        const { paragraph, cellTop, source } = entry;
+        const { paragraph, cellTop } = entry;
         const { top, bottom, linePitchPx } = boxes[index];
         paragraph.linePitchPx = linePitchPx;
         const gap = top - (cellTop ?? previous ?? 0);
         paragraph.spaceBeforePx = cellTop === void 0 ? gap : cellFirstLineGap(top, cellTop);
         previous = bottom;
         this.textBottom = bottom;
-        if (source.range) Object.assign(this.rangeGeometry.get(source.range), { top, bottom });
       }
     }
     /** Vertical offsets use the fragment union; columns already use the body box. */
@@ -3946,7 +4002,11 @@ var PeithoExportMeasure = (() => {
         const boxes = node instanceof Element ? [node, ...node.querySelectorAll("*")] : [node];
         for (const candidate of boxes) {
           const rects2 = this.measurement.retainedBoxRects(candidate);
-          if (rects2.length) retainedBoxes.push({ position, rects: rects2 });
+          if (rects2.length) retainedBoxes.push({
+            position,
+            rects: rects2,
+            element: candidate instanceof Element ? candidate : candidate.parentElement
+          });
         }
       };
       const retainSiblings = (element, side, position) => {
@@ -3988,7 +4048,7 @@ var PeithoExportMeasure = (() => {
           for (const child of element.childNodes) visit(child);
           if (!element.textContent && !element.matches("br")) {
             const rects2 = this.measurement.retainedBoxRects(element);
-            if (rects2.length) retainedBoxes.push({ position: glyphs.length, rects: rects2 });
+            if (rects2.length) retainedBoxes.push({ position: glyphs.length, rects: rects2, element });
           }
           generated(element, "::after");
         } else if (node.nodeType === Node.TEXT_NODE) {
@@ -4036,7 +4096,7 @@ var PeithoExportMeasure = (() => {
           const { element, selector } = box.pseudo;
           if (box.position <= first) return selector === "::before" && !!firstTextElement && element.contains(firstTextElement);
           if (box.position > last) return selector === "::after" && !!lastTextElement && element.contains(lastTextElement);
-          return false;
+          return !this.measurement.emptyInlinePseudo(element, selector);
         }),
         revealSkipped
       };
@@ -4151,7 +4211,8 @@ var PeithoExportMeasure = (() => {
         // Raster-root generated content belongs to the background; descendant
         // generated content belongs to the raster. Number attributes remain intact;
         // only a measured page-number pseudo transfers. Transitions stay disabled
-        // after restore; animations remain unchanged.
+        // after restore. Infinite CSS animations on the default document timeline
+        // are pinned at local time zero; finite animations and authored delays remain.
         // Diagnostics are per fragment/kind; optional detail explains the note.
         // clip-text keeps background glyph pixels; generated-decoration reports
         // omitted propagated underline/strike segments under retained generated text.

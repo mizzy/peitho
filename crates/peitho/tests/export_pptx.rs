@@ -2729,6 +2729,138 @@ fn export_pptx_falls_back_per_fragment_and_reports_each_logical_fragment_once() 
 
 #[test]
 #[ignore = "requires real Chrome and xmllint"]
+fn export_pptx_pins_infinite_css_animation_backgrounds() {
+    let chrome = util::test_chrome_path().expect("Chrome is required for CSS animation test");
+    let dir = util::animated_background_deck();
+    let css_path = dir.path().join("css/glow.css");
+    let animated_css = fs::read_to_string(&css_path).unwrap();
+    assert_eq!(animated_css.matches(util::GLOW_ANIMATION).count(), 1);
+    let unanimated_css = animated_css.replace(util::GLOW_ANIMATION, "");
+    let delayed_css = format!("{animated_css}\n.peitho-slide {{ animation-delay: -6s; }}\n");
+    let export_background = |variant: &'static str, css: &str, repeat: usize| {
+        fs::write(&css_path, css).unwrap();
+        let mut exports = Vec::new();
+        for _ in 0..repeat {
+            Command::cargo_bin("peitho")
+                .unwrap()
+                .current_dir(dir.path())
+                .env("PEITHO_CHROME_PATH", &chrome)
+                .env("NO_COLOR", "1")
+                .args(["export", "pptx"])
+                .assert()
+                .append_context("animation variant", variant)
+                .success()
+                .stdout("exported 2 slide(s) to deck.pptx\n");
+            exports.push(fs::read(dir.path().join("deck.pptx")).unwrap());
+        }
+        if repeat > 1 {
+            assert!(
+                exports[0] == exports[1],
+                "{variant}: consecutive package bytes differ: {}",
+                package_differences(&exports[0], &exports[1])
+            );
+        }
+        pptx_package_support::assert_package_valid_with(
+            &exports[0],
+            &pptx_package_support::schema_root(),
+        )
+        .unwrap();
+        let parts = package_parts(&exports[0]).unwrap();
+        let pngs: Vec<_> = parts
+            .iter()
+            .filter(|(name, _)| name.ends_with(".png"))
+            .collect();
+        assert_eq!(
+            pngs.len(),
+            1,
+            "{variant}: expected one shared background PNG"
+        );
+        let xml = package_xml(&exports[0]);
+        let slide_xml: Vec<_> = slides(&xml).collect();
+        assert_eq!(slide_xml.len(), 2, "{variant}: expected two slides");
+        for slide in slide_xml {
+            let doc = roxmltree::Document::parse(slide).unwrap();
+            assert!(
+                !doc.descendants().any(|node| node.has_tag_name("bg")),
+                "{variant}: slide must not override its layout background"
+            );
+        }
+        let layouts: Vec<_> = xml
+            .iter()
+            .filter(|(name, _)| name.starts_with("ppt/slideLayouts/") && name.ends_with(".xml"))
+            .collect();
+        assert_eq!(layouts.len(), 1, "{variant}: expected one shared layout");
+        let layout = roxmltree::Document::parse(layouts[0].1).unwrap();
+        let background = layout
+            .descendants()
+            .find(|node| node.has_tag_name("bg"))
+            .unwrap();
+        assert!(
+            background
+                .descendants()
+                .any(|node| node.has_tag_name("blip")),
+            "{variant}: layout must have a background picture"
+        );
+        // The fixture has no content pictures: its only PNG is the validated
+        // layout background. Compare the media bytes, not its package path.
+        pngs[0].1.to_vec()
+    };
+    let zero = export_background("zero delay", &animated_css, 2);
+    let unanimated = export_background("animation removed", &unanimated_css, 1);
+    assert!(
+        zero == unanimated,
+        "time-zero background differs from the unanimated style matching the from keyframe"
+    );
+    let delayed = export_background("delay -6s", &delayed_css, 2);
+    assert!(
+        delayed != zero,
+        "delay -6s background equals zero-delay background; authored delay was not preserved"
+    );
+}
+
+#[test]
+#[ignore = "requires real Chrome and xmllint"]
+fn export_pptx_preserves_finite_entrance_animation_text() {
+    let chrome = util::test_chrome_path().expect("Chrome is required for entrance animation test");
+    let dir = util::entrance_animation_deck();
+    let mut diagnostics = Vec::new();
+    for animated in [true, false] {
+        if !animated {
+            fs::remove_file(dir.path().join("css/fade.css")).unwrap();
+        }
+        let output = Command::cargo_bin("peitho")
+            .unwrap()
+            .current_dir(dir.path())
+            .env("PEITHO_CHROME_PATH", &chrome)
+            .env("NO_COLOR", "1")
+            .args(["export", "pptx"])
+            .assert()
+            .success()
+            .stdout("exported 1 slide(s) to deck.pptx\n")
+            .stderr(predicate::str::contains("hidden by the layout's CSS").not())
+            .get_output()
+            .clone();
+        diagnostics.push(output.stderr);
+        let bytes = fs::read(dir.path().join("deck.pptx")).unwrap();
+        pptx_package_support::assert_package_valid_with(
+            &bytes,
+            &pptx_package_support::schema_root(),
+        )
+        .unwrap();
+        let xml = package_xml(&bytes);
+        let slide = roxmltree::Document::parse(slides(&xml).next().unwrap()).unwrap();
+        assert!(
+            slide
+                .descendants()
+                .any(|node| node.has_tag_name("sp")
+                    && drawing_text(node) == "Editable entrance body.")
+        );
+    }
+    assert_eq!(diagnostics[0], diagnostics[1]);
+}
+
+#[test]
+#[ignore = "requires real Chrome and xmllint"]
 fn export_pptx_hides_empty_clip_path_heading() {
     let chrome = util::test_chrome_path().expect("Chrome is required for clip-path heading test");
     let dir = util::clip_path_heading_deck();
@@ -2760,6 +2892,184 @@ fn export_pptx_hides_empty_clip_path_heading() {
         }
     }
     assert!(slides(&parts).any(|slide| slide.contains("Visible body.")));
+}
+
+#[test]
+#[ignore = "requires real Chrome and xmllint"]
+fn export_pptx_rasterizes_first_paragraph_above_box() {
+    let chrome = util::test_chrome_path().expect("Chrome is required for paragraph fallback test");
+    for dir in util::first_paragraph_above_box_decks() {
+        Command::cargo_bin("peitho")
+            .unwrap()
+            .current_dir(dir.path())
+            .env("PEITHO_CHROME_PATH", &chrome)
+            .env("NO_COLOR", "1")
+            .args(["export", "pptx"])
+            .assert()
+            .success()
+            .stdout("exported 1 slide(s) to deck.pptx\n")
+            .stderr(predicate::str::contains(
+                "note: slide 'first-paragraph-above-box' step 0, slot 'body', fragment 'body:0' at source line 3: content was exported as an image because its text starts above its own box",
+            ).count(1));
+        let bytes = fs::read(dir.path().join("deck.pptx")).unwrap();
+        pptx_package_support::assert_package_valid_with(
+            &bytes,
+            &pptx_package_support::schema_root(),
+        )
+        .unwrap();
+        let parts = package_xml(&bytes);
+        let slides: Vec<_> = slides(&parts).collect();
+        assert_eq!(slides.len(), 1);
+        let doc = roxmltree::Document::parse(slides[0]).unwrap();
+        let pictures: Vec<_> = doc
+            .descendants()
+            .filter(|n| n.has_tag_name("pic"))
+            .collect();
+        assert_eq!(pictures.len(), 1);
+        assert_eq!(
+            pictures[0]
+                .descendants()
+                .find(|n| n.has_tag_name("cNvPr"))
+                .unwrap()
+                .attribute("descr"),
+            Some("First paragraph.\nSecond paragraph.")
+        );
+        assert_eq!(doc.descendants().filter(|n| n.has_tag_name("p")).count(), 2);
+        assert_eq!(
+            doc.descendants()
+                .filter(|n| n.has_tag_name("t"))
+                .filter_map(|n| n.text())
+                .collect::<Vec<_>>(),
+            ["First paragraph above box", "Editable body."]
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires real Chrome and xmllint"]
+fn export_pptx_rasterizes_mid_line_footnote_separator() {
+    assert_mid_line_retained_content(
+        util::footnote_separator_deck(),
+        "footnote-separators",
+        "A claim with two sources.",
+        &["Footnote separators", "Source A.", "Source B."],
+    );
+}
+
+#[test]
+#[ignore = "requires real Chrome and xmllint"]
+fn export_pptx_rasterizes_mid_line_link_icons() {
+    assert_mid_line_retained_content(
+        util::link_icon_row_deck(),
+        "link-icons",
+        "First Second Third",
+        &["Link icons"],
+    );
+}
+
+#[test]
+#[ignore = "requires real Chrome and xmllint"]
+fn export_pptx_keeps_empty_mid_line_code_pseudos_native() {
+    let chrome = util::test_chrome_path().expect("Chrome is required for empty inline pseudos");
+    for inline_block in [false, true] {
+        let dir = util::empty_inline_code_pseudo_deck(inline_block);
+        let result = Command::cargo_bin("peitho")
+            .unwrap()
+            .current_dir(dir.path())
+            .env("PEITHO_CHROME_PATH", &chrome)
+            .env("NO_COLOR", "1")
+            .args(["export", "pptx"])
+            .output()
+            .unwrap();
+        util::remove_retained_workspace_if_failed(&result);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            result.status.success(),
+            "inline-block={inline_block}: {stderr}"
+        );
+        assert!(!stderr.contains("exported as an image"), "{stderr}");
+        let bytes = fs::read(dir.path().join("deck.pptx")).unwrap();
+        pptx_package_support::assert_package_valid_with(
+            &bytes,
+            &pptx_package_support::schema_root(),
+        )
+        .unwrap();
+        let parts = package_xml(&bytes);
+        let doc = roxmltree::Document::parse(&parts["ppt/slides/slide1.xml"]).unwrap();
+        assert!(!doc.descendants().any(|node| node.has_tag_name("pic")));
+        assert_eq!(drawing_text(text_shape(&doc, "body")), "Before code after.");
+        assert_eq!(
+            drawing_text(text_shape(&doc, "title")),
+            "Empty inline pseudo"
+        );
+    }
+}
+
+fn assert_mid_line_retained_content(
+    dir: tempfile::TempDir,
+    key: &str,
+    description: &str,
+    native_text: &[&str],
+) {
+    let chrome = util::test_chrome_path().expect("Chrome is required for retained inline content");
+    let result = Command::cargo_bin("peitho")
+        .unwrap()
+        .current_dir(dir.path())
+        .env("PEITHO_CHROME_PATH", chrome)
+        .env("NO_COLOR", "1")
+        .args(["export", "pptx"])
+        .output()
+        .unwrap();
+    util::remove_retained_workspace_if_failed(&result);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(result.stdout, b"exported 1 slide(s) to deck.pptx\n");
+    let stderr = String::from_utf8(result.stderr).unwrap();
+    let note = format!("note: slide '{key}' step 0, slot 'body', fragment 'body:0' at source line 3: content was exported as an image because in-flow content cannot share its native text geometry");
+    assert_eq!(stderr.matches(&note).count(), 1, "{stderr}");
+    assert_eq!(
+        stderr.matches("content was exported as an image").count(),
+        1,
+        "{stderr}"
+    );
+    // Generated pseudos are owned by the fragment raster, not by the background.
+    assert!(
+        !stderr.contains("generated content remains in the background"),
+        "{stderr}"
+    );
+    let bytes = fs::read(dir.path().join("deck.pptx")).unwrap();
+    pptx_package_support::assert_package_valid_with(&bytes, &pptx_package_support::schema_root())
+        .unwrap();
+    let parts = package_xml(&bytes);
+    let doc = roxmltree::Document::parse(&parts["ppt/slides/slide1.xml"]).unwrap();
+    let pictures: Vec<_> = doc
+        .descendants()
+        .filter(|node| node.has_tag_name("pic"))
+        .collect();
+    assert_eq!(pictures.len(), 1);
+    assert_eq!(
+        pictures[0]
+            .descendants()
+            .find(|node| node.has_tag_name("cNvPr"))
+            .unwrap()
+            .attribute("descr"),
+        Some(description)
+    );
+    let text = doc
+        .descendants()
+        .filter(|node| node.has_tag_name("t"))
+        .filter_map(|node| node.text())
+        .collect::<String>();
+    assert!(!text.contains(description), "{text}");
+    for expected in native_text {
+        assert!(
+            text.contains(expected),
+            "missing native {expected:?}: {text}"
+        );
+    }
 }
 
 #[test]

@@ -46,7 +46,8 @@ __PEITHO_EXPORT_MEASURE_JS__
         // Raster-root generated content belongs to the background; descendant
         // generated content belongs to the raster. Number attributes remain intact;
         // only a measured page-number pseudo transfers. Transitions stay disabled
-        // after restore; animations remain unchanged.
+        // after restore. Infinite CSS animations on the default document timeline
+        // are pinned at local time zero; finite animations and authored delays remain.
         // Diagnostics are per fragment/kind; optional detail explains the note.
         // clip-text keeps background glyph pixels; generated-decoration reports
         // omitted propagated underline/strike segments under retained generated text.

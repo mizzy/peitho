@@ -84,6 +84,41 @@ pub fn copy_deck_dir(source: &Path, destination: &Path) {
 }
 
 #[allow(dead_code)]
+pub fn first_paragraph_above_box_decks() -> [tempfile::TempDir; 3] {
+    [
+        (
+            "> First paragraph.\n>\n> Second paragraph.\n",
+            "blockquote { padding-top: 1px; } blockquote p:first-child { margin-top: -10px; }\n",
+        ),
+        (
+            "> First paragraph.\n>\n> Second paragraph.\n",
+            "blockquote p:first-child { position: relative; top: -10px; }\n",
+        ),
+        (
+            "- First paragraph.\n\n  Second paragraph.\n",
+            "li { padding-top: 1px; } li > p:first-child { margin-top: -10px; }\n",
+        ),
+    ]
+    .map(|(body, extra_css)| {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("deck.md"),
+            format!("# First paragraph above box\n\n{body}\nEditable body.\n"),
+        )
+        .unwrap();
+        let css = dir.path().join("css");
+        fs::create_dir(&css).unwrap();
+        fs::copy(
+            workspace_root().join("themes/base.css"),
+            css.join("base.css"),
+        )
+        .unwrap();
+        fs::write(css.join("first-paragraph.css"), extra_css).unwrap();
+        dir
+    })
+}
+
+#[allow(dead_code)]
 pub fn non_stacked_paragraph_deck() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     fs::write(
@@ -104,6 +139,52 @@ pub fn non_stacked_paragraph_deck() -> tempfile::TempDir {
         ".slot-body ul { display: flex; flex-wrap: wrap; }\n.slot-body li { width: 50%; }\n",
     )
     .unwrap();
+    dir
+}
+
+#[allow(dead_code)]
+pub fn footnote_separator_deck() -> tempfile::TempDir {
+    mid_line_retained_content_deck(
+        "# Footnote separators\n\nA claim with two sources.[^a][^b]\n\n[^a]: Source A.\n[^b]: Source B.\n",
+        ".peitho-footnote-ref + .peitho-footnote-ref::before { content: \",\"; }\n",
+    )
+}
+
+#[allow(dead_code)]
+pub fn link_icon_row_deck() -> tempfile::TempDir {
+    mid_line_retained_content_deck(
+        "# Link icons\n\n[First](https://example.com/first) [Second](https://example.com/second) [Third](https://example.com/third)\n",
+        r#".slot-body a::before {
+  content: ""; display: inline-block; width: 26px; height: 26px; margin-right: 10px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='26' height='26'%3E%3Ccircle cx='13' cy='13' r='12' fill='teal'/%3E%3C/svg%3E");
+}
+"#,
+    )
+}
+
+#[allow(dead_code)]
+pub fn empty_inline_code_pseudo_deck(inline_block: bool) -> tempfile::TempDir {
+    mid_line_retained_content_deck(
+        "# Empty inline pseudo\n\nBefore `code` after.\n",
+        if inline_block {
+            "code::before { content: \"\"; display: inline-block; width: 0; height: 0; }\n"
+        } else {
+            "code::before { content: \"\"; }\n"
+        },
+    )
+}
+
+#[allow(dead_code)]
+fn mid_line_retained_content_deck(markdown: &str, rule: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("deck.md"), markdown).unwrap();
+    fs::create_dir(dir.path().join("css")).unwrap();
+    fs::copy(
+        workspace_root().join("themes/base.css"),
+        dir.path().join("css/base.css"),
+    )
+    .unwrap();
+    fs::write(dir.path().join("css/retained-content.css"), rule).unwrap();
     dir
 }
 
@@ -133,6 +214,64 @@ pub fn clip_path_heading_deck() -> tempfile::TempDir {
     fs::write(
         css.join("section-title.css"),
         ".peitho-slide .section-title { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }\n",
+    )
+    .unwrap();
+    dir
+}
+
+#[allow(dead_code)]
+pub const GLOW_ANIMATION: &str = "animation: glow 12s ease-in-out infinite alternate;";
+
+#[allow(dead_code)]
+pub fn animated_background_deck() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("deck.md"),
+        "# First animated slide\n\nBody.\n\n---\n\n# Second animated slide\n\nBody.\n",
+    )
+    .unwrap();
+    let layouts = dir.path().join("layouts");
+    fs::create_dir(&layouts).unwrap();
+    fs::copy(
+        workspace_root().join("layouts/title-body-code.html"),
+        layouts.join("title-body-code.html"),
+    )
+    .unwrap();
+    let css = dir.path().join("css");
+    fs::create_dir(&css).unwrap();
+    fs::copy(
+        workspace_root().join("themes/base.css"),
+        css.join("base.css"),
+    )
+    .unwrap();
+    fs::write(
+        css.join("glow.css"),
+        format!(
+            ".peitho-slide {{ background-image: radial-gradient(circle at 25% 30%, rgb(8,142,175), rgb(15,23,42)); background-size: 180% 180%; background-position: 0% 0%; {GLOW_ANIMATION} }}\n@keyframes glow {{ from {{ background-position: 0% 0%; }} to {{ background-position: 100% 100%; }} }}\n"
+        ),
+    )
+    .unwrap();
+    dir
+}
+
+#[allow(dead_code)]
+pub fn entrance_animation_deck() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("deck.md"),
+        "# Entrance animation\n\nEditable entrance body.\n",
+    )
+    .unwrap();
+    let css = dir.path().join("css");
+    fs::create_dir(&css).unwrap();
+    fs::copy(
+        workspace_root().join("themes/base.css"),
+        css.join("base.css"),
+    )
+    .unwrap();
+    fs::write(
+        css.join("fade.css"),
+        ".slot-body > * { animation: fade .4s both; }\n@keyframes fade { from { opacity: 0; } }\n",
     )
     .unwrap();
     dir

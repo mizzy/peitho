@@ -54,6 +54,8 @@ function withMeasurementTimers(measure: typeof import("../src/exportMeasure")["m
 }
 
 const fontsDescriptor = Object.getOwnPropertyDescriptor(document, "fonts");
+const animationsDescriptor = Object.getOwnPropertyDescriptor(document, "getAnimations");
+const timelineDescriptor = Object.getOwnPropertyDescriptor(document, "timeline");
 const rangeDescriptor = Object.getOwnPropertyDescriptor(Range.prototype, "getClientRects");
 
 afterEach(() => {
@@ -68,6 +70,10 @@ afterEach(() => {
   }
   if (fontsDescriptor) Object.defineProperty(document, "fonts", fontsDescriptor);
   else Reflect.deleteProperty(document, "fonts");
+  if (animationsDescriptor) Object.defineProperty(document, "getAnimations", animationsDescriptor);
+  else Reflect.deleteProperty(document, "getAnimations");
+  if (timelineDescriptor) Object.defineProperty(document, "timeline", timelineDescriptor);
+  else Reflect.deleteProperty(document, "timeline");
   if (rangeDescriptor) Object.defineProperty(Range.prototype, "getClientRects", rangeDescriptor);
   else Reflect.deleteProperty(Range.prototype, "getClientRects");
 });
@@ -1055,6 +1061,268 @@ it.each(["root", "decoration", "cell"])("border images never transfer a %s borde
   if (scenario === "cell") expect(result.diagnostics).toEqual([]);
   else expect(result.diagnostics).toContainEqual({ key: "intro", step: 3, slot: "body", fragment: "body:0", kind: "border-image" });
   expect(element.style.borderLeftColor).toBe(scenario === "cell" ? "transparent" : "rgb(0, 0, 0)");
+});
+
+// jsdom has no animation engine. These objects model the browser API boundary;
+// real Chrome tests own keyframe sampling and finite entrance-animation behavior.
+const defaultAnimationTimeline = { currentTime: 0 };
+class ResolvedAnimation {
+  private time: number | null = 250;
+  timeline: object | null = defaultAnimationTimeline;
+  playbackRate = 1;
+  playState: AnimationPlayState = "running";
+  pending = false;
+  readonly seek = vi.fn((value: number) => { this.time = value; this.pending = false; });
+  readonly pause = vi.fn(() => { this.playState = "paused"; this.pending = true; });
+  readonly effect;
+
+  constructor(iterations: number, target: Element | null = null, pseudoElement: string | null = null, delay = 0) {
+    const timing = Object.freeze({ iterations, delay, duration: 12000, direction: "alternate", fill: "both" });
+    this.effect = { target, pseudoElement, getComputedTiming: vi.fn(() => timing), updateTiming: vi.fn() };
+  }
+  get currentTime(): number | null { return this.time; }
+  set currentTime(value: number) { this.seek(value); }
+}
+class ResolvedCSSAnimation extends ResolvedAnimation {}
+
+function resolvedAnimations(animations: ResolvedAnimation[]) {
+  vi.stubGlobal("CSSAnimation", ResolvedCSSAnimation);
+  Object.defineProperty(document, "timeline", { configurable: true, value: defaultAnimationTimeline });
+  const enumerate = vi.fn(() => animations);
+  Object.defineProperty(document, "getAnimations", { configurable: true, value: enumerate });
+  return enumerate;
+}
+
+it.each([-3000, 0, 3000])("capture document pins infinite CSS animations before the first geometry read, preserving delay %s", async delay => {
+  const animation = new ResolvedCSSAnimation(Infinity, document.body, null, delay);
+  resolvedAnimations([animation]);
+  layout();
+  fixture("");
+  const geometry = vi.mocked(Element.prototype.getBoundingClientRect);
+  const read = geometry.getMockImplementation()!;
+  geometry.mockImplementation(function (this: Element) {
+    expect(animation.playState).toBe("paused");
+    expect(animation.currentTime).toBe(0);
+    expect(animation.pending).toBe(false);
+    return read.call(this);
+  });
+  const styles = Array.from(document.querySelectorAll("style"));
+  await measureExport(document);
+  expect(geometry).toHaveBeenCalled();
+  expect(animation.pause).toHaveBeenCalledTimes(1);
+  expect(animation.seek).toHaveBeenCalledExactlyOnceWith(0);
+  expect(animation.effect.getComputedTiming()).toMatchObject({ iterations: Infinity, delay });
+  expect(animation.effect.updateTiming).not.toHaveBeenCalled();
+  expect(Array.from(document.querySelectorAll("style"))).toEqual(styles);
+  expect(captureLayer().cssRules).toHaveLength(0);
+});
+
+it.each([0, 0.5, 1, 3])("capture document leaves finite CSS animations with %s iterations untouched", async iterations => {
+  const animation = new ResolvedCSSAnimation(iterations);
+  resolvedAnimations([animation]);
+  const capture = await import("../src/exportCapture");
+  capture.beginExportMeasurement(document);
+  capture.completeExportMeasurement(document);
+  expect(animation.pause).not.toHaveBeenCalled();
+  expect(animation.seek).not.toHaveBeenCalled();
+  expect(animation.effect.updateTiming).not.toHaveBeenCalled();
+  expect(animation.currentTime).toBe(250);
+  expect(animation.playState).toBe("running");
+});
+
+it.each(["scroll", "view", "null", "other document"])("capture document leaves an infinite CSS animation with timeline %s untouched without throwing", async kind => {
+  const animation = new ResolvedCSSAnimation(Infinity);
+  animation.timeline = kind === "null" ? null : { currentTime: kind === "other document" ? 250 : "50%" };
+  // A numeric seek is invalid on progress-based timelines. Excluded timelines
+  // must never reach either mutation, even in an otherwise unexpected state.
+  animation.seek.mockImplementation(() => { throw new TypeError("currentTime requires a percentage"); });
+  animation.pause.mockImplementation(() => { throw new Error("excluded animation must not be paused"); });
+  resolvedAnimations([animation]);
+  const capture = await import("../src/exportCapture");
+  expect(() => capture.beginExportMeasurement(document)).not.toThrow();
+  expect(() => capture.completeExportMeasurement(document)).not.toThrow();
+  expect(animation.effect.getComputedTiming).not.toHaveBeenCalled();
+  expect(animation.pause).not.toHaveBeenCalled();
+  expect(animation.seek).not.toHaveBeenCalled();
+  expect(animation.currentTime).toBe(250);
+  expect(animation.playState).toBe("running");
+});
+
+it.each(["missing effect", "unresolved time"])("capture document skips an infinite CSS animation with %s without throwing", async kind => {
+  const animation = new ResolvedCSSAnimation(Infinity);
+  if (kind === "missing effect") Object.defineProperty(animation, "effect", { value: null });
+  else {
+    Object.defineProperty(animation, "currentTime", { get: () => null });
+    animation.playbackRate = -1;
+  }
+  // Pausing an unresolved, reverse-playing infinite effect can throw.
+  animation.pause.mockImplementation(() => { throw new DOMException("unresolved infinite animation", "InvalidStateError"); });
+  resolvedAnimations([animation]);
+  const capture = await import("../src/exportCapture");
+  expect(() => capture.beginExportMeasurement(document)).not.toThrow();
+  expect(() => capture.completeExportMeasurement(document)).not.toThrow();
+  expect(animation.pause).not.toHaveBeenCalled();
+  expect(animation.seek).not.toHaveBeenCalled();
+});
+
+it("capture document pins only the infinite CSS animation on a mixed element, excluding Web Animations and transitions", async () => {
+  const infinite = new ResolvedCSSAnimation(Infinity, document.body);
+  const finite = new ResolvedCSSAnimation(1, document.body);
+  const webAnimation = new ResolvedAnimation(Infinity, document.body);
+  const transition = new ResolvedAnimation(Infinity, document.body);
+  resolvedAnimations([infinite, finite, webAnimation, transition]);
+  const capture = await import("../src/exportCapture");
+  capture.beginExportMeasurement(document);
+  capture.completeExportMeasurement(document);
+  expect(infinite.pause).toHaveBeenCalledTimes(1);
+  expect(infinite.currentTime).toBe(0);
+  for (const animation of [finite, webAnimation, transition]) {
+    expect(animation.pause).not.toHaveBeenCalled();
+    expect(animation.seek).not.toHaveBeenCalled();
+    expect(animation.currentTime).toBe(250);
+  }
+  expect(webAnimation.effect.getComputedTiming).not.toHaveBeenCalled();
+  expect(transition.effect.getComputedTiming).not.toHaveBeenCalled();
+});
+
+it.each(["::before", "::after", "::marker"])("capture document includes infinite %s animations and reveal-step copies", async pseudo => {
+  const slide = fixture("", [{ key: "intro", step: 3 }, { key: "intro", step: 4 }]);
+  const copy = slide.cloneNode(true) as HTMLElement;
+  copy.setAttribute("data-peitho-step", "4");
+  slide.after(copy);
+  const animations = [slide, copy].map(target => new ResolvedCSSAnimation(Infinity, target, pseudo));
+  resolvedAnimations(animations);
+  const capture = await import("../src/exportCapture");
+  capture.beginExportMeasurement(document);
+  capture.completeExportMeasurement(document);
+  for (const animation of animations) {
+    expect(animation.pause).toHaveBeenCalledTimes(1);
+    expect(animation.currentTime).toBe(0);
+  }
+});
+
+it("capture document discovers an animation created during asynchronous readiness before subsequent geometry", async () => {
+  layout();
+  fixture("");
+  const animations: ResolvedAnimation[] = [];
+  resolvedAnimations(animations);
+  const late = new ResolvedCSSAnimation(Infinity);
+  let created = false;
+  Object.defineProperty(document, "fonts", { configurable: true, value: {
+    get ready() {
+      if (!created) {
+        created = true;
+        return Promise.resolve().then(() => { animations.push(late); });
+      }
+      return Promise.resolve();
+    }
+  } });
+  const geometry = vi.mocked(Element.prototype.getBoundingClientRect);
+  const read = geometry.getMockImplementation()!;
+  geometry.mockImplementation(function (this: Element) {
+    if (animations.length) expect(late.currentTime).toBe(0);
+    return read.call(this);
+  });
+  await measureExport(document);
+  expect(late.pause).toHaveBeenCalledTimes(1);
+  expect(late.currentTime).toBe(0);
+});
+
+it("capture document re-pins late, resumed and restarted animations across raster and background capture", async () => {
+  layout();
+  fixture(`<div data-peitho-slot="body" data-peitho-accepts="blocks">
+    <div data-peitho-frag="body:0" data-peitho-export-raster>Card</div></div>`);
+  const animations: ResolvedAnimation[] = [];
+  const enumerate = resolvedAnimations(animations);
+  const api = await captureApi();
+  await api.measureExport(document);
+  const late = new ResolvedCSSAnimation(Infinity);
+  animations.push(late);
+  api.isolateExportRaster(document, { key: "intro", step: 3, fragment: "body:0" });
+  expect(late.pause).toHaveBeenCalledTimes(1);
+  expect(late.currentTime).toBe(0);
+  // A play() at zero can be pending even before time advances.
+  late.playState = "running";
+  late.pending = true;
+  api.restoreExportRaster(document);
+  expect(late.pause).toHaveBeenCalledTimes(2);
+  const restarted = new ResolvedCSSAnimation(Infinity);
+  animations.splice(0, 1, restarted);
+  api.prepareExportBackground(document, { key: "intro", step: 3 });
+  expect(restarted.pause).toHaveBeenCalledTimes(1);
+  expect(restarted.currentTime).toBe(0);
+  expect(enumerate.mock.calls.length).toBeGreaterThan(3);
+});
+
+it("capture document re-pins an already paused animation sought away from zero", async () => {
+  const animation = new ResolvedCSSAnimation(Infinity);
+  resolvedAnimations([animation]);
+  const capture = await import("../src/exportCapture");
+  capture.beginExportMeasurement(document);
+  animation.currentTime = 900;
+  capture.completeExportMeasurement(document);
+  expect(animation.playState).toBe("paused");
+  expect(animation.currentTime).toBe(0);
+  expect(animation.pause).toHaveBeenCalledTimes(2);
+});
+
+it("capture document pins animations restarted by capture's own paint mutations before checking geometry", async () => {
+  layout();
+  const slide = fixture(`<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">Text</p>`);
+  const animations: ResolvedAnimation[] = [];
+  resolvedAnimations(animations);
+  const api = await captureApi();
+  await api.measureExport(document);
+  const element = slide.querySelector("p")!;
+  const set = element.style.setProperty.bind(element.style);
+  vi.spyOn(element.style, "setProperty").mockImplementation((property, value, priority) => {
+    set(property, value, priority);
+    // Model an authored [style] selector restarting its CSS animation.
+    animations.splice(0, animations.length, new ResolvedCSSAnimation(Infinity, element));
+  });
+  const geometry = vi.mocked(Element.prototype.getBoundingClientRect);
+  const read = geometry.getMockImplementation()!;
+  geometry.mockImplementation(function (this: Element) {
+    for (const animation of animations) expect(animation.currentTime).toBe(0);
+    return read.call(this);
+  });
+  api.prepareExportBackground(document, { key: "intro", step: 3 });
+  expect(animations).toHaveLength(1);
+  expect(animations[0].pause).toHaveBeenCalledTimes(1);
+});
+
+it("capture document pins animations created by probe rules and their restoration", async () => {
+  layout();
+  fixture(`<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">Text</p>`);
+  const animations: ResolvedAnimation[] = [];
+  const enumerate = resolvedAnimations(animations);
+  const api = await captureApi();
+  const capture = await import("../src/exportCapture");
+  const guards = vi.spyOn(capture, "recordCaptureGuard");
+  await api.measureExport(document);
+  const page = guards.mock.calls[0][0];
+  let previousRules = captureLayer().cssRules.length;
+  enumerate.mockImplementation(() => {
+    const rules = captureLayer().cssRules.length;
+    if (rules !== previousRules) {
+      previousRules = rules;
+      animations.push(new ResolvedCSSAnimation(Infinity));
+    }
+    return animations;
+  });
+  const geometry = vi.mocked(Element.prototype.getBoundingClientRect);
+  const read = geometry.getMockImplementation()!;
+  geometry.mockImplementation(function (this: Element) {
+    for (const animation of animations) expect(animation.currentTime).toBe(0);
+    return read.call(this);
+  });
+  capture.withoutExportTransitions(page, () => {
+    expect(animations).toHaveLength(2);
+    for (const animation of animations) expect(animation.currentTime).toBe(0);
+  }, ["p { color: red !important; }"]);
+  expect(animations).toHaveLength(4);
+  for (const animation of animations) expect(animation.pause).toHaveBeenCalledTimes(1);
+  expect(captureLayer().cssRules).toHaveLength(0);
 });
 
 it("static capture sheet adoption creates no DOM elements", async () => {
@@ -3228,14 +3496,78 @@ it.each([-0.003125, -0.25, -0.95, -1])("rasterizes the exact negative CSS gap %s
     reason: { kind: "fragment", reason: { kind: "nonStackedParagraphs" } } });
 });
 
-// Issue #905 decides this negative first space-before input; keep its current measurement here.
-it("line probes preserves negative first offsets and left margins", async () => {
+it.each([-0.003125, -0.4, -10])("rasterizes the exact negative first offset %s", async gap => {
   const browser = layout();
   const slide = fixture(`<blockquote data-peitho-slot="body" data-peitho-accepts="blocks" `
     + `data-peitho-frag="body:0"><p>Text</p></blockquote>`);
-  browser.boxes.set(slide.querySelector("p")!, rect(109.6, 219.6, 200, 30));
+  browser.boxes.set(slide.querySelector("p")!, rect(109.6, 220 + gap, 200, 30));
+  expect((await measured()).pages[0].slots[0].fragments[0].content).toEqual({ kind: "raster",
+    reason: { kind: "fragment", reason: { kind: "firstParagraphAboveBox" } } });
+});
+
+it.each([0, 0.003125, 7])("preserves negative left margins with a nonnegative first offset %s", async gap => {
+  const browser = layout();
+  const slide = fixture(`<blockquote data-peitho-slot="body" data-peitho-accepts="blocks" `
+    + `data-peitho-frag="body:0"><p>Text</p></blockquote>`);
+  browser.boxes.set(slide.querySelector("p")!, rect(109.6, 220 + gap, 200, 30));
   expect(paragraphs(await measured())[0]).toMatchObject({ marginLeftPx: expect.closeTo(-0.4, 8),
-    spaceBeforePx: expect.closeTo(-0.4, 8) });
+    spaceBeforePx: expect.closeTo(gap, 8) });
+});
+
+it.each(["blockquote", "li"])("rasterizes only the %s whose first paragraph starts above its box", async root => {
+  const browser = layout();
+  const slide = fixture('<div data-peitho-slot="body" data-peitho-accepts="blocks">'
+    + (root === "li" ? "<ul>" : "")
+    + `<${root} data-peitho-frag="body:0"><p>First</p><p>Next</p></${root}>`
+    + (root === "li" ? "</ul>" : "")
+    + '<p data-peitho-frag="body:1">Editable</p></div>');
+  const [first, next] = slide.querySelectorAll(`${root} > p`);
+  browser.boxes.set(first, rect(110, 210, 200, 30));
+  browser.boxes.set(next, rect(110, 250, 200, 30));
+  const fragments = (await measured()).pages[0].slots[0].fragments;
+  expect(fragments[0].content).toEqual({ kind: "raster",
+    reason: { kind: "fragment", reason: { kind: "firstParagraphAboveBox" } } });
+  expect(fragments[1].content.kind).toBe("text");
+  expect(document.querySelector("[data-peitho-measure-probe]")).toBeNull();
+});
+
+it("compares the first line with the union of its fragment's roots", async () => {
+  const browser = layout();
+  const slide = fixture('<div data-peitho-slot="body" data-peitho-accepts="blocks"><ul>'
+    + '<li data-peitho-frag="body:0"><p>First</p></li><li data-peitho-frag="body:0">Next</li></ul></div>');
+  const [first, next] = slide.querySelectorAll("li");
+  browser.boxes.set(first, rect(110, 230, 200, 30));
+  browser.boxes.set(first.querySelector("p")!, rect(110, 220, 200, 30));
+  browser.boxes.set(next, rect(110, 215, 200, 65));
+  browser.probeBoxes.set(next.firstChild!, { top: 260, bottom: 280 });
+  const fragment = (await measured()).pages[0].slots[0].fragments[0];
+  expect(fragment.rect?.y).toBe(215 - slide.getBoundingClientRect().top);
+  expect(fragment.content).toMatchObject({ kind: "text", paragraphs: [{ spaceBeforePx: 5 }, { spaceBeforePx: 10 }] });
+});
+
+it("rasterizes an inline slot when a fragment's first line starts above its reported range box", async () => {
+  const browser = layout();
+  const slide = fixture('<h1><span data-peitho-slot="title" data-peitho-accepts="inline">'
+    + '<!--peitho-frag title:0-->First<!--peitho-frag title:1-->Second<!--peitho-frag--></span></h1>');
+  const slot = slide.querySelector("span")!;
+  // A zero-height range retains its own top instead of adopting the probed extent.
+  browser.lines.set(slot.childNodes[0], [rect(110, 221, 100, 0), rect(110, 222, 100, 0)]);
+  browser.lines.set(slot.childNodes[1], [rect(110, 220, 100, 30)]);
+  const result = (await measured()).pages[0].slots[0];
+  expect(result.raster?.reasons).toEqual([{ fragment: "title:0", reason: { kind: "firstParagraphAboveBox" } }]);
+  expect(result.fragments.map(fragment => fragment.content.kind)).toEqual(["slotRaster", "slotRaster"]);
+});
+
+it("compares inline text with its final line-box rect instead of its glyph rect", async () => {
+  const browser = layout();
+  const slide = fixture('<h1><span data-peitho-slot="title" data-peitho-accepts="inline">'
+    + '<!--peitho-frag title:0-->First<!--peitho-frag title:1-->Second<!--peitho-frag--></span></h1>');
+  const slot = slide.querySelector("span")!;
+  browser.lines.set(slot.childNodes[0], [rect(110, 221, 100, 28)]);
+  const fragments = (await measured()).pages[0].slots[0].fragments;
+  expect(fragments.map(fragment => fragment.content.kind)).toEqual(["text", "text"]);
+  expect(fragments[0].content).toMatchObject({ paragraphs: [{ spaceBeforePx: 0 }] });
+  expect(fragments[0].rect?.y).toBe(220 - slide.getBoundingClientRect().top);
 });
 
 it.each([-0.95, -1, 0.02])("classifies the probe gap for anonymous text after a block (%s)", async (gap) => {
@@ -5997,7 +6329,7 @@ it("exports a superscript whose midpoint equals the ordinary line anchor's botto
     .toMatchObject({ count: 1, ambiguous: false });
 });
 
-it.each(["::before", "::after"])("ignores a mid-line %s between exported text runs", async selector => {
+it.each(["::before", "::after"])("#904 rasterizes a mid-line %s between exported text runs", async selector => {
   const browser = layout();
   const slide = fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">'
     + 'First <em>second</em> last</p>');
@@ -6005,12 +6337,12 @@ it.each(["::before", "::after"])("ignores a mid-line %s between exported text ru
   browser.lines.set(paragraph.firstChild!, [rect(110, 223, 50, 24)]);
   browser.lines.set(slide.querySelector("em")!.firstChild!, [rect(190, 223, 50, 24)]);
   browser.lines.set(paragraph.lastChild!, [rect(240, 223, 50, 24)]);
-  const before = await measured();
   browser.pseudos.set(slide.querySelector("em")!, { [selector]: { content: '"// "', display: "inline" } });
-  expect(await measured()).toEqual(before);
+  expect((await measured()).pages[0].slots[0].fragments[0].content).toEqual({ kind: "raster",
+    reason: { kind: "fragment", reason: { kind: "unrepresentableInlineContent" } } });
 });
 
-it("keeps a mid-line empty sized span native with main's measurement", async () => {
+it("#904 rasterizes a mid-line empty sized span with the one updated recording", async () => {
   const browser = layout();
   const slide = fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">Text <span class="icon"></span> more</p>');
   const p = slide.querySelector("p")!, icon = slide.querySelector(".icon")!;
@@ -6020,7 +6352,8 @@ it("keeps a mid-line empty sized span native with main's measurement", async () 
   browser.lines.set(p.lastChild!, [rect(190, 223, 50, 24)]);
   const result = await measured();
   expect(result).toEqual(mainMeasurements.measurements["mid-line-empty-sized-span"]);
-  expect(paragraphs(result)[0]).not.toHaveProperty("displacement");
+  expect(result.pages[0].slots[0].fragments[0].content).toEqual({ kind: "raster",
+    reason: { kind: "fragment", reason: { kind: "unrepresentableInlineContent" } } });
 });
 
 it.each([
@@ -6186,7 +6519,7 @@ it.each(["center", "right"])("keeps main's wrapped %s result for spacing without
   expect(p).not.toHaveProperty("displacement");
 });
 
-it.each(["text", "painted box", "empty unpainted box", "spacing", "zero advance"])("keeps a mid-line pseudo out of boundary decisions: %s", async kind => {
+it.each(["text", "painted box", "empty unpainted box", "spacing", "zero advance"])("#904 rasterizes a mid-line pseudo with space, paint or unresolved height: %s", async kind => {
   const browser = layout();
   const slide = fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">'
     + '<span>First</span><em>second</em></p>');
@@ -6199,11 +6532,11 @@ it.each(["text", "painted box", "empty unpainted box", "spacing", "zero advance"
   browser.lines.set(slide.querySelector("span")!.firstChild!, [rect(110, 223, 50, 24)]);
   browser.lines.set(second.firstChild!, [rect(kind === "zero advance" ? 160 : 190, 223, 50, 24)]);
   const content = (await measured()).pages[0].slots[0].fragments[0].content;
-  expect(content.kind).toBe("text");
-  if (content.kind === "text") expect(content.paragraphs[0]).not.toHaveProperty("displacement");
+  expect(content).toEqual({ kind: "raster",
+    reason: { kind: "fragment", reason: { kind: "unrepresentableInlineContent" } } });
 });
 
-it.each([false, true])("does not rasterize retained ink that measurably advances no exported run (space: %s)", async space => {
+it.each([false, true])("#904 rasterizes mid-line retained ink even with zero measured advance (space: %s)", async space => {
   const browser = layout();
   const slide = fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">'
     + `<span>First</span>${space ? " " : ""}<em>second</em></p>`);
@@ -6211,7 +6544,8 @@ it.each([false, true])("does not rasterize retained ink that measurably advances
   browser.lines.set(slide.querySelector("span")!.firstChild!, [rect(110, 223, 50, 24)]);
   if (space) browser.lines.set(slide.querySelector("p")!.childNodes[1], [rect(160, 223, 6, 24)]);
   browser.lines.set(slide.querySelector("em")!.firstChild!, [rect(space ? 166 : 160, 223, 50, 24)]);
-  expect(paragraphs(await measured())[0]).not.toHaveProperty("displacement");
+  expect((await measured()).pages[0].slots[0].fragments[0].content).toEqual({ kind: "raster",
+    reason: { kind: "fragment", reason: { kind: "unrepresentableInlineContent" } } });
 });
 
 it.each(["left", "center", "right"])("does not attribute a later spacing displacement to zero-advance leading ink: %s", async align => {
@@ -6392,7 +6726,7 @@ it.each(["font-size-zero", "empty clip"])("reuses the #808 hidden decision for a
   expect(paragraphs(await measured())[0]).toMatchObject({ softWrapped: true });
 });
 
-it("keeps multi-fragment inline text native around mid-line retained layout ink", async () => {
+it("#904 rasterizes the whole multi-fragment inline slot around retained layout ink", async () => {
   const browser = layout();
   const slide = fixture('<h1><span data-peitho-slot="title" data-peitho-accepts="inline">'
     + '<!--peitho-frag title:0-->First<!--peitho-frag--> <span class="layout">// </span>'
@@ -6401,8 +6735,190 @@ it("keeps multi-fragment inline text native around mid-line retained layout ink"
   browser.lines.set(slot.childNodes[1], [rect(110, 223, 50, 24)]);
   browser.lines.set(slot.childNodes[6], [rect(190, 223, 70, 24)]);
   const measuredSlot = (await measured()).pages[0].slots[0];
-  expect(measuredSlot).not.toHaveProperty("raster");
-  expect(measuredSlot.fragments.map(fragment => fragment.content.kind)).toEqual(["text", "text"]);
+  expect(measuredSlot.raster?.reasons[0].reason).toEqual({ kind: "unrepresentableInlineContent" });
+  expect(measuredSlot.fragments.map(fragment => fragment.content.kind)).toEqual(["slotRaster", "slotRaster"]);
+});
+
+it.each([false, true])("#904 rasterizes a comma pseudo between raised footnote marks across a wrap: %s", async wrapped => {
+  const browser = layout();
+  const slide = fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">'
+    + 'Claim<sup>1</sup><sup>2</sup></p>');
+  const p = slide.querySelector("p")!, [first, second] = slide.querySelectorAll("sup");
+  browser.boxes.set(p, rect(110, 220, 200, wrapped ? 60 : 30));
+  browser.lines.set(p.firstChild!, [rect(110, 223, 100, 24)]);
+  for (const mark of [first, second]) browser.styles.set(mark, { verticalAlign: "super", fontSize: "12px" });
+  browser.lines.set(first.firstChild!, [rect(210, 211, 10, 12)]);
+  browser.lines.set(second.firstChild!, [rect(wrapped ? 110 : 225, wrapped ? 241 : 211, 10, 12)]);
+  browser.pseudos.set(second, { "::before": { content: '\",\"', display: "inline" } });
+  const result = await measured();
+  expect(result.pages[0].slots[0].fragments[0].content).toEqual({ kind: "raster",
+    reason: { kind: "fragment", reason: { kind: "unrepresentableInlineContent" } } });
+  const api = await import("../src/exportMeasure");
+  api.isolateExportRaster(document, { key: "intro", step: 3, fragment: "body:0" });
+  api.restoreExportRaster(document);
+  expect(JSON.parse(api.prepareExportBackground(document, { key: "intro", step: 3 })).diagnostics).toEqual([]);
+});
+
+function linkIcon(pseudo: Record<string, string>, leading = false) {
+  const browser = layout();
+  const slide = fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">'
+    + (leading ? '' : 'Before ') + '<a href="https://example.com">Link</a></p>');
+  const p = slide.querySelector("p")!, link = slide.querySelector("a")!;
+  if (!leading) browser.lines.set(p.firstChild!, [rect(110, 223, 60, 24)]);
+  browser.lines.set(link.firstChild!, [rect(leading ? 146 : 206, 223, 50, 24)]);
+  browser.pseudos.set(link, { "::before": { content: '\"\"', display: "inline-block",
+    width: "26px", height: "26px", minWidth: "0px", minHeight: "0px", marginRight: "10px", ...pseudo } });
+  return { browser, slide, p, link };
+}
+
+it.each(["::before", "::after"] as const)("#904 rasterizes a sized empty mid-line %s pseudo", async selector => {
+  const { browser, p, link } = linkIcon({});
+  if (selector === "::after") {
+    browser.pseudos.set(link, { "::after": browser.pseudos.get(link)!["::before"] });
+    p.append(" after");
+    browser.lines.set(p.lastChild!, [rect(292, 223, 50, 24)]);
+  }
+  expect((await measured()).pages[0].slots[0].fragments[0].content).toEqual({ kind: "raster",
+    reason: { kind: "fragment", reason: { kind: "unrepresentableInlineContent" } } });
+});
+
+it("#904 preserves #810 first-line indentation for the same icon only at the start", async () => {
+  linkIcon({}, true);
+  expect(paragraphs(await measured())[0]).toMatchObject({ displacement: { kind: "firstLineIndent", px: 36 } });
+});
+
+it.each(["inline", "inline-block"])("#904 keeps an empty unpainted zero-size %s pseudo native", async display => {
+  const { browser, link } = linkIcon({ display, width: "0px", height: "0px", marginRight: "0px" });
+  browser.lines.set(link.firstChild!, [rect(170, 223, 50, 24)]);
+  expect((await measured()).pages[0].slots[0].fragments[0].content.kind).toBe("text");
+});
+
+it.each<Record<string, string>>([
+  { width: "auto" }, { minWidth: "2px" }, { paddingLeft: "2px" }, { marginRight: "2px" },
+  { borderLeftWidth: "2px", borderLeftStyle: "solid" }, { backgroundImage: "linear-gradient(red, blue)" },
+  { backgroundColor: "rgb(255, 0, 0)" }, { boxShadow: "0 0 2px red" }, { outlineStyle: "solid", outlineWidth: "1px" },
+  { filter: "url(#paint)" }, { backdropFilter: "blur(2px)" },
+])("#904 retains an empty pseudo with space, paint or unresolved size: %j", async extra => {
+  linkIcon({ width: "0px", height: "0px", marginRight: "0px", ...extra });
+  expect((await measured()).pages[0].slots[0].fragments[0].content).toMatchObject({ kind: "raster",
+    reason: { kind: "fragment", reason: { kind: "unrepresentableInlineContent" } } });
+});
+
+it("#904 rasterizes a retained element between exported glyphs", async () => {
+  const browser = layout();
+  const slide = fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">'
+    + 'Before<span class="icon"></span>After</p>');
+  const p = slide.querySelector("p")!, icon = slide.querySelector(".icon")!;
+  browser.styles.set(icon, { display: "inline-block" });
+  browser.boxes.set(icon, rect(170, 223, 26, 26));
+  browser.lines.set(p.firstChild!, [rect(110, 223, 60, 24)]);
+  browser.lines.set(p.lastChild!, [rect(196, 223, 50, 24)]);
+  expect((await measured()).pages[0].slots[0].fragments[0].content).toMatchObject({ kind: "raster",
+    reason: { kind: "fragment", reason: { kind: "unrepresentableInlineContent" } } });
+});
+
+it("#904 review keeps a sized blank code line native on its own line", async () => {
+  const browser = layout();
+  const slide = fixture('<pre data-peitho-slot="body" data-peitho-accepts="code" data-peitho-frag="body:0"><code>'
+    + '<span class="code-line">First</span>\n<span class="code-line"></span>\n'
+    + '<span class="code-line code-emphasized">Third</span></code></pre>');
+  const pre = slide.querySelector("pre")!, code = slide.querySelector("code")!;
+  browser.boxes.set(pre, rect(110, 220, 200, 90));
+  browser.styles.set(pre, { whiteSpace: "pre", whiteSpaceCollapse: "preserve" });
+  browser.styles.set(code, { whiteSpace: "pre", whiteSpaceCollapse: "preserve" });
+  const lines = slide.querySelectorAll(".code-line");
+  for (const [index, line] of lines.entries()) {
+    browser.styles.set(line, { display: "inline-block", width: "200px", minHeight: "30px" });
+    browser.boxes.set(line, rect(110, 220 + index * 30, 200, 30));
+  }
+  browser.styles.set(lines[2], { display: "inline-block", fontWeight: "700" });
+  browser.lines.set(lines[0].firstChild!, [rect(110, 223, 60, 24)]);
+  browser.lines.set(code.childNodes[1], [rect(170, 223, 0, 24)]);
+  browser.lines.set(code.childNodes[3], [rect(110, 253, 0, 24)]);
+  browser.lines.set(lines[2].firstChild!, [rect(110, 283, 60, 24)]);
+  const paragraph = paragraphs(await measured())[0];
+  expect(paragraph.runs.map(run => [run.text, run.breakBefore])).toEqual([["First", 0], ["Third", 2]]);
+  expect(paragraph.softWrapped).toBe(false);
+});
+
+it("#904 review rasterizes a sized box at the inked end of a wrapped line", async () => {
+  const browser = layout();
+  const slide = fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">'
+    + 'Before<span class="icon"></span><em>After</em></p>');
+  const p = slide.querySelector("p")!, icon = slide.querySelector(".icon")!;
+  browser.boxes.set(p, rect(110, 220, 200, 60));
+  browser.styles.set(icon, { display: "inline-block" });
+  browser.boxes.set(icon, rect(170, 223, 26, 24));
+  browser.lines.set(p.firstChild!, [rect(110, 223, 60, 24)]);
+  browser.lines.set(slide.querySelector("em")!.firstChild!, [rect(110, 253, 50, 24)]);
+  expect((await measured()).pages[0].slots[0].fragments[0].content).toEqual({ kind: "raster",
+    reason: { kind: "fragment", reason: { kind: "unrepresentableInlineContent" } } });
+});
+
+it.each(["absolute", "fixed"])("#904 review keeps an out-of-flow %s element native", async position => {
+  const browser = layout();
+  const slide = fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">'
+    + 'Before<span class="badge"></span>After</p>');
+  const p = slide.querySelector("p")!, badge = slide.querySelector(".badge")!;
+  browser.styles.set(badge, { position, width: "20px", height: "20px", backgroundColor: "rgb(255, 0, 0)" });
+  browser.boxes.set(badge, rect(170, 223, 20, 20));
+  browser.lines.set(p.firstChild!, [rect(110, 223, 60, 24)]);
+  browser.lines.set(p.lastChild!, [rect(170, 223, 50, 24)]);
+  expect((await measured()).pages[0].slots[0].fragments[0].content.kind).toBe("text");
+});
+
+it.each(["img", "svg"])("#904 review preserves main's #810 reasons for a sibling %s at a displaced line start", async tag => {
+  const browser = layout();
+  const slide = fixture('<h1><span data-peitho-slot="title" data-peitho-accepts="inline">'
+    + '<!--peitho-frag title:0-->First<!--peitho-frag--> '
+    + `<!--peitho-frag title:1--><${tag}></${tag}>Second<!--peitho-frag--></span></h1>`);
+  const heading = slide.querySelector("h1")!, slot = slide.querySelector("span")!;
+  const image = slide.querySelector(tag)!;
+  browser.boxes.set(heading, rect(110, 220, 200, 60));
+  browser.styles.set(image, { display: "inline" });
+  browser.boxes.set(image, rect(110, 250, 40, 30));
+  if (image instanceof HTMLImageElement) browser.image(image, true);
+  browser.lines.set(slot.childNodes[1], [rect(110, 223, 50, 24)]);
+  browser.lines.set(image.nextSibling!, [rect(150, 253, 70, 24)]);
+  // Main kept the shared walk's image box for #810, even though its own
+  // fragment already had the embedded-element reason.
+  const measuredSlot = (await measured()).pages[0].slots[0];
+  expect(measuredSlot.raster?.reasons).toEqual([
+    { fragment: "title:0", reason: { kind: "unrepresentableInlineContent" } },
+    { fragment: "title:1", reason: { kind: "embeddedElement", tag } },
+  ]);
+  expect(measuredSlot.fragments.map(fragment => fragment.content.kind)).toEqual(["slotRaster", "slotRaster"]);
+});
+
+it("#904 keeps sibling inline fragments and their joining space native", async () => {
+  const browser = layout();
+  const slide = fixture('<h1><span data-peitho-slot="title" data-peitho-accepts="inline">'
+    + '<!--peitho-frag title:0--><em>First</em><!--peitho-frag--> '
+    + '<!--peitho-frag title:1--><strong>Second</strong><!--peitho-frag--></span></h1>');
+  browser.lines.set(slide.querySelector("em")!.firstChild!, [rect(110, 223, 50, 24)]);
+  browser.lines.set(slide.querySelector("strong")!.firstChild!, [rect(166, 223, 70, 24)]);
+  const slot = (await measured()).pages[0].slots[0];
+  expect(slot).not.toHaveProperty("raster");
+  expect(slot.fragments.map(fragment => fragment.content.kind)).toEqual(["text", "text"]);
+});
+
+it("#904 keeps the existing non-stacked paragraph reason before mid-line retained content", async () => {
+  const { browser, p, slide } = linkIcon({});
+  const quote = document.createElement("blockquote");
+  quote.setAttribute("data-peitho-slot", "body");
+  quote.setAttribute("data-peitho-accepts", "blocks");
+  quote.setAttribute("data-peitho-frag", "body:0");
+  for (const name of ["data-peitho-slot", "data-peitho-accepts", "data-peitho-frag"]) p.removeAttribute(name);
+  p.replaceWith(quote);
+  const other = document.createElement("p");
+  other.textContent = "Overlapping paragraph";
+  quote.append(p, other);
+  browser.boxes.set(quote, rect(110, 220, 600, 30));
+  browser.boxes.set(other, rect(300, 220, 200, 30));
+  browser.lines.set(other.firstChild!, [rect(300, 223, 180, 24)]);
+  expect(slide.querySelectorAll("[data-peitho-slot]")).toHaveLength(1);
+  expect((await measured()).pages[0].slots[0].fragments[0].content).toMatchObject({ kind: "raster",
+    reason: { kind: "fragment", reason: { kind: "nonStackedParagraphs" } } });
 });
 
 it.each([{ x: 110, w: 600, left: 32, right: 32 }, { x: 90, w: 600, left: -20, right: 20 },

@@ -1,4 +1,4 @@
-/** Capture consumes decisions recorded by Measurement; it never classifies CSS. */
+/** Capture consumes Measurement's paint decisions; the document guard owns animation timing. */
 import type { MeasuredFragment } from "../../../bindings/MeasuredFragment";
 import type { ListMarkerKind } from "../../../bindings/ListMarkerKind";
 import type { ExportPageIdentity } from "../../../bindings/ExportPageIdentity";
@@ -83,21 +83,26 @@ export function beginExportMeasurement(doc: Document): RecordedPage[] {
   if (prior?.raster) stateError("restore raster isolation before measurement");
   if (prior?.phase === "measuring") stateError("measurement is already running");
   if (prior?.phase === "failed" && !doc.documentElement.hasAttribute(ERROR)) stateError("this measurement document failed");
-  if (prior && !prior.sheet.check()) {
-    fail("ExportCaptureDomError", "static capture stylesheet changed before measurement");
-  }
   // Rust installs the first cascade layer before theme CSS and layout scripts.
   // Adopt it before any geometry: dynamically inserting a layered style here or
   // during capture can re-resolve Linux system fonts and invalidate MathML boxes.
   const sheet = prior?.sheet ?? new CaptureSheet(doc);
+  if (!sheet.check()) {
+    fail("ExportCaptureDomError", "static capture stylesheet changed before measurement");
+  }
   const state: CaptureState = { sheet, phase: "measuring", backgroundStarted: false, pages: [] };
   states.set(doc, state);
   return state.pages;
 }
 
+/** Refresh the shared document invariant after readiness and before layout reads. */
+export function checkExportMeasurementDocument(doc: Document): void {
+  if (!states.get(doc)!.sheet.check()) fail("ExportCaptureDomError", "static capture stylesheet changed during measurement");
+}
+
 export function completeExportMeasurement(doc: Document): void {
+  checkExportMeasurementDocument(doc);
   const state = states.get(doc)!;
-  if (!state.sheet.check()) fail("ExportCaptureDomError", "static capture stylesheet changed during measurement");
   state.phase = "measured";
   for (const page of state.pages) allowAttribute(page, doc.documentElement, "data-peitho-export-measured");
 }
@@ -379,7 +384,7 @@ class CaptureSheet {
   private readonly layer: CSSGroupingRule;
   private expected: CaptureRule[] = [];
 
-  constructor(doc: Document) {
+  constructor(private readonly doc: Document) {
     const nodes = doc.querySelectorAll("[data-peitho-export-capture]");
     const node = nodes[0];
     if (nodes.length !== 1 || node.tagName !== "STYLE" || node.parentNode !== doc.head
@@ -444,11 +449,30 @@ class CaptureSheet {
         || this.node.getAttribute("data-peitho-export-capture") !== "" || sheet !== this.sheet || sheet.disabled
         || sheet.cssRules.length !== 1 || sheet.cssRules[0] !== this.layer) return false;
       const rules = this.layer.cssRules;
-      return rules.length === this.expected.length && this.expected.every(({ rule, text }, index) =>
-        rules[index] === rule && rules[index].cssText === text);
+      if (rules.length !== this.expected.length || !this.expected.every(({ rule, text }, index) =>
+        rules[index] === rule && rules[index].cssText === text)) return false;
     } catch {
       return false;
     }
+    // One document seam for measurement, probes and capture. getAnimations()
+    // resolves pending CSS, includes pseudos/step copies, and finds new objects
+    // after class or capture-style changes. Never cache the animation list.
+    const CSSAnimation = this.doc.defaultView?.CSSAnimation;
+    if (CSSAnimation) {
+      for (const animation of this.doc.getAnimations()) {
+        // Progress-based timelines require percentage seeks. An unresolved
+        // reverse-playing infinite effect can also throw when paused.
+        if (animation instanceof CSSAnimation && animation.timeline === this.doc.timeline
+          && animation.effect?.getComputedTiming().iterations === Infinity && animation.currentTime !== null
+          && (animation.playState !== "paused" || animation.currentTime !== 0 || animation.pending)) {
+          animation.pause();
+          // Seeking after pause synchronously completes its pending task. Zero
+          // is local time: effect timing still applies the authored start delay.
+          animation.currentTime = 0;
+        }
+      }
+    }
+    return true;
   }
 }
 
@@ -459,12 +483,14 @@ function insertCaptureRules(page: RecordedPage, rules: string[]): RuleGroup {
   if (!sheet.check()) {
     fail("ExportCaptureDomError", `${pageLabel(page)}: injected capture stylesheet changed`);
   }
-  try {
-    return sheet.insert(rules);
-  }
+  let group: RuleGroup;
+  try { group = sheet.insert(rules); }
   catch {
     fail("ExportCaptureDomError", `${pageLabel(page)}: ${CAPTURE_RULE_COUNT_ERROR}`);
   }
+  // Rules can themselves create/restart an animation before a probe reads CSS.
+  if (!sheet.check()) fail("ExportCaptureDomError", `${pageLabel(page)}: injected capture stylesheet changed`);
+  return group;
 }
 
 /** A synchronous probe uses capture's transition suppression and first CSS layer. */
@@ -474,7 +500,10 @@ export function withoutExportTransitions<T>(page: RecordedPage, run: () => T, ru
   disableTransitions(declaration);
   const injected = insertCaptureRules(page, [`*, ::before, ::after, ::marker { ${declaration.cssText} }`]);
   const originals = new Map<Element, string>();
-  const flush = (): void => { doc.documentElement.getBoundingClientRect(); };
+  const flush = (): void => {
+    checkExportMeasurementDocument(doc);
+    doc.documentElement.getBoundingClientRect();
+  };
   try {
     // Inline !important outranks even the first layer. Preserve complete style
     // attributes so probing cannot rewrite authored shorthand/longhand values.
