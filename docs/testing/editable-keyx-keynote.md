@@ -30,7 +30,7 @@ rerunning. The acceptance tooling (`scripts/keyx-acceptance/`) and shared
 files that also affect the export (`render.rs`, `labels.rs`) are deliberately
 outside the hash; use judgement there.
 
-Exporter source hash: `sha256:5f017f2b28ea9c86e8aec80fdbc5ff740955677a8df9c224857635e5653f0db5`
+Exporter source hash: `sha256:8812f07313ef477cd6d55b7e9f95ec2213fff55b1821dd1177d5b23986f067f2`
 
 (When pasting command output into this file, indent it or leave that line out:
 the test requires exactly one such line.)
@@ -147,49 +147,52 @@ rewritten; add to it when the exporter gains something a recipient can see.
 
 ## Record of the last run
 
-- Date: 2026-12-12 (for Issues #887, #904 and #905). Operator: Claude Code
-  through the scripts in `scripts/keyx-acceptance/`, with nobody at the
-  machine.
-- **The acceptance is incomplete.** The link clicks of check 10 need a
-  person and were not done in this run (see the row of check 10). By the
-  author's instruction for this run (2026-12-11) the hash was written with
-  that item open; Issue #908 tracks it.
+- Date: 2026-12-12 (a second run on that day, for Issue #917). Operator:
+  Claude Code through the scripts in `scripts/keyx-acceptance/`, with
+  nobody at the machine.
+- The link clicks of check 10 need a person, and no link was clicked in
+  this run. The author clicked one link of each scheme by hand on
+  2026-12-10 in a `links-numbers-notes-final` package with the same SHA-256
+  as this run's, and decided on 2026-12-12 that, on that ground, the check
+  counts as confirmed for this run (see the row of check 10).
 - macOS 27.2.1, Keynote 16.0 (Keynote Creator Studio), Japanese interface.
   The fonts Inter and JetBrains Mono are not installed on this machine.
-- Sources: branch `export-fixes-887-904-905` at commit `06bef9f`, which
-  joins three changes. Issue #887: a CSS animation that never ends is held
-  at its start while the page is measured and captured; an animation that
-  ends runs to its end as before. Issue #904: a fragment with content the
-  export does not write as text between its first and last exported glyph
-  on a line becomes a picture with a note. Issue #905: a fragment whose
-  first paragraph starts above the fragment's box becomes a picture with a
-  note; before the change that export failed.
+- Sources: branch `issue-917-capture-in-viewport` at commit `b3b0c8c`,
+  which has one change since the previous record. Issue #917: every export
+  screenshot (font probe, raster, background) is taken after scrolling its
+  page into the viewport, without `captureBeyondViewport`, and the scroll
+  position is put back afterwards. A page whose clip does not fit the
+  scrolled viewport is an error with help for the theme. The packages were
+  exported with an optimized build of these sources.
 - How the results below were established. Every stage was run on packages
   exported from these sources. The 25 packages have the same SHA-256 as the
   packages of the 2026-12-10 run, in which every image and log was looked
-  at. `cmp` against the files kept from the previous run (the second run of
-  2026-12-11, itself confirmed against the 2026-12-10 files in the same
+  at. `cmp` against the files kept from the previous run (the first run of
+  2026-12-12, itself confirmed against the 2026-12-10 files in the same
   way) found no difference in any of the 101 comparison images, the Keynote
   slide images behind them and the images the other stages exported (493
   image files in all), or in the eight stage logs; the open status and
   Keynote's warnings per package are the same, and the per-package check
-  logs differ only in the name of the scratch document. Every `compare`
-  exited 3 or 0 at the first attempt. Rows 1 to 13 of the table are
-  therefore the results of the 2026-12-10 viewing, confirmed for this run
-  by byte comparison, not by viewing the same images again. What was viewed
-  in this run are the comparisons of the four new hand-written decks (the
-  last four rows); the two hand-written decks of the previous runs were
-  exported and compared again: same package hashes, same images.
-- **One export had to be repeated.** The first export of `pictures.keyx`
-  had another hash: the backgrounds of its slides 3 and 4 had a white
-  rectangle over their lower part, with no diagnostic. The second export
-  gave the package with the hash below, and the stages were run on that
-  one. Measured afterwards with the same deck: a debug build of `main`
-  produced a damaged package in 8 of 12 exports, debug builds of the three
-  branches alone did so too, and the released optimized 1.53.1 in none of
-  20. So the defect is older than these sources and is not caused by them.
-  It was reported to the author and had no issue number when this record
-  was written.
+  logs differ only in the name of the scratch document. Rows 1 to 13 of the
+  table are therefore the results of the 2026-12-10 viewing, confirmed for
+  this run by byte comparison, not by viewing the same images again. The
+  six hand-written decks of the previous runs were exported and compared
+  again: same package hashes, same Keynote slide images and same check
+  logs. Their comparison images are the same too, except the one of the
+  fade-in deck, which was viewed (see its row).
+- **One comparison had to be repeated.** The `compare` of `footnotes-final`
+  exited 4 at the first attempt ("cannot verify Warnings panel visibility
+  while Keynote is inactive"): another application was in front at that
+  moment. Its four comparison images were already the same as the previous
+  run's. The second attempt exited 3 with the same check log as the
+  previous run. Every other `compare` exited 3 or 0 at the first attempt.
+- **No export had to be repeated.** In the previous run the first export of
+  `pictures.keyx` had backgrounds with a white rectangle over their lower
+  part, with no diagnostic. That defect is Issue #917 and this change is
+  its fix: here the first export of every package gave the hash below. The
+  defect is not limited to debug builds, as the previous record said: the
+  released optimized 1.53.2 damaged 2 of 15 `export pptx` runs of
+  `examples/peitho-tour`, and the build of this branch 0 of 15.
 
 Packages (SHA-256; a deck whose final and steps packages are equal has no
 reveal steps):
@@ -222,15 +225,6 @@ reveal steps):
 | `two-column-final.keyx` | `2f18abee1575dba8d2db7d38bcbde1326f540249d14b5e085c33a9c2bb730f12` |
 | `two-column-steps.keyx` | `2f18abee1575dba8d2db7d38bcbde1326f540249d14b5e085c33a9c2bb730f12` |
 
-All 25 exports exited 0. Their diagnostics were: the `@font-face` warning for
-Inter and JetBrains Mono on the decks that use them; "content is rasterized
-as a picture" for the math blocks, both embed cards, the two converted images
-and the mixed deck's math; "generated content remains in the background" for
-the two-column deck's four generated markers; "page-number decoration remains
-in the background" for the decorated number; plain-text notes for the
-relative, fragment and unsupported-scheme links; and "no slide fills this
-slot" for layout slots no slide uses.
-
 All 25 exports exited 0. Their diagnostics are the same as in the previous
 run (the logs differ only in the output path): the `@font-face` warning for
 Inter and JetBrains Mono on the decks that use them; "content is rasterized
@@ -252,15 +246,15 @@ slot" for layout slots no slide uses.
 | 7 | `pictures`: geometry read, pictures on slides 1–3 replaced, images viewed | each replaced picture kept its frame (302,216 360 × 180; 257,131 450 × 450; 369,249 225 × 113), and slide 1 kept its rounded mask; the new image fills the kept frame. The oriented JPEG and PNG are upright before replacement, as in the browser |
 | 8 | `numbers`: six packages; a slide inserted at 2 and the last slide moved to 1, images viewed | the hidden slide has no number. Final mode, bare number (`incremental-reveal-final`): 1, 2, 3, 4 by position after the move. Decorated number (`links-numbers-notes`): "Day 3 · 3" and "Day 1 · 1" stayed with their slides. Steps decks: every exported slide kept its logical number (`notes-steps` after the move: 3, 1, the new slide, 1, 2). A new slide made from the layout shows Keynote's own number for its position |
 | 9 | `lists`: an item inserted after "Second", a nested item appended, an item appended, an item inserted after "Three", an item appended after "Eight" | 1, 2, 3 (new), nested 1, 2, 3 (new), 4, 5 (new); and 3, 4 (new), 5, a paragraph, 7, 8, 9 (new). Bullets unchanged. This is the check that failed in the first run |
-| 10 | `links`: Keynote's PDF export of five packages; its link annotations compared per page with the targets in `main.json` | equal, string for string: 9, 17, 1, 1 and 0 targets. Relative, fragment and unsupported-scheme links are plain text in Keynote, as their notes say. **Not done in this run: clicking one link of each scheme.** The author did those clicks on 2026-12-10 in a `links-numbers-notes-final` package with the same SHA-256 as this run's and reported that all three behaved as expected (Issue #900). Issue #908 tracks the clicks for this run |
+| 10 | `links`: Keynote's PDF export of five packages; its link annotations compared per page with the targets in `main.json` | equal, string for string: 9, 17, 1, 1 and 0 targets. Relative, fragment and unsupported-scheme links are plain text in Keynote, as their notes say. No link was clicked in this run. The author did those clicks on 2026-12-10 in a `links-numbers-notes-final` package with the same SHA-256 as this run's and reported that all three behaved as expected (Issue #900); by the author's decision of 2026-12-12 that confirms the clicks for this run |
 | 11 | `numbers`: presenter notes read for every slide of six packages | notes are present only on the slides that have them, with their paragraphs; both step copies of a slide carry the same notes; slides without notes have none |
 | 13 | `codebox`: shapes read, the titled block's box moved down 120 pt, images viewed | each code slide has one shape for the box (851 × 24), with and without a title; the moved box left its code text and title in place; both boxes have rounded corners |
 | 2 (Issue #889) | the hand-written two-slide deck of the previous runs whose theme hides the title with `position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%)` (`extra-hidden-heading.keyx`, SHA-256 `357c38958f46d27b743916d84e81da711127cfcd549b1820eaa79a2de6c93927`), exported and opened with `scripts/keyx-keynote-check.sh compare` | same package hash and the same two comparison images as in the previous run, in which they were viewed: no title in the browser or in Keynote, the paragraph and the two list items at the same place. The images were not viewed again |
 | 2 (Issue #870) | the hand-written deck of the previous runs whose list items are `display: flex` with two paragraphs each (`extra-side-by-side.keyx`, SHA-256 `50bfab4d271bfdf6ff417c09bfe018385ecc6122def2c75bb320195569725482`), same procedure | same package hash and the same comparison image as in the previous run, in which it was viewed: the list is one picture, two rows with the left and right paragraph side by side. The image was not viewed again |
-| 14 (Issue #905) | a hand-written one-slide deck: a blockquote of two paragraphs and a paragraph, the default theme plus `blockquote { padding-top: 1px; } blockquote p:first-child { margin-top: -10px; }` (`extra-above-box.keyx`, SHA-256 `946b880fc53877fe9acbf94dfc434af4c431e6c840821efe1aff91bc58c97aaa`), exported, opened with `scripts/keyx-keynote-check.sh compare`, the comparison viewed | the export, which failed before the change, printed "content was exported as an image because its text starts above its own box" and "in-content border remains in the background". Browser and Keynote look the same: the quote bar, the two grey paragraphs beside it, and "Editable body." below. Keynote reports "Editable body." as a text item at 54,206 and no text item for the blockquote. Keynote's only warning was the missing font Inter |
-| 15 (Issue #904) | a hand-written two-slide deck: the default theme plus a generated "," between adjacent footnote references and a generated 26 px icon before every body link (`extra-mid-line.keyx`, SHA-256 `776f1bbe8be64e265e3a96adb8649d17bd296ca0e33335654bce9bfebc67b50f`), same procedure, both comparisons viewed | the export printed "content was exported as an image because in-flow content cannot share its native text geometry" once per slide. Slide 1: "A claim with two sources." with "1,2" raised after it looks the same in both, comma included; Keynote reports no text item for that paragraph and the two footnotes as text. Slide 2: three teal circles, each before its underlined link, look the same in both; "Editable paragraph." below is text. Being a picture, the three links are not links in Keynote. Only warning: the missing font Inter |
-| 16 (Issue #887) | a hand-written two-slide deck: the default theme plus a radial gradient on `.peitho-slide` whose position is animated with `animation: glow 12s ease-in-out infinite alternate` (`extra-glow.keyx`, SHA-256 `906bc4b13912e197c4a4c77343eefad25556e08c4c1857f225bf2cb278c56be3`), same procedure, both comparisons viewed | the export printed no note about the animation; the package holds one background image. Both slides have the same background in Keynote, with the bright centre of the gradient at the place it has in the browser's PDF, and their title and body are text. Keynote's slide image shows faint concentric bands in the gradient that the package's PNG does not have. Only warning: the missing font Inter |
-| 16 | a hand-written one-slide deck: the default theme plus `.slot-body > * { animation: fade .4s both; }` fading in from `opacity: 0` (`extra-entrance.keyx`, SHA-256 `78c5fa76b454ae06d6d8fd504e5da72591f0338f67445eaeda0e3c763a524a26`), same procedure, the comparison viewed | the export printed only the font warning and the unfilled-slot notes. In Keynote the body paragraph is fully visible and is a text item ("Editable entrance body." at 54,116). The browser's reference PDF of the comparison shows that paragraph very faint: the PDF was printed while the fade was running, which is not this exporter. Only warning: the missing font Inter |
+| 14 (Issue #905) | a hand-written one-slide deck: a blockquote of two paragraphs and a paragraph, the default theme plus `blockquote { padding-top: 1px; } blockquote p:first-child { margin-top: -10px; }` (`extra-above-box.keyx`, SHA-256 `946b880fc53877fe9acbf94dfc434af4c431e6c840821efe1aff91bc58c97aaa`), exported, opened with `scripts/keyx-keynote-check.sh compare` | same package hash, check log and comparison image as in the previous run, in which the image was viewed; not viewed again. The export printed "content was exported as an image because its text starts above its own box" and "in-content border remains in the background". Browser and Keynote look the same: the quote bar, the two grey paragraphs beside it, and "Editable body." below. Keynote reports "Editable body." as a text item at 54,206 and no text item for the blockquote. Keynote's only warning was the missing font Inter |
+| 15 (Issue #904) | a hand-written two-slide deck: the default theme plus a generated "," between adjacent footnote references and a generated 26 px icon before every body link (`extra-mid-line.keyx`, SHA-256 `776f1bbe8be64e265e3a96adb8649d17bd296ca0e33335654bce9bfebc67b50f`), same procedure | same package hash, check log and two comparison images as in the previous run, in which they were viewed; not viewed again. The export printed "content was exported as an image because in-flow content cannot share its native text geometry" once per slide. Slide 1: "A claim with two sources." with "1,2" raised after it looks the same in both, comma included; Keynote reports no text item for that paragraph and the two footnotes as text. Slide 2: three teal circles, each before its underlined link, look the same in both; "Editable paragraph." below is text. Being a picture, the three links are not links in Keynote. Only warning: the missing font Inter |
+| 16 (Issue #887) | a hand-written two-slide deck: the default theme plus a radial gradient on `.peitho-slide` whose position is animated with `animation: glow 12s ease-in-out infinite alternate` (`extra-glow.keyx`, SHA-256 `906bc4b13912e197c4a4c77343eefad25556e08c4c1857f225bf2cb278c56be3`), same procedure | same package hash, check log and two comparison images as in the previous run, in which they were viewed; not viewed again. The export printed no note about the animation; the package holds one background image. Both slides have the same background in Keynote, with the bright centre of the gradient at the place it has in the browser's PDF, and their title and body are text. Keynote's slide image shows faint concentric bands in the gradient that the package's PNG does not have. Only warning: the missing font Inter |
+| 16 | a hand-written one-slide deck: the default theme plus `.slot-body > * { animation: fade .4s both; }` fading in from `opacity: 0` (`extra-entrance.keyx`, SHA-256 `78c5fa76b454ae06d6d8fd504e5da72591f0338f67445eaeda0e3c763a524a26`), same procedure, the comparison viewed | same package hash, check log and Keynote slide image as in the previous run; the comparison image differs from that run's in its browser half only. The export printed only the font warning and the unfilled-slot notes. In Keynote the body paragraph is fully visible and is a text item ("Editable entrance body." at 54,116). The browser's reference PDF of the comparison shows that paragraph very faint: the PDF was printed while the fade was running, which is not this exporter, and how faint differs from run to run. Only warning: the missing font Inter |
 
 Not done in this run: the variable-webfont check of the previous record
 (Issue #910) was not repeated, because no source of that change is touched
