@@ -12367,6 +12367,36 @@ contexts:
         .unwrap();
     }
 
+    fn capture_export_raster(
+        client: &mut cdp::CdpClient,
+        identity: &peitho_core::export::measured::capture::ExportRasterIdentity,
+        deadline: Instant,
+    ) -> miette::Result<(String, cdp::CapturedPng)> {
+        let identity = serde_json::to_string(identity).into_diagnostic()?;
+        let json: String = client.evaluate_json(
+            &format!("document[Symbol.for('peitho.export.measure')].isolateRaster({identity})"),
+            deadline,
+        )?;
+        let raster: peitho_core::export::measured::capture::ExportRasterPreparation =
+            serde_json::from_str(&json).into_diagnostic()?;
+        client.set_transparent_capture_background(true, deadline)?;
+        let png = client.capture_in_viewport(
+            cdp::PngCaptureRequest::new(cdp::ScreenshotClip::new(
+                raster.clip.x,
+                raster.clip.y,
+                raster.clip.width,
+                raster.clip.height,
+            )?),
+            deadline,
+        )?;
+        client.evaluate_json::<serde_json::Value>(
+            "document[Symbol.for('peitho.export.measure')].restoreRaster()",
+            deadline,
+        )?;
+        client.set_transparent_capture_background(false, deadline)?;
+        Ok((json, png))
+    }
+
     fn capture_export_background(
         client: &mut cdp::CdpClient,
         deadline: Instant,
@@ -12428,25 +12458,12 @@ contexts:
             })
             .enumerate()
         {
-            let raster_identity =
-                serde_json::json!({"key": page.key, "step": page.step, "fragment": fragment.id});
-            let raster_json: String = client.evaluate_json(
-                &format!(
-                    "document[Symbol.for('peitho.export.measure')].isolateRaster({raster_identity})"
-                ),
-                deadline,
-            )?;
-            let raster: Background = serde_json::from_str(&raster_json).into_diagnostic()?;
-            client.set_transparent_capture_background(true, deadline)?;
-            let png = client.page_capture_screenshot(
-                cdp::PngCaptureRequest::new(cdp::ScreenshotClip::new(
-                    raster.clip.x,
-                    raster.clip.y,
-                    raster.clip.width,
-                    raster.clip.height,
-                )?),
-                deadline,
-            )?;
+            let raster_identity = peitho_core::export::measured::capture::ExportRasterIdentity {
+                key: page.key.clone(),
+                step: page.step,
+                fragment: fragment.id.clone(),
+            };
+            let (raster_json, png) = capture_export_raster(client, &raster_identity, deadline)?;
             fs::write(out.join(format!("raster-{index}.png")), png.as_ref()).into_diagnostic()?;
             let png_metadata = export_raster_png_metadata(png.as_ref())?;
             println!("Raster {index} alpha: {}", png_metadata["alphaSamples"]);
@@ -12460,11 +12477,6 @@ contexts:
                 serde_json::to_vec_pretty(&metadata).into_diagnostic()?,
             )
             .into_diagnostic()?;
-            client.evaluate_json::<serde_json::Value>(
-                "document[Symbol.for('peitho.export.measure')].restoreRaster()",
-                deadline,
-            )?;
-            client.set_transparent_capture_background(false, deadline)?;
         }
         // Read the same document-coordinate clip before the terminal hide
         // pass. Assert its returned clip matches, then reuse one request.
@@ -12483,7 +12495,7 @@ contexts:
             before_clip.width,
             before_clip.height,
         )?);
-        let before = client.page_capture_screenshot(request, deadline)?;
+        let before = client.capture_in_viewport(request, deadline)?;
         fs::write(out.join("before.png"), before).into_diagnostic()?;
         let background_json: String = client.evaluate_json(
             &format!("document[Symbol.for('peitho.export.measure')].prepareBackground({identity})"),
@@ -12497,7 +12509,7 @@ contexts:
                 background.clip
             ));
         }
-        let png = client.page_capture_screenshot(request, deadline)?;
+        let png = client.capture_in_viewport(request, deadline)?;
         fs::write(out.join("background.png"), png).into_diagnostic()?;
         println!(
             "Chrome: {}\nPage: {identity}\nOutput: {}",
