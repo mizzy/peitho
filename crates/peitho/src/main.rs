@@ -12367,6 +12367,36 @@ contexts:
         .unwrap();
     }
 
+    fn capture_export_raster(
+        client: &mut cdp::CdpClient,
+        identity: &peitho_core::export::measured::capture::ExportRasterIdentity,
+        deadline: Instant,
+    ) -> miette::Result<(String, cdp::CapturedPng)> {
+        let identity = serde_json::to_string(identity).into_diagnostic()?;
+        let json: String = client.evaluate_json(
+            &format!("document[Symbol.for('peitho.export.measure')].isolateRaster({identity})"),
+            deadline,
+        )?;
+        let raster: peitho_core::export::measured::capture::ExportRasterPreparation =
+            serde_json::from_str(&json).into_diagnostic()?;
+        client.set_transparent_capture_background(true, deadline)?;
+        let png = client.capture_in_viewport(
+            cdp::PngCaptureRequest::new(cdp::ScreenshotClip::new(
+                raster.clip.x,
+                raster.clip.y,
+                raster.clip.width,
+                raster.clip.height,
+            )?),
+            deadline,
+        )?;
+        client.evaluate_json::<serde_json::Value>(
+            "document[Symbol.for('peitho.export.measure')].restoreRaster()",
+            deadline,
+        )?;
+        client.set_transparent_capture_background(false, deadline)?;
+        Ok((json, png))
+    }
+
     fn capture_export_background(
         client: &mut cdp::CdpClient,
         deadline: Instant,
@@ -12428,25 +12458,12 @@ contexts:
             })
             .enumerate()
         {
-            let raster_identity =
-                serde_json::json!({"key": page.key, "step": page.step, "fragment": fragment.id});
-            let raster_json: String = client.evaluate_json(
-                &format!(
-                    "document[Symbol.for('peitho.export.measure')].isolateRaster({raster_identity})"
-                ),
-                deadline,
-            )?;
-            let raster: Background = serde_json::from_str(&raster_json).into_diagnostic()?;
-            client.set_transparent_capture_background(true, deadline)?;
-            let png = client.page_capture_screenshot(
-                cdp::PngCaptureRequest::new(cdp::ScreenshotClip::new(
-                    raster.clip.x,
-                    raster.clip.y,
-                    raster.clip.width,
-                    raster.clip.height,
-                )?),
-                deadline,
-            )?;
+            let raster_identity = peitho_core::export::measured::capture::ExportRasterIdentity {
+                key: page.key.clone(),
+                step: page.step,
+                fragment: fragment.id.clone(),
+            };
+            let (raster_json, png) = capture_export_raster(client, &raster_identity, deadline)?;
             fs::write(out.join(format!("raster-{index}.png")), png.as_ref()).into_diagnostic()?;
             let png_metadata = export_raster_png_metadata(png.as_ref())?;
             println!("Raster {index} alpha: {}", png_metadata["alphaSamples"]);
@@ -12460,11 +12477,6 @@ contexts:
                 serde_json::to_vec_pretty(&metadata).into_diagnostic()?,
             )
             .into_diagnostic()?;
-            client.evaluate_json::<serde_json::Value>(
-                "document[Symbol.for('peitho.export.measure')].restoreRaster()",
-                deadline,
-            )?;
-            client.set_transparent_capture_background(false, deadline)?;
         }
         // Read the same document-coordinate clip before the terminal hide
         // pass. Assert its returned clip matches, then reuse one request.
@@ -12483,7 +12495,7 @@ contexts:
             before_clip.width,
             before_clip.height,
         )?);
-        let before = client.page_capture_screenshot(request, deadline)?;
+        let before = client.capture_in_viewport(request, deadline)?;
         fs::write(out.join("before.png"), before).into_diagnostic()?;
         let background_json: String = client.evaluate_json(
             &format!("document[Symbol.for('peitho.export.measure')].prepareBackground({identity})"),
@@ -12497,7 +12509,7 @@ contexts:
                 background.clip
             ));
         }
-        let png = client.page_capture_screenshot(request, deadline)?;
+        let png = client.capture_in_viewport(request, deadline)?;
         fs::write(out.join("background.png"), png).into_diagnostic()?;
         println!(
             "Chrome: {}\nPage: {identity}\nOutput: {}",
@@ -12709,6 +12721,48 @@ contexts:
         );
         assert!(workspace.join("pdf.html").is_file());
         fs::remove_dir_all(workspace).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cdp_capture_error_keeps_theme_help_log_and_workspace_once() {
+        let theme_help = "The theme must keep each .peitho-slide exactly on its canvas-sized page and leave the document scrollable. Do not offset .peitho-slide with margins or positioning, or set overflow on html or body that prevents scrolling or shows a scrollbar.";
+        for kind in [CdpExportKind::Pptx, CdpExportKind::Keyx] {
+            let workspace = tempfile::tempdir().unwrap();
+            let error = with_kept_workspace(workspace, |workspace| {
+                let mut process = CdpChromeProcess::spawn(
+                    Path::new("/bin/sh"),
+                    &[OsString::from("-c"), OsString::from("printf 'capture diagnostic sentinel\\n' >&2")],
+                    kind,
+                )?;
+                assert!(process.wait_for_exit(Instant::now() + Duration::from_secs(5))?.success());
+                Err::<(), _>(cdp_export_error(
+                    &mut process,
+                    miette::miette!(
+                        help = theme_help,
+                        "slide 'title' step 0: export screenshot clip is outside the scrolled viewport"
+                    ),
+                    kind,
+                    workspace,
+                ))
+            })
+            .unwrap_err();
+            let help = error.help().unwrap().to_string();
+            let kept = chrome_test_util::retained_workspace(&help);
+            let log = fs::read(kept.join("chrome-stderr.log"));
+            fs::remove_dir_all(kept).unwrap();
+            let rendered = diagnostics::plain_diagnostic_text(&error);
+            for text in [
+                theme_help,
+                "slide 'title' step 0",
+                "Chrome's own output is in chrome-stderr.log",
+                "workspace kept at",
+                kind.help(),
+            ] {
+                assert_eq!(rendered.matches(text).count(), 1, "{rendered}");
+            }
+            assert_eq!(log.unwrap(), b"capture diagnostic sentinel\n");
+        }
     }
 
     #[test]

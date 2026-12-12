@@ -1,6 +1,138 @@
 use super::*;
 use peitho_core::export::measured::test_support::PlannedCaptureTestExt;
 
+#[test]
+#[ignore = "requires real Chrome; checks repeated export captures separated by 300 ms"]
+fn export_capture_in_viewport_keeps_tiles_painted() {
+    use peitho_core::export::measured::{
+        capture::{CaptureOperation, ExportBackgroundPreparation, PngImage},
+        measure::{validate_measurement, ExportMeasurement, MeasuredContent},
+    };
+
+    let chrome = chrome_test_util::test_chrome_path().expect("real Chrome is required");
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let source = tempfile::tempdir().unwrap();
+    // Use the pictures fixture and its local dependencies from the acceptance builder.
+    for (from, to) in [
+        ("scripts/keyx-acceptance/decks/pictures/deck.md", "deck.md"),
+        (
+            "scripts/keyx-acceptance/decks/pictures/img/grid.png",
+            "img/grid.png",
+        ),
+        (
+            "scripts/keyx-acceptance/decks/pictures/css/z-crop.css",
+            "css/z-crop.css",
+        ),
+        (
+            "crates/peitho-core/tests/fixtures/exif-jpeg/rot.jpg",
+            "img/rot.jpg",
+        ),
+        (
+            "crates/peitho-core/tests/fixtures/exif-jpeg/rot.png",
+            "img/rot.png",
+        ),
+        (
+            "examples/image-showcase/layouts/visual.html",
+            "layouts/visual.html",
+        ),
+        ("examples/image-showcase/css/base.css", "css/base.css"),
+    ] {
+        let target = source.path().join(to);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::copy(root.join(from), target).unwrap();
+    }
+    let artifacts =
+        build_cli_artifacts(&source.path().join("deck.md"), BuildTarget::Public).unwrap();
+    let mut pairs = 0;
+    let mut mismatches = Vec::new();
+    for session in 1..=5 {
+        let workspace = tempfile::tempdir().unwrap();
+        write_export_workspace(
+            &test_output_root(workspace.path(), &artifacts),
+            &artifacts,
+            "index.html",
+            |imports| core(peitho_core::render_export_measure_document(imports)),
+        )
+        .unwrap();
+        let profile = tempfile::tempdir().unwrap();
+        let url = file_url(&workspace.path().join("index.html")).unwrap();
+        run_chrome_cdp_with_timeout(
+            &chrome,
+            KeptWorkspace::for_test(profile.path()),
+            CHROME_ONE_SHOT_TIMEOUT,
+            CdpExportKind::Pptx,
+            |client, deadline| {
+                println!("Session {session}, Chrome: {}", client.browser_version(deadline)?);
+                let settled = prepare_export_measurement(
+                    client, &url, &artifacts, deadline, CHROME_ONE_SHOT_TIMEOUT,
+                    MeasuredExportKind::PowerPoint,
+                )?;
+                let json = cdp::measure_export(
+                    settled, cdp::export_operation_deadline(CHROME_ONE_SHOT_TIMEOUT),
+                )?;
+                let measured: ExportMeasurement = serde_json::from_str(&json).into_diagnostic()?;
+                let validated = validate_measurement(&artifacts.rendered, &measured)
+                    .map_err(cdp::measurement_error)?;
+                assert_eq!(measured.pages.len(), 4);
+                let raster_pages = measured.pages.iter().filter(|page| {
+                    page.slots.iter().any(|slot| slot.raster.is_some() ||
+                        slot.fragments.iter().any(|fragment| matches!(
+                            fragment.content, MeasuredContent::Raster { .. } | MeasuredContent::SlotRaster
+                        )))
+                }).count();
+                assert!(raster_pages >= 2, "pictures fixture must exercise raster capture on at least two pages; got {raster_pages}");
+                let plan = peitho_core::export::measured::test_support::capture_plan(validated, 2.0)
+                    .map_err(cdp::measurement_error)?;
+                // Finish every raster in the executor's order before any terminal background preparation.
+                for operation in plan.operations() {
+                    if let CaptureOperation::Raster(raster) = operation {
+                        capture_export_raster(
+                            client, &raster.id, cdp::export_operation_deadline(CHROME_ONE_SHOT_TIMEOUT),
+                        )?;
+                    }
+                }
+                for page in &measured.pages {
+                    let identity = serde_json::json!({"key": page.key, "step": page.step});
+                    let json: String = client.evaluate_json(
+                        &format!("document[Symbol.for('peitho.export.measure')].prepareBackground({identity})"),
+                        cdp::export_operation_deadline(CHROME_ONE_SHOT_TIMEOUT),
+                    )?;
+                    let background: ExportBackgroundPreparation = serde_json::from_str(&json).into_diagnostic()?;
+                    let clip = background.clip;
+                    let clip = cdp::ScreenshotClip::new(clip.x, clip.y, clip.width, clip.height)?;
+                    let first = client.capture_in_viewport(
+                        cdp::PngCaptureRequest::fast(clip),
+                        cdp::export_operation_deadline(CHROME_ONE_SHOT_TIMEOUT),
+                    )?;
+                    let first = PngImage::decode(first.as_ref().to_vec()).into_diagnostic()?;
+                    // The test owns the delay and makes no DOM changes between captures.
+                    thread::sleep(Duration::from_millis(300));
+                    let second = client.capture_in_viewport(
+                        cdp::PngCaptureRequest::new(clip),
+                        cdp::export_operation_deadline(CHROME_ONE_SHOT_TIMEOUT),
+                    )?;
+                    let second = PngImage::decode(second.as_ref().to_vec()).into_diagnostic()?;
+                    pairs += 1;
+                    if first.pixel_hash() != second.pixel_hash() {
+                        mismatches.push(format!(
+                            "session {session} page '{}' step {}: {:?} != {:?}",
+                            page.key, page.step, first.pixel_hash(), second.pixel_hash(),
+                        ));
+                    }
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+    }
+    println!("{pairs} pairs, {} pixel mismatches", mismatches.len());
+    assert!(
+        mismatches.is_empty(),
+        "delayed export captures changed pixels:\n{}",
+        mismatches.join("\n")
+    );
+}
+
 fn exif_image_deck(name: &str) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -552,7 +684,7 @@ fn capture_pixels(
     )?;
     let raster: GeometryClip = serde_json::from_str(&raster_json).into_diagnostic()?;
     client.set_transparent_capture_background(true, deadline)?;
-    let png = client.page_capture_screenshot(
+    let png = client.capture_in_viewport(
         cdp::PngCaptureRequest::new(cdp::ScreenshotClip::new(
             raster.clip.x,
             raster.clip.y,
@@ -608,16 +740,14 @@ fn capture_pixels(
         geometry.clip.width,
         geometry.clip.height,
     )?);
-    let before =
-        ExportTestPixels::decode(client.page_capture_screenshot(request, deadline)?.as_ref())?;
+    let before = ExportTestPixels::decode(client.capture_in_viewport(request, deadline)?.as_ref())?;
     let background_json: String = client.evaluate_json(
         &format!("document[Symbol.for('peitho.export.measure')].prepareBackground({identity})"),
         deadline,
     )?;
     let background: GeometryClip = serde_json::from_str(&background_json).into_diagnostic()?;
     assert_eq!(background.clip, geometry.clip);
-    let after =
-        ExportTestPixels::decode(client.page_capture_screenshot(request, deadline)?.as_ref())?;
+    let after = ExportTestPixels::decode(client.capture_in_viewport(request, deadline)?.as_ref())?;
     assert_eq!((before.width, before.height), (after.width, after.height));
     let fragment = |slot: &str, index: usize| {
         page.slots

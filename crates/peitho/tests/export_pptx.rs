@@ -3361,7 +3361,7 @@ fn export_pptx_fast_and_default_captures_have_equal_pixels_and_different_bytes()
         let mut capture = |request| {
             PngImage::decode(
                 client
-                    .page_capture_screenshot(request, deadline)
+                    .capture_in_viewport(request, deadline)
                     .unwrap()
                     .as_ref()
                     .to_vec(),
@@ -3550,7 +3550,7 @@ fn export_pptx_annotations_are_neutral_and_background_preparation_is_terminal() 
             );
             let before = decode_pixels(
                 client
-                    .page_capture_screenshot(request, deadline)
+                    .capture_in_viewport(request, deadline)
                     .unwrap()
                     .as_ref(),
                 0.0,
@@ -3570,7 +3570,7 @@ fn export_pptx_annotations_are_neutral_and_background_preparation_is_terminal() 
             assert_eq!(prepared["clip"]["y"], clip["y"]);
             let after = decode_pixels(
                 client
-                    .page_capture_screenshot(request, deadline)
+                    .capture_in_viewport(request, deadline)
                     .unwrap()
                     .as_ref(),
                 0.0,
@@ -3656,7 +3656,7 @@ fn plain_screenshot(
             )
             .unwrap();
         let png = client
-            .page_capture_screenshot(
+            .capture_in_viewport(
                 PngCaptureRequest::new(ScreenshotClip::new(0.0, 0.0, 1280.0, 720.0).unwrap()),
                 deadline,
             )

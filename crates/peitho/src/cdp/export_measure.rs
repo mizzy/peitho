@@ -18,7 +18,8 @@ use peitho_core::export::measured::{
 use serde::de::DeserializeOwned;
 
 use super::{
-    CdpClient, EvaluationMode, NodeId, PngCaptureRequest, ScreenshotClip, SettledExportPage,
+    CapturedPng, CdpClient, EvaluationMode, NodeId, PngCaptureRequest, ScreenshotClip,
+    SettledExportPage,
 };
 
 /// Readiness budget passed to the page and the optional network wait.
@@ -403,8 +404,7 @@ impl CaptureExecutor for CdpCapture<'_> {
             let captured = (|| {
                 let clip = preparation.clip;
                 let clip = ScreenshotClip::new(clip.x, clip.y, clip.width, clip.height)?;
-                let bytes =
-                    client.page_capture_screenshot(PngCaptureRequest::new(clip), deadline)?;
+                let bytes = client.capture_in_viewport(PngCaptureRequest::new(clip), deadline)?;
                 RasterPng::from_capture(&preparation, bytes.as_ref().to_vec())
                     .map_err(capture_error)
             })();
@@ -558,8 +558,83 @@ fn capture_png(
     request: PngCaptureRequest,
     deadline: Instant,
 ) -> miette::Result<PngImage> {
-    let png = client.page_capture_screenshot(request, deadline)?;
+    let png = client.capture_in_viewport(request, deadline)?;
     PngImage::decode(png.as_ref().to_vec()).map_err(capture_error)
+}
+
+pub(super) fn scroll_capture_expression(clip: ScreenshotClip) -> String {
+    format!(
+        r#"(() => {{
+    const key = Symbol.for('peitho.export.capture.scroll');
+    if (document[key]) throw new Error('export capture scroll is already saved');
+    document[key] = {{x: window.scrollX, y: window.scrollY}};
+    window.scrollTo({{left: {}, top: {}, behavior: 'instant'}});
+    return {{x: window.scrollX, y: window.scrollY, width: document.documentElement.clientWidth, height: document.documentElement.clientHeight}};
+}})()"#,
+        clip.x.floor(),
+        clip.y.floor(),
+    )
+}
+
+pub(super) const RESTORE_CAPTURE_SCROLL: &str = r#"(() => {
+    const key = Symbol.for('peitho.export.capture.scroll');
+    const previous = document[key];
+    if (previous) {
+        window.scrollTo({left: previous.x, top: previous.y, behavior: 'instant'});
+        delete document[key];
+    }
+    return null;
+})()"#;
+
+#[derive(Debug, serde::Deserialize)]
+struct ScrolledViewport {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+impl ScrolledViewport {
+    fn validate_clip(&self, clip: ScreenshotClip) -> miette::Result<()> {
+        if !(self.width > 0.0
+            && self.height > 0.0
+            && clip.x >= self.x
+            && clip.y >= self.y
+            && clip.x + clip.width <= self.x + self.width
+            && clip.y + clip.height <= self.y + self.height)
+        {
+            return Err(miette::miette!(
+                help = "The theme must keep each .peitho-slide exactly on its canvas-sized page and leave the document scrollable. Do not offset .peitho-slide with margins or positioning, or set overflow on html or body that prevents scrolling or shows a scrollbar.",
+                "export screenshot clip {clip:?} is outside the scrolled viewport {self:?}"
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl CdpClient {
+    /// Scroll the whole document-coordinate clip into the viewport, capture it,
+    /// and restore the previous scroll before any page-side layout guard runs.
+    /// Off-viewport captures can contain unpainted Chrome raster tiles (#917).
+    pub fn capture_in_viewport(
+        &mut self,
+        request: PngCaptureRequest,
+        deadline: Instant,
+    ) -> miette::Result<CapturedPng> {
+        let result = (|| {
+            let clip = request.clip;
+            // Save scroll in the document so cleanup can restore it even if
+            // evaluation fails after scrolling but before returning offsets.
+            let viewport: ScrolledViewport =
+                self.evaluate_json(&scroll_capture_expression(clip), deadline)?;
+            viewport.validate_clip(clip)?;
+            self.page_capture_screenshot(request, deadline)
+        })();
+        cleanup_before_deadline(result, deadline, "restoring export capture scroll", || {
+            self.evaluate_json::<serde_json::Value>(RESTORE_CAPTURE_SCROLL, deadline)
+                .map(|_| ())
+        })
+    }
 }
 
 fn cleanup_before_deadline<T>(
@@ -604,6 +679,186 @@ mod tests {
         ExportDecorationDiagnostic, ExportDecorationKind, ExportPageIdentity,
     };
     use serde_json::json;
+
+    fn expected_scroll_expression(clip: ScreenshotClip) -> String {
+        format!(
+            r#"(() => {{
+    const key = Symbol.for('peitho.export.capture.scroll');
+    if (document[key]) throw new Error('export capture scroll is already saved');
+    document[key] = {{x: window.scrollX, y: window.scrollY}};
+    window.scrollTo({{left: {}, top: {}, behavior: 'instant'}});
+    return {{x: window.scrollX, y: window.scrollY, width: document.documentElement.clientWidth, height: document.documentElement.clientHeight}};
+}})()"#,
+            clip.x.floor(),
+            clip.y.floor(),
+        )
+    }
+
+    fn scroll_capture_step(clip: ScreenshotClip, viewport: serde_json::Value) -> CdpStep {
+        CdpStep::evaluation(
+            &expected_scroll_expression(clip),
+            json!({"result": {"result": {"type": "object", "value": viewport}}}),
+        )
+    }
+
+    const EXPECTED_RESTORE_CAPTURE_SCROLL: &str = r#"(() => {
+    const key = Symbol.for('peitho.export.capture.scroll');
+    const previous = document[key];
+    if (previous) {
+        window.scrollTo({left: previous.x, top: previous.y, behavior: 'instant'});
+        delete document[key];
+    }
+    return null;
+})()"#;
+
+    fn restore_capture_step() -> CdpStep {
+        CdpStep::evaluation(
+            EXPECTED_RESTORE_CAPTURE_SCROLL,
+            json!({"result": {"result": {"type": "object", "subtype": "null", "value": null}}}),
+        )
+    }
+
+    #[test]
+    fn capture_scroll_expressions_are_instant() {
+        let clip = ScreenshotClip::new(1600.25, 2000.5, 256.5, 128.25).unwrap();
+        assert_eq!(
+            scroll_capture_expression(clip),
+            expected_scroll_expression(clip)
+        );
+        assert_eq!(RESTORE_CAPTURE_SCROLL, EXPECTED_RESTORE_CAPTURE_SCROLL);
+    }
+
+    #[test]
+    fn capture_in_viewport_scrolls_captures_document_clip_and_restores() {
+        let clip = ScreenshotClip::new(1600.25, 2000.5, 256.5, 128.25).unwrap();
+        let png = background_test_png(10, png::Compression::High);
+        for fast in [false, true] {
+            let mut parameters = json!({"format": "png", "clip": {
+                "x": 1600.25, "y": 2000.5, "width": 256.5, "height": 128.25, "scale": 1
+            }});
+            if fast {
+                parameters["optimizeForSpeed"] = json!(true);
+            }
+            with_cdp_peer(
+                vec![
+                    scroll_capture_step(
+                        clip,
+                        json!({"x": 1600, "y": 2000, "width": 800, "height": 600}),
+                    ),
+                    CdpStep::result(
+                        "Page.captureScreenshot",
+                        parameters,
+                        json!({"data": base64::engine::general_purpose::STANDARD.encode(&png)}),
+                    ),
+                    restore_capture_step(),
+                ],
+                |client, deadline| {
+                    let request = if fast {
+                        PngCaptureRequest::fast(clip)
+                    } else {
+                        PngCaptureRequest::new(clip)
+                    };
+                    assert_eq!(capture_png(client, request, deadline).unwrap().bytes(), png);
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn capture_in_viewport_accepts_clamped_scroll_when_clip_fits() {
+        let clip = ScreenshotClip::new(1600.25, 2000.5, 256.5, 128.25).unwrap();
+        let png = background_test_png(10, png::Compression::High);
+        with_cdp_peer(
+            vec![
+                scroll_capture_step(
+                    clip,
+                    json!({"x": 1600, "y": 1900, "width": 800, "height": 600}),
+                ),
+                CdpStep::result(
+                    "Page.captureScreenshot",
+                    json!({"format": "png", "clip": {
+                        "x": 1600.25, "y": 2000.5, "width": 256.5, "height": 128.25, "scale": 1
+                    }}),
+                    json!({"data": base64::engine::general_purpose::STANDARD.encode(&png)}),
+                ),
+                restore_capture_step(),
+            ],
+            |client, deadline| {
+                assert_eq!(
+                    capture_png(client, PngCaptureRequest::new(clip), deadline)
+                        .unwrap()
+                        .bytes(),
+                    png,
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn capture_in_viewport_restores_after_screenshot_failure() {
+        let clip = ScreenshotClip::new(1600.25, 2000.5, 256.5, 128.25).unwrap();
+        with_cdp_peer(
+            vec![
+                scroll_capture_step(
+                    clip,
+                    json!({"x": 1600, "y": 2000, "width": 800, "height": 600}),
+                ),
+                CdpStep::error(
+                    "Page.captureScreenshot",
+                    json!({"format": "png", "clip": {
+                        "x": 1600.25, "y": 2000.5, "width": 256.5, "height": 128.25, "scale": 1
+                    }}),
+                    "capture failed",
+                ),
+                restore_capture_step(),
+            ],
+            |client, deadline| {
+                let error =
+                    capture_png(client, PngCaptureRequest::new(clip), deadline).unwrap_err();
+                assert!(error.to_string().contains("capture failed"), "{error}");
+            },
+        );
+    }
+
+    #[test]
+    fn capture_in_viewport_rejects_clip_outside_actual_viewport_without_screenshot() {
+        let clip = ScreenshotClip::new(1600.25, 2000.5, 256.5, 128.25).unwrap();
+        for viewport in [
+            json!({"x": 1601, "y": 2000, "width": 800, "height": 600}),
+            json!({"x": 1600, "y": 2001, "width": 800, "height": 600}),
+            json!({"x": 1000, "y": 2000, "width": 800, "height": 600}),
+            json!({"x": 1600, "y": 1500, "width": 800, "height": 600}),
+        ] {
+            with_cdp_peer(
+                vec![scroll_capture_step(clip, viewport), restore_capture_step()],
+                |client, deadline| {
+                    let error =
+                        capture_png(client, PngCaptureRequest::new(clip), deadline).unwrap_err();
+                    let message = error.to_string();
+                    assert!(message.contains("outside the scrolled viewport"), "{error}");
+                    for coordinate in ["1600.25", "2000.5", "256.5", "128.25"] {
+                        assert!(message.contains(coordinate), "{error}");
+                    }
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn capture_in_viewport_restores_even_when_scroll_readback_fails() {
+        let clip = ScreenshotClip::new(0.0, 720.0, 1280.0, 720.0).unwrap();
+        let scroll = CdpStep::evaluation(
+            &expected_scroll_expression(clip),
+            json!({"result": {"exceptionDetails": {"text": "scroll readback failed"}}}),
+        );
+        with_cdp_peer(vec![scroll, restore_capture_step()], |client, deadline| {
+            let error = capture_png(client, PngCaptureRequest::new(clip), deadline).unwrap_err();
+            assert!(
+                error.to_string().contains("scroll readback failed"),
+                "{error}"
+            );
+        });
+    }
 
     fn background_test_png(value: u8, compression: png::Compression) -> Vec<u8> {
         let mut bytes = Vec::new();
@@ -679,23 +934,16 @@ mod tests {
             ),
         ];
         let clip = preparation.clip;
-        let parameters = PngCaptureRequest::new(
-            ScreenshotClip::new(clip.x, clip.y, clip.width, clip.height).unwrap(),
-        )
-        .parameters();
+        let clip = ScreenshotClip::new(clip.x, clip.y, clip.width, clip.height).unwrap();
         if let Some(bytes) = probe {
-            let mut fast_parameters = parameters.clone();
-            fast_parameters["optimizeForSpeed"] = json!(true);
-            steps.push(CdpStep::result(
-                "Page.captureScreenshot",
-                fast_parameters,
+            steps.extend(CdpStep::viewport_capture(
+                PngCaptureRequest::fast(clip),
                 json!({"data": base64::engine::general_purpose::STANDARD.encode(bytes)}),
             ));
         }
         if let Some(bytes) = default_capture {
-            steps.push(CdpStep::result(
-                "Page.captureScreenshot",
-                parameters,
+            steps.extend(CdpStep::viewport_capture(
+                PngCaptureRequest::new(clip),
                 json!({"data": base64::engine::general_purpose::STANDARD.encode(bytes)}),
             ));
         }
@@ -1078,6 +1326,63 @@ mod tests {
             assert_eq!(rendered.matches("operation help sentinel").count(), 1);
             assert_eq!(rendered.matches(&location.to_string()).count(), 1);
             assert!(error.chain().any(|source| source.is::<OperationError>()));
+        }
+    }
+
+    #[test]
+    fn viewport_containment_error_keeps_theme_help_once_with_location() {
+        let background = BackgroundCapture {
+            id: ExportPageIdentity {
+                key: "title".into(),
+                step: 0,
+            },
+        };
+        // A displaced slide, a document that cannot scroll, and a root scrollbar.
+        for (clip, viewport) in [
+            (
+                ScreenshotClip::new(10.0, 10.0, 1280.0, 720.0).unwrap(),
+                ScrolledViewport {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1280.0,
+                    height: 720.0,
+                },
+            ),
+            (
+                ScreenshotClip::new(0.0, 720.0, 1280.0, 720.0).unwrap(),
+                ScrolledViewport {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1280.0,
+                    height: 720.0,
+                },
+            ),
+            (
+                ScreenshotClip::new(0.0, 0.0, 1280.0, 720.0).unwrap(),
+                ScrolledViewport {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1265.0,
+                    height: 720.0,
+                },
+            ),
+        ] {
+            let error = execution_error(CaptureExecutionError::Capture {
+                location: background.id.location(),
+                source: operation_error(
+                    CaptureOperation::Background(&background),
+                    viewport.validate_clip(clip).unwrap_err(),
+                ),
+            });
+            let help = error
+                .help()
+                .expect("containment errors must expose theme help")
+                .to_string();
+            assert_eq!(help, "The theme must keep each .peitho-slide exactly on its canvas-sized page and leave the document scrollable. Do not offset .peitho-slide with margins or positioning, or set overflow on html or body that prevents scrolling or shows a scrollbar.");
+            let rendered = format!("{error}\n  = help: {help}");
+            assert_eq!(rendered.matches(&help).count(), 1);
+            assert_eq!(rendered.matches("slide 'title' step 0").count(), 1);
+            assert!(error.to_string().contains("outside the scrolled viewport"));
         }
     }
 

@@ -356,21 +356,14 @@ impl ScreenshotClip {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum CaptureExtent {
-    /// Retain Chrome's default viewport limit and omit captureBeyondViewport,
-    /// preserving the original OG request.
-    ViewportOnly,
-    BeyondViewport,
-}
-
-#[derive(Clone, Copy, Debug)]
 enum PngEncoding {
     Default,
     Fast,
 }
 
-/// Public construction always captures beyond the viewport. Viewport-only
-/// requests belong to the OG path and cannot be assembled by callers.
+/// A viewport-limited PNG request with a document-coordinate clip. Export
+/// documents must use `CdpClient::capture_in_viewport`, which scrolls and checks
+/// containment before capture. There is no beyond-viewport request option.
 ///
 /// ```
 /// use peitho::cdp::{PngCaptureRequest, ScreenshotClip};
@@ -379,9 +372,10 @@ enum PngEncoding {
 /// ```
 ///
 /// ```compile_fail
-/// use peitho::cdp::{CaptureExtent, PngCaptureRequest, ScreenshotClip};
-/// let clip = ScreenshotClip::new(1600.0, 2000.0, 800.0, 600.0).unwrap();
-/// let _ = PngCaptureRequest { clip, extent: CaptureExtent::ViewportOnly };
+/// use peitho::cdp::{CdpClient, PngCaptureRequest};
+/// fn bypass_scroll(client: &mut CdpClient, request: PngCaptureRequest) {
+///     client.page_capture_screenshot(request, std::time::Instant::now());
+/// }
 /// ```
 ///
 /// ```compile_fail
@@ -393,7 +387,6 @@ enum PngEncoding {
 #[derive(Clone, Copy, Debug)]
 pub struct PngCaptureRequest {
     clip: ScreenshotClip,
-    extent: CaptureExtent,
     encoding: PngEncoding,
 }
 
@@ -401,12 +394,11 @@ impl PngCaptureRequest {
     pub fn new(clip: ScreenshotClip) -> Self {
         Self {
             clip,
-            extent: CaptureExtent::BeyondViewport,
             encoding: PngEncoding::Default,
         }
     }
 
-    /// Use Chrome's fast lossless PNG encoder with the same capture extent.
+    /// Use Chrome's fast lossless PNG encoder with the same viewport limit.
     pub fn fast(clip: ScreenshotClip) -> Self {
         Self {
             encoding: PngEncoding::Fast,
@@ -424,7 +416,6 @@ impl PngCaptureRequest {
                 width: f64::from(metrics.width),
                 height: f64::from(metrics.height),
             },
-            extent: CaptureExtent::ViewportOnly,
             encoding: PngEncoding::Default,
         }
     }
@@ -432,9 +423,6 @@ impl PngCaptureRequest {
     fn parameters(self) -> Value {
         let clip = self.clip;
         let mut params = json!({"format": "png"});
-        if matches!(self.extent, CaptureExtent::BeyondViewport) {
-            params["captureBeyondViewport"] = json!(true);
-        }
         params["clip"] = json!({
             "x": cdp_number(clip.x), "y": cdp_number(clip.y),
             "width": cdp_number(clip.width), "height": cdp_number(clip.height), "scale": 1
@@ -714,7 +702,7 @@ impl CdpClient {
         .map(|_| ())
     }
 
-    pub fn page_capture_screenshot(
+    fn page_capture_screenshot(
         &mut self,
         request: PngCaptureRequest,
         deadline: Instant,
@@ -1767,9 +1755,8 @@ mod tests {
                 let clip =
                     ScreenshotClip::new(0.0, 0.0, f64::from(width), f64::from(height)).unwrap();
                 if raster {
-                    steps.push(CdpStep::result(
-                        "Page.captureScreenshot",
-                        PngCaptureRequest::new(clip).parameters(),
+                    steps.extend(CdpStep::viewport_capture(
+                        PngCaptureRequest::new(clip),
                         json!({"data":base64::engine::general_purpose::STANDARD.encode(png)}),
                     ));
                 } else {
@@ -1799,15 +1786,13 @@ mod tests {
         probe: &[u8],
         default_capture: Option<&[u8]>,
     ) -> Vec<CdpStep> {
-        let mut steps = vec![CdpStep::result(
-            "Page.captureScreenshot",
-            PngCaptureRequest::fast(clip).parameters(),
+        let mut steps = CdpStep::viewport_capture(
+            PngCaptureRequest::fast(clip),
             json!({"data":base64::engine::general_purpose::STANDARD.encode(probe)}),
-        )];
+        );
         if let Some(png) = default_capture {
-            steps.push(CdpStep::result(
-                "Page.captureScreenshot",
-                PngCaptureRequest::new(clip).parameters(),
+            steps.extend(CdpStep::viewport_capture(
+                PngCaptureRequest::new(clip),
                 json!({"data":base64::engine::general_purpose::STANDARD.encode(png)}),
             ));
         }
@@ -1901,8 +1886,15 @@ mod tests {
             (1, 4),
             (1, 5),
             (1, 6),
-            (2, 2), // Fast background probe never answers.
-            (2, 3), // Default background capture never answers after the probe.
+            (1, 7),
+            (1, 8),
+            (2, 2), // Scroll for the fast background probe never answers.
+            (2, 3), // Fast background probe never answers.
+            (2, 4), // Restore after the probe never answers.
+            (2, 5), // Scroll for the default capture never answers.
+            (2, 6), // Default background capture never answers.
+            (2, 7), // Restore after the default capture never answers.
+            (2, 8),
         ] {
             let (deck, measured) = export_executor_raster_fixture();
             let plan = peitho_core::export::measured::test_support::capture_plan(
@@ -1929,8 +1921,9 @@ mod tests {
                     };
                     let cleanup = match (operation_index, pending_index) {
                         (0, 4) => "removing the export measurement font probe: ",
-                        (1, 4) => "restoring raster isolation: ",
-                        (1, 5) => "resetting the capture background: ",
+                        (1, 5) | (2, 4) | (2, 7) => "restoring export capture scroll: ",
+                        (1, 6) => "restoring raster isolation: ",
+                        (1, 7) => "resetting the capture background: ",
                         _ => "",
                     };
                     expected = Some(format!(
@@ -2014,6 +2007,76 @@ mod tests {
                     .any(|source| source.is::<InvalidMeasurement>()));
             });
         }
+    }
+
+    #[test]
+    fn export_executor_outside_viewport_is_located_and_never_captured() {
+        use peitho_core::export::measured::{
+            capture::CaptureOperation, measure::validate_measurement,
+        };
+        let deck = export_executor_test_deck();
+        let measured = export_executor_test_measurement();
+        let plan = peitho_core::export::measured::test_support::capture_plan(
+            validate_measurement(&deck, &measured).unwrap(),
+            1.0,
+        )
+        .unwrap();
+        let mut steps = export_executor_start_steps();
+        for operation in plan.operations() {
+            let mut operation_steps = export_successful_operation_steps(operation);
+            if matches!(operation, CaptureOperation::Background(_)) {
+                // Keep status and preparation, then return a scrolled viewport
+                // that cannot contain the full canvas. No screenshot follows.
+                operation_steps.truncate(2);
+                operation_steps.extend([
+                    CdpStep::evaluation(
+                        &export_measure::scroll_capture_expression(
+                            ScreenshotClip::new(0.0, 0.0, 1280.0, 720.0).unwrap(),
+                        ),
+                        json!({"result": {"result": {"type": "object", "value": {
+                            "x": 0, "y": 0, "width": 1280, "height": 719
+                        }}}}),
+                    ),
+                    CdpStep::evaluation(
+                        export_measure::RESTORE_CAPTURE_SCROLL,
+                        json!({"result": {"result": {"type": "object", "subtype": "null", "value": null}}}),
+                    ),
+                ]);
+            }
+            steps.extend(operation_steps);
+        }
+        steps.extend(export_executor_discard_steps());
+        with_cdp_peer(steps, |client, _| {
+            let error = execute_export_capture(
+                client,
+                plan,
+                Duration::from_secs(5),
+                BackgroundCaptureMode::ProbeThenCapture,
+            )
+            .unwrap_err();
+            let message = error.to_string();
+            assert_eq!(
+                message.matches("slide 'title' step 0").count(),
+                1,
+                "{message}"
+            );
+            assert!(
+                message.contains("outside the scrolled viewport"),
+                "{message}"
+            );
+            let help = error
+                .help()
+                .expect("containment errors must expose theme help")
+                .to_string();
+            assert!(
+                help.contains("each .peitho-slide exactly on its canvas-sized page"),
+                "{help}"
+            );
+            assert!(help.contains("leave the document scrollable"), "{help}");
+            assert!(help.contains("overflow on html or body"), "{help}");
+            let rendered = format!("{error}\n  = help: {help}");
+            assert_eq!(rendered.matches(&help).count(), 1);
+        });
     }
 
     #[test]
@@ -2132,9 +2195,16 @@ mod tests {
                         if failure == "raster JSON" {
                             break;
                         }
+                        steps.push(CdpStep::result(
+                            "Emulation.setDefaultBackgroundColorOverride",
+                            json!({"color":{"r":0,"g":0,"b":0,"a":0}}),
+                            json!({}),
+                        ));
+                        steps.extend(CdpStep::viewport_capture(
+                            PngCaptureRequest::new(ScreenshotClip::new(0.0, 0.0, 1.0, 1.0).unwrap()),
+                            json!({"data":base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\n")}),
+                        ));
                         steps.extend([
-                            CdpStep::result("Emulation.setDefaultBackgroundColorOverride", json!({"color":{"r":0,"g":0,"b":0,"a":0}}), json!({})),
-                            CdpStep::result("Page.captureScreenshot", PngCaptureRequest::new(ScreenshotClip::new(0.0, 0.0, 1.0, 1.0).unwrap()).parameters(), json!({"data":base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\n")})),
                             CdpStep::evaluation("document[Symbol.for('peitho.export.measure')].restoreRaster()", json!({"result":{"result":{"type":"object","subtype":"null","value":null}}})),
                             CdpStep::result("Emulation.setDefaultBackgroundColorOverride", json!({}), json!({})),
                         ]);
@@ -2280,6 +2350,32 @@ mod tests {
     }
 
     impl CdpStep {
+        pub(super) fn viewport_capture(request: PngCaptureRequest, result: Value) -> Vec<Self> {
+            let clip = request.clip;
+            vec![
+                Self::evaluation(
+                    &export_measure::scroll_capture_expression(clip),
+                    json!({"result": {"result": {"type": "object", "value": {
+                        "x": clip.x.floor(), "y": clip.y.floor(), "width": 1280, "height": 720
+                    }}}}),
+                ),
+                Self::result("Page.captureScreenshot", request.parameters(), result),
+                Self::evaluation(
+                    export_measure::RESTORE_CAPTURE_SCROLL,
+                    json!({"result": {"result": {"type": "object", "subtype": "null", "value": null}}}),
+                ),
+            ]
+        }
+
+        pub(super) fn error(method: &'static str, params: Value, message: &str) -> Self {
+            Self {
+                method,
+                params,
+                response: Some(json!({"error": {"code": -32000, "message": message}})),
+                delay: Duration::ZERO,
+            }
+        }
+
         pub(super) fn result(method: &'static str, params: Value, result: Value) -> Self {
             Self {
                 method,
@@ -2617,10 +2713,11 @@ mod tests {
         }
 
         let png = test_png();
-        let clip = ScreenshotClip::new(1600.25, 2000.5, 256.5, 128.25).unwrap();
-        let request = PngCaptureRequest::new(clip);
-        let capture_params = json!({"format": "png", "captureBeyondViewport": true,
-            "clip": {"x": 1600.25, "y": 2000.5, "width": 256.5, "height": 128.25, "scale": 1}});
+        // The raw transport is private and used directly only by OG capture.
+        // Export-document screenshots exercise the scrolling seam instead.
+        let request = PngCaptureRequest::for_og(DeviceMetrics::new(800, 600, 2.0).unwrap());
+        let capture_params = json!({"format": "png",
+            "clip": {"x": 0, "y": 0, "width": 800, "height": 600, "scale": 1}});
         let mut steps = vec![
             CdpStep::result(
                 "Emulation.setDeviceMetricsOverride",
@@ -2903,7 +3000,7 @@ mod tests {
         let default = PngCaptureRequest::new(clip).parameters();
         assert_eq!(
             default.to_string(),
-            r#"{"format":"png","captureBeyondViewport":true,"clip":{"x":1600.25,"y":2000.5,"width":256.5,"height":128.25,"scale":1}}"#
+            r#"{"format":"png","clip":{"x":1600.25,"y":2000.5,"width":256.5,"height":128.25,"scale":1}}"#
         );
         let mut expected = default;
         expected["optimizeForSpeed"] = json!(true);
@@ -2911,7 +3008,7 @@ mod tests {
     }
 
     #[test]
-    fn export_cdp_public_capture_requests_always_go_beyond_viewport() {
+    fn export_cdp_capture_requests_never_go_beyond_viewport() {
         let clip = ScreenshotClip::new(0.0, 0.0, 800.0, 600.0).unwrap();
         let viewport = PngCaptureRequest::for_og(DeviceMetrics::new(800, 600, 1.0).unwrap());
         assert_eq!(
@@ -2919,12 +3016,12 @@ mod tests {
             r#"{"format":"png","clip":{"x":0,"y":0,"width":800,"height":600,"scale":1}}"#
         );
         let within = PngCaptureRequest::new(clip);
-        assert_eq!(within.parameters()["captureBeyondViewport"], true);
+        assert!(within.parameters().get("captureBeyondViewport").is_none());
         let beyond =
             PngCaptureRequest::new(ScreenshotClip::new(1600.25, 2000.5, 256.5, 128.25).unwrap());
         assert_eq!(
             beyond.parameters(),
-            json!({"format": "png", "captureBeyondViewport": true,
+            json!({"format": "png",
             "clip": {"x": 1600.25, "y": 2000.5, "width": 256.5, "height": 128.25, "scale": 1}})
         );
     }

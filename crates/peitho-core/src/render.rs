@@ -9766,8 +9766,9 @@ p::after { content: "日本語 <\/style><\/STYLE><\/StYlE><\/stylemore> </stylin
         assert!(html.contains(r#"<html lang="ja">"#));
         assert!(html.contains("--peitho-canvas-width: 1280px;"));
         assert!(html.contains("--peitho-canvas-height: 720px;"));
-        // CDP captureBeyondViewport hides scrollbars. Reserve no scrollbar space
-        // from the start so later captures cannot change the measured layout.
+        // Measurement and captures inside the viewport must share the full canvas
+        // width with classic scrollbars. Originally found with captureBeyondViewport;
+        // #917 changed the capture method. Removing this rule has not been measured.
         assert_eq!(html.matches("html { scrollbar-width: none; }").count(), 1);
         assert!(!html.contains("2560px"));
         assert!(!html.contains(PDF_FLATTEN_JS));
