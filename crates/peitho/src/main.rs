@@ -12723,6 +12723,48 @@ contexts:
         fs::remove_dir_all(workspace).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn cdp_capture_error_keeps_theme_help_log_and_workspace_once() {
+        let theme_help = "The theme must keep each .peitho-slide exactly on its canvas-sized page and leave the document scrollable. Do not offset .peitho-slide with margins or positioning, or set overflow on html or body that prevents scrolling or shows a scrollbar.";
+        for kind in [CdpExportKind::Pptx, CdpExportKind::Keyx] {
+            let workspace = tempfile::tempdir().unwrap();
+            let error = with_kept_workspace(workspace, |workspace| {
+                let mut process = CdpChromeProcess::spawn(
+                    Path::new("/bin/sh"),
+                    &[OsString::from("-c"), OsString::from("printf 'capture diagnostic sentinel\\n' >&2")],
+                    kind,
+                )?;
+                assert!(process.wait_for_exit(Instant::now() + Duration::from_secs(5))?.success());
+                Err::<(), _>(cdp_export_error(
+                    &mut process,
+                    miette::miette!(
+                        help = theme_help,
+                        "slide 'title' step 0: export screenshot clip is outside the scrolled viewport"
+                    ),
+                    kind,
+                    workspace,
+                ))
+            })
+            .unwrap_err();
+            let help = error.help().unwrap().to_string();
+            let kept = chrome_test_util::retained_workspace(&help);
+            let log = fs::read(kept.join("chrome-stderr.log"));
+            fs::remove_dir_all(kept).unwrap();
+            let rendered = diagnostics::plain_diagnostic_text(&error);
+            for text in [
+                theme_help,
+                "slide 'title' step 0",
+                "Chrome's own output is in chrome-stderr.log",
+                "workspace kept at",
+                kind.help(),
+            ] {
+                assert_eq!(rendered.matches(text).count(), 1, "{rendered}");
+            }
+            assert_eq!(log.unwrap(), b"capture diagnostic sentinel\n");
+        }
+    }
+
     #[test]
     fn locate_chrome_prefers_env_var_without_running_browser() {
         let dir = tempfile::tempdir().unwrap();

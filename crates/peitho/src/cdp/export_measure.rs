@@ -569,7 +569,7 @@ pub(super) fn scroll_capture_expression(clip: ScreenshotClip) -> String {
     if (document[key]) throw new Error('export capture scroll is already saved');
     document[key] = {{x: window.scrollX, y: window.scrollY}};
     window.scrollTo({{left: {}, top: {}, behavior: 'instant'}});
-    return {{x: window.scrollX, y: window.scrollY, width: window.innerWidth, height: window.innerHeight}};
+    return {{x: window.scrollX, y: window.scrollY, width: document.documentElement.clientWidth, height: document.documentElement.clientHeight}};
 }})()"#,
         clip.x.floor(),
         clip.y.floor(),
@@ -594,6 +594,24 @@ struct ScrolledViewport {
     height: f64,
 }
 
+impl ScrolledViewport {
+    fn validate_clip(&self, clip: ScreenshotClip) -> miette::Result<()> {
+        if !(self.width > 0.0
+            && self.height > 0.0
+            && clip.x >= self.x
+            && clip.y >= self.y
+            && clip.x + clip.width <= self.x + self.width
+            && clip.y + clip.height <= self.y + self.height)
+        {
+            return Err(miette::miette!(
+                help = "The theme must keep each .peitho-slide exactly on its canvas-sized page and leave the document scrollable. Do not offset .peitho-slide with margins or positioning, or set overflow on html or body that prevents scrolling or shows a scrollbar.",
+                "export screenshot clip {clip:?} is outside the scrolled viewport {self:?}"
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl CdpClient {
     /// Scroll the whole document-coordinate clip into the viewport, capture it,
     /// and restore the previous scroll before any page-side layout guard runs.
@@ -609,17 +627,7 @@ impl CdpClient {
             // evaluation fails after scrolling but before returning offsets.
             let viewport: ScrolledViewport =
                 self.evaluate_json(&scroll_capture_expression(clip), deadline)?;
-            if !(viewport.width > 0.0
-                && viewport.height > 0.0
-                && clip.x >= viewport.x
-                && clip.y >= viewport.y
-                && clip.x + clip.width <= viewport.x + viewport.width
-                && clip.y + clip.height <= viewport.y + viewport.height)
-            {
-                return Err(miette::miette!(
-                    "export screenshot clip {clip:?} is outside the scrolled viewport {viewport:?}"
-                ));
-            }
+            viewport.validate_clip(clip)?;
             self.page_capture_screenshot(request, deadline)
         })();
         cleanup_before_deadline(result, deadline, "restoring export capture scroll", || {
@@ -679,7 +687,7 @@ mod tests {
     if (document[key]) throw new Error('export capture scroll is already saved');
     document[key] = {{x: window.scrollX, y: window.scrollY}};
     window.scrollTo({{left: {}, top: {}, behavior: 'instant'}});
-    return {{x: window.scrollX, y: window.scrollY, width: window.innerWidth, height: window.innerHeight}};
+    return {{x: window.scrollX, y: window.scrollY, width: document.documentElement.clientWidth, height: document.documentElement.clientHeight}};
 }})()"#,
             clip.x.floor(),
             clip.y.floor(),
@@ -754,6 +762,36 @@ mod tests {
                 },
             );
         }
+    }
+
+    #[test]
+    fn capture_in_viewport_accepts_clamped_scroll_when_clip_fits() {
+        let clip = ScreenshotClip::new(1600.25, 2000.5, 256.5, 128.25).unwrap();
+        let png = background_test_png(10, png::Compression::High);
+        with_cdp_peer(
+            vec![
+                scroll_capture_step(
+                    clip,
+                    json!({"x": 1600, "y": 1900, "width": 800, "height": 600}),
+                ),
+                CdpStep::result(
+                    "Page.captureScreenshot",
+                    json!({"format": "png", "clip": {
+                        "x": 1600.25, "y": 2000.5, "width": 256.5, "height": 128.25, "scale": 1
+                    }}),
+                    json!({"data": base64::engine::general_purpose::STANDARD.encode(&png)}),
+                ),
+                restore_capture_step(),
+            ],
+            |client, deadline| {
+                assert_eq!(
+                    capture_png(client, PngCaptureRequest::new(clip), deadline)
+                        .unwrap()
+                        .bytes(),
+                    png,
+                );
+            },
+        );
     }
 
     #[test]
@@ -1288,6 +1326,63 @@ mod tests {
             assert_eq!(rendered.matches("operation help sentinel").count(), 1);
             assert_eq!(rendered.matches(&location.to_string()).count(), 1);
             assert!(error.chain().any(|source| source.is::<OperationError>()));
+        }
+    }
+
+    #[test]
+    fn viewport_containment_error_keeps_theme_help_once_with_location() {
+        let background = BackgroundCapture {
+            id: ExportPageIdentity {
+                key: "title".into(),
+                step: 0,
+            },
+        };
+        // A displaced slide, a document that cannot scroll, and a root scrollbar.
+        for (clip, viewport) in [
+            (
+                ScreenshotClip::new(10.0, 10.0, 1280.0, 720.0).unwrap(),
+                ScrolledViewport {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1280.0,
+                    height: 720.0,
+                },
+            ),
+            (
+                ScreenshotClip::new(0.0, 720.0, 1280.0, 720.0).unwrap(),
+                ScrolledViewport {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1280.0,
+                    height: 720.0,
+                },
+            ),
+            (
+                ScreenshotClip::new(0.0, 0.0, 1280.0, 720.0).unwrap(),
+                ScrolledViewport {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1265.0,
+                    height: 720.0,
+                },
+            ),
+        ] {
+            let error = execution_error(CaptureExecutionError::Capture {
+                location: background.id.location(),
+                source: operation_error(
+                    CaptureOperation::Background(&background),
+                    viewport.validate_clip(clip).unwrap_err(),
+                ),
+            });
+            let help = error
+                .help()
+                .expect("containment errors must expose theme help")
+                .to_string();
+            assert_eq!(help, "The theme must keep each .peitho-slide exactly on its canvas-sized page and leave the document scrollable. Do not offset .peitho-slide with margins or positioning, or set overflow on html or body that prevents scrolling or shows a scrollbar.");
+            let rendered = format!("{error}\n  = help: {help}");
+            assert_eq!(rendered.matches(&help).count(), 1);
+            assert_eq!(rendered.matches("slide 'title' step 0").count(), 1);
+            assert!(error.to_string().contains("outside the scrolled viewport"));
         }
     }
 

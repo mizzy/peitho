@@ -51,7 +51,8 @@ the document with
 `CdpClient::capture_in_viewport` in [the CDP export executor](../../crates/peitho/src/cdp/export_measure.rs)
 captures a clip inside the viewport. Its scroll evaluation saves the previous
 offsets, scrolls to the floored clip origins, and returns the actual scroll
-offsets and `innerWidth`/`innerHeight`. Both the scroll and restore use
+offsets and the root element's `clientWidth`/`clientHeight`, excluding scrollbar
+space. Both the scroll and restore use
 `window.scrollTo({left, top, behavior: 'instant'})` so a document's smooth-scroll
 CSS cannot defer the readback or restoration. Rust checks that the whole
 document-coordinate clip fits the returned viewport before requesting a PNG.
@@ -76,8 +77,20 @@ internal cause.
 
 Measurement happens at scroll zero. During a screenshot the document is now
 scrolled, so scroll/view-timeline animations and layout-script scroll listeners
-can observe a different state. This change does not handle those reactions. The
+can observe a different state; the same holds for `background-attachment: fixed`, `position: sticky` and `IntersectionObserver`-driven scripts. This change does not handle those reactions. The
 existing capture geometry guard still catches movement.
+
+A slide whose rect is displaced inside its wrap no longer fits the scrolled
+viewport and fails with the containment error, where the old request captured
+shifted pixels. Measured with the pictures fixture and one added rule:
+`.peitho-slide { margin-left: 10px }` fails on the first page; `.peitho-slide
+{ position: relative; top: 10px }` fails only on the last page (scroll clamps
+at the document end); released 1.53.2 exported both. `html { overflow: clip }`
+still exports with both binaries, because `scrollTo` still moves the document.
+No theme, layout or example in the repository displaces a slide. Author
+decision 2026-12-12: a clip that does not fit stays an error, with theme help
+about slide placement, document scrolling and root scrollbars; there is no
+fallback.
 
 ## Test strategy
 

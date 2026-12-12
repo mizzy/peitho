@@ -2064,6 +2064,18 @@ mod tests {
                 message.contains("outside the scrolled viewport"),
                 "{message}"
             );
+            let help = error
+                .help()
+                .expect("containment errors must expose theme help")
+                .to_string();
+            assert!(
+                help.contains("each .peitho-slide exactly on its canvas-sized page"),
+                "{help}"
+            );
+            assert!(help.contains("leave the document scrollable"), "{help}");
+            assert!(help.contains("overflow on html or body"), "{help}");
+            let rendered = format!("{error}\n  = help: {help}");
+            assert_eq!(rendered.matches(&help).count(), 1);
         });
     }
 
