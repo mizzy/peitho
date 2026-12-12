@@ -277,6 +277,16 @@ measurement. A layout script must not duplicate or remove its own slide
 section — moving it is fine — because both commands then fail with the slide's
 key rather than printing a slide whose script never found its root.
 
+### Repeatable output
+
+Peitho runs a layout script as written, so a script that draws from
+`Math.random()` or the current time draws something different on every run.
+A PDF then differs from page load to page load, and a PowerPoint or Keynote
+export of the same deck differs from run to run: when the drawing is part of
+content exported as a picture, even the picture's size can change by a few
+pixels. To get the same output every time, give the script a fixed seed (many
+drawing libraries take one) instead of a random one.
+
 ## Layouts and PowerPoint export
 
 `peitho export pptx` measures the rendered slide and rebuilds it from
