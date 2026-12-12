@@ -39,7 +39,7 @@ Exporter source hash: `sha256:16349dd28e09a75261b7b35dc0678e11d9a892b2d786ba2461
 
        scripts/pptx-powerpoint-check.sh /private/tmp/peitho-pptx-review/*.pptx
 
-3. Work on copies. In PowerPoint, do every item of "Required checks" and write down what actually happened, including anything unexpected. Give every record row the number of the required check it answers. Do not copy the previous results. An item that could not be done is written as not done, with the reason.
+3. Work on copies. In PowerPoint, do every item of "Required checks" and write down what actually happened, including anything unexpected. Give every record row the number of the required check it answers. Do not copy the previous results. An item that could not be done is written as not done, with the reason. One item may be carried over instead (author decision 2026-12-12): the link click of check 5 needs a person, so when `links-numbers-notes-final.pptx` has the same SHA-256 as a package in which a person clicked the link by hand, that click counts for this run. The record then says that no link was clicked in this run and gives the date of the click and that SHA-256. When the hash differs, a person clicks the link again.
 4. Record the versions (`sw_vers -productVersion`; `defaults read "/Applications/Microsoft PowerPoint.app/Contents/Info" CFBundleShortVersionString`), the package hashes (`shasum -a 256 *.pptx`), and the hash the attestation test prints when it fails (it prints one only after a source change).
 
 ## Required checks
@@ -151,7 +151,7 @@ The edited and saved copy of `mixed-final.pptx` also reported `opened`.
 
 ### Carried over from an earlier run
 
-- **Clicking a hyperlink** (required check 5; R6, R16). No link was clicked in this run: the screen-control automation is not allowed to follow web links. The author clicked a link by hand on 2026-12-07 in `links-numbers-notes-final.pptx` of an earlier run and reported that it opened, and the package of this run has the same SHA-256 as that one. On that ground the author decided on 2026-12-12 that the check counts as confirmed for this run.
+- **Clicking a hyperlink** (required check 5; R6, R16). No link was clicked in this run: the screen-control automation is not allowed to follow web links. The author clicked a link by hand on 2026-12-07 in `links-numbers-notes-final.pptx` of an earlier run and reported that it opened, and the package of this run has the same SHA-256 as that one (`122a43ec11044ac665dcb79b36c8c6661508624186cd85d768ac781bef4d052a`). On that ground the author decided on 2026-12-12 that the check counts as confirmed for this run (step 3 of "How to run it" now states the rule).
 
 ### Not done in this run
 

@@ -82,7 +82,12 @@ in Keynote while they run.
 
 4. Click one HTTP(S) link, one `mailto:` link and the `tel:` link of
    `links-numbers-notes-final` in Keynote by hand and note what opens. This is
-   the one step the scripts do not do.
+   the one step the scripts do not do. It may be carried over instead
+   (author decision 2026-12-12): when `links-numbers-notes-final.keyx` has
+   the same SHA-256 as a package in which a person did these clicks, they
+   count for this run. The record then says that no link was clicked in
+   this run and gives the date of the clicks and that SHA-256. When the
+   hash differs, a person clicks again.
 5. Write the record: do every item of "Required checks", give every record
    row the number of the check it answers, and write what actually happened,
    including anything unexpected. Do not copy the previous results. An item
@@ -153,8 +158,11 @@ rewritten; add to it when the exporter gains something a recipient can see.
 - The link clicks of check 10 need a person, and no link was clicked in
   this run. The author clicked one link of each scheme by hand on
   2026-12-10 in a `links-numbers-notes-final` package with the same SHA-256
-  as this run's, and decided on 2026-12-12 that, on that ground, the check
-  counts as confirmed for this run (see the row of check 10).
+  as this run's
+  (`3006aa7e43ab3e63e270967c183ae91a29921e567cdbba4c9c3a0167d45049e2`), and
+  decided on 2026-12-12 that, on that ground, the check counts as confirmed
+  for this run (see the row of check 10; step 4 of "How to run it" now
+  states the rule).
 - macOS 27.2.1, Keynote 16.0 (Keynote Creator Studio), Japanese interface.
   The fonts Inter and JetBrains Mono are not installed on this machine.
 - Sources: branch `issue-917-capture-in-viewport` at commit `b3b0c8c`,
