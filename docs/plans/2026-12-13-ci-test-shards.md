@@ -47,8 +47,21 @@ path.
 - A path filter for `pptx-visual` (option 2 of the issue) saves runner minutes
   only and can hide a regression; it needs an author decision.
 
+## Measured after (run 49099597410 on the PR)
+
+| Job | Time |
+|---|---|
+| `e2e` 1/7 … 7/7 | 10m32s, 5m23s, 6m36s, 12m13s, 5m07s, 7m08s, 5m21s |
+| `test` 1/3 … 3/3 | 11m08s, 10m28s, 9m58s |
+| `pptx-visual` | 11m20s |
+| Wait (longest job) | 12m13s, from 22–25 min |
+
+Counts against run 49095422570 on `main`: `test` 3212 passed and 118 ignored
+before, and the same summed over the three shards; `e2e` 117 tests before
+(50 + 67), and 117 summed over the seven shards.
+
 ## Balance
 
-The checksum does not know durations. With the durations of run 49095422570
-the seven `e2e` shards come to 166–533 s of tests. When a shard grows past the
-others, change the count in `ci.yml` (both the matrix and the argument).
+The checksum does not know durations, so the shards are uneven (5 to 12
+minutes for `e2e`). When a shard grows past the others, change the count in
+`ci.yml` (both the matrix and the argument).
