@@ -1952,26 +1952,29 @@ mod tests {
         use peitho_core::export::measured::{
             capture::CaptureOperation, measure::validate_measurement,
         };
-        // A pending pre/post check or restore must share the operation's
-        // deadline, just like the font probe and screenshot themselves.
+        // A pending pre/post check, frame wait or restore must share the
+        // operation's deadline, just like the font probe and screenshot.
         for (operation_index, pending_index) in [
-            (0, 0),
-            (0, 1),
-            (0, 4),
-            (0, 5),
-            (1, 3),
-            (1, 4),
-            (1, 5),
-            (1, 6),
-            (1, 7),
-            (1, 8),
-            (2, 2), // Scroll for the fast background probe never answers.
-            (2, 3), // Fast background probe never answers.
-            (2, 4), // Restore after the probe never answers.
-            (2, 5), // Scroll for the default capture never answers.
-            (2, 6), // Default background capture never answers.
-            (2, 7), // Restore after the default capture never answers.
-            (2, 8),
+            (0, 0),  // Font probe's precheck never answers.
+            (0, 1),  // Font probe never answers.
+            (0, 4),  // Font probe removal never answers.
+            (0, 5),  // Font probe's postcheck never answers.
+            (1, 3),  // Scroll for the raster capture never answers.
+            (1, 4),  // Frame wait for the raster capture never answers.
+            (1, 5),  // Raster screenshot never answers.
+            (1, 6),  // Scroll restoration after the raster never answers.
+            (1, 7),  // Raster isolation restoration never answers.
+            (1, 8),  // Capture background reset never answers.
+            (1, 9),  // Raster capture's postcheck never answers.
+            (2, 2),  // Scroll for the fast background probe never answers.
+            (2, 3),  // Frame wait for the fast background probe never answers.
+            (2, 4),  // Fast background probe never answers.
+            (2, 5),  // Scroll restoration after the probe never answers.
+            (2, 6),  // Scroll for the default capture never answers.
+            (2, 7),  // Frame wait for the default capture never answers.
+            (2, 8),  // Default background capture never answers.
+            (2, 9),  // Scroll restoration after the default capture never answers.
+            (2, 10), // Background capture's postcheck never answers.
         ] {
             let (deck, measured) = export_executor_raster_fixture();
             let plan = peitho_core::export::measured::test_support::capture_plan(
@@ -1984,6 +1987,12 @@ mod tests {
             for (index, operation) in plan.operations().enumerate() {
                 let mut operation_steps = export_successful_operation_steps(operation);
                 if index == operation_index {
+                    if matches!((operation_index, pending_index), (1, 4) | (2, 3) | (2, 7)) {
+                        assert_eq!(
+                            operation_steps[pending_index].params["expression"],
+                            export_measure::WAIT_CAPTURE_FRAME,
+                        );
+                    }
                     let location = match operation {
                         CaptureOperation::Probe(probe) => probe.id.location.clone(),
                         CaptureOperation::Raster(raster) => raster.location.clone(),
@@ -1998,9 +2007,11 @@ mod tests {
                     };
                     let cleanup = match (operation_index, pending_index) {
                         (0, 4) => "removing the export measurement font probe: ",
-                        (1, 5) | (2, 4) | (2, 7) => "restoring export capture scroll: ",
-                        (1, 6) => "restoring raster isolation: ",
-                        (1, 7) => "resetting the capture background: ",
+                        (1, 6) | (2, 5) | (2, 9) => "restoring export capture scroll: ",
+                        (1, 7) => "restoring raster isolation: ",
+                        (1, 8) => "resetting the capture background: ",
+                        // A pending frame wait exhausts the deadline, so no
+                        // cleanup runs and the operation timeout stays plain.
                         _ => "",
                     };
                     expected = Some(format!(
@@ -2435,6 +2446,10 @@ mod tests {
                     json!({"result": {"result": {"type": "object", "value": {
                         "x": clip.x.floor(), "y": clip.y.floor(), "width": 1280, "height": 720
                     }}}}),
+                ),
+                Self::evaluation(
+                    export_measure::WAIT_CAPTURE_FRAME,
+                    json!({"result": {"result": {"type": "string", "value": "true"}}}),
                 ),
                 Self::result("Page.captureScreenshot", request.parameters(), result),
                 Self::evaluation(
