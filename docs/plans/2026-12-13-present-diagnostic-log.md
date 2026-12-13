@@ -46,8 +46,8 @@ that touches the file.
   nothing returns an error to a caller, so no call site can fail a talk.
 - Home directory redaction lives here, once: in the serialized line `<home>/`
   becomes `~/`, and a string value exactly equal to home becomes `~`.
-  Trailing `/` is trimmed from HOME before matching; empty or slash-only values
-  are ignored. No caller redacts.
+  Trailing `/` is trimmed from HOME before matching; empty, relative, or
+  slash-only values are ignored. No caller redacts.
 - ponytail: synchronous append under a mutex. Lines are a few hundred bytes;
   move to a channel and a writer thread only if a measurement shows a stall.
 
@@ -62,7 +62,7 @@ that touches the file.
 | `displays` | after layout detection | every display's frame and which is primary; each window's role, serialized `placement`, `fullscreen` boolean, `cdpPosition` (the fullscreen step's requested position, or null), and `saved` bounds (only for a Restored placement). On detection failure: the error |
 | `browser-spawn` | each window command | role, ok or error text |
 | `fullscreen` | per window | `stage`: `start`, `request` (each `Browser.setWindowBounds` fullscreen request, with the state seen before it), `done` (final bounds and state), `failed` (error text, which covers the timeout) |
-| `request` | every HTTP response except `/pointer` and a 204 response to `POST /diagnostics` (its `client` event is the record) | method, path, status, duration ms. For `GET /sync`: `seq` asked for and whether it was a handshake. For an accepted `POST /sync`: the parsed body (index/step/swapped/timer/close are state, not content) and the resulting `seq`. A path under `slides/` or `assets/` is logged as `slides/*` / `assets/*`: file names there derive from headings |
+| `request` | every HTTP response except `/pointer` and a 204 response to `POST /diagnostics` (its `client` event is the record) | method, path, optional `from` (the parsed Referer's path component only, omitted if absent or invalid; no scheme, host, port, query or fragment), status, duration ms. For `GET /sync`: `seq` asked for and whether it was a handshake. For an accepted `POST /sync`: the parsed body (index/step/swapped/timer/close are state, not content) and the resulting `seq`. Both `path` and `from` mask paths under `slides/` or `assets/` as `slides/*` / `assets/*`: file names there derive from headings |
 | `client` | `POST /diagnostics` | the page's JSON object, see below |
 | `session-end` | `serve_forever` returns | ok or error text |
 

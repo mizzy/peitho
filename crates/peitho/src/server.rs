@@ -2687,6 +2687,16 @@ fn send_bytes_response(request: ResponseRequest, status: u16, content_type: &str
     );
 }
 
+fn diagnostic_path(path: &str) -> &str {
+    if path.starts_with("/slides/") {
+        "slides/*"
+    } else if path.starts_with("/assets/") {
+        "assets/*"
+    } else {
+        path
+    }
+}
+
 fn send_response<R>(request: ResponseRequest, response: Response<R>)
 where
     R: Read + Send + 'static,
@@ -2694,16 +2704,18 @@ where
     let status = response.status_code().0;
     let fields = request.diagnostic.as_ref().map(|diagnostic| {
         let path = request.url().split('?').next().unwrap_or(request.url());
-        let path = if path.starts_with("/slides/") {
-            "slides/*"
-        } else if path.starts_with("/assets/") {
-            "assets/*"
-        } else {
-            path
-        };
+        let path = diagnostic_path(path);
         let mut fields = serde_json::json!({
             "method": request.method().as_str(), "path": path, "status": status
         });
+        if let Some(referer) = request
+            .headers()
+            .iter()
+            .find(|header| header.field.equiv("Referer"))
+            .and_then(|header| url::Url::parse(header.value.as_str()).ok())
+        {
+            fields["from"] = serde_json::json!(diagnostic_path(referer.path()));
+        }
         if request.method() == &Method::Get && path == "/sync" {
             match sync_get(request.url()) {
                 Some(SyncGet::Handshake) => {
@@ -2892,6 +2904,54 @@ mod tests {
             "private-invalid-body",
             "/pointer",
         ] {
+            assert!(!serialized.contains(private), "leaked {private}");
+        }
+    }
+
+    #[test]
+    fn request_log_attributes_only_the_masked_referer_path_when_valid() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join("logs");
+        let server = PresentServer::bind(dir.path().into(), 0, "present.html")
+            .unwrap()
+            .with_present_log(PresentLog::open(&logs));
+        let cases = [
+            (
+                Some("http://localhost:1234/presenter-swapped?x=private#y"),
+                Some("/presenter-swapped"),
+            ),
+            (None, None),
+            (Some("not a URL"), None),
+            (
+                Some("http://localhost:1234/slides/private-heading.html?x=private#y"),
+                Some("slides/*"),
+            ),
+            (
+                Some("http://localhost:1234/assets/private-image.png?x=private#y"),
+                Some("assets/*"),
+            ),
+        ];
+        for (referer, _) in cases {
+            let headers: Vec<_> = referer
+                .map(|value| vec![("Referer", value)])
+                .unwrap_or_default();
+            assert_eq!(
+                http_request_with_headers(&server, "GET", "/sync", "", &headers).status,
+                200
+            );
+        }
+        let events = diagnostic_events(&logs);
+        assert_eq!(events.len(), cases.len());
+        for (event, (_, expected)) in events.iter().zip(cases) {
+            assert_eq!(event["event"], "request");
+            assert_eq!(event["path"], "/sync");
+            match expected {
+                Some(path) => assert_eq!(event["from"], path),
+                None => assert!(event.get("from").is_none()),
+            }
+        }
+        let serialized = serde_json::to_string(&events).unwrap();
+        for private in ["private", "localhost:1234", "http://", "#y", "not a URL"] {
             assert!(!serialized.contains(private), "leaked {private}");
         }
     }

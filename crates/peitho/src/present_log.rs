@@ -130,7 +130,7 @@ impl PresentLog {
 
 fn escaped_home(home: &str) -> Option<String> {
     let home = home.trim_end_matches('/');
-    if home.is_empty() {
+    if !home.starts_with('/') {
         return None;
     }
     let escaped = json!(home).to_string();
@@ -398,6 +398,23 @@ mod tests {
                 json!({"path":"/sync", "file":"/assets/image.png", "root":"/", "empty":""});
             log.event("request", json!({"fields":fields}));
             let (_, values) = lines(dir.path());
+            assert_eq!(values[0]["fields"], fields);
+        }
+    }
+
+    #[test]
+    fn relative_home_preserves_fields_and_json_escapes() {
+        for home in ["n", "t", "u0000", "relative/home"] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut log = PresentLog::open(dir.path());
+            Arc::get_mut(&mut log.0).unwrap().home = escaped_home(home);
+            let fields = json!({
+                "newline":"\n/path", "tab":"\t/path", "control":"\0/path",
+                "relative":"relative/home/file", "exact":home
+            });
+            log.event("request", json!({"fields":fields}));
+            let (raw, values) = lines(dir.path());
+            assert!(raw.contains(&format!("\"fields\":{fields}")));
             assert_eq!(values[0]["fields"], fields);
         }
     }
