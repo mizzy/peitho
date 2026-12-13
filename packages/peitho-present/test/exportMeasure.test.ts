@@ -6921,6 +6921,437 @@ it("#904 keeps the existing non-stacked paragraph reason before mid-line retaine
     reason: { kind: "fragment", reason: { kind: "nonStackedParagraphs" } } });
 });
 
+function ancestorFloatParagraph(options: { fragmentRoot?: boolean; wrapped?: boolean; displaced?: boolean } = {}) {
+  const browser = layout();
+  const attributes = 'data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0"';
+  const slide = fixture(options.fragmentRoot
+    ? `<blockquote ${attributes}><p>First second third</p></blockquote>`
+    : `<blockquote><p ${attributes}>First second third</p></blockquote>`);
+  const quote = slide.querySelector("blockquote")!, p = slide.querySelector("p")!;
+  const height = options.wrapped === false ? 30 : 90;
+  const x = options.displaced === false ? 110 : 132;
+  browser.boxes.set(slide, rect(0, 0, 1280, 720));
+  browser.boxes.set(quote, rect(110, 220, 200, height));
+  browser.boxes.set(p, rect(110, 220, 200, height));
+  browser.lines.set(p.firstChild!, [rect(x, 223, 150, 24),
+    ...(options.wrapped === false ? [] : [rect(x, 253, 150, 24), rect(x, 283, 100, 24)])]);
+  return { browser, slide, quote, p };
+}
+
+const leftFloatBefore = { content: '"“"', display: "block", cssFloat: "left" };
+
+it.each([false, true].flatMap(fragmentRoot => ["left", "inline-start"].map(cssFloat => ({ fragmentRoot, cssFloat }))))(
+  "#814 uses #810 for a wrapped paragraph beside an ancestor $cssFloat float (fragment root: $fragmentRoot)", async ({ fragmentRoot, cssFloat }) => {
+    const { browser, quote } = ancestorFloatParagraph({ fragmentRoot });
+    browser.pseudos.set(quote, { "::before": { ...leftFloatBefore, cssFloat } });
+    expect((await measured()).pages[0].slots[0].fragments[0].content).toEqual({ kind: "raster",
+      reason: { kind: "fragment", reason: { kind: "unrepresentableInlineContent" } } });
+  });
+
+it.each([false, true])("#814 keeps a one-line paragraph native with its indent (fragment root: %s)", async fragmentRoot => {
+  const { browser, quote } = ancestorFloatParagraph({ fragmentRoot, wrapped: false });
+  browser.pseudos.set(quote, { "::before": leftFloatBefore });
+  expect(paragraphs(await measured())[0]).toMatchObject({ displacement: { kind: "firstLineIndent", px: 22 } });
+});
+
+it.each([false, true])("#814 keeps an undisplaced paragraph below an ancestor float native (fragment root: %s)", async fragmentRoot => {
+  const { browser, quote } = ancestorFloatParagraph({ fragmentRoot, displaced: false });
+  browser.pseudos.set(quote, { "::before": leftFloatBefore });
+  const paragraph = paragraphs(await measured())[0];
+  expect(paragraph).not.toHaveProperty("displacement");
+});
+
+it("#814 keeps a centred one-line paragraph native with its alignment shift", async () => {
+  const { browser, quote, p } = ancestorFloatParagraph({ wrapped: false });
+  browser.styles.set(p, { textAlign: "center" });
+  browser.lines.set(p.firstChild!, [rect(150, 223, 140, 24)]);
+  browser.pseudos.set(quote, { "::before": leftFloatBefore });
+  expect(paragraphs(await measured())[0]).toMatchObject({ softWrapped: false,
+    displacement: { kind: "alignmentShift", px: 10, lineWidthPx: 140 } });
+});
+
+it("#814 rasterizes a wrapped centred paragraph beside an ancestor float", async () => {
+  const { browser, quote, p } = ancestorFloatParagraph();
+  browser.styles.set(p, { textAlign: "center" });
+  browser.pseudos.set(quote, { "::before": leftFloatBefore });
+  expect((await measured()).pages[0].slots[0].fragments[0].content).toEqual({ kind: "raster",
+    reason: { kind: "fragment", reason: { kind: "unrepresentableInlineContent" } } });
+});
+
+it("#814 rasterizes a native-marker item beside an ancestor float", async () => {
+  const browser = layout();
+  const slide = fixture('<blockquote><ul><li data-peitho-slot="body" data-peitho-accepts="blocks"'
+    + ' data-peitho-frag="body:0">Item</li></ul></blockquote>');
+  const quote = slide.querySelector("blockquote")!, item = slide.querySelector("li")!;
+  browser.styles.set(item, { display: "list-item", listStyleType: "disc" });
+  browser.lines.set(item.firstChild!, [rect(132, 223, 150, 24)]);
+  const before = paragraphs(await measured())[0];
+  expect(before.list).toMatchObject({ marker: { style: "disc" }, continuation: false });
+  browser.pseudos.set(quote, { "::before": leftFloatBefore });
+  expect((await measured()).pages[0].slots[0].fragments[0].content).toEqual({ kind: "raster",
+    reason: { kind: "fragment", reason: { kind: "unrepresentableInlineContent" } } });
+});
+
+it("#814 rasterizes the whole multi-fragment inline slot beside an ancestor float", async () => {
+  const browser = layout();
+  const slide = fixture('<blockquote><h1><span data-peitho-slot="title" data-peitho-accepts="inline">'
+    + '<!--peitho-frag title:0-->First<!--peitho-frag--> <!--peitho-frag title:1-->Second<!--peitho-frag-->'
+    + '</span></h1></blockquote>');
+  const quote = slide.querySelector("blockquote")!, slot = slide.querySelector("[data-peitho-slot]")!;
+  browser.lines.set(slot.childNodes[1], [rect(132, 223, 50, 24)]);
+  browser.lines.set(slot.childNodes[5], [rect(188, 223, 70, 24)]);
+  browser.pseudos.set(quote, { "::before": leftFloatBefore });
+  const measuredSlot = (await measured()).pages[0].slots[0];
+  expect(measuredSlot.raster?.reasons.map(entry => entry.reason)).toEqual([
+    { kind: "unrepresentableInlineContent" }, { kind: "unrepresentableInlineContent" }]);
+  expect(measuredSlot.fragments.map(fragment => fragment.content.kind)).toEqual(["slotRaster", "slotRaster"]);
+});
+
+it("#814 leaves a representable first-line gap out of #904's between-glyphs rule", async () => {
+  const { browser, quote, p } = ancestorFloatParagraph();
+  p.innerHTML = 'First <em>second third</em>';
+  browser.boxes.set(quote, rect(110, 220, 200, 60));
+  browser.boxes.set(p, rect(110, 220, 200, 60));
+  browser.lines.set(p.firstChild!, [rect(132, 223, 150, 24)]);
+  browser.lines.set(p.querySelector("em")!.firstChild!, [rect(110, 253, 150, 24)]);
+  browser.pseudos.set(quote, { "::before": leftFloatBefore });
+  expect(paragraphs(await measured())[0]).toMatchObject({ displacement: { kind: "firstLineIndent", px: 22 }, softWrapped: true });
+});
+
+type FloatContextBoundary = { name: string; css: Record<string, string>; parentDisplay?: string; reason?: string; hidden?: boolean };
+const floatContextBoundaries: FloatContextBoundary[] = [
+  { name: "left float", css: { cssFloat: "left" } },
+  { name: "right float", css: { cssFloat: "right" } },
+  { name: "absolute", css: { position: "absolute" } },
+  { name: "fixed", css: { position: "fixed" } },
+  ...["hidden", "auto", "scroll"].map(overflow => ({ name: `overflow ${overflow}`,
+    css: { overflowX: overflow, overflowY: overflow } })),
+  { name: "horizontal overflow", css: { overflowX: "hidden", overflowY: "visible" } },
+  { name: "vertical overflow", css: { overflowX: "visible", overflowY: "hidden" } },
+  ...["flow-root", "inline-block", "table", "inline-table", "table-cell", "table-caption", "flex", "inline-flex", "grid", "inline-grid"]
+    .map(display => ({ name: display, css: { display } })),
+  ...["flex", "inline-flex", "grid", "inline-grid"].map(parentDisplay => ({ name: `${parentDisplay} item`, css: {}, parentDisplay })),
+  ...["layout", "paint", "strict", "content"].map(contain => ({ name: `contain ${contain}`, css: { contain } })),
+  ...["size", "inline-size"].map(containerType => ({ name: `container-type ${containerType}`, css: { containerType } })),
+  ...["auto", "hidden"].map(contentVisibility => ({ name: `content-visibility ${contentVisibility}`,
+    css: { contentVisibility }, hidden: contentVisibility === "hidden" })),
+  { name: "column-span all", css: { columnSpan: "all" } },
+  { name: "one column", css: { columnCount: "1" }, reason: "multiColumn" },
+  { name: "multiple columns", css: { columnCount: "2" }, reason: "multiColumn" },
+  { name: "column width", css: { columnWidth: "160px" }, reason: "multiColumn" },
+];
+
+it.each(floatContextBoundaries)("#814 preserves the existing outcome across a $name boundary", async ({ css, parentDisplay, reason, hidden }) => {
+  const { browser, quote, p } = ancestorFloatParagraph();
+  const boundary = document.createElement("div");
+  p.replaceWith(boundary);
+  boundary.append(p);
+  browser.boxes.set(boundary, rect(110, 220, 200, 90));
+  browser.styles.set(boundary, css);
+  if (parentDisplay) {
+    const parent = document.createElement("div");
+    boundary.replaceWith(parent);
+    parent.append(boundary);
+    browser.styles.set(parent, { display: parentDisplay });
+    browser.boxes.set(parent, rect(110, 220, 200, 90));
+  }
+  // The synthetic offset can come from exported spacing; an outside float
+  // must not explain it across an independent formatting context.
+  const before = await measured();
+  if (reason) expect(before.pages[0].slots[0].fragments[0].content).toEqual({ kind: "raster",
+    reason: { kind: "fragment", reason: { kind: reason } } });
+  else if (hidden) expect(before.pages[0].slots[0].fragments[0].content.kind).toBe("hidden");
+  else expect(before.pages[0].slots[0].fragments[0].content.kind).toBe("text");
+  browser.pseudos.set(quote, { "::before": leftFloatBefore });
+  expect(await measured()).toEqual(before);
+});
+
+it.each<FloatContextBoundary>([
+  { name: "float", css: { cssFloat: "left" } },
+  { name: "absolute", css: { position: "absolute" } },
+  { name: "overflow", css: { overflowX: "hidden", overflowY: "hidden" } },
+  { name: "flow-root", css: { display: "flow-root" } },
+  { name: "containment", css: { contain: "layout" } },
+  { name: "columns", css: { columnCount: "2" }, reason: "multiColumn" },
+  { name: "flex", css: { display: "flex" }, reason: "flexOrGrid" },
+  { name: "grid", css: { display: "grid" }, reason: "flexOrGrid" },
+])("#814 checks the paragraph's own $name boundary", async ({ css, reason }) => {
+  const { browser, quote, p } = ancestorFloatParagraph();
+  browser.styles.set(p, css);
+  const before = await measured();
+  if (reason) expect(before.pages[0].slots[0].fragments[0].content).toEqual({ kind: "raster",
+    reason: { kind: "fragment", reason: { kind: reason } } });
+  else expect(before.pages[0].slots[0].fragments[0].content.kind).toBe("text");
+  browser.pseudos.set(quote, { "::before": leftFloatBefore });
+  expect(await measured()).toEqual(before);
+});
+
+it.each(["flex", "inline-flex", "grid", "inline-grid"])("#814 ignores floats declared by a %s ancestor", async display => {
+  const { browser, quote } = ancestorFloatParagraph();
+  browser.styles.set(quote, { display });
+  const before = await measured();
+  browser.pseudos.set(quote, { "::before": leftFloatBefore });
+  expect(await measured()).toEqual(before);
+});
+
+it.each(["flex", "grid"])("#814 ignores the %s slide root's float across its item", async display => {
+  const { browser, slide } = ancestorFloatParagraph();
+  browser.styles.set(slide, { display });
+  const before = await measured();
+  browser.pseudos.set(slide, { "::before": leftFloatBefore });
+  expect(await measured()).toEqual(before);
+});
+
+it.each(["flow-root", "inline-block", "table-cell", "table-caption"])("#814 includes a %s ancestor's float inside its own context", async display => {
+  const { browser, quote } = ancestorFloatParagraph();
+  browser.styles.set(quote, { display });
+  browser.pseudos.set(quote, { "::before": leftFloatBefore });
+  expect((await measured()).pages[0].slots[0].fragments[0].content).toEqual({ kind: "raster",
+    reason: { kind: "fragment", reason: { kind: "unrepresentableInlineContent" } } });
+});
+
+it("#814 passes through a display:contents ancestor", async () => {
+  const { browser, quote, p } = ancestorFloatParagraph();
+  const contents = document.createElement("div");
+  p.replaceWith(contents);
+  contents.append(p);
+  browser.styles.set(contents, { display: "contents" });
+  browser.pseudos.set(quote, { "::before": leftFloatBefore });
+  expect((await measured()).pages[0].slots[0].fragments[0].content).toEqual({ kind: "raster",
+    reason: { kind: "fragment", reason: { kind: "unrepresentableInlineContent" } } });
+});
+
+it.each(["pseudo", "element"])("#814 includes a display:contents ancestor's %s float", async contributor => {
+  const { browser, p } = ancestorFloatParagraph();
+  const contents = document.createElement("div");
+  contents.className = "slot-body";
+  for (const attribute of ["data-peitho-slot", "data-peitho-accepts"]) {
+    contents.setAttribute(attribute, p.getAttribute(attribute)!);
+    p.removeAttribute(attribute);
+  }
+  p.replaceWith(contents);
+  contents.append(p);
+  browser.styles.set(contents, { display: "contents" });
+  if (contributor === "pseudo") browser.pseudos.set(contents, { "::before": leftFloatBefore });
+  else {
+    const floating = document.createElement("span");
+    contents.prepend(floating);
+    browser.styles.set(floating, { display: "block", cssFloat: "left" });
+    browser.boxes.set(floating, rect(110, 223, 22, 24));
+  }
+  expect((await measured()).pages[0].slots[0].fragments[0].content).toEqual({ kind: "raster",
+    reason: { kind: "fragment", reason: { kind: "unrepresentableInlineContent" } } });
+});
+
+it("#814 collects floats above an overflow:clip wrapper in the same context", async () => {
+  const { browser, quote, p } = ancestorFloatParagraph();
+  const wrapper = document.createElement("div");
+  p.replaceWith(wrapper);
+  wrapper.append(p);
+  browser.boxes.set(wrapper, rect(110, 220, 200, 90));
+  browser.styles.set(wrapper, { overflow: "clip", overflowX: "clip", overflowY: "clip" });
+  browser.pseudos.set(quote, { "::before": leftFloatBefore });
+  expect((await measured()).pages[0].slots[0].fragments[0].content).toEqual({ kind: "raster",
+    reason: { kind: "fragment", reason: { kind: "unrepresentableInlineContent" } } });
+});
+
+it.each(["left", "right"])("#814 ignores an ancestor ::after %s float", async cssFloat => {
+  const { browser, quote } = ancestorFloatParagraph();
+  browser.pseudos.set(quote, { "::after": { ...leftFloatBefore, cssFloat } });
+  expect((await measured()).pages[0].slots[0].fragments[0].content.kind).toBe("text");
+});
+
+it.each(["right", "inline-end"])("#814 leaves ancestor %s pseudo floats uncovered despite displaced lines", async cssFloat => {
+  const { browser, quote } = ancestorFloatParagraph();
+  browser.pseudos.set(quote, { "::before": { ...leftFloatBefore, cssFloat } });
+  expect(paragraphs(await measured())[0]).not.toHaveProperty("displacement");
+});
+
+it.each([
+  { x: 110, y: 223, h: 24, raster: true },
+  { x: 132, y: 223, h: 24, raster: false }, // Touches the gap but only occupies exported ink.
+  { x: 110, y: 199, h: 24, raster: false }, // Touches the ink's top edge.
+  { x: 110, y: 247, h: 6, raster: false }, // Between the inked lines.
+  { x: 110, y: 400, h: 24, raster: false },
+])("#814 uses #810's two-dimensional gap test for an element float: %j", async ({ x, y, h, raster }) => {
+  const { browser, quote } = ancestorFloatParagraph();
+  const floating = document.createElement("span");
+  quote.prepend(floating);
+  browser.styles.set(floating, { display: "block", cssFloat: "left" });
+  browser.boxes.set(floating, rect(x, y, 22, h));
+  const content = (await measured()).pages[0].slots[0].fragments[0].content;
+  if (raster) expect(content).toEqual({ kind: "raster",
+    reason: { kind: "fragment", reason: { kind: "unrepresentableInlineContent" } } });
+  else expect(content.kind).toBe("text");
+});
+
+it("#814 includes another exported fragment's floated picture in the gap", async () => {
+  const browser = layout();
+  const slide = fixture('<blockquote><img data-peitho-slot="picture" data-peitho-accepts="image" data-peitho-frag="picture:0" src="float.png">'
+    + '<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">First second third</p></blockquote>');
+  const image = slide.querySelector("img")!, p = slide.querySelector("p")!, quote = slide.querySelector("blockquote")!;
+  browser.boxes.set(slide, rect(0, 0, 1280, 720));
+  browser.boxes.set(quote, rect(110, 220, 200, 90));
+  browser.boxes.set(p, rect(110, 220, 200, 90));
+  browser.boxes.set(image, rect(110, 220, 22, 90));
+  browser.styles.set(image, { display: "block", cssFloat: "left" });
+  browser.image(image, true);
+  browser.lines.set(p.firstChild!, [rect(132, 223, 150, 24), rect(132, 253, 150, 24), rect(132, 283, 100, 24)]);
+  const slots = (await measured()).pages[0].slots;
+  expect(slots.find(slot => slot.name === "picture")!.fragments[0].content.kind).toBe("picture");
+  expect(slots.find(slot => slot.name === "body")!.fragments[0].content).toEqual({ kind: "raster",
+    reason: { kind: "fragment", reason: { kind: "unrepresentableInlineContent" } } });
+});
+
+it.each([false, true])("#814 keeps the ancestor float for later paragraphs without forcing fallback below it (beside: %s)", async beside => {
+  const { browser, quote, p } = ancestorFloatParagraph({ fragmentRoot: true, wrapped: false });
+  const later = document.createElement("p");
+  later.textContent = "Later paragraph";
+  quote.append(later);
+  browser.boxes.set(quote, rect(110, 220, 200, 90));
+  browser.boxes.set(p, rect(110, 220, 200, 30));
+  browser.boxes.set(later, rect(110, 250, 200, 60));
+  browser.lines.set(later.firstChild!, [rect(beside ? 132 : 110, 253, 150, 24), rect(beside ? 132 : 110, 283, 100, 24)]);
+  browser.pseudos.set(quote, { "::before": leftFloatBefore });
+  if (beside) expect((await measured()).pages[0].slots[0].fragments[0].content).toEqual({ kind: "raster",
+    reason: { kind: "fragment", reason: { kind: "unrepresentableInlineContent" } } });
+  else {
+    const measuredParagraphs = paragraphs(await measured());
+    expect(measuredParagraphs[0]).toHaveProperty("displacement", { kind: "firstLineIndent", px: 22 });
+    expect(measuredParagraphs[1]).not.toHaveProperty("displacement");
+  }
+});
+
+it("#814 keeps an undisplaced fragment native under the same ancestor as a displaced fragment", async () => {
+  const { browser, quote, p } = ancestorFloatParagraph();
+  const later = document.createElement("p");
+  later.setAttribute("data-peitho-frag", "body:1");
+  later.textContent = "Below the float";
+  const slot = document.createElement("div");
+  for (const attribute of ["data-peitho-slot", "data-peitho-accepts"]) {
+    slot.setAttribute(attribute, p.getAttribute(attribute)!);
+    p.removeAttribute(attribute);
+  }
+  p.replaceWith(slot);
+  slot.append(p, later);
+  browser.boxes.set(quote, rect(110, 220, 200, 150));
+  browser.boxes.set(slot, rect(110, 220, 200, 150));
+  browser.boxes.set(later, rect(110, 310, 200, 60));
+  browser.lines.set(later.firstChild!, [rect(110, 313, 150, 24), rect(110, 343, 100, 24)]);
+  browser.pseudos.set(quote, { "::before": leftFloatBefore });
+  const result = await measured();
+  expect(result.pages[0].slots[0].fragments[0].content).toEqual({ kind: "raster",
+    reason: { kind: "fragment", reason: { kind: "unrepresentableInlineContent" } } });
+  expect(paragraphs(result, 1)[0]).not.toHaveProperty("displacement");
+});
+
+it("#814 uses a reveal-hidden float's layout rects on every step copy", async () => {
+  const { browser, slide, quote } = ancestorFloatParagraph();
+  const floating = document.createElement("span");
+  floating.setAttribute("data-reveal-hidden", "");
+  quote.prepend(floating);
+  browser.styles.set(floating, { display: "block", cssFloat: "left", visibility: "hidden" });
+  browser.boxes.set(floating, rect(110, 223, 22, 90));
+  const next = slide.cloneNode(true) as HTMLElement;
+  next.setAttribute("data-peitho-step", "4");
+  slide.after(next);
+  const records = document.getElementById(protocol.pagesId)!;
+  const pages = JSON.parse(records.textContent!);
+  records.textContent = JSON.stringify([...pages, { ...pages[0], step: 4 }]);
+  const nextQuote = next.querySelector("blockquote")!, nextParagraph = next.querySelector("p")!;
+  const nextFloat = next.querySelector("span")!;
+  nextFloat.removeAttribute("data-reveal-hidden");
+  browser.styles.set(nextFloat, { display: "block", cssFloat: "left" });
+  browser.boxes.set(next, rect(0, 0, 1280, 720));
+  browser.boxes.set(nextQuote, rect(110, 220, 200, 90));
+  browser.boxes.set(nextParagraph, rect(110, 220, 200, 90));
+  browser.boxes.set(nextFloat, rect(110, 223, 22, 90));
+  browser.lines.set(nextParagraph.firstChild!, [rect(132, 223, 150, 24), rect(132, 253, 150, 24), rect(132, 283, 100, 24)]);
+  expect((await measured()).pages.map(page => page.slots[0].fragments[0].content)).toEqual([
+    { kind: "raster", reason: { kind: "fragment", reason: { kind: "unrepresentableInlineContent" } } },
+    { kind: "raster", reason: { kind: "fragment", reason: { kind: "unrepresentableInlineContent" } } },
+  ]);
+});
+
+it("#814 preserves nonStackedParagraphs when the float belongs to the same fragment", async () => {
+  const { browser, quote, p } = ancestorFloatParagraph({ fragmentRoot: true });
+  browser.styles.set(p, { cssFloat: "left" });
+  browser.boxes.set(p, rect(110, 220, 22, 90));
+  browser.lines.set(p.firstChild!, [rect(110, 223, 18, 24)]);
+  const beside = document.createElement("p");
+  beside.textContent = "Wrapped beside the exported float";
+  quote.append(beside);
+  browser.boxes.set(beside, rect(110, 220, 200, 90));
+  browser.lines.set(beside.firstChild!, [rect(132, 223, 150, 24), rect(132, 253, 150, 24), rect(132, 283, 100, 24)]);
+  expect((await measured()).pages[0].slots[0].fragments[0].content).toEqual({ kind: "raster",
+    reason: { kind: "fragment", reason: { kind: "nonStackedParagraphs" } } });
+});
+
+it("#814 defers a contents ancestor's float until its flex parent is known", async () => {
+  const { browser, quote, p } = ancestorFloatParagraph();
+  const contents = document.createElement("div");
+  p.replaceWith(contents);
+  contents.append(p);
+  browser.styles.set(contents, { display: "contents" });
+  browser.styles.set(quote, { display: "flex" });
+  const before = await measured();
+  expect(before.pages[0].slots[0].fragments[0].content.kind).toBe("text");
+  browser.pseudos.set(contents, { "::before": leftFloatBefore });
+  expect(await measured()).toEqual(before);
+});
+
+it("#814 finds a floated element through a contents sibling", async () => {
+  const { browser, quote } = ancestorFloatParagraph();
+  const contents = document.createElement("div"), image = document.createElement("img");
+  image.src = "float.png";
+  contents.append(image);
+  quote.prepend(contents);
+  browser.styles.set(contents, { display: "contents" });
+  browser.styles.set(image, { display: "block", cssFloat: "left" });
+  browser.boxes.set(image, rect(110, 223, 22, 90));
+  browser.image(image, true);
+  expect((await measured()).pages[0].slots[0].fragments[0].content).toEqual({ kind: "raster",
+    reason: { kind: "fragment", reason: { kind: "unrepresentableInlineContent" } } });
+});
+
+it.each(["block flow-root", "table-row"])("#814 stops at a computed %s formatting context", async display => {
+  const { browser, quote, p } = ancestorFloatParagraph();
+  const wrapper = document.createElement("div");
+  p.replaceWith(wrapper);
+  wrapper.append(p);
+  browser.styles.set(wrapper, { display });
+  browser.boxes.set(wrapper, rect(110, 220, 200, 90));
+  const before = await measured();
+  expect(before.pages[0].slots[0].fragments[0].content.kind).toBe("text");
+  browser.pseudos.set(quote, { "::before": leftFloatBefore });
+  expect(await measured()).toEqual(before);
+});
+
+it("#814 collects floats above a one-axis clip with a two-value overflow shorthand", async () => {
+  const { browser, quote, p } = ancestorFloatParagraph();
+  const wrapper = document.createElement("div");
+  p.replaceWith(wrapper);
+  wrapper.append(p);
+  browser.boxes.set(wrapper, rect(110, 220, 200, 90));
+  browser.styles.set(wrapper, { overflowX: "clip", overflowY: "visible", overflow: "clip visible" });
+  browser.pseudos.set(quote, { "::before": leftFloatBefore });
+  expect((await measured()).pages[0].slots[0].fragments[0].content).toEqual({ kind: "raster",
+    reason: { kind: "fragment", reason: { kind: "unrepresentableInlineContent" } } });
+});
+
+it.each(["right", "inline-end"])("#814 excludes a computed %s element float regardless of its rects", async cssFloat => {
+  const { browser, quote } = ancestorFloatParagraph();
+  const before = await measured();
+  expect(before.pages[0].slots[0].fragments[0].content.kind).toBe("text");
+  const floating = document.createElement("span");
+  quote.prepend(floating);
+  browser.styles.set(floating, { display: "block", cssFloat });
+  // Put its synthetic rect in the gap so geometry cannot mask a missing
+  // computed-float filter. Right floats are outside the collected set.
+  browser.boxes.set(floating, rect(110, 223, 22, 90));
+  expect(await measured()).toEqual(before);
+});
+
 it.each([{ x: 110, w: 600, left: 32, right: 32 }, { x: 90, w: 600, left: -20, right: 20 },
   { x: 110, w: 640, left: 0, right: -40 }])(
   "measures both paragraph column edges against the body box ($left/$right)", async ({ x, w, left, right }) => {

@@ -586,6 +586,8 @@ pub(super) const RESTORE_CAPTURE_SCROLL: &str = r#"(() => {
     return null;
 })()"#;
 
+pub(super) const WAIT_CAPTURE_FRAME: &str = r#"new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(JSON.stringify(true)))))"#;
+
 #[derive(Debug, serde::Deserialize)]
 struct ScrolledViewport {
     x: f64,
@@ -613,8 +615,8 @@ impl ScrolledViewport {
 }
 
 impl CdpClient {
-    /// Scroll the whole document-coordinate clip into the viewport, capture it,
-    /// and restore the previous scroll before any page-side layout guard runs.
+    /// Scroll the whole document-coordinate clip into the viewport, wait for a
+    /// frame, capture it, and restore scroll before any page-side layout guard.
     /// Off-viewport captures can contain unpainted Chrome raster tiles (#917).
     pub fn capture_in_viewport(
         &mut self,
@@ -628,6 +630,7 @@ impl CdpClient {
             let viewport: ScrolledViewport =
                 self.evaluate_json(&scroll_capture_expression(clip), deadline)?;
             viewport.validate_clip(clip)?;
+            let _: bool = page_json(self, WAIT_CAPTURE_FRAME, deadline)?;
             self.page_capture_screenshot(request, deadline)
         })();
         cleanup_before_deadline(result, deadline, "restoring export capture scroll", || {
@@ -701,6 +704,15 @@ mod tests {
         )
     }
 
+    const EXPECTED_WAIT_CAPTURE_FRAME: &str = r#"new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(JSON.stringify(true)))))"#;
+
+    fn wait_capture_frame_step() -> CdpStep {
+        CdpStep::evaluation(
+            EXPECTED_WAIT_CAPTURE_FRAME,
+            json!({"result": {"result": {"type": "string", "value": "true"}}}),
+        )
+    }
+
     const EXPECTED_RESTORE_CAPTURE_SCROLL: &str = r#"(() => {
     const key = Symbol.for('peitho.export.capture.scroll');
     const previous = document[key];
@@ -745,6 +757,7 @@ mod tests {
                         clip,
                         json!({"x": 1600, "y": 2000, "width": 800, "height": 600}),
                     ),
+                    wait_capture_frame_step(),
                     CdpStep::result(
                         "Page.captureScreenshot",
                         parameters,
@@ -774,6 +787,7 @@ mod tests {
                     clip,
                     json!({"x": 1600, "y": 1900, "width": 800, "height": 600}),
                 ),
+                wait_capture_frame_step(),
                 CdpStep::result(
                     "Page.captureScreenshot",
                     json!({"format": "png", "clip": {
@@ -803,6 +817,7 @@ mod tests {
                     clip,
                     json!({"x": 1600, "y": 2000, "width": 800, "height": 600}),
                 ),
+                wait_capture_frame_step(),
                 CdpStep::error(
                     "Page.captureScreenshot",
                     json!({"format": "png", "clip": {
@@ -816,6 +831,29 @@ mod tests {
                 let error =
                     capture_png(client, PngCaptureRequest::new(clip), deadline).unwrap_err();
                 assert!(error.to_string().contains("capture failed"), "{error}");
+            },
+        );
+    }
+
+    #[test]
+    fn capture_in_viewport_restores_after_frame_wait_failure() {
+        let clip = ScreenshotClip::new(0.0, 1440.0, 1280.0, 720.0).unwrap();
+        with_cdp_peer(
+            vec![
+                scroll_capture_step(
+                    clip,
+                    json!({"x": 0, "y": 1440, "width": 1280, "height": 720}),
+                ),
+                CdpStep::evaluation(
+                    EXPECTED_WAIT_CAPTURE_FRAME,
+                    json!({"result": {"exceptionDetails": {"text": "frame wait failed"}}}),
+                ),
+                restore_capture_step(),
+            ],
+            |client, deadline| {
+                let error =
+                    capture_png(client, PngCaptureRequest::new(clip), deadline).unwrap_err();
+                assert!(error.to_string().contains("frame wait failed"), "{error}");
             },
         );
     }
