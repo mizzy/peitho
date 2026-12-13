@@ -2,8 +2,16 @@
   try {
     const started = performance.now();
     const pageId = Math.random().toString(36).slice(2) + Date.now().toString(36);
+    let errorCount = 0;
     const emit = window.__peithoDiagnostic = function (event, fields) {
       try {
+        if (event === 'error') {
+          if (errorCount > 50) return;
+          if (++errorCount === 51) {
+            event = 'errors-suppressed';
+            fields = undefined;
+          }
+        }
         const report = Object.assign({}, fields, {
           event,
           page: location.pathname,

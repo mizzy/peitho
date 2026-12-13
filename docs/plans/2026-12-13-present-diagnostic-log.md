@@ -46,7 +46,8 @@ that touches the file.
   nothing returns an error to a caller, so no call site can fail a talk.
 - Home directory redaction lives here, once: in the serialized line `<home>/`
   becomes `~/`, and a string value exactly equal to home becomes `~`.
-  Empty or root (`/`) HOME values are ignored. No caller redacts.
+  Trailing `/` is trimmed from HOME before matching; empty or slash-only values
+  are ignored. No caller redacts.
 - ponytail: synchronous append under a mutex. Lines are a few hundred bytes;
   move to a channel and a writer thread only if a measurement shows a stall.
 
@@ -102,6 +103,10 @@ Events from the inline script itself: `boot` (script ran), `error` (window
 `error` in the capture phase, so a failed module or asset load is seen;
 `unhandledrejection`), `visibilitychange`, `fullscreenchange`, `pagehide`.
 
+Each page load reports at most 50 `error` events across both error sources. The
+51st becomes one `errors-suppressed` event without a message; later `error`
+events are dropped. Other events are unaffected.
+
 Events from the page's module script in the two templates: `config-loaded`,
 `mounted`, `boot-failed` (the `showError` path, with the message).
 
@@ -112,6 +117,8 @@ missing, so `--shell` bundles and other surfaces are unaffected):
 - `sync-handshake` (state received: seq, index, swapped)
 - `swap-request` (route known or not, the value posted)
 - `swap-post` (ok, or the failure the bridge already sends to `console.error`)
+  Success reporting stays best-effort: the server's `POST /sync` line records
+  the same fact.
 - `swap-navigate` (from, to, and cause: `message` for a live message, `replay`
   for per-poll absolute-state replay, or `handshake` for handshake replay)
   immediately before each existing `location.replace`

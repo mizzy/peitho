@@ -58,11 +58,7 @@ impl PresentLog {
         }
         let home = std::env::var("HOME")
             .ok()
-            .filter(|home| !home.is_empty())
-            .map(|home| {
-                let escaped = json!(home).to_string();
-                escaped[1..escaped.len() - 1].to_owned()
-            });
+            .and_then(|home| escaped_home(&home));
         Self(Arc::new(Inner {
             started,
             home,
@@ -130,6 +126,15 @@ impl PresentLog {
         line.push('\n');
         line
     }
+}
+
+fn escaped_home(home: &str) -> Option<String> {
+    let home = home.trim_end_matches('/');
+    if home.is_empty() {
+        return None;
+    }
+    let escaped = json!(home).to_string();
+    Some(escaped[1..escaped.len() - 1].to_owned())
 }
 
 fn open_session(dir: &Path) -> io::Result<File> {
@@ -338,23 +343,29 @@ mod tests {
     }
 
     #[test]
-    fn serialized_fields_redact_home_once_in_the_writer() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = std::env::var("HOME").unwrap();
-        PresentLog::open(dir.path()).event(
-            "error",
-            json!({"nested": [format!("failed at {home}/deck.md")]}),
-        );
-        let (raw, values) = lines(dir.path());
-        assert!(!raw.contains(&home));
-        assert_eq!(values[0]["nested"][0], "failed at ~/deck.md");
+    fn trailing_slashes_are_removed_from_injected_home_before_redaction() {
+        for home in ["/Users/x/", "/Users/x///"] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut log = PresentLog::open(dir.path());
+            Arc::get_mut(&mut log.0).unwrap().home = escaped_home(home);
+            log.event(
+                "error",
+                json!({
+                    "nested":["failed at /Users/x/deck.md", "/Users/x"],
+                    "sibling":"/Users/x2/deck.md"
+                }),
+            );
+            let (_, values) = lines(dir.path());
+            assert_eq!(values[0]["nested"], json!(["failed at ~/deck.md", "~"]));
+            assert_eq!(values[0]["sibling"], "/Users/x2/deck.md");
+        }
     }
 
     #[test]
     fn home_redaction_matches_directory_boundaries_and_exact_string_values() {
         let dir = tempfile::tempdir().unwrap();
         let mut log = PresentLog::open(dir.path());
-        Arc::get_mut(&mut log.0).unwrap().home = Some("/home/u".into());
+        Arc::get_mut(&mut log.0).unwrap().home = escaped_home("/home/u");
         log.event(
             "error",
             json!({"fields": {
@@ -378,10 +389,11 @@ mod tests {
 
     #[test]
     fn root_or_empty_home_does_not_redact_paths_or_other_strings() {
-        for home in ["/", ""] {
+        for home in ["/", "///", ""] {
             let dir = tempfile::tempdir().unwrap();
             let mut log = PresentLog::open(dir.path());
-            Arc::get_mut(&mut log.0).unwrap().home = Some(home.into());
+            Arc::get_mut(&mut log.0).unwrap().home = escaped_home(home);
+            assert!(log.0.home.is_none());
             let fields =
                 json!({"path":"/sync", "file":"/assets/image.png", "root":"/", "empty":""});
             log.event("request", json!({"fields":fields}));

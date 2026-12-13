@@ -186,3 +186,43 @@ it("centrally caps string messages for every diagnostic event without changing c
   expect(reports[5].message).toBe(123);
   dom.window.close();
 });
+
+it("shares a 50-error limit across both error sources per load while preserving later swap evidence", () => {
+  const source = readFileSync("../../crates/peitho-core/src/present_diagnostics.js", "utf8");
+  for (const first of ["error", "unhandledrejection"]) {
+    const dom = new JSDOM("<body></body>", { url: "http://localhost/present.html", runScripts: "outside-only" });
+    const reports: Record<string, any>[] = [];
+    dom.window.fetch = vi.fn(async (_url, options) => {
+      reports.push(JSON.parse(options!.body as string));
+      return {} as Response;
+    });
+    dom.window.eval(source);
+    const error = () => dom.window.dispatchEvent(new dom.window.ErrorEvent("error", { message: "layout failed" }));
+    const reject = () => {
+      const event = new dom.window.Event("unhandledrejection");
+      Object.defineProperty(event, "reason", { value: new Error("layout rejected") });
+      dom.window.dispatchEvent(event);
+    };
+    const sources = first === "error" ? [error, reject] : [reject, error];
+    for (let index = 0; index < 50; index++) sources[0]!();
+    expect(reports.filter((report) => report.event === "error")).toHaveLength(50);
+    expect(reports).toHaveLength(51); // Includes boot.
+    sources[1]!();
+    const marker = reports[51]!;
+    expect(marker.event).toBe("errors-suppressed");
+    expect(marker).not.toHaveProperty("message");
+    expect(marker.pageId).toBe(reports[0]!.pageId);
+    for (let index = 0; index < 100; index++) {
+      error();
+      reject();
+    }
+    expect(reports).toHaveLength(52);
+    dom.window.__peithoDiagnostic!("swap-navigate", { to: "presenter-swapped" });
+    dom.window.document.dispatchEvent(new dom.window.Event("visibilitychange"));
+    dom.window.__peithoDiagnostic!("sync-error", { message: "sync still reports" });
+    error();
+    expect(reports.slice(52).map((report) => report.event)).toEqual(["swap-navigate", "visibilitychange", "sync-error"]);
+    expect(reports.filter((report) => report.event === "errors-suppressed")).toHaveLength(1);
+    dom.window.close();
+  }
+});

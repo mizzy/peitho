@@ -713,7 +713,7 @@ mod tests {
         let commands = vec![
             BrowserCommand {
                 role: WindowRole::Slides,
-                program: "/usr/bin/true".into(),
+                program: "true".into(),
                 args: vec!["private-heading".into()],
                 fullscreen: None,
             },
