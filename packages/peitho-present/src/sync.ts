@@ -1,6 +1,7 @@
 import type { SyncResponse } from "../../../bindings/SyncResponse";
 import type { SyncTimerSnapshot } from "../../../bindings/SyncTimerSnapshot";
 import { swapRoute } from "./swap";
+import { reportDiagnostic } from "./diagnostics";
 
 // The rehearsal server grace period must remain longer than this client-side cap.
 export const BEFORE_CLOSE_TIMEOUT_MS = 2_000;
@@ -25,7 +26,7 @@ export type SyncMessage =
   | { close: true };
 
 export type SyncChannel = {
-  onmessage: ((event: { data: unknown }) => void) | null;
+  onmessage: ((event: SyncEvent) => void) | null;
   postMessage(message: SyncMessage): void;
   close(): void;
 };
@@ -47,6 +48,13 @@ export type SyncBridgeHooks = {
   navigate?: (url: string) => void;
   adoptTimerState?: (state: TimerSyncState) => void;
 };
+
+type SyncEvent = { data: unknown; diagnosticCause?: "handshake" | "message" | "replay" };
+
+function syncError(message: string): void {
+  console.error(message);
+  reportDiagnostic("sync-error", { message });
+}
 
 type BufferedTimerReplay = {
   seq: number;
@@ -142,7 +150,7 @@ function serverIndexReplayMessage(
 
 function defaultChannelFactory(name: string): SyncChannel {
   const channel = new BroadcastChannel(name);
-  let onmessage: ((event: { data: unknown }) => void) | null = null;
+  let onmessage: ((event: SyncEvent) => void) | null = null;
   let syncedDelivered = false;
   const deliverSynced = (): void => {
     if (syncedDelivered || onmessage == null) return;
@@ -179,7 +187,7 @@ export function serverSyncChannelFactory(options: ServerSyncOptions = {}): SyncC
   const AbortControllerCtor = options.AbortControllerCtor ?? AbortController;
 
   return () => {
-    let onmessage: ((event: { data: unknown }) => void) | null = null;
+    let onmessage: ((event: SyncEvent) => void) | null = null;
     let closed = false;
     let seq = 0;
     let synced = false;
@@ -201,7 +209,7 @@ export function serverSyncChannelFactory(options: ServerSyncOptions = {}): SyncC
 
     const deliverReplayState = (
       body: Partial<SyncResponse>,
-      options: { skipAbsoluteState?: boolean; deferTimerReplay?: boolean } = {}
+      options: { skipAbsoluteState?: boolean; deferTimerReplay?: boolean; diagnosticCause?: "handshake" } = {}
     ): void => {
       const skipAbsoluteState = options.skipAbsoluteState === true;
       const responseSeq = typeof body.seq === "number" && Number.isFinite(body.seq) ? body.seq : 0;
@@ -225,7 +233,7 @@ export function serverSyncChannelFactory(options: ServerSyncOptions = {}): SyncC
         onmessage?.({ data: indexReplay });
       }
       if (!skipAbsoluteState && isSwappedSyncMessage(body)) {
-        onmessage?.({ data: { swapped: body.swapped } });
+        onmessage?.({ data: { swapped: body.swapped }, diagnosticCause: options.diagnosticCause ?? "replay" });
       }
       if (isPreviewViewSyncMessage(body)) {
         onmessage?.({
@@ -247,13 +255,13 @@ export function serverSyncChannelFactory(options: ServerSyncOptions = {}): SyncC
         const response = await fetcher(url);
         if (closed) return false;
         if (!response.ok) {
-          console.error(`Failed to start sync polling: ${response.status}`);
+          syncError(`Failed to start sync polling: ${response.status}`);
           await delay();
           return false;
         }
         const body = (await response.json()) as Partial<SyncResponse>;
         if (typeof body.seq !== "number") {
-          console.error("Invalid peitho sync handshake");
+          syncError("Invalid peitho sync handshake");
           await delay();
           return false;
         }
@@ -265,8 +273,10 @@ export function serverSyncChannelFactory(options: ServerSyncOptions = {}): SyncC
             onmessage?.({ data: { sessionChanged: true } });
           }
         }
+        reportDiagnostic("sync-handshake", { seq: body.seq, index: body.index, swapped: body.swapped });
         seq = body.seq;
         deliverReplayState(body, {
+          diagnosticCause: "handshake",
           skipAbsoluteState: body.seq < highestAckedPostSeq,
           deferTimerReplay: pendingTimerPosts > 0
         });
@@ -277,7 +287,7 @@ export function serverSyncChannelFactory(options: ServerSyncOptions = {}): SyncC
         return true;
       } catch (error: unknown) {
         if (!closed) {
-          console.error(`Failed to start sync polling: ${String(error)}`);
+          syncError(`Failed to start sync polling: ${String(error)}`);
           await delay();
         }
         return false;
@@ -300,13 +310,13 @@ export function serverSyncChannelFactory(options: ServerSyncOptions = {}): SyncC
           if (closed) return;
           if (response.status === 204) continue;
           if (!response.ok) {
-            console.error(`Failed to poll sync message: ${response.status}`);
+            syncError(`Failed to poll sync message: ${response.status}`);
             await delay();
             continue;
           }
           const body = (await response.json()) as Partial<SyncResponse>;
           if (typeof body.seq !== "number" || !("message" in body)) {
-            console.error("Invalid peitho server sync message");
+            syncError("Invalid peitho server sync message");
             await delay();
             continue;
           }
@@ -321,7 +331,7 @@ export function serverSyncChannelFactory(options: ServerSyncOptions = {}): SyncC
           });
         } catch (error: unknown) {
           if (!closed) {
-            console.error(`Failed to poll sync message: ${String(error)}`);
+            syncError(`Failed to poll sync message: ${String(error)}`);
             needsHandshake = true;
             await delay();
           }
@@ -338,6 +348,14 @@ export function serverSyncChannelFactory(options: ServerSyncOptions = {}): SyncC
         onmessage = next;
       },
       postMessage(message: SyncMessage): void {
+        const postError = (error: string): void => {
+          if (isSwappedSyncMessage(message)) {
+            console.error(error);
+            reportDiagnostic("swap-post", { ok: false, message: error });
+          } else {
+            syncError(error);
+          }
+        };
         const isTimerPost = isTimerSyncMessage(message);
         if (isTimerPost) pendingTimerPosts += 1;
         const completeTimerPost = (): void => {
@@ -355,15 +373,16 @@ export function serverSyncChannelFactory(options: ServerSyncOptions = {}): SyncC
           });
         } catch (error: unknown) {
           completeTimerPost();
-          console.error(`Failed to post sync message: ${String(error)}`);
+          postError(`Failed to post sync message: ${String(error)}`);
           return;
         }
         void request
           .then(async (response) => {
             if (!response.ok) {
-              console.error(`Failed to post sync message: ${response.status}`);
+              postError(`Failed to post sync message: ${response.status}`);
               return;
             }
+            if (isSwappedSyncMessage(message)) reportDiagnostic("swap-post", { ok: true });
             try {
               const body = (await response.json()) as Partial<{ seq: unknown }>;
               if (typeof body.seq === "number" && Number.isFinite(body.seq)) {
@@ -374,7 +393,7 @@ export function serverSyncChannelFactory(options: ServerSyncOptions = {}): SyncC
             }
           })
           .catch((error: unknown) => {
-            console.error(`Failed to post sync message: ${String(error)}`);
+            postError(`Failed to post sync message: ${String(error)}`);
           })
           .finally(() => {
             completeTimerPost();
@@ -415,7 +434,7 @@ export function installSyncBridge(
   const onNavigationStateChange = (event: Event): void => {
     const message = navigationStateMessage((event as CustomEvent).detail);
     if (message === null) {
-      console.error("Invalid peitho navigation state event");
+      syncError("Invalid peitho navigation state event");
       return;
     }
     channel.postMessage(message);
@@ -425,8 +444,9 @@ export function installSyncBridge(
   };
   const onSwapRequest = (): void => {
     const route = swapRoute(pathname());
+    reportDiagnostic("swap-request", { routeKnown: route !== null, swapped: route === null ? null : !route.swapped });
     if (route == null) {
-      console.error("peitho: swap unavailable on this route");
+      syncError("peitho: swap unavailable on this route");
       return;
     }
     channel.postMessage({ swapped: !route.swapped });
@@ -438,7 +458,7 @@ export function installSyncBridge(
       typeof detail?.running !== "boolean" ||
       !isNonNegativeFiniteNumber(detail.elapsedMs)
     ) {
-      console.error("Invalid peitho:timerchange event");
+      syncError("Invalid peitho:timerchange event");
       return;
     }
     channel.postMessage({
@@ -461,7 +481,7 @@ export function installSyncBridge(
     const detail: BeforeCloseDetail = {
       waitUntil(promise) {
         if (!accepting) {
-          console.error("peitho:beforeclose waitUntil() called after event dispatch");
+          syncError("peitho:beforeclose waitUntil() called after event dispatch");
           return;
         }
         pending.push(promise);
@@ -480,7 +500,7 @@ export function installSyncBridge(
     });
     void Promise.race([Promise.allSettled(pending), timeout]).then(finishClose);
   };
-  channel.onmessage = (event: { data: unknown }): void => {
+  channel.onmessage = (event: SyncEvent): void => {
     const data = event.data;
     if (isSyncedSyncMessage(data)) {
       synced = true;
@@ -499,12 +519,14 @@ export function installSyncBridge(
       return;
     }
     if (isSwappedSyncMessage(data)) {
-      const route = swapRoute(pathname());
+      const from = pathname();
+      const route = swapRoute(from);
       if (route == null) {
-        console.error("peitho: swap unavailable on this route");
+        syncError("peitho: swap unavailable on this route");
         return;
       }
       if (data.swapped === route.swapped) return;
+      reportDiagnostic("swap-navigate", { from, to: route.counterpart, cause: event.diagnosticCause ?? "message" });
       navigate(route.counterpart);
       return;
     }
@@ -529,7 +551,7 @@ export function installSyncBridge(
     if (isTimerSyncMessage(data)) {
       return;
     }
-    console.error("Invalid peitho sync message");
+    syncError("Invalid peitho sync message");
   };
   bus.addEventListener("peitho:slidechange", onNavigationStateChange);
   bus.addEventListener("peitho:stepchange", onNavigationStateChange);

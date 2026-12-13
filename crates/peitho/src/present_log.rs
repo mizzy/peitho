@@ -1,0 +1,375 @@
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Write},
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Instant,
+};
+
+use chrono::{Local, NaiveDateTime, SecondsFormat};
+use serde_json::{json, Value};
+
+use crate::labels::LabelStyle;
+
+const MAX_BYTES: usize = 5 * 1024 * 1024;
+// Enough for log-full's timestamp and even a 20-digit elapsed millisecond count.
+const FULL_MARKER_RESERVE: usize = 128;
+
+#[derive(Clone)]
+pub struct PresentLog(Arc<Inner>);
+
+struct Inner {
+    started: Instant,
+    home: Option<String>,
+    state: Mutex<State>,
+}
+
+struct State {
+    file: Option<File>,
+    bytes: usize,
+    warned: bool,
+}
+
+impl State {
+    fn disable(&mut self, error: impl std::fmt::Display) {
+        self.file = None;
+        if !self.warned {
+            self.warned = true;
+            let _ = writeln!(
+                io::stderr(),
+                "{}present diagnostic log disabled: {error}",
+                LabelStyle::for_stderr().warning()
+            );
+        }
+    }
+}
+
+impl PresentLog {
+    pub fn open(dir: impl AsRef<Path>) -> Self {
+        let started = Instant::now();
+        let mut state = State {
+            file: None,
+            bytes: 0,
+            warned: false,
+        };
+        match open_session(dir.as_ref()) {
+            Ok(file) => state.file = Some(file),
+            Err(error) => state.disable(error),
+        }
+        let home = std::env::var("HOME")
+            .ok()
+            .filter(|home| !home.is_empty())
+            .map(|home| {
+                // Match the JSON-escaped prefix so redaction also preserves JSON on Windows.
+                let escaped = json!(home).to_string();
+                escaped[1..escaped.len() - 1].to_owned()
+            });
+        Self(Arc::new(Inner {
+            started,
+            home,
+            state: Mutex::new(state),
+        }))
+    }
+
+    pub fn event(&self, name: &str, fields: Value) {
+        // ponytail: synchronous append under a mutex; use a writer thread only if measured stalls warrant it.
+        let mut state = match self.0.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => {
+                poisoned.into_inner().disable("writer mutex poisoned");
+                return;
+            }
+        };
+        if state.file.is_none() {
+            return;
+        }
+        let mut line = self.line(name, fields);
+        // Reserve the final marker inside the cap, including growth of the elapsed count.
+        let capped = state.bytes + line.len() > MAX_BYTES - FULL_MARKER_RESERVE;
+        if capped {
+            line = self.line("log-full", json!({}));
+        }
+        if let Some(file) = state.file.as_mut() {
+            if let Err(error) = file.write_all(line.as_bytes()) {
+                state.disable(error);
+                return;
+            }
+        }
+        state.bytes += line.len();
+        if capped {
+            state.file = None;
+        }
+    }
+
+    fn line(&self, name: &str, fields: Value) -> String {
+        let mut line = format!(
+            "{{\"t\":{},\"ms\":{},\"event\":{}",
+            json!(Local::now().to_rfc3339_opts(SecondsFormat::Millis, false)),
+            self.0.started.elapsed().as_millis() as u64,
+            json!(name),
+        );
+        if let Some(fields) = fields.as_object() {
+            for (key, value) in fields {
+                if !matches!(key.as_str(), "t" | "ms" | "event") {
+                    line.push_str(&format!(",{}:{value}", json!(key)));
+                }
+            }
+        }
+        line.push('}');
+        if let Some(home) = &self.0.home {
+            line = line.replace(home, "~");
+        }
+        line.push('\n');
+        line
+    }
+}
+
+fn open_session(dir: &Path) -> io::Result<File> {
+    fs::create_dir_all(dir)?;
+    let mut sessions = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            if let Some(key) = entry.file_name().to_str().and_then(session_key) {
+                sessions.push((key, entry.path()));
+            }
+        }
+    }
+    sessions.sort_by_key(|session| std::cmp::Reverse(session.0));
+    for (_, path) in sessions.into_iter().skip(9) {
+        let _ = fs::remove_file(path);
+    }
+    let stamp = Local::now().format("%Y%m%d-%H%M%S");
+    let base = format!("present-{stamp}");
+    for suffix in 1_u64.. {
+        let name = if suffix == 1 {
+            format!("{base}.jsonl")
+        } else {
+            format!("{base}-{suffix}.jsonl")
+        };
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dir.join(name))
+        {
+            Ok(file) => return Ok(file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::other(
+        "present diagnostic filename space exhausted",
+    ))
+}
+
+fn session_key(name: &str) -> Option<(NaiveDateTime, u64)> {
+    let rest = name.strip_prefix("present-")?.strip_suffix(".jsonl")?;
+    let stamp = rest.get(..15)?;
+    let date = NaiveDateTime::parse_from_str(stamp, "%Y%m%d-%H%M%S").ok()?;
+    let suffix = match rest.get(15..)? {
+        "" => 1,
+        suffix => {
+            let digits = suffix.strip_prefix('-')?;
+            let number = digits.parse::<u64>().ok()?;
+            if number < 2 || digits != number.to_string() {
+                return None;
+            }
+            number
+        }
+    };
+    Some((date, suffix))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+    use std::fs;
+
+    fn lines(dir: &Path) -> (String, Vec<Value>) {
+        let file = fs::read_dir(dir).unwrap().next().unwrap().unwrap().path();
+        let raw = fs::read_to_string(file).unwrap();
+        let values = raw
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        (raw, values)
+    }
+
+    #[test]
+    fn lines_have_local_timestamps_elapsed_time_and_fields_across_clones() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = PresentLog::open(dir.path());
+        log.event("launch", json!({"ok": true}));
+        log.clone().event(
+            "next",
+            json!({"index": 3, "event": "cannot-override", "ms": -1}),
+        );
+        let (raw, values) = lines(dir.path());
+        assert!(raw.ends_with('\n'));
+        assert_eq!(values.len(), 2);
+        assert_eq!(values[0]["event"], "launch");
+        assert_eq!(values[0]["ok"], true);
+        assert_eq!(values[1]["event"], "next");
+        assert_eq!(values[1]["index"], 3);
+        assert!(values[1]["ms"].as_u64().unwrap() >= values[0]["ms"].as_u64().unwrap());
+        let stamp = values[0]["t"].as_str().unwrap();
+        assert!(chrono::DateTime::parse_from_rfc3339(stamp).is_ok());
+        let fraction_and_offset = stamp.split('.').nth(1).unwrap();
+        assert!(matches!(fraction_and_offset.as_bytes()[3], b'+' | b'-'));
+    }
+
+    #[test]
+    fn raw_lines_start_with_t_ms_event_before_caller_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        PresentLog::open(dir.path()).event(
+            "ordered",
+            json!({"aaa":true,"z":2,"t":"cannot-override","ms":-1,"event":"cannot-override"}),
+        );
+        let (raw, values) = lines(dir.path());
+        assert!(chrono::DateTime::parse_from_rfc3339(values[0]["t"].as_str().unwrap()).is_ok());
+        assert!(values[0]["ms"].is_u64());
+        assert_eq!(
+            raw,
+            format!(
+                "{{\"t\":{},\"ms\":{},\"event\":\"ordered\",\"aaa\":true,\"z\":2}}\n",
+                values[0]["t"], values[0]["ms"]
+            )
+        );
+    }
+
+    #[test]
+    fn cap_writes_log_full_once_and_stays_within_five_mib() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = PresentLog::open(dir.path());
+        for _ in 0..6000 {
+            log.event("request", json!({"message": "x".repeat(1024)}));
+        }
+        let (raw, values) = lines(dir.path());
+        assert!(raw.len() <= 5 * 1024 * 1024);
+        assert!(raw.len() > 5 * 1024 * 1024 - 2048);
+        assert_eq!(
+            values.iter().filter(|v| v["event"] == "log-full").count(),
+            1
+        );
+        assert_eq!(values.last().unwrap()["event"], "log-full");
+    }
+
+    #[test]
+    fn pruning_keeps_nine_newest_before_open_and_ignores_other_names() {
+        let dir = tempfile::tempdir().unwrap();
+        for suffix in 2..=13 {
+            fs::write(
+                dir.path()
+                    .join(format!("present-20260101-120000-{suffix}.jsonl")),
+                "",
+            )
+            .unwrap();
+        }
+        for name in [
+            "other.jsonl",
+            "present-20260101-120000-1.jsonl",
+            "present-20261399-999999.jsonl",
+        ] {
+            fs::write(dir.path().join(name), "keep").unwrap();
+        }
+        fs::create_dir(dir.path().join("present-20250101-120000.jsonl")).unwrap();
+        PresentLog::open(dir.path()).event("boot", json!({}));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 14);
+        assert!(!dir.path().join("present-20260101-120000-4.jsonl").exists());
+        assert!(dir.path().join("present-20260101-120000-5.jsonl").exists());
+        assert_eq!(
+            fs::read_to_string(dir.path().join("other.jsonl")).unwrap(),
+            "keep"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn failed_pruning_keeps_the_new_log_and_retries_next_session() {
+        let dir = tempfile::tempdir().unwrap();
+        for suffix in 2..=11 {
+            fs::write(
+                dir.path()
+                    .join(format!("present-20260101-120000-{suffix}.jsonl")),
+                "",
+            )
+            .unwrap();
+        }
+        let old = dir.path().join("present-20260101-120000-2.jsonl");
+        let flags = |flag| {
+            assert!(std::process::Command::new("/usr/bin/chflags")
+                .arg(flag)
+                .arg(&old)
+                .status()
+                .unwrap()
+                .success())
+        };
+        flags("uchg");
+        let log = PresentLog::open(dir.path());
+        // Restore the fixture before assertions so the temporary directory can be removed.
+        flags("nouchg");
+        assert!(old.exists());
+        log.event("boot", json!({}));
+        assert!(!log.0.state.lock().unwrap().warned);
+        assert!(fs::read_dir(dir.path())
+            .unwrap()
+            .any(|entry| fs::read_to_string(entry.unwrap().path())
+                .unwrap()
+                .contains("\"event\":\"boot\"")));
+        PresentLog::open(dir.path()).event("next", json!({}));
+        assert!(!old.exists());
+    }
+
+    #[test]
+    fn repeated_opens_reserve_distinct_filenames() {
+        let dir = tempfile::tempdir().unwrap();
+        PresentLog::open(dir.path()).event("first", json!({}));
+        PresentLog::open(dir.path()).event("second", json!({}));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn serialized_fields_redact_home_once_in_the_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = std::env::var("HOME").unwrap();
+        PresentLog::open(dir.path()).event(
+            "error",
+            json!({"nested": [format!("failed at {home}/deck.md")]}),
+        );
+        let (raw, values) = lines(dir.path());
+        assert!(!raw.contains(&home));
+        assert_eq!(values[0]["nested"][0], "failed at ~/deck.md");
+    }
+
+    #[test]
+    fn an_unusable_directory_disables_logging_without_panicking() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        fs::write(&path, "keep").unwrap();
+        let log = PresentLog::open(&path);
+        assert!(log.0.state.lock().unwrap().warned);
+        log.event("boot", json!({}));
+        log.clone().event("next", json!({}));
+        assert_eq!(fs::read_to_string(path).unwrap(), "keep");
+    }
+
+    #[test]
+    fn write_failure_warns_once_and_disables_all_clones() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = PresentLog::open(dir.path());
+        let file = fs::read_dir(dir.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        log.0.state.lock().unwrap().file = Some(fs::File::open(&file).unwrap());
+        log.event("first", json!({}));
+        log.clone().event("second", json!({}));
+        let state = log.0.state.lock().unwrap();
+        assert!(state.warned);
+        assert!(state.file.is_none());
+        assert_eq!(fs::read_to_string(file).unwrap(), "");
+    }
+}

@@ -354,6 +354,14 @@ and places full-screen slides plus the presenter view across displays.
 On macOS, `caffeinate` holds off display and idle sleep until present exits;
 closing the lid or choosing Sleep still sleeps the Mac.
 
+While serving, present always writes a diagnostic log to
+`.peitho/logs/present-YYYYMMDD-HHMMSS.jsonl` in the current directory. It records
+timestamped display and window placement, fullscreen stages, HTTP requests
+(except the laser pointer), sync state changes, and page boot, swap, visibility
+and error events. It contains no slide text, speaker notes or home directory
+path. Each session is capped at 5 MiB, and the ten newest logs are retained.
+Attach the session's log to a bug report when something goes wrong during a talk.
+
 ```sh
 peitho present
 ```

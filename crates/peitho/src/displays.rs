@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::process::Command;
 
 pub const MACOS_DISPLAY_JXA: &str = r#"
@@ -17,7 +17,7 @@ for (let i = 0; i < screens.count; i++) {
 JSON.stringify(out);
 "#;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct ChromeDisplay {
     pub x: i32,
     pub y: i32,
@@ -30,7 +30,8 @@ pub struct ChromeDisplay {
 /// on a display and fullscreens it there; `Windowed` positions and sizes a
 /// normal window explicitly; `Restored` passes no placement flags so Chrome
 /// restores the bounds saved in the profile from the last session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "mode", rename_all = "lowercase")]
 pub enum WindowPlacement {
     Fullscreen {
         x: i32,
@@ -205,17 +206,29 @@ pub fn layout_from_jxa_output(
 }
 
 pub fn detect_nsscreen_json() -> Option<String> {
+    nsscreen_json().ok()
+}
+
+fn nsscreen_json() -> Result<String, String> {
     if !cfg!(target_os = "macos") {
-        return None;
+        return Err("display detection is only supported on macOS".into());
     }
     let output = Command::new("osascript")
         .args(["-l", "JavaScript", "-e", MACOS_DISPLAY_JXA])
         .output()
-        .ok()?;
+        .map_err(|error| error.to_string())?;
     if !output.status.success() {
-        return None;
+        return Err(format!(
+            "display detection exited {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        ));
     }
-    String::from_utf8(output.stdout).ok()
+    String::from_utf8(output.stdout).map_err(|error| error.to_string())
+}
+
+pub fn detect_displays() -> Result<Vec<ChromeDisplay>, String> {
+    parse_nsscreen_json(&nsscreen_json()?).map_err(|error| error.to_string())
 }
 
 pub fn detect_presentation_layout(presenter_mode: PresenterMode) -> Option<PresentationLayout> {

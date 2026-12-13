@@ -38,7 +38,7 @@ use asset_resolution::{resolve_assets, Provenance, ResolvedAssets};
 use chrome_workspace::{with_kept_workspace, write_chrome_stderr_log, KeptWorkspace};
 use diagnostics::{plain_diagnostic_text, render_diagnostic, DeckDiagnostic, LabelStyle};
 use output_root::{BuildInput, CacheRoot, OutputFile, OutputRoot};
-use peitho::{browser, cdp, server};
+use peitho::{browser, cdp, present_log::PresentLog, server};
 use peitho_core::domain::SlideKey;
 use preview_generation::PreviewGenerationSources;
 
@@ -5637,6 +5637,16 @@ fn present(options: PresentOptions) -> miette::Result<()> {
     };
     let mut server =
         bind_present_server(cache.clone(), resolved_port, "present.html", &resolved_host)?;
+    let log = PresentLog::open(".peitho/logs");
+    log.event("session-start", serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"), "os": std::env::consts::OS,
+        "flags": {"noOpen": options.no_open, "noServe": options.no_serve,
+            "noPresenter": options.no_presenter, "presenterWindowed": options.presenter_windowed,
+            "host": options.host.is_some(), "rehearsal": options.rehearsal, "audio": options.audio,
+            "shellOverride": options.shell.is_some(), "port": server.addr().port()},
+        "slideCount": artifacts.slide_count
+    }));
+    server = server.with_present_log(log.clone());
     keep_mac_awake();
     if let Some(sink) = rehearsal_sink {
         server = server.with_rehearsal_sink(sink);
@@ -5653,6 +5663,7 @@ fn present(options: PresentOptions) -> miette::Result<()> {
                 no_presenter: options.no_presenter,
             },
             options.presenter_windowed,
+            &log,
         ))
     };
     let presenter_open = browser_plan
@@ -5697,9 +5708,16 @@ fn present(options: PresentOptions) -> miette::Result<()> {
     }
     std::io::stdout().flush().into_diagnostic()?;
     if let Some(plan) = browser_plan {
-        browser::open_browser_plan(plan);
+        browser::open_browser_plan(plan, log.clone());
     }
     let result = server.serve_forever();
+    log.event(
+        "session-end",
+        match &result {
+            Ok(()) => serde_json::json!({"ok": true}),
+            Err(error) => serde_json::json!({"ok": false, "error": error.to_string()}),
+        },
+    );
     if !options.no_open {
         browser::quit_profile_instances();
     }

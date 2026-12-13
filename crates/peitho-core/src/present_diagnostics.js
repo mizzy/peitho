@@ -1,0 +1,59 @@
+(function () {
+  try {
+    const started = performance.now();
+    const pageId = Math.random().toString(36).slice(2) + Date.now().toString(36);
+    const emit = window.__peithoDiagnostic = function (event, fields) {
+      try {
+        const report = Object.assign({}, fields, {
+          event,
+          page: location.pathname,
+          pageId,
+          sinceLoadMs: Math.round(performance.now() - started),
+          window: {
+            screenX: window.screenX,
+            screenY: window.screenY,
+            outerWidth: window.outerWidth,
+            outerHeight: window.outerHeight,
+            innerWidth: window.innerWidth,
+            innerHeight: window.innerHeight,
+            devicePixelRatio: window.devicePixelRatio,
+            visibilityState: document.visibilityState,
+            hasFocus: document.hasFocus(),
+            fullscreen: !!document.fullscreenElement,
+            screen: {
+              width: screen.width,
+              height: screen.height,
+              availLeft: screen.availLeft || 0,
+              availTop: screen.availTop || 0,
+              availWidth: screen.availWidth,
+              availHeight: screen.availHeight
+            }
+          }
+        });
+        fetch('/diagnostics', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          keepalive: true,
+          body: JSON.stringify(report)
+        }).catch(function () {});
+      } catch (_) {}
+    };
+    window.addEventListener('error', function (error) {
+      try {
+        const target = error.target;
+        const message = error.message || ('Failed to load ' + (target && (target.src || target.href) || 'resource'));
+        emit('error', { message: String(message).slice(0, 500) });
+      } catch (_) {}
+    }, true);
+    window.addEventListener('unhandledrejection', function (error) {
+      try {
+        emit('error', { message: String(error.reason && error.reason.message || error.reason).slice(0, 500) });
+      } catch (_) {}
+    });
+    ['visibilitychange', 'fullscreenchange'].forEach(function (event) {
+      document.addEventListener(event, function () { emit(event); });
+    });
+    window.addEventListener('pagehide', function () { emit('pagehide'); });
+    emit('boot');
+  } catch (_) {}
+})();

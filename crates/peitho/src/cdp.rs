@@ -739,6 +739,7 @@ impl CdpClient {
         &mut self,
         position: Option<(i32, i32)>,
         deadline: Instant,
+        observe: &mut dyn FnMut(&str, Value),
     ) -> miette::Result<()> {
         let window = self.call("Browser.getWindowForTarget", json!({}), deadline)?;
         let window_id = window
@@ -769,6 +770,7 @@ impl CdpClient {
             if state == "fullscreen" {
                 let since = *fullscreen_since.get_or_insert_with(Instant::now);
                 if since.elapsed() >= FULLSCREEN_STABLE {
+                    observe("done", bounds);
                     return Ok(());
                 }
             } else {
@@ -786,6 +788,7 @@ impl CdpClient {
                         deadline,
                     )?;
                 }
+                observe("request", bounds);
                 self.call(
                     "Browser.setWindowBounds",
                     json!({ "windowId": window_id, "bounds": { "windowState": "fullscreen" } }),
@@ -1223,6 +1226,80 @@ fn websocket_error(method: &str, err: tungstenite::Error) -> miette::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fullscreen_observer_sees_each_request_and_final_bounds_without_changing_commands() {
+        let normal =
+            json!({"bounds":{"left":0,"top":0,"width":800,"height":600,"windowState":"normal"}});
+        let fullscreen = json!({"bounds":{"left":1200,"top":0,"width":1200,"height":900,"windowState":"fullscreen"}});
+        let mut retry = CdpStep::result(
+            "Browser.getWindowBounds",
+            json!({"windowId":7}),
+            normal.clone(),
+        );
+        retry.delay = FULLSCREEN_RETRY_INTERVAL + POLL_INTERVAL;
+        let mut stable = CdpStep::result(
+            "Browser.getWindowBounds",
+            json!({"windowId":7}),
+            fullscreen.clone(),
+        );
+        stable.delay = FULLSCREEN_STABLE + POLL_INTERVAL;
+        let request = || {
+            CdpStep::result(
+                "Browser.setWindowBounds",
+                json!({"windowId":7,"bounds":{"windowState":"fullscreen"}}),
+                json!({}),
+            )
+        };
+        let position = || {
+            CdpStep::result(
+                "Browser.setWindowBounds",
+                json!({"windowId":7,"bounds":{"left":1200,"top":0,"windowState":"normal"}}),
+                json!({}),
+            )
+        };
+        with_cdp_peer(
+            vec![
+                CdpStep::result(
+                    "Browser.getWindowForTarget",
+                    json!({}),
+                    json!({"windowId":7}),
+                ),
+                CdpStep::result(
+                    "Browser.getWindowBounds",
+                    json!({"windowId":7}),
+                    normal.clone(),
+                ),
+                position(),
+                request(),
+                retry,
+                position(),
+                request(),
+                CdpStep::result(
+                    "Browser.getWindowBounds",
+                    json!({"windowId":7}),
+                    fullscreen.clone(),
+                ),
+                stable,
+            ],
+            |client, deadline| {
+                let mut events = Vec::new();
+                client
+                    .fullscreen_window(Some((1200, 0)), deadline, &mut |stage, fields| {
+                        events.push((stage.to_owned(), fields))
+                    })
+                    .unwrap();
+                assert_eq!(
+                    events,
+                    vec![
+                        ("request".into(), normal.clone()),
+                        ("request".into(), normal),
+                        ("done".into(), fullscreen)
+                    ]
+                );
+            },
+        );
+    }
 
     #[test]
     fn shared_evaluation_errors_do_not_add_export_help() {

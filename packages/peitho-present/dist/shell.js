@@ -2568,8 +2568,20 @@ function installSwapShortcut(win = window, bus = win) {
   return () => win.removeEventListener("keydown", onKeyDown);
 }
 
+// src/diagnostics.ts
+function reportDiagnostic(event, fields = {}) {
+  try {
+    window.__peithoDiagnostic?.(event, fields);
+  } catch (_) {
+  }
+}
+
 // src/sync.ts
 var BEFORE_CLOSE_TIMEOUT_MS = 2e3;
+function syncError(message) {
+  console.error(message);
+  reportDiagnostic("sync-error", { message });
+}
 function isRecord2(value) {
   return typeof value === "object" && value !== null;
 }
@@ -2694,7 +2706,7 @@ function serverSyncChannelFactory(options = {}) {
         onmessage?.({ data: indexReplay });
       }
       if (!skipAbsoluteState && isSwappedSyncMessage(body)) {
-        onmessage?.({ data: { swapped: body.swapped } });
+        onmessage?.({ data: { swapped: body.swapped }, diagnosticCause: options2.diagnosticCause ?? "replay" });
       }
       if (isPreviewViewSyncMessage(body)) {
         onmessage?.({
@@ -2713,13 +2725,13 @@ function serverSyncChannelFactory(options = {}) {
         const response = await fetcher(url);
         if (closed) return false;
         if (!response.ok) {
-          console.error(`Failed to start sync polling: ${response.status}`);
+          syncError(`Failed to start sync polling: ${response.status}`);
           await delay();
           return false;
         }
         const body = await response.json();
         if (typeof body.seq !== "number") {
-          console.error("Invalid peitho sync handshake");
+          syncError("Invalid peitho sync handshake");
           await delay();
           return false;
         }
@@ -2731,8 +2743,10 @@ function serverSyncChannelFactory(options = {}) {
             onmessage?.({ data: { sessionChanged: true } });
           }
         }
+        reportDiagnostic("sync-handshake", { seq: body.seq, index: body.index, swapped: body.swapped });
         seq = body.seq;
         deliverReplayState(body, {
+          diagnosticCause: "handshake",
           skipAbsoluteState: body.seq < highestAckedPostSeq,
           deferTimerReplay: pendingTimerPosts > 0
         });
@@ -2743,7 +2757,7 @@ function serverSyncChannelFactory(options = {}) {
         return true;
       } catch (error) {
         if (!closed) {
-          console.error(`Failed to start sync polling: ${String(error)}`);
+          syncError(`Failed to start sync polling: ${String(error)}`);
           await delay();
         }
         return false;
@@ -2765,13 +2779,13 @@ function serverSyncChannelFactory(options = {}) {
           if (closed) return;
           if (response.status === 204) continue;
           if (!response.ok) {
-            console.error(`Failed to poll sync message: ${response.status}`);
+            syncError(`Failed to poll sync message: ${response.status}`);
             await delay();
             continue;
           }
           const body = await response.json();
           if (typeof body.seq !== "number" || !("message" in body)) {
-            console.error("Invalid peitho server sync message");
+            syncError("Invalid peitho server sync message");
             await delay();
             continue;
           }
@@ -2786,7 +2800,7 @@ function serverSyncChannelFactory(options = {}) {
           });
         } catch (error) {
           if (!closed) {
-            console.error(`Failed to poll sync message: ${String(error)}`);
+            syncError(`Failed to poll sync message: ${String(error)}`);
             needsHandshake = true;
             await delay();
           }
@@ -2802,6 +2816,14 @@ function serverSyncChannelFactory(options = {}) {
         onmessage = next;
       },
       postMessage(message) {
+        const postError = (error) => {
+          if (isSwappedSyncMessage(message)) {
+            console.error(error);
+            reportDiagnostic("swap-post", { ok: false, message: error });
+          } else {
+            syncError(error);
+          }
+        };
         const isTimerPost = isTimerSyncMessage(message);
         if (isTimerPost) pendingTimerPosts += 1;
         const completeTimerPost = () => {
@@ -2819,14 +2841,15 @@ function serverSyncChannelFactory(options = {}) {
           });
         } catch (error) {
           completeTimerPost();
-          console.error(`Failed to post sync message: ${String(error)}`);
+          postError(`Failed to post sync message: ${String(error)}`);
           return;
         }
         void request.then(async (response) => {
           if (!response.ok) {
-            console.error(`Failed to post sync message: ${response.status}`);
+            postError(`Failed to post sync message: ${response.status}`);
             return;
           }
+          if (isSwappedSyncMessage(message)) reportDiagnostic("swap-post", { ok: true });
           try {
             const body = await response.json();
             if (typeof body.seq === "number" && Number.isFinite(body.seq)) {
@@ -2835,7 +2858,7 @@ function serverSyncChannelFactory(options = {}) {
           } catch (_error) {
           }
         }).catch((error) => {
-          console.error(`Failed to post sync message: ${String(error)}`);
+          postError(`Failed to post sync message: ${String(error)}`);
         }).finally(() => {
           completeTimerPost();
         });
@@ -2869,7 +2892,7 @@ function installSyncBridge(win = window, channelFactory = defaultChannelFactory,
   const onNavigationStateChange = (event) => {
     const message = navigationStateMessage(event.detail);
     if (message === null) {
-      console.error("Invalid peitho navigation state event");
+      syncError("Invalid peitho navigation state event");
       return;
     }
     channel.postMessage(message);
@@ -2879,8 +2902,9 @@ function installSyncBridge(win = window, channelFactory = defaultChannelFactory,
   };
   const onSwapRequest = () => {
     const route = swapRoute(pathname());
+    reportDiagnostic("swap-request", { routeKnown: route !== null, swapped: route === null ? null : !route.swapped });
     if (route == null) {
-      console.error("peitho: swap unavailable on this route");
+      syncError("peitho: swap unavailable on this route");
       return;
     }
     channel.postMessage({ swapped: !route.swapped });
@@ -2889,7 +2913,7 @@ function installSyncBridge(win = window, channelFactory = defaultChannelFactory,
     if (!synced) return;
     const detail = event.detail;
     if (typeof detail?.running !== "boolean" || !isNonNegativeFiniteNumber(detail.elapsedMs)) {
-      console.error("Invalid peitho:timerchange event");
+      syncError("Invalid peitho:timerchange event");
       return;
     }
     channel.postMessage({
@@ -2912,7 +2936,7 @@ function installSyncBridge(win = window, channelFactory = defaultChannelFactory,
     const detail = {
       waitUntil(promise) {
         if (!accepting) {
-          console.error("peitho:beforeclose waitUntil() called after event dispatch");
+          syncError("peitho:beforeclose waitUntil() called after event dispatch");
           return;
         }
         pending.push(promise);
@@ -2948,12 +2972,14 @@ function installSyncBridge(win = window, channelFactory = defaultChannelFactory,
       return;
     }
     if (isSwappedSyncMessage(data)) {
-      const route = swapRoute(pathname());
+      const from = pathname();
+      const route = swapRoute(from);
       if (route == null) {
-        console.error("peitho: swap unavailable on this route");
+        syncError("peitho: swap unavailable on this route");
         return;
       }
       if (data.swapped === route.swapped) return;
+      reportDiagnostic("swap-navigate", { from, to: route.counterpart, cause: event.diagnosticCause ?? "message" });
       navigate(route.counterpart);
       return;
     }
@@ -2976,7 +3002,7 @@ function installSyncBridge(win = window, channelFactory = defaultChannelFactory,
     if (isTimerSyncMessage(data)) {
       return;
     }
-    console.error("Invalid peitho sync message");
+    syncError("Invalid peitho sync message");
   };
   bus.addEventListener("peitho:slidechange", onNavigationStateChange);
   bus.addEventListener("peitho:stepchange", onNavigationStateChange);

@@ -3353,12 +3353,14 @@ pub fn render_present_index(aspect_ratio: AspectRatio, lang: &DeckLang) -> Strin
   </style>
 </head>
 <body>
+  <script>__PEITHO_PRESENT_DIAGNOSTICS__</script>
   <main id="peitho-present-root"></main>
   <!-- Runtime controls include data-peitho-action="close". -->
   <script type="module">
     import * as peitho from './shell.js';
 
     function showError(message) {
+      window.__peithoDiagnostic?.('boot-failed', { message });
       const root = document.getElementById('peitho-present-root');
       root.textContent = message;
     }
@@ -3375,6 +3377,10 @@ pub fn render_present_index(aspect_ratio: AspectRatio, lang: &DeckLang) -> Strin
         window.peithoNotes = await fetchOk('notes.json').then((response) => response.json());
         const configPromise = fetchOk('present.json')
           .then((response) => response.json())
+          .then((config) => {
+            window.__peithoDiagnostic?.('config-loaded');
+            return config;
+          })
           .catch((_error) => {
             console.error("failed to load present.json; time tracker and display swap disabled");
             return null;
@@ -3386,6 +3392,7 @@ pub fn render_present_index(aspect_ratio: AspectRatio, lang: &DeckLang) -> Strin
         peitho.installSwipeNavigation({ root, window });
         peitho.installFullscreenShortcut({ window, document });
         const shell = await peitho.mountPresentShell({ root });
+        window.__peithoDiagnostic?.('mounted');
         if (shell.manifest) document.title = shell.manifest.title;
         if (typeof shell.adoptTimerState !== 'function') {
           throw new Error("shell bundle does not provide adoptTimerState; run npm run build or provide a current --shell bundle");
@@ -3438,7 +3445,10 @@ pub fn render_present_index(aspect_ratio: AspectRatio, lang: &DeckLang) -> Strin
 </body>
 </html>"#;
 
-    fill_canvas_tokens(TEMPLATE, aspect_ratio, lang)
+    fill_canvas_tokens(TEMPLATE, aspect_ratio, lang).replace(
+        "__PEITHO_PRESENT_DIAGNOSTICS__",
+        include_str!("present_diagnostics.js"),
+    )
 }
 
 pub fn render_preview_index(aspect_ratio: AspectRatio, lang: &DeckLang) -> String {
@@ -3895,12 +3905,14 @@ pub fn render_presenter_index(aspect_ratio: AspectRatio, lang: &DeckLang) -> Str
   </style>
 </head>
 <body>
+  <script>__PEITHO_PRESENT_DIAGNOSTICS__</script>
   <main id="peitho-presenter-root"></main>
   <!-- Runtime presenter controls include data-peitho-action="playpause" and data-peitho-action="close". -->
   <script type="module">
     import * as peitho from './shell.js';
 
     function showError(message) {
+      window.__peithoDiagnostic?.('boot-failed', { message });
       const root = document.getElementById('peitho-presenter-root');
       root.textContent = message;
     }
@@ -3916,6 +3928,7 @@ pub fn render_presenter_index(aspect_ratio: AspectRatio, lang: &DeckLang) -> Str
       try {
         const notes = await fetchOk('notes.json').then((response) => response.json());
         const config = await fetchOk('present.json').then((response) => response.json());
+        window.__peithoDiagnostic?.('config-loaded');
         const rehearsalAudio = config?.rehearsalAudio === true;
         if (rehearsalAudio && typeof peitho.installRehearsalAudio !== 'function') {
           throw new Error("shell bundle does not provide installRehearsalAudio; run npm run build or provide a current --shell bundle");
@@ -3927,6 +3940,7 @@ pub fn render_presenter_index(aspect_ratio: AspectRatio, lang: &DeckLang) -> Str
           rehearsalAudio,
           syncChannelFactory: peitho.serverSyncChannelFactory()
         });
+        window.__peithoDiagnostic?.('mounted');
         if (typeof peitho.installSwapShortcut === 'function') {
           peitho.installSwapShortcut(window);
         } else {
@@ -3942,7 +3956,10 @@ pub fn render_presenter_index(aspect_ratio: AspectRatio, lang: &DeckLang) -> Str
 </body>
 </html>"#;
 
-    fill_canvas_tokens(TEMPLATE, aspect_ratio, lang)
+    fill_canvas_tokens(TEMPLATE, aspect_ratio, lang).replace(
+        "__PEITHO_PRESENT_DIAGNOSTICS__",
+        include_str!("present_diagnostics.js"),
+    )
 }
 
 #[cfg(test)]
@@ -4032,6 +4049,36 @@ mod tests {
         }
 
         assert!(!html.contains("<script>\n\"use strict\";\nvar PeithoViewer ="));
+    }
+
+    #[test]
+    fn present_diagnostics_boots_before_modules_and_reports_module_stages_only_on_present_pages() {
+        for html in [
+            render_present_index(AspectRatio::Ratio16To9, &DeckLang::default()),
+            render_presenter_index(AspectRatio::Ratio16To9, &DeckLang::default()),
+        ] {
+            let body = html.split("<body>\n").nth(1).unwrap();
+            assert!(body.trim_start().starts_with("<script>"));
+            let inline = body
+                .find("window.__peithoDiagnostic =")
+                .expect("classic reporter");
+            let module = body.find("<script type=\"module\">").unwrap();
+            assert!(inline < module);
+            let module = &body[module..];
+            for event in ["config-loaded", "mounted", "boot-failed"] {
+                assert!(
+                    module.contains(&format!("__peithoDiagnostic?.('{event}'")),
+                    "missing {event}"
+                );
+            }
+            assert!(module.find("'mounted'").unwrap() > module.find("await peitho.mount").unwrap());
+        }
+        for html in [
+            render_preview_index(AspectRatio::Ratio16To9, &DeckLang::default()),
+            render_remote_index(AspectRatio::Ratio16To9),
+        ] {
+            assert!(!html.contains("__peithoDiagnostic"));
+        }
     }
 
     #[test]
