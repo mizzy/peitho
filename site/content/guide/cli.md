@@ -794,10 +794,16 @@ What becomes a picture or stays in the background:
   This includes generated footnote separators and icons before later links in
   a row. A multi-fragment `inline` slot becomes one whole-slot picture. Empty
   pseudos proven to occupy no inline space and paint nothing do not count;
-  a leading icon alone keeps its measured first-line indent. Known uncovered
-  cases can still mismatch native text: floats owned by a block ancestor outside
-  the paragraph's inline context, mid-paragraph `display: block` pseudos that
-  force a line break, and `visibility: hidden` spacer pseudos.
+  a leading icon alone keeps its measured first-line indent.
+  An ancestor's `left` or `inline-start` float in the paragraph's block
+  formatting context also makes a wrapped paragraph a picture with the same
+  note when it occupies the measured first-line gap and the displacement
+  cannot be represented as native text.
+  Known uncovered cases can still mismatch native text: right floats,
+  float pseudos not on the paragraph's ancestor path,
+  floats nested inside a box-generating sibling, an element float whose top
+  margin keeps its box below the first line, mid-paragraph `display: block`
+  pseudos that force a line break, and `visibility: hidden` spacer pseudos.
 - Content the layout's CSS hides is not exported, with a `note:` naming the
   fragment. This includes a `clip-path` whose resolved region is empty, such
   as `inset(50%)`, on the content or an ancestor. Undecidable paths stay visible.
@@ -994,9 +1000,15 @@ first paragraph starts above the fragment's box also becomes a picture with a `n
 other fragments stay editable.
 Generated separators or icons between exported glyphs likewise make the
 fragment a picture; a multi-fragment `inline` slot becomes one whole-slot
-picture. The same known uncovered cases apply: floats owned by a block ancestor
-outside the paragraph's inline context, mid-paragraph `display: block` pseudos
-that force a line break, and `visibility: hidden` spacer pseudos.
+picture. An ancestor's `left` or `inline-start` float in the paragraph's block
+formatting context also makes a wrapped paragraph a picture with the same
+note when it occupies the measured first-line gap and the displacement
+cannot be represented as native text.
+The same known uncovered cases apply: right floats,
+float pseudos not on the paragraph's ancestor path, floats nested inside a
+box-generating sibling, an element float whose top margin keeps its box below
+the first line, mid-paragraph `display: block` pseudos that force a line break,
+and `visibility: hidden` spacer pseudos.
 
 Three things stop the export with an error that names the slide and fragment:
 

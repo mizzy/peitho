@@ -351,8 +351,14 @@ What the layout does decides how much of the result is editable:
   in a row. A multi-fragment `inline` slot becomes one whole-slot picture.
   Empty pseudos proven to occupy no inline space and paint nothing do not count.
   A leading icon alone keeps the measured first-line indent.
-  Known uncovered cases can still mismatch native text: floats owned by a block
-  ancestor outside the paragraph's inline context, mid-paragraph `display: block`
+  An ancestor's `left` or `inline-start` float in the paragraph's block
+  formatting context also makes a wrapped paragraph a picture with the same
+  note when it occupies the measured first-line gap and the displacement
+  cannot be represented as native text.
+  Known uncovered cases can still mismatch native text: right floats,
+  float pseudos not on the paragraph's ancestor path,
+  floats nested inside a box-generating sibling, an element float whose top
+  margin keeps its box below the first line, mid-paragraph `display: block`
   pseudos that force a line break, and `visibility: hidden` spacer pseudos.
 - Paragraphs within one fragment, such as a list or blockquote, must stack
   vertically in source order to stay editable. Side-by-side or overlapping

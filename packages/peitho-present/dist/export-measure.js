@@ -3097,9 +3097,11 @@ var PeithoExportMeasure = (() => {
       }
       if (this.refusal) return { kind: "raster", reason: this.refusal };
       for (const [index, entry] of this.pending.entries()) {
+        const block = this.measurement.blockContainer(entry.source.element);
         entry.retainedBoxes = entry.retainedBoxes.filter((box) => {
           if (!box.pseudo) return true;
           const { element, selector } = box.pseudo;
+          if (!block.contains(element)) return true;
           return !this.pending.some((other, otherIndex) => (selector === "::before" ? otherIndex < index : otherIndex > index) && other.textGlyphs.some((rect2) => rect2.width > GEOMETRY_TOLERANCE_PX && rect2.height > 0) && other.source.nodes.some((node) => element.contains(node)));
         });
       }
@@ -3251,9 +3253,41 @@ var PeithoExportMeasure = (() => {
         }
       };
       const ancestors = [];
+      let withinParagraph = true;
+      let sameContext = true;
+      const flexGrid = ["flex", "inline-flex", "grid", "inline-grid"];
+      const floatAncestors = [];
+      const floatingChildren = (parent) => {
+        for (const child of parent.children) {
+          if (child.contains(source.element) || this.source.roots.some((root) => root.contains(child))) continue;
+          const style2 = this.measurement.style(child);
+          if (style2.display === "none") continue;
+          if (style2.display === "contents") {
+            floatingChildren(child);
+            continue;
+          }
+          if (!["left", "inline-start"].includes(style2.cssFloat) || ["absolute", "fixed"].includes(style2.position)) continue;
+          const rects2 = Array.from(child.getClientRects());
+          if (rects2.length) retainedBoxes.push({ position: 0, rects: rects2, element: child });
+        }
+      };
       for (let element = source.element; element; element = element.parentElement) {
-        ancestors.push(element);
-        if (element === boundary) break;
+        const css = this.measurement.style(element);
+        if (withinParagraph) ancestors.push(element);
+        else {
+          if (flexGrid.includes(css.display)) break;
+          floatAncestors.push(element);
+          if (css.display !== "contents") {
+            for (const ancestor of floatAncestors) {
+              if (["left", "inline-start"].includes(this.measurement.pseudoStyle(ancestor, "::before").cssFloat)) generated(ancestor, "::before");
+              floatingChildren(ancestor);
+            }
+            floatAncestors.length = 0;
+          }
+        }
+        if (css.display !== "contents" && (!!css.cssFloat && css.cssFloat !== "none" || ["absolute", "fixed"].includes(css.position) || [css.overflowX, css.overflowY].some((value) => value && !["visible", "clip"].includes(value)) || /(?:^|\s)flow-root(?:\s|$)/.test(css.display) || css.display.startsWith("table") || ["inline-block", "inline-table", ...flexGrid].includes(css.display) || /(?:^|\s)(?:layout|paint|strict|content)(?:\s|$)/.test(css.contain) || css.containerType && css.containerType !== "normal" || css.contentVisibility && css.contentVisibility !== "visible" || css.columnSpan === "all" || css.columnCount && css.columnCount !== "auto" || css.columnWidth && css.columnWidth !== "auto")) sameContext = false;
+        if (element === boundary) withinParagraph = false;
+        if (element.matches("section.peitho-slide") || !withinParagraph && !sameContext) break;
       }
       const retain = (node, position) => {
         if (node.nodeType !== Node.TEXT_NODE && !(node instanceof Element)) return;

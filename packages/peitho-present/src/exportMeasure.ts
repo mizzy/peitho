@@ -210,6 +210,19 @@
  *   not count. Rect-less pseudos use DOM position regardless of wrapping, except
  *   provably empty, unpainted inline pseudos. Existing reasons take precedence;
  *   #810 still sees the same boxes, including sibling embedded elements.
+ *   Ancestors in the paragraph's block formatting context add their ::before
+ *   pseudos and floated element children outside this fragment to the same
+ *   line-start boxes; only computed left/inline-start floats are collected.
+ *   Element floats use layout rects even when hidden and must occupy the first
+ *   line's gap. Child collection descends only through contents wrappers;
+ *   contents ancestors contribute after their next box-generating ancestor
+ *   rules out flex/grid items. Independent contexts, including overflow-x/y
+ *   other than visible/clip, flow-root display tokens and table displays, stop
+ *   collection; contents creates no boundary.
+ *   #810 alone decides native indentation or raster fallback;
+ *   #904 is unchanged. A collected rect-less ancestor pseudo explains any
+ *   unrepresentable first-line gap, even below the float, yielding a correctly
+ *   placed picture. Right floats remain uncovered.
  *   An unrepresentable gap makes the whole slot one picture. Generated content
  *   participates only in inline flow (including display:contents) or as a float. Before
  *   pseudos can occupy the first line's start; after pseudos can occupy the last
@@ -1277,7 +1290,7 @@ class Measurement {
     this.fragmentClipsText ||= paint?.clipText ?? false;
   }
 
-  private pseudoStyle(element: Element, selector: string): CSSStyleDeclaration {
+  pseudoStyle(element: Element, selector: string): CSSStyleDeclaration {
     let entries = this.pseudoStyles.get(element);
     if (!entries) this.pseudoStyles.set(element, entries = new Map());
     let style = entries.get(selector);
@@ -2713,9 +2726,13 @@ class TextMeasurement {
     // Only a container's first/last exported segment owns its boundary pseudo.
     // Use captured glyphs: even preserved spaces in a nested code block count.
     for (const [index, entry] of this.pending.entries()) {
+      const block = this.measurement.blockContainer(entry.source.element);
       entry.retainedBoxes = entry.retainedBoxes.filter(box => {
         if (!box.pseudo) return true;
         const { element, selector } = box.pseudo;
+        // A float above this block can border each paragraph. Only pseudos
+        // inside the paragraph's own block belong to its first/last segment.
+        if (!block.contains(element)) return true;
         return !this.pending.some((other, otherIndex) => (selector === "::before" ? otherIndex < index : otherIndex > index)
           && other.textGlyphs.some(rect => rect.width > GEOMETRY_TOLERANCE_PX && rect.height > 0)
           && other.source.nodes.some(node => element.contains(node)));
@@ -2895,9 +2912,57 @@ class TextMeasurement {
       }
     };
     const ancestors: Element[] = [];
+    let withinParagraph = true;
+    let sameContext = true;
+    const flexGrid = ["flex", "inline-flex", "grid", "inline-grid"];
+    const floatAncestors: Element[] = [];
+    const floatingChildren = (parent: Element): void => {
+      for (const child of parent.children) {
+        if (child.contains(source.element) || this.source.roots.some(root => root.contains(child))) continue;
+        const style = this.measurement.style(child);
+        if (style.display === "none") continue;
+        if (style.display === "contents") {
+          floatingChildren(child);
+          continue;
+        }
+        if (!["left", "inline-start"].includes(style.cssFloat) || ["absolute", "fixed"].includes(style.position)) continue;
+        // Hidden floats still shorten lines; these are layout rects, not paint.
+        const rects = Array.from(child.getClientRects());
+        if (rects.length) retainedBoxes.push({ position: 0, rects, element: child });
+      }
+    };
+    // Preserve #810's inline collection, then extend this same walk only
+    // within the block formatting context. New boxes precede every glyph.
     for (let element: Element | null = source.element; element; element = element.parentElement) {
-      ancestors.push(element);
-      if (element === boundary) break;
+      const css = this.measurement.style(element);
+      if (withinParagraph) ancestors.push(element);
+      else {
+        // This parent makes the path below it a flex/grid item, and its
+        // children do not participate in float layout.
+        if (flexGrid.includes(css.display)) break;
+        floatAncestors.push(element);
+        // Contents has no box: defer its floats until their formatting parent
+        // is known, so a flex/grid parent can discard every pending contributor.
+        if (css.display !== "contents") {
+          for (const ancestor of floatAncestors) {
+            if (["left", "inline-start"].includes(this.measurement.pseudoStyle(ancestor, "::before").cssFloat)) generated(ancestor, "::before");
+            floatingChildren(ancestor);
+          }
+          floatAncestors.length = 0;
+        }
+      }
+      if (css.display !== "contents" && (
+        (!!css.cssFloat && css.cssFloat !== "none") || ["absolute", "fixed"].includes(css.position)
+        || [css.overflowX, css.overflowY].some(value => value && !["visible", "clip"].includes(value))
+        || /(?:^|\s)flow-root(?:\s|$)/.test(css.display) || css.display.startsWith("table")
+        || ["inline-block", "inline-table", ...flexGrid].includes(css.display)
+        || /(?:^|\s)(?:layout|paint|strict|content)(?:\s|$)/.test(css.contain)
+        || (css.containerType && css.containerType !== "normal")
+        || (css.contentVisibility && css.contentVisibility !== "visible") || css.columnSpan === "all"
+        || (css.columnCount && css.columnCount !== "auto") || (css.columnWidth && css.columnWidth !== "auto")
+      )) sameContext = false;
+      if (element === boundary) withinParagraph = false;
+      if (element.matches("section.peitho-slide") || (!withinParagraph && !sameContext)) break;
     }
     const retain = (node: Node, position: number): void => {
       if (node.nodeType !== Node.TEXT_NODE && !(node instanceof Element)) return;
