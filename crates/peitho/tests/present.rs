@@ -67,6 +67,7 @@ fn present_no_serve_writes_clean_present_cache() {
 
     let cache = dir.path().join(".peitho/present-cache");
     assert!(!stale.exists());
+    assert!(!dir.path().join(".peitho/logs").exists());
     assert!(cache.join("present.html").exists());
     assert!(cache.join("remote.html").exists());
     assert!(cache.join("shell.js").exists());
@@ -873,11 +874,44 @@ fn present_no_open_server_prints_assigned_url() {
     let line = serving_rx
         .recv_timeout(PRESENT_SERVER_STARTUP_TIMEOUT)
         .expect("present server did not print serving URL within 30 seconds");
-    child.kill().unwrap();
-    child.wait().unwrap();
+    let url = line.split("serving presentation at ").nth(1).unwrap();
+    let addr: SocketAddr = url
+        .strip_prefix("http://")
+        .unwrap()
+        .split('/')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(post_sync(addr, r#"{"close":true}"#).contains("200 OK"));
+    assert!(child.wait().unwrap().success());
     reader.join().unwrap();
     let lines = lines_rx.recv().unwrap();
 
+    let logs = dir.path().join(".peitho/logs");
+    let path = fs::read_dir(&logs)
+        .expect("serving always opens a diagnostic log")
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let raw = fs::read_to_string(path).unwrap();
+    let events: Vec<serde_json::Value> = raw
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events[0]["event"], "session-start");
+    assert_eq!(events[0]["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(events[0]["os"], std::env::consts::OS);
+    assert_eq!(events[0]["flags"]["noOpen"], true);
+    assert!(events[0]["flags"].get("noServe").is_none());
+    assert_eq!(events[0]["flags"]["port"], addr.port());
+    assert_eq!(events[0]["slideCount"], 1);
+    assert_eq!(events.last().unwrap()["event"], "session-end");
+    assert_eq!(events.last().unwrap()["ok"], true);
+    assert!(!raw.contains(&fixture.deck.to_string_lossy().to_string()));
+    assert!(!raw.contains("Architecture Overview"));
+    assert!(!raw.contains(".peitho/present-cache"));
     assert!(line.contains("http://127.0.0.1:"));
     assert!(line.contains("/present.html"));
     let serving_index = lines

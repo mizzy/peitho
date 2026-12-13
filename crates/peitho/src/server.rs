@@ -25,17 +25,58 @@ use serde_json::Value;
 use tiny_http::{Header, Method, Response, Server, StatusCode};
 
 use crate::labels::LabelStyle;
+use crate::present_log::PresentLog;
 use bodyless_get::BodylessGet;
 
+// Carry response evidence with the request through both GET threads and ordered controls.
+struct ResponseRequest {
+    request: tiny_http::Request,
+    diagnostic: Option<RequestDiagnostic>,
+}
+
+struct RequestDiagnostic {
+    log: PresentLog,
+    started: Instant,
+    sync: Option<(Value, u64)>,
+}
+
+impl ResponseRequest {
+    fn new(request: tiny_http::Request, log: Option<PresentLog>) -> Self {
+        Self {
+            request,
+            diagnostic: log.map(|log| RequestDiagnostic {
+                log,
+                started: Instant::now(),
+                sync: None,
+            }),
+        }
+    }
+}
+
+impl std::ops::Deref for ResponseRequest {
+    type Target = tiny_http::Request;
+    fn deref(&self) -> &Self::Target {
+        &self.request
+    }
+}
+
+impl std::ops::DerefMut for ResponseRequest {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.request
+    }
+}
+
 mod bodyless_get {
-    pub(super) struct BodylessGet(tiny_http::Request);
+    use super::ResponseRequest;
+
+    pub(super) struct BodylessGet(ResponseRequest);
 
     impl BodylessGet {
         #[allow(
             clippy::result_large_err,
             reason = "Classification transfers the owned request on either path without allocating"
         )]
-        pub(super) fn classify(request: tiny_http::Request) -> Result<Self, tiny_http::Request> {
+        pub(super) fn classify(request: ResponseRequest) -> Result<Self, ResponseRequest> {
             if super::is_bodyless_get(&request) {
                 Ok(Self(request))
             } else {
@@ -43,7 +84,7 @@ mod bodyless_get {
             }
         }
 
-        pub(super) fn into_request(self) -> tiny_http::Request {
+        pub(super) fn into_request(self) -> ResponseRequest {
             self.0
         }
 
@@ -607,6 +648,7 @@ pub struct PresentServer {
     root: Arc<RwLock<PathBuf>>,
     default_document: String,
     serve_remote_assets: bool,
+    present_log: Option<PresentLog>,
     rehearsal_sink: Option<Arc<RehearsalSink>>,
     deck_writer: Option<Arc<Mutex<Box<dyn DeckWriter>>>>,
     server: Arc<Server>,
@@ -1061,6 +1103,7 @@ impl PresentServer {
             root: Arc::new(RwLock::new(root)),
             default_document: default_document.to_owned(),
             serve_remote_assets,
+            present_log: None,
             rehearsal_sink: None,
             deck_writer: None,
             server: server.clone(),
@@ -1072,6 +1115,11 @@ impl PresentServer {
 
     pub fn with_rehearsal_sink(mut self, sink: RehearsalSink) -> Self {
         self.rehearsal_sink = Some(Arc::new(sink));
+        self
+    }
+
+    pub fn with_present_log(mut self, log: PresentLog) -> Self {
+        self.present_log = Some(log);
         self
     }
 
@@ -1169,7 +1217,7 @@ impl PresentServer {
 
     pub fn handle_one(&self) {
         if let Some(request) = self.server.incoming_requests().next() {
-            match BodylessGet::classify(request) {
+            match BodylessGet::classify(ResponseRequest::new(request, self.present_log.clone())) {
                 Ok(request) => self.respond_get_response(request),
                 Err(request) => {
                     // The single-request test seam must not stop listeners on Close.
@@ -1216,7 +1264,7 @@ impl PresentServer {
     fn serve_listener(&self, server: Arc<Server>, controls: mpsc::Sender<ControlRequest>) {
         for request in server.incoming_requests() {
             // Classify only: even a bodyless response can wait on a pipelined writer.
-            match BodylessGet::classify(request) {
+            match BodylessGet::classify(ResponseRequest::new(request, self.present_log.clone())) {
                 Ok(request) => {
                     // ponytail: GET workers are unbounded, and non-Range static responses
                     // read whole files. Use a small pool/semaphore if LAN clients make it matter.
@@ -1234,7 +1282,7 @@ impl PresentServer {
         }
     }
 
-    fn respond_control(&self, request: tiny_http::Request, shutdown: ShutdownHandle) {
+    fn respond_control(&self, request: ResponseRequest, shutdown: ShutdownHandle) {
         if request.method() == &Method::Get {
             send_response(
                 request,
@@ -1245,6 +1293,10 @@ impl PresentServer {
         }
         let path = request.url().split('?').next().unwrap_or(request.url());
         match (request.method(), path) {
+            (&Method::Post, "/diagnostics") => {
+                self.respond_diagnostics_post(request);
+                return;
+            }
             (&Method::Post, "/sync") => {
                 self.respond_sync_post(request, shutdown);
                 return;
@@ -1334,7 +1386,30 @@ impl PresentServer {
         }
     }
 
-    fn respond_sync_post(&self, mut request: tiny_http::Request, shutdown: ShutdownHandle) {
+    fn respond_diagnostics_post(&self, mut request: ResponseRequest) {
+        let Some(log) = &self.present_log else {
+            send_response(request, Response::empty(StatusCode(404)));
+            return;
+        };
+        const MAX_BODY: u64 = 16 * 1024;
+        let mut body = Vec::new();
+        let parsed = request
+            .as_reader()
+            .take(MAX_BODY + 1)
+            .read_to_end(&mut body)
+            .ok()
+            .filter(|_| body.len() <= MAX_BODY as usize)
+            .and_then(|_| serde_json::from_slice::<Value>(&body).ok())
+            .filter(Value::is_object);
+        let Some(client) = parsed else {
+            send_response(request, Response::empty(StatusCode(400)));
+            return;
+        };
+        log.event("client", serde_json::json!({"client": client}));
+        send_response(request, Response::empty(StatusCode(204)));
+    }
+
+    fn respond_sync_post(&self, mut request: ResponseRequest, shutdown: ShutdownHandle) {
         let mut body = String::new();
         if request.as_reader().read_to_string(&mut body).is_err() {
             send_response(
@@ -1358,6 +1433,9 @@ impl PresentServer {
             return;
         }
         let seq = self.sync.broadcast_sync_message(&message);
+        if let Some(diagnostic) = request.diagnostic.as_mut() {
+            diagnostic.sync = Some((serde_json::json!(message), seq));
+        }
         send_json_response(request, sync_post_response_body(seq));
         if matches!(message, SyncMessage::Close(_)) {
             shutdown.start();
@@ -1388,7 +1466,7 @@ impl PresentServer {
         }
     }
 
-    fn respond_pointer_post(&self, mut request: tiny_http::Request) {
+    fn respond_pointer_post(&self, mut request: ResponseRequest) {
         let mut body = String::new();
         if request.as_reader().read_to_string(&mut body).is_err() {
             send_response(
@@ -1409,7 +1487,7 @@ impl PresentServer {
         send_json_response(request, pointer_post_response_body(seq));
     }
 
-    fn respond_rehearsal_post(&self, mut request: tiny_http::Request) {
+    fn respond_rehearsal_post(&self, mut request: ResponseRequest) {
         let mut body = String::new();
         if request.as_reader().read_to_string(&mut body).is_err() {
             send_response(
@@ -1422,7 +1500,7 @@ impl PresentServer {
         send_rehearsal_outcome(request, outcome);
     }
 
-    fn respond_rehearsal_audio_post(&self, mut request: tiny_http::Request) {
+    fn respond_rehearsal_audio_post(&self, mut request: ResponseRequest) {
         let url = request.url().to_owned();
         let content_type = request
             .headers()
@@ -1453,7 +1531,7 @@ impl PresentServer {
         send_rehearsal_outcome(request, outcome);
     }
 
-    fn respond_deck_write_post(&self, mut request: tiny_http::Request, route: DeckWriteRoute) {
+    fn respond_deck_write_post(&self, mut request: ResponseRequest, route: DeckWriteRoute) {
         let Some(writer) = self.deck_writer.as_ref() else {
             send_response(
                 request,
@@ -1552,7 +1630,7 @@ impl PresentServer {
     }
 }
 
-fn is_bodyless_get(request: &tiny_http::Request) -> bool {
+fn is_bodyless_get(request: &ResponseRequest) -> bool {
     // Classify without reading a body. None can also mean Transfer-Encoding, so
     // check framing headers instead of treating every unknown length as empty.
     if request.method() != &Method::Get {
@@ -1580,7 +1658,7 @@ fn is_bodyless_get(request: &tiny_http::Request) -> bool {
     }
 }
 
-fn deck_write_request_has_json_content_type(request: &tiny_http::Request) -> bool {
+fn deck_write_request_has_json_content_type(request: &ResponseRequest) -> bool {
     request.headers().iter().any(|header| {
         header.field.equiv("Content-Type")
             && header
@@ -1613,7 +1691,7 @@ fn shutdown_grace(has_rehearsal_sink: bool) -> Duration {
     Duration::from_millis(millis)
 }
 
-type ControlRequest = (tiny_http::Request, ShutdownHandle);
+type ControlRequest = (ResponseRequest, ShutdownHandle);
 
 struct ShutdownHandle {
     listeners: Arc<Mutex<Vec<Arc<Server>>>>,
@@ -2540,15 +2618,15 @@ fn server_clock_ms() -> u64 {
     u64::try_from(duration.as_millis()).expect("monotonic milliseconds fit in u64")
 }
 
-fn send_json_response(request: tiny_http::Request, body: String) {
+fn send_json_response(request: ResponseRequest, body: String) {
     send_json_response_with_status(request, 200, body);
 }
 
-fn send_json_response_with_status(request: tiny_http::Request, status: u16, body: String) {
+fn send_json_response_with_status(request: ResponseRequest, status: u16, body: String) {
     send_bytes_response(request, status, JSON_CONTENT_TYPE, body.as_bytes());
 }
 
-fn respond_deck_write_result(request: tiny_http::Request, result: Result<String, DeckWriteError>) {
+fn respond_deck_write_result(request: ResponseRequest, result: Result<String, DeckWriteError>) {
     match result {
         Ok(body) => send_json_response(request, body),
         Err(err) => {
@@ -2572,7 +2650,7 @@ fn respond_deck_write_result(request: tiny_http::Request, result: Result<String,
     }
 }
 
-fn send_rehearsal_outcome(request: tiny_http::Request, outcome: RehearsalPostOutcome) {
+fn send_rehearsal_outcome(request: ResponseRequest, outcome: RehearsalPostOutcome) {
     if outcome.json {
         send_json_response_with_status(request, outcome.status, outcome.body);
     } else {
@@ -2596,7 +2674,7 @@ fn send_remote_icon_response(request: BodylessGet) {
     send_bytes_response(request.into_request(), 200, "image/png", REMOTE_ICON_PNG);
 }
 
-fn send_bytes_response(request: tiny_http::Request, status: u16, content_type: &str, body: &[u8]) {
+fn send_bytes_response(request: ResponseRequest, status: u16, content_type: &str, body: &[u8]) {
     let Ok(header) = Header::from_bytes("Content-Type", content_type) else {
         eprintln!("warning: failed to build Content-Type header");
         return;
@@ -2609,12 +2687,63 @@ fn send_bytes_response(request: tiny_http::Request, status: u16, content_type: &
     );
 }
 
-fn send_response<R>(request: tiny_http::Request, response: Response<R>)
+fn diagnostic_path(path: &str) -> &str {
+    if path.starts_with("/slides/") {
+        "slides/*"
+    } else if path.starts_with("/assets/") {
+        "assets/*"
+    } else {
+        path
+    }
+}
+
+fn send_response<R>(request: ResponseRequest, response: Response<R>)
 where
     R: Read + Send + 'static,
 {
-    if let Err(err) = request.respond(response) {
+    let status = response.status_code().0;
+    let fields = request.diagnostic.as_ref().map(|diagnostic| {
+        let path = request.url().split('?').next().unwrap_or(request.url());
+        let path = diagnostic_path(path);
+        let mut fields = serde_json::json!({
+            "method": request.method().as_str(), "path": path, "status": status
+        });
+        if let Some(referer) = request
+            .headers()
+            .iter()
+            .find(|header| header.field.equiv("Referer"))
+            .and_then(|header| url::Url::parse(header.value.as_str()).ok())
+        {
+            fields["from"] = serde_json::json!(diagnostic_path(referer.path()));
+        }
+        if request.method() == &Method::Get && path == "/sync" {
+            match sync_get(request.url()) {
+                Some(SyncGet::Handshake) => {
+                    fields["handshake"] = Value::Bool(true);
+                }
+                Some(SyncGet::Poll(seq)) => {
+                    fields["handshake"] = Value::Bool(false);
+                    fields["seq"] = Value::from(seq);
+                }
+                None => {}
+            }
+        }
+        if let Some((body, seq)) = &diagnostic.sync {
+            fields["body"] = body.clone();
+            fields["seq"] = Value::from(*seq);
+        }
+        fields
+    });
+    if let Err(err) = request.request.respond(response) {
         eprintln!("warning: failed to send present server response: {err}");
+    }
+    if let (Some(diagnostic), Some(mut fields)) = (request.diagnostic, fields) {
+        if fields["path"] != "/pointer"
+            && !(fields["method"] == "POST" && fields["path"] == "/diagnostics" && status == 204)
+        {
+            fields["durationMs"] = Value::from(diagnostic.started.elapsed().as_millis() as u64);
+            diagnostic.log.event("request", fields);
+        }
     }
 }
 
@@ -2628,6 +2757,213 @@ mod tests {
         sync::atomic::AtomicUsize,
         time::Duration,
     };
+
+    #[test]
+    fn diagnostics_route_requires_a_log_and_a_bounded_json_object() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = PresentServer::bind(dir.path().into(), 0, "present.html").unwrap();
+        assert_eq!(
+            http_request(&plain, "POST", "/diagnostics", "{}").status,
+            404
+        );
+        let logs = dir.path().join("logs");
+        let logged = plain.with_present_log(crate::present_log::PresentLog::open(&logs));
+        assert_eq!(
+            http_request(
+                &logged,
+                "POST",
+                "/diagnostics",
+                r#"{"event":"boot","page":"/presenter"}"#
+            )
+            .status,
+            204
+        );
+        for body in [
+            "[]".to_owned(),
+            "null".into(),
+            "invalid".into(),
+            format!(r#"{{"event":"{}"}}"#, "x".repeat(16 * 1024)),
+        ] {
+            assert_eq!(
+                http_request(&logged, "POST", "/diagnostics", &body).status,
+                400
+            );
+        }
+        assert_eq!(
+            chunked_http_request_with_content_type(
+                &logged,
+                "POST",
+                "/diagnostics",
+                format!(r#"{{"event":"{}"}}"#, "x".repeat(16 * 1024)).as_bytes(),
+                "application/json"
+            )
+            .status,
+            400
+        );
+        let events = diagnostic_events(&logs);
+        let clients: Vec<_> = events
+            .iter()
+            .filter(|event| event["event"] == "client")
+            .collect();
+        assert_eq!(clients.len(), 1);
+        assert_eq!(
+            clients[0]["client"],
+            serde_json::json!({"event":"boot","page":"/presenter"})
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["event"] == "request")
+                .count(),
+            5
+        );
+        assert!(events
+            .iter()
+            .filter(|event| event["event"] == "request")
+            .all(|event| event["method"] == "POST"
+                && event["path"] == "/diagnostics"
+                && event["status"] == 400));
+    }
+
+    #[test]
+    fn response_seam_records_status_paths_sync_state_and_omits_pointer_and_content() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("present.html"), "private slide text").unwrap();
+        fs::create_dir(dir.path().join("slides")).unwrap();
+        fs::write(
+            dir.path().join("slides/secret-heading.html"),
+            "private slide text",
+        )
+        .unwrap();
+        let logs = dir.path().join("logs");
+        let server = PresentServer::bind(dir.path().into(), 0, "present.html")
+            .unwrap()
+            .with_present_log(crate::present_log::PresentLog::open(&logs));
+        assert_eq!(http_request(&server, "GET", "/", "").status, 200);
+        assert_eq!(
+            http_request(
+                &server,
+                "GET",
+                "/slides/secret-heading.html?private-query",
+                ""
+            )
+            .status,
+            200
+        );
+        assert_eq!(
+            http_request(&server, "GET", "/assets/private-image.png", "").status,
+            404
+        );
+        assert_eq!(http_request(&server, "GET", "/sync", "").status, 200);
+        assert_eq!(
+            http_request(&server, "POST", "/sync", r#"{"swapped":true}"#).status,
+            200
+        );
+        assert_eq!(http_request(&server, "GET", "/sync?seq=0", "").status, 200);
+        assert_eq!(
+            http_request(&server, "POST", "/sync", r#"{"index":2,"step":1}"#).status,
+            200
+        );
+        assert_eq!(
+            http_request(&server, "POST", "/sync", "private-invalid-body").status,
+            400
+        );
+        assert_eq!(
+            http_request(&server, "POST", "/pointer", r#"{"up":true}"#).status,
+            200
+        );
+        assert_eq!(http_request(&server, "GET", "/pointer", "").status, 200);
+        assert_eq!(
+            http_request(&server, "PUT", "/unknown", "private notes").status,
+            405
+        );
+        assert_eq!(http_request(&server, "GET", "/", "body-framed").status, 400);
+        let events = diagnostic_events(&logs);
+        assert_eq!(events.len(), 10);
+        assert!(events
+            .iter()
+            .all(|event| event["event"] == "request" && event["durationMs"].is_number()));
+        assert_eq!(events[1]["path"], "slides/*");
+        assert_eq!(events[2]["path"], "assets/*");
+        assert_eq!(events[2]["status"], 404);
+        assert_eq!(events[3]["handshake"], true);
+        assert_eq!(events[4]["body"], serde_json::json!({"swapped":true}));
+        assert_eq!(events[4]["seq"], 1);
+        assert_eq!(events[5]["handshake"], false);
+        assert_eq!(events[5]["seq"], 0);
+        assert_eq!(events[6]["body"], serde_json::json!({"index":2,"step":1}));
+        assert_eq!(events[6]["seq"], 2);
+        assert!(events[7].get("body").is_none());
+        let serialized = serde_json::to_string(&events).unwrap();
+        for private in [
+            "secret-heading",
+            "private-image",
+            "private-query",
+            "private slide text",
+            "private notes",
+            "private-invalid-body",
+            "/pointer",
+        ] {
+            assert!(!serialized.contains(private), "leaked {private}");
+        }
+    }
+
+    #[test]
+    fn request_log_attributes_only_the_masked_referer_path_when_valid() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join("logs");
+        let server = PresentServer::bind(dir.path().into(), 0, "present.html")
+            .unwrap()
+            .with_present_log(PresentLog::open(&logs));
+        let cases = [
+            (
+                Some("http://localhost:1234/presenter-swapped?x=private#y"),
+                Some("/presenter-swapped"),
+            ),
+            (None, None),
+            (Some("not a URL"), None),
+            (
+                Some("http://localhost:1234/slides/private-heading.html?x=private#y"),
+                Some("slides/*"),
+            ),
+            (
+                Some("http://localhost:1234/assets/private-image.png?x=private#y"),
+                Some("assets/*"),
+            ),
+        ];
+        for (referer, _) in cases {
+            let headers: Vec<_> = referer
+                .map(|value| vec![("Referer", value)])
+                .unwrap_or_default();
+            assert_eq!(
+                http_request_with_headers(&server, "GET", "/sync", "", &headers).status,
+                200
+            );
+        }
+        let events = diagnostic_events(&logs);
+        assert_eq!(events.len(), cases.len());
+        for (event, (_, expected)) in events.iter().zip(cases) {
+            assert_eq!(event["event"], "request");
+            assert_eq!(event["path"], "/sync");
+            match expected {
+                Some(path) => assert_eq!(event["from"], path),
+                None => assert!(event.get("from").is_none()),
+            }
+        }
+        let serialized = serde_json::to_string(&events).unwrap();
+        for private in ["private", "localhost:1234", "http://", "#y", "not a URL"] {
+            assert!(!serialized.contains(private), "leaked {private}");
+        }
+    }
+
+    fn diagnostic_events(dir: &Path) -> Vec<Value> {
+        let file = fs::read_dir(dir).unwrap().next().unwrap().unwrap().path();
+        fs::read_to_string(file)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     enum RecordedDeckWrite {
@@ -2969,7 +3305,7 @@ mod tests {
             .with_header(Header::from_bytes("Content-Length", "0").unwrap())
             .into();
 
-        assert!(BodylessGet::classify(request).is_ok());
+        assert!(BodylessGet::classify(ResponseRequest::new(request, None)).is_ok());
     }
 
     #[test]
@@ -2986,7 +3322,7 @@ mod tests {
                 .into();
 
             assert!(
-                BodylessGet::classify(request).is_err(),
+                BodylessGet::classify(ResponseRequest::new(request, None)).is_err(),
                 "{method} must use the worker"
             );
         }
@@ -3033,7 +3369,7 @@ mod tests {
             ),
         ] {
             assert!(
-                BodylessGet::classify(test_request.into()).is_err(),
+                BodylessGet::classify(ResponseRequest::new(test_request.into(), None)).is_err(),
                 "{name} must use the worker"
             );
         }
@@ -3308,7 +3644,7 @@ mod tests {
                 .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "first POST headers"))?;
             controls
                 .send((
-                    request,
+                    ResponseRequest::new(request, None),
                     ShutdownHandle::new(server.listeners.clone(), server.shutdown_grace()),
                 ))
                 .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "control worker stopped"))?;
@@ -3324,7 +3660,7 @@ mod tests {
                 .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "second POST headers"))?;
             controls
                 .send((
-                    request,
+                    ResponseRequest::new(request, None),
                     ShutdownHandle::new(server.listeners.clone(), server.shutdown_grace()),
                 ))
                 .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "control worker stopped"))?;

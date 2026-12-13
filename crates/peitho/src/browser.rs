@@ -8,6 +8,8 @@ use std::{
 use crate::cdp;
 use crate::displays::{self, PresentationLayout, SavedWindowBounds, WindowPlacement};
 use crate::labels::LabelStyle;
+use crate::present_log::PresentLog;
+use serde_json::{json, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrowserPlatform {
@@ -465,12 +467,15 @@ fn presenter_mode(
 pub fn plan_browser_with_request(
     request: BrowserOpenRequest<'_>,
     presenter_windowed: bool,
+    log: &PresentLog,
 ) -> BrowserPlan {
     let mut env = current_environment();
-    env.layout = displays::detect_presentation_layout(presenter_mode(
-        presenter_windowed,
-        env.chrome_profiles.as_ref(),
-    ));
+    let mode = presenter_mode(presenter_windowed, env.chrome_profiles.as_ref());
+    let detected = displays::detect_displays();
+    env.layout = detected
+        .as_ref()
+        .ok()
+        .and_then(|displays| displays::plan_presentation_layout(displays, mode));
     if !prepare_profile_dirs(env.chrome_profiles.as_ref()) {
         env.chrome_profiles = None;
     }
@@ -478,10 +483,44 @@ pub fn plan_browser_with_request(
         terminate_stale_profile_instances(profiles);
     }
 
-    plan_browser(&request, &env)
+    let plan = plan_browser(&request, &env);
+    let saved = match mode {
+        displays::PresenterMode::Windowed { saved } => saved,
+        displays::PresenterMode::Fullscreen => None,
+    };
+    record_display_plan(log, &detected, env.layout, saved, &plan);
+    plan
 }
 
-pub fn open_browser_plan(plan: BrowserPlan) {
+fn record_display_plan(
+    log: &PresentLog,
+    detected: &Result<Vec<displays::ChromeDisplay>, String>,
+    layout: Option<PresentationLayout>,
+    saved: Option<SavedWindowBounds>,
+    plan: &BrowserPlan,
+) {
+    let windows: Vec<_> =
+        plan.commands
+            .iter()
+            .map(|command| {
+                let placement = layout
+                    .filter(|_| plan.opens_presenter)
+                    .map(|layout| match command.role {
+                        WindowRole::Slides => layout.slides,
+                        WindowRole::Presenter => layout.presenter,
+                    });
+                json!({
+                    "role": command.role.label(), "placement": placement,
+                    "fullscreen": command.fullscreen.is_some(),
+                    "cdpPosition": command.fullscreen.as_ref().and_then(|target| target.position),
+                    "saved": saved.filter(|_| placement == Some(WindowPlacement::Restored))
+                })
+            })
+            .collect();
+    log.event("displays", json!({"displays": detected.as_ref().ok(), "error": detected.as_ref().err(), "windows": windows}));
+}
+
+pub fn open_browser_plan(plan: BrowserPlan, log: PresentLog) {
     if plan.commands.is_empty() {
         eprintln!(
             "{}browser auto-open is not supported on this platform",
@@ -497,6 +536,10 @@ pub fn open_browser_plan(plan: BrowserPlan) {
             let _ = std::fs::remove_file(fullscreen.profile.join(cdp::DEVTOOLS_PORT_FILE));
         }
         if let Err(err) = Command::new(&command.program).args(&command.args).spawn() {
+            log.event(
+                "browser-spawn",
+                json!({"role": command.role.label(), "ok": false, "error": err.to_string()}),
+            );
             eprintln!(
                 "{}failed to open browser with {}: {err}",
                 LabelStyle::for_stderr().warning(),
@@ -504,6 +547,10 @@ pub fn open_browser_plan(plan: BrowserPlan) {
             );
             continue;
         }
+        log.event(
+            "browser-spawn",
+            json!({"role": command.role.label(), "ok": true}),
+        );
         if let Some(fullscreen) = command.fullscreen {
             fullscreens.push((command.role, fullscreen));
         }
@@ -516,7 +563,14 @@ pub fn open_browser_plan(plan: BrowserPlan) {
     // the main thread so the server starts serving meanwhile.
     std::thread::spawn(move || {
         for (role, fullscreen) in fullscreens {
-            if let Err(err) = apply_fullscreen(&fullscreen) {
+            let mut observe = |stage: &str, mut fields: Value| {
+                fields["role"] = json!(role.label());
+                fields["stage"] = json!(stage);
+                log.event("fullscreen", fields);
+            };
+            observe("start", json!({}));
+            if let Err(err) = apply_fullscreen(&fullscreen, &mut observe) {
+                observe("failed", json!({"error": err.to_string()}));
                 eprintln!(
                     "{}failed to fullscreen the {} window: {err}",
                     LabelStyle::for_stderr().warning(),
@@ -529,12 +583,15 @@ pub fn open_browser_plan(plan: BrowserPlan) {
 
 const FULLSCREEN_TIMEOUT: Duration = Duration::from_secs(20);
 
-fn apply_fullscreen(target: &CdpFullscreen) -> miette::Result<()> {
+fn apply_fullscreen(
+    target: &CdpFullscreen,
+    observe: &mut dyn FnMut(&str, Value),
+) -> miette::Result<()> {
     let deadline = Instant::now() + FULLSCREEN_TIMEOUT;
     let port = cdp::wait_for_devtools_port(&target.profile, deadline, || Ok(()))?;
     let url = cdp::fetch_page_websocket_url(port, deadline)?;
     let mut client = cdp::CdpClient::connect(port, &url, deadline)?;
-    client.fullscreen_window(target.position, deadline)
+    client.fullscreen_window(target.position, deadline, observe)
 }
 
 #[cfg(test)]
@@ -542,6 +599,151 @@ mod tests {
     use super::*;
     use crate::displays::{PresentationLayout, WindowPlacement};
     use std::{ffi::OsString, path::PathBuf};
+
+    #[test]
+    fn display_evidence_includes_all_frames_and_planned_roles_or_detection_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = crate::present_log::PresentLog::open(dir.path());
+        let frames = displays::parse_nsscreen_json(r#"[{"x":0,"y":0,"width":1200,"height":900},{"x":1200,"y":0,"width":1600,"height":900}]"#).unwrap();
+        let layout =
+            displays::plan_presentation_layout(&frames, displays::PresenterMode::Fullscreen);
+        let env = BrowserEnvironment {
+            platform: BrowserPlatform::Linux,
+            mac_google_chrome_available: false,
+            linux_browser: Some("google-chrome".into()),
+            chrome_profiles: Some(test_profiles()),
+            layout,
+        };
+        let plan = plan_browser(
+            &BrowserOpenRequest {
+                slides_url: "http://localhost/present.html",
+                presenter_url: "http://localhost/presenter",
+                no_presenter: false,
+            },
+            &env,
+        );
+        record_display_plan(
+            &log,
+            &Ok(frames),
+            layout,
+            Some(SavedWindowBounds {
+                x: 100,
+                y: 200,
+                width: 800,
+                height: 600,
+            }),
+            &plan,
+        );
+        record_display_plan(&log, &Err("detection sentinel".into()), None, None, &plan);
+        let path = std::fs::read_dir(dir.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let raw = std::fs::read_to_string(path).unwrap();
+        let events: Vec<serde_json::Value> = raw
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(events[0]["event"], "displays");
+        assert_eq!(events[0]["displays"][0]["primary"], true);
+        assert_eq!(events[0]["displays"][1]["width"], 1600);
+        assert_eq!(
+            events[0]["windows"][0],
+            json!({
+                "role":"slides", "fullscreen":true,
+                "placement":{"mode":"fullscreen","x":1200,"y":0},
+                "cdpPosition":[1200,0], "saved":null
+            })
+        );
+        assert_eq!(events[0]["windows"][1]["role"], "presenter");
+        assert_eq!(events[1]["error"], "detection sentinel");
+        assert_eq!(events[1]["windows"][0]["cdpPosition"], json!([1200, 0]));
+        assert!(!raw.contains("user-data-dir"));
+    }
+
+    #[test]
+    fn restored_window_evidence_records_saved_bounds_without_derived_geometry() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = PresentLog::open(dir.path());
+        let saved = SavedWindowBounds {
+            x: 100,
+            y: 200,
+            width: 800,
+            height: 600,
+        };
+        let layout = PresentationLayout {
+            slides: WindowPlacement::Windowed {
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 480,
+            },
+            presenter: WindowPlacement::Restored,
+        };
+        let plan = BrowserPlan::from_commands(vec![BrowserCommand {
+            role: WindowRole::Presenter,
+            program: "google-chrome".into(),
+            args: Vec::new(),
+            fullscreen: None,
+        }]);
+        record_display_plan(&log, &Ok(Vec::new()), Some(layout), Some(saved), &plan);
+        let path = std::fs::read_dir(dir.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let raw = std::fs::read_to_string(path).unwrap();
+        let event: Value = serde_json::from_str(raw.trim()).unwrap();
+        assert_eq!(
+            event["windows"][0],
+            json!({
+                "role":"presenter", "placement":{"mode":"restored"}, "fullscreen":false,
+                "cdpPosition":null, "saved":{"x":100,"y":200,"width":800,"height":600}
+            })
+        );
+    }
+
+    #[test]
+    fn browser_spawn_reports_success_and_failure_by_role_without_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = crate::present_log::PresentLog::open(dir.path());
+        let commands = vec![
+            BrowserCommand {
+                role: WindowRole::Slides,
+                program: "true".into(),
+                args: vec!["private-heading".into()],
+                fullscreen: None,
+            },
+            BrowserCommand {
+                role: WindowRole::Presenter,
+                program: "/peitho-missing-browser".into(),
+                args: Vec::new(),
+                fullscreen: None,
+            },
+        ];
+        open_browser_plan(BrowserPlan::from_commands(commands), log);
+        let path = std::fs::read_dir(dir.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let raw = std::fs::read_to_string(path).unwrap();
+        let events: Vec<serde_json::Value> = raw
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(events[0]["event"], "browser-spawn");
+        assert_eq!(events[0]["role"], "slides");
+        assert_eq!(events[0]["ok"], true);
+        assert_eq!(events[1]["role"], "presenter");
+        assert_eq!(events[1]["ok"], false);
+        assert!(events[1]["error"].is_string());
+        assert!(!raw.contains("private-heading"));
+    }
 
     fn test_profiles() -> ChromeProfiles {
         ChromeProfiles {

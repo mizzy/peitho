@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::process::Command;
 
 pub const MACOS_DISPLAY_JXA: &str = r#"
@@ -17,7 +17,7 @@ for (let i = 0; i < screens.count; i++) {
 JSON.stringify(out);
 "#;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct ChromeDisplay {
     pub x: i32,
     pub y: i32,
@@ -30,7 +30,8 @@ pub struct ChromeDisplay {
 /// on a display and fullscreens it there; `Windowed` positions and sizes a
 /// normal window explicitly; `Restored` passes no placement flags so Chrome
 /// restores the bounds saved in the profile from the last session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "mode", rename_all = "lowercase")]
 pub enum WindowPlacement {
     Fullscreen {
         x: i32,
@@ -47,7 +48,7 @@ pub enum WindowPlacement {
 
 /// Presenter window bounds recorded by Chrome in the profile
 /// (`browser.app_window_placement`), in Chrome's top-left screen coordinates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct SavedWindowBounds {
     pub x: i32,
     pub y: i32,
@@ -196,31 +197,30 @@ pub fn plan_presentation_layout(
     }
 }
 
-pub fn layout_from_jxa_output(
-    stdout: &str,
-    presenter_mode: PresenterMode,
-) -> Option<PresentationLayout> {
-    let displays = parse_nsscreen_json(stdout).ok()?;
-    plan_presentation_layout(&displays, presenter_mode)
+pub fn detect_nsscreen_json() -> Option<String> {
+    nsscreen_json().ok()
 }
 
-pub fn detect_nsscreen_json() -> Option<String> {
+fn nsscreen_json() -> Result<String, String> {
     if !cfg!(target_os = "macos") {
-        return None;
+        return Err("display detection is only supported on macOS".into());
     }
     let output = Command::new("osascript")
         .args(["-l", "JavaScript", "-e", MACOS_DISPLAY_JXA])
         .output()
-        .ok()?;
+        .map_err(|error| error.to_string())?;
     if !output.status.success() {
-        return None;
+        return Err(format!(
+            "display detection exited {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        ));
     }
-    String::from_utf8(output.stdout).ok()
+    String::from_utf8(output.stdout).map_err(|error| error.to_string())
 }
 
-pub fn detect_presentation_layout(presenter_mode: PresenterMode) -> Option<PresentationLayout> {
-    let stdout = detect_nsscreen_json()?;
-    layout_from_jxa_output(&stdout, presenter_mode)
+pub fn detect_displays() -> Result<Vec<ChromeDisplay>, String> {
+    parse_nsscreen_json(&nsscreen_json()?).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -510,27 +510,27 @@ mod tests {
     }
 
     #[test]
-    fn layout_from_jxa_output_returns_none_for_invalid_json() {
-        assert_eq!(
-            layout_from_jxa_output("not json", PresenterMode::Fullscreen),
-            None
-        );
+    fn parsed_display_frames_reject_invalid_json() {
+        assert!(parse_nsscreen_json("not json").is_err());
     }
 
     #[test]
-    fn layout_from_jxa_output_plans_valid_two_display_json() {
+    fn parsed_display_frames_plan_two_displays() {
         let json = r#"[{"x":0,"y":0,"width":1512,"height":982},{"x":-1055,"y":316,"width":1055,"height":666}]"#;
 
         assert_eq!(
-            layout_from_jxa_output(json, PresenterMode::Fullscreen)
-                .unwrap()
-                .slides,
+            plan_presentation_layout(
+                &parse_nsscreen_json(json).unwrap(),
+                PresenterMode::Fullscreen
+            )
+            .unwrap()
+            .slides,
             WindowPlacement::Fullscreen { x: -1055, y: 0 }
         );
     }
 
     #[test]
-    fn layout_from_jxa_output_passes_presenter_mode_through() {
+    fn parsed_display_frames_preserve_presenter_mode() {
         let json = r#"[{"x":0,"y":0,"width":1512,"height":982},{"x":-1055,"y":316,"width":1055,"height":666}]"#;
         let saved = SavedWindowBounds {
             x: 200,
@@ -540,9 +540,12 @@ mod tests {
         };
 
         assert_eq!(
-            layout_from_jxa_output(json, PresenterMode::Windowed { saved: Some(saved) })
-                .unwrap()
-                .presenter,
+            plan_presentation_layout(
+                &parse_nsscreen_json(json).unwrap(),
+                PresenterMode::Windowed { saved: Some(saved) }
+            )
+            .unwrap()
+            .presenter,
             WindowPlacement::Restored
         );
     }

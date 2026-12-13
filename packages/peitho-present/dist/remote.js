@@ -1244,7 +1244,19 @@ var SWAP_ROUTES = Object.freeze({
   "/presenter-swapped": Object.freeze({ swapped: true, counterpart: "present.html" })
 });
 
+// src/diagnostics.ts
+function reportDiagnostic(event, fields = {}) {
+  try {
+    window.__peithoDiagnostic?.(event, fields);
+  } catch (_) {
+  }
+}
+
 // src/sync.ts
+function syncError(message) {
+  console.error(message);
+  reportDiagnostic("sync-error", { message });
+}
 function isRecord2(value) {
   return typeof value === "object" && value !== null;
 }
@@ -1340,7 +1352,7 @@ function serverSyncChannelFactory(options = {}) {
         onmessage?.({ data: indexReplay });
       }
       if (!skipAbsoluteState && isSwappedSyncMessage(body)) {
-        onmessage?.({ data: { swapped: body.swapped } });
+        onmessage?.({ data: { swapped: body.swapped }, diagnosticCause: options2.diagnosticCause ?? "replay" });
       }
       if (isPreviewViewSyncMessage(body)) {
         onmessage?.({
@@ -1359,13 +1371,13 @@ function serverSyncChannelFactory(options = {}) {
         const response = await fetcher(url);
         if (closed) return false;
         if (!response.ok) {
-          console.error(`Failed to start sync polling: ${response.status}`);
+          syncError(`Failed to start sync polling: ${response.status}`);
           await delay();
           return false;
         }
         const body = await response.json();
         if (typeof body.seq !== "number") {
-          console.error("Invalid peitho sync handshake");
+          syncError("Invalid peitho sync handshake");
           await delay();
           return false;
         }
@@ -1377,8 +1389,10 @@ function serverSyncChannelFactory(options = {}) {
             onmessage?.({ data: { sessionChanged: true } });
           }
         }
+        reportDiagnostic("sync-handshake", { seq: body.seq, index: body.index, swapped: body.swapped });
         seq = body.seq;
         deliverReplayState(body, {
+          diagnosticCause: "handshake",
           skipAbsoluteState: body.seq < highestAckedPostSeq,
           deferTimerReplay: pendingTimerPosts > 0
         });
@@ -1389,7 +1403,7 @@ function serverSyncChannelFactory(options = {}) {
         return true;
       } catch (error) {
         if (!closed) {
-          console.error(`Failed to start sync polling: ${String(error)}`);
+          syncError(`Failed to start sync polling: ${String(error)}`);
           await delay();
         }
         return false;
@@ -1411,13 +1425,13 @@ function serverSyncChannelFactory(options = {}) {
           if (closed) return;
           if (response.status === 204) continue;
           if (!response.ok) {
-            console.error(`Failed to poll sync message: ${response.status}`);
+            syncError(`Failed to poll sync message: ${response.status}`);
             await delay();
             continue;
           }
           const body = await response.json();
           if (typeof body.seq !== "number" || !("message" in body)) {
-            console.error("Invalid peitho server sync message");
+            syncError("Invalid peitho server sync message");
             await delay();
             continue;
           }
@@ -1432,7 +1446,7 @@ function serverSyncChannelFactory(options = {}) {
           });
         } catch (error) {
           if (!closed) {
-            console.error(`Failed to poll sync message: ${String(error)}`);
+            syncError(`Failed to poll sync message: ${String(error)}`);
             needsHandshake = true;
             await delay();
           }
@@ -1448,6 +1462,14 @@ function serverSyncChannelFactory(options = {}) {
         onmessage = next;
       },
       postMessage(message) {
+        const postError = (error) => {
+          if (isSwappedSyncMessage(message)) {
+            console.error(error);
+            reportDiagnostic("swap-post", { ok: false, message: error });
+          } else {
+            syncError(error);
+          }
+        };
         const isTimerPost = isTimerSyncMessage(message);
         if (isTimerPost) pendingTimerPosts += 1;
         const completeTimerPost = () => {
@@ -1465,14 +1487,15 @@ function serverSyncChannelFactory(options = {}) {
           });
         } catch (error) {
           completeTimerPost();
-          console.error(`Failed to post sync message: ${String(error)}`);
+          postError(`Failed to post sync message: ${String(error)}`);
           return;
         }
         void request.then(async (response) => {
           if (!response.ok) {
-            console.error(`Failed to post sync message: ${response.status}`);
+            postError(`Failed to post sync message: ${response.status}`);
             return;
           }
+          if (isSwappedSyncMessage(message)) reportDiagnostic("swap-post", { ok: true });
           try {
             const body = await response.json();
             if (typeof body.seq === "number" && Number.isFinite(body.seq)) {
@@ -1481,7 +1504,7 @@ function serverSyncChannelFactory(options = {}) {
           } catch (_error) {
           }
         }).catch((error) => {
-          console.error(`Failed to post sync message: ${String(error)}`);
+          postError(`Failed to post sync message: ${String(error)}`);
         }).finally(() => {
           completeTimerPost();
         });
