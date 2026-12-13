@@ -106,7 +106,7 @@ it("the classic reporter records boot, geometry, lifecycle and bounded errors wi
   const dom = new JSDOM("<body>private slide and notes</body>", { url: "http://localhost/presenter-swapped", runScripts: "outside-only" });
   const reports: Record<string, any>[] = [];
   dom.window.fetch = vi.fn(async (_url, options) => {
-    expect(options).toMatchObject({ method: "POST", keepalive: true });
+    expect(options).toMatchObject({ method: "POST" });
     reports.push(JSON.parse(options!.body as string));
     return {} as Response;
   });
@@ -141,5 +141,48 @@ it("the classic reporter records boot, geometry, lifecycle and bounded errors wi
   dom.window.fetch = vi.fn(() => Promise.reject(new Error("unavailable")));
   dom.window.__peithoDiagnostic!("rejected");
   await Promise.resolve();
+  dom.window.close();
+});
+
+it("reserves diagnostic keepalive for pagehide and swap navigation", () => {
+  const source = readFileSync("../../crates/peitho-core/src/present_diagnostics.js", "utf8");
+  const dom = new JSDOM("<body></body>", { url: "http://localhost/present.html", runScripts: "outside-only" });
+  const fetcher = vi.fn(async (_url: unknown, _options?: RequestInit) => ({} as Response));
+  dom.window.fetch = fetcher;
+  dom.window.eval(source);
+  const events = ["config-loaded", "mounted", "boot-failed", "error", "sync-error", "swap-request", "swap-post", "sync-handshake", "visibilitychange", "fullscreenchange", "pagehide", "swap-navigate"];
+  for (const event of events) dom.window.__peithoDiagnostic!(event);
+  expect(fetcher.mock.calls.map(([, options]) => ({
+    event: JSON.parse(options!.body as string).event,
+    keepalive: options?.keepalive === true
+  }))).toEqual(["boot", ...events].map((event) => ({
+    event, keepalive: event === "pagehide" || event === "swap-navigate"
+  })));
+  dom.window.close();
+});
+
+it("centrally caps string messages for every diagnostic event without changing caller fields", () => {
+  const source = readFileSync("../../crates/peitho-core/src/present_diagnostics.js", "utf8");
+  const dom = new JSDOM("<body></body>", { url: "http://localhost/present.html", runScripts: "outside-only" });
+  const fetcher = vi.fn(async (_url: unknown, _options?: RequestInit) => ({} as Response));
+  dom.window.fetch = fetcher;
+  dom.window.eval(source);
+  fetcher.mockClear();
+  const fields = Object.freeze({ message: "x".repeat(20 * 1024), ok: false });
+  for (const event of ["boot-failed", "sync-error", "swap-post", "error"]) {
+    dom.window.__peithoDiagnostic!(event, fields);
+  }
+  const nonString = { detail: "unchanged" };
+  dom.window.__peithoDiagnostic!("error", { message: nonString });
+  dom.window.__peithoDiagnostic!("error", { message: 123 });
+  const reports = fetcher.mock.calls.map(([, options]) => JSON.parse(options!.body as string));
+  for (const report of reports.slice(0, 4)) {
+    expect(report.message).toBe("x".repeat(500));
+    expect(report.ok).toBe(false);
+    expect(new TextEncoder().encode(JSON.stringify(report)).byteLength).toBeLessThan(16 * 1024);
+  }
+  expect(fields.message).toHaveLength(20 * 1024);
+  expect(reports[4].message).toEqual(nonString);
+  expect(reports[5].message).toBe(123);
   dom.window.close();
 });

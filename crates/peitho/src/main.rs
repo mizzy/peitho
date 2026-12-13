@@ -5640,7 +5640,7 @@ fn present(options: PresentOptions) -> miette::Result<()> {
     let log = PresentLog::open(".peitho/logs");
     log.event("session-start", serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"), "os": std::env::consts::OS,
-        "flags": {"noOpen": options.no_open, "noServe": options.no_serve,
+        "flags": {"noOpen": options.no_open,
             "noPresenter": options.no_presenter, "presenterWindowed": options.presenter_windowed,
             "host": options.host.is_some(), "rehearsal": options.rehearsal, "audio": options.audio,
             "shellOverride": options.shell.is_some(), "port": server.addr().port()},

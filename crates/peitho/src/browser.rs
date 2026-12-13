@@ -499,26 +499,24 @@ fn record_display_plan(
     saved: Option<SavedWindowBounds>,
     plan: &BrowserPlan,
 ) {
-    let windows: Vec<_> = plan.commands.iter().map(|command| {
-        let placement = layout.filter(|_| plan.opens_presenter).map(|layout| match command.role {
-            WindowRole::Slides => layout.slides,
-            WindowRole::Presenter => layout.presenter,
-        });
-        let position = match placement {
-            Some(WindowPlacement::Fullscreen { x, y } | WindowPlacement::Windowed { x, y, .. }) => Some(json!({"x": x, "y": y})),
-            Some(WindowPlacement::Restored) => saved.map(|bounds| json!({"x": bounds.x, "y": bounds.y})),
-            None => None,
-        };
-        let size = match placement {
-            Some(WindowPlacement::Windowed { width, height, .. }) => Some(json!({"width": width, "height": height})),
-            Some(WindowPlacement::Fullscreen { x, y }) => detected.as_ref().ok().and_then(|frames| frames.iter().find(|frame|
-                x >= frame.x && x < frame.x + frame.width as i32 && y >= frame.y && y < frame.y + frame.height as i32
-            )).map(|frame| json!({"width": frame.width, "height": frame.height})),
-            Some(WindowPlacement::Restored) => saved.map(|bounds| json!({"width": bounds.width, "height": bounds.height})),
-            None => None,
-        };
-        json!({"role": command.role.label(), "placement": placement, "position": position, "size": size, "fullscreen": command.fullscreen.is_some()})
-    }).collect();
+    let windows: Vec<_> =
+        plan.commands
+            .iter()
+            .map(|command| {
+                let placement = layout
+                    .filter(|_| plan.opens_presenter)
+                    .map(|layout| match command.role {
+                        WindowRole::Slides => layout.slides,
+                        WindowRole::Presenter => layout.presenter,
+                    });
+                json!({
+                    "role": command.role.label(), "placement": placement,
+                    "fullscreen": command.fullscreen.is_some(),
+                    "cdpPosition": command.fullscreen.as_ref().and_then(|target| target.position),
+                    "saved": saved.filter(|_| placement == Some(WindowPlacement::Restored))
+                })
+            })
+            .collect();
     log.event("displays", json!({"displays": detected.as_ref().ok(), "error": detected.as_ref().err(), "windows": windows}));
 }
 
@@ -624,7 +622,18 @@ mod tests {
             },
             &env,
         );
-        record_display_plan(&log, &Ok(frames), layout, None, &plan);
+        record_display_plan(
+            &log,
+            &Ok(frames),
+            layout,
+            Some(SavedWindowBounds {
+                x: 100,
+                y: 200,
+                width: 800,
+                height: 600,
+            }),
+            &plan,
+        );
         record_display_plan(&log, &Err("detection sentinel".into()), None, None, &plan);
         let path = std::fs::read_dir(dir.path())
             .unwrap()
@@ -640,16 +649,22 @@ mod tests {
         assert_eq!(events[0]["event"], "displays");
         assert_eq!(events[0]["displays"][0]["primary"], true);
         assert_eq!(events[0]["displays"][1]["width"], 1600);
-        assert_eq!(events[0]["windows"][0]["role"], "slides");
-        assert_eq!(events[0]["windows"][0]["fullscreen"], true);
-        assert_eq!(events[0]["windows"][0]["placement"]["x"], 1200);
+        assert_eq!(
+            events[0]["windows"][0],
+            json!({
+                "role":"slides", "fullscreen":true,
+                "placement":{"mode":"fullscreen","x":1200,"y":0},
+                "cdpPosition":[1200,0], "saved":null
+            })
+        );
         assert_eq!(events[0]["windows"][1]["role"], "presenter");
         assert_eq!(events[1]["error"], "detection sentinel");
+        assert_eq!(events[1]["windows"][0]["cdpPosition"], json!([1200, 0]));
         assert!(!raw.contains("user-data-dir"));
     }
 
     #[test]
-    fn restored_window_evidence_includes_the_saved_position_and_size() {
+    fn restored_window_evidence_records_saved_bounds_without_derived_geometry() {
         let dir = tempfile::tempdir().unwrap();
         let log = PresentLog::open(dir.path());
         let saved = SavedWindowBounds {
@@ -682,13 +697,13 @@ mod tests {
             .path();
         let raw = std::fs::read_to_string(path).unwrap();
         let event: Value = serde_json::from_str(raw.trim()).unwrap();
-        assert_eq!(event["windows"][0]["placement"]["mode"], "restored");
-        assert_eq!(event["windows"][0]["position"], json!({"x":100,"y":200}));
         assert_eq!(
-            event["windows"][0]["size"],
-            json!({"width":800,"height":600})
+            event["windows"][0],
+            json!({
+                "role":"presenter", "placement":{"mode":"restored"}, "fullscreen":false,
+                "cdpPosition":null, "saved":{"x":100,"y":200,"width":800,"height":600}
+            })
         );
-        assert_eq!(event["windows"][0]["fullscreen"], false);
     }
 
     #[test]

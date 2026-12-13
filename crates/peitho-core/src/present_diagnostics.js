@@ -30,10 +30,11 @@
             }
           }
         });
+        if (typeof report.message === 'string') report.message = report.message.slice(0, 500);
         fetch('/diagnostics', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          keepalive: true,
+          keepalive: event === 'pagehide' || event === 'swap-navigate',
           body: JSON.stringify(report)
         }).catch(function () {});
       } catch (_) {}
@@ -42,12 +43,12 @@
       try {
         const target = error.target;
         const message = error.message || ('Failed to load ' + (target && (target.src || target.href) || 'resource'));
-        emit('error', { message: String(message).slice(0, 500) });
+        emit('error', { message: String(message) });
       } catch (_) {}
     }, true);
     window.addEventListener('unhandledrejection', function (error) {
       try {
-        emit('error', { message: String(error.reason && error.reason.message || error.reason).slice(0, 500) });
+        emit('error', { message: String(error.reason && error.reason.message || error.reason) });
       } catch (_) {}
     });
     ['visibilitychange', 'fullscreenchange'].forEach(function (event) {

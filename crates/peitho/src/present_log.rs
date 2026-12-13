@@ -60,7 +60,6 @@ impl PresentLog {
             .ok()
             .filter(|home| !home.is_empty())
             .map(|home| {
-                // Match the JSON-escaped prefix so redaction also preserves JSON on Windows.
                 let escaped = json!(home).to_string();
                 escaped[1..escaped.len() - 1].to_owned()
             });
@@ -116,8 +115,17 @@ impl PresentLog {
             }
         }
         line.push('}');
-        if let Some(home) = &self.0.home {
-            line = line.replace(home, "~");
+        if let Some(home) = self
+            .0
+            .home
+            .as_ref()
+            .filter(|home| !home.is_empty() && home.as_str() != "/")
+        {
+            line = line.replace(&format!("{home}/"), "~/");
+            // Object keys end with a colon; these delimiters follow string values.
+            for end in [',', ']', '}'] {
+                line = line.replace(&format!("\"{home}\"{end}"), &format!("\"~\"{end}"));
+            }
         }
         line.push('\n');
         line
@@ -340,6 +348,46 @@ mod tests {
         let (raw, values) = lines(dir.path());
         assert!(!raw.contains(&home));
         assert_eq!(values[0]["nested"][0], "failed at ~/deck.md");
+    }
+
+    #[test]
+    fn home_redaction_matches_directory_boundaries_and_exact_string_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = PresentLog::open(dir.path());
+        Arc::get_mut(&mut log.0).unwrap().home = Some("/home/u".into());
+        log.event(
+            "error",
+            json!({"fields": {
+                "path": "/home/u/deck.md", "sibling": "/home/u2/deck.md",
+                "message": "failed at /home/u/deck.md", "notExact": "failed at /home/u",
+                "exact": "/home/u", "array": ["/home/u", "/home/u/subdir", "/home/u2"],
+                "/home/u": "key is unchanged"
+            }}),
+        );
+        let (_, values) = lines(dir.path());
+        assert_eq!(
+            values[0]["fields"],
+            json!({
+                "path": "~/deck.md", "sibling": "/home/u2/deck.md",
+                "message": "failed at ~/deck.md", "notExact": "failed at /home/u",
+                "exact": "~", "array": ["~", "~/subdir", "/home/u2"],
+                "/home/u": "key is unchanged"
+            })
+        );
+    }
+
+    #[test]
+    fn root_or_empty_home_does_not_redact_paths_or_other_strings() {
+        for home in ["/", ""] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut log = PresentLog::open(dir.path());
+            Arc::get_mut(&mut log.0).unwrap().home = Some(home.into());
+            let fields =
+                json!({"path":"/sync", "file":"/assets/image.png", "root":"/", "empty":""});
+            log.event("request", json!({"fields":fields}));
+            let (_, values) = lines(dir.path());
+            assert_eq!(values[0]["fields"], fields);
+        }
     }
 
     #[test]

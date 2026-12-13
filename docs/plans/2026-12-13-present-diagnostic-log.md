@@ -18,8 +18,9 @@ recorded, and a page has no way to tell the server what it saw.
   any cache.
 - At most 5 MiB per session; the ten newest session files are kept.
 - A log failure is one terminal warning and the talk goes on.
-- No slide text, no speaker notes, no path containing the user name unless
-  needed for diagnosis.
+- No slide bodies or speaker notes. Request paths under `slides/` and `assets/`
+  are masked; page error messages can name a slide file or quote a layout
+  script's error. Home paths are redacted.
 
 ## Design
 
@@ -43,8 +44,9 @@ that touches the file.
   `{"event":"log-full"}` line and drop everything after it.
 - A write error prints one warning and disables the log. Nothing panics and
   nothing returns an error to a caller, so no call site can fail a talk.
-- Home directory redaction lives here, once: in the serialized line the home
-  directory prefix is replaced by `~`. No caller redacts.
+- Home directory redaction lives here, once: in the serialized line `<home>/`
+  becomes `~/`, and a string value exactly equal to home becomes `~`.
+  Empty or root (`/`) HOME values are ignored. No caller redacts.
 - ponytail: synchronous append under a mutex. Lines are a few hundred bytes;
   move to a channel and a writer thread only if a measurement shows a stall.
 
@@ -56,7 +58,7 @@ that touches the file.
 | Event | When | Fields |
 |---|---|---|
 | `session-start` | log opened | peitho version, OS, the present flags (booleans and port; no deck path), slide count |
-| `displays` | after layout detection | every display's frame and which is primary, the planned position/size/fullscreen of each window by role. On detection failure: the error |
+| `displays` | after layout detection | every display's frame and which is primary; each window's role, serialized `placement`, `fullscreen` boolean, `cdpPosition` (the fullscreen step's requested position, or null), and `saved` bounds (only for a Restored placement). On detection failure: the error |
 | `browser-spawn` | each window command | role, ok or error text |
 | `fullscreen` | per window | `stage`: `start`, `request` (each `Browser.setWindowBounds` fullscreen request, with the state seen before it), `done` (final bounds and state), `failed` (error text, which covers the timeout) |
 | `request` | every HTTP response except `/pointer` and a 204 response to `POST /diagnostics` (its `client` event is the record) | method, path, status, duration ms. For `GET /sync`: `seq` asked for and whether it was a handshake. For an accepted `POST /sync`: the parsed body (index/step/swapped/timer/close are state, not content) and the resulting `seq`. A path under `slides/` or `assets/` is logged as `slides/*` / `assets/*`: file names there derive from headings |
@@ -83,8 +85,12 @@ script, `crates/peitho-core/src/present_diagnostics.js`, is embedded with
 `window.__peithoDiagnostic(event, fields)` and installs listeners. The remote
 page is out of scope.
 
-Every report is `fetch('/diagnostics', {method:'POST', keepalive:true})` with
-every failure swallowed, and carries:
+Every report uses `fetch('/diagnostics', {method:'POST'})` with every failure
+swallowed. Only `pagehide` and `swap-navigate` use `keepalive:true`, so ordinary
+reports do not consume the shared keepalive budget needed by rehearsal exit
+saves. The inline reporter centrally truncates string `fields.message` values
+to 500 characters for every event; non-string values are unchanged. Every
+report carries:
 
 - `event`, `page` (pathname), `pageId` (random per load), `sinceLoadMs`
 - `window`: `screenX`, `screenY`, `outerWidth`, `outerHeight`, `innerWidth`,
@@ -94,8 +100,7 @@ every failure swallowed, and carries:
 
 Events from the inline script itself: `boot` (script ran), `error` (window
 `error` in the capture phase, so a failed module or asset load is seen;
-`unhandledrejection`) with the message truncated to 500 characters,
-`visibilitychange`, `fullscreenchange`, `pagehide`.
+`unhandledrejection`), `visibilitychange`, `fullscreenchange`, `pagehide`.
 
 Events from the page's module script in the two templates: `config-loaded`,
 `mounted`, `boot-failed` (the `showError` path, with the message).
@@ -112,8 +117,9 @@ missing, so `--shell` bundles and other surfaces are unaffected):
   immediately before each existing `location.replace`
 - `sync-error` at the bridge's other existing `console.error` sites
 
-Error messages are kept as produced (they may name a slide file; that is the
-needed part). They never contain slide text or notes.
+Error messages keep their wording up to the 500-character cap. They may name
+a slide file or quote a layout script's error; slide bodies and speaker notes
+are not otherwise collected.
 
 ### What reading a #700 log answers
 
@@ -123,6 +129,9 @@ get requested and with what status; did the new page boot, load its config,
 mount, and handshake; what were its bounds, visibility and focus at each of
 those; did any error fire. And from launch: which display each window was
 planned for and how the fullscreen requests went.
+
+`session-end` is not guaranteed to be the last line: request threads and the
+fullscreen thread may log after it or be cut off at exit.
 
 ## Not done
 
@@ -135,13 +144,16 @@ planned for and how the fullscreen requests went.
 ## Tests
 
 Rust: line shape; 5 MiB cap writes `log-full` once; pruning keeps the newest
-ten and ignores non-matching names; home redaction; an unwritable directory
+ten and ignores non-matching names; home redaction at directory boundaries,
+with root and empty HOME ignored; an unwritable directory
 gives a dropped log and no panic; request events (status, `slides/*`
 redaction, `/pointer` absent, `POST /sync` body and seq); `/diagnostics`
 404 without a log, 204 with one, 400 for a non-object and for an oversize
 body; both templates contain the inline script before the module script.
 
-TypeScript: `reportDiagnostic` is a no-op without the global and swallows a
+TypeScript: the evaluated inline reporter uses keepalive only for `pagehide`
+and `swap-navigate` and centrally caps string messages without changing caller
+fields; `reportDiagnostic` is a no-op without the global and swallows a
 throwing global; the sync bridge reports `swap-request`, `swap-post` and
 `swap-navigate` (all three causes, preserving both navigations when a live swap
 message is followed by its absolute-state replay).

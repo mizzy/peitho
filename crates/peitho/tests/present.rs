@@ -904,6 +904,7 @@ fn present_no_open_server_prints_assigned_url() {
     assert_eq!(events[0]["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(events[0]["os"], std::env::consts::OS);
     assert_eq!(events[0]["flags"]["noOpen"], true);
+    assert!(events[0]["flags"].get("noServe").is_none());
     assert_eq!(events[0]["flags"]["port"], addr.port());
     assert_eq!(events[0]["slideCount"], 1);
     assert_eq!(events.last().unwrap()["event"], "session-end");
