@@ -7,8 +7,18 @@ on:
       - main
 
 jobs:
+  # `cargo test --workspace` in three shards on separate runners. A test's
+  # shard is the checksum of its name (scripts/ci-test-shard.sh), so the
+  # shards are exact complements: every unit and integration test runs in
+  # exactly one of them. Doctests cannot be picked by name and all run in
+  # the first shard.
   test:
+    name: test (${{ matrix.shard }}/3)
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@v5
       - run: sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y libxml2-utils
@@ -29,7 +39,10 @@ jobs:
         with:
           path: .screenshots/keyx/schema-cache
           key: keyx-schema-${{ hashFiles('crates/peitho/tests/fixtures/keyx/schema.sha256') }}
-      - run: cargo test --workspace
+      - run: scripts/ci-test-shard.sh ${{ matrix.shard }} 3
+      - if: matrix.shard == 1
+        run: cargo test --workspace --doc
+      # Each shard checks the bindings its own tests regenerate.
       - run: git diff --exit-code bindings/
 
   lint:
@@ -43,25 +56,17 @@ jobs:
       - run: cargo clippy -p peitho -p peitho-core -- -D warnings
       - run: cargo fmt --all --check
 
-  # The real-Chrome tests run serially in two shards on separate runners.
-  # The shards split by test name and are exact complements, so every test
-  # runs in exactly one of them: names containing `export_pptx_` go to the
-  # `export_pptx` shard, except `export_pptx_fixture_matrix` (the longest
-  # single test), which runs with everything else in the `rest` shard.
+  # The real-Chrome tests run serially in seven shards on separate runners,
+  # split by the same name checksum as `test`, so every ignored test except
+  # the pinned-renderer one (the `pptx-visual` job) runs in exactly one shard.
   e2e:
-    name: e2e (${{ matrix.shard.name }})
+    name: e2e (${{ matrix.shard }}/7)
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        shard:
-          - name: export_pptx
-            run: cargo test --workspace -- --ignored --test-threads=1 --skip pptx_visual_fidelity_and_regression --skip export_pptx_fixture_matrix export_pptx_
-          - name: rest
-            run: |
-              cargo test --workspace -- --ignored --test-threads=1 --skip pptx_visual_fidelity_and_regression --skip export_pptx_
-              cargo test --workspace -- --ignored --test-threads=1 export_pptx_fixture_matrix
+        shard: [1, 2, 3, 4, 5, 6, 7]
     env:
       PEITHO_CHROME_PATH: /usr/bin/google-chrome
     steps:
@@ -76,7 +81,9 @@ jobs:
           path: .screenshots/keyx/schema-cache
           key: keyx-schema-${{ hashFiles('crates/peitho/tests/fixtures/keyx/schema.sha256') }}
       - run: google-chrome --version
-      - run: ${{ matrix.shard.run }}
+      - run: scripts/ci-test-shard.sh ${{ matrix.shard }} 7 --ignored --test-threads=1 --skip pptx_visual_fidelity_and_regression
+      - if: matrix.shard == 1
+        run: cargo test --workspace --doc -- --ignored --test-threads=1
 
   pptx-visual:
     runs-on: ubuntu-latest

@@ -46,3 +46,15 @@ tungstenite = { version = "0.28", default-features = false, features = ["handsha
 url = "2.5.8"
 walkdir = "2"
 zip = { version = "2.4.2", default-features = false, features = ["deflate"] }
+
+[profile.dev.package.jsonschema]
+opt-level = 3
+
+[profile.dev.package.referencing]
+opt-level = 3
+
+[profile.dev.package.jsonschema-graph]
+opt-level = 3
+
+[profile.dev.package.ahash]
+opt-level = 3
