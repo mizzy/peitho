@@ -1509,12 +1509,12 @@ var PeithoExportMeasure = (() => {
       height: Math.max(...boxes.map((rect) => rect.y + rect.height)) - y
     };
   }
-  function overflow(element, visible, label) {
-    const rects = Array.from(element.querySelectorAll("*")).filter((node) => visible.has(node)).map(captureClip);
+  function overflow(element, paint, label) {
+    const rects = Array.from(element.querySelectorAll("*")).filter((node) => paint.get(node)?.boxPainted).map(captureClip);
     const doc = element.ownerDocument;
     const walker = doc.createTreeWalker(element, NodeFilter.SHOW_TEXT);
     for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-      if (!visible.has(node.parentElement)) continue;
+      if (!paint.get(node.parentElement)?.contentPainted) continue;
       const range = doc.createRange();
       range.selectNodeContents(node);
       rects.push(...Array.from(range.getClientRects(), (rect) => documentRect(rect, doc.defaultView)));
@@ -1553,8 +1553,8 @@ var PeithoExportMeasure = (() => {
       checkCaptureGeometry(page);
       const label = fragmentLabel(page, fragment);
       const { roots, elements } = fragment;
-      const visible = new Set(page.isolation.filter(({ visibility }) => visibility === "visible").map(({ element }) => element));
-      const originalOverflow = roots.map((root) => overflow(root, visible, label));
+      const paint = new Map(page.isolation.map((record) => [record.element, record]));
+      const originalOverflow = roots.map((root) => overflow(root, paint, label));
       const originals = /* @__PURE__ */ new Map();
       const remember = (element) => {
         if (!originals.has(element)) originals.set(element, { style: element.getAttribute("style"), keep: element.getAttribute(CAPTURE_KEEP) });
@@ -1881,6 +1881,9 @@ var PeithoExportMeasure = (() => {
     if (!Number.isFinite(value)) throw new Error(`Non-finite ${property}: ${raw}`);
     return value;
   }
+  function computedPx(raw) {
+    return /^[+-]?(?:\d*\.)?\d+px$/.test(raw) ? Number.parseFloat(raw) : NaN;
+  }
   function union(rects) {
     if (!rects.length) return null;
     const x = Math.min(...rects.map((rect) => rect.x));
@@ -1903,6 +1906,9 @@ var PeithoExportMeasure = (() => {
     capturePages;
     slotContentSized = /* @__PURE__ */ new WeakMap();
     styles = /* @__PURE__ */ new Map();
+    // Like styles, these values are read only during this measurement. Capture
+    // uses recorded paint actions; remeasurement creates fresh caches.
+    clipSurvival = /* @__PURE__ */ new Map();
     runRects = /* @__PURE__ */ new WeakMap();
     colors = /* @__PURE__ */ new Map();
     normalLineHeights = /* @__PURE__ */ new Map();
@@ -2396,57 +2402,58 @@ var PeithoExportMeasure = (() => {
       source.roots.forEach((root) => visit(root));
       for (const range of source.ranges) Array.from(range.startContainer.childNodes).forEach((node) => visit(node, range));
       const rects = [];
-      let survivesClips = false;
-      const recordPaint = (rect, element, ownDecoration = false) => {
-        rects.push(rect);
-        survivesClips ||= this.paintSurvivesEmptyClips(element, ownDecoration);
-      };
       const textPaint = texts.flatMap((text) => {
         const element = text.parentElement;
-        if (!this.painted(element) || px(this.style(element).fontSize, "font-size") === 0) return [false];
+        if (!this.contentPainted(element) || px(this.style(element).fontSize, "font-size") === 0) return [false];
         const boxes = this.glyphRects(text).filter((rect) => rect.width > 0 && rect.height > 0);
         if (!boxes.length && !text.data.replace(/\p{Default_Ignorable_Code_Point}/gu, "").trim()) return [];
-        boxes.forEach((rect) => recordPaint(this.relative(rect), element));
+        boxes.forEach((rect) => rects.push(this.relative(rect)));
         return [boxes.length > 0];
       });
       const embedded = [...elements].filter((element) => element.matches(NON_TEXT));
       const embeddedPaint = embedded.map((element) => {
-        if (!this.painted(element)) return false;
+        if (!this.contentPainted(element)) return false;
         const rect = this.rect(element);
         if (rect.w <= 0 || rect.h <= 0) return false;
-        recordPaint(rect, element);
+        rects.push(rect);
         return true;
       });
-      const contentSurvivesClips = survivesClips;
       let decoration = false;
+      let decorationPaint = false;
       for (const element of elements) {
-        if (!this.painted(element)) continue;
+        if (!this.cssPainted(element)) continue;
         const rect = this.rect(element);
         if (rect.w <= 0 || rect.h <= 0) continue;
         const css = this.style(element);
         const paints = this.color(css.backgroundColor).a > 0 || css.backgroundImage !== "none" || css.boxShadow !== "none" || px(css.outlineWidth || "0px", "outline width") > 0 && !["none", "hidden"].includes(css.outlineStyle) && this.color(css.outlineColor).a > 0 || this.borderImage(element) || SIDES.some((side) => px(css[`border${side}Width`], "border width") > 0 && !["none", "hidden"].includes(css[`border${side}Style`]) && this.color(css[`border${side}Color`]).a > 0);
         if (paints) {
-          recordPaint(rect, element, true);
           decoration = true;
+          if (this.boxPainted(element)) {
+            rects.push(rect);
+            decorationPaint = true;
+          }
         }
         if (this.pseudos(element).some((pseudo) => this.pseudoPaints(element, pseudo))) {
-          recordPaint(rect, element);
           decoration = true;
+          if (this.contentPainted(element)) {
+            rects.push(rect);
+            decorationPaint = true;
+          }
         }
       }
       const hasContent = texts.some((text) => text.data.replace(/\p{Default_Ignorable_Code_Point}/gu, "").trim().length > 0) || embedded.length > 0;
-      const hasPaint = textPaint.some(Boolean) || embeddedPaint.some(Boolean) || !hasContent && decoration;
+      const hasPaint = textPaint.some(Boolean) || embeddedPaint.some(Boolean) || !hasContent && decorationPaint;
       return {
         bounds: union(rects),
         hasContent,
         hasPaint,
-        fullyClipped: hasPaint && !(hasContent ? contentSurvivesClips : survivesClips),
-        partial: [...textPaint, ...embeddedPaint].some((value) => !value) || [...elements].some((element) => this.isBlock(element) && !this.painted(element))
+        clippedDecorationOnly: !hasContent && decoration && !decorationPaint,
+        partial: [...textPaint, ...embeddedPaint].some((value) => !value) || [...elements].some((element) => this.isBlock(element) && !this.boxPainted(element))
       };
     }
     /** #808's hidden decision also applies to retained DOM boxes. */
     hiddenByPaint(paint, requiredRaster = false) {
-      return paint.fullyClipped || (paint.hasContent || requiredRaster) && !paint.hasPaint;
+      return paint.clippedDecorationOnly || (paint.hasContent || requiredRaster) && !paint.hasPaint;
     }
     classifyFragment(source, imageSlot, images, bounds, paint) {
       const requiredRaster = source.roots.some((root) => root.hasAttribute("data-peitho-export-raster"));
@@ -2455,7 +2462,7 @@ var PeithoExportMeasure = (() => {
         const hint = source.roots.find((root) => root.hasAttribute("data-peitho-export-raster")).getAttribute("data-peitho-export-raster");
         return { kind: "raster", ...hint ? { reason: JSON.parse(hint) } : {} };
       }
-      if (!paint.hasContent && !paint.hasPaint && (!bounds || bounds.w <= 0 || bounds.h <= 0 || source.roots.some((root) => !this.painted(root)))) {
+      if (!paint.hasContent && !paint.hasPaint && (!bounds || bounds.w <= 0 || bounds.h <= 0 || source.roots.some((root) => !this.boxPainted(root)))) {
         return imageSlot || source.roots.some((root) => root.matches("table")) ? { kind: "hidden" } : { kind: "native", frameless: true };
       }
       const table = source.roots.length === 1 && source.roots[0].matches("table") ? source.roots[0] : null;
@@ -2528,7 +2535,7 @@ var PeithoExportMeasure = (() => {
     /** A generated box can share the adjoining text line in inline flow or as a float. */
     retainedPseudoBox(element, selector) {
       const style = this.pseudoStyle(element, selector);
-      if (!style.content || ["none", "normal"].includes(style.content) || style.display === "none" || ["absolute", "fixed"].includes(style.position) || !this.painted(element, style)) return false;
+      if (!style.content || ["none", "normal"].includes(style.content) || style.display === "none" || ["absolute", "fixed"].includes(style.position) || !this.contentPainted(element, style)) return false;
       return style.display === "contents" || style.display.startsWith("inline") || !!style.cssFloat && style.cssFloat !== "none";
     }
     /** Rect-less pseudos are retained unless computed values prove no space or paint. */
@@ -2538,7 +2545,7 @@ var PeithoExportMeasure = (() => {
     }
     retainedBoxRects(node) {
       const owner = node instanceof Element ? node : node.parentElement;
-      if (!owner || !this.painted(owner)) return [];
+      if (!owner || !(node instanceof Element ? this.boxPainted(owner) : this.contentPainted(owner))) return [];
       if (node.nodeType === Node.TEXT_NODE && !node.nodeValue?.trim()) return [];
       const range = this.doc.createRange();
       range.selectNode(node);
@@ -2691,7 +2698,13 @@ var PeithoExportMeasure = (() => {
         if (element.hasAttribute(CAPTURE_KEEP)) throw new Error(`ExportCaptureDomError: ${label}: reserved capture attribute ${CAPTURE_KEEP}`);
         if (element.closest(REVEAL_HIDDEN)) continue;
         if (element === page.slide || page.slide.contains(element)) {
-          page.isolation.push({ element, visibility: this.style(element).visibility, pseudos: this.pseudos(element) });
+          page.isolation.push({
+            element,
+            visibility: this.style(element).visibility,
+            boxPainted: this.boxPainted(element),
+            contentPainted: this.contentPainted(element),
+            pseudos: this.pseudos(element)
+          });
         } else if (ancestors.has(element)) recordCaptureGuard(page, `${label} isolation ancestor ${element.tagName}`, element, true);
         else {
           const rect = element.getBoundingClientRect();
@@ -2732,7 +2745,7 @@ var PeithoExportMeasure = (() => {
         let staticText = false;
         let joiningText = false;
         for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-          if (node.nodeValue && !node.parentElement.closest(REVEAL_HIDDEN) && this.painted(node.parentElement) && !covered(node)) {
+          if (node.nodeValue && !node.parentElement.closest(REVEAL_HIDDEN) && this.contentPainted(node.parentElement) && !covered(node)) {
             const range = this.doc.createRange();
             range.selectNodeContents(node);
             if (Array.from(range.getClientRects()).some((rect) => rect.width > 0 && rect.height > 0)) {
@@ -2843,7 +2856,7 @@ var PeithoExportMeasure = (() => {
           pinColor ||= this.listMarker(parent)?.retainedGlyph ?? false;
         }
         const kinds = /* @__PURE__ */ new Set();
-        if (!rasterContent && this.painted(element)) {
+        if (!rasterContent && this.boxPainted(element)) {
           if (retained.some(({ property }) => property === "outline-color")) kinds.add("outline");
           for (let current = element; current; current = current.parentElement) {
             if (!raster) for (const kind of this.effects(current)) kinds.add(kind);
@@ -2852,7 +2865,7 @@ var PeithoExportMeasure = (() => {
           if (listImage) kinds.add("list-image");
           if (this.borderImage(element)) kinds.add("border-image");
         }
-        if (!rasterContent && !inlineContainer && this.painted(element)) {
+        if (!rasterContent && !inlineContainer && this.boxPainted(element)) {
           if (!this.clipText(element) && retained.some(({ property }) => property === "background-image")) {
             const gradient = /gradient\(/i.test(style.backgroundImage);
             if (gradient) kinds.add("gradient");
@@ -2869,7 +2882,8 @@ var PeithoExportMeasure = (() => {
             ].some((radius) => radius !== "0px") ? "radius" : "fill");
           }
         }
-        if (!rasterContent && (pseudos.some((pseudo) => this.pseudoPaints(element, pseudo)) || marker?.paint.style === "none" && this.pseudoPaints(element, marker.pseudo))) kinds.add("generated");
+        const generatedPaints = (pseudo) => this.contentPainted(element, this.pseudoStyle(element, pseudo.selector)) && this.pseudoPaints(element, pseudo);
+        if (!rasterContent && (pseudos.some(generatedPaints) || marker?.paint.style === "none" && generatedPaints(marker.pseudo))) kinds.add("generated");
         for (const kind of kinds) {
           this.note(fragment, kind, ["filter", "backdrop-filter", "mix-blend-mode"].includes(kind) ? `CSS ${kind} is not carried to editable shape properties.` : void 0);
         }
@@ -2900,7 +2914,7 @@ var PeithoExportMeasure = (() => {
           const width = px(css[`border${side}Width`], `cell border-${side} width`);
           const style = css[`border${side}Style`];
           const color = this.color(css[`border${side}Color`], this.opacity(element));
-          return { hidden: style === "hidden", line: this.painted(element) && width > 0 && !["none", "hidden"].includes(style) && color.a > 0 ? { width, style, color } : null };
+          return { hidden: style === "hidden", line: this.boxPainted(element) && width > 0 && !["none", "hidden"].includes(style) && color.a > 0 ? { width, style, color } : null };
         });
       };
       let unsupportedPaint = false;
@@ -2986,7 +3000,7 @@ var PeithoExportMeasure = (() => {
     /** Walk the containing-block chain as well as DOM ancestry. An out-of-flow
      * box escapes intervening overflow until its containing block is reached.
      * https://www.w3.org/TR/css-position-3/#def-cb */
-    *clipAncestors(start, policy, ownDecoration = false) {
+    *clipAncestors(start, policy, target) {
       let positioning = null;
       let uncertainContainer = false;
       for (let ancestor = start; ancestor; ancestor = ancestor.parentElement) {
@@ -2998,39 +3012,60 @@ var PeithoExportMeasure = (() => {
         const establishesContainer = fixedContainer || positioning === "absolute" && hasBox && ["relative", "absolute", "fixed", "sticky"].includes(css.position);
         if (policy === "visibility" && positioning && !establishesContainer && hasBox && css.display !== "inline" && willChange.includes("contain")) uncertainContainer = true;
         if (positioning && establishesContainer) positioning = null;
-        let clip = uncertainContainer || ownDecoration && ancestor === start ? null : this.effectiveClipRect(ancestor, start, css, positioning === null, policy);
-        const path = policy === "visibility" ? this.clipPathRect(ancestor, css) : null;
-        if (path) clip = clip ? {
-          left: Math.max(clip.left, path.left),
-          top: Math.max(clip.top, path.top),
-          right: Math.min(clip.right, path.right),
-          bottom: Math.min(clip.bottom, path.bottom),
-          rounded: false
-        } : path;
+        let clip = uncertainContainer || target === "box" && ancestor === start ? null : this.effectiveClipRect(ancestor, start, css, positioning === null, policy);
+        if (policy === "visibility") for (const region of [this.clipPathRect(ancestor, css), this.legacyClipRect(ancestor, css)]) {
+          if (region) clip = clip ? {
+            left: Math.max(clip.left, region.left),
+            top: Math.max(clip.top, region.top),
+            right: Math.min(clip.right, region.right),
+            bottom: Math.min(clip.bottom, region.bottom),
+            rounded: false
+          } : region;
+        }
         yield { css, clip };
         if (policy === "visibility" && ancestor.matches(":modal, :popover-open")) break;
         if (positioning === null && hasBox && (css.position === "absolute" || css.position === "fixed")) positioning = css.position;
         if (ancestor === this.slide) break;
       }
     }
-    /** Only resolve shapes whose empty region can be proved from a single CSS
-     * box. Unknown syntax/geometry stays visible; radii cannot empty an inset. */
-    clipPathRect(element, css) {
-      const raw = css.clipPath;
-      if (!raw || raw === "none" || element.namespaceURI !== "http://www.w3.org/1999/xhtml" || ["none", "contents"].includes(css.display) || element.getClientRects().length !== 1) return null;
-      const shape = raw.match(/^(?:(border-box|padding-box|content-box|margin-box)\s+)?(inset|rect|xywh|circle|ellipse)\((.*)\)(?:\s+(border-box|padding-box|content-box|margin-box))?$/);
-      if (!shape || shape[1] && shape[4]) return null;
-      const reference = shape[1] ?? shape[4] ?? "border-box";
+    /** Clip offsets require one unfragmented HTML reference box. */
+    clipReferenceBox(element, css, reference = "border-box") {
+      if (element.namespaceURI !== "http://www.w3.org/1999/xhtml" || ["none", "contents"].includes(css.display) || element.getClientRects().length !== 1) return null;
       const box = this.rect(element);
       const edge = (side) => {
-        const length2 = (raw2) => /^[+-]?(?:\d*\.)?\d+px$/.test(raw2) ? Number.parseFloat(raw2) : NaN;
-        if (reference === "margin-box") return -length2(css[`margin${side}`]);
-        return (reference === "border-box" ? 0 : length2(css[`border${side}Width`])) + (reference === "content-box" ? length2(css[`padding${side}`]) : 0);
+        if (reference === "margin-box") return -computedPx(css[`margin${side}`]);
+        return (reference === "border-box" ? 0 : computedPx(css[`border${side}Width`])) + (reference === "content-box" ? computedPx(css[`padding${side}`]) : 0);
       };
       const [left, top, right, bottom] = SIDES.map(edge);
       const x = box.x + left, y = box.y + top;
       const w = Math.max(0, box.w - left - right), h = Math.max(0, box.h - top - bottom);
       if (![x, y, w, h].every(Number.isFinite)) return null;
+      return { x, y, w, h };
+    }
+    /** Legacy clip uses border-box offsets and only applies to absolute/fixed boxes.
+     * Chrome serializes both authored rect grammars with commas and px lengths. */
+    legacyClipRect(element, css) {
+      if (!["absolute", "fixed"].includes(css.position)) return null;
+      const match = css.clip?.match(/^rect\(([^()]*)\)$/);
+      if (!match) return null;
+      const args = match[1].trim().split(/\s*,\s*/);
+      if (args.length !== 4) return null;
+      const box = this.clipReferenceBox(element, css);
+      if (!box) return null;
+      const edges = args.map((value, i) => value === "auto" ? i === 1 ? box.w : i === 2 ? box.h : 0 : computedPx(value));
+      if (!edges.every(Number.isFinite)) return null;
+      return { left: box.x + edges[3], top: box.y + edges[0], right: box.x + edges[1], bottom: box.y + edges[2], rounded: false };
+    }
+    /** Only resolve shapes whose empty region can be proved from a single CSS
+     * box. Unknown syntax/geometry stays visible; radii cannot empty an inset. */
+    clipPathRect(element, css) {
+      const raw = css.clipPath;
+      if (!raw || raw === "none") return null;
+      const shape = raw.match(/^(?:(border-box|padding-box|content-box|margin-box)\s+)?(inset|rect|xywh|circle|ellipse)\((.*)\)(?:\s+(border-box|padding-box|content-box|margin-box))?$/);
+      if (!shape || shape[1] && shape[4]) return null;
+      const box = this.clipReferenceBox(element, css, shape[1] ?? shape[4] ?? "border-box");
+      if (!box) return null;
+      const { x, y, w, h } = box;
       const tokens = (raw2) => raw2.trim().match(/calc\([^()]*\)|[^\s]+/g) ?? [];
       const args = tokens(shape[3].split(/\s+round\s+/)[0]);
       const length = (raw2, basis) => this.pictureLength(raw2, basis) ?? NaN;
@@ -3103,10 +3138,15 @@ var PeithoExportMeasure = (() => {
     }
     /** Only a clipper with an empty clipped axis hides content. Paint outside a
      * nonempty clipper keeps main's classification; uncertain geometry is visible. */
-    paintSurvivesEmptyClips(start, ownDecoration) {
-      const ancestors = [...this.clipAncestors(start, "visibility", ownDecoration)];
-      if (ancestors.some(({ css }) => this.nonIdentityTransform(css) || css.perspective && css.perspective !== "none" || css.zoom && !["1", "normal", "100%"].includes(css.zoom) || css.columnCount && !["auto", "1"].includes(css.columnCount) || css.columnWidth && css.columnWidth !== "auto")) return true;
-      return ancestors.every(({ clip }) => clip === null || clip.right > clip.left && clip.bottom > clip.top);
+    paintSurvivesEmptyClips(start, target) {
+      const survival = this.clipSurvival.get(start) ?? {};
+      const cached = survival[target];
+      if (cached !== void 0) return cached;
+      const ancestors = [...this.clipAncestors(start, "visibility", target)];
+      const survives = ancestors.some(({ css }) => this.nonIdentityTransform(css) || css.perspective && css.perspective !== "none" || css.zoom && !["1", "normal", "100%"].includes(css.zoom) || css.columnCount && !["auto", "1"].includes(css.columnCount) || css.columnWidth && css.columnWidth !== "auto") || ancestors.every(({ clip }) => clip === null || clip.right > clip.left && clip.bottom > clip.top);
+      survival[target] = survives;
+      this.clipSurvival.set(start, survival);
+      return survives;
     }
     /** Identity transforms establish containing blocks without changing clip geometry. */
     nonIdentityTransform(css) {
@@ -3124,7 +3164,7 @@ var PeithoExportMeasure = (() => {
     }
     /** The shared ancestor walk retains main's native picture/table eligibility. */
     clippedOrTransformed(painted, start) {
-      for (const { css, clip } of this.clipAncestors(start, "main")) {
+      for (const { css, clip } of this.clipAncestors(start, "main", "content")) {
         if ([css.clipPath, css.maskImage, css.webkitMaskImage, css.filter].some((v) => v && v !== "none") || this.nonIdentityTransform(css)) return true;
         if (clip && (clip.rounded || painted.x < clip.left || painted.x + painted.w > clip.right || painted.y < clip.top || painted.y + painted.h > clip.bottom)) return true;
       }
@@ -3284,7 +3324,15 @@ var PeithoExportMeasure = (() => {
       if (!Number.isFinite(opacity)) throw new Error("Unable to measure effective CSS opacity");
       return opacity;
     }
-    painted(element, pseudo) {
+    /** Content and generated pseudos are subject to the box's own overflow. */
+    contentPainted(element, pseudo) {
+      return this.cssPainted(element, pseudo) && this.paintSurvivesEmptyClips(element, "content");
+    }
+    /** A box's existence and own paint escape its overflow, but never clip/clip-path. */
+    boxPainted(element) {
+      return this.cssPainted(element) && this.paintSurvivesEmptyClips(element, "box");
+    }
+    cssPainted(element, pseudo) {
       for (let current = element; current; current = current.parentElement) {
         const style2 = this.style(current);
         if (style2.display === "none" || style2.contentVisibility === "hidden") return false;
@@ -3396,7 +3444,7 @@ var PeithoExportMeasure = (() => {
       const seen = /* @__PURE__ */ new Set();
       const ownRoot = source.roots.length === 1 ? source.roots[0] : null;
       const visit = (element) => {
-        if (seen.has(element) || element.closest(REVEAL_HIDDEN) || !this.painted(element)) return;
+        if (seen.has(element) || element.closest(REVEAL_HIDDEN) || !this.boxPainted(element)) return;
         seen.add(element);
         const style = this.style(element);
         const box = this.box(element);
@@ -3677,7 +3725,7 @@ var PeithoExportMeasure = (() => {
       const candidates = [];
       for (const pseudo of ["::before", "::after"]) {
         const style = this.pseudoStyle(this.slide, pseudo);
-        if (style.position !== "absolute" || !this.painted(this.slide) || !["block", "flow-root", "block flow", "block flow-root"].includes(style.display) || ["hidden", "collapse"].includes(style.visibility) || Number(style.opacity) === 0) continue;
+        if (style.position !== "absolute" || !this.contentPainted(this.slide) || !["block", "flow-root", "block flow", "block flow-root"].includes(style.display) || ["hidden", "collapse"].includes(style.visibility) || Number(style.opacity) === 0) continue;
         const align = style.direction === "rtl" ? null : this.normalizedTextAlign(style);
         if (align === null) continue;
         if (rootStyle.position === "static" && rootStyle.transform === "none") continue;
@@ -3947,7 +3995,7 @@ var PeithoExportMeasure = (() => {
       this.refusal = this.measurement.textElementReason(element, this.root);
       if (this.refusal) return;
       this.elements.add(element);
-      if (!this.measurement.painted(element) && element.textContent?.trim()) {
+      if (!this.measurement.boxPainted(element) && element.textContent?.trim()) {
         this.refusal = { kind: "partiallyHidden" };
         return;
       }
@@ -4086,7 +4134,7 @@ var PeithoExportMeasure = (() => {
           }
           generated(element, "::after");
         } else if (node.nodeType === Node.TEXT_NODE) {
-          if (!this.measurement.painted(element)) {
+          if (!this.measurement.contentPainted(element)) {
             if (!paragraphRanges && node.nodeValue?.trim()) this.refusal = { kind: "partiallyHidden" };
             return;
           }

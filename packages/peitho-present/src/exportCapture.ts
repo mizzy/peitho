@@ -52,7 +52,8 @@ export type RecordedPage = ExportPageIdentity & {
   slide: Element; clip: ExportCaptureClip; fragments: RecordedFragment[]; guards: GeometryGuard[];
   backgroundPrepared: boolean; textDecorators: Element[];
   pageNumber: RecordedPseudo | null; diagnostics: ExportDecorationDiagnostic[];
-  isolation: IsolationElement[]; ancestors: Element[]; outside: IsolationElement[];
+  isolation: Array<IsolationElement & { boxPainted: boolean; contentPainted: boolean }>;
+  ancestors: Element[]; outside: IsolationElement[];
   mutations: Map<Element, Map<string, string | null>>;
   keeps: Map<Element, string>; tag: string;
 };
@@ -609,14 +610,14 @@ function unionClips(rects: ExportCaptureClip[], label: string): ExportCaptureCli
     height: Math.max(...boxes.map((rect) => rect.y + rect.height)) - y };
 }
 
-function overflow(element: Element, visible: Set<Element>, label: string): ExportRasterPreparation["overflow"][number] {
-  const rects = Array.from(element.querySelectorAll("*")).filter((node) => visible.has(node)).map(captureClip);
+function overflow(element: Element, paint: Map<Element, RecordedPage["isolation"][number]>, label: string): ExportRasterPreparation["overflow"][number] {
+  const rects = Array.from(element.querySelectorAll("*")).filter((node) => paint.get(node)?.boxPainted).map(captureClip);
   // Inline glyphs can overhang their element boxes (notably KaTeX stretch
   // glyphs). Include each text range, including direct text in the root.
   const doc = element.ownerDocument;
   const walker = doc.createTreeWalker(element, NodeFilter.SHOW_TEXT);
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-    if (!visible.has(node.parentElement!)) continue;
+    if (!paint.get(node.parentElement!)?.contentPainted) continue;
     const range = doc.createRange();
     range.selectNodeContents(node);
     rects.push(...Array.from(range.getClientRects(), (rect) => documentRect(rect, doc.defaultView!)));
@@ -661,8 +662,8 @@ export function isolateExportRaster(doc: Document, identity: ExportRasterIdentit
     checkCaptureGeometry(page);
     const label = fragmentLabel(page, fragment);
     const { roots, elements } = fragment;
-    const visible = new Set(page.isolation.filter(({ visibility }) => visibility === "visible").map(({ element }) => element));
-    const originalOverflow = roots.map((root) => overflow(root, visible, label));
+    const paint = new Map(page.isolation.map(record => [record.element, record]));
+    const originalOverflow = roots.map((root) => overflow(root, paint, label));
     const originals = new Map<Element, { style: string | null; keep: string | null }>();
     const remember = (element: Element): void => {
       if (!originals.has(element)) originals.set(element, { style: element.getAttribute("style"), keep: element.getAttribute(CAPTURE_KEEP) });

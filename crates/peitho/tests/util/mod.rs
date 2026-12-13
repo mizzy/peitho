@@ -144,7 +144,7 @@ pub fn non_stacked_paragraph_deck() -> tempfile::TempDir {
 
 #[allow(dead_code)]
 pub fn footnote_separator_deck() -> tempfile::TempDir {
-    mid_line_retained_content_deck(
+    body_rule_deck(
         "# Footnote separators\n\nA claim with two sources.[^a][^b]\n\n[^a]: Source A.\n[^b]: Source B.\n",
         ".peitho-footnote-ref + .peitho-footnote-ref::before { content: \",\"; }\n",
     )
@@ -152,7 +152,7 @@ pub fn footnote_separator_deck() -> tempfile::TempDir {
 
 #[allow(dead_code)]
 pub fn link_icon_row_deck() -> tempfile::TempDir {
-    mid_line_retained_content_deck(
+    body_rule_deck(
         "# Link icons\n\n[First](https://example.com/first) [Second](https://example.com/second) [Third](https://example.com/third)\n",
         r#".slot-body a::before {
   content: ""; display: inline-block; width: 26px; height: 26px; margin-right: 10px;
@@ -164,7 +164,7 @@ pub fn link_icon_row_deck() -> tempfile::TempDir {
 
 #[allow(dead_code)]
 pub fn empty_inline_code_pseudo_deck(inline_block: bool) -> tempfile::TempDir {
-    mid_line_retained_content_deck(
+    body_rule_deck(
         "# Empty inline pseudo\n\nBefore `code` after.\n",
         if inline_block {
             "code::before { content: \"\"; display: inline-block; width: 0; height: 0; }\n"
@@ -175,7 +175,7 @@ pub fn empty_inline_code_pseudo_deck(inline_block: bool) -> tempfile::TempDir {
 }
 
 #[allow(dead_code)]
-fn mid_line_retained_content_deck(markdown: &str, rule: &str) -> tempfile::TempDir {
+fn body_rule_deck(markdown: &str, rule: &str) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("deck.md"), markdown).unwrap();
     fs::create_dir(dir.path().join("css")).unwrap();
@@ -190,6 +190,77 @@ fn mid_line_retained_content_deck(markdown: &str, rule: &str) -> tempfile::TempD
 
 #[allow(dead_code)]
 pub fn clip_path_heading_deck() -> tempfile::TempDir {
+    clipped_heading_deck(
+        "position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%);",
+    )
+}
+
+#[allow(dead_code)]
+pub fn legacy_clip_heading_deck() -> tempfile::TempDir {
+    let dir = clipped_heading_deck("position: absolute; clip: rect(0 0 0 0);");
+    let path = dir.path().join("layouts/title-body-code.html");
+    let mut layout = fs::read_to_string(&path).unwrap();
+    // Exercise Chrome's computed serialization, including the older space
+    // grammar and auto edges, before the shared measurement inspects the deck.
+    let section_end = layout.rfind("</section>").expect("layout has a section");
+    layout.insert_str(
+        section_end,
+        r#"<script>
+{
+  const heading = document.querySelector('.section-title');
+  for (const [authored, expected] of [
+    ['rect(0 0 0 0)', 'rect(0px, 0px, 0px, 0px)'],
+    ['rect(0px, 0px, 0px, 0px)', 'rect(0px, 0px, 0px, 0px)'],
+    ['rect(auto 40px auto 0)', 'rect(auto, 40px, auto, 0px)'],
+    ['rect(auto, auto, auto, auto)', 'rect(auto, auto, auto, auto)'],
+  ]) {
+    heading.style.clip = authored;
+    const computed = getComputedStyle(heading).clip;
+    if (computed !== expected) throw new Error(`clip ${authored}: expected ${expected}, got ${computed}`);
+  }
+  heading.style.removeProperty('clip');
+}
+</script>
+"#,
+    );
+    fs::write(path, layout).unwrap();
+    dir
+}
+
+#[allow(dead_code)]
+pub fn clipped_strong_paragraph_deck() -> tempfile::TempDir {
+    body_rule_deck(
+        "# Partial clip\n\nVisible start **clipped words** visible end.\n",
+        ".slot-body strong { clip-path: inset(50%); }\n",
+    )
+}
+
+#[allow(dead_code)]
+pub fn legacy_clipped_strong_paragraph_deck() -> tempfile::TempDir {
+    body_rule_deck(
+        "# Legacy partial clip\n\nVisible start **clipped words** visible end.\n",
+        ".slot-body strong { position: absolute; left: 0; top: 0; clip: rect(0 0 0 0); }\n",
+    )
+}
+
+#[allow(dead_code)]
+pub fn own_overflow_clipped_strong_paragraph_deck() -> tempfile::TempDir {
+    body_rule_deck(
+        "# Own overflow clip\n\nVisible start **clipped words** visible end.\n",
+        ".slot-body strong { display: inline-block; width: 0; overflow: hidden; }\n",
+    )
+}
+
+#[allow(dead_code)]
+pub fn partially_clipped_list_deck() -> tempfile::TempDir {
+    body_rule_deck(
+        "# Partial list clip\n\n- first item\n- clipped item\n- third item\n",
+        ".slot-body li:nth-child(2) { clip-path: inset(50%); }\n",
+    )
+}
+
+#[allow(dead_code)]
+fn clipped_heading_deck(rule: &str) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     fs::write(
         dir.path().join("deck.md"),
@@ -213,7 +284,7 @@ pub fn clip_path_heading_deck() -> tempfile::TempDir {
     .unwrap();
     fs::write(
         css.join("section-title.css"),
-        ".peitho-slide .section-title { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }\n",
+        format!(".peitho-slide .section-title {{ {rule} }}\n"),
     )
     .unwrap();
     dir

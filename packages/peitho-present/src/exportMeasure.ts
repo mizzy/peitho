@@ -366,10 +366,11 @@ type TextPlan = {
 type InspectedText = { kind: "native"; plan: TextPlan } | { kind: "raster"; reason: FragmentRasterReason };
 const PICTURE_ROOT = "img";
 type FragmentPaint = { bounds: Rect | null;
-  hasContent: boolean; hasPaint: boolean; fullyClipped: boolean; partial: boolean };
+  hasContent: boolean; hasPaint: boolean; clippedDecorationOnly: boolean; partial: boolean };
 type RangeGeometry = { rects: DOMRect[]; top: number; bottom: number };
 type AncestorClip = { left: number; top: number; right: number; bottom: number; rounded: boolean };
 type ClipPolicy = "visibility" | "main";
+type PaintTarget = "content" | "box";
 
 /** Slot-frame heuristic; the caller's guard observes only changes left after removal. */
 function isContentSized(container: Element, actual: Rect, probeWidth: number,
@@ -626,6 +627,10 @@ function px(raw: string, property: string): number {
   return value;
 }
 
+function computedPx(raw: string): number {
+  return /^[+-]?(?:\d*\.)?\d+px$/.test(raw) ? Number.parseFloat(raw) : NaN;
+}
+
 function union(rects: readonly Rect[]): Rect | null {
   if (!rects.length) return null;
   const x = Math.min(...rects.map((rect) => rect.x));
@@ -639,6 +644,9 @@ function union(rects: readonly Rect[]): Rect | null {
 class Measurement {
   private readonly slotContentSized = new WeakMap<Element, boolean>();
   private readonly styles = new Map<Element, CSSStyleDeclaration>();
+  // Like styles, these values are read only during this measurement. Capture
+  // uses recorded paint actions; remeasurement creates fresh caches.
+  private readonly clipSurvival = new Map<Element, Partial<Record<PaintTarget, boolean>>>();
   private readonly runRects = new WeakMap<Node, DOMRect[]>();
   private readonly colors = new Map<string, MeasuredColor>();
   private readonly normalLineHeights = new Map<string, number>();
@@ -1145,33 +1153,31 @@ class Measurement {
     source.roots.forEach(root => visit(root));
     for (const range of source.ranges) Array.from(range.startContainer.childNodes).forEach(node => visit(node, range));
     const rects: Rect[] = [];
-    let survivesClips = false;
-    const recordPaint = (rect: Rect, element: Element, ownDecoration = false): void => {
-      rects.push(rect);
-      survivesClips ||= this.paintSurvivesEmptyClips(element, ownDecoration);
-    };
     const textPaint = texts.flatMap(text => {
       const element = text.parentElement!;
-      if (!this.painted(element) || px(this.style(element).fontSize, "font-size") === 0) return [false];
+      // Preserve main's visibility-before-default-ignorable ordering for empty clips too.
+      if (!this.contentPainted(element) || px(this.style(element).fontSize, "font-size") === 0) return [false];
       const boxes = this.glyphRects(text).filter(rect => rect.width > 0 && rect.height > 0);
       // Default-ignorable controls with no advance are not missing glyph ink.
       // A soft hyphen that actually paints at a line break still counts.
       if (!boxes.length && !text.data.replace(/\p{Default_Ignorable_Code_Point}/gu, "").trim()) return [];
-      boxes.forEach(rect => recordPaint(this.relative(rect), element));
+      boxes.forEach(rect => rects.push(this.relative(rect)));
       return [boxes.length > 0];
     });
     const embedded = [...elements].filter(element => element.matches(NON_TEXT));
     const embeddedPaint = embedded.map(element => {
-      if (!this.painted(element)) return false;
+      if (!this.contentPainted(element)) return false;
       const rect = this.rect(element);
       if (rect.w <= 0 || rect.h <= 0) return false;
-      recordPaint(rect, element);
+      rects.push(rect);
       return true;
     });
-    const contentSurvivesClips = survivesClips;
     let decoration = false;
+    let decorationPaint = false;
     for (const element of elements) {
-      if (!this.painted(element)) continue;
+      // Keep potential decoration separate so a decoration-only fragment whose
+      // paint is entirely clipped retains #889's Hidden result.
+      if (!this.cssPainted(element)) continue;
       const rect = this.rect(element);
       if (rect.w <= 0 || rect.h <= 0) continue;
       const css = this.style(element);
@@ -1182,26 +1188,32 @@ class Measurement {
           && !["none", "hidden"].includes(css[`border${side}Style`]) && this.color(css[`border${side}Color`]).a > 0);
       if (paints) {
         // Overflow clips content, never the box's own decoration.
-        recordPaint(rect, element, true);
         decoration = true;
+        if (this.boxPainted(element)) {
+          rects.push(rect);
+          decorationPaint = true;
+        }
       }
       if (this.pseudos(element).some(pseudo => this.pseudoPaints(element, pseudo))) {
-        recordPaint(rect, element);
         decoration = true;
+        if (this.contentPainted(element)) {
+          rects.push(rect);
+          decorationPaint = true;
+        }
       }
     }
     const hasContent = texts.some(text => text.data.replace(/\p{Default_Ignorable_Code_Point}/gu, "").trim().length > 0)
       || embedded.length > 0;
-    const hasPaint = textPaint.some(Boolean) || embeddedPaint.some(Boolean) || (!hasContent && decoration);
+    const hasPaint = textPaint.some(Boolean) || embeddedPaint.some(Boolean) || (!hasContent && decorationPaint);
     return { bounds: union(rects), hasContent, hasPaint,
-      fullyClipped: hasPaint && !(hasContent ? contentSurvivesClips : survivesClips),
+      clippedDecorationOnly: !hasContent && decoration && !decorationPaint,
       partial: [...textPaint, ...embeddedPaint].some(value => !value)
-        || [...elements].some(element => this.isBlock(element) && !this.painted(element)) };
+        || [...elements].some(element => this.isBlock(element) && !this.boxPainted(element)) };
   }
 
   /** #808's hidden decision also applies to retained DOM boxes. */
   private hiddenByPaint(paint: FragmentPaint, requiredRaster = false): boolean {
-    return paint.fullyClipped || ((paint.hasContent || requiredRaster) && !paint.hasPaint);
+    return paint.clippedDecorationOnly || ((paint.hasContent || requiredRaster) && !paint.hasPaint);
   }
 
   private classifyFragment(source: FragmentSource, imageSlot: boolean, images: Element[], bounds: Rect | null,
@@ -1215,7 +1227,7 @@ class Measurement {
       return { kind: "raster", ...(hint ? { reason: JSON.parse(hint) as RasterReason } : {}) };
     }
     if (!paint.hasContent && !paint.hasPaint && ((!bounds || bounds.w <= 0 || bounds.h <= 0)
-      || source.roots.some(root => !this.painted(root)))) {
+      || source.roots.some(root => !this.boxPainted(root)))) {
       return imageSlot || source.roots.some(root => root.matches("table"))
         ? { kind: "hidden" } : { kind: "native", frameless: true };
     }
@@ -1303,7 +1315,7 @@ class Measurement {
     const style = this.pseudoStyle(element, selector);
     if (!style.content || ["none", "normal"].includes(style.content)
       || style.display === "none" || ["absolute", "fixed"].includes(style.position)
-      || !this.painted(element, style)) return false;
+      || !this.contentPainted(element, style)) return false;
     // Pseudos have no DOM rects, so #808's fragment paint/clip inspection cannot
     // prove them hidden. After the shared CSS visibility check, err toward raster.
     return style.display === "contents" || style.display.startsWith("inline") || (!!style.cssFloat && style.cssFloat !== "none");
@@ -1325,7 +1337,7 @@ class Measurement {
 
   retainedBoxRects(node: Node): DOMRect[] {
     const owner = node instanceof Element ? node : node.parentElement;
-    if (!owner || !this.painted(owner)) return [];
+    if (!owner || !(node instanceof Element ? this.boxPainted(owner) : this.contentPainted(owner))) return [];
     // Collapsible whitespace in this inline context paints no retained content,
     // including the renderer's separator outside adjacent fragment ranges.
     if (node.nodeType === Node.TEXT_NODE && !node.nodeValue?.trim()) return [];
@@ -1496,7 +1508,8 @@ class Measurement {
       if (element.hasAttribute(CAPTURE_KEEP)) throw new Error(`ExportCaptureDomError: ${label}: reserved capture attribute ${CAPTURE_KEEP}`);
       if (element.closest(REVEAL_HIDDEN)) continue;
       if (element === page.slide || page.slide.contains(element)) {
-        page.isolation.push({ element, visibility: this.style(element).visibility, pseudos: this.pseudos(element) });
+        page.isolation.push({ element, visibility: this.style(element).visibility,
+          boxPainted: this.boxPainted(element), contentPainted: this.contentPainted(element), pseudos: this.pseudos(element) });
       } else if (ancestors.has(element)) recordCaptureGuard(page, `${label} isolation ancestor ${element.tagName}`, element, true);
       else {
         const rect = element.getBoundingClientRect();
@@ -1545,7 +1558,7 @@ class Measurement {
       let joiningText = false;
       for (let node = walker.nextNode(); node; node = walker.nextNode()) {
         if (node.nodeValue && !node.parentElement!.closest(REVEAL_HIDDEN)
-          && this.painted(node.parentElement!) && !covered(node)) {
+          && this.contentPainted(node.parentElement!) && !covered(node)) {
           const range = this.doc.createRange();
           range.selectNodeContents(node);
           if (Array.from(range.getClientRects()).some((rect) => rect.width > 0 && rect.height > 0)) {
@@ -1658,7 +1671,7 @@ class Measurement {
         pinColor ||= this.listMarker(parent)?.retainedGlyph ?? false;
       }
       const kinds = new Set<ExportDecorationDiagnostic["kind"]>();
-      if (!rasterContent && this.painted(element)) {
+      if (!rasterContent && this.boxPainted(element)) {
         if (retained.some(({ property }) => property === "outline-color")) kinds.add("outline");
         for (let current: Element | null = element; current; current = current.parentElement) {
           if (!raster) for (const kind of this.effects(current)) kinds.add(kind);
@@ -1667,7 +1680,7 @@ class Measurement {
         if (listImage) kinds.add("list-image");
         if (this.borderImage(element)) kinds.add("border-image");
       }
-      if (!rasterContent && !inlineContainer && this.painted(element)) {
+      if (!rasterContent && !inlineContainer && this.boxPainted(element)) {
         if (!this.clipText(element) && retained.some(({ property }) => property === "background-image")) {
           const gradient = /gradient\(/i.test(style.backgroundImage);
           if (gradient) kinds.add("gradient");
@@ -1680,8 +1693,10 @@ class Measurement {
             style.borderBottomRightRadius].some((radius) => radius !== "0px") ? "radius" : "fill");
         }
       }
-      if (!rasterContent && (pseudos.some((pseudo) => this.pseudoPaints(element, pseudo))
-        || (marker?.paint.style === "none" && this.pseudoPaints(element, marker.pseudo)))) kinds.add("generated");
+      const generatedPaints = (pseudo: RecordedPseudo): boolean =>
+        this.contentPainted(element, this.pseudoStyle(element, pseudo.selector)) && this.pseudoPaints(element, pseudo);
+      if (!rasterContent && (pseudos.some(generatedPaints)
+        || (marker?.paint.style === "none" && generatedPaints(marker.pseudo)))) kinds.add("generated");
       for (const kind of kinds) {
         this.note(fragment, kind, ["filter", "backdrop-filter", "mix-blend-mode"].includes(kind)
           ? `CSS ${kind} is not carried to editable shape properties.` : undefined);
@@ -1704,7 +1719,7 @@ class Measurement {
         const width = px(css[`border${side}Width`], `cell border-${side} width`);
         const style = css[`border${side}Style`];
         const color = this.color(css[`border${side}Color`], this.opacity(element));
-        return { hidden: style === "hidden", line: this.painted(element)
+        return { hidden: style === "hidden", line: this.boxPainted(element)
           && width > 0 && !["none", "hidden"].includes(style) && color.a > 0
           ? { width, style, color } : null };
       });
@@ -1809,7 +1824,7 @@ class Measurement {
   /** Walk the containing-block chain as well as DOM ancestry. An out-of-flow
    * box escapes intervening overflow until its containing block is reached.
    * https://www.w3.org/TR/css-position-3/#def-cb */
-  private *clipAncestors(start: Element, policy: ClipPolicy, ownDecoration = false): Generator<{ css: CSSStyleDeclaration; clip: AncestorClip | null }> {
+  private *clipAncestors(start: Element, policy: ClipPolicy, target: PaintTarget): Generator<{ css: CSSStyleDeclaration; clip: AncestorClip | null }> {
     let positioning: "absolute" | "fixed" | null = null;
     let uncertainContainer = false;
     for (let ancestor: Element | null = start; ancestor; ancestor = ancestor.parentElement) {
@@ -1829,13 +1844,14 @@ class Measurement {
       if (policy === "visibility" && positioning && !establishesContainer && hasBox
         && css.display !== "inline" && willChange.includes("contain")) uncertainContainer = true;
       if (positioning && establishesContainer) positioning = null;
-      let clip = uncertainContainer || (ownDecoration && ancestor === start) ? null
+      let clip = uncertainContainer || (target === "box" && ancestor === start) ? null
         : this.effectiveClipRect(ancestor, start, css, positioning === null, policy);
-      // Unlike overflow, a clip path clips the box's own paint and every
+      // Unlike overflow, clip/clip-path clip the box's own paint and every
       // descendant, regardless of which box establishes its containing block.
-      const path = policy === "visibility" ? this.clipPathRect(ancestor, css) : null;
-      if (path) clip = clip ? { left: Math.max(clip.left, path.left), top: Math.max(clip.top, path.top),
-        right: Math.min(clip.right, path.right), bottom: Math.min(clip.bottom, path.bottom), rounded: false } : path;
+      if (policy === "visibility") for (const region of [this.clipPathRect(ancestor, css), this.legacyClipRect(ancestor, css)]) {
+        if (region) clip = clip ? { left: Math.max(clip.left, region.left), top: Math.max(clip.top, region.top),
+          right: Math.min(clip.right, region.right), bottom: Math.min(clip.bottom, region.bottom), rounded: false } : region;
+      }
       yield { css, clip };
       // Chrome's top layer escapes ancestor clips; its own content clip still
       // applies. jsdom cannot open these states, so tests stub only matches().
@@ -1845,26 +1861,49 @@ class Measurement {
     }
   }
 
-  /** Only resolve shapes whose empty region can be proved from a single CSS
-   * box. Unknown syntax/geometry stays visible; radii cannot empty an inset. */
-  private clipPathRect(element: Element, css: CSSStyleDeclaration): AncestorClip | null {
-    const raw = css.clipPath;
-    if (!raw || raw === "none" || element.namespaceURI !== "http://www.w3.org/1999/xhtml"
+  /** Clip offsets require one unfragmented HTML reference box. */
+  private clipReferenceBox(element: Element, css: CSSStyleDeclaration, reference = "border-box"): Rect | null {
+    if (element.namespaceURI !== "http://www.w3.org/1999/xhtml"
       || ["none", "contents"].includes(css.display) || element.getClientRects().length !== 1) return null;
-    const shape = raw.match(/^(?:(border-box|padding-box|content-box|margin-box)\s+)?(inset|rect|xywh|circle|ellipse)\((.*)\)(?:\s+(border-box|padding-box|content-box|margin-box))?$/);
-    if (!shape || (shape[1] && shape[4])) return null;
-    const reference = shape[1] ?? shape[4] ?? "border-box";
     const box = this.rect(element);
     const edge = (side: typeof SIDES[number]): number => {
-      const length = (raw: string): number => /^[+-]?(?:\d*\.)?\d+px$/.test(raw) ? Number.parseFloat(raw) : NaN;
-      if (reference === "margin-box") return -length(css[`margin${side}`]);
-      return (reference === "border-box" ? 0 : length(css[`border${side}Width`]))
-        + (reference === "content-box" ? length(css[`padding${side}`]) : 0);
+      if (reference === "margin-box") return -computedPx(css[`margin${side}`]);
+      return (reference === "border-box" ? 0 : computedPx(css[`border${side}Width`]))
+        + (reference === "content-box" ? computedPx(css[`padding${side}`]) : 0);
     };
     const [left, top, right, bottom] = SIDES.map(edge);
     const x = box.x + left, y = box.y + top;
     const w = Math.max(0, box.w - left - right), h = Math.max(0, box.h - top - bottom);
     if (![x, y, w, h].every(Number.isFinite)) return null;
+    return { x, y, w, h };
+  }
+
+  /** Legacy clip uses border-box offsets and only applies to absolute/fixed boxes.
+   * Chrome serializes both authored rect grammars with commas and px lengths. */
+  private legacyClipRect(element: Element, css: CSSStyleDeclaration): AncestorClip | null {
+    if (!["absolute", "fixed"].includes(css.position)) return null;
+    const match = css.clip?.match(/^rect\(([^()]*)\)$/);
+    if (!match) return null;
+    const args = match[1].trim().split(/\s*,\s*/);
+    if (args.length !== 4) return null;
+    const box = this.clipReferenceBox(element, css);
+    if (!box) return null;
+    const edges = args.map((value, i) => value === "auto" ? (i === 1 ? box.w : i === 2 ? box.h : 0)
+      : computedPx(value));
+    if (!edges.every(Number.isFinite)) return null;
+    return { left: box.x + edges[3], top: box.y + edges[0], right: box.x + edges[1], bottom: box.y + edges[2], rounded: false };
+  }
+
+  /** Only resolve shapes whose empty region can be proved from a single CSS
+   * box. Unknown syntax/geometry stays visible; radii cannot empty an inset. */
+  private clipPathRect(element: Element, css: CSSStyleDeclaration): AncestorClip | null {
+    const raw = css.clipPath;
+    if (!raw || raw === "none") return null;
+    const shape = raw.match(/^(?:(border-box|padding-box|content-box|margin-box)\s+)?(inset|rect|xywh|circle|ellipse)\((.*)\)(?:\s+(border-box|padding-box|content-box|margin-box))?$/);
+    if (!shape || (shape[1] && shape[4])) return null;
+    const box = this.clipReferenceBox(element, css, shape[1] ?? shape[4] ?? "border-box");
+    if (!box) return null;
+    const { x, y, w, h } = box;
     // Computed lengths are px, percentages, or calc sums of the two. Keep a
     // calc expression together; unsupported/nested math fails the length parser.
     const tokens = (raw: string): string[] => raw.trim().match(/calc\([^()]*\)|[^\s]+/g) ?? [];
@@ -1949,15 +1988,21 @@ class Measurement {
 
   /** Only a clipper with an empty clipped axis hides content. Paint outside a
    * nonempty clipper keeps main's classification; uncertain geometry is visible. */
-  private paintSurvivesEmptyClips(start: Element, ownDecoration: boolean): boolean {
-    const ancestors = [...this.clipAncestors(start, "visibility", ownDecoration)];
+  private paintSurvivesEmptyClips(start: Element, target: PaintTarget): boolean {
+    const survival = this.clipSurvival.get(start) ?? {};
+    const cached = survival[target];
+    if (cached !== undefined) return cached;
+    const ancestors = [...this.clipAncestors(start, "visibility", target)];
     // Rects are viewport-aligned. Insets in transformed or fragmented boxes
     // cannot be subtracted reliably in that coordinate system.
-    if (ancestors.some(({ css }) => this.nonIdentityTransform(css) || (css.perspective && css.perspective !== "none")
+    const survives = ancestors.some(({ css }) => this.nonIdentityTransform(css) || (css.perspective && css.perspective !== "none")
       || (css.zoom && !["1", "normal", "100%"].includes(css.zoom))
       || (css.columnCount && !["auto", "1"].includes(css.columnCount))
-      || (css.columnWidth && css.columnWidth !== "auto"))) return true;
-    return ancestors.every(({ clip }) => clip === null || (clip.right > clip.left && clip.bottom > clip.top));
+      || (css.columnWidth && css.columnWidth !== "auto"))
+      || ancestors.every(({ clip }) => clip === null || (clip.right > clip.left && clip.bottom > clip.top));
+    survival[target] = survives;
+    this.clipSurvival.set(start, survival);
+    return survives;
   }
 
   /** Identity transforms establish containing blocks without changing clip geometry. */
@@ -1980,7 +2025,7 @@ class Measurement {
 
   /** The shared ancestor walk retains main's native picture/table eligibility. */
   private clippedOrTransformed(painted: Rect, start: Element): boolean {
-    for (const { css, clip } of this.clipAncestors(start, "main")) {
+    for (const { css, clip } of this.clipAncestors(start, "main", "content")) {
       if ([css.clipPath, css.maskImage, css.webkitMaskImage, css.filter].some(v => v && v !== "none")
         || this.nonIdentityTransform(css)) return true;
       if (clip && (clip.rounded || painted.x < clip.left || painted.x + painted.w > clip.right
@@ -2138,7 +2183,17 @@ class Measurement {
     return opacity;
   }
 
-  painted(element: Element, pseudo?: CSSStyleDeclaration): boolean {
+  /** Content and generated pseudos are subject to the box's own overflow. */
+  contentPainted(element: Element, pseudo?: CSSStyleDeclaration): boolean {
+    return this.cssPainted(element, pseudo) && this.paintSurvivesEmptyClips(element, "content");
+  }
+
+  /** A box's existence and own paint escape its overflow, but never clip/clip-path. */
+  boxPainted(element: Element): boolean {
+    return this.cssPainted(element) && this.paintSurvivesEmptyClips(element, "box");
+  }
+
+  private cssPainted(element: Element, pseudo?: CSSStyleDeclaration): boolean {
     for (let current: Element | null = element; current; current = current.parentElement) {
       const style = this.style(current);
       if (style.display === "none" || style.contentVisibility === "hidden") return false;
@@ -2255,7 +2310,7 @@ class Measurement {
     const seen = new Set<Element>();
     const ownRoot = source.roots.length === 1 ? source.roots[0] : null;
     const visit = (element: Element): void => {
-      if (seen.has(element) || element.closest(REVEAL_HIDDEN) || !this.painted(element)) return;
+      if (seen.has(element) || element.closest(REVEAL_HIDDEN) || !this.boxPainted(element)) return;
       seen.add(element);
       const style = this.style(element);
       const box = this.box(element);
@@ -2560,7 +2615,7 @@ class Measurement {
     const candidates: Array<{ measured: MeasuredPageNumber; pseudo: RecordedPseudo }> = [];
     for (const pseudo of ["::before", "::after"] as const) {
       const style = this.pseudoStyle(this.slide, pseudo);
-      if (style.position !== "absolute" || !this.painted(this.slide)
+      if (style.position !== "absolute" || !this.contentPainted(this.slide)
         || !["block", "flow-root", "block flow", "block flow-root"].includes(style.display)
         || ["hidden", "collapse"].includes(style.visibility) || Number(style.opacity) === 0) continue;
       const align = style.direction === "rtl" ? null : this.normalizedTextAlign(style);
@@ -2858,7 +2913,7 @@ class TextMeasurement {
     this.refusal = this.measurement.textElementReason(element, this.root);
     if (this.refusal) return;
     this.elements.add(element);
-    if (!this.measurement.painted(element) && element.textContent?.trim()) {
+    if (!this.measurement.boxPainted(element) && element.textContent?.trim()) {
       this.refusal = { kind: "partiallyHidden" };
       return;
     }
@@ -3016,7 +3071,7 @@ class TextMeasurement {
         }
         generated(element, "::after");
       } else if (node.nodeType === Node.TEXT_NODE) {
-        if (!this.measurement.painted(element)) {
+        if (!this.measurement.contentPainted(element)) {
           if (!paragraphRanges && node.nodeValue?.trim()) this.refusal = { kind: "partiallyHidden" };
           return;
         }
