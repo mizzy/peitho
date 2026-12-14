@@ -2104,15 +2104,15 @@
       "excluded_regions": 0,
       "page_baselines": [
         {
-          "fidelity_score": 0.0023014257046568864,
+          "fidelity_score": 0.0023063031726579756,
           "outside_ink_delta": 0
         },
         {
-          "fidelity_score": 0.0020704408020152804,
+          "fidelity_score": 0.00209824434912857,
           "outside_ink_delta": 0
         },
         {
-          "fidelity_score": 0.001999718409586087,
+          "fidelity_score": 0.001986156045751664,
           "outside_ink_delta": 0
         }
       ],
@@ -2149,7 +2149,7 @@
             "right": 0,
             "bottom": 1
           },
-          "count_delta_fraction": 0.013054830287206266,
+          "count_delta_fraction": 0.018276762402088774,
           "line_bands": 0,
           "chrome_line_bands": 0
         },
@@ -2185,7 +2185,7 @@
             "right": 0,
             "bottom": 1
           },
-          "count_delta_fraction": 0.09665871121718377,
+          "count_delta_fraction": 0.03818615751789976,
           "line_bands": 0,
           "chrome_line_bands": 0
         },
@@ -2221,7 +2221,7 @@
             "right": -1,
             "bottom": 1
           },
-          "count_delta_fraction": 0.07066666666666667,
+          "count_delta_fraction": 0.056,
           "line_bands": 0,
           "chrome_line_bands": 0
         }
@@ -2336,7 +2336,7 @@
       "excluded_regions": 0,
       "page_baselines": [
         {
-          "fidelity_score": 0.0033066582754629624,
+          "fidelity_score": 0.003296021258850762,
           "outside_ink_delta": 1
         },
         {
@@ -2405,7 +2405,7 @@
             "right": 0,
             "bottom": 1
           },
-          "count_delta_fraction": 0.22,
+          "count_delta_fraction": 0.14,
           "line_bands": 0,
           "chrome_line_bands": 0
         },

@@ -8,7 +8,7 @@ let measureExport: TestMeasure;
 const mainSource = process.env.EXPORT_MAIN_MEASURE_SOURCE;
 const historicalProtocol: { sourceFile: string; entryPoint: string; pagesId: string; context: string; measuredAttribute: string } =
   JSON.parse(readFileSync("test/fixtures/export-main-protocol.json", "utf8"));
-const protocol = mainSource ? historicalProtocol : {
+const protocol = mainSource?.endsWith(`/${historicalProtocol.sourceFile}`) ? historicalProtocol : {
   entryPoint: "measureExport", pagesId: "peitho-export-pages", context: "export measurement",
   measuredAttribute: "data-peitho-export-measured"
 };
@@ -8186,13 +8186,16 @@ it("keeps a visible caption when a table's cell grid has zero size", async () =>
 // measurements, never an expectation measured by the implementation under test.
 // Issue #886 adds the required decoration radius and transfers the rounded
 // descendant in tour-container-code-border; other recorded values stay frozen.
+// The transparent-hr case was recorded from main 811e15f; the single revision
+// field continues to identify the original cohort (see the #906 design record).
 const mainMeasurements = JSON.parse(readFileSync("test/fixtures/export-main-measurements.json", "utf8")) as {
   revision: string; measurements: Record<string, ExportMeasurement>;
 };
 const recordedMain: Record<string, ExportMeasurement> = {};
 afterAll(() => {
-  if (mainSource && Object.keys(recordedMain).length === mainMeasurementCases.length) {
-    writeFileSync("test/fixtures/export-main-measurements.json", JSON.stringify({
+  const output = process.env.EXPORT_MAIN_MEASURE_OUTPUT;
+  if (mainSource && (output || Object.keys(recordedMain).length === mainMeasurementCases.length)) {
+    writeFileSync(output ?? "test/fixtures/export-main-measurements.json", JSON.stringify({
       revision: mainMeasurements.revision, measurements: recordedMain
     }, null, 2) + "\n");
   }
@@ -9044,5 +9047,356 @@ it.each(["self", "ancestor"])("keeps clip-path geometry undecidable through CSS 
   // The unzoomed reference height is 30px: two 8px insets leave paint.
   browser.styles.set(clip, { clipPath: "inset(8px 0px)", zoom: target === "self" ? "0.5" : "1" });
   if (target === "ancestor") browser.styles.set(slide.querySelector(".zoom")!, { zoom: "0.5" });
+  expect((await measured()).pages[0].slots[0].fragments[0].content.kind).toBe("text");
+});
+
+// #906: legacy clip and per-node empty-clip survival share #889's paint seam.
+it.each([
+  ["rect(0px, 0px, 0px, 0px)", "absolute", "hidden"],
+  ["rect(0px, 0px, 30px, 0px)", "fixed", "hidden"],
+  ["rect(15px, 200px, 15px, 0px)", "absolute", "hidden"],
+  ["rect(auto, 0px, auto, auto)", "absolute", "hidden"],
+  ["rect(0px, auto, 0px, auto)", "absolute", "hidden"],
+  ["rect(40px, auto, auto, 0px)", "absolute", "hidden"],
+  ["rect(auto, auto, auto, auto)", "absolute", "text"],
+  ["rect(auto, 40px, auto, 0px)", "absolute", "text"],
+  ["rect(0px, 40px, 200px, 0px)", "absolute", "text"],
+  ["auto", "absolute", "text"],
+  ["rect(0px, 0px, 0px, 0px)", "static", "text"],
+  ["rect(0px, 0px, 0px, 0px)", "relative", "text"],
+  ["rect(0px, 0px, 0px, 0px)", "sticky", "text"],
+  ["rect(0%, 0%, 0%, 0%)", "absolute", "text"],
+  ["rect(0em, 0em, 0em, 0em)", "absolute", "text"],
+  ["rect(0px 0px 0px 0px)", "absolute", "text"],
+])("decides legacy clip %s at position %s: %s", async (clip, position, kind) => {
+  const browser = layout();
+  const slide = fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">Legacy clipped text</p>');
+  browser.boxes.set(slide, rect(0, 0, 1280, 720));
+  const p = slide.querySelector("p")!;
+  browser.boxes.set(p, rect(110, 220, 200, 30));
+  browser.styles.set(p, { clip, position });
+  const fragment = (await measured()).pages[0].slots[0].fragments[0];
+  expect(fragment.content.kind).toBe(kind);
+  if (kind === "hidden") expect(fragment).toMatchObject({ rect: null, decorations: [] });
+});
+
+it.each(["static", "absolute", "fixed"].flatMap(position => [false, true].map(overflow => ({ position, overflow }))))(
+  "applies an empty legacy clip to $position descendants with overflow=$overflow", async ({ position, overflow }) => {
+    const browser = layout();
+    const slide = fixture('<h1 class="section-title"><span data-peitho-slot="title" data-peitho-accepts="inline">'
+      + '<!--peitho-frag title:0-->Hidden title<!--peitho-frag--></span></h1>');
+    browser.boxes.set(slide, rect(0, 0, 1280, 720));
+    const heading = slide.querySelector("h1")!;
+    browser.boxes.set(heading, rect(80, 60, overflow ? 1 : 200, overflow ? 1 : 30));
+    browser.styles.set(heading, { position: "absolute", clip: "rect(0px, 0px, 0px, 0px)",
+      ...(overflow ? { overflowX: "hidden", overflowY: "hidden" } : {}) });
+    browser.styles.set(slide.querySelector("span")!, { position });
+    const slot = (await measured()).pages[0].slots[0];
+    expect(slot.fragments[0]).toMatchObject({ rect: null, content: { kind: "hidden" } });
+    expect(slot.raster).toBeUndefined();
+  }
+);
+
+it.each([
+  { clip: "rect(26px, auto, auto, auto)", overflowY: "hidden", borderBottomWidth: "4px" },
+  { clip: "rect(0px, auto, 15px, auto)", clipPath: "inset(15px 0px 0px)" },
+] as Array<Record<string, string>>)("intersects a legacy clip with the same box's other clips: %o", async css => {
+  const browser = layout();
+  const slide = fixture('<div class="clip"><p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">Intersection</p></div>');
+  browser.boxes.set(slide, rect(0, 0, 1280, 720));
+  const clip = slide.querySelector(".clip")!;
+  browser.boxes.set(clip, rect(110, 220, 200, 30));
+  browser.styles.set(clip, { position: "absolute", ...css });
+  expect((await measured()).pages[0].slots[0].fragments[0].content.kind).toBe("hidden");
+});
+
+it.each(["transform", "zoom", "columns", "fragmented", "contents", "svg"])(
+  "keeps legacy clip geometry undecidable for %s", async shape => {
+    const browser = layout();
+    const slide = fixture('<div class="clip"><p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">Conservatively visible</p></div>');
+    browser.boxes.set(slide, rect(0, 0, 1280, 720));
+    const clip = slide.querySelector(".clip")!;
+    browser.styles.set(clip, { position: "absolute", clip: "rect(0px, 0px, 0px, 0px)",
+      ...(shape === "contents" ? { display: "contents" } : {}) });
+    if (shape === "transform") browser.styles.set(slide, { transform: "matrix(2, 0, 0, 2, 0, 0)" });
+    if (shape === "zoom") browser.styles.set(slide, { zoom: "0.5" });
+    if (shape === "columns") browser.styles.set(slide, { columnCount: "2" });
+    if (shape === "fragmented") Object.defineProperty(clip, "getClientRects", { configurable: true,
+      value: () => [rect(110, 220, 100, 30), rect(210, 220, 100, 30)] as unknown as DOMRectList });
+    if (shape === "svg") vi.spyOn(clip, "namespaceURI", "get").mockReturnValue("http://www.w3.org/2000/svg");
+    expect((await measured()).pages[0].slots[0].fragments[0].content.kind).toBe("text");
+  }
+);
+
+it.each([false, true])("applies legacy clip to decoration-only fragments: clipped=%s", async clipped => {
+  const browser = layout();
+  const slide = fixture('<div data-peitho-slot="body" data-peitho-accepts="blocks"><hr data-peitho-frag="body:0"></div>');
+  browser.boxes.set(slide, rect(0, 0, 1280, 720));
+  browser.styles.set(slide.querySelector("hr")!, { position: "absolute",
+    clip: clipped ? "rect(0px, 0px, 0px, 0px)" : "rect(auto, auto, auto, auto)",
+    borderTopStyle: "solid", borderTopWidth: "2px" });
+  expect((await measured()).pages[0].slots[0].fragments[0].content.kind).toBe(clipped ? "hidden" : "text");
+});
+
+const emptyContentClips: Array<Record<string, string>> = [
+  { clipPath: "inset(50%)" },
+  { position: "absolute", clip: "rect(0px, 0px, 0px, 0px)" },
+];
+
+it.each([{ visibility: "hidden" }, ...emptyContentClips,
+  { height: "0px", overflowX: "hidden", overflowY: "hidden" }])(
+  "omits generated decoration notes when the pseudo cannot paint: %o", async css => {
+    const browser = layout();
+    const slide = fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">Visible<span></span></p>');
+    const span = slide.querySelector("span")!;
+    browser.styles.set(span, { ...css, ...(css.height === "0px" ? { display: "inline-block" } : {}) });
+    if (css.height === "0px") browser.boxes.set(span, rect(160, 220, 200, 0));
+    browser.pseudos.set(span, { "::before": { content: '"x"', display: "inline",
+      visibility: css.visibility ?? "visible" } });
+    const api = await captureApi();
+    const measurement: ExportMeasurement = JSON.parse(await api.measureExport(document));
+    expect(measurement.pages[0].slots[0].fragments[0].content.kind).toBe("text");
+    const background = JSON.parse(api.prepareExportBackground(document, { key: "intro", step: 3 }));
+    expect(background.diagnostics).toEqual([]);
+  }
+);
+
+it.each(emptyContentClips)("hides one whole inline fragment while its siblings stay native: %o", async css => {
+  const browser = layout();
+  const slide = fixture('<h1><span data-peitho-slot="title" data-peitho-accepts="inline">'
+    + '<!--peitho-frag title:0--><em>First</em><!--peitho-frag--> '
+    + '<!--peitho-frag title:1--><strong>Hidden</strong><!--peitho-frag--> '
+    + '<!--peitho-frag title:2--><em>Third</em><!--peitho-frag--></span></h1>');
+  browser.styles.set(slide.querySelector("strong")!, css);
+  const slot = (await measured()).pages[0].slots[0];
+  expect(slot.raster).toBeUndefined();
+  expect(slot.fragments.map(fragment => fragment.content.kind)).toEqual(["text", "hidden", "text"]);
+  expect(slot.fragments[1]).toMatchObject({ rect: null, decorations: [] });
+  for (const [index, text] of [[0, "First"], [2, "Third"]] as const) {
+    expect(slot.fragments[index].content).toMatchObject({ paragraphs: [{ runs: [{ text }] }] });
+  }
+});
+
+it.each(["absolute", "fixed"])("keeps %s text native when it escapes a block's empty overflow", async position => {
+  const browser = layout();
+  const slide = fixture('<div data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">'
+    + '<div class="collapsed"><p>Escaped text</p></div></div>');
+  browser.boxes.set(slide, rect(0, 0, 1280, 720));
+  browser.boxes.set(slide.querySelector('[data-peitho-frag]')!, rect(100, 100, 300, 100));
+  const collapsed = slide.querySelector(".collapsed")!;
+  browser.boxes.set(collapsed, rect(100, 100, 300, 0));
+  browser.styles.set(collapsed, { height: "0px", overflowX: "hidden", overflowY: "hidden" });
+  browser.styles.set(slide.querySelector("p")!, { position });
+  browser.boxes.set(slide.querySelector("p")!, rect(100, 100, 150, 30));
+  const fragment = (await measured()).pages[0].slots[0].fragments[0];
+  expect(fragment.content).toMatchObject({ kind: "text", paragraphs: [{ runs: [{ text: "Escaped text" }] }] });
+});
+
+it.each([{ visibility: "hidden" }, ...emptyContentClips])(
+  "preserves main's hidden default-ignorable ordering for %o", async css => {
+    const browser = layout();
+    const slide = fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">'
+      + 'Visible<strong>\u200b</strong></p>');
+    const strong = slide.querySelector("strong")!;
+    browser.styles.set(strong, css);
+    browser.lines.set(strong.firstChild!, []);
+    expect((await measured()).pages[0].slots[0].fragments[0].content).toEqual({ kind: "raster",
+      reason: { kind: "fragment", reason: { kind: "partiallyHidden" } } });
+  }
+);
+
+it.each([...emptyContentClips, { display: "inline-block", width: "0px", overflowX: "hidden", overflowY: "hidden" }])(
+  "rasterizes an inner clipped run among visible runs: %o", async css => {
+  const browser = layout();
+  const slide = fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">Visible start <strong>clipped words</strong> visible end.</p>');
+  const strong = slide.querySelector("strong")!;
+  browser.styles.set(strong, css);
+  if (css.width === "0px") browser.boxes.set(strong, rect(160, 220, 0, 30));
+  const api = await captureApi();
+  const fragment = (JSON.parse(await api.measureExport(document)) as ExportMeasurement).pages[0].slots[0].fragments[0];
+  expect(fragment.content).toEqual({ kind: "raster", reason: { kind: "fragment", reason: { kind: "partiallyHidden" } } });
+  api.isolateExportRaster(document, { key: "intro", step: 3, fragment: "body:0" });
+  expect(strong.style.visibility).toBe("visible");
+  api.restoreExportRaster(document);
+  api.prepareExportBackground(document, { key: "intro", step: 3 });
+  expect(slide.querySelector("p")!.style.getPropertyValue("-webkit-text-fill-color")).toBe("transparent");
+});
+
+it.each(["slide corner", "sr-only nowrap"])("excludes empty-clipped boxes and glyphs from the raster clip: %s", async input => {
+  const browser = layout();
+  const slide = fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">Visible <strong>hidden</strong> text</p>');
+  browser.boxes.set(slide, rect(0, 0, 1280, 720));
+  const strong = slide.querySelector("strong")!;
+  const css: Record<string, string> = { position: "absolute", left: "0px", top: "0px",
+    ...(input === "sr-only nowrap" ? { width: "1px", height: "1px", whiteSpace: "nowrap",
+      overflowX: "hidden", overflowY: "hidden" } : {}) };
+  browser.boxes.set(strong, input === "slide corner" ? rect(0, 0, 200, 30) : rect(0, 0, 1, 1));
+  // Chrome reports the overflowing text range even when the 1px box clips it.
+  browser.lines.set(strong.firstChild!, [rect(0, 0, input === "sr-only nowrap" ? 1600 : 200, 30)]);
+  const api = await captureApi();
+  const captures = [];
+  for (const hidden of [{ visibility: "hidden" }, { clip: "rect(0px, 0px, 0px, 0px)" }] as Array<Record<string, string>>) {
+    browser.styles.set(strong, { ...css, ...hidden });
+    const measurement: ExportMeasurement = JSON.parse(await api.measureExport(document));
+    expect(measurement.pages[0].slots[0].fragments[0].content).toEqual({ kind: "raster",
+      reason: { kind: "fragment", reason: { kind: "partiallyHidden" } } });
+    vi.mocked(window.getComputedStyle).mockClear();
+    const capture = JSON.parse(api.isolateExportRaster(document, { key: "intro", step: 3, fragment: "body:0" }));
+    expect(capture.clip).toEqual({ x: 110, y: 220, width: 200, height: 30 });
+    expect(capture.overflow[0].descendantsRect).toEqual(capture.clip);
+    expect(vi.mocked(window.getComputedStyle).mock.calls.some(([element]) => element === strong)).toBe(false);
+    captures.push(JSON.stringify(capture.clip));
+    api.restoreExportRaster(document);
+  }
+  expect(captures[1]).toBe(captures[0]);
+});
+
+it("excludes KaTeX's clipped MathML subtree from a required raster's clip without changing its classification", async () => {
+  const browser = layout();
+  const slide = fixture('<div data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0" data-peitho-export-raster>'
+    + '<span class="katex-html">Visible math</span>'
+    + '<span class="katex-mathml"><span><span class="mathml-content">Hidden MathML</span></span></span></div>');
+  browser.boxes.set(slide, rect(0, 0, 1280, 720));
+  const root = slide.querySelector("[data-peitho-export-raster]")!;
+  const visible = slide.querySelector(".katex-html")!;
+  const mathml = slide.querySelector(".katex-mathml")!;
+  browser.boxes.set(root, rect(100, 200, 300, 40));
+  browser.boxes.set(visible, rect(100, 200, 300, 40));
+  browser.boxes.set(mathml, rect(100, 200, 1, 1));
+  browser.styles.set(mathml, { position: "absolute", clip: "rect(1px, 1px, 1px, 1px)" });
+  for (const descendant of mathml.querySelectorAll("*")) {
+    browser.boxes.set(descendant, rect(50, 150, 600, 200));
+  }
+  browser.lines.set(mathml.querySelector(".mathml-content")!.firstChild!, [rect(0, 100, 800, 300)]);
+  const api = await captureApi();
+  const measurement: ExportMeasurement = JSON.parse(await api.measureExport(document));
+  expect(measurement.pages[0].slots[0].fragments[0].content).toEqual({ kind: "raster" });
+  vi.mocked(window.getComputedStyle).mockClear();
+  const capture = JSON.parse(api.isolateExportRaster(document, { key: "intro", step: 3, fragment: "body:0" }));
+  expect(capture.clip).toEqual({ x: 100, y: 200, width: 300, height: 40 });
+  expect(capture.overflow[0].descendantsRect).toEqual(capture.clip);
+  expect(window.getComputedStyle).not.toHaveBeenCalled();
+  api.restoreExportRaster(document);
+});
+
+it("remeasures changed clips after restoring raster capture", async () => {
+  const browser = layout();
+  const slide = fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">Visible <strong>clipped words</strong></p>');
+  const strong = slide.querySelector("strong")!;
+  const api = await captureApi();
+  for (const clipPath of ["inset(50%)", "none", "inset(50%)"]) {
+    browser.styles.set(strong, { clipPath });
+    const fragment = (JSON.parse(await api.measureExport(document)) as ExportMeasurement).pages[0].slots[0].fragments[0];
+    if (clipPath === "none") {
+      expect(fragment.content.kind).toBe("text");
+    } else {
+      expect(fragment.content).toEqual({ kind: "raster", reason: { kind: "fragment", reason: { kind: "partiallyHidden" } } });
+      api.isolateExportRaster(document, { key: "intro", step: 3, fragment: "body:0" });
+      api.restoreExportRaster(document);
+    }
+  }
+});
+
+it.each(emptyContentClips)("hides all clipped inner runs even with an unclipped root decoration: %o", async css => {
+  const browser = layout();
+  const slide = fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0"><strong>Hidden</strong><em> too</em></p>');
+  browser.styles.set(slide.querySelector("p")!, { backgroundColor: "rgb(255, 0, 0)" });
+  for (const element of slide.querySelectorAll("strong,em")) browser.styles.set(element, css);
+  expect((await measured()).pages[0].slots[0].fragments[0]).toMatchObject({ rect: null, content: { kind: "hidden" }, decorations: [] });
+});
+
+it.each(["li", "td"])("rasterizes a fragment with a clipped %s among painting siblings", async tag => {
+  const browser = layout();
+  const html = tag === "li" ? '<ul data-peitho-frag="body:0"><li>First</li><li>Hidden</li><li>Third</li></ul>'
+    : '<table data-peitho-frag="body:0"><tr><td>Visible</td><td>Hidden</td></tr></table>';
+  const slide = fixture('<div data-peitho-slot="body" data-peitho-accepts="blocks">' + html + '</div>');
+  browser.styles.set(slide.querySelectorAll(tag)[1], { clipPath: "inset(50%)" });
+  expect((await measured()).pages[0].slots[0].fragments[0].content).toEqual({ kind: "raster",
+    reason: { kind: "fragment", reason: { kind: "partiallyHidden" } } });
+});
+
+it("keeps the marker with a list item rasterized for an inner clipped run", async () => {
+  const browser = layout();
+  const slide = fixture('<ul data-peitho-slot="body" data-peitho-accepts="list"><li data-peitho-frag="body:0">Visible <strong>Hidden</strong></li></ul>');
+  browser.styles.set(slide.querySelector("strong")!, { clipPath: "inset(50%)" });
+  const api = await captureApi();
+  const fragment = JSON.parse(await api.measureExport(document)).pages[0].slots[0].fragments[0];
+  expect(fragment.content.reason.reason.kind).toBe("partiallyHidden");
+  const item = slide.querySelector("li")!;
+  const capture = JSON.parse(api.isolateExportRaster(document, { key: "intro", step: 3, fragment: "body:0" }));
+  expect(pseudoRule(item, "::marker")).toBeUndefined();
+  expect(capture.trim).toBe(true);
+  api.restoreExportRaster(document);
+  api.prepareExportBackground(document, { key: "intro", step: 3 });
+  expect(pseudoRule(item, "::marker")!.getPropertyValue("color")).toBe("transparent");
+  expect(item.style.visibility).toBe("hidden");
+});
+
+it.each(["img", "div"])("rasterizes a fragment with a clipped embedded/empty %s", async tag => {
+  const browser = layout();
+  const slide = fixture('<div data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">'
+    + `Visible<${tag} class="clipped"></${tag}></div>`);
+  browser.styles.set(slide.querySelector(".clipped")!, { clipPath: "inset(50%)" });
+  expect((await measured()).pages[0].slots[0].fragments[0].content).toEqual({ kind: "raster",
+    reason: { kind: "fragment", reason: { kind: "partiallyHidden" } } });
+});
+
+it("uses a whole inline-slot picture when one fragment has a clipped inner run", async () => {
+  const browser = layout();
+  const slide = fixture('<h1><span data-peitho-slot="title" data-peitho-accepts="inline">'
+    + '<!--peitho-frag title:0-->First<!--peitho-frag--> <!--peitho-frag title:1-->Visible <strong>Hidden</strong><!--peitho-frag-->'
+    + '</span></h1>');
+  browser.styles.set(slide.querySelector("strong")!, { clipPath: "inset(50%)" });
+  const slot = (await measured()).pages[0].slots[0];
+  expect(slot.raster?.reasons).toEqual([{ fragment: "title:1", reason: { kind: "partiallyHidden" } }]);
+  expect(slot.fragments.map(fragment => fragment.content)).toEqual([{ kind: "slotRaster" }, { kind: "slotRaster" }]);
+});
+
+it("leaves unclipped legacy-clip fragments byte-identical to ordinary fragments", async () => {
+  const browser = layout();
+  const slide = fixture('<div class="clip"><p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">Unchanged text</p></div>');
+  const ordinary = JSON.stringify(await measured());
+  browser.styles.set(slide.querySelector(".clip")!, { position: "absolute", clip: "rect(auto, auto, auto, auto)" });
+  expect(JSON.stringify(await measured())).toBe(ordinary);
+});
+
+it("keeps unclipped raster capture bytes unchanged, including overhanging glyph bounds", async () => {
+  const browser = layout();
+  const slide = fixture('<p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0" data-peitho-export-raster>Visible <strong>overhang</strong></p>');
+  browser.boxes.set(slide, rect(0, 0, 1280, 720));
+  const strong = slide.querySelector("strong")!;
+  browser.boxes.set(strong, rect(300, 210, 20, 30));
+  browser.lines.set(strong.firstChild!, [rect(290, 205, 80, 50)]);
+  const api = await captureApi();
+  const captures: string[] = [];
+  for (const clip of ["auto", "rect(auto, auto, auto, auto)"]) {
+    browser.styles.set(strong, { position: "absolute", clip });
+    await api.measureExport(document);
+    const capture = api.isolateExportRaster(document, { key: "intro", step: 3, fragment: "body:0" });
+    expect(JSON.parse(capture).clip).toEqual({ x: 110, y: 205, width: 260, height: 50 });
+    captures.push(capture);
+    api.restoreExportRaster(document);
+  }
+  expect(captures[1]).toBe(captures[0]);
+});
+
+it.each(["image", "table"])("preserves main's native %s eligibility under a nonempty legacy clip", async kind => {
+  const browser = layout();
+  const slide = fixture('<div class="clip">' + (kind === "image"
+    ? '<img src="a.png" data-peitho-slot="image" data-peitho-accepts="image" data-peitho-frag="image:0">'
+    : '<table data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0"><tr><td>Native</td></tr></table>') + '</div>');
+  if (kind === "image") browser.image(slide.querySelector("img")!, true);
+  const ordinary = JSON.stringify(await measured());
+  browser.styles.set(slide.querySelector(".clip")!, { position: "absolute", clip: "rect(0px, 1px, 1px, 0px)" });
+  expect(JSON.stringify(await measured())).toBe(ordinary);
+});
+
+it.each([":modal", ":popover-open"])("keeps %s paint outside an ancestor legacy clip", async selector => {
+  const browser = layout();
+  const slide = fixture('<div class="clip"><div class="layer"><p data-peitho-slot="body" data-peitho-accepts="blocks" data-peitho-frag="body:0">Top layer</p></div></div>');
+  browser.styles.set(slide.querySelector(".clip")!, { position: "absolute", clip: "rect(0px, 0px, 0px, 0px)" });
+  const layer = slide.querySelector(".layer")!;
+  const matches = layer.matches.bind(layer);
+  vi.spyOn(layer, "matches").mockImplementation(query => query.split(/\s*,\s*/).includes(selector) || matches(query));
   expect((await measured()).pages[0].slots[0].fragments[0].content.kind).toBe("text");
 });

@@ -580,6 +580,149 @@ fn export_keyx_hides_empty_clip_path_heading() -> Result<(), Box<dyn Error>> {
 
 #[test]
 #[ignore = "requires real Chrome and the authenticated Apple schema cache"]
+fn export_keyx_hides_empty_legacy_clip_heading() -> Result<(), Box<dyn Error>> {
+    use assert_cmd::Command;
+    use predicates::prelude::*;
+    let chrome = util::test_chrome_path().expect("Chrome is required for legacy clip heading test");
+    let dir = util::legacy_clip_heading_deck();
+    Command::cargo_bin("peitho")?
+        .current_dir(dir.path())
+        .env("PEITHO_CHROME_PATH", chrome)
+        .env("NO_COLOR", "1")
+        .args(["export", "keyx"])
+        .assert()
+        .success()
+        .stdout("exported 1 slide(s) to deck.keyx\n")
+        .stderr(predicate::str::contains(
+            "note: slide 'hidden-section-title' step 0, slot 'title', fragment 'title:0' at source line 1: content is hidden by the layout's CSS and was not exported",
+        ).count(1));
+    let package = KeyxPackage::read(&std::fs::read(dir.path().join("deck.keyx"))?)?;
+    package.validate_emitted_with_picture_slot(&schema::load_pinned()?, None)?;
+    assert_eq!(package.slide_count(), 1);
+    assert_eq!(package.plain_text()?, ["Visible body."]);
+    let layout = package.layout_named("title-body-code")?;
+    for owner in [&package.main["slides"][0], layout] {
+        assert!(owner["contents"].as_array().unwrap().iter().all(|item| {
+            let info = &item["placeholder_info"];
+            info["defined"]["kind"] != "title" && info["tagged"] != "title"
+        }));
+    }
+    assert!(!package.main.to_string().contains("Hidden section title"));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires real Chrome and the authenticated Apple schema cache"]
+fn export_keyx_rasterizes_partially_clipped_paragraph() -> Result<(), Box<dyn Error>> {
+    let dir = util::clipped_strong_paragraph_deck();
+    assert_clipped_keyx_content(
+        dir.path(),
+        "partial-clip",
+        "Partial clip",
+        "Visible start clipped words visible end.",
+        &["Visible start", "clipped words", "visible end."],
+    )
+}
+
+#[test]
+#[ignore = "requires real Chrome and the authenticated Apple schema cache"]
+fn export_keyx_rasterizes_legacy_clipped_paragraph() -> Result<(), Box<dyn Error>> {
+    let dir = util::legacy_clipped_strong_paragraph_deck();
+    assert_clipped_keyx_content(
+        dir.path(),
+        "legacy-partial-clip",
+        "Legacy partial clip",
+        "Visible start clipped words visible end.",
+        &["Visible start", "clipped words", "visible end."],
+    )
+}
+
+#[test]
+#[ignore = "requires real Chrome and the authenticated Apple schema cache"]
+fn export_keyx_rasterizes_partially_clipped_list() -> Result<(), Box<dyn Error>> {
+    let dir = util::partially_clipped_list_deck();
+    assert_clipped_keyx_content(
+        dir.path(),
+        "partial-list-clip",
+        "Partial list clip",
+        "first item\nclipped item\nthird item",
+        &["first item", "clipped item", "third item"],
+    )
+}
+
+fn assert_clipped_keyx_content(
+    dir: &std::path::Path,
+    key: &str,
+    title: &str,
+    description: &str,
+    forbidden_runs: &[&str],
+) -> Result<(), Box<dyn Error>> {
+    use assert_cmd::Command;
+    use predicates::prelude::*;
+    let chrome = util::test_chrome_path().expect("Chrome is required for partial clip test");
+    let output = Command::cargo_bin("peitho")?
+        .current_dir(dir)
+        .env("PEITHO_CHROME_PATH", chrome)
+        .env("NO_COLOR", "1")
+        .args(["export", "keyx"])
+        .assert()
+        .success()
+        .stdout("exported 1 slide(s) to deck.keyx\n")
+        .stderr(predicate::str::contains(format!(
+            "note: slide '{key}' step 0, slot 'body', fragment 'body:0' at source line 3: content was exported as an image because CSS hides part of its content",
+        )).count(1))
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        stderr
+            .lines()
+            .filter(|line| line.contains("was exported as an image"))
+            .count(),
+        1,
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("is hidden by the layout's CSS"),
+        "{stderr}"
+    );
+    let package = KeyxPackage::read(&std::fs::read(dir.join("deck.keyx"))?)?;
+    package.validate_emitted_with_picture_slot(&schema::load_pinned()?, None)?;
+    assert_eq!(package.slide_count(), 1);
+    assert_eq!(package.plain_text()?, [title]);
+    // Inspect every text storage and run, including those owned by layouts.
+    let mut pending = vec![&package.main];
+    while let Some(value) = pending.pop() {
+        if let Some(object) = value.as_object() {
+            if let Some(text) = object.get("paragraphs").or_else(|| object.get("string")) {
+                let text = text.to_string();
+                assert!(
+                    forbidden_runs.iter().all(|words| !text.contains(words)),
+                    "native text in main.json: {text}"
+                );
+            }
+            pending.extend(object.values());
+        } else if let Some(array) = value.as_array() {
+            pending.extend(array);
+        }
+    }
+    let pictures: Vec<_> = package.main["slides"][0]["contents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["object"].get("image"))
+        .collect();
+    assert_eq!(
+        pictures.len(),
+        1,
+        "clipped fragment must export as one picture"
+    );
+    assert_eq!(pictures[0]["description"], description);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires real Chrome and the authenticated Apple schema cache"]
 fn export_keyx_rasterizes_first_paragraph_above_box() -> Result<(), Box<dyn Error>> {
     use assert_cmd::Command;
     use predicates::prelude::*;

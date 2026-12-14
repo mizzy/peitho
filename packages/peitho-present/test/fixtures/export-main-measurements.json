@@ -1,6 +1,86 @@
 {
   "revision": "80eb2118e61fc8d60184e31d78142997ffce1013",
   "measurements": {
+    "transparent-hr-with-empty-own-overflow": {
+      "canvas": {
+        "w": 1280,
+        "h": 720
+      },
+      "pages": [
+        {
+          "key": "intro",
+          "step": 3,
+          "slots": [
+            {
+              "name": "body",
+              "frame": {
+                "x": 110,
+                "y": 220,
+                "w": 200,
+                "h": 30
+              },
+              "fragments": [
+                {
+                  "id": "body:0",
+                  "rect": {
+                    "x": 110,
+                    "y": 220,
+                    "w": 200,
+                    "h": 2
+                  },
+                  "box": {
+                    "fill": null,
+                    "border": null,
+                    "radiusPx": 0,
+                    "ownership": "background"
+                  },
+                  "content": {
+                    "kind": "text",
+                    "paragraphs": [
+                      {
+                        "align": "left",
+                        "level": 0,
+                        "list": null,
+                        "softWrapped": false,
+                        "marginLeftPx": 1,
+                        "marginRightPx": 1,
+                        "spaceBeforePx": 1,
+                        "linePitchPx": 30,
+                        "runs": []
+                      }
+                    ],
+                    "textEndPx": 1
+                  },
+                  "decorations": []
+                }
+              ]
+            }
+          ],
+          "pageNumber": null,
+          "rootStyle": {
+            "style": {
+              "fontFamily": "Inter, \"Noto Sans JP\", sans-serif",
+              "sizePx": 24,
+              "color": {
+                "r": 17,
+                "g": 34,
+                "b": 51,
+                "a": 1
+              },
+              "bold": false,
+              "italic": false,
+              "underline": false,
+              "strike": false,
+              "letterSpacingPx": 0,
+              "baselineShift": "none",
+              "highlight": null
+            },
+            "linePitchPx": 30,
+            "align": "left"
+          }
+        }
+      ]
+    },
     "two-heading-inline-slot-left": {
       "canvas": {
         "w": 1280,

@@ -2896,6 +2896,231 @@ fn export_pptx_hides_empty_clip_path_heading() {
 
 #[test]
 #[ignore = "requires real Chrome and xmllint"]
+fn export_pptx_hides_empty_legacy_clip_heading() {
+    let chrome = util::test_chrome_path().expect("Chrome is required for legacy clip heading test");
+    let dir = util::legacy_clip_heading_deck();
+    Command::cargo_bin("peitho")
+        .unwrap()
+        .current_dir(dir.path())
+        .env("PEITHO_CHROME_PATH", chrome)
+        .env("NO_COLOR", "1")
+        .args(["export", "pptx"])
+        .assert()
+        .success()
+        .stdout("exported 1 slide(s) to deck.pptx\n")
+        .stderr(predicate::str::contains(
+            "note: slide 'hidden-section-title' step 0, slot 'title', fragment 'title:0' at source line 1: content is hidden by the layout's CSS and was not exported",
+        ).count(1));
+    let bytes = fs::read(dir.path().join("deck.pptx")).unwrap();
+    pptx_package_support::assert_package_valid_with(&bytes, &pptx_package_support::schema_root())
+        .unwrap();
+    let parts = package_xml(&bytes);
+    for (name, xml) in &parts {
+        if name.starts_with("ppt/slides/") || name.starts_with("ppt/slideLayouts/") {
+            assert!(!xml.contains("Hidden section title"), "{name}: {xml}");
+            let doc = roxmltree::Document::parse(xml).unwrap();
+            assert!(
+                !doc.descendants().any(|node| node.has_tag_name("ph")
+                    && matches!(node.attribute("type"), Some("title" | "ctrTitle"))),
+                "hidden title placeholder in {name}: {xml}"
+            );
+        }
+    }
+    assert!(slides(&parts).any(|slide| slide.contains("Visible body.")));
+}
+
+#[test]
+#[ignore = "requires real Chrome and xmllint"]
+fn export_pptx_rasterizes_partially_clipped_paragraph() {
+    let dir = util::clipped_strong_paragraph_deck();
+    let bytes = assert_clipped_pptx_content(
+        dir.path(),
+        "partial-clip",
+        "Partial clip",
+        "Visible start clipped words visible end.",
+        &["Visible start", "clipped words", "visible end."],
+    );
+    let parts = package_xml(&bytes);
+    let doc = roxmltree::Document::parse(&parts["ppt/slides/slide1.xml"]).unwrap();
+    let picture = doc
+        .descendants()
+        .find(|node| node.has_tag_name("pic"))
+        .unwrap();
+    let pixels = raster_pixels(&bytes, &parts, picture, 1);
+    assert_eq!(pixels.info.color_type, png::ColorType::Rgba);
+    let width = pixels.info.width as usize;
+    let height = pixels.info.height as usize;
+    let columns: Vec<_> = (0..width)
+        .map(|x| (0..height).any(|y| pixels.pixels[(y * width + x) * 4 + 3] > 0))
+        .collect();
+    let first = columns.iter().position(|ink| *ink).expect("left ink group");
+    let last = columns
+        .iter()
+        .rposition(|ink| *ink)
+        .expect("right ink group");
+    let mut gap = 0;
+    let mut gaps = Vec::new();
+    for &ink in &columns[first..=last] {
+        if ink {
+            if gap > 0 {
+                gaps.push(gap);
+                gap = 0;
+            }
+        } else {
+            gap += 1;
+        }
+    }
+    gaps.sort_unstable_by(|a, b| b.cmp(a));
+    assert!(gaps.len() >= 2, "expected inter-word and inter-letter gaps");
+    assert!(
+        gaps[0] >= 3 * gaps[1],
+        "clipped words must leave a gap at least three times the next largest gap: {gaps:?}"
+    );
+}
+
+#[test]
+#[ignore = "requires real Chrome and xmllint"]
+fn export_pptx_rasterizes_legacy_clipped_paragraph() {
+    let dir = util::legacy_clipped_strong_paragraph_deck();
+    let bytes = assert_clipped_pptx_content(
+        dir.path(),
+        "legacy-partial-clip",
+        "Legacy partial clip",
+        "Visible start clipped words visible end.",
+        &["Visible start", "clipped words", "visible end."],
+    );
+    let parts = package_xml(&bytes);
+    let doc = roxmltree::Document::parse(&parts["ppt/slides/slide1.xml"]).unwrap();
+    let picture = doc
+        .descendants()
+        .find(|node| node.has_tag_name("pic"))
+        .unwrap();
+    let off = picture
+        .descendants()
+        .find(|node| node.has_tag_name("off"))
+        .unwrap();
+    let ext = picture
+        .descendants()
+        .find(|node| node.has_tag_name("ext"))
+        .unwrap();
+    let y = off.attribute("y").unwrap().parse::<i64>().unwrap();
+    let height = ext.attribute("cy").unwrap().parse::<i64>().unwrap();
+    // base.css: 64px top padding + 56px * 1.05 title + 32px flex gap
+    // puts this single body row at 154.8px with a 30px * 1.35 = 40.5px pitch.
+    // Whole-pixel capture rounding fits well within these generous bounds.
+    assert!(
+        y > 150 * 9525,
+        "body picture must start below the title: {y} EMU"
+    );
+    assert!(
+        height < 80 * 9525,
+        "body picture must stay within one row: {height} EMU"
+    );
+}
+
+#[test]
+#[ignore = "requires real Chrome and xmllint"]
+fn export_pptx_rasterizes_own_overflow_clipped_paragraph() {
+    let dir = util::own_overflow_clipped_strong_paragraph_deck();
+    assert_clipped_pptx_content(
+        dir.path(),
+        "own-overflow-clip",
+        "Own overflow clip",
+        "Visible start clipped words visible end.",
+        &["Visible start", "clipped words", "visible end."],
+    );
+}
+
+#[test]
+#[ignore = "requires real Chrome and xmllint"]
+fn export_pptx_rasterizes_partially_clipped_list() {
+    let dir = util::partially_clipped_list_deck();
+    assert_clipped_pptx_content(
+        dir.path(),
+        "partial-list-clip",
+        "Partial list clip",
+        "first item\nclipped item\nthird item",
+        &["first item", "clipped item", "third item"],
+    );
+}
+
+fn assert_clipped_pptx_content(
+    dir: &Path,
+    key: &str,
+    title: &str,
+    description: &str,
+    forbidden_runs: &[&str],
+) -> Vec<u8> {
+    let chrome = util::test_chrome_path().expect("Chrome is required for partial clip test");
+    let output = Command::cargo_bin("peitho")
+        .unwrap()
+        .current_dir(dir)
+        .env("PEITHO_CHROME_PATH", chrome)
+        .env("NO_COLOR", "1")
+        .args(["export", "pptx"])
+        .assert()
+        .success()
+        .stdout("exported 1 slide(s) to deck.pptx\n")
+        .stderr(predicate::str::contains(format!(
+            "note: slide '{key}' step 0, slot 'body', fragment 'body:0' at source line 3: content was exported as an image because CSS hides part of its content",
+        )).count(1))
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        stderr
+            .lines()
+            .filter(|line| line.contains("was exported as an image"))
+            .count(),
+        1,
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("is hidden by the layout's CSS"),
+        "{stderr}"
+    );
+    let bytes = fs::read(dir.join("deck.pptx")).unwrap();
+    pptx_package_support::assert_package_valid_with(&bytes, &pptx_package_support::schema_root())
+        .unwrap();
+    let parts = package_xml(&bytes);
+    for (name, xml) in &parts {
+        if name.starts_with("ppt/slides/") || name.starts_with("ppt/slideLayouts/") {
+            let doc = roxmltree::Document::parse(xml).unwrap();
+            for node in doc.descendants().filter(|node| {
+                node.has_tag_name(("http://schemas.openxmlformats.org/drawingml/2006/main", "t"))
+            }) {
+                let text = node.text().unwrap_or_default();
+                assert!(
+                    forbidden_runs.iter().all(|words| !text.contains(words)),
+                    "native text in {name}: {text}"
+                );
+            }
+        }
+    }
+    let doc = roxmltree::Document::parse(&parts["ppt/slides/slide1.xml"]).unwrap();
+    let pictures: Vec<_> = doc
+        .descendants()
+        .filter(|node| node.has_tag_name("pic"))
+        .collect();
+    assert_eq!(
+        pictures.len(),
+        1,
+        "clipped fragment must export as one picture"
+    );
+    assert_eq!(
+        pictures[0]
+            .descendants()
+            .find(|node| node.has_tag_name("cNvPr"))
+            .unwrap()
+            .attribute("descr"),
+        Some(description)
+    );
+    assert_eq!(drawing_text(text_shape(&doc, "title")), title);
+    bytes
+}
+
+#[test]
+#[ignore = "requires real Chrome and xmllint"]
 fn export_pptx_rasterizes_first_paragraph_above_box() {
     let chrome = util::test_chrome_path().expect("Chrome is required for paragraph fallback test");
     for dir in util::first_paragraph_above_box_decks() {

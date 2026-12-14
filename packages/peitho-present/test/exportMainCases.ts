@@ -1,7 +1,9 @@
-/** Frozen by running main 80eb2118e61fc8d60184e31d78142997ffce1013 with the
+/** Originally frozen by running main 80eb2118e61fc8d60184e31d78142997ffce1013 with the
  * layout stubs in exportMeasure.test.ts (no Chrome). Regenerate from this package:
  * node test/recordExportMain.mjs
- * The command archives that revision's sources and records every case below. */
+ * The command archives that revision's sources and records every case below.
+ * transparent-hr-with-empty-own-overflow was recorded separately from main
+ * 811e15f2b5e37c5c70fe2d5f73ef1d06e981d081; see the #906 design record. */
 type MainRect = [x: number, y: number, width: number, height: number];
 export type MainMeasurementCase = {
   name: string; html: string; zeroAdvance?: boolean; probeRewrap?: boolean; styles?: Array<[string, Record<string, string>]>;
@@ -32,6 +34,19 @@ const tourCodeStyle = { fontSize: "19px", lineHeight: "30.4px", color: "rgb(219,
   whiteSpace: "pre", whiteSpaceCollapse: "preserve" };
 
 export const mainMeasurementCases: MainMeasurementCase[] = [
+  {
+    name: "transparent-hr-with-empty-own-overflow",
+    html: '<div data-peitho-slot="body" data-peitho-accepts="blocks"><hr data-peitho-frag="body:0"></div>',
+    slideRect: [0, 0, 1280, 720],
+    boxes: [["hr", [110, 220, 200, 2]]],
+    // Chrome's UA hr has overflow:hidden and 1px borders around a zero-height
+    // padding box. A theme making those borders transparent hides no content.
+    styles: [["hr", { overflowX: "hidden", overflowY: "hidden", height: "0px",
+      ...Object.fromEntries(["Top", "Right", "Bottom", "Left"].flatMap(side => [
+        [`border${side}Width`, "1px"], [`border${side}Style`, "inset"],
+        [`border${side}Color`, "rgba(0, 0, 0, 0)"],
+      ])) }]],
+  },
   ...["left", "center", "right"].map(textAlign => {
     const x = textAlign === "left" ? 100 : textAlign === "center" ? 337 : 574;
     return {

@@ -781,6 +781,8 @@ What becomes a picture or stays in the background:
   formatting), or accept that it is fixed.
 - Math, embed cards, Mermaid and other `code_images` output, and SVG or WebP
   images are pictures.
+  Raster picture bounds use the paint decisions recorded during measurement,
+  so hidden descendants such as KaTeX's MathML do not enlarge a picture.
 - A fragment that PowerPoint text cannot represent (right-to-left text,
   justified text, paragraphs laid out side by side or overlapping, a first
   paragraph starting above the fragment's box, an embedded element, a table with
@@ -806,8 +808,46 @@ What becomes a picture or stays in the background:
   pseudos that force a line break, and `visibility: hidden` spacer pseudos.
 - Content the layout's CSS hides is not exported, with a `note:` naming the
   fragment. This includes a `clip-path` whose resolved region is empty, such
-  as `inset(50%)`, on the content or an ancestor. Undecidable paths stay visible.
+  as `inset(50%)`, on the content or an ancestor. Legacy `clip` with an empty
+  rect on an absolutely positioned box (`position: absolute` or `fixed`)
+  also hides the box and all its descendants, including positioned descendants.
+  Legacy `clip` has no effect on boxes that are not absolutely positioned
+  (static, relative, sticky).
+  When an empty clip hides a whole fragment of a multi-fragment `inline` slot,
+  that fragment exports nothing and its visible sibling fragments stay editable,
+  as with `visibility: hidden`.
+  When an empty clip hides some content inside a fragment while other content
+  in that same fragment paints, the fragment becomes a picture with the note
+  `content was exported as an image because CSS hides part of its content`.
+  An overflow clipper with an empty padding box on a clipped axis (for
+  example, `display:inline-block; width:0; overflow:hidden`) is also an empty
+  clip; a run hidden this way inside a paragraph makes the paragraph a picture
+  with the same note. An empty, contentless block under an empty clip inside
+  a fragment also makes the fragment a picture with that note, as does an
+  empty `display:none` block.
+  For such a partially hidden fragment in an `inline` slot, one picture covers
+  the whole slot; a rasterized list item includes its marker. The picture's
+  description still carries the full source text, including words hidden by
+  the clip, as for every raster fragment.
   A 1x1 `overflow:hidden` box alone has a nonempty clip and stays visible.
+  This assumes no border or padding.
+- Known limits, as with `visibility:hidden`: whitespace-only text under an
+  empty clip is omitted from native runs, although Chrome keeps its advance.
+  An in-flow, contentless box under an empty `clip-path` before or inside a line
+  does not count as retained content when deciding the first-line gap.
+- Known limit: a clip is undecidable
+  and its content stays visible in the export if any box from the content up
+  to the slide has a non-identity transform (for example, a wrapper centered
+  with `transform: translateY(-50%)`), perspective, zoom or multi-column
+  layout, or if the clipped box itself is fragmented (for example, an inline
+  wrapping onto two lines). This applies even to shapes empty for every box,
+  such as `clip: rect(0 0 0 0)` or `clip-path: inset(50%)`.
+- Known limit: a nonempty legacy `clip`, for example
+  `position: absolute; clip: rect(0 50px 50px 0)`, is not applied to editable
+  exports: text, tables and pictures export unclipped. A nonempty `clip-path`
+  rasterizes pictures and tables instead.
+- Known limit: a page-number pseudo-element hidden by its own `clip` or
+  `clip-path` still exports as a native number.
 
 The layout's own background needs no report. Everything that happens to slot
 content is reported once per slide and fragment as a `note:`, with the reason
