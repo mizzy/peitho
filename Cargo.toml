@@ -1,5 +1,6 @@
 [workspace]
 members = ["crates/peitho-core", "crates/peitho"]
+exclude = ["vendor"]
 resolver = "2"
 
 [workspace.package]
@@ -46,6 +47,10 @@ tungstenite = { version = "0.28", default-features = false, features = ["handsha
 url = "2.5.8"
 walkdir = "2"
 zip = { version = "2.4.2", default-features = false, features = ["deflate"] }
+
+# tiny_http 0.12.0 plus the task-pool fix for Issue #928; see vendor/README.md.
+[patch.crates-io]
+tiny_http = { path = "vendor/tiny_http" }
 
 [profile.dev.package.jsonschema]
 opt-level = 3

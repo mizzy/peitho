@@ -3475,6 +3475,79 @@ mod tests {
         }
     }
 
+    /// Issue #928: tiny_http 0.12.0 counted a notified pool worker as idle until
+    /// it reacquired the queue lock, so a connection accepted in that window was
+    /// queued with no thread to serve it until another connection closed.
+    #[test]
+    fn simultaneous_keep_alive_connections_are_all_served() {
+        // tiny_http keeps four idle workers; the race needs at least one more
+        // connection than that. A fresh server per attempt restores the idle pool.
+        for connections in [5, 6] {
+            for attempt in 0..10 {
+                let dir = tempfile::tempdir().unwrap();
+                fs::write(dir.path().join("manifest.json"), "{}").unwrap();
+                let server =
+                    PresentServer::bind(dir.path().to_path_buf(), 0, "present.html").unwrap();
+                let serving = server.clone();
+                let handle = thread::spawn(move || serving.serve_forever());
+                let addr = server.addr();
+                let barrier = Arc::new(std::sync::Barrier::new(connections));
+
+                let clients: Vec<_> = (0..connections)
+                    .map(|_| {
+                        let barrier = barrier.clone();
+                        thread::spawn(move || -> io::Result<(TcpStream, bool)> {
+                            barrier.wait();
+                            let mut stream =
+                                TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
+                            stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+                            // No `Connection: close`: each connection keeps its worker.
+                            stream.write_all(
+                                b"GET /manifest.json HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                            )?;
+                            let mut status = [0; 12];
+                            let answered = match stream.read_exact(&mut status) {
+                                Ok(()) if &status == b"HTTP/1.1 200" => true,
+                                Ok(()) => {
+                                    return Err(io::Error::other(format!(
+                                        "unexpected response start {:?}",
+                                        String::from_utf8_lossy(&status)
+                                    )))
+                                }
+                                // The read timeout: nothing served this connection.
+                                Err(err)
+                                    if matches!(
+                                        err.kind(),
+                                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                                    ) =>
+                                {
+                                    false
+                                }
+                                Err(err) => return Err(err),
+                            };
+                            Ok((stream, answered))
+                        })
+                    })
+                    .collect();
+                // Hold every stream until all clients finished, so no worker is freed early.
+                let results: io::Result<Vec<_>> = clients
+                    .into_iter()
+                    .map(|client| client.join().unwrap())
+                    .collect();
+                let answered =
+                    results.map(|streams| streams.iter().filter(|(_, answered)| *answered).count());
+                server.server.unblock();
+                handle.join().unwrap().unwrap();
+
+                let answered = answered.expect("client I/O failed for a reason other than a stall");
+                assert_eq!(
+                    answered, connections,
+                    "attempt {attempt}: only {answered} of {connections} simultaneous connections were answered"
+                );
+            }
+        }
+    }
+
     #[test]
     fn unread_put_body_does_not_block_static_get() {
         static_get_during_unread_body("PUT", "/x", 405);
