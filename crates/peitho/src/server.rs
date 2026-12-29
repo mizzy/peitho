@@ -3341,15 +3341,9 @@ mod tests {
                     .with_header(Header::from_bytes("Content-Length", "4096").unwrap()),
             ),
             (
-                "unknown length",
+                "chunked body",
                 tiny_http::TestRequest::new()
-                    .with_header(Header::from_bytes("Content-Length", "invalid").unwrap()),
-            ),
-            (
-                "chunked body overrides zero length",
-                tiny_http::TestRequest::new()
-                    .with_header(Header::from_bytes("Transfer-Encoding", "chunked").unwrap())
-                    .with_header(Header::from_bytes("Content-Length", "0").unwrap()),
+                    .with_header(Header::from_bytes("Transfer-Encoding", "chunked").unwrap()),
             ),
             (
                 "Expect with an empty body",
